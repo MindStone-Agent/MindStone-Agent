@@ -2,14 +2,14 @@ import { chmodSync, existsSync, lstatSync, readFileSync, statSync } from "node:f
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { guardEnterpriseEndpoints } from "./enterprise-redirect-guard.js";
-import { PiSessionModelNoTextError } from "./pi-session-executor.js";
+import { PiSessionModelCallFailedError, PiSessionModelNoTextError } from "./pi-session-executor.js";
 import type { MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo } from "@mindstone-agent/core";
 import { loadPiImageProcessor, modelReadsImages, piImageNormalizer, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { neutralizeProviderPayload } from "@mindstone-agent/core";
 import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, type ClassificationModelCheck } from "@mindstone-agent/core";
 import { recordPiModelCall } from "./usage-ledger.js";
 import { guardModelRuntime } from "./classification-runtime.js";
-import { crossOwnerSecretRefusal, installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
+import { crossOwnerSecretRefusal, installProviderKeySourcePolicy, providerKeySourceRefusal, providerMissingKeyMessage, refusedKeySourceProviders, withoutKeyCommandText } from "./provider-key-sources.js";
 import { sinkRefusalFor } from "./egress-guard.js";
 
 type PiModel = {
@@ -41,6 +41,7 @@ type PiRegistry = {
   getAll(): PiModel[];
   getAvailable(): PiModel[];
   find(provider: string, modelId: string): PiModel | undefined;
+  hasConfiguredAuth?(model: PiModel): boolean;
   getProviderDisplayName(provider: string): string;
   getProviderAuthStatus(provider: string): PiAuthStatus;
   getApiKeyAndHeaders(model: PiModel): Promise<{ ok: true; apiKey?: string; headers?: Record<string, string | null>; baseUrl?: string; env?: Record<string, string> } | { ok: false; error: string }>;
@@ -634,10 +635,18 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     if (typeof classificationCheck === "function") (classificationCheck as ClassificationModelCheck)({ model: `${piModel.provider}/${piModel.id}`, rewound: false });
     // Checked first for a clear error; the runtime resolves the same auth for the call.
     // Provider key sources (GHSA-95v5-rhf2-g45c): a provider refused for its key or header values says so, before any call.
+    // Said to the owner as a failed model call, as the session route says it, and before the missing-key check:
+    // a refused variable is not a missing one, and naming it as one would ask for the variable the rule forbids.
     const refusal = providerKeySourceRefusal(this.#agentDir, piModel.provider, piModel.id);
-    if (refusal) throw new Error(refusal);
+    if (refusal) throw new PiSessionModelCallFailedError(refusal);
+    // A provider with no usable key is said to the owner, naming the provider and the variable to set, as the session route says it.
+    const configured = registry.hasConfiguredAuth ? registry.hasConfiguredAuth(piModel) : registry.getAvailable().some((model) => model.provider === piModel.provider && model.id === piModel.id);
+    const missingKey = providerMissingKeyMessage(this.#agentDir, piModel.provider, piModel.id, configured);
+    if (missingKey) throw new PiSessionModelCallFailedError(missingKey);
+    // Any other reason Pi can't make the request (a header's variable unset, a failed sign-in refresh) is said in Pi's words,
+    // without the text of a key command that failed.
     const auth = await registry.getApiKeyAndHeaders(piModel);
-    if (!auth.ok) throw new Error(auth.error);
+    if (!auth.ok) throw new PiSessionModelCallFailedError(withoutKeyCommandText(auth.error));
 
     // Pi's Context takes system text as systemPrompt (it folds it into a leading
     // system message). Recall, identity, invariants, the memory index and the

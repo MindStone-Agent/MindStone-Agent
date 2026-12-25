@@ -9,11 +9,11 @@ import { pathToFileURL } from "node:url";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, assistantPartText, enabledPiBuiltinTools, neutralizeProviderPayload, neutralizeProviderPayloadReport, restoreFileToolArguments, type ModelControlTokenScope } from "@mindstone-agent/core";
 import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, CLASSIFICATION_REFUSAL_MARKER, checkClassifiedPayload, providerQuotaKind, type ClassificationModelCheck } from "@mindstone-agent/core";
 import { guardModelRuntime } from "./classification-runtime.js";
-import { crossOwnerSecretRefusal, installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
+import { crossOwnerSecretRefusal, installProviderKeySourcePolicy, providerKeySourceRefusal, providerMissingKeyMessage, refusedKeySourceProviders, withoutKeyCommandText } from "./provider-key-sources.js";
 import { sinkRefusalFor } from "./egress-guard.js";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
-import { buildMindStonePiExtensionFactories, windowSessionModel, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
+import { PI_CONTEXT_SAFETY_TOKENS, SUMMARY_RATIO_RANGE, bindMindStoneCompactionRuntime, buildMindStonePiExtensionFactories, requestOverheadTokens, summaryWrittenTokens, turnSetAside, windowFullCompaction, windowSessionModel, type MindStoneCompactionRecord, type MindStoneCompactionRuntime, type MindStonePiBranchEntry, type MindStonePiCompactionResult, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { openPiSessionManager } from "./pi-session-tree-repair.js";
 import { loadPiImageProcessor, modelReadsImages, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { capPiSessionManagerOnLoad, resolvePiSessionResumeCapOptions } from "./pi-session-resume-cap.js";
@@ -139,9 +139,9 @@ type PiResourceLoader = { reload(): Promise<void> };
 
 type PiSettingsManagerLike = {
   getCompactionEnabled?(): boolean;
-  getCompactionReserveTokens?(): number;
-  getCompactionKeepRecentTokens?(): number;
-  applyOverrides?(overrides: { compaction: { enabled?: boolean; reserveTokens?: number; keepRecentTokens?: number } }): void;
+  getCompactionReserveTokens?(model?: { provider: string; id: string }): number;
+  getCompactionKeepRecentTokens?(model?: { provider: string; id: string }): number;
+  applyOverrides?(overrides: { compaction: { enabled?: boolean; reserveTokens?: number; keepRecentTokens?: number; modelOverrides?: Record<string, { keepRecentTokens: number }> } }): void;
   setCacheWarmingMode?(mode: string): void;
 };
 
@@ -184,9 +184,52 @@ function positiveInt(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
 }
 
+/**
+ * The most Pi may keep after a cut on a model (#642): half of what its threshold (the window less the reserve) leaves
+ * beside the request's overhead (the system prompt and the tool schemas, characters / 4, once the session has them),
+ * or a quarter of what the window leaves beside that overhead when the reserve leaves no threshold. Pi finds a cut only
+ * where more than keepRecentTokens (characters / 4) come after it (compaction.ts, findProjectedCutPoint); on a small
+ * window a conversation can overflow the provider's count while it is still under that, and then Pi prepares no
+ * compaction at all (agent-session.ts, _runAutoCompaction). This makes a cut likelier; it can't make one certain,
+ * since the provider's count can be above characters / 4. A turn that still ends at the window gets the gateway's
+ * note and its compaction after it (windowFullCompaction).
+ */
+export function piKeepRecentBound(contextWindow: number | undefined, reserveTokens: number, overheadTokens = 0): number | undefined {
+  if (typeof contextWindow !== "number" || !Number.isFinite(contextWindow) || contextWindow <= 0) return undefined;
+  const overhead = Math.max(0, Number.isFinite(overheadTokens) ? overheadTokens : 0);
+  const threshold = contextWindow - Math.max(0, reserveTokens) - overhead;
+  return Math.max(1, Math.floor(threshold > 0 ? threshold / 2 : (contextWindow - overhead) / 4));
+}
+
+/**
+ * Once the session exists (#642): Pi's keep-recent room bounded again with the request's overhead (piKeepRecentBound),
+ * plain and per model. Only keepRecentTokens is touched, and only lowered; Pi reads its settings when it compacts.
+ */
+export function boundPiKeepRecentByOverhead(input: {
+  settingsManager: PiSettingsManagerLike;
+  model: { provider: string; id: string; contextWindow?: number };
+  overheadTokens: number;
+}): number | undefined {
+  const plainReserve = input.settingsManager.getCompactionReserveTokens?.();
+  const modelReserve = input.settingsManager.getCompactionReserveTokens?.(input.model);
+  const reserve = typeof modelReserve === "number" ? modelReserve : typeof plainReserve === "number" ? plainReserve : 0;
+  // Pi keeps 4,096 of the window for the reply (PI_CONTEXT_SAFETY_TOKENS), beside the instructions and tools.
+  const bound = piKeepRecentBound(input.model.contextWindow, reserve, input.overheadTokens + PI_CONTEXT_SAFETY_TOKENS);
+  if (bound === undefined) return undefined;
+  const overrides: { keepRecentTokens?: number; modelOverrides?: Record<string, { keepRecentTokens: number }> } = {};
+  const plain = input.settingsManager.getCompactionKeepRecentTokens?.();
+  if (typeof plain === "number" && plain > bound) overrides.keepRecentTokens = bound;
+  const forModel = input.settingsManager.getCompactionKeepRecentTokens?.(input.model);
+  if (typeof forModel === "number" && forModel > bound) overrides.modelOverrides = { [`${input.model.provider}/${input.model.id}`]: { keepRecentTokens: bound } };
+  if (Object.keys(overrides).length > 0) input.settingsManager.applyOverrides?.({ compaction: overrides });
+  return bound;
+}
+
 export function applyPiSessionCompactionSettings(input: {
   settingsManager: PiSettingsManagerLike;
   compaction?: MindStonePiCompactionConfig;
+  /** The session's model: its window bounds what Pi keeps after a cut (piKeepRecentBound). */
+  model?: { provider: string; id: string; contextWindow?: number };
 }): {
   didOverride: boolean;
   compaction: { enabled?: boolean; thresholdCompaction: boolean; reserveTokens?: number; keepRecentTokens?: number };
@@ -202,12 +245,26 @@ export function applyPiSessionCompactionSettings(input: {
   // Pi's overflow recovery, the compact-and-retry that keeps an over-limit request from failing (#507).
   const targetEnabled = input.compaction?.enabled === true ? true : currentEnabled;
   const targetReserveTokens = Math.max(configuredReserveTokens ?? currentReserveTokens ?? 0, reserveTokensFloor);
-  const targetKeepRecentTokens = configuredKeepRecentTokens ?? currentKeepRecentTokens;
-  const overrides: { enabled?: boolean; reserveTokens?: number; keepRecentTokens?: number } = {};
+  // A per-model reserve in Pi's settings wins over the plain one (settings-manager.ts, getCompactionTokenSetting), so it
+  // sets the model's threshold, and the bound, when there is one.
+  const modelReserveTokens = input.model ? input.settingsManager.getCompactionReserveTokens?.(input.model) : undefined;
+  const thresholdReserveTokens = typeof modelReserveTokens === "number" && modelReserveTokens !== currentReserveTokens ? modelReserveTokens : targetReserveTokens;
+  const keepRecentBound = piKeepRecentBound(input.model?.contextWindow, thresholdReserveTokens);
+  const wantedKeepRecentTokens = configuredKeepRecentTokens ?? currentKeepRecentTokens;
+  const targetKeepRecentTokens = keepRecentBound !== undefined && wantedKeepRecentTokens !== undefined ? Math.min(wantedKeepRecentTokens, keepRecentBound) : wantedKeepRecentTokens;
+  const overrides: { enabled?: boolean; reserveTokens?: number; keepRecentTokens?: number; modelOverrides?: Record<string, { keepRecentTokens: number }> } = {};
 
   if (targetEnabled !== undefined && targetEnabled !== currentEnabled) overrides.enabled = targetEnabled;
   if (targetReserveTokens > 0 && targetReserveTokens !== currentReserveTokens) overrides.reserveTokens = targetReserveTokens;
   if (targetKeepRecentTokens !== undefined && targetKeepRecentTokens !== currentKeepRecentTokens) overrides.keepRecentTokens = targetKeepRecentTokens;
+  // A per-model setting in Pi's settings wins over the plain one (settings-manager.ts, getCompactionTokenSetting): it is
+  // bounded the same way.
+  if (input.model && keepRecentBound !== undefined) {
+    const forModel = input.settingsManager.getCompactionKeepRecentTokens?.(input.model);
+    if (typeof forModel === "number" && forModel > keepRecentBound) {
+      overrides.modelOverrides = { [`${input.model.provider}/${input.model.id}`]: { keepRecentTokens: keepRecentBound } };
+    }
+  }
 
   if (Object.keys(overrides).length > 0) {
     input.settingsManager.applyOverrides?.({ compaction: overrides });
@@ -235,7 +292,28 @@ type PiSessionModules = {
   SessionManager: { open(path: string, sessionDir?: string, cwdOverride?: string): unknown };
   SettingsManager: { create(cwd?: string, agentDir?: string, options?: { projectTrusted?: boolean }): unknown };
   tools: PiToolFactories;
+  /** Pi's own compaction call (vendor/pi/packages/coding-agent/src/core/compaction/compaction.ts), run by the gateway's compaction handler (#642). */
+  compact: PiCompactFunction;
+  /** Pi's overflow classifier (vendor/pi/packages/ai/src/utils/overflow.ts), or undefined when it couldn't be loaded (#642). */
+  isContextOverflow?: PiContextOverflowCheck;
 };
+
+/** Pi's isContextOverflow: whether an assistant message is a context overflow (a provider's refusal, or its usage). */
+export type PiContextOverflowCheck = (message: unknown, contextWindow?: number) => boolean;
+
+type PiCompactFunction = (
+  preparation: unknown,
+  model: unknown,
+  apiKey: string | undefined,
+  headers: Record<string, string> | undefined,
+  customInstructions: string | undefined,
+  signal: AbortSignal | undefined,
+  thinkingLevel: string | undefined,
+  streamFn: unknown,
+  env: Record<string, string> | undefined,
+  retry: unknown,
+  callbacks?: unknown,
+) => Promise<MindStonePiCompactionResult>;
 
 type PiAgentMessage = {
   role?: string;
@@ -342,6 +420,9 @@ type PiAgentLike = {
 
 type PiAgentSession = {
   agent?: PiAgentLike;
+  /** The session's model runtime (Pi's public getter): where Pi's own compaction gets a summary request's auth. */
+  modelRuntime?: { getAuth?(model: unknown, overrides?: { signal?: AbortSignal }): Promise<{ auth?: { apiKey?: string; headers?: Record<string, string | null>; baseUrl?: string }; env?: Record<string, string> } | undefined> };
+  thinkingLevel?: string;
   prompt(text: string, options?: Record<string, unknown>): Promise<void>;
   compact?(customInstructions?: string): Promise<unknown>;
   abort?(): Promise<void>;
@@ -374,7 +455,8 @@ async function importFromProject<T>(projectRoot: string, path: string): Promise<
  * their request carries the session's history as text, so a token in it fails them too. The stream
  * function is wrapped to give such a call the neutralizer only: it doesn't run extensions' hooks or
  * the classification backstop, which Pi never ran for it (the classified runtime still checks the
- * model). A call that brings its own onPayload (a turn) is passed on as it is.
+ * model). A call that brings its own onPayload (a turn) keeps it: that hook runs on every request of the call and its
+ * result is sent, and only the call's first request is read for its output limit (#755).
  *
  * The model sees rewritten tokens full-width, so it can copy that form into an edit or write. Before
  * each tool call runs, its file-content arguments get the raw form back for what the latest turn
@@ -385,9 +467,49 @@ function piModelId(model: unknown): string {
   return record && typeof record.provider === "string" && typeof record.id === "string" ? `${record.provider}/${record.id}` : "unknown/unknown";
 }
 
-export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike }): void {
+/**
+ * The output limit a provider request sets (#755): the first whole number above 0 among the fields Pi writes it to.
+ * `max_output_tokens` (OpenAI and Azure OpenAI Responses), `max_completion_tokens` then `max_tokens` (OpenAI-compatible
+ * completions, either field, and Anthropic's `max_tokens`), `config.maxOutputTokens` (Google and Vertex),
+ * `inferenceConfig.maxTokens` (Bedrock) and `maxTokens` (Mistral). Anything else, such as OpenAI Codex's request, which
+ * sends no limit, gives undefined.
+ */
+export function piSentOutputLimit(payload: unknown): number | undefined {
+  if (!payload || typeof payload !== "object") return undefined;
+  const request = payload as Record<string, unknown>;
+  const limit = (value: unknown): number | undefined => (typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined);
+  const field = (holder: unknown, key: string): unknown => (holder && typeof holder === "object" ? (holder as Record<string, unknown>)[key] : undefined);
+  return limit(request.max_output_tokens)
+    ?? limit(request.max_completion_tokens)
+    ?? limit(request.max_tokens)
+    ?? limit(field(request.config, "maxOutputTokens"))
+    ?? limit(field(request.inferenceConfig, "maxTokens"))
+    ?? limit(request.maxTokens);
+}
+
+/**
+ * The output limits a session's turn calls sent (#755, guardPiSessionProviderPayloads). Each call's limit is the one
+ * its first request sent: Pi's cache warmer replays a call's request with maxTokens 1 while its reply streams (and
+ * between turns), through the same onPayload, and that replay is never read as the call's limit. `messageEnded()` is
+ * called when an assistant message ends and keeps the newest call's limit then; `inForce()` gives that kept limit, so a
+ * request sent after the message (a later call's, or a cache warmer replay) never changes what the message is read
+ * against.
+ */
+export interface PiSentOutputLimits {
+  messageEnded(): void;
+  inForce(): number | undefined;
+}
+
+export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike }): PiSentOutputLimits {
+  // The limit the newest turn call's first request sent, and the one kept when the latest assistant message ended.
+  let latestSentLimit: number | undefined;
+  let sentLimitAtMessageEnd: number | undefined;
+  const limits: PiSentOutputLimits = {
+    messageEnded: () => { sentLimitAtMessageEnd = latestSentLimit; },
+    inForce: () => sentLimitAtMessageEnd,
+  };
   const agent = session.agent;
-  if (!agent) return;
+  if (!agent) return limits;
   const prior = agent.onPayload;
   // What the latest turn request had rewritten: the tool calls that follow answer that request, so
   // its scope is what the model saw full-width, and the only thing restored.
@@ -405,9 +527,28 @@ export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike })
   };
   const stream = agent.streamFunction;
   if (typeof stream === "function") {
-    agent.streamFunction = (model, context, options) => stream.call(agent, model, context, options?.onPayload
-      ? options
-      : { ...options, onPayload: (payload: unknown, model: unknown) => neutralizeProviderPayload(payload, model) });
+    agent.streamFunction = (model, context, options) => {
+      const turnPayload = options?.onPayload as ((payload: unknown, model: unknown) => unknown) | undefined;
+      // A call with no onPayload of its own (Pi's compaction and branch summaries) gets the neutralizer only, and
+      // sends no limit the rule reads.
+      if (!turnPayload) return stream.call(agent, model, context, { ...options, onPayload: (payload: unknown, model: unknown) => neutralizeProviderPayload(payload, model) });
+      // A turn call (a reply, a call after tool results, Pi's retry): its limit is the one its first request sent. Pi's cache warmer
+      // is started with this call's options (sdk.ts) and replays them with maxTokens 1 through the same onPayload, so
+      // every later request of the call is passed on and never read.
+      latestSentLimit = undefined;
+      let read = false;
+      return stream.call(agent, model, context, {
+        ...options,
+        onPayload: async (payload: unknown, payloadModel: unknown) => {
+          const outgoing = await turnPayload(payload, payloadModel);
+          if (!read) {
+            read = true;
+            latestSentLimit = piSentOutputLimit(outgoing === undefined ? payload : outgoing);
+          }
+          return outgoing;
+        },
+      });
+    };
   }
   // The way back: an edit or write tool call's file content gets the raw form of what that request
   // rewrote, before the tool runs (the built-ins and the sandbox's alike) and before extensions'
@@ -417,12 +558,439 @@ export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike })
     restoreFileToolArguments(context?.toolCall?.name, context?.args, lastRewrite);
     return priorBeforeToolCall ? priorBeforeToolCall.call(agent, context, signal) : undefined;
   };
+  return limits;
+}
+
+/** Which of Pi's two summary calls a request is (compaction.ts): the history ("<conversation>") or a split turn's prefix. */
+function summaryCallKind(context: unknown): "history" | "turnPrefix" | undefined {
+  // The request is the system prompt and one user message (compaction.ts, buildSummarizationContext).
+  const first = (context as { messages?: Array<{ role?: unknown; content?: unknown }> } | undefined)?.messages?.find((message) => message.role === "user")?.content;
+  const text = typeof first === "string" ? first : Array.isArray(first) ? first.map((part) => (typeof (part as { text?: unknown })?.text === "string" ? (part as { text: string }).text : "")).join("") : "";
+  if (text.startsWith("<conversation>")) return "history";
+  if (text.startsWith("# Conversation")) return "turnPrefix";
+  return undefined;
+}
+
+/**
+ * The compaction runtime a session's compaction handler runs with (#642, pi-context-pruning-extension.ts). It calls
+ * Pi's own `compact()` as Pi's default compaction calls it (agent-session.ts, `_runDefaultCompaction` and
+ * `_getSummarizationRequestAuth`): with the session's stream function, which carries the gateway's guards on every
+ * model call; with the auth the session's model runtime gives the model (sent without it when that fails, as Pi does);
+ * with the session's thinking level, retry settings and retry callbacks (Pi's `_summarizationRetryCallbacks`, so a
+ * retried summary call is reported as Pi reports it). The stream is watched only to read each summary call's own
+ * output tokens: Pi adds the history's and the turn prefix's together. `omit` writes Pi's context edits on the session.
+ */
+export function piSessionCompactionRuntime(input: {
+  session: PiAgentSession;
+  compact: PiCompactFunction;
+  settingsManager: unknown;
+  sessionManager: unknown;
+  /** Whether the turn's run has started (Pi's agent_start): before it, the newest turn in the session is a finished one. */
+  turnStarted(): boolean;
+  onFailure(message: string): void;
+  /** The turn's own request is over the window by itself: nothing was compacted (#642). */
+  onRequestTooLarge?(size: { tokens: number; window: number }, reason?: string): void;
+}): MindStoneCompactionRuntime {
+  return {
+    turnInProgress: input.turnStarted,
+    async summarize({ model, preparation, customInstructions, signal, reason }) {
+      const streamFn = input.session.agent?.streamFunction;
+      if (typeof streamFn !== "function") throw new Error("the session has no model stream to summarize with");
+      let requestModel = model;
+      let apiKey: string | undefined;
+      let headers: Record<string, string> | undefined;
+      let env: Record<string, string> | undefined;
+      try {
+        const result = await input.session.modelRuntime?.getAuth?.(model, { signal });
+        if (result?.auth) {
+          if (result.auth.baseUrl) requestModel = { ...(model as object), baseUrl: result.auth.baseUrl };
+          apiKey = result.auth.apiKey;
+          headers = result.auth.headers
+            ? Object.fromEntries(Object.entries(result.auth.headers).filter((entry): entry is [string, string] => entry[1] !== null))
+            : undefined;
+          env = result.env;
+        }
+      } catch (error) {
+        if (signal?.aborted) throw error;
+      }
+      const retry = (input.settingsManager as { getRetrySettings?(): unknown }).getRetrySettings?.();
+      // Pi's own callbacks, a private method of its session: if they can't be had, the call runs without them.
+      let callbacks: unknown;
+      try {
+        const retryCallbacksOf = (input.session as { _summarizationRetryCallbacks?: (source: unknown) => unknown })._summarizationRetryCallbacks;
+        callbacks = typeof retryCallbacksOf === "function" ? retryCallbacksOf.call(input.session, { source: "compaction", reason: reason ?? "manual" }) : undefined;
+      } catch {
+        callbacks = undefined;
+      }
+      const callOutputs: { history?: number; turnPrefix?: number } = {};
+      const measured = async (callModel: unknown, context: unknown, options?: Record<string, unknown>): Promise<unknown> => {
+        const stream = await streamFn(callModel, context, options) as { result?: () => Promise<{ usage?: { output?: unknown; reasoning?: unknown } }> };
+        const kind = summaryCallKind(context);
+        const result = stream?.result;
+        if (kind && typeof result === "function") {
+          stream.result = async () => {
+            const message = await result.call(stream);
+            // What the model wrote: its output less any reasoning the provider counted in it (Pi's Usage.reasoning).
+            const written = summaryWrittenTokens(message?.usage);
+            if (written !== undefined) callOutputs[kind] = written;
+            return message;
+          };
+        }
+        return stream;
+      };
+      const summary = await input.compact(preparation, requestModel, apiKey, headers, customInstructions, signal, input.session.thinkingLevel, measured, env, retry, callbacks);
+      return { ...summary, callOutputs };
+    },
+    omit(entryIds) {
+      const manager = input.sessionManager as { appendContextEdit?(targetId: string, replacement: null): string };
+      for (const id of entryIds) manager.appendContextEdit?.(id, null);
+    },
+    noteFailure: input.onFailure,
+    ...(input.onRequestTooLarge ? { requestTooLarge: input.onRequestTooLarge } : {}),
+  };
+}
+
+function compactionRecordOf(result: unknown): MindStoneCompactionRecord | undefined {
+  const record = (result as { details?: { mindstone?: unknown } } | undefined)?.details?.mindstone;
+  return record && typeof record === "object" ? record as MindStoneCompactionRecord : undefined;
+}
+
+/** Error codes and types a provider's error may name, logged when they appear: never any other part of its text. */
+const PROVIDER_ERROR_CODES = ["context_length_exceeded", "invalid_request_error", "rate_limit_exceeded", "rate_limit_error", "insufficient_quota", "authentication_error", "permission_error", "not_found_error", "overloaded_error", "server_error", "api_error", "timeout"];
+/** Pi's own failure messages (vendor/pi), which carry no provider text, and how the log names them. */
+const PI_COMPACTION_FAILURES: Array<[string, string]> = [
+  ["generation hit the token cap and the summary is incomplete", "the summary hit its output cap"],
+  ["recovery failed after one compact-and-retry attempt", "Pi's one compact-and-retry attempt was already used"],
+  ["attempted to call a tool", "the summary model called a tool"],
+  ["the session has no model stream to summarize with", "the session had no model stream"],
+];
+
+/**
+ * A summary or compaction failure as the gateway logs it (#642): Pi's own reason when it is one of its fixed messages,
+ * the gateway's own words for a model that wrote nothing, otherwise only the provider's HTTP status, a known error code
+ * or type, and the message's length. A provider's own words never reach the log, masked or not: they can echo what was
+ * sent.
+ */
+export function compactionErrorText(text: string): string {
+  // The stop reason those words may carry is left out: a pi-messages backend's own event sets it, unchecked
+  // (vendor/pi/packages/ai/src/api/pi-messages.ts, the "done" case).
+  if (text === PI_SESSION_NO_TEXT_DETAIL || text.startsWith(`${PI_SESSION_NO_TEXT_DETAIL} (stop reason: `)) return PI_SESSION_NO_TEXT_DETAIL;
+  const known = PI_COMPACTION_FAILURES.find(([phrase]) => text.includes(phrase));
+  if (known) return known[1];
+  const status = text.match(/(?:^|failed: )([1-5]\d\d)\b/)?.[1];
+  const code = PROVIDER_ERROR_CODES.find((candidate) => text.includes(candidate));
+  return ["provider error", status ? `status ${status}` : undefined, code ? `code ${code}` : undefined, `${text.length} characters`].filter(Boolean).join(", ");
+}
+
+/**
+ * The gateway's log lines for a compaction that didn't go the plain way (#642), one per path: a condense ask, a
+ * fallback (saying whether the summary failed or failed the length check, and how many messages it left out), and a
+ * summary that failed with no fallback behind it (Pi's own error). Counts only; never what was summarized.
+ */
+export function piCompactionLogLines(event: PiAgentEvent, failure?: string): string[] {
+  if (event.type !== "compaction_end" || event.aborted === true) return [];
+  const reason = event.reason ?? "compaction";
+  const record = compactionRecordOf(event.result);
+  const lines: string[] = [];
+  if (record?.ratioClamped) {
+    lines.push(`[mindstone] [compaction] ${reason}: the summary's token ratio ${record.ratioClamped.raw.toFixed(2)} is outside ${SUMMARY_RATIO_RANGE.min} to ${SUMMARY_RATIO_RANGE.max}, so ${record.ratioClamped.used.toFixed(2)} was used`);
+  }
+  if (record?.condensed) {
+    lines.push(`[mindstone] [compaction] ${reason}: the summary was asked to condense the earlier one (its history about ${record.previousHistoryTokens} tokens, over half of its ${record.historyBudget})`);
+  }
+  if (record?.notShrunk) {
+    lines.push(`[mindstone] [compaction] ${reason}: the condensed summary's history didn't shrink (about ${record.notShrunk.before} tokens before, ${record.notShrunk.after} after); it is within its budget and kept`);
+  }
+  if (record?.path === "fallback") {
+    const what = record.cause === "summary_failed"
+      ? `the summary failed${failure ? ` (${compactionErrorText(failure)})` : ""}`
+      : record.cause === "window_full"
+      ? "the model's window was full"
+      : `the summary failed the length check: over its budget (${record.historyCall === false ? "no history call" : `history about ${record.historyTokens ?? 0} of ${record.historyBudget} tokens`}${record.turnPrefixTokens !== undefined ? `, turn prefix about ${record.turnPrefixTokens} of ${record.turnPrefixBudget}` : ""})`;
+    const kept = record.keptNothing
+      ? "kept nothing (not even the newest whole turn fit, and an answer is never kept without its question)"
+      : record.betweenTurns
+      ? "kept the newest whole turns that fit"
+      : record.latestExchangeOmitted
+        ? "kept the turn's request whole, but not its latest tool exchange, which didn't fit with it"
+        : "kept the turn's request whole";
+    lines.push(`[mindstone] [compaction] ${reason}: ${what}; the fallback left out ${record.leftOut?.messages ?? 0} earlier messages without a summary, kept the earlier summary and ${kept}`);
+  }
+  if (record?.oversizedTurnLeftOut) {
+    lines.push(`[mindstone] [compaction] ${reason}: an earlier turn of about ${record.oversizedTurnLeftOut.tokens} tokens is over the model's window of ${record.oversizedTurnLeftOut.window} by itself, so it was left out without a summary (${record.oversizedTurnLeftOut.messages} messages)${record.keptNothing ? "; not even the newest whole turn fit, so nothing was kept" : ""}`);
+  }
+  if (record?.requestTooLarge) {
+    lines.push(`[mindstone] [compaction] ${reason}: the turn's request alone is about ${record.requestTooLarge.tokens} tokens with the system prompt, over the model's window of ${record.requestTooLarge.window}; the turn is answered with a note to shorten it or choose a model with a larger window, and nothing more is compacted`);
+  }
+  if (!record && typeof event.errorMessage === "string" && event.errorMessage.trim()) {
+    lines.push(`[mindstone] [compaction] ${reason}: the compaction failed (${compactionErrorText(event.errorMessage)})`);
+  }
+  return lines;
+}
+
+/**
+ * The reply to a turn that ended at the model's window with nothing written (#642): its last call stopped at "length"
+ * with at most 1 token, so the model could not answer. Says how big the request was and what to do; no turn ends
+ * silent.
+ */
+export function piMuteTurnReply(size: { tokens: number; window: number; floor?: boolean }): string {
+  return `This conversation is too long for the model to answer${piWindowSizePart(size)}. Start a new chat, or split the request into smaller parts or attach long text as a file.`;
+}
+
+/** The size part with its colon, or nothing when the model's window is unknown (no number would be true). */
+export function piWindowSizePart(size: { tokens: number; window: number; floor?: boolean }): string {
+  return size.window > 0 ? `: ${piWindowSizeClause(size)}` : "";
+}
+
+/**
+ * The size part of a window-full note (#642), the one place its numbers are worded: the request's size ("at least
+ * about" when it is a floor, the failing call having carried no count), and the window with the 4,096 the model keeps
+ * for its answer, so the two numbers don't read as a contradiction.
+ */
+export function piWindowSizeClause(size: { tokens: number; window: number; floor?: boolean }): string {
+  // Never 0: with no size known, the window itself is the floor.
+  const known = size.tokens > 0;
+  const floor = size.floor === true ? true : !known;
+  const about = floor ? "at least about" : "about";
+  return `its last request was ${about} ${(known ? size.tokens : size.window).toLocaleString("en-US")} tokens, and the model can take about ${size.window.toLocaleString("en-US")} tokens in all, including about ${PI_CONTEXT_SAFETY_TOKENS.toLocaleString("en-US")} kept for its answer`;
+}
+
+/**
+ * What the note says after the gateway set older messages aside (#642): to send the message again only when the
+ * request itself was set aside; when it is still in view, to reply with a short message instead (re-sending it would
+ * put it in front of the model twice).
+ */
+export function piMadeRoomAdvice(requestSetAside: boolean): string {
+  return requestSetAside
+    ? "Older messages have now been set aside to make room, so send your message again."
+    : "Older messages were set aside to make room. Your message is still in view, so you don't need to send it again: reply with a short message, such as \"Go ahead\", to get the answer.";
+}
+/**
+ * The session's request overhead (#642): its system prompt and its active tools' schemas, characters / 4. Zero for
+ * what can't be read.
+ */
+export function piSessionRequestOverhead(session: unknown): { system: number; tools: number } {
+  try {
+    const like = session as { systemPrompt?: unknown; getAllTools?(): Array<{ name: string; description?: string; parameters?: unknown }>; getActiveToolNames?(): string[] };
+    const active = new Set(like.getActiveToolNames?.() ?? []);
+    const tools = (like.getAllTools?.() ?? []).filter((tool) => active.has(tool.name));
+    return requestOverheadTokens(typeof like.systemPrompt === "string" ? like.systemPrompt : "", tools);
+  } catch {
+    return { system: 0, tools: 0 };
+  }
+}
+
+function sumOverhead(overhead: { system: number; tools: number }): number {
+  return overhead.system + overhead.tools;
+}
+
+/** What the last assistant message wrote (text and thinking, characters) and whether it called a tool. */
+export function piAssistantOutput(message: { content?: unknown } | undefined): { written: number; calledTool: boolean } {
+  let written = 0;
+  let calledTool = false;
+  const content = message?.content;
+  if (typeof content === "string") return { written: content.trim().length, calledTool };
+  for (const part of Array.isArray(content) ? content as Array<{ type?: unknown; text?: unknown; thinking?: unknown }> : []) {
+    if (part?.type === "toolCall") calledTool = true;
+    else if (part?.type === "text" && typeof part.text === "string") written += part.text.trim().length;
+    else if (part?.type === "thinking" && typeof part.thinking === "string") written += part.thinking.trim().length;
+  }
+  return { written, calledTool };
+}
+
+/** The most a last call may have written and still count as stopped at the window with nothing written (#642). */
+export const PI_MUTE_MAX_WRITTEN_CHARS = 8;
+
+/** How a turn's last call showed the model's window was full (piWindowFullTurn). */
+export type PiWindowFullForm = "overflow" | "length_usage" | "length_no_usage";
+
+/**
+ * Whether a turn ended because the model's window was full (#642): the one rule the note, the gateway's compaction
+ * after it and the log line all use. Its last call called no tool, and:
+ * - Pi's own classifier calls it an overflow (a provider's refusal as too big, a silent overflow whose input is over the
+ *   window, or a length stop with no output at a full window), and it wrote nothing; or
+ * - it stopped at "length", the provider reported usage, and it wrote at most 1 token in all; or it wrote more, all but
+ *   at most 1 token of it reasoning, and either the request with the output reached the window less
+ *   PI_CONTEXT_SAFETY_TOKENS (#750), or the call's reply budget was one Pi cut to fit the window and the output reached
+ *   it (#755). With usage, characters are never counted; or
+ * - it stopped at "length", the provider reported no usage, and it wrote at most PI_MUTE_MAX_WRITTEN_CHARS characters
+ *   (text and thinking).
+ * `budget` is the call's reply budget: `sent`, the output limit its request sent (piSentOutputLimit; undefined when it
+ * sent none), and `asked`, the session model's maxTokens, which Pi cuts down to fit the window. Pi cut it when `sent` is
+ * below `asked`.
+ */
+export function piWindowFullTurn(
+  message: { stopReason?: unknown; errorMessage?: unknown; usage?: { input?: unknown; output?: unknown; cacheRead?: unknown; cacheWrite?: unknown; reasoning?: unknown }; content?: unknown } | undefined,
+  contextWindow: number,
+  isContextOverflow?: PiContextOverflowCheck,
+  budget?: { sent?: number; asked: number },
+): PiWindowFullForm | undefined {
+  if (!message) return undefined;
+  const output = piAssistantOutput(message);
+  if (output.calledTool) return undefined;
+  const count = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
+  const usage = { input: count(message.usage?.input), output: count(message.usage?.output), cacheRead: count(message.usage?.cacheRead), cacheWrite: count(message.usage?.cacheWrite), totalTokens: 0, reasoning: count(message.usage?.reasoning) };
+  if (isContextOverflow && output.written === 0) {
+    try {
+      if (isContextOverflow({ ...message, usage }, contextWindow > 0 ? contextWindow : undefined)) return "overflow";
+    } catch {
+      // A classifier that throws is no answer: the length rules below still apply.
+    }
+  }
+  if (message.stopReason !== "length") return undefined;
+  const reported = usage.input + usage.cacheRead + usage.output > 0;
+  if (reported) {
+    // At most 1 token written in all: a reply budget of 1 (Pi's floor when its estimate fills the window) or the
+    // provider's own window. No model with a real budget stops there.
+    if (usage.output <= 1) return "length_usage";
+    // More was written, all of it (or all but 1 token) reasoning: full when the request and the output reached the
+    // window less the 4,096 Pi keeps out of every reply budget (#750). A stop at a budget Pi cut reaches that line only
+    // when the provider counts the request at least as Pi estimated it, so it is also full when the budget its request
+    // sent was below the one Pi was asked for and the output reached it (#755): the model spent all the room Pi left it.
+    // A stop at a budget Pi didn't cut, or below the one sent (a provider's own cap), is answered as a reply with no text.
+    const used = usage.input + usage.cacheRead + usage.cacheWrite + usage.output;
+    const reasoningOnly = Math.max(0, usage.output - usage.reasoning) <= 1;
+    const near = contextWindow > 0 && used >= contextWindow - PI_CONTEXT_SAFETY_TOKENS;
+    const cut = budget?.sent !== undefined && budget.asked > 0 && budget.sent < budget.asked && usage.output >= budget.sent;
+    return reasoningOnly && (near || cut) ? "length_usage" : undefined;
+  }
+  return output.written <= PI_MUTE_MAX_WRITTEN_CHARS ? "length_no_usage" : undefined;
+}
+
+/** What the note after a window-full turn says, by what the gateway could do (piWindowFullReply). */
+export type PiWindowFullNote = "made_room" | "own_turn" | "no_room" | "overhead";
+
+/**
+ * The reply to a window-full turn (#642). After the gateway set older messages aside it says to send the message
+ * again; when the turn's own work filled the window it says to ask for less; with nothing it could set aside it keeps
+ * the earlier advice; when the instructions and tools alone are over the window it says to choose a larger one.
+ */
+export function piWindowFullReply(note: PiWindowFullNote, size: { tokens: number; window: number; floor?: boolean; overheadTokens?: number; reserve?: number; requestSetAside?: boolean }): string {
+  if (note === "overhead") return piOverheadOverWindowReply({ tokens: size.overheadTokens ?? 0, window: size.window, reserve: size.reserve });
+  if (note === "own_turn") return "This request needs more room than the model has beside this agent's instructions and tools. Ask for less at a time, or choose a model with a larger window.";
+  if (note === "made_room") return `This conversation was too long for the model to answer${piWindowSizePart(size)}. ${piMadeRoomAdvice(size.requestSetAside !== false)}`;
+  return piMuteTurnReply(size);
+}
+/** The gateway's line for a turn answered with that note (#642). */
+export function piMuteTurnLogLine(size: { tokens: number; window: number; floor?: boolean }, note: PiWindowFullNote = "no_room", form?: PiWindowFullForm): string {
+  const told = note === "overhead"
+    ? "a note that the agent's instructions and tools are over the window, to choose a model with a larger one"
+    : note === "own_turn"
+      ? "a note that the request needs more room than the model has, to ask for less at a time"
+      : note === "made_room"
+        ? "a note that older messages were set aside, and what to send next"
+        : "a note to start a new chat, split the request or attach it as a file";
+  const how = form === "overflow" ? " (the provider's refusal or usage says the window was full)" : form === "length_no_usage" ? " (a length stop with no usage and nothing written)" : form === "length_usage" ? " (a length stop with at most 1 token of text written; with its reasoning, the output can be larger)" : "";
+  return `[mindstone] [compaction] the turn ended without an answer${how}: its last request was ${size.floor ? "at least about" : "about"} ${size.tokens} tokens of the model's window of ${size.window}; it is answered with ${told}`;
+}
+
+/**
+ * The reply to a turn whose own request is over the model's window (#642): kept whole, it can't be answered, and
+ * nothing of it is cut. Says how big it is and what to do.
+ */
+export function piRequestTooLargeReply(tooLarge: { tokens: number; window: number }): string {
+  // Never 0: a size that isn't known is left out, and so is a window that isn't.
+  const size = tooLarge.tokens > 0 ? `with the model's instructions it is about ${tooLarge.tokens.toLocaleString("en-US")} tokens` : "";
+  const can = tooLarge.window > 0 ? `the model can take about ${tooLarge.window.toLocaleString("en-US")} tokens in all, including about ${PI_CONTEXT_SAFETY_TOKENS.toLocaleString("en-US")} kept for its answer` : "";
+  const sizes = [size, can].filter(Boolean).join(", and ");
+  return `This message alone is too long for the model${sizes ? `: ${sizes}` : ""}. Shorten it, or choose a model with a larger window.`;
+}
+
+/**
+ * The reply when the agent's instructions and tools alone are over the model's window (#642): no turn can be answered
+ * on this model, whatever is left out, so it says to choose a larger window, not to start a new chat.
+ */
+export function piOverheadOverWindowReply(size: { tokens: number; window: number; reserve?: number }): string {
+  // The reserve is what the verdict subtracted (windowFullCompaction: PI_CONTEXT_SAFETY_TOKENS). Never 0: a size that
+  // isn't known is left out, and so is a window that isn't (and with it what the window leaves).
+  const reserve = size.reserve ?? PI_CONTEXT_SAFETY_TOKENS;
+  const overhead = size.tokens > 0 ? `they are about ${size.tokens.toLocaleString("en-US")} tokens` : "";
+  const window = size.window > 0 ? `the model can take about ${size.window.toLocaleString("en-US")} tokens in all, which leaves less than the ${reserve.toLocaleString("en-US")} it keeps for its answer` : "";
+  const sizes = [overhead, window].filter(Boolean).join(", and ");
+  return `This model's window is too small for this agent's instructions and tools${sizes ? `: ${sizes}` : ""}. Choose a model with a larger window.`;
+}
+
+/**
+ * The sentence the turn after a gateway compaction starts with (#642; gatewaySetAside): what was set aside, said once.
+ * The turns stay in the conversation's saved history (the session file is only appended to); the model no longer sees
+ * them.
+ */
+/**
+ * The clause about the previous message (#642): only when the user's own request from that turn was set aside (not
+ * when only its tool results or reply were). When that turn's own work filled the window, sending it again would fill
+ * it again, so it says to ask for less instead.
+ */
+export function piPreviousMessageClause(setAside: { lastRequestSetAside?: boolean; ownTurnOnly?: boolean }): string {
+  if (!setAside.lastRequestSetAside) return "";
+  return setAside.ownTurnOnly
+    ? " Your previous message was one of them: it needed more room than the model has, so it wasn't answered. Ask for less at a time."
+    : " Your previous message was one of them, so it wasn't answered. Send it again if you still need an answer.";
+}
+
+export function piSetAsideSentence(setAside: { turns: number; partialTurn?: boolean; partialTurns?: number; earliest?: boolean; lastRequestSetAside?: boolean; ownTurnOnly?: boolean }): string {
+  const plural = (n: number, one: string, many: string): string => (n === 1 ? one : many);
+  const turns = setAside.turns;
+  let what: string;
+  let total: number;
+  if (setAside.partialTurn) {
+    // Turns set aside in part (the rest of a turn whose start was already left out, or a turn's tool exchanges with its
+    // request kept) count, in part.
+    const partial = Math.max(1, setAside.partialTurns ?? 1);
+    total = turns + partial;
+    const some = partial === 1 ? "one of them" : `${partial.toLocaleString("en-US")} of them`;
+    what = turns === 0
+      ? (partial === 1 ? "part of 1 turn of this conversation" : `parts of ${partial.toLocaleString("en-US")} turns of this conversation`)
+      : `${total.toLocaleString("en-US")} turns of this conversation, ${some} in part`;
+  } else {
+    total = turns;
+    const n = turns.toLocaleString("en-US");
+    what = setAside.earliest ? `the ${n} earliest ${plural(turns, "turn", "turns")} of this conversation` : `${n} ${plural(turns, "turn", "turns")} of this conversation`;
+  }
+  const saved = total === 1 ? "It is still saved in the conversation." : "They are still saved in the conversation.";
+  const last = piPreviousMessageClause(setAside);
+  return `To make room, the model no longer sees ${what}. ${saved}${last}`;
+}
+
+/** The gateway's line for its compaction after a window-full note (#642): counts, ids and lengths only. */
+export function piWindowFullCompactionLogLine(outcome: ReturnType<typeof windowFullCompaction>): string {
+  if ("skipped" in outcome) {
+    const why = outcome.skipped === "already_compacted"
+      ? "it already compacted after the last note and no turn came since"
+      : outcome.skipped === "overhead_over_window"
+        ? `the instructions and tools alone are about ${outcome.overheadTokens} tokens, over the window`
+        : "every turn already fits";
+    return `[mindstone] [compaction] window_full: no compaction after the note: ${why}`;
+  }
+  const record = outcome.compaction.details.mindstone;
+  const full = record.windowFull!;
+  return `[mindstone] [compaction] window_full: the gateway compacted after the note with no model call: it set aside ${full.turns} whole ${full.turns === 1 ? "turn" : "turns"}${full.partialTurn ? " and part of another" : ""} (${record.leftOut?.messages ?? 0} ${record.leftOut?.messages === 1 ? "message" : "messages"}), ${outcome.compaction.firstKeptEntryId === null ? "kept nothing (not even the newest turn fit)" : `kept the newest whole turns from ${outcome.compaction.firstKeptEntryId}`} within about ${full.room} tokens of the ${full.window}-token window, ${full.floor ? `sized as at least the window (no count for this request), about ${full.promptTokens} prompt tokens` : `sized from the provider's count of about ${full.promptTokens} prompt tokens`}`;
+}
+
+/**
+ * The gateway's line when the turn's own request is over the window by itself and the summary failed (#642): nothing
+ * was compacted, and the request is left out of what later turns send.
+ */
+export function piRequestTooLargeLogLine(size: { tokens: number; window: number }, reason = "overflow"): string {
+  return `[mindstone] [compaction] ${reason}: the turn's request alone is about ${size.tokens} tokens with the system prompt, over the model's window of ${size.window}; the summary failed, so nothing was compacted (the history stays as it was), the request is left out of what later turns send, and the turn is answered with a note to shorten it or choose a model with a larger window`;
+}
+
+/** The request-too-large record a compaction_end event carries, if any. */
+export function piRequestTooLargeOf(event: PiAgentEvent): { tokens: number; window: number } | undefined {
+  if (event.type !== "compaction_end" || event.aborted === true) return undefined;
+  return compactionRecordOf(event.result)?.requestTooLarge;
+}
+
+function logPiCompaction(event: PiAgentEvent, failure?: string): void {
+  for (const line of piCompactionLogLines(event, failure)) {
+    if (line.includes(": the summary was asked to condense") || line.includes(": the condensed summary's history didn't shrink")) console.info(line);
+    else console.warn(line);
+  }
 }
 
 async function loadPiSessionModules(projectRoot: string): Promise<PiSessionModules> {
   // Provider key sources (GHSA-95v5-rhf2-g45c): the policy is in place before any Pi runtime exists.
   await installProviderKeySourcePolicy(projectRoot);
-  const [sdk, runtime, resourceLoader, registry, sessionManager, settingsManager, tools] = await Promise.all([
+  const [sdk, runtime, resourceLoader, registry, sessionManager, settingsManager, tools, compaction] = await Promise.all([
     importFromProject<{ createAgentSession: PiSessionModules["createAgentSession"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/sdk.js"),
     importFromProject<{ ModelRuntime: PiSessionModules["ModelRuntime"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/model-runtime.js"),
     importFromProject<{ DefaultResourceLoader: PiSessionModules["DefaultResourceLoader"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/resource-loader.js"),
@@ -430,6 +998,7 @@ async function loadPiSessionModules(projectRoot: string): Promise<PiSessionModul
     importFromProject<{ SessionManager: PiSessionModules["SessionManager"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/session-manager.js"),
     importFromProject<{ SettingsManager: PiSessionModules["SettingsManager"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/settings-manager.js"),
     importFromProject<PiToolFactories>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/tools/index.js"),
+    importFromProject<{ compact: PiCompactFunction }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/compaction/index.js"),
   ]);
   return {
     createAgentSession: sdk.createAgentSession,
@@ -444,7 +1013,24 @@ async function loadPiSessionModules(projectRoot: string): Promise<PiSessionModul
       createWriteToolDefinition: tools.createWriteToolDefinition,
       createEditToolDefinition: tools.createEditToolDefinition,
     },
+    compact: compaction.compact,
+    isContextOverflow: await loadPiContextOverflowCheck(projectRoot),
   };
+}
+
+/**
+ * Pi's overflow classifier (#642), loaded with the other Pi modules. When it is missing, window-full turns are
+ * recognised by their length stop only (piWindowFullTurn), and the gateway logs that once.
+ */
+async function loadPiContextOverflowCheck(projectRoot: string): Promise<PiContextOverflowCheck | undefined> {
+  try {
+    const overflow = await importFromProject<{ isContextOverflow?: unknown }>(projectRoot, "vendor/pi/packages/ai/dist/utils/overflow.js");
+    if (typeof overflow.isContextOverflow === "function") return overflow.isContextOverflow as PiContextOverflowCheck;
+  } catch {
+    // Reported below.
+  }
+  console.warn("[mindstone] [compaction] Pi's overflow classifier could not be loaded: a window-full turn is recognised by its length stop only");
+  return undefined;
 }
 
 function splitProviderModel(modelId: string | undefined): { provider?: string; modelId?: string } {
@@ -1112,6 +1698,9 @@ export function keepStoppedPiSessionReply(sessionManager: unknown, text: string)
  */
 export const PI_SESSION_ALL_TEXT_METADATA_KEY = "__mindstoneAllAssistantText";
 
+/** The gateway's own words before every failed model call's detail. */
+export const PI_SESSION_MODEL_CALL_FAILED_PREFIX = "the model call failed: ";
+
 /**
  * A turn whose model never answered: its last model call ended in an error and
  * nothing was written. `message` carries the provider's own words, as given:
@@ -1119,7 +1708,7 @@ export const PI_SESSION_ALL_TEXT_METADATA_KEY = "__mindstoneAllAssistantText";
  */
 export class PiSessionModelCallFailedError extends Error {
   constructor(detail: string) {
-    super(`the model call failed: ${detail}`);
+    super(`${PI_SESSION_MODEL_CALL_FAILED_PREFIX}${detail}`);
     this.name = "PiSessionModelCallFailedError";
   }
 }
@@ -1184,7 +1773,8 @@ export function piSessionFinalModelError(capture: Pick<PiSessionEventCapture, "e
     if (event.stopReason !== "error") return undefined;
     // Cut generously here: the caller masks credentials and then cuts to what it shows, in that order,
     // so a credential is never cut in half before it is masked.
-    return typeof event.errorMessage === "string" && event.errorMessage.trim() ? event.errorMessage.trim().slice(0, 4_000) : "no detail was given";
+    // A key command that failed is said without its text (Pi's words end with the command).
+    return typeof event.errorMessage === "string" && event.errorMessage.trim() ? withoutKeyCommandText(event.errorMessage.trim()).slice(0, 4_000) : "no detail was given";
   }
   return undefined;
 }
@@ -1226,8 +1816,16 @@ export function piSessionFinalText(
   return lastAssistantText(sessionMessages);
 }
 
+/**
+ * The newest assistant message's text, from this turn only (#642): the messages after the newest user message. Pi
+ * leaves a refused attempt out of what the session holds (agent-session.ts, _omitRecoveryAttempt), so an earlier
+ * turn's answer is never this turn's.
+ */
 function lastAssistantText(messages: PiAgentMessage[] | undefined): string {
-  const assistant = [...(messages ?? [])].reverse().find((message) => message.role === "assistant");
+  const list = messages ?? [];
+  let start = 0;
+  for (let index = list.length - 1; index >= 0; index -= 1) if (list[index]?.role === "user") { start = index + 1; break; }
+  const assistant = list.slice(start).reverse().find((message) => message.role === "assistant");
   return assistantPartText(textFromContent(assistant?.content));
 }
 
@@ -1496,7 +2094,9 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       const refusal = providerKeySourceRefusal(this.#agentDir, explicit.provider, explicit.id);
       if (refusal) throw new PiSessionModelCallFailedError(refusal);
       const configured = registry.hasConfiguredAuth ? registry.hasConfiguredAuth(explicit) : registry.getAvailable().some((model) => model.provider === explicit.provider && model.id === explicit.id);
-      if (!configured) throw new Error(`Pi model is known but not available in isolated runtime auth: ${explicit.provider}/${explicit.id}`);
+      // A provider with no usable key is said to the owner, naming the provider and the variable to set, before anything is sent.
+      const missingKey = providerMissingKeyMessage(this.#agentDir, explicit.provider, explicit.id, configured);
+      if (missingKey) throw new PiSessionModelCallFailedError(missingKey);
       return explicit;
     }
     // A requested id Pi doesn't know falls back to the configured default
@@ -1507,7 +2107,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
     }
     // Provider key sources (GHSA-95v5-rhf2-g45c): never a refused provider's model.
     const refused = refusedKeySourceProviders(this.#agentDir);
-    const available = registry.getAvailable().filter((model) => !refused.has(model.provider));
+    // Nor one whose stored key Pi would send blank.
+    const available = registry.getAvailable().filter((model) => !refused.has(model.provider) && !providerMissingKeyMessage(this.#agentDir, model.provider, model.id, true));
     if (available.length > 0) {
       console.warn(`[mindstone] no configured Pi model resolved; using the first available one, ${available[0].provider}/${available[0].id}`);
       return available[0];
@@ -1562,7 +2163,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       await resourceLoader.reload();
       // After the reload: the resource loader's reload() rebuilds Pi's settings from disk, which drops
       // overrides applied before it, so routing.pi.compaction never took effect (#507).
-      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });
+      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions, model });
       const { session } = await modules.createAgentSession({
         cwd: this.#cwd,
         agentDir: this.#agentDir,
@@ -1577,12 +2178,21 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       });
       // The summary request carries the session's history, so its media tokens are neutralized too (#549).
       guardPiSessionProviderPayloads(session);
+      boundPiKeepRecentByOverhead({ settingsManager: settingsManager as PiSettingsManagerLike, model, overheadTokens: sumOverhead(piSessionRequestOverhead(session)) });
       try {
         assertNoUnexpectedPiBuiltinTools(session as { getAllTools?(): PiToolInfoLike[] }, this.#sandbox ? [] : this.#builtinTools);
       } catch (error) {
         session.dispose();
         throw error;
       }
+      let compactionFailure: string | undefined;
+      // The gateway's own compact runs between turns: no turn is in progress.
+      const unbindCompaction = bindMindStoneCompactionRuntime(session.sessionId, piSessionCompactionRuntime({ session, compact: modules.compact, settingsManager, sessionManager, turnStarted: () => false, onFailure: (message) => { compactionFailure = message; } }));
+      const unsubscribe = session.subscribe?.((event) => {
+        if (event.type !== "compaction_end") return;
+        logPiCompaction(event, compactionFailure);
+        compactionFailure = undefined;
+      });
       const abortSession = (): void => {
         void session.abort?.().catch(() => undefined);
       };
@@ -1623,6 +2233,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         });
       } finally {
         input.signal?.removeEventListener("abort", abortSession);
+        unsubscribe?.();
+        unbindCompaction();
         session.dispose();
       }
     }, { signal: input.signal });
@@ -1660,7 +2272,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       await resourceLoader.reload();
       // After the reload: the resource loader's reload() rebuilds Pi's settings from disk, which drops
       // overrides applied before it, so routing.pi.compaction never took effect (#507).
-      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });
+      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions, model });
       // Sandbox mode: this turn's tools, in the conversation's folder in the sandbox. A token or URL
       // that is wrong refuses the turn here; nothing runs on the gateway instead.
       const sandboxTools: PiToolDefinition[] | undefined = this.#sandbox
@@ -1683,7 +2295,20 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         ...(sandboxTools || turnTools.length > 0 ? { customTools: [...(sandboxTools ?? []), ...turnTools] } : {}),
         sessionStartEvent: { type: "session_start", reason: "startup" },
       });
-      guardPiSessionProviderPayloads(session);
+      // The output limit each turn request sent, kept as each assistant message ends (#755).
+      const sentLimits = guardPiSessionProviderPayloads(session);
+      // The request's overhead is known now: Pi's keep-recent room is bounded with it too (#642).
+      const requestOverhead = piSessionRequestOverhead(session);
+      boundPiKeepRecentByOverhead({ settingsManager: settingsManager as PiSettingsManagerLike, model, overheadTokens: sumOverhead(requestOverhead) });
+      // A gateway compaction since the last user turn (after the last turn's window-full note, or its fallback, or by
+      // Pi's check before this prompt) left messages out: this turn says what they set aside, once (#642).
+      const branchNow = (): MindStonePiBranchEntry[] => {
+        try {
+          return (sessionManager as { getBranch?(): MindStonePiBranchEntry[] }).getBranch?.() ?? [];
+        } catch {
+          return [];
+        }
+      };
       try {
         if (sandboxTools) assertSandboxTools(session as Parameters<typeof assertSandboxTools>[0], [...sandboxTools, ...turnTools], PI_BUILTIN_TOOL_NAMES);
         else assertNoUnexpectedPiBuiltinTools(session as { getAllTools?(): PiToolInfoLike[] }, this.#builtinTools);
@@ -1693,6 +2318,14 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       }
 
       const { capture, record } = createPiSessionEventCapture();
+      // The gateway's compaction handler (#642) runs with this session's stream, auth and settings; a failed summary's
+      // message reaches only the log line below. A request the handler found over the window is answered with a note.
+      let compactionFailure: string | undefined;
+      let requestTooLarge: { tokens: number; window: number } | undefined;
+      let runStarted = false;
+      // The last model call's message: a call that stopped at the window with nothing written is answered with a note.
+      let lastAssistant: { usage?: { input?: unknown; output?: unknown; cacheRead?: unknown }; content?: unknown } | undefined;
+      const unbindCompaction = bindMindStoneCompactionRuntime(session.sessionId, piSessionCompactionRuntime({ session, compact: modules.compact, settingsManager, sessionManager, turnStarted: () => runStarted, onFailure: (message) => { compactionFailure = message; }, onRequestTooLarge: (size, reason) => { requestTooLarge = size; console.warn(piRequestTooLargeLogLine(size, reason)); } }));
       // Set when the turn's message is handed to the session. Pi then adds it to the session file, unless an
       // extension takes the text first (a command, an input handler): then nothing is added and the model is not asked.
       let modelAsked = false;
@@ -1705,6 +2338,16 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       let quotaRetryCancelled = false;
       const unsubscribe = session.subscribe?.((event) => {
         const summary = record(event);
+        if (event.type === "agent_start") runStarted = true;
+        if (event.type === "message_end" && event.message?.role === "assistant") {
+          lastAssistant = event.message as { usage?: { input?: unknown; output?: unknown; cacheRead?: unknown }; content?: unknown };
+          sentLimits.messageEnded();
+        }
+        if (event.type === "compaction_end") {
+          logPiCompaction(event, compactionFailure);
+          compactionFailure = undefined;
+          requestTooLarge = piRequestTooLargeOf(event) ?? requestTooLarge;
+        }
         // A provider quota refusal is never retried (#582): the account is out of quota, so every retry is refused the
         // same way, and the sender waits for nothing. Pi retries a failed model call by itself, and 429 is one of the
         // statuses it retries, so the wait before its next attempt is cancelled here.
@@ -1747,6 +2390,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
           describe: visionModelDescriber({ runtime: runtime as never, registry, visionModel: imagesRequest?.visionModel, signal: request.signal, refusal: (provider) => providerKeySourceRefusal(this.#agentDir, provider), ...(imagesRequest?.visionModel ? { processImage: await loadPiImageProcessor(this.#projectRoot) } : {}) }),
         });
         throwIfAborted(request.signal);
+        // What the session holds before this turn: a compaction Pi's check before the prompt writes comes after it.
+        const branchBefore = branchNow().length;
         modelAsked = true;
         // The text is what a person wrote in a chat client or a channel, never a command for the
         // runtime: a leading "/" must not run an extension's command, nor be replaced by a prompt
@@ -1759,9 +2404,69 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         // `_omitRecoveryAttempt`), so the
         // session's last assistant message is the PREVIOUS turn's reply, and reading it would answer this turn with
         // that one again. A turn that wrote nothing then fails on the refusal it had, as the first turn does.
-        const text = allText ?? piSessionFinalText(capture, quotaRetryCancelled ? undefined : (session.messages ?? session.state?.messages), {
+        const modelText = allText ?? piSessionFinalText(capture, quotaRetryCancelled ? undefined : (session.messages ?? session.state?.messages), {
           finalOnly: request.metadata?.[PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY] === true,
         });
+        // The turn's own request, kept whole, is over the model's window (#642): its last call ended without an answer,
+        // so the reply says so, how big the request is and what to do, instead of a cut-off reply or none.
+        const finalStop = capture.finalAssistantCall?.stopReason;
+        // No turn ends silent (#642): one rule (piWindowFullTurn) says whether the turn ended because the model's window
+        // was full, whatever form the provider gave it; the note, the gateway's compaction after it and the log use it.
+        const count = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
+        const window = count((model as { contextWindow?: unknown }).contextWindow);
+        const promptCount = count(lastAssistant?.usage?.input) + count(lastAssistant?.usage?.cacheRead);
+        // The last call's reply budget (#755): the limit its request sent, against the session model's maxTokens (what
+        // the session was created with above, and what Pi cuts down to fit the window).
+        const windowFull = piWindowFullTurn(lastAssistant, window, modules.isContextOverflow, { sent: sentLimits.inForce(), asked: count(windowSessionModel(model, this.#contextManagement).maxTokens) });
+        const manager = sessionManager as { getBranch?(): MindStonePiBranchEntry[]; appendCompaction?(summary: string, firstKeptEntryId: string | null, tokensBefore: number, details: unknown, fromHook: boolean): string };
+        const windowFullOutcome = (): ReturnType<typeof windowFullCompaction> | undefined => {
+          try {
+            return windowFullCompaction({ branch: manager.getBranch?.() ?? [], window, promptTokens: promptCount, overhead: requestOverhead });
+          } catch {
+            return undefined;
+          }
+        };
+        // Every gateway compaction since the previous turn's request, up to this turn's, said together in one sentence:
+        // those written at the end of the previous turn and those Pi's check before the prompt wrote (no later turn would
+        // read them) (#642).
+        const setAside = turnSetAside(branchNow(), branchBefore);
+        let text = modelText;
+        if (requestTooLarge && finalStop !== "stop" && finalStop !== "toolUse") {
+          // The message alone is over the window: it keeps its own note, and nothing is compacted (nothing loops). When
+          // the instructions and tools alone leave no room, that is the note instead.
+          const outcome = windowFullOutcome();
+          if (outcome && "skipped" in outcome && outcome.skipped === "overhead_over_window") {
+            text = piWindowFullReply("overhead", { tokens: requestTooLarge.tokens, window, overheadTokens: outcome.overheadTokens, reserve: outcome.reserveTokens });
+            console.warn(piMuteTurnLogLine({ tokens: requestTooLarge.tokens, window }, "overhead"));
+            console.warn(piWindowFullCompactionLogLine(outcome));
+          } else {
+            text = piRequestTooLargeReply(requestTooLarge);
+          }
+        } else if (windowFull) {
+          // The gateway compacts once after this note, with no model call, so the next turn has room (windowFullCompaction).
+          const outcome = windowFullOutcome();
+          const estimated = outcome ? ("skipped" in outcome ? outcome.promptTokens : outcome.compaction.tokensBefore) : 0;
+          // No count for this request: what is said is a floor, at least the window (never 0, even unread).
+          const floor = promptCount === 0;
+          const size = { tokens: floor ? Math.max(estimated, window) : promptCount, window, floor, overheadTokens: outcome && "skipped" in outcome ? outcome.overheadTokens : undefined, reserve: outcome && "skipped" in outcome ? outcome.reserveTokens : undefined, requestSetAside: outcome && "compaction" in outcome ? outcome.compaction.details.mindstone.windowFull?.lastRequestSetAside === true : true };
+          let note: PiWindowFullNote = outcome && "skipped" in outcome && outcome.skipped === "overhead_over_window" ? "overhead" : "no_room";
+          if (outcome && "compaction" in outcome) {
+            try {
+              // Appended as Pi's own compactions are (one new line; nothing earlier in the file is rewritten).
+              const { summary, firstKeptEntryId, tokensBefore, details } = outcome.compaction;
+              manager.appendCompaction?.(summary, firstKeptEntryId, tokensBefore, details, true);
+              note = details.mindstone.windowFull?.ownTurnOnly ? "own_turn" : "made_room";
+            } catch {
+              note = "no_room";
+            }
+          }
+          text = piWindowFullReply(note, size);
+          console.warn(piMuteTurnLogLine(size, note, windowFull));
+          if (outcome && "compaction" in outcome && note !== "no_room") console.warn(piWindowFullCompactionLogLine(outcome));
+          else if (outcome && "compaction" in outcome) console.warn("[mindstone] [compaction] window_full: the gateway's compaction after the note could not be written");
+          else if (outcome) console.warn(piWindowFullCompactionLogLine(outcome));
+        }
+        if (setAside !== undefined && text.trim()) text = `${piSetAsideSentence(setAside)}\n\n${text}`;
         // Data classification stopped the last call (a payload, a fallback, a compaction): the turn ends
         // as refused, whatever text earlier rounds wrote, so the gateway says why and records it (#324 PR 3).
         const stoppedByClassification = piSessionFinalModelError(capture);
@@ -1807,6 +2512,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       } finally {
         request.signal?.removeEventListener("abort", abortSession);
         unsubscribe?.();
+        unbindCompaction();
         session.dispose();
         // A stopped turn whose caller had shown some of the reply: that text stays, as the model's
         // message, and the turn stands as answered with it.

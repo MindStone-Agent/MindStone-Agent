@@ -850,9 +850,9 @@ async function setupOllamaCloudProvider(params: CustomProviderSetupParams): Prom
     const keyEnvProblem = (name: string) => (OLLAMA_CLOUD_KEY_ENV_NAMES.includes(name) ? undefined : `${providerKeyRule(preset.providerId)}`);
     const envVar = trimOrUndefined(await prompter.text({
       message: "API key environment variable",
-      initialValue: "OLLAMA_API_KEY",
+      initialValue: "MINDSTONE_OLLAMA_CLOUD_API_KEY",
       validate: (value) => (value.trim() ? keyEnvProblem(value.trim()) : undefined),
-    })) ?? "OLLAMA_API_KEY";
+    })) ?? "MINDSTONE_OLLAMA_CLOUD_API_KEY";
     const envProblem = keyEnvProblem(envVar);
     if (envProblem) {
       await prompter.note(`${envProblem}. Rerun this setup and choose one of those variables, or paste the key.`, "Variable not used");

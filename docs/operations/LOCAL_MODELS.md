@@ -87,8 +87,10 @@ Ollama Cloud (`ollama-cloud`) has the same kind of rule, and is reported the sam
 
 > register it again: in the Console's model setup choose Ollama Cloud and paste the key, or run mindstone config --section routing on the gateway host, or call POST /admin/providers/<preset> with "env" naming <VARIABLE> (set in the gateway's environment, then restart the gateway, which reads it only at start). Renaming the variable alone isn't enough: models.json keeps the old name until the provider is registered again
 
-Any other variable or a command is not used, with or without the flag. `OLLAMA_API_KEY` is Ollama Cloud's (and
-the embedder's, for `ollama:` embeddings); it is not taken for the local `ollama` provider.
+Any other variable or a command is not used, with or without the flag. `OLLAMA_API_KEY` is one of Ollama Cloud's
+two variables. It is not taken for the local `ollama` provider, and memory's `ollama:` embedder doesn't read it:
+the embedder's key, for an Ollama that needs one, is `EMBEDDER_API_KEY`, sent only to an address the gateway's
+host set (a variable, or the default), never to a saved provider address.
 
 ### Stored secrets: owner and address
 
@@ -235,6 +237,16 @@ The owner records file (`<dataDir>/admin/secret-owners.json`) is never overwritt
 the wrong shape: storing or deleting a secret is refused with `409`, the file is kept as it is (with a `.bak`
 copy), and the doctor fails `secrets.ownership` until it is fixed.
 
+A provider can be registered with its variable before the variable is set: registration answers `200`, and
+the gateway log warns, naming the provider and the variable (never a value), that its turns fail until the
+variable is set and the gateway restarts. Until then, a turn on it sends nothing to the provider, in `pi` and
+`pi-session` routing alike, and the owner is told which provider and variable it is:
+`provider "local-openai" has no API key because MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY is unset or empty in the
+gateway's environment. Set it and restart the gateway`. A value of only whitespace counts as unset, as Pi reads
+it, and so does a stored key's `$NAME` whose variable holds only whitespace. Set the variable where the
+gateway's own process sees it (`.runtime/env.local`, or the container's environment for the gateway process)
+and restart the gateway.
+
 ## Local model setup (Ollama / LM Studio / OpenAI-compatible)
 
 During onboarding choose **"Use a local model (Ollama / LM Studio / OpenAI-compatible)"**,
@@ -268,8 +280,8 @@ config-wizard provider list. You need an ollama.com account and an API key from
 
 The wizard:
 
-1. stores the key as either an env-var reference (`$OLLAMA_API_KEY`, the default, or
-   `$MINDSTONE_OLLAMA_CLOUD_API_KEY`; no other variable is taken, see
+1. stores the key as either an env-var reference (`$MINDSTONE_OLLAMA_CLOUD_API_KEY`, the default, or
+   `$OLLAMA_API_KEY`; no other variable is taken, see
    [Local provider keys](#local-provider-keys)) or a literal value in the isolated `models.json` (0600), escaped so Pi uses it as typed;
 2. probes `https://ollama.com/v1/models` (this endpoint lists models even without a key;
    chat calls require one);
@@ -350,20 +362,20 @@ Note on model ids: both `deepseek-v4-pro` and `deepseek-v4-pro:cloud` resolve at
 To reproduce:
 
 ```bash
-export OLLAMA_API_KEY=...   # from https://ollama.com/settings/keys
+export MINDSTONE_OLLAMA_CLOUD_API_KEY=...   # from https://ollama.com/settings/keys
 mindstone config --section routing   # choose Ollama Cloud, pick a model
 mindstone chat --once "hello from MindStone via Ollama Cloud"
 ```
 
 Expected: a real model answer, an assistant entry in the canonical transcript
 (`mindstone status` shows the transcript path), and `mindstone doctor` reporting the
-`ollama-cloud` custom provider with `auth: env: OLLAMA_API_KEY`.
+`ollama-cloud` custom provider with `auth: env: MINDSTONE_OLLAMA_CLOUD_API_KEY`.
 
 ## Status and doctor visibility
 
 - `mindstone doctor` reports each custom provider in the isolated `models.json` with
   base URL, model count, and a sanitized auth summary (`models.json key (stored)`,
-  `env: OLLAMA_API_KEY`, `command (refused as a key source unless the host allows it)`,
+  `env: MINDSTONE_OLLAMA_CLOUD_API_KEY`, `command (refused as a key source unless the host allows it)`,
   or `none`). Key material is never printed.
 - A malformed `models.json` is reported as a warning and is never overwritten by setup
   flows.
@@ -418,6 +430,8 @@ npm run smoke:onboard-model-setup  # onboarding lanes incl. local lane against a
 npm run smoke:local-route          # fresh runtime -> wizard-equivalent registration -> real chat turn
                                    # through pi-session against a local OpenAI-compatible endpoint
 npm run smoke:provider-key-sources # refused key and header values, the flag, the doctor lines
+npm run smoke:provider-missing-key # a key variable with no value: registered, the turn names the provider
+                                   # and variable and sends nothing; set and restarted, it carries the key
 npm run smoke:local-provider-keys  # a local provider's and Ollama Cloud's key sources, at every layer
 npm run smoke:stored-secret-owner  # a stored secret used only by its owner, at every reader and in the doctor
 npm run smoke:vertex-service-account  # Vertex registered through the admin API, turns and Tests through Pi

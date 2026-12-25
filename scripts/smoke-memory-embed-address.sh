@@ -9,6 +9,16 @@
 #   - A failed embed names the address (shown masked) and the cause: refused, DNS, TLS, a dropped
 #     connection, a timeout in seconds, an HTTP status with the embedder's text, a reply it couldn't use.
 #     Never a bare "fetch failed".
+#   - The key: EMBEDDER_API_KEY, sent only to an address the host set (a variable, or the default). OLLAMA_API_KEY
+#     and MINDSTONE_OLLAMA_CLOUD_API_KEY (Ollama Cloud's) are never read for embeddings, and a redirect to another
+#     origin carries no Authorization. The doctor's memory.embedding.ollamaApiKey warning: when it shows, and when not.
+#   - openai: and openai-compatible: with no key (#753): a Test at OpenAI's own address sends nothing, and a keyless
+#     request answered 401 or 403 keeps the old text and adds which variables the key is read from; a request with a
+#     key, another status and ollama: keep the old text. Rows U1-U18, and C1: the Test and embedTexts send resolve's
+#     key to resolve's address. A fetch spy answers any request off loopback, so nothing reaches the network.
+#   - openai: reads OPENAI_API_KEY only for OpenAI's own address, and its address only from EMBEDDER_BASE_URL
+#     (OPENAI_BASE_URL isn't read as an address: set to another address with no EMBEDDER_BASE_URL, nothing is sent,
+#     indexing included): rows O1-O5. The doctor's memory.embedding.openaiApiKey warning: rows O7-O13.
 # Nothing on port 11434 answers (scripts/guard-ollama-default-port.mjs). MEMORY_EMBED_CORE=<path to a core
 # src/index.ts> runs the checks on another copy of the sources (the mutation check uses it).
 set -euo pipefail
@@ -19,6 +29,7 @@ export MEMORY_EMBED_CORE="${MEMORY_EMBED_CORE:-${ROOT}/packages/mindstone-core/s
 env -u OLLAMA_BASE_URL -u EMBEDDER_BASE_URL -u OLLAMA_EMBEDDER_BASE_URL -u OLLAMA_API_KEY -u EMBEDDER_API_KEY \
   -u EMBEDDER_TIMEOUT_MS -u EMBEDDER_MODEL -u MINDSTONE_EMBEDDING_PROVIDER -u EMBEDDING_PROVIDER -u PI_CODING_AGENT_DIR \
   -u MINDSTONE_AGENT_RUNTIME_DIR -u NODE_USE_ENV_PROXY -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \
+  -u OPENAI_API_KEY -u OPENAI_BASE_URL \
   npx tsx <<'TS'
 import "./scripts/guard-ollama-default-port.mjs";
 import assert from "node:assert/strict";
@@ -268,19 +279,37 @@ await check("the parts of the address that aren't shown are redacted from the em
 await check("an @ in the address's path doesn't hide its host", () => {
   assert.equal(core.displayEmbeddingUrl("http://127.0.0.1:9/v1/@x/embeddings"), "http://127.0.0.1:9/v1/***/embeddings");
 });
-await check("the default address keeps the host's key (nothing set, nothing saved)", () => {
-  const resolved = resolveMemoryEmbeddingProviderConfig(withDir(agentDir()), { OLLAMA_API_KEY: SECRET });
+await check("the default address gets EMBEDDER_API_KEY (nothing set, nothing saved)", () => {
+  const resolved = resolveMemoryEmbeddingProviderConfig(withDir(agentDir()), { EMBEDDER_API_KEY: SECRET, OLLAMA_API_KEY: `${SECRET}-cloud` });
   assert.equal(resolved?.baseUrl, DEFAULT);
   assert.equal(resolved?.apiKey, SECRET);
   assert.notEqual((resolved as { followRedirects?: boolean }).followRedirects, false);
 });
-// A host API key goes only to an address the host set (a variable, or the default); a saved provider address
-// gets none, and a redirect from it isn't followed.
+// EMBEDDER_API_KEY goes only to an address the host set (a variable, or the default); a saved provider address
+// gets none, and a redirect from it isn't followed. OLLAMA_API_KEY (Ollama Cloud's) is never read for embeddings.
 const heard: Array<{ url: string; authorization?: string }> = [];
+// A second origin for the redirect rows: it records what arrives there.
+const landed: Array<{ method: string; url: string; authorization?: string }> = [];
+const landing = await stub((req, res) => {
+  landed.push({ method: String(req.method), url: String(req.url), authorization: req.headers.authorization });
+  embeds(res);
+});
 const keyStub = await stub((req, res) => {
   heard.push({ url: String(req.url), authorization: req.headers.authorization });
   if (req.url === "/moved/v1/embeddings") {
     res.writeHead(307, { location: `http://127.0.0.1:${ok.port}/v1/embeddings` });
+    res.end();
+    return;
+  }
+  const other = /^\/to-other\/(\d{3})\/v1\/embeddings$/.exec(String(req.url));
+  if (other) {
+    res.writeHead(Number(other[1]), { location: `http://127.0.0.1:${landing.port}/v1/embeddings` });
+    res.end();
+    return;
+  }
+  const self = /^\/to-self\/(\d{3})\/v1\/embeddings$/.exec(String(req.url));
+  if (self) {
+    res.writeHead(Number(self[1]), { location: `http://127.0.0.1:${keyStub.port}/v1/embeddings` });
     res.end();
     return;
   }
@@ -293,11 +322,137 @@ await check("a host API key is never sent to a saved provider address", async ()
   assert.equal(heard.length, 1, JSON.stringify(heard));
   assert.equal(heard[0]!.authorization, undefined, `the saved address got an authorization header`);
 });
-await check("a host API key still goes to an address the host set (OLLAMA_BASE_URL), as before", async () => {
+await check("EMBEDDER_API_KEY goes to an address the host set (OLLAMA_BASE_URL), and only it", async () => {
   heard.length = 0;
-  const probe = await probeMemoryEmbeddingProvider(withDir(agentDir()), { OLLAMA_BASE_URL: `http://127.0.0.1:${keyStub.port}/v1`, OLLAMA_API_KEY: SECRET });
+  const probe = await probeMemoryEmbeddingProvider(withDir(agentDir()), { OLLAMA_BASE_URL: `http://127.0.0.1:${keyStub.port}/v1`, EMBEDDER_API_KEY: SECRET, OLLAMA_API_KEY: `${SECRET}-cloud` });
   assert.equal(probe?.error, undefined, `the Test said: ${probe?.error}`);
+  assert.equal(heard.length, 1, JSON.stringify(heard));
   assert.equal(heard[0]?.authorization, `Bearer ${SECRET}`, JSON.stringify(heard));
+});
+/** What each embed request to keyStub carried, through the memory Test and through embedTexts (every other caller). */
+async function bothPaths(env: NodeJS.ProcessEnv): Promise<Array<string | undefined>> {
+  heard.length = 0;
+  const probe = await probeMemoryEmbeddingProvider(withDir(agentDir()), env);
+  assert.equal(probe?.error, undefined, `the Test said: ${probe?.error}`);
+  const provider = core.createMemoryEmbeddingProvider(withDir(agentDir()), env);
+  assert.equal((await provider!.embedTexts(["x"])).length, 1);
+  assert.equal(heard.length, 2, JSON.stringify(heard));
+  return heard.map((entry) => entry.authorization);
+}
+await check("stack shape: OLLAMA_BASE_URL and OLLAMA_API_KEY set: the embed request carries no Authorization (the memory Test and embedTexts)", async () => {
+  const env = { OLLAMA_BASE_URL: `http://127.0.0.1:${keyStub.port}/v1`, OLLAMA_API_KEY: SECRET };
+  assert.equal(resolveMemoryEmbeddingProviderConfig(withDir(agentDir()), env)?.apiKey, undefined, "the resolved config has a key");
+  assert.deepEqual(await bothPaths(env), [undefined, undefined]);
+});
+await check("an explicit embedder address with OLLAMA_API_KEY set: the embed request carries no Authorization (EMBEDDER_BASE_URL, OLLAMA_EMBEDDER_BASE_URL)", async () => {
+  for (const name of ["EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL"]) {
+    const env = { [name]: `http://127.0.0.1:${keyStub.port}/v1`, OLLAMA_API_KEY: SECRET };
+    assert.equal(resolveMemoryEmbeddingProviderConfig(withDir(agentDir()), env)?.apiKey, undefined, `${name}: the resolved config has a key`);
+    assert.deepEqual(await bothPaths(env), [undefined, undefined], name);
+  }
+});
+await check("native shape: nothing set, nothing saved, OLLAMA_API_KEY set: the default address gets no key", async () => {
+  const resolved = resolveMemoryEmbeddingProviderConfig(withDir(agentDir()), { OLLAMA_API_KEY: SECRET });
+  assert.equal(resolved?.baseUrl, DEFAULT);
+  assert.equal(resolved?.apiKey, undefined, "the resolved config has a key");
+  // The request itself, recorded on its way to the port guard (which refuses it: nothing reaches port 11434).
+  const guarded = globalThis.fetch;
+  const sent: Array<{ url: string; authorization?: string }> = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    sent.push({ url: String(input instanceof Request ? input.url : input), authorization: headers.get("authorization") ?? undefined });
+    return guarded(input, init);
+  }) as typeof fetch;
+  try {
+    const provider = core.createMemoryEmbeddingProvider(withDir(agentDir()), { OLLAMA_API_KEY: SECRET });
+    await assert.rejects(provider!.embedTexts(["x"]), /ECONNREFUSED/);
+    const probe = await probeMemoryEmbeddingProvider(withDir(agentDir()), { OLLAMA_API_KEY: SECRET });
+    assert.ok(probe?.error && probe.error.includes("ECONNREFUSED"), `the Test said: ${probe?.error}`);
+  } finally {
+    globalThis.fetch = guarded;
+  }
+  assert.equal(sent.length, 2, JSON.stringify(sent.map((entry) => entry.url)));
+  assert.ok(sent.every((entry) => entry.url.startsWith(`${DEFAULT}/embeddings`) && entry.authorization === undefined), JSON.stringify(sent.map((entry) => [entry.url, entry.authorization !== undefined])));
+});
+await check("EMBEDDER_API_KEY alone still goes to an address the host set", async () => {
+  assert.deepEqual(await bothPaths({ OLLAMA_BASE_URL: `http://127.0.0.1:${keyStub.port}/v1`, EMBEDDER_API_KEY: SECRET }), [`Bearer ${SECRET}`, `Bearer ${SECRET}`]);
+});
+await check("MINDSTONE_OLLAMA_CLOUD_API_KEY is not read for memory embeddings", async () => {
+  assert.deepEqual(await bothPaths({ OLLAMA_BASE_URL: `http://127.0.0.1:${keyStub.port}/v1`, MINDSTONE_OLLAMA_CLOUD_API_KEY: SECRET }), [undefined, undefined]);
+});
+await check("a redirect from an address the host set to another origin carries no Authorization (301, 307, 308)", async () => {
+  for (const status of [301, 307, 308]) {
+    heard.length = 0;
+    landed.length = 0;
+    const probe = await probeMemoryEmbeddingProvider(withDir(agentDir()), { OLLAMA_BASE_URL: `http://127.0.0.1:${keyStub.port}/to-other/${status}/v1`, EMBEDDER_API_KEY: SECRET });
+    assert.equal(probe?.error, undefined, `${status}: the Test said: ${probe?.error}`);
+    assert.equal(heard[0]?.authorization, `Bearer ${SECRET}`, `${status}: the first address didn't get the key`);
+    assert.equal(landed.length, 1, `${status}: the other origin got ${landed.length} requests`);
+    assert.equal(landed[0]!.authorization, undefined, `${status}: the other origin got an authorization header`);
+  }
+});
+await check("control: a redirect within the same origin keeps Authorization", async () => {
+  heard.length = 0;
+  const probe = await probeMemoryEmbeddingProvider(withDir(agentDir()), { OLLAMA_BASE_URL: `http://127.0.0.1:${keyStub.port}/to-self/307/v1`, EMBEDDER_API_KEY: SECRET });
+  assert.equal(probe?.error, undefined, `the Test said: ${probe?.error}`);
+  assert.equal(heard.length, 2, JSON.stringify(heard.map((entry) => entry.url)));
+  assert.equal(heard[1]!.url, "/v1/embeddings");
+  assert.equal(heard[1]!.authorization, `Bearer ${SECRET}`, "the second hop has no authorization header");
+});
+
+// The doctor's warning: OLLAMA_API_KEY set, EMBEDDER_API_KEY unset, and memory on ollama: at an address the host set.
+const DOCTOR_CHECK = "memory.embedding.ollamaApiKey";
+function doctor(env: NodeJS.ProcessEnv, options: { spec?: string; agentDir?: string } = {}) {
+  const runtime = agentDir();
+  const configPath = join(runtime, "config.json");
+  writeFileSync(configPath, JSON.stringify({ memory: { embeddingProvider: options.spec ?? SPEC }, routing: { pi: { agentDir: options.agentDir ?? agentDir() } } }));
+  const report = core.getMindStoneDoctorReport({ env: { MINDSTONE_AGENT_RUNTIME_DIR: runtime, MINDSTONE_AGENT_CONFIG: configPath, ...env }, inContainer: false });
+  return { report, found: report.checks.find((entry: { id: string }) => entry.id === DOCTOR_CHECK) as { severity: string; title: string; detail?: string } | undefined };
+}
+const LAN_HOST_SET = "http://10.0.0.9:11434/v1";
+await check("doctor: OLLAMA_API_KEY set and memory on ollama: at an address the host set: a warning naming EMBEDDER_API_KEY", () => {
+  const { report, found } = doctor({ OLLAMA_BASE_URL: LAN_HOST_SET, OLLAMA_API_KEY: SECRET });
+  assert.ok(found, "no such check");
+  assert.equal(found.severity, "warn");
+  assert.ok(found.detail?.includes("EMBEDDER_API_KEY") && found.detail.includes("MINDSTONE_OLLAMA_CLOUD_API_KEY") && found.detail.includes(LAN_HOST_SET), found.detail);
+  assert.ok(!JSON.stringify(report).includes(SECRET), "the report holds the key's value");
+});
+await check("doctor: no Ollama key warning at a saved provider address", () => {
+  assert.equal(doctor({ OLLAMA_API_KEY: SECRET }, { agentDir: registered([["ollama", LAN]]) }).found, undefined);
+});
+await check("doctor: no Ollama key warning without OLLAMA_API_KEY", () => {
+  assert.equal(doctor({ OLLAMA_BASE_URL: LAN_HOST_SET }).found, undefined, "unset");
+  assert.equal(doctor({ OLLAMA_BASE_URL: LAN_HOST_SET, OLLAMA_API_KEY: "  " }).found, undefined, "blank");
+});
+await check("doctor: no Ollama key warning for openai: memory", () => {
+  assert.equal(doctor({ OLLAMA_BASE_URL: LAN_HOST_SET, OLLAMA_API_KEY: SECRET }, { spec: "openai:text-embedding-3-small" }).found, undefined);
+});
+await check("doctor: the Ollama key warning shows the address masked", () => {
+  const masked = doctor({ OLLAMA_BASE_URL: `http://10.0.0.9:11434/t/${SECRET}x/v1`, OLLAMA_API_KEY: SECRET });
+  assert.ok(masked.found?.detail?.includes("http://10.0.0.9:11434/***/***/v1"), masked.found?.detail);
+  assert.ok(!JSON.stringify(masked.report).includes(SECRET), "the report holds the key or the address's hidden parts");
+  // Nothing set, nothing saved: the default address, which the host set too.
+  const fallback = doctor({ OLLAMA_API_KEY: SECRET });
+  assert.ok(fallback.found?.detail?.includes(DEFAULT), fallback.found?.detail);
+});
+await check("doctor: no Ollama key warning when EMBEDDER_API_KEY is set", () => {
+  assert.equal(doctor({ OLLAMA_BASE_URL: LAN_HOST_SET, OLLAMA_API_KEY: SECRET, EMBEDDER_API_KEY: `${SECRET}-2` }).found, undefined);
+  // A blank EMBEDDER_API_KEY isn't read as a key, so the warning still shows.
+  assert.ok(doctor({ OLLAMA_BASE_URL: LAN_HOST_SET, OLLAMA_API_KEY: SECRET, EMBEDDER_API_KEY: "  " }).found, "a blank EMBEDDER_API_KEY hid the warning");
+});
+await check("doctor: a non-string memory.embeddingProvider still gives a report", () => {
+  for (const value of [false, {}]) {
+    const runtime = agentDir();
+    const configPath = join(runtime, "config.json");
+    writeFileSync(configPath, JSON.stringify({ memory: { embeddingProvider: value }, routing: { pi: { agentDir: agentDir() } } }));
+    let report: { checks?: unknown[] } | undefined;
+    try {
+      report = core.getMindStoneDoctorReport({ env: { MINDSTONE_AGENT_RUNTIME_DIR: runtime, MINDSTONE_AGENT_CONFIG: configPath, OLLAMA_BASE_URL: LAN_HOST_SET, OLLAMA_API_KEY: SECRET }, inContainer: false });
+    } catch (error) {
+      throw new Error(`embeddingProvider ${JSON.stringify(value)}: the doctor threw (${error instanceof Error ? error.message : String(error)})`);
+    }
+    assert.ok(Array.isArray(report?.checks), `embeddingProvider ${JSON.stringify(value)}: no report`);
+  }
 });
 await check("a redirect from a saved provider address isn't followed", async () => {
   heard.length = 0;
@@ -427,7 +582,365 @@ await check("a reply that isn't JSON is said in our own wording, for every calle
   says(await test(`http://127.0.0.1:${notJson.port}/t/${SECRET}/v1`), "the reply isn't JSON");
 });
 
-for (const s of [ok, slow, reset, missing, htmlError, empty, echoKey, keyStub, quotesAddress, echoQuery, echoAbsolute, echoPath, echoForm, objectMessage, notJson]) await s.close();
+// --- memory's OpenAI and OpenAI-compatible embedders with no key (#753): the Test and the doctor name the variables.
+// The texts, written out here (not read from the sources), so a change to them fails these rows.
+const NO_KEY_FIX = "on the Docker stack, in gateway.env in the stack's folder (~/.mindstone-stack by default), then run docker compose up -d gateway there; on a native install, as an export line in env.local in the runtime folder (.runtime by default), then restart the gateway.";
+const BODY_OPENAI = `memory's OpenAI embedder reads its key from EMBEDDER_API_KEY, then OPENAI_API_KEY, and neither has a value in the environment this check ran in (the gateway's, or \`mindstone doctor\`'s). If you set OPENAI_API_KEY for the gateway, it didn't reach the embedder. The gateway removes hosted provider keys when it starts, unless MSA_ALLOW_HOST_PROVIDER_ENV=1. Set EMBEDDER_API_KEY: ${NO_KEY_FIX}`;
+const BODY_COMPAT = `memory's OpenAI-compatible embedder reads its key only from EMBEDDER_API_KEY, which has no value in the environment this check ran in (the gateway's, or \`mindstone doctor\`'s), and never reads OPENAI_API_KEY. If this endpoint needs a key, set EMBEDDER_API_KEY: ${NO_KEY_FIX}`;
+// openai: at an address other than OpenAI's own (every keyless request that is sent goes to one).
+const BODY_OPENAI_ELSEWHERE = `memory's OpenAI embedder reads its key only from EMBEDDER_API_KEY at an address other than OpenAI's own, and reads OPENAI_API_KEY only for OpenAI's own address. EMBEDDER_API_KEY has no value in the environment this check ran in (the gateway's, or \`mindstone doctor\`'s). If this endpoint needs a key, set EMBEDDER_API_KEY: ${NO_KEY_FIX}`;
+// openai: with OPENAI_BASE_URL set to another address and no EMBEDDER_BASE_URL: nothing is sent.
+const BODY_OPENAI_BASE_URL = `memory's OpenAI embedder doesn't read OPENAI_BASE_URL, which is set to an address other than OpenAI's own, so nothing is sent. To embed at that address, set it in EMBEDDER_BASE_URL (and its key, if it needs one, in EMBEDDER_API_KEY): ${NO_KEY_FIX} To embed at OpenAI's own address, remove OPENAI_BASE_URL.`;
+const OPENAI_EMBEDDINGS = "https://api.openai.com/v1/embeddings";
+const refusedText = (url: string, body: string) => `nothing was sent to ${url} (OpenAI's own address) because there is no key: ${body}`;
+const noKeyText = (described: string, body: string) => `${described}. No key was sent: ${body}`;
+const OPENAI_SPEC = "openai:text-embedding-3-small";
+const COMPAT_SPEC = "openai-compatible:e5";
+const openaiTest = (spec: string, env: NodeJS.ProcessEnv) => probeMemoryEmbeddingProvider(withDir(agentDir(), spec), env);
+// The fake keys of these rows: none may appear in any text they produce.
+const FAKE_EMBEDDER_KEY = "sk-753-fake-embedder-key-0123456789";
+const FAKE_OPENAI_KEY = "sk-753-fake-openai-key-0123456789";
+const produced: string[] = [];
+const keep = <T,>(value: T): T => {
+  produced.push(JSON.stringify(value) ?? "");
+  return value;
+};
+// The stubs: needsKey answers 401 without Authorization and embeds with it; always401 answers 401 whatever it gets.
+const keyHeard: Array<{ url: string; authorization?: string }> = [];
+const needsKey = await stub((req, res) => {
+  keyHeard.push({ url: String(req.url), authorization: req.headers.authorization });
+  if (req.headers.authorization === undefined) return json(res, 401, { error: { message: "missing API key" } });
+  embeds(res);
+});
+const always401 = await stub((_req, res) => json(res, 401, { error: { message: "incorrect API key" } }));
+const forbidden = await stub((_req, res) => json(res, 403, { error: { message: "forbidden" } }));
+// A fetch spy: it counts every request and records its address and Authorization; a request to a host that isn't
+// loopback gets a made-up 401 here, so no row reaches the network.
+const spied: Array<{ url: string; authorization?: string }> = [];
+async function withSpy<T>(run: () => Promise<T>): Promise<T> {
+  const guarded = globalThis.fetch;
+  spied.length = 0;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    spied.push({ url, authorization: new Headers(init?.headers).get("authorization") ?? undefined });
+    if (new URL(url).hostname !== "127.0.0.1") return new Response(JSON.stringify({ error: { message: "missing API key" } }), { status: 401, headers: { "content-type": "application/json" } });
+    return guarded(input, init);
+  }) as typeof fetch;
+  try {
+    return await run();
+  } finally {
+    globalThis.fetch = guarded;
+  }
+}
+const needsKeyUrl = () => `http://127.0.0.1:${needsKey.port}/v1`;
+
+let u1Probe: { error?: string } | undefined;
+await check("U1 openai: with no key and no address: nothing is sent to OpenAI's own address, and the Test names the variables", async () => {
+  const probe = keep(await withSpy(() => openaiTest(OPENAI_SPEC, {})));
+  u1Probe = probe;
+  assert.equal(spied.length, 0, `${spied.length} request(s) sent: ${JSON.stringify(spied)}`);
+  assert.equal(probe?.error, refusedText(OPENAI_EMBEDDINGS, BODY_OPENAI));
+  assert.equal((probe as { httpStatus?: number }).httpStatus, undefined);
+});
+await check("U2 openai: OpenAI's own address in other spellings (a trailing slash, case and port 443, a dot segment): nothing is sent", async () => {
+  for (const address of ["https://api.openai.com/v1/", "HTTPS://API.OpenAI.COM:443/v1", "https://api.openai.com/x/../v1"]) {
+    const probe = keep(await withSpy(() => openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: address })));
+    assert.equal(spied.length, 0, `${address}: ${spied.length} request(s) sent`);
+    assert.equal(probe?.error, refusedText(OPENAI_EMBEDDINGS, BODY_OPENAI), address);
+  }
+});
+await check("U3 openai: addresses that only look like OpenAI's (another host, http:, another port) are sent, and a 401 names the variables", async () => {
+  for (const [address, shown] of [
+    ["https://api.openai.com.example.net/v1", "https://api.openai.com.example.net/v1/embeddings"],
+    ["http://api.openai.com/v1", "http://api.openai.com/v1/embeddings"],
+    ["https://api.openai.com:8443/v1", "https://api.openai.com:8443/v1/embeddings"],
+  ]) {
+    const probe = keep(await withSpy(() => openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: address })));
+    assert.equal(spied.length, 1, `${address}: ${spied.length} request(s) sent, not 1`);
+    assert.equal(probe?.error, noKeyText(`${shown} answered HTTP 401 (missing API key)`, BODY_OPENAI_ELSEWHERE), address);
+  }
+});
+await check("U4 openai: with no key at a stub that requires one (Run A): one keyless request, and the Test names the variables", async () => {
+  keyHeard.length = 0;
+  const probe = keep(await openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: needsKeyUrl() }));
+  assert.equal(keyHeard.length, 1, `the stub got ${keyHeard.length} request(s), not 1`);
+  assert.equal(keyHeard[0]!.authorization, undefined);
+  assert.equal(probe?.error, noKeyText(`${needsKeyUrl()}/embeddings answered HTTP 401 (missing API key)`, BODY_OPENAI_ELSEWHERE));
+  assert.equal((probe as { httpStatus?: number }).httpStatus, 401);
+});
+await check("U5 openai: EMBEDDER_API_KEY at the stub that requires a key: the Test passes, and the key is sent", async () => {
+  keyHeard.length = 0;
+  const probe = keep(await openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: needsKeyUrl(), EMBEDDER_API_KEY: FAKE_EMBEDDER_KEY }));
+  assert.equal(probe?.error, undefined, `the Test said: ${probe?.error}`);
+  assert.equal(probe?.dimensions, 3);
+  assert.deepEqual(keyHeard.map((entry) => entry.authorization), [`Bearer ${FAKE_EMBEDDER_KEY}`]);
+});
+await check("U7 openai: a key sent and answered 401: the old text, with nothing added", async () => {
+  const probe = keep(await openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: `http://127.0.0.1:${always401.port}/v1`, EMBEDDER_API_KEY: FAKE_EMBEDDER_KEY }));
+  assert.equal(probe?.error, `http://127.0.0.1:${always401.port}/v1/embeddings answered HTTP 401 (incorrect API key)`);
+});
+await check("U8 openai: no key, answered HTTP 500: the old text, with nothing added", async () => {
+  const probe = keep(await openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: `http://127.0.0.1:${htmlError.port}/v1` }));
+  assert.equal(probe?.error, `http://127.0.0.1:${htmlError.port}/v1/embeddings answered HTTP 500`);
+});
+await check("U9 openai: no key, answered HTTP 403: the Test names the variables", async () => {
+  const probe = keep(await openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: `http://127.0.0.1:${forbidden.port}/v1` }));
+  assert.equal(probe?.error, noKeyText(`http://127.0.0.1:${forbidden.port}/v1/embeddings answered HTTP 403 (forbidden)`, BODY_OPENAI_ELSEWHERE));
+});
+await check("U10 openai-compatible: no key at the stub that requires one: one request, and the Test names EMBEDDER_API_KEY only", async () => {
+  keyHeard.length = 0;
+  const probe = keep(await openaiTest(COMPAT_SPEC, { EMBEDDER_BASE_URL: needsKeyUrl() }));
+  assert.equal(keyHeard.length, 1, `the stub got ${keyHeard.length} request(s), not 1`);
+  assert.equal(probe?.error, noKeyText(`${needsKeyUrl()}/embeddings answered HTTP 401 (missing API key)`, BODY_COMPAT));
+});
+await check("U11 openai-compatible: no key at an endpoint that needs none: the Test passes", async () => {
+  const probe = keep(await openaiTest(COMPAT_SPEC, { EMBEDDER_BASE_URL: `http://127.0.0.1:${ok.port}/v1` }));
+  assert.equal(probe?.error, undefined, `the Test said: ${probe?.error}`);
+  assert.equal(probe?.dimensions, 3);
+});
+await check("U12 openai-compatible: no key at OpenAI's own address: nothing is sent", async () => {
+  const probe = keep(await withSpy(() => openaiTest(COMPAT_SPEC, { EMBEDDER_BASE_URL: "https://api.openai.com/v1" })));
+  assert.equal(spied.length, 0, `${spied.length} request(s) sent`);
+  assert.equal(probe?.error, refusedText(OPENAI_EMBEDDINGS, BODY_COMPAT));
+});
+await check("U13 openai: blank EMBEDDER_API_KEY and OPENAI_API_KEY are no key", async () => {
+  keyHeard.length = 0;
+  const probe = keep(await openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: needsKeyUrl(), EMBEDDER_API_KEY: "   ", OPENAI_API_KEY: " " }));
+  assert.deepEqual(keyHeard.map((entry) => entry.authorization), [undefined]);
+  assert.equal(probe?.error, noKeyText(`${needsKeyUrl()}/embeddings answered HTTP 401 (missing API key)`, BODY_OPENAI_ELSEWHERE));
+});
+await check("U14 indexing is unchanged: embedTexts for openai: with no key still sends a keyless request to OpenAI's address", async () => {
+  await withSpy(async () => {
+    const provider = core.createMemoryEmbeddingProvider(withDir(agentDir(), OPENAI_SPEC), {});
+    await assert.rejects(provider!.embedTexts(["x"]), (error: Error & { status?: number }) => error.status === 401);
+  });
+  assert.deepEqual(spied, [{ url: OPENAI_EMBEDDINGS, authorization: undefined }]);
+});
+await check("U15 ollama: no key at the stub that requires one: the old text, with nothing added", async () => {
+  const probe = keep(await test(needsKeyUrl()));
+  assert.equal(probe?.error, `${needsKeyUrl()}/embeddings answered HTTP 401 (missing API key)`);
+});
+await check("U16 doctor: memory.embedding.live is a warning with the Test's text", () => {
+  const runtime = agentDir();
+  const configPath = join(runtime, "config.json");
+  writeFileSync(configPath, JSON.stringify({ memory: { embeddingProvider: OPENAI_SPEC }, routing: { pi: { agentDir: agentDir() } } }));
+  const report = core.getMindStoneDoctorReport({ env: { MINDSTONE_AGENT_RUNTIME_DIR: runtime, MINDSTONE_AGENT_CONFIG: configPath }, inContainer: false, embeddingProbe: u1Probe });
+  keep(report);
+  const live = report.checks.find((entry: { id: string }) => entry.id === "memory.embedding.live") as { severity: string; detail?: string } | undefined;
+  assert.ok(live, "no memory.embedding.live check");
+  assert.equal(live.severity, "warn");
+  assert.equal(live.detail, refusedText(OPENAI_EMBEDDINGS, BODY_OPENAI));
+});
+const longAnswer = await stub((_req, res) => json(res, 401, { error: { message: `missing API key ${"x".repeat(250)}` } }));
+await check("U18 openai: a keyless 401 whose text is cut: the no-key sentence follows the ellipsis", async () => {
+  const address = `http://127.0.0.1:${longAnswer.port}/${"p/".repeat(30)}v1`;
+  const described = `http://127.0.0.1:${longAnswer.port}${"/***".repeat(30)}/v1/embeddings answered HTTP 401 (${`missing API key ${"x".repeat(250)}`.slice(0, 200)})`;
+  assert.ok(described.length > 300, `the text is ${described.length} characters, so it isn't cut`);
+  const probe = keep(await openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: address }));
+  assert.equal(probe?.error, `${described.slice(0, 300)}… No key was sent: ${BODY_OPENAI_ELSEWHERE}`);
+});
+// --- openai: reads OPENAI_API_KEY only for OpenAI's own address, and its address only from EMBEDDER_BASE_URL.
+const openaiResolve = (env: NodeJS.ProcessEnv) => resolveMemoryEmbeddingProviderConfig(withDir(agentDir(), OPENAI_SPEC), env);
+const openaiEmbed = (env: NodeJS.ProcessEnv, options: { timeoutMs?: number } = {}) => core.createMemoryEmbeddingProvider(withDir(agentDir(), OPENAI_SPEC), env, options)!.embedTexts(["x"]);
+// What the spy recorded, with each address as fetch requests it (the URL parser's form).
+const spiedAsRequested = () => spied.map((entry) => ({ url: new URL(entry.url).href, authorization: entry.authorization }));
+await check("O1 openai: a stub address with OPENAI_API_KEY only: no Authorization, and a 401 names EMBEDDER_API_KEY", async () => {
+  const env = { EMBEDDER_BASE_URL: needsKeyUrl(), OPENAI_API_KEY: FAKE_OPENAI_KEY };
+  assert.equal(openaiResolve(env)?.apiKey, undefined, "the resolved config has a key");
+  keyHeard.length = 0;
+  const probe = keep(await openaiTest(OPENAI_SPEC, env));
+  assert.deepEqual(keyHeard.map((entry) => entry.authorization), [undefined], "the Test sent a key");
+  assert.equal(probe?.error, noKeyText(`${needsKeyUrl()}/embeddings answered HTTP 401 (missing API key)`, BODY_OPENAI_ELSEWHERE));
+  keyHeard.length = 0;
+  await assert.rejects(openaiEmbed(env), (error: Error & { status?: number }) => error.status === 401);
+  assert.deepEqual(keyHeard.map((entry) => entry.authorization), [undefined], "embedTexts sent a key");
+});
+await check("O2 openai: EMBEDDER_API_KEY at a custom address is still sent, with OPENAI_API_KEY also set", async () => {
+  keyHeard.length = 0;
+  const probe = keep(await openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: needsKeyUrl(), EMBEDDER_API_KEY: FAKE_EMBEDDER_KEY, OPENAI_API_KEY: FAKE_OPENAI_KEY }));
+  assert.equal(probe?.error, undefined, `the Test said: ${probe?.error}`);
+  assert.deepEqual(keyHeard.map((entry) => entry.authorization), [`Bearer ${FAKE_EMBEDDER_KEY}`]);
+});
+await check("O3 openai: OpenAI's own address resolves with OPENAI_API_KEY, in each spelling, and EMBEDDER_API_KEY first", async () => {
+  for (const address of [undefined, "https://api.openai.com/v1/", "HTTPS://API.OpenAI.COM:443/v1", "https://api.openai.com/x/../v1"]) {
+    const label = address ?? "no address";
+    const env: NodeJS.ProcessEnv = { ...(address === undefined ? {} : { EMBEDDER_BASE_URL: address }), OPENAI_API_KEY: FAKE_OPENAI_KEY };
+    assert.equal(openaiResolve(env)?.apiKey, FAKE_OPENAI_KEY, `${label}: resolve's key`);
+    // Through the spy, which answers OpenAI's address itself: nothing leaves the machine.
+    await withSpy(() => assert.rejects(openaiEmbed(env), (error: Error & { status?: number }) => error.status === 401));
+    assert.deepEqual(spiedAsRequested(), [{ url: OPENAI_EMBEDDINGS, authorization: `Bearer ${FAKE_OPENAI_KEY}` }], label);
+    assert.equal(openaiResolve({ ...env, EMBEDDER_API_KEY: FAKE_EMBEDDER_KEY })?.apiKey, FAKE_EMBEDDER_KEY, `${label}: both keys set`);
+  }
+});
+let o4Probe: { error?: string } | undefined;
+await check("O4 openai: OPENAI_BASE_URL set to another address with no EMBEDDER_BASE_URL: nothing is sent, and the Test names the fix", async () => {
+  for (const env of [
+    { OPENAI_BASE_URL: needsKeyUrl() },
+    { OPENAI_BASE_URL: needsKeyUrl(), OPENAI_API_KEY: FAKE_OPENAI_KEY },
+    { OPENAI_BASE_URL: "https://api.openai.com.example.net/v1", OPENAI_API_KEY: FAKE_OPENAI_KEY },
+    { OPENAI_BASE_URL: "http://api.openai.com/v1", OPENAI_API_KEY: FAKE_OPENAI_KEY },
+    { OPENAI_BASE_URL: "https://api.openai.com:8443/v1", OPENAI_API_KEY: FAKE_OPENAI_KEY },
+    { OPENAI_BASE_URL: "https://user@api.openai.com/v1", OPENAI_API_KEY: FAKE_OPENAI_KEY },
+    { OPENAI_BASE_URL: "not an address" },
+  ]) {
+    const label = env.OPENAI_BASE_URL;
+    const resolved = openaiResolve(env);
+    assert.equal(resolved?.unavailable, BODY_OPENAI_BASE_URL, `${label}: resolve`);
+    assert.equal(resolved?.apiKey, undefined, `${label}: resolve's key`);
+    keyHeard.length = 0;
+    const probe = keep(await withSpy(() => openaiTest(OPENAI_SPEC, env)));
+    o4Probe = probe;
+    assert.equal(spied.length, 0, `${label}: ${spied.length} request(s) sent`);
+    assert.deepEqual(keyHeard, [], `${label}: the stub got a request`);
+    assert.equal(probe?.error, BODY_OPENAI_BASE_URL, label);
+  }
+});
+await check("O4i openai: indexing with OPENAI_BASE_URL set sends 0 requests anywhere", async () => {
+  const env = { OPENAI_BASE_URL: needsKeyUrl(), OPENAI_API_KEY: FAKE_OPENAI_KEY };
+  keyHeard.length = 0;
+  await withSpy(async () => {
+    // A turn's index update, the re-embeds and recall (the embedder's default timeout), and knowledge-base ingest (its own).
+    for (const options of [{}, { timeoutMs: 120_000 }]) {
+      await assert.rejects(openaiEmbed(env, options), (error: Error & { unavailable?: boolean }) => {
+        keep(error.message);
+        return error.unavailable === true && error.message === BODY_OPENAI_BASE_URL && core.embeddingFailureCause(error) === "unavailable";
+      });
+    }
+  });
+  assert.deepEqual(spied, [], "a request was sent");
+  assert.deepEqual(keyHeard, [], "the stub got a request");
+});
+await check("O4b openai: OPENAI_BASE_URL at OpenAI's own address resolves as no address does, with OPENAI_API_KEY", async () => {
+  for (const address of ["https://api.openai.com/v1", "HTTPS://API.OpenAI.COM:443/v1/"]) {
+    const env = { OPENAI_BASE_URL: address, OPENAI_API_KEY: FAKE_OPENAI_KEY };
+    const resolved = openaiResolve(env);
+    assert.equal(resolved?.unavailable, undefined, `${address}: refused`);
+    assert.equal(resolved?.baseUrl, "https://api.openai.com/v1", `${address}: the address`);
+    assert.equal(resolved?.apiKey, FAKE_OPENAI_KEY, `${address}: the key`);
+    await withSpy(() => assert.rejects(openaiEmbed(env), (error: Error & { status?: number }) => error.status === 401));
+    assert.deepEqual(spiedAsRequested(), [{ url: OPENAI_EMBEDDINGS, authorization: `Bearer ${FAKE_OPENAI_KEY}` }], address);
+  }
+});
+await check("O4c openai: EMBEDDER_BASE_URL set wins, and OPENAI_BASE_URL at another address is not read", async () => {
+  keyHeard.length = 0;
+  const probe = keep(await openaiTest(OPENAI_SPEC, { EMBEDDER_BASE_URL: needsKeyUrl(), EMBEDDER_API_KEY: FAKE_EMBEDDER_KEY, OPENAI_BASE_URL: `http://127.0.0.1:${closedPort}/v1` }));
+  assert.equal(probe?.error, undefined, `the Test said: ${probe?.error}`);
+  assert.deepEqual(keyHeard.map((entry) => entry.authorization), [`Bearer ${FAKE_EMBEDDER_KEY}`]);
+});
+await check("O5 openai: addresses that only look like OpenAI's don't get OPENAI_API_KEY", async () => {
+  for (const address of [
+    "https://api.openai.com.example.net/v1",
+    "http://api.openai.com/v1",
+    "https://api.openai.com:8443/v1",
+    "https://user@api.openai.com/v1",
+    "https://api.openai.com@127.0.0.1/v1",
+    "https://api.openai.com./v1",
+    "https://api.openai.com/v2",
+    "https://api.openai.com/v1?x=1",
+  ]) {
+    const env = { EMBEDDER_BASE_URL: address, OPENAI_API_KEY: FAKE_OPENAI_KEY };
+    assert.equal(openaiResolve(env)?.apiKey, undefined, `${address}: resolve's key`);
+    await withSpy(() => openaiEmbed(env).catch(() => undefined));
+    assert.ok(spied.length === 1 && spied[0]!.authorization === undefined, `${address}: ${spied.length} request(s), with a key: ${spied.some((entry) => entry.authorization !== undefined)}`);
+  }
+});
+
+// The doctor's warning: memory on openai: at an address other than OpenAI's own with OPENAI_API_KEY set and no
+// EMBEDDER_API_KEY, or with OPENAI_BASE_URL set to another address and no EMBEDDER_BASE_URL.
+const OPENAI_DOCTOR_CHECK = "memory.embedding.openaiApiKey";
+const OPENAI_KEY_TITLE = "Memory's OpenAI embedder doesn't send OPENAI_API_KEY to this address";
+const OPENAI_BASE_URL_TITLE = "Memory's OpenAI embedder doesn't read OPENAI_BASE_URL";
+const openaiKeyDetail = (shown: string) => `memory's OpenAI embedder embeds at ${shown} and OPENAI_API_KEY is set. At an address other than OpenAI's own, the embedder reads its key only from EMBEDDER_API_KEY, which has no value: set EMBEDDER_API_KEY if this endpoint needs a key. OPENAI_API_KEY is sent only to OpenAI's own address.`;
+function openaiDoctor(env: NodeJS.ProcessEnv, spec = OPENAI_SPEC, embeddingProbe?: unknown) {
+  const runtime = agentDir();
+  const configPath = join(runtime, "config.json");
+  writeFileSync(configPath, JSON.stringify({ memory: { embeddingProvider: spec }, routing: { pi: { agentDir: agentDir() } } }));
+  const report = keep(core.getMindStoneDoctorReport({ env: { MINDSTONE_AGENT_RUNTIME_DIR: runtime, MINDSTONE_AGENT_CONFIG: configPath, ...env }, inContainer: false, ...(embeddingProbe ? { embeddingProbe } : {}) }));
+  const find = (id: string) => report.checks.find((entry: { id: string }) => entry.id === id) as { severity: string; title: string; detail?: string } | undefined;
+  return { report, found: find(OPENAI_DOCTOR_CHECK), live: find("memory.embedding.live") };
+}
+const OPENAI_ELSEWHERE = "http://10.0.0.9:8080/v1";
+await check("O7 doctor: openai: at another address with OPENAI_API_KEY set and no EMBEDDER_API_KEY: a warning naming EMBEDDER_API_KEY", () => {
+  const { report, found } = openaiDoctor({ EMBEDDER_BASE_URL: OPENAI_ELSEWHERE, OPENAI_API_KEY: FAKE_OPENAI_KEY });
+  assert.ok(found, "no such check");
+  assert.equal(found.severity, "warn");
+  assert.equal(found.title, OPENAI_KEY_TITLE);
+  assert.equal(found.detail, openaiKeyDetail(OPENAI_ELSEWHERE));
+  assert.ok(!JSON.stringify(report).includes(FAKE_OPENAI_KEY), "the report holds the key's value");
+});
+await check("O8 doctor: no OpenAI key warning at OpenAI's own address", () => {
+  for (const env of [{ OPENAI_API_KEY: FAKE_OPENAI_KEY }, { EMBEDDER_BASE_URL: "HTTPS://API.OpenAI.COM:443/v1", OPENAI_API_KEY: FAKE_OPENAI_KEY }, { OPENAI_BASE_URL: "https://api.openai.com/v1/", OPENAI_API_KEY: FAKE_OPENAI_KEY }]) {
+    assert.equal(openaiDoctor(env).found, undefined, JSON.stringify(Object.keys(env)));
+  }
+});
+await check("O9 doctor: no OpenAI key warning when EMBEDDER_API_KEY is set", () => {
+  assert.equal(openaiDoctor({ EMBEDDER_BASE_URL: OPENAI_ELSEWHERE, OPENAI_API_KEY: FAKE_OPENAI_KEY, EMBEDDER_API_KEY: FAKE_EMBEDDER_KEY }).found, undefined);
+  // A blank EMBEDDER_API_KEY isn't read as a key, so the warning still shows.
+  assert.ok(openaiDoctor({ EMBEDDER_BASE_URL: OPENAI_ELSEWHERE, OPENAI_API_KEY: FAKE_OPENAI_KEY, EMBEDDER_API_KEY: "  " }).found, "a blank EMBEDDER_API_KEY hid the warning");
+});
+await check("O10 doctor: no OpenAI key warning without OPENAI_API_KEY", () => {
+  assert.equal(openaiDoctor({ EMBEDDER_BASE_URL: OPENAI_ELSEWHERE }).found, undefined, "unset");
+  assert.equal(openaiDoctor({ EMBEDDER_BASE_URL: OPENAI_ELSEWHERE, OPENAI_API_KEY: "  " }).found, undefined, "blank");
+});
+await check("O11 doctor: the OpenAI key warning shows the address masked", () => {
+  const { report, found } = openaiDoctor({ EMBEDDER_BASE_URL: `http://10.0.0.9:8080/t/${SECRET}x/v1?token=${SECRET}`, OPENAI_API_KEY: FAKE_OPENAI_KEY });
+  assert.equal(found?.detail, openaiKeyDetail("http://10.0.0.9:8080/***/***/v1"));
+  assert.ok(!JSON.stringify(report).includes(SECRET), "the report holds the address's hidden parts");
+});
+await check("O12 doctor: OPENAI_BASE_URL set to another address: a warning that names the fix, with no value from the address", () => {
+  for (const env of [{ OPENAI_BASE_URL: `http://smokeuser:${SECRET}@10.0.0.9:8080/t/${SECRET}/v1` }, { OPENAI_BASE_URL: OPENAI_ELSEWHERE, OPENAI_API_KEY: FAKE_OPENAI_KEY }]) {
+    const { report, found, live } = openaiDoctor(env, OPENAI_SPEC, o4Probe);
+    assert.ok(found, `${Object.keys(env)}: no such check`);
+    assert.equal(found.severity, "warn");
+    assert.equal(found.title, OPENAI_BASE_URL_TITLE);
+    assert.equal(found.detail, BODY_OPENAI_BASE_URL);
+    // The memory Test's text, as the doctor's live check shows it.
+    assert.equal(live?.severity, "warn");
+    assert.equal(live?.detail, BODY_OPENAI_BASE_URL);
+    assert.ok(!JSON.stringify(report).includes(SECRET) && !JSON.stringify(report).includes("smokeuser") && !JSON.stringify(report).includes("10.0.0.9"), "the report holds a part of OPENAI_BASE_URL");
+  }
+});
+await check("O13 doctor: no OpenAI key warning for ollama: or openai-compatible: memory", () => {
+  for (const spec of [SPEC, COMPAT_SPEC]) {
+    assert.equal(openaiDoctor({ EMBEDDER_BASE_URL: OPENAI_ELSEWHERE, OPENAI_API_KEY: FAKE_OPENAI_KEY }, spec).found, undefined, `${spec}: EMBEDDER_BASE_URL`);
+    assert.equal(openaiDoctor({ OPENAI_BASE_URL: OPENAI_ELSEWHERE }, spec).found, undefined, `${spec}: OPENAI_BASE_URL`);
+  }
+});
+await check("U17 the fake keys appear in no text these rows produce (error, httpMessage, the doctor's report)", () => {
+  assert.ok(produced.length >= 15, `only ${produced.length} results kept`);
+  const shown = produced.filter((text) => text.includes(FAKE_EMBEDDER_KEY) || text.includes(FAKE_OPENAI_KEY));
+  assert.deepEqual(shown, []);
+});
+// Resolve's key and address are what the memory Test and embedTexts send, byte for byte: for each config, the stub's
+// record of each request equals resolve's address and Bearer key.
+const sentHeard: Array<{ url: string; authorization?: string }> = [];
+const recorder = await stub((req, res) => {
+  sentHeard.push({ url: `http://127.0.0.1:${recorder.port}${req.url}`, authorization: req.headers.authorization });
+  embeds(res);
+});
+await check("C1 the memory Test and embedTexts send resolve's key to resolve's address, byte for byte", async () => {
+  const at = (path: string) => `http://127.0.0.1:${recorder.port}${path}`;
+  const cases: Array<[string, NodeJS.ProcessEnv]> = [
+    [OPENAI_SPEC, { EMBEDDER_BASE_URL: at("/v1"), EMBEDDER_API_KEY: ` ${FAKE_EMBEDDER_KEY}+/= ` }],
+    [OPENAI_SPEC, { EMBEDDER_BASE_URL: at("/v1//"), OPENAI_API_KEY: FAKE_OPENAI_KEY }],
+    [OPENAI_SPEC, { EMBEDDER_BASE_URL: at("/v1"), EMBEDDER_API_KEY: FAKE_EMBEDDER_KEY, OPENAI_API_KEY: FAKE_OPENAI_KEY }],
+    [OPENAI_SPEC, { EMBEDDER_BASE_URL: at("/v1/") }],
+    [COMPAT_SPEC, { EMBEDDER_BASE_URL: at("/v1"), EMBEDDER_API_KEY: FAKE_EMBEDDER_KEY, OPENAI_API_KEY: FAKE_OPENAI_KEY }],
+    [COMPAT_SPEC, { EMBEDDER_BASE_URL: at("/v1"), OPENAI_API_KEY: FAKE_OPENAI_KEY }],
+  ];
+  for (const [spec, env] of cases) {
+    const resolved = resolveMemoryEmbeddingProviderConfig(withDir(agentDir(), spec), env)!;
+    const expected = { url: `${resolved.baseUrl}/embeddings`, authorization: resolved.apiKey ? `Bearer ${resolved.apiKey}` : undefined };
+    sentHeard.length = 0;
+    const probe = await probeMemoryEmbeddingProvider(withDir(agentDir(), spec), env);
+    assert.equal(probe?.error, undefined, `${spec} ${JSON.stringify(Object.keys(env))}: the Test said: ${probe?.error}`);
+    const provider = core.createMemoryEmbeddingProvider(withDir(agentDir(), spec), env);
+    await provider!.embedTexts(["x"]);
+    assert.deepEqual(sentHeard, [expected, expected], `${spec} ${JSON.stringify(Object.keys(env))}`);
+  }
+});
+
+for (const s of [ok, slow, reset, missing, htmlError, empty, echoKey, keyStub, landing, quotesAddress, echoQuery, echoAbsolute, echoPath, echoForm, objectMessage, notJson, needsKey, always401, forbidden, recorder, longAnswer]) await s.close();
 for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 if (failures.length) {
   console.log(`Memory embedding address smoke failed: ${failures.length} check(s): ${failures.join("; ")}`);
