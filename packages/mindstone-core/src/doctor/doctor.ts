@@ -116,7 +116,97 @@ export type MindStoneDoctorOptions = {
   holdsGatewayCredential?: (value: string) => boolean;
   /** MCP servers whose stored token holds a gateway credential (the gateway's doctor checks them with its own guards). */
   mcpStoredSecretRefusals?: string[];
+  /**
+   * What the sandbox says about the project folder (#613), from `sandboxProjectDoctorResult`, asked by the caller
+   * (the gateway's doctor and the CLI's). Without it, a project folder set in the environment is reported as not checked.
+   */
+  sandboxProjectResult?: SandboxProjectDoctorResult;
 };
+
+/**
+ * Whether the folder mounted in the sandbox isn't the one the installer approved (#613): RECORDED is
+ * MINDSTONE_PROJECT_ID, "<engine class>:<device>:<inode>". Compared on a native Linux engine only, where a bind mount
+ * shows the host's own numbers; a VM's file sharing shows its own.
+ */
+function projectMoved(recorded: string | undefined, result: { dev?: string; ino?: string }): boolean {
+  const match = /^native-linux:([0-9]+):([0-9]+)$/.exec((recorded ?? "").trim());
+  if (!match || result.dev === undefined || result.ino === undefined) return false;
+  return match[1] !== result.dev || match[2] !== result.ino;
+}
+
+/**
+ * A hook in the project folder's .git/hooks that runs files the agent can edit (#613): MANAGER names what runs them (a
+ * hook manager, npm or make, or "hook"), HOOKS the names in .git/hooks, FILE what they run (the file listing the commands,
+ * a file in the folder, or the hook itself). NOTICE says so in a sentence.
+ */
+export type SandboxHookManager = { manager: string; hooks: string[]; file: string; notice: string };
+
+/**
+ * The sandbox's answer about the project folder (#613): POST /v1/project on its exec server. Container paths only.
+ * hookManagers: the hook managers in .git/hooks ([] for none), null when .git/hooks can't be read, absent from a sandbox
+ * that doesn't report them.
+ */
+export type SandboxProjectDoctorResult =
+  | { ok: true; project: string | null; mounted: boolean; gitReadOnly: boolean; uid?: number; gid?: number; problem?: string; dev?: string; ino?: string; hookManagers?: SandboxHookManager[] | null }
+  | { ok: false; error: string };
+
+/** The sandbox's hookManagers, as this doctor reads them: a list of well-formed entries, or null (also for any other). */
+function readHookManagers(value: unknown): SandboxHookManager[] | null {
+  if (!Array.isArray(value) || value.length > 32) return null;
+  const read: SandboxHookManager[] = [];
+  for (const entry of value) {
+    const { manager, hooks, file, notice } = (entry ?? {}) as Record<string, unknown>;
+    if (typeof manager !== "string" || typeof file !== "string" || typeof notice !== "string" || !Array.isArray(hooks) || !hooks.every((hook) => typeof hook === "string")) return null;
+    read.push({ manager: manager.slice(0, 40), hooks: (hooks as string[]).slice(0, 32).map((hook) => hook.slice(0, 40)), file: file.slice(0, 300), notice: notice.slice(0, 600) });
+  }
+  return read;
+}
+
+/**
+ * Asks the sandbox's exec server about the project folder (#613), without throwing, within timeoutMs. Undefined when
+ * this install has no sandbox (MINDSTONE_SANDBOX_TOKEN_FILE isn't set: a native install). The sandbox is reached only
+ * on the gateway's own network, as the sandbox tools reach it.
+ */
+export async function sandboxProjectDoctorResult(env: NodeJS.ProcessEnv = process.env, options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {}): Promise<SandboxProjectDoctorResult | undefined> {
+  const tokenFile = env.MINDSTONE_SANDBOX_TOKEN_FILE || "";
+  if (!tokenFile) return undefined;
+  let token: string;
+  try {
+    token = readFileSync(tokenFile, "utf8").trim();
+  } catch (error) {
+    return { ok: false, error: `the sandbox's token can't be read (${(error as NodeJS.ErrnoException).code ?? "error"})` };
+  }
+  const base = (env.MINDSTONE_SANDBOX_URL || "http://sandbox:8080").replace(/\/$/, "");
+  try {
+    const { createStackFetch } = await import("../security/stack-address.js");
+    const doFetch = options.fetchImpl ?? createStackFetch({ label: "sandbox", log: () => {} });
+    const response = await doFetch(`${base}/v1/project`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: "{}",
+      redirect: "error",
+      signal: AbortSignal.timeout(options.timeoutMs ?? 3000),
+    });
+    if (response.status === 404) return { ok: false, error: "the sandbox's exec server is older than project folders (no /v1/project)" };
+    if (!response.ok) return { ok: false, error: `the sandbox answered HTTP ${response.status}` };
+    const body = (await response.json()) as Record<string, unknown>;
+    if (body.project !== null && typeof body.project !== "string") return { ok: false, error: "the sandbox's answer isn't one this doctor reads" };
+    return {
+      ok: true,
+      project: body.project as string | null,
+      mounted: body.mounted === true,
+      gitReadOnly: body.gitReadOnly === true,
+      ...(typeof body.uid === "number" ? { uid: body.uid } : {}),
+      ...(typeof body.gid === "number" ? { gid: body.gid } : {}),
+      ...(typeof body.problem === "string" ? { problem: body.problem.slice(0, 300) } : {}),
+      ...(typeof body.dev === "string" && /^[0-9]{1,24}$/.test(body.dev) ? { dev: body.dev } : {}),
+      ...(typeof body.ino === "string" && /^[0-9]{1,24}$/.test(body.ino) ? { ino: body.ino } : {}),
+      ...("hookManagers" in body ? { hookManagers: readHookManagers(body.hookManagers) } : {}),
+    };
+  } catch (error) {
+    return { ok: false, error: `the sandbox can't be reached (${error instanceof Error ? error.message : String(error)})` };
+  }
+}
 
 export type StackAddressDoctorResult = { ok: boolean; address?: string; message?: string; off?: boolean };
 
@@ -894,6 +984,43 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     configuredAgentDir: env.PI_CODING_AGENT_DIR,
     inContainer: options.inContainer ?? existsSync(options.containerMarkerPath ?? "/.dockerenv"),
   });
+  // The project folder (#613), on a stack (the sandbox's token file is set): what the installer set
+  // (MINDSTONE_PROJECT_DIR) against what the sandbox has mounted.
+  if (env.MINDSTONE_SANDBOX_TOKEN_FILE) {
+    const projectDir = (env.MINDSTONE_PROJECT_DIR || "").trim();
+    const result = options.sandboxProjectResult;
+    const manualStart = "Re-run the installer (install-stack.sh, which keeps the folder), or start the stack in its install folder with docker compose -f compose.yml [-f compose.override.yml] -f compose.project.yml [-f compose.project-caseless.yml] up -d (the files that are there, in that order)";
+    if (projectDir) {
+      if (!result) {
+        check(checks, "warn", "sandbox.project", `A project folder is set (${projectDir}), but the sandbox wasn't asked whether it is mounted`, "this doctor run didn't ask the sandbox");
+      } else if (!result.ok) {
+        check(checks, "warn", "sandbox.project", `A project folder is set (${projectDir}), but whether the sandbox has it mounted can't be checked`, result.error);
+      } else if (result.project === null) {
+        check(checks, "fail", "sandbox.project", `A project folder is set (${projectDir}) but the sandbox doesn't have it mounted: the stack was started without the installer's files, and the agent's writes there are refused`, manualStart);
+      } else if (result.problem || !result.mounted || !result.gitReadOnly) {
+        check(checks, "fail", "sandbox.project", `The project folder (${projectDir}) isn't mounted as the installer mounts it: the agent's writes and commands are refused`, result.problem ?? (!result.mounted ? "not mounted" : ".git is writable"));
+      } else if (projectMoved(env.MINDSTONE_PROJECT_ID, result)) {
+        check(checks, "fail", "sandbox.project", `The project folder changed since it was approved: the folder mounted at ${result.project} isn't the one the installer checked (${projectDir})`, "Docker finds the folder again by its path at every start. Re-run the installer (install-stack.sh), which checks the folder at that path again, or remove the approval with --no-project");
+      } else {
+        const ids = result.uid !== undefined && result.gid !== undefined ? `${result.uid}:${result.gid}` : "its owner's ids";
+        check(checks, "pass", "sandbox.project", `Project folder ${projectDir} is mounted read-write at ${result.project}; .git is read-only; the sandbox runs as ${ids}`, result.project);
+        if (config?.sandbox?.enabled !== true) check(checks, "warn", "sandbox.project.tools", "A project folder is mounted, but shell tools don't run in the sandbox (sandbox.enabled is off): the agent can't use it", "An Admin turns on shell tools in the sandbox in the Console (MindStone settings)");
+      }
+    } else if (result?.ok && result.project !== null) {
+      check(checks, "warn", "sandbox.project", "The sandbox has a project folder mounted that the gateway doesn't know about (MINDSTONE_PROJECT_DIR isn't in its environment)", `${result.project}: start the stack with the installer's files and .env (re-run install-stack.sh)`);
+    } else {
+      check(checks, "info", "sandbox.project", "No project folder (install-stack.sh --project <path> sets one)", "the sandbox's working folders are in memory, per conversation");
+    }
+    // Hooks in the folder's .git/hooks that run files the agent can edit (hook managers among them): named, never refused.
+    if (projectDir && result?.ok && result.project !== null) {
+      if (result.hookManagers === null) {
+        check(checks, "warn", "sandbox.project.hooks", "Whether a git hook in the project folder's .git/hooks runs commands from files the agent can edit can't be checked", "the sandbox can't read .git/hooks; read the agent's changes before you commit there");
+      }
+      for (const [i, hooks] of (result.hookManagers ?? []).entries()) {
+        check(checks, "warn", i === 0 ? "sandbox.project.hooks" : `sandbox.project.hooks (${i + 1})`, `${hooks.notice.charAt(0).toUpperCase()}${hooks.notice.slice(1)}`, "Read the agent's changes there before you run that git command");
+      }
+    }
+  }
   if (routingMode === "pi-session") {
     // $HOME/.pi/agent is where a Pi install of the person's own keeps its keys and sessions, so the
     // route must not use it. In the container image it is the stack's own directory (the image sets

@@ -1321,7 +1321,15 @@ socket, which is root on the host.
 - It accepts one fixed request type, "start, stop or remove the sandbox for agent X with limits
   L", from the gateway, with its own token.
 - It validates agent ids against `^ua-[a-z0-9]+$` and caps limits at the policy maximum.
-- It refuses every other image, every host mount and every added capability.
+- It refuses every other image and every added capability.
+- It refuses every host mount except, for the Admin's own agent only, the project folder recorded in
+  the host's approval file (which the gateway can't write), named in the request by its approval id,
+  never by a path. It mounts it only at /workspace/project, with every spelling of its .git
+  read-only, and before each start it checks that the folder is still the one approved (same device
+  and inode, not a link), refusing otherwise. It runs that mount only on an engine the installer
+  accepts for a project folder (docs/operations/SANDBOX.md, Project folder).
+- The Admin's own agent has no `ua-` id, so accepting it is part of that one exception: a request
+  for a `ua-` agent never gets the mount.
 - It shares a network only with the gateway.
 - It audits every request.
 

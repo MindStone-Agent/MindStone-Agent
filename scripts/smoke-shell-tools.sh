@@ -59,7 +59,8 @@ view="$(get)"
 [[ "$(echo "${view}" | field mode)" == "off" ]] || fail "fresh install should read off: ${view}"
 [[ "$(echo "${view}" | field sandbox.available)" == "false" ]] || fail "no sandbox token file, so the sandbox isn't available: ${view}"
 [[ "$(echo "${view}" | field terminalTools)" == '["read"]' ]] || fail "terminal tools should be reported: ${view}"
-echo "ok: fresh install reads off, sandbox unavailable"
+[[ "$(echo "${view}" | field project)" == '{"folder":null,"mounted":null}' ]] || fail "no project folder (#613) without MINDSTONE_PROJECT_DIR: ${view}"
+echo "ok: fresh install reads off, sandbox unavailable, no project folder"
 
 # 3. Without the advanced-settings permission: refused, audited, nothing written.
 before="$(cfg)"
@@ -116,7 +117,20 @@ code="$(put '{"mode":"sandbox"}')"
 [[ "$(get | field tools)" == '["read","bash","edit","write"]' ]] || fail "sandbox mode runs all four: $(get)"
 echo "ok: in the sandbox sets sandbox.enabled and removes the gateway list"
 stop_gateway
-unset MINDSTONE_SANDBOX_TOKEN_FILE
+# 8b. The approved project folder (#613): shown read-only from the gateway's environment, with whether the sandbox
+# has it mounted (here no sandbox answers, so that is unknown). No admin request sets or changes it.
+export MINDSTONE_PROJECT_DIR=/home/dev/game MINDSTONE_SANDBOX_URL="http://127.0.0.1:$((SMOKE_PORT_BASE + 63))"
+start_gateway
+[[ "$(get | field project)" == '{"folder":"/home/dev/game","mounted":null}' ]] || fail "the approved folder is shown, its mount unknown with no sandbox answering: $(get)"
+before="$(cfg)"
+code="$(put '{"mode":"sandbox","project":"/etc"}')"
+[[ "${code}" == "400" && "$(cfg)" == "${before}" ]] || fail "a PUT naming a project folder is refused and changes nothing: ${code} $(cat "${TEMP_RUNTIME}/put.json")"
+code="$(curl -s -o /dev/null -w '%{http_code}' -X PATCH "${H[@]}" --data '{"set":{"workspace.projectDir":"/etc"}}' "${BASE}/admin/config")"
+[[ "$(get | field project.folder)" == "/home/dev/game" ]] || fail "nothing in the admin API changes the folder: $(get)"
+! grep -q "/etc" <(node -e 'console.log(JSON.stringify(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).workspace ?? {}))' "${CONFIG}") || fail "a config write named a folder"
+echo "ok: the project folder is shown read-only (${code} for a config write naming one), and no admin request sets it"
+stop_gateway
+unset MINDSTONE_SANDBOX_TOKEN_FILE MINDSTONE_PROJECT_DIR MINDSTONE_SANDBOX_URL
 
 # 9. Carry-over: a config from before the split (terminal built-ins, no gateway list, no sandbox).
 python3 - "${CONFIG}" <<'PY'

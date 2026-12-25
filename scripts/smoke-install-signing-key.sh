@@ -139,7 +139,9 @@ EOF
 cat >"${STUB}/git" <<'EOF'
 #!/usr/bin/env bash
 echo "git $*" >>"${CALLS}"
-case "$1" in --version) echo "git version 2.40.0"; exit 0 ;; check-ref-format) exit 0 ;; esac
+# The installer runs git sealed (sgit): its -c settings come first.
+a=("$@"); while [[ "${a[0]:-}" == -c && ${#a[@]} -ge 2 ]]; do a=("${a[@]:2}"); done
+case "${a[0]:-}" in --version) echo "git version 2.40.0"; exit 0 ;; check-ref-format) exit 0 ;; esac
 # The installer's shallow clone of the Console (clone_console): CLONE_FROM's files at a made-up commit.
 dir=""; prev=""
 for a in "$@"; do [[ "${prev}" != "-C" ]] || dir="${a}"; prev="${a}"; done

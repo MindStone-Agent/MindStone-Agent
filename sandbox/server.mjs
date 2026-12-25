@@ -10,21 +10,47 @@
 //   POST /v1/access {path, write?}                   -> 204, or 404/403 {error}
 //   POST /v1/write  {path, content}                  -> 204 (parent folders created)
 //   POST /v1/mkdir  {path}                           -> 204
+//   POST /v1/project {}                              -> {project, mounted, gitReadOnly, uid, gid, problem?, hookManagers?}
 //
 // A client that goes away (the turn was stopped) kills the command's whole process group.
+//
+// Project mode (#613): with SANDBOX_PROJECT_DIR set (deploy/docker/compose.project.yml sets it), the
+// Admin-approved folder is mounted there read-write, its .git read-only over it, and /scratch is a tmpfs
+// for everything of ours (HOME, installs, output logs), so nothing of ours lands in the developer's repo.
+// A write, a mkdir, an access check for writing and a command's working folder are confined: the path's
+// realpath (of its deepest existing part) must be in the project, /scratch or /tmp, and not inside a .git
+// (any spelling, at any depth in the project). Refused with 403 and code EOUTSIDE. If the project or its
+// read-only .git isn't mounted as expected, those calls answer 503 with code ENOPROJECT; so do they while the
+// repository has a submodule, another git repository inside it, or a git setting that runs or reads something in the
+// folder, and commands already running are stopped when one of those appears. Without a project,
+// /workspace/project is reserved: those calls answer ENOPROJECT for it, so a gateway that expects a project
+// the sandbox doesn't have fails closed. Reads are not confined. The boundary for commands is the mount
+// layout (read-only root, the project the only host-visible writable path, .git read-only); this check makes
+// the file tools refuse clearly. A command can race a tool call, but gains nothing bash couldn't already do.
 import { spawn } from "node:child_process";
+import { sealedGit } from "./git-sealed.mjs";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { constants, createWriteStream, existsSync, readFileSync } from "node:fs";
-import { access, mkdir, open, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, open, readdir, readFile, readlink, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { StringDecoder } from "node:string_decoder";
 import { constants as osConstants } from "node:os";
-import { dirname, isAbsolute, join, normalize } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, posix } from "node:path";
 import { parseStat, reapLeftovers } from "./reap.mjs";
 
 const PORT = Number(process.env.SANDBOX_PORT ?? 8080);
 const TOKEN_FILE = process.env.SANDBOX_TOKEN_FILE ?? "/run/mindstone-sandbox/token";
 const WORKSPACE = process.env.SANDBOX_WORKSPACE ?? "/workspace";
+// Project mode (#613). Only compose and the image set the server's environment; a command can't change it.
+// The defaults are the container's paths; a test runs the server against folders of its own.
+const PROJECT_DIR = process.env.SANDBOX_PROJECT_DIR ? normalize(process.env.SANDBOX_PROJECT_DIR) : "";
+const SCRATCH_DIR = normalize(process.env.SANDBOX_SCRATCH_DIR || "/scratch");
+const TMP_DIR = normalize(process.env.SANDBOX_TMP_DIR || "/tmp");
+const MOUNTINFO = process.env.SANDBOX_MOUNTINFO || "/proc/self/mountinfo";
+// Where a project would be when there is none: reserved, so a gateway that expects one fails closed.
+const RESERVED_PROJECT = join(WORKSPACE, "project");
+// Everything of ours that a command or the server writes: /scratch in project mode, /workspace otherwise.
+const HOME_DIR = PROJECT_DIR ? SCRATCH_DIR : WORKSPACE;
 const DEFAULT_TIMEOUT_S = Number(process.env.SANDBOX_DEFAULT_TIMEOUT_SECONDS ?? 300);
 const MAX_TIMEOUT_S = Number(process.env.SANDBOX_MAX_TIMEOUT_SECONDS ?? 1800);
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
@@ -48,14 +74,17 @@ const EGRESS_PROXY = /^http:\/\/[a-z0-9.-]+:\d{1,5}$/.test(process.env.MINDSTONE
 // Installs (#309) go under the workspace: pip's user site (~/.local; pip falls back to it, as the
 // system site is read-only, and Debian's "externally managed" refusal is lifted for that reason) and
 // npm's global prefix. Their bin folders come first on PATH so an installed program runs by name.
+// In project mode they go under /scratch instead, never into the developer's repo (#613), and git takes no
+// optional locks, so `git status` works against the read-only .git.
 const COMMAND_ENV = {
-  PATH: `${WORKSPACE}/.local/bin:${WORKSPACE}/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
-  HOME: WORKSPACE,
+  PATH: `${HOME_DIR}/.local/bin:${HOME_DIR}/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+  HOME: HOME_DIR,
   PIP_BREAK_SYSTEM_PACKAGES: "1",
-  NPM_CONFIG_PREFIX: `${WORKSPACE}/.npm-global`,
+  NPM_CONFIG_PREFIX: `${HOME_DIR}/.npm-global`,
   LANG: "C.UTF-8",
   TERM: "dumb",
-  TMPDIR: "/tmp",
+  TMPDIR: PROJECT_DIR ? TMP_DIR : "/tmp",
+  ...(PROJECT_DIR ? { GIT_OPTIONAL_LOCKS: "0" } : {}),
   ...(EGRESS_PROXY ? {
     HTTP_PROXY: EGRESS_PROXY, HTTPS_PROXY: EGRESS_PROXY, http_proxy: EGRESS_PROXY, https_proxy: EGRESS_PROXY,
     NO_PROXY: "gateway,localhost,127.0.0.1", no_proxy: "gateway,localhost,127.0.0.1",
@@ -121,6 +150,713 @@ function fsError(error) {
   return { status, message: `${code ?? "error"}: ${error?.message ?? String(error)}` };
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Project mode (#613): the mount check and the confinement.
+
+const refusal = (status, code, error) => Object.assign(new Error(error), { status, code });
+
+// Code points HFS+ ignores in a name, which git also strips before its own .git check (core.protectHFS).
+const IGNORABLE = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
+/**
+ * Whether a path segment names .git on any host the folder may live on: compared case-insensitively
+ * (APFS and NTFS default), with HFS+'s ignorable code points removed, compatibility forms folded (NFKC),
+ * NTFS's trailing dots and spaces and an alternate stream (":...") dropped, and NTFS's short name (GIT~1).
+ */
+function isDotGitName(segment) {
+  let name = String(segment).replace(IGNORABLE, "").normalize("NFKC");
+  const colon = name.indexOf(":");
+  if (colon >= 0) name = name.slice(0, colon);
+  name = name.replace(/[. ]+$/, "").toUpperCase().toLowerCase();
+  return name === ".git" || /^git~[0-9]+$/.test(name);
+}
+
+/** The eight ASCII spellings of .git: on a case-insensitive folder, each reaches the same directory. */
+const GIT_SPELLINGS = [".git", ".giT", ".gIt", ".gIT", ".Git", ".GiT", ".GIt", ".GIT"];
+
+const unescapeMount = (value) => value.replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));
+
+/** Mount points and their per-mount options, the topmost mount at each point winning. */
+async function readMounts() {
+  const text = await readFile(MOUNTINFO, "utf8");
+  const mounts = new Map();
+  for (const line of text.split("\n")) {
+    const fields = line.split(" ");
+    if (fields.length < 6) continue;
+    mounts.set(unescapeMount(fields[4]), fields[5].split(","));
+  }
+  return mounts;
+}
+
+/**
+ * The project's state, read on every call that writes: whether the folder is mounted, whether its .git is
+ * a read-only mount, and whether every spelling of .git that reaches the same directory is unwritable (a
+ * case-insensitive folder). `roots` are the realpaths writes may land under.
+ */
+async function projectState() {
+  if (!PROJECT_DIR) return { project: null, mounted: false, gitReadOnly: false, problem: undefined, roots: [] };
+  const state = { project: PROJECT_DIR, mounted: false, gitReadOnly: false, problem: undefined, roots: [] };
+  let mounts;
+  try {
+    mounts = await readMounts();
+  } catch (error) {
+    state.problem = `the mount table can't be read (${error?.code ?? "error"})`;
+    return state;
+  }
+  state.mounted = mounts.has(PROJECT_DIR);
+  const gitPath = join(PROJECT_DIR, ".git");
+  const gitOptions = mounts.get(gitPath);
+  state.gitReadOnly = Boolean(gitOptions && gitOptions.includes("ro"));
+  if (!state.mounted) { state.problem = `${PROJECT_DIR} is not a mount point`; return state; }
+  if (!gitOptions) { state.problem = `${gitPath} is not mounted on its own`; return state; }
+  if (!state.gitReadOnly) { state.problem = `${gitPath} is mounted read-write`; return state; }
+  let gitInfo;
+  try {
+    gitInfo = await stat(gitPath);
+  } catch (error) {
+    state.problem = `${gitPath} can't be read (${error?.code ?? "error"})`;
+    return state;
+  }
+  if (!gitInfo.isDirectory()) { state.problem = `${gitPath} is not a folder`; return state; }
+  for (const spelling of GIT_SPELLINGS) {
+    const path = join(PROJECT_DIR, spelling);
+    let info;
+    try {
+      info = await stat(path);
+    } catch (error) {
+      // Only a name that isn't there is skipped; anything else (no permission, a loop, an I/O error) fails closed.
+      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") continue;
+      state.problem = `${path} can't be checked (${error?.code ?? "error"})`;
+      return state;
+    }
+    // Another folder of that name (a case-sensitive folder) isn't .git; the same folder must be unwritable.
+    if (info.dev !== gitInfo.dev || info.ino !== gitInfo.ino) continue;
+    try {
+      await access(path, constants.W_OK);
+    } catch {
+      continue;
+    }
+    state.gitReadOnly = false;
+    state.problem = `${path} reaches .git and can be written (a case-insensitive folder without its read-only binds)`;
+    return state;
+  }
+  const repository = await repositoryProblem();
+  if (repository) {
+    state.problem = repository;
+    return state;
+  }
+  try {
+    state.roots = [await realpath(PROJECT_DIR), await realpath(SCRATCH_DIR), await realpath(TMP_DIR)];
+  } catch (error) {
+    state.problem = `a writable folder can't be resolved (${error?.code ?? "error"})`;
+  }
+  return state;
+}
+
+const SUBMODULE_SECTION = /^[ \t]*\[submodule/im;
+
+/** The contents of FILE, or undefined when it isn't there. */
+async function readIfThere(file) {
+  try {
+    return await readFile(file, "latin1");
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return undefined;
+    throw error;
+  }
+}
+
+/**
+ * Runs git read-only against the project's own .git (named explicitly, so no other repository is found), sealed
+ * (git-sealed.mjs: no hooks, fsmonitor, credential helper, SSH command, template or user and system config): {ok, out}
+ * or {ok: false, why}. A failure is never taken for "nothing there".
+ */
+function gitRead(args) {
+  return sealedGit(["--git-dir", join(PROJECT_DIR, ".git"), ...args], {
+    cwd: PROJECT_DIR,
+    env: { PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin", HOME: SCRATCH_DIR, GIT_OPTIONAL_LOCKS: "0", LANG: "C" },
+  });
+}
+
+/** Whether the index holds a submodule (a gitlink, mode 160000), as git itself reads it (any version, split or not). */
+async function indexHasGitlink() {
+  const answer = await gitRead(["ls-files", "--stage", "-z"]);
+  if (!answer.ok) throw new Error(`git can't read the index: ${answer.why}`);
+  return answer.out.toString("latin1").split("\0").some((entry) => entry.startsWith("160000 "));
+}
+
+/**
+ * Why the project counts as having a submodule, or undefined (#613): a .gitmodules with an entry, a [submodule] section
+ * in .git/config, a .git/modules folder, or a submodule in the index. Read again before every write and command.
+ */
+async function submoduleMarker() {
+  const gitmodules = await readIfThere(join(PROJECT_DIR, ".gitmodules"));
+  if (gitmodules !== undefined && SUBMODULE_SECTION.test(gitmodules)) return ".gitmodules";
+  const config = await readIfThere(join(PROJECT_DIR, ".git", "config"));
+  if (config !== undefined && SUBMODULE_SECTION.test(config)) return "a [submodule] section in .git/config";
+  try {
+    await lstat(join(PROJECT_DIR, ".git", "modules"));
+    return ".git/modules";
+  } catch (error) {
+    if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+  }
+  if (await indexHasGitlink()) return "a submodule in the index";
+  return undefined;
+}
+
+// The names that make a folder one git would use as a repository of its own: HEAD together with refs, objects or
+// commondir. They are compared folded (NFKC, then lower case), which folds a superset of what APFS and NTFS fold: case,
+// and on APFS U+017F (long s) to s and U+212A (Kelvin) to k, so objectſ is objects. Git's own test is narrower; this
+// one fails closed.
+const REPOSITORY_HEAD = "head";
+const REPOSITORY_PARTS = new Set(["refs", "objects", "commondir"]);
+
+/**
+ * The first other git repository below the project (#613), as {path, bare}, or undefined: a .git other than the
+ * project's own (a folder, a file or a link of that name, in any spelling isDotGitName accepts; path is the .git), or a
+ * folder git would use as a repository without one (bare; path is the folder), at any depth, relative to the project.
+ * Links aren't followed. A folder that can't be read fails closed (thrown).
+ */
+async function nestedRepository() {
+  let level = [PROJECT_DIR];
+  while (level.length > 0) {
+    const next = [];
+    for (let i = 0; i < level.length; i += 32) {
+      const lists = await Promise.all(level.slice(i, i + 32).map(async (dir) => {
+        try {
+          return [dir, await readdir(dir, { withFileTypes: true })];
+        } catch (error) {
+          // Gone between its parent's listing and its own: nothing there now.
+          if (dir !== PROJECT_DIR && (error?.code === "ENOENT" || error?.code === "ENOTDIR")) return [dir, []];
+          throw new Error(`${dir} can't be read (${error?.code ?? "error"})`);
+        }
+      }));
+      for (const [dir, entries] of lists) {
+        let head = false;
+        let parts = false;
+        for (const entry of entries) {
+          if (dir === PROJECT_DIR && entry.name === ".git") continue;
+          const path = join(dir, entry.name);
+          if (isDotGitName(entry.name)) return { path: path.slice(PROJECT_DIR.length + 1), bare: false };
+          const folded = entry.name.normalize("NFKC").toLowerCase();
+          if (folded === REPOSITORY_HEAD) head = true;
+          else if (REPOSITORY_PARTS.has(folded)) parts = true;
+          if (entry.isDirectory()) next.push(path);
+        }
+        if (head && parts && dir !== PROJECT_DIR) return { path: dir.slice(PROJECT_DIR.length + 1), bare: true };
+      }
+    }
+    level = next;
+  }
+  return undefined;
+}
+
+// Settings whose value is a command git runs (#613), hooks set in configuration (hook.<name>.command) among them.
+// core.fsmonitor is one unless it is a boolean; an alias is one when it starts with "!" (and is then refused whatever it
+// says). Matched on the key as git lists it (section and name in
+// lower case).
+const COMMAND_KEY = /^(core\.(fsmonitor|sshcommand|gitproxy|askpass|editor|pager|alternaterefscommand)|sequence\.editor|diff\.external|gpg\.program|credential\.helper|uploadpack\.packobjectshook|diff\..+\.(command|textconv)|merge\..+\.driver|filter\..+\.(clean|smudge|process)|gpg\..+\.program|credential\..+\.helper|(diff|merge)tool\..+\.(cmd|path)|pager\..+|remote\..+\.(uploadpack|receivepack)|hook\..+\.command|gpg\.ssh\.defaultkeycommand|interactive\.difffilter|trailer\..+\.(cmd|command)|alias\..+)$/;
+const GIT_BOOLEAN = /^(true|false|yes|no|on|off|1|0)$/i;
+// The project's path on the host (compose.project.yml sets it): a setting may name a file in the folder by that path.
+const PROJECT_HOST_DIR = process.env.SANDBOX_PROJECT_HOST_DIR ? normalize(process.env.SANDBOX_PROJECT_HOST_DIR).replace(/\/+$/, "") : "";
+
+/** A host path under the host's name for the project (compared without case), as the same path in the mount. */
+function inMount(path) {
+  if (!PROJECT_HOST_DIR) return path;
+  const lower = path.toLowerCase();
+  const host = PROJECT_HOST_DIR.toLowerCase();
+  if (lower === host || lower.startsWith(`${host}/`)) return `${PROJECT_DIR}${path.slice(PROJECT_HOST_DIR.length)}`;
+  return path;
+}
+
+/**
+ * The readings of a host path the walk follows, the stricter verdict winning: as written (mapped when it starts with
+ * the host's name for the project; the walk follows links before it folds ".."), and, when that differs, once "//",
+ * "/./" and "x/.." are folded (the text compare in inMount would miss them otherwise). A path leads in when any
+ * reading does.
+ */
+function mountReadings(path) {
+  const raw = inMount(path);
+  const folded = posix.normalize(path);
+  const mapped = inMount(folded);
+  return mapped !== folded && mapped !== raw ? [raw, mapped] : [raw];
+}
+
+const statOrNone = (path) => stat(path).catch(() => undefined);
+const sameFile = (a, b) => a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
+
+/**
+ * The one rule (#613), as the installer's in_folder applies it: PATH is followed a part at a time as the kernel follows
+ * it, every link followed, the last part's included, and a part that doesn't exist yet kept as written (the agent could
+ * make it). It leads into the project when, at any step, a part's folder is the project by identity (so case and the
+ * forms the disk folds count) and the part isn't the project's own .git. Returns the rest of the path from the project
+ * (a non-empty string), or false. 40 links (a loop) count as in. A link's absolute target under the host's name for the
+ * project is read in the mount. Outside the mount the files are the container's, not the host's: what the server can't
+ * see there, the installer checked at approval.
+ */
+async function leadsIntoProject(path, links = { hops: 0 }) {
+  const project = await statOrNone(PROJECT_DIR);
+  if (!project) return false;
+  const git = await statOrNone(join(PROJECT_DIR, ".git"));
+  let out = "";
+  let rest = path.split("/");
+  while (rest.length > 0) {
+    const part = rest.shift();
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      out = out.slice(0, out.lastIndexOf("/"));
+      continue;
+    }
+    const at = `${out}/${part}`;
+    if (part !== ".git" && sameFile(await statOrNone(out || "/"), project) && !sameFile(await statOrNone(at), git)) return [part, ...rest].join("/");
+    const info = await lstat(at).catch(() => undefined);
+    if (info?.isSymbolicLink()) {
+      // 40 links in all, across every reading (a loop counts as in).
+      if (++links.hops > 40) return at;
+      const target = await readlink(at).catch(() => undefined);
+      if (target === undefined) return false;
+      if (target.startsWith("/")) {
+        // An absolute target under the host's name for the project is read in the mount, each reading (mountReadings).
+        for (const reading of mountReadings(target)) {
+          const hit = await leadsIntoProject([reading, ...rest].join("/"), links);
+          if (hit) return hit;
+        }
+        return false;
+      }
+      rest = [...target.split("/"), ...rest];
+    } else {
+      out = at;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether PATH, as git reads it (a relative path from BASE), leads into the project (leadsIntoProject): the rest of the
+ * path from the project, or false. A path under the host's name for the project is read in the mount. "~/..." is read
+ * as the project when a tail of the project's host path starts it (the home is some folder above the project's: the
+ * installer refuses a project that is or holds a home), since the host's home isn't visible here.
+ */
+async function pointsIntoProject(path, base) {
+  if (path === "~" || path.startsWith("~/")) {
+    if (!PROJECT_HOST_DIR) return false;
+    // "." and ".." folded as the kernel reads them; a ".." above the home can't be placed (the home isn't visible
+    // here), so it counts as in.
+    const rest = posix.normalize(path.slice(2) || ".").split("/").filter((part) => part && part !== ".");
+    if (rest[0] === "..") return path;
+    const host = PROJECT_HOST_DIR.split("/").filter(Boolean);
+    for (let k = 1; k <= host.length && k <= rest.length; k++) {
+      const tail = host.slice(host.length - k);
+      if (!tail.every((part, i) => part.toLowerCase() === rest[i].toLowerCase())) continue;
+      const hit = await leadsIntoProject([PROJECT_DIR, ...rest.slice(k)].join("/"));
+      if (hit) return hit;
+    }
+    return false;
+  }
+  const links = { hops: 0 };
+  for (const reading of mountReadings(isAbsolute(path) ? path : `${base}/${path}`)) {
+    const hit = await leadsIntoProject(reading, links);
+    if (hit) return hit;
+  }
+  return false;
+}
+
+/**
+ * The words of a simple command as the shell splits it: a quoted run is part of its word ('/Applications/Sublime
+ * Text.app/x' is one word; p"".sh is p.sh), the quotes taken out, an unclosed quote running to the end; a leading "!"
+ * dropped from each.
+ */
+function commandWords(value) {
+  const words = [];
+  let word = "";
+  let have = false;
+  let quote = "";
+  for (const c of String(value)) {
+    if (quote) {
+      if (c === quote) quote = "";
+      else word += c;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+      have = true;
+    } else if (/\s/.test(c)) {
+      if (have) words.push(word);
+      word = "";
+      have = false;
+    } else {
+      word += c;
+      have = true;
+    }
+  }
+  if (have) words.push(word);
+  return words.map((w) => w.replace(/^!/, "")).filter(Boolean);
+}
+/**
+ * Whether WORD is read as a path: it starts with /, ~, ./ or ../; its first part names something at the project's top;
+ * or it holds a / with no = before it (a relative path whose folder isn't made yet, which the agent could make). Not
+ * one: an option such as ControlPath=~/.ssh/cm (its value is read on its own).
+ */
+async function pathWord(word) {
+  if (/^(\/|~|\.\/|\.\.\/)/.test(word)) return true;
+  const first = word.split("/")[0];
+  if (await lstat(join(PROJECT_DIR, first)).then(() => true, () => false)) return true;
+  return word.includes("/") && !first.includes("=");
+}
+// Shell syntax that makes a command more than one simple command with plain words, so its words can't be checked:
+// operators and redirections, a subshell or substitution, an escape, a newline, a glob, a brace (outside a parameter),
+// a leading NAME=value, a $'...' or $"..." quote, or a word the shell would build by expansion: one that holds a $
+// without being a single parameter ($NAME, ${NAME}, or a special one such as $@ or ${1}), such as sh${IFS}p.sh.
+// Parameters such as "$LOCAL" and $@ (git's own arguments, as in AWS CodeCommit's credential helper) and git's %f
+// placeholders are plain words. The same patterns name a parameter for the syntax rule (a brace or * of one is not
+// syntax) and the word rule.
+const SHELL_SYNTAX = /[;&|<>()`\\\n\r*?[\]{}]/;
+const PARAM_BRACED = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/;
+const PARAM_SPECIAL = /\$[@*#?0-9]|\$\{[@*#?0-9]\}/;
+const PLAIN_PARAM = new RegExp(`^(?:${PARAM_BRACED.source}|\\$[A-Za-z_][A-Za-z0-9_]*|\\$[@*#?0-9]|\\$\\{[@*#?0-9]\\})$`);
+const shellSyntax = (value) =>
+  SHELL_SYNTAX.test(String(value).replace(new RegExp(PARAM_BRACED.source, "g"), "").replace(new RegExp(PARAM_SPECIAL.source, "g"), "")) ||
+  /^\s*!?\s*[A-Za-z_][A-Za-z0-9_]*=/.test(value) ||
+  /\$['"]/.test(value) ||
+  commandWords(value).some((word) => word.includes("$") && !PLAIN_PARAM.test(word));
+
+/**
+ * Why the repository's own git configuration (.git/config, .git/config.worktree when extensions.worktreeConfig is on,
+ * and what they include) makes git run, or read configuration from, something in the folder the agent can write (#613),
+ * as {why, fix}, or undefined: core.hooksPath in the folder; an include or includeIf path into it (or a file it reads
+ * from there); an alias that starts with "!"; a command with shell syntax beyond one simple command; a command that
+ * names a file there. Read through git with the system's and the user's configuration off (the sandbox's own aren't
+ * the host's), so git adds the worktree's file exactly when it would read it. Every setting read here has the local or
+ * worktree scope: configuration the agent could write, so all of it is read strictly, as the installer reads those
+ * scopes (the installer also reads the system's and the developer's, for what git runs on its own).
+ */
+async function configProblem() {
+  // The repository's own files, whether or not they are there now (a link whose target isn't made yet), followed as paths.
+  for (const [scope, name] of [["local", "config"], ["worktree", "config.worktree"]]) {
+    const hit = await pointsIntoProject(`.git/${name}`, PROJECT_DIR);
+    if (hit) return { why: `git reads its ${scope} configuration from a file in the folder (.git/${name}, which leads to ${hit} in the folder)`, fix: "move that file out of the folder" };
+  }
+  const answer = await gitRead(["config", "--includes", "--list", "--show-scope", "--show-origin", "-z"]);
+  if (!answer.ok) return { why: `its git configuration can't be read (${answer.why})`, fix: "fix the configuration so git can read it" };
+  const fields = answer.out.toString("utf8").split("\0");
+  for (let i = 0; i + 2 < fields.length; i += 3) {
+    const scope = fields[i];
+    const origin = fields[i + 1];
+    // Only files: the settings gitRead itself passes with -c come from the command line.
+    if (!origin.startsWith("file:")) continue;
+    const newline = fields[i + 2].indexOf("\n");
+    const key = newline < 0 ? fields[i + 2] : fields[i + 2].slice(0, newline);
+    const value = newline < 0 ? "" : fields[i + 2].slice(newline + 1);
+    const file = origin.slice(5);
+    const fromFile = normalize(isAbsolute(file) ? file : join(PROJECT_DIR, file));
+    const shownFile = inside(fromFile, PROJECT_DIR) ? fromFile.slice(PROJECT_DIR.length + 1) : fromFile;
+    const shown = `${key} = ${value}, ${scope} configuration, set in ${shownFile}`;
+    const pointOut = `point ${key} outside the folder, or remove it from ${shownFile}`;
+    const fileHit = await pointsIntoProject(isAbsolute(file) ? file : `${PROJECT_DIR}/${file}`, PROJECT_DIR);
+    if (fileHit) return { why: `git reads its ${scope} configuration from a file in the folder (${fileHit === shownFile ? shownFile : `${shownFile}, which leads to ${fileHit} in the folder`})`, fix: "move that file out of the folder" };
+    if (key === "core.hookspath") {
+      // A hooks folder is in the project when a hook in it would be.
+      if (value && (await pointsIntoProject(`${value.replace(/\/+$/, "")}/pre-commit`, PROJECT_DIR))) return { why: `git runs its hooks from the folder (${shown})`, fix: pointOut };
+    } else if (key === "include.path" || /^includeif\..+\.path$/.test(key)) {
+      if (value && (await pointsIntoProject(value, dirname(isAbsolute(file) ? file : `${PROJECT_DIR}/${file}`)))) return { why: `git reads configuration from the folder (${shown})`, fix: pointOut };
+    } else if (COMMAND_KEY.test(key)) {
+      if (key === "core.fsmonitor" && GIT_BOOLEAN.test(value.trim())) continue;
+      // An alias without "!" runs git itself; one with "!" is a shell command git runs at the top of the folder. Only a
+      // "!" that is the value's first character counts, as git reads it (" !x" runs git with the command "!x").
+      if (key.startsWith("alias.")) {
+        if (!value.startsWith("!")) continue;
+        return { why: `git runs an alias through the shell at the top of the folder (${shown})`, fix: `move ${key} to your own configuration (git config --global), or remove it from ${shownFile}` };
+      }
+      if (shellSyntax(value)) return { why: `git runs a command through the shell whose parts can't be checked (${shown})`, fix: `write ${key} without that shell syntax, or remove it from ${shownFile}` };
+      // A word that is a path (pathWord), or the value of a word NAME=value that is one, taken at the top of the folder,
+      // where git runs these commands. The program (the first word without a /) is found on the host's PATH, which
+      // isn't visible here: the installer checks it at approval.
+      const words = commandWords(value);
+      for (let w = 0; w < words.length; w++) {
+        const word = words[w];
+        if (w === 0 && !word.includes("/") && !word.startsWith("~")) continue;
+        const candidates = word.includes("=") ? [word, word.slice(word.indexOf("=") + 1)] : [word];
+        for (const candidate of candidates) {
+          if ((await pathWord(candidate)) && (await pointsIntoProject(candidate, PROJECT_DIR))) return { why: `git runs a command from the folder (${shown})`, fix: pointOut };
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * A hook git runs from the folder (#613), as the one rule finds it: .git/hooks, or a hook in it, that leads into the
+ * project (a link to a place there), named; or undefined. The server reads .git/hooks: a core.hooksPath on the host
+ * isn't visible here (the installer reads the hooks folder git uses there at approval).
+ */
+async function hookLinkProblem() {
+  for (const name of ["", ...GIT_HOOKS]) {
+    const path = name ? `.git/hooks/${name}` : ".git/hooks";
+    const hit = await pointsIntoProject(path, PROJECT_DIR);
+    if (hit) return `git runs its hooks from the folder (${path} leads to ${hit} in the folder)`;
+  }
+  return undefined;
+}
+
+/**
+ * Why the repository can't be worked in (#613), or undefined: a submodule, a git configuration that runs or reads
+ * something in the folder, or another git repository inside it. Each lets the agent put code in the folder that git run
+ * on the host would run. Checked before every write and command, and while commands run; any failure to check refuses.
+ */
+async function repositoryProblem() {
+  let submodule;
+  try {
+    submodule = await submoduleMarker();
+  } catch (error) {
+    submodule = `it can't be checked for submodules: ${error?.code ?? error?.message ?? "error"}`;
+  }
+  if (submodule) {
+    return `the project has a submodule (${submodule}), which a project folder doesn't support yet: the agent could change what a submodule points to, and git run on the host would then run its code`;
+  }
+  let config;
+  try {
+    config = await configProblem();
+  } catch (error) {
+    config = { why: `its git configuration can't be checked (${error?.code ?? error?.message ?? "error"})`, fix: "fix the configuration so git can read it" };
+  }
+  if (config) {
+    return `${config.why}, which a project folder doesn't support: the agent could put code there that git run on the host would run; ${config.fix}`;
+  }
+  let hookLink;
+  try {
+    hookLink = await hookLinkProblem();
+  } catch (error) {
+    hookLink = `its hooks can't be checked (${error?.code ?? error?.message ?? "error"})`;
+  }
+  if (hookLink) {
+    return `${hookLink}, which a project folder doesn't support: the agent could put code there that git run on the host would run; replace the link with a copy of what it points to, or remove it`;
+  }
+  let nested;
+  try {
+    nested = await nestedRepository();
+  } catch (error) {
+    return `the project can't be checked for other git repositories inside it (${error?.message ?? "error"})`;
+  }
+  if (nested?.bare) {
+    return `the project holds another git repository (${nested.path}, a folder git would use as one: it holds HEAD with refs, objects or commondir), which a project folder doesn't support yet: git run on the host in that folder could run code the agent put in it; remove that folder, or move it out of the project`;
+  }
+  if (nested) {
+    return `the project holds another git repository (${nested.path}), which a project folder doesn't support yet: git run on the host in the folder could run code the agent put in it; remove that .git, or move that repository out of the folder`;
+  }
+  return undefined;
+}
+
+// Hooks (#613). A hook that is itself in the folder (.git/hooks, or a hook in it, leading there) is refused
+// (hookLinkProblem). Any other hook that runs files the agent can edit is named, never refused, so the developer reads the
+// agent's changes before running that git command. Hook managers run the commands listed in a file in the folder
+// (pre-commit's .pre-commit-config.yaml, lefthook.yml, husky's, lint-staged's, npm's pre-commit package and yorkie from
+// package.json, CaptainHook's captainhook.json, hk's hk.pkl); other hooks are named by what they run (hookRuns). The
+// installer warns with the same notices; it reads the hooks folder git uses on the host (core.hooksPath), this reads
+// .git/hooks.
+// Git's hook names (githooks(5)): an executable file of one of these names in .git/hooks runs; *.sample files don't.
+const GIT_HOOKS = new Set(["applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-commit", "pre-rebase", "post-checkout", "post-merge", "pre-push", "pre-receive", "update", "proc-receive", "post-receive", "post-update", "reference-transaction", "push-to-checkout", "pre-auto-gc", "post-rewrite", "sendemail-validate", "fsmonitor-watchman", "p4-changelist", "p4-prepare-changelist", "p4-post-changelist", "p4-pre-submit", "post-index-change"]);
+// The git command each hook runs on, in the order a notice names them; any other hook is "other git commands".
+const HOOK_COMMANDS = [["git commit", ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"]], ["git push", ["pre-push"]], ["git checkout", ["post-checkout"]], ["git merge", ["pre-merge-commit", "post-merge"]], ["git rebase", ["pre-rebase", "post-rewrite"]]];
+// What names each kind in a notice, in notice order (its number is its place here): the managers, the programs that
+// run what package.json or a Makefile lists, a file in the folder a hook runs (13), a hook named itself (14).
+const HOOK_KINDS = ["pre-commit", "lefthook", "husky", "lint-staged", "pre-commit (npm)", "yorkie", "CaptainHook", "hk", "npm", "yarn", "pnpm", "bun", "make", "hook", "hook"];
+const LEFTHOOK_FILES = ["lefthook.yml", ".lefthook.yml", "lefthook.yaml", ".lefthook.yaml", "lefthook.toml", ".lefthook.toml", "lefthook.json", ".lefthook.json"];
+const HUSKY_FILES = [".huskyrc", ".huskyrc.json", ".huskyrc.yaml", ".huskyrc.yml", ".huskyrc.js", ".huskyrc.cjs", "husky.config.js", "husky.config.cjs"];
+const LINT_STAGED_FILES = [".lintstagedrc", ".lintstagedrc.json", ".lintstagedrc.yaml", ".lintstagedrc.yml", ".lintstagedrc.mjs", ".lintstagedrc.cjs", ".lintstagedrc.js", "lint-staged.config.js", "lint-staged.config.mjs", "lint-staged.config.cjs"];
+const MAKE_FILES = ["GNUmakefile", "Makefile", "makefile"];
+const HOOK_READ_BYTES = 65536;
+
+/** The first of NAMES at the project's top (anything of that name), or undefined. */
+async function firstPresent(names) {
+  for (const name of names) {
+    try {
+      await lstat(join(PROJECT_DIR, name));
+      return name;
+    } catch { /* not there */ }
+  }
+  return undefined;
+}
+
+/** "a", "a and b", "a, b and c". */
+const listed = (items) => (items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`);
+
+/** The first --NAME=value in a hook's text (up to a space, quote or parenthesis), or undefined. */
+const optionValue = (content, name) => content.split("\n").map((line) => line.match(new RegExp(`--${name}=([^ \\t\\r\\f\\v"')]+)`))).find(Boolean)?.[1];
+
+/** The manager a hook's TEXT names, by number (HOOK_KINDS), with the file and section it reads, each one it matches. */
+async function hookManagersOf(content, name) {
+  const found = [];
+  if (content.includes("pre-commit.com") || content.includes("hook-impl")) found.push([0, optionValue(content, "config") ?? ".pre-commit-config.yaml", ""]);
+  if (content.includes("lefthook")) found.push([1, (await firstPresent(LEFTHOOK_FILES)) ?? LEFTHOOK_FILES[0], ""]);
+  if (content.includes("husky")) {
+    const file = content.includes(".husky/") ? `.husky/${name}` : await firstPresent(HUSKY_FILES);
+    found.push(file ? [2, file, ""] : [2, "package.json", "husky"]);
+  }
+  if (content.includes("lint-staged")) {
+    const file = await firstPresent(LINT_STAGED_FILES);
+    found.push(file ? [3, file, ""] : [3, "package.json", "lint-staged"]);
+  }
+  if (content.includes("require.resolve('pre-commit')") || content.includes("node_modules/pre-commit/")) found.push([4, "package.json", "pre-commit"]);
+  if (content.includes("yorkie")) found.push([5, "package.json", "gitHooks"]);
+  if (content.includes("captainhook")) found.push([6, optionValue(content, "configuration") ?? "captainhook.json", ""]);
+  if (content.includes("hk run")) found.push([7, "hk.pkl", ""]);
+  return found;
+}
+
+/**
+ * What a hook no manager matched runs that the agent can edit, from its TEXT (comment lines left out), in order, once
+ * each, as the installer's hook_runs reads it: a word naming something at the project's top (a word holding a / or
+ * starting ./; a leading /. part, as in "$(dirname "$0")/../../scripts/x", and leading ./ and ../ parts dropped; a word
+ * starting with any other / is a path outside), and npm, yarn, pnpm, bun or make. "lfs" alone when every line is
+ * git-lfs's own. Words split at spaces, tabs, quotes, ( ) ; & | < > = and `.
+ */
+async function hookRuns(content) {
+  const body = content.split("\n").filter((line) => !/^\s*#/.test(line));
+  const lfs = /^\s*(command -v git-lfs |git lfs )/;
+  if (body.some((line) => lfs.test(line)) && body.every((line) => /^\s*$/.test(line) || lfs.test(line))) return ["lfs"];
+  const git = await statOrNone(join(PROJECT_DIR, ".git"));
+  const runs = [];
+  for (let word of body.join("\n").split(/[ \t"'();&|<>=`\n]/)) {
+    if (["npm", "yarn", "pnpm", "bun", "make"].includes(word)) {
+      if (!runs.includes(word)) runs.push(word);
+      continue;
+    }
+    if (!word.includes("/")) continue;
+    if (word.startsWith("/")) {
+      if (!word.startsWith("/.")) continue;
+      word = word.slice(1);
+    }
+    while (word.startsWith("./") || word.startsWith("../")) word = word.slice(word.indexOf("/") + 1);
+    const first = word.split("/")[0];
+    if (!first || first === "." || first === "..") continue;
+    if (!(await lstat(join(PROJECT_DIR, first)).then(() => true, () => false))) continue;
+    if (sameFile(await statOrNone(join(PROJECT_DIR, first)), git)) continue;
+    if (!runs.includes(`path\t${word}`)) runs.push(`path\t${word}`);
+  }
+  return runs;
+}
+
+/**
+ * The hooks in the project's .git/hooks that run files the agent can edit (#613), as [{manager, hooks, file, notice}],
+ * [] for none, or null when .git/hooks or a hook in it can't be read. Each hook is read (its first 64 KiB), never run.
+ */
+async function hookManagers() {
+  const hooksDir = join(PROJECT_DIR, ".git", "hooks");
+  let names;
+  try {
+    names = (await readdir(hooksDir)).filter((name) => GIT_HOOKS.has(name));
+  } catch (error) {
+    return error?.code === "ENOENT" ? [] : null;
+  }
+  const groups = new Map();
+  const add = (kind, file, section, name) => {
+    const key = `${String(kind).padStart(2, "0")}\t${file}\t${section}`;
+    if (!groups.has(key)) groups.set(key, { kind, file, section, hooks: [] });
+    groups.get(key).hooks.push(name);
+  };
+  for (const name of names.sort()) {
+    const path = join(hooksDir, name);
+    let content;
+    try {
+      if (!(await stat(path)).isFile()) continue;
+      try {
+        await access(path, constants.X_OK);
+      } catch {
+        continue;
+      }
+      const handle = await open(path, "r");
+      try {
+        const { buffer, bytesRead } = await handle.read(Buffer.alloc(HOOK_READ_BYTES), 0, HOOK_READ_BYTES, 0);
+        content = buffer.subarray(0, bytesRead).toString("latin1").replace(/\0/g, "");
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      return null;
+    }
+    const managers = await hookManagersOf(content, name);
+    for (const [kind, file, section] of managers) add(kind, file, section, name);
+    if (managers.length > 0) continue;
+    // No manager: what the hook runs, by its words; a hook whose words name nothing is named itself.
+    const runs = await hookRuns(content);
+    if (runs[0] === "lfs") continue;
+    for (const run of runs) {
+      if (run.startsWith("path\t")) add(13, run.slice(5), "", name);
+      else if (run === "make") add(12, (await firstPresent(MAKE_FILES)) ?? "Makefile", "", name);
+      else add(8 + ["npm", "yarn", "pnpm", "bun"].indexOf(run), "package.json", "scripts", name);
+    }
+    if (runs.length === 0) add(14, `.git/hooks/${name}`, "", name);
+  }
+  return [...groups.keys()].sort().map((key) => {
+    const { kind, file, section, hooks } = groups.get(key);
+    const commands = HOOK_COMMANDS.filter(([, of]) => hooks.some((hook) => of.includes(hook))).map(([command]) => command);
+    if (hooks.some((hook) => !HOOK_COMMANDS.some(([, of]) => of.includes(hook)))) commands.push("other git commands");
+    const where = section ? `${file} (its "${section}" section)` : file;
+    const lead = `${listed(commands)} in this folder ${commands.length === 1 ? "runs" : "run"}`;
+    const from = `.git/hooks: ${hooks.join(", ")}`;
+    const manager = HOOK_KINDS[kind];
+    let notice;
+    if (kind === 13) notice = `${lead} ${file}, which the agent can edit (from ${from})`;
+    else if (kind === 14) notice = `${lead} ${file}, which can run files the agent can edit (from ${from})`;
+    else notice = `${lead} the commands listed in ${where}, which the agent can edit (${manager}, from ${from})`;
+    return { manager, hooks, file, notice };
+  });
+}
+
+/** Where a write to PATH lands: the realpath of its deepest existing part, with the missing rest appended. */
+async function resolveForWrite(path) {
+  const tail = [];
+  let existing = path;
+  for (;;) {
+    try {
+      await lstat(existing);
+      break;
+    } catch (error) {
+      if ((error?.code !== "ENOENT" && error?.code !== "ENOTDIR") || existing === "/") throw error;
+      tail.unshift(basename(existing));
+      existing = dirname(existing);
+    }
+  }
+  let real;
+  try {
+    real = await realpath(existing);
+  } catch (error) {
+    // A dangling or looping link, or a part that can't be followed: never a place to write.
+    throw refusal(403, "EOUTSIDE", `sandbox confinement: ${path} can't be resolved (${error?.code ?? "error"}: a dangling or looping link?)`);
+  }
+  return tail.length ? join(real, ...tail) : real;
+}
+
+const inside = (path, root) => path === root || path.startsWith(`${root}/`);
+
+/**
+ * The confinement (#613), for a write, a mkdir, an access check for writing, and a command's working folder.
+ * PATH is what absolutePath() returned, the same string the operation then uses. Throws a refusal.
+ */
+async function confineWrite(path) {
+  if (!PROJECT_DIR) {
+    if (inside(path, RESERVED_PROJECT)) throw refusal(503, "ENOPROJECT", "sandbox: no project folder is mounted in the sandbox");
+    return;
+  }
+  const state = await projectState();
+  if (state.problem) throw refusal(503, "ENOPROJECT", `sandbox: the project folder isn't mounted as expected (${state.problem})`);
+  const resolved = await resolveForWrite(path);
+  const [project] = state.roots;
+  if (!state.roots.some((root) => inside(resolved, root))) {
+    throw refusal(403, "EOUTSIDE", `sandbox confinement: ${path} resolves to ${resolved}, outside ${PROJECT_DIR}, ${SCRATCH_DIR} and ${TMP_DIR}`);
+  }
+  if (inside(resolved, project) && resolved.slice(project.length).split("/").some(isDotGitName)) {
+    throw refusal(403, "EOUTSIDE", `sandbox confinement: ${path} is inside .git, which the agent can't write`);
+  }
+}
+
+/** A refusal from confineWrite as its JSON answer; anything else is thrown on. */
+function refused(res, error) {
+  if (error?.code === "EOUTSIDE" || error?.code === "ENOPROJECT") {
+    json(res, error.status, { error: error.message, code: error.code });
+    return true;
+  }
+  return false;
+}
+
 /** Counts bytes and lines; keeps a head (streamed) and a rolling tail. */
 class Capped {
   constructor(send) {
@@ -183,6 +919,32 @@ function imageMimeType(b) {
 }
 
 const running = new Set();
+
+// While commands run in project mode, the project is checked again every WATCH_MS (#613): when it turns unusable (a
+// submodule, another repository, a git setting that points into it, a mount gone wrong), every running command is
+// stopped, rather than left to run up to its timeout. SANDBOX_WATCH_MS is set only by a test.
+const WATCH_MS = Math.max(100, Number(process.env.SANDBOX_WATCH_MS ?? 2000) || 2000);
+let watchTimer;
+let watchBusy = false;
+function watchRunning() {
+  if (!PROJECT_DIR || watchTimer) return;
+  watchTimer = setInterval(() => {
+    if (running.size === 0) {
+      clearInterval(watchTimer);
+      watchTimer = undefined;
+      return;
+    }
+    if (watchBusy) return;
+    watchBusy = true;
+    projectState()
+      .then((state) => state.problem, (error) => `it can't be checked (${error?.message ?? "error"})`)
+      .then((problem) => {
+        if (problem) for (const child of running) child.stopFor?.(problem);
+      })
+      .finally(() => { watchBusy = false; });
+  }, WATCH_MS);
+  watchTimer.unref?.();
+}
 
 /** Every process in /proc, parsed (sandbox/reap.mjs). A process that is gone by the time it is read is left out. */
 async function readProc() {
@@ -258,8 +1020,14 @@ async function exec(req, res, body) {
   let timeoutS = body.timeoutSeconds === undefined || body.timeoutSeconds === null ? DEFAULT_TIMEOUT_S : Number(body.timeoutSeconds);
   if (!Number.isFinite(timeoutS) || timeoutS <= 0) return json(res, 400, { error: "timeoutSeconds must be a positive number" });
   timeoutS = Math.min(timeoutS, MAX_TIMEOUT_S);
-  // The conversation's own folder is made on first use; anything else must already exist.
-  if (cwd === WORKSPACE || cwd.startsWith(`${WORKSPACE}/`)) await mkdir(cwd, { recursive: true });
+  try {
+    await confineWrite(cwd);
+  } catch (error) {
+    if (refused(res, error)) return;
+    throw error;
+  }
+  // The conversation's own folder is made on first use (no project); anything else must already exist.
+  if (!PROJECT_DIR && (cwd === WORKSPACE || cwd.startsWith(`${WORKSPACE}/`))) await mkdir(cwd, { recursive: true });
   try {
     if (!(await stat(cwd)).isDirectory()) return json(res, 400, { error: `Working directory is not a directory: ${cwd}` });
   } catch {
@@ -272,7 +1040,7 @@ async function exec(req, res, body) {
   res.flushHeaders();
   const line = (value) => { if (!res.destroyed && !res.writableEnded) res.write(`${JSON.stringify(value)}\n`); };
   const heartbeat = setInterval(() => line({ k: 1 }), HEARTBEAT_MS);
-  const logDir = join(WORKSPACE, ".mindstone", "output");
+  const logDir = join(HOME_DIR, ".mindstone", "output");
   await mkdir(logDir, { recursive: true }).catch(() => undefined);
   const logPath = join(logDir, `${Date.now()}-${process.hrtime.bigint().toString(36)}.log`);
   const capped = new Capped((data) => line({ o: data.toString("base64") }));
@@ -305,6 +1073,7 @@ async function exec(req, res, body) {
   }
   running.add(child);
   let timedOut = false;
+  let stoppedFor = "";
   let killed = false;
   let done = false;
   const killGroup = (signal) => { if (child.pid) { try { process.kill(-child.pid, signal); } catch { /* already gone */ } } };
@@ -314,6 +1083,8 @@ async function exec(req, res, body) {
     killGroup("SIGTERM");
     setTimeout(() => killGroup("SIGKILL"), 2000).unref();
   };
+  child.stopFor = (problem) => { if (!stoppedFor) stoppedFor = problem; stop(); };
+  watchRunning();
   const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutS * 1000);
   // The gateway closed the request: the turn was stopped or the tool was aborted.
   res.on("close", () => { if (!res.writableFinished) stop(); });
@@ -339,7 +1110,10 @@ async function exec(req, res, body) {
     line(result);
     res.end();
   };
-  const exitResult = (code, signal) => (timedOut ? { timeout: timeoutS } : { exit: code ?? (signal ? 128 + (osConstants.signals?.[signal] ?? 0) : 1) });
+  const exitResult = (code, signal) => {
+    if (stoppedFor) return { error: `the command was stopped: the project folder isn't usable as it is (${stoppedFor})` };
+    return timedOut ? { timeout: timeoutS } : { exit: code ?? (signal ? 128 + (osConstants.signals?.[signal] ?? 0) : 1) };
+  };
   child.on("error", (error) => finish({ error: `could not start the command: ${error.message}` }));
   child.on("exit", (code, signal) => { setTimeout(() => finish(exitResult(code, signal)), EXIT_GRACE_MS).unref(); });
   child.on("close", (code, signal) => finish(exitResult(code, signal)));
@@ -384,10 +1158,12 @@ async function handle(req, res) {
     case "/v1/access": {
       const path = absolutePath(body.path);
       try {
+        if (body.write) await confineWrite(path);
         await access(path, body.write ? constants.R_OK | constants.W_OK : constants.R_OK);
         res.writeHead(204);
         return res.end();
       } catch (error) {
+        if (refused(res, error)) return;
         const { status, message } = fsError(error);
         return json(res, status, { error: message });
       }
@@ -396,11 +1172,13 @@ async function handle(req, res) {
       const path = absolutePath(body.path);
       if (typeof body.content !== "string") return json(res, 400, { error: "content must be a string" });
       try {
+        await confineWrite(path);
         await mkdir(dirname(path), { recursive: true });
         await writeFile(path, body.content, "utf8");
         res.writeHead(204);
         return res.end();
       } catch (error) {
+        if (refused(res, error)) return;
         const { status, message } = fsError(error);
         return json(res, status, { error: message });
       }
@@ -408,17 +1186,51 @@ async function handle(req, res) {
     case "/v1/mkdir": {
       const path = absolutePath(body.path);
       try {
+        await confineWrite(path);
         await mkdir(path, { recursive: true });
         res.writeHead(204);
         return res.end();
       } catch (error) {
+        if (refused(res, error)) return;
         const { status, message } = fsError(error);
         return json(res, status, { error: message });
       }
     }
+    case "/v1/project": {
+      // What doctor reads (#613): container paths only, never the host's, and the folder's device and inode, which
+      // doctor compares with the ones the installer recorded.
+      const { roots: _roots, ...state } = await projectState();
+      let identity = {};
+      if (PROJECT_DIR) {
+        try {
+          const info = await stat(PROJECT_DIR, { bigint: true });
+          identity = { dev: String(info.dev), ino: String(info.ino) };
+        } catch { /* not there: mounted is false, and the problem says why */ }
+      }
+      // Hook managers in .git/hooks (#613): named, never refused.
+      const hooks = PROJECT_DIR && state.mounted ? { hookManagers: await hookManagers().catch(() => null) } : {};
+      return json(res, 200, { ...state, ...identity, ...hooks, uid: process.getuid?.(), gid: process.getgid?.() });
+    }
     default:
       return json(res, 404, { error: "not found" });
   }
+}
+
+// Never as root (#613): the sandbox runs as the project folder's owner, and a uid or gid of 0 (a hand-edited
+// .env, an override) would make the agent's files root's on the host.
+if (typeof process.getuid === "function" && (process.getuid() === 0 || process.getgid() === 0 || process.getgroups().includes(0))) {
+  console.error("[mindstone-sandbox] refusing to start as uid or gid 0 (root): set MINDSTONE_SANDBOX_UID and MINDSTONE_SANDBOX_GID in .env to the project folder's owner, or re-run the installer");
+  process.exit(1);
+}
+if (process.env.SANDBOX_PROJECT_DIR !== undefined && process.env.SANDBOX_PROJECT_DIR !== "" && !isAbsolute(process.env.SANDBOX_PROJECT_DIR)) {
+  console.error("[mindstone-sandbox] refusing to start: SANDBOX_PROJECT_DIR must be an absolute path");
+  process.exit(1);
+}
+if (PROJECT_DIR) {
+  projectState().then((state) => {
+    if (state.problem) console.error(`[mindstone-sandbox] project folder ${PROJECT_DIR}: ${state.problem}; writes and commands are refused until it is mounted as the installer's files mount it`);
+    else console.log(`[mindstone-sandbox] project folder ${PROJECT_DIR} (read-write, .git read-only); scratch ${SCRATCH_DIR}`);
+  }, () => undefined);
 }
 
 const server = createServer((req, res) => {

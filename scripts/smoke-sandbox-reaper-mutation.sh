@@ -93,7 +93,8 @@ W1_CHECK="L5 an orphan started after the server, before the command, is reaped w
 total=$((total + 1))
 not_judged=""
 rm -rf "${SERVER_DIR}"; mkdir -p "${SERVER_DIR}"
-cp sandbox/server.mjs sandbox/reap.mjs "${SERVER_DIR}/"
+# The server with every module it imports beside it, as sandbox/Dockerfile copies them (git-sealed.mjs, #613).
+cp sandbox/server.mjs sandbox/reap.mjs sandbox/git-sealed.mjs "${SERVER_DIR}/"
 w1_ok=1
 edit "${SERVER_DIR}/server.mjs" '    child = spawn("/bin/bash", ["-c", body.command], { cwd, env: COMMAND_ENV, detached: true, stdio: ["ignore", "pipe", "pipe"] });\n' '    child = spawn("/bin/bash", ["-c", body.command], { cwd, env: COMMAND_ENV, detached: true, stdio: ["ignore", "pipe", "pipe"] });\n    child.startTicks = parseStat(readFileSync(`/proc/${child.pid}/stat`, "utf8"))?.start;\n' || w1_ok=0
 edit "${SERVER_DIR}/server.mjs" 'async function reapStrays() {' 'async function reapStrays(commandStart) {' || w1_ok=0
