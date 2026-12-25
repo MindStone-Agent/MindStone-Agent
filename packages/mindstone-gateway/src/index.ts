@@ -2148,7 +2148,7 @@ export function agentIdFromModel(config: MindStoneConfig | undefined, model: str
   if (m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]) && mayAddressAgent(config, m[1], audience)) return m[1];
   // Users' agents off (#555): a User agent's model is refused (consoleTurnCaller answers that they are off), never
   // answered by the default agent. A configured agent whose id takes the prefix keeps working while off.
-  if (looksLikeUserAgentModel(model) && !(m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]))) return NOT_A_USER_AGENT_ID;
+  if (!multiUserEnabled(config) && looksLikeUserAgentModel(model) && !(m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]))) return NOT_A_USER_AGENT_ID;
   return "default";
 }
 

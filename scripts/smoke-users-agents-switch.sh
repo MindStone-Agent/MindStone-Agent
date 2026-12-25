@@ -209,7 +209,8 @@ const INDEX = join(D, "agents", "index.json");
 const audit = () => existsSync(join(D, "admin", "audit.jsonl")) ? readFileSync(join(D, "admin", "audit.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
 const lastAudit = (action) => audit().filter((e) => e.action === action).at(-1);
 const stubCalls = () => readFileSync(process.env.STUB_RECORD, "utf8").split("\n").filter(Boolean).length;
-// Every file under the runtime folder but the gateway's own logs and state, the admin audit log and the stub's record:
+// Every file under the runtime folder but the gateway's own logs and state, the admin audit log, the release check's
+// file and the stub's record:
 // what a turn writes (transcripts, Pi sessions, memory, the usage ledger) shows here.
 const manifest = (root = process.env.MINDSTONE_AGENT_RUNTIME_DIR) => {
   const out = new Map();
@@ -217,7 +218,8 @@ const manifest = (root = process.env.MINDSTONE_AGENT_RUNTIME_DIR) => {
     for (const name of readdirSync(dir)) {
       const path = join(dir, name);
       const rel = relative(root, path);
-      if (rel === "mindstone/gateway" || rel === "mindstone/admin/audit.jsonl" || rel.endsWith(".log")) continue;
+      // The gateway's own background state (its start record, the release check's file) is written whatever a turn does.
+      if (rel === "mindstone/gateway" || rel === "mindstone/admin/audit.jsonl" || rel === "mindstone/admin/updates.json" || rel.endsWith(".log")) continue;
       const st = lstatSync(path);
       if (st.isDirectory()) { out.set(rel + "/", "dir"); walk(path); }
       else out.set(rel, createHash("sha256").update(readFileSync(path)).digest("hex"));
