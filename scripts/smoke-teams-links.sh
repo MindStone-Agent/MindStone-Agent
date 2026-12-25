@@ -25,6 +25,10 @@ set -euo pipefail
 #   TR9  the owner reset of a User's Teams conversation (#531): off with classification off; the owner's own
 #        agent only, one answer for another User's agent and a missing one; the next message is in a new session
 #   TL9  no code is ever written to a file, a log or a prompt
+#   TL11 a live code inside other text: thrown away, never stored, never given to a model
+#   TL12 with replies held for approval, a linked sender is answered as before linking (no User reply in the
+#        install's approval queue)
+#   TL13 with Users' agents off: nothing is taken for a code, and a person's unlink still works
 # Binds gateway port base+156 and stub port base+157; the model stub takes a free port.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -88,7 +92,7 @@ const r = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-
 if (!r.wrote) { console.error("could not register the stub provider: " + r.error); process.exit(1); }' || fail setup "the stub provider was not registered"
 
 write_config() {
-  TL_CLASSIFICATION="$1" python3 - <<'PY'
+  TL_CLASSIFICATION="$1" TL_SEND_POLICY="${2:-}" TL_MULTI_USER="${3:-on}" python3 - <<'PY'
 import json, os
 p = os.environ["CONFIG"]
 root = os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]
@@ -100,7 +104,7 @@ c["agents"] = {**c.get("agents", {}), "default": {**c.get("agents", {}).get("def
 c["onboarding"] = {**c.get("onboarding", {}), "identity": {"mode": "defer"}}
 c["memory"] = {**c.get("memory", {}), "vectorStore": "sqlite-vec", "autoRecall": False}
 c["memory"].pop("embeddingProvider", None)
-c["multiUser"] = {"enabled": True}
+c["multiUser"] = {"enabled": os.environ["TL_MULTI_USER"] == "on"}
 c.setdefault("gateway", {})["auth"] = {"mode": "token", "tokenEnv": "TL_GATEWAY_TOKEN"}
 c["gateway"]["consoleIdentity"] = {"publicKeys": [json.loads(os.environ["TL_IDENTITY_KEYS"])["publicKey"]]}
 c["gateway"]["admin"] = {"tokenEnv": "TL_ADMIN_TOKEN"}
@@ -117,6 +121,8 @@ c["channels"] = {"teams": {
   "allowedSenders": ["0a0a0a0a-0000-4000-8000-00000000000a", "0b0b0b0b-0000-4000-8000-00000000000b", "0c0c0c0c-0000-4000-8000-00000000000c",
                      "0d0d0d0d-0000-4000-8000-00000000000d", "0e0e0e0e-0000-4000-8000-00000000000e", "0f0f0f0f-0000-4000-8000-00000000000f"],
   "queueDrainMs": 250}}
+if os.environ["TL_SEND_POLICY"]:
+    c["channels"]["teams"]["sendPolicy"] = os.environ["TL_SEND_POLICY"]
 json.dump(c, open(p, "w"), indent=2)
 PY
 }
@@ -125,18 +131,20 @@ write_config off
 python3 - <<'PY'
 import json, os
 d = os.environ["DATA"]
-def rec(i, owner, name, created):
-    return {"id": i, "ownerKey": owner, "name": name, "description": "", "model": "stub/chat", "rankedRecall": False, "enabledPersonas": [], "skills": [], "sandbox": None, "createdAt": created, "updatedAt": created}
+def rec(i, owner, name, created, model="stub/chat"):
+    return {"id": i, "ownerKey": owner, "name": name, "description": "", "model": model, "rankedRecall": False, "enabledPersonas": [], "skills": [], "sandbox": None, "createdAt": created, "updatedAt": created}
 os.makedirs(d + "/agents", exist_ok=True)
 # ua-x2 is listed first and made later: the default is the oldest (ua-x1), never the first in the file.
 json.dump({"version": 2, "agents": [
   rec("ua-x2", "console:user-x", "Xavier two", "2026-12-02T00:00:00Z"),
   rec("ua-x1", "console:user-x", "Xavier one", "2026-12-01T00:00:00Z"),
   rec("ua-y1", "console:user-y", "Yara one", "2026-12-01T00:00:00Z"),
+  # On a model the install doesn't have (TR5): answered in words, nothing stored.
+  rec("ua-x3", "console:user-x", "Xavier three", "2026-12-03T00:00:00Z", "stub/missing"),
   # An Admin with a User agent of their own: their Teams default is still the connector's agent (TR4).
   rec("ua-a1", "console:user-a", "Admin one", "2026-12-01T00:00:00Z"),
 ]}, open(d + "/agents/index.json", "w"))
-for i, mark in [("ua-x1", "IDENT-X1-MARK"), ("ua-x2", "IDENT-X2-MARK"), ("ua-y1", "IDENT-Y1-MARK"), ("ua-a1", "IDENT-A1-MARK")]:
+for i, mark in [("ua-x3", "IDENT-X3-MARK"), ("ua-x1", "IDENT-X1-MARK"), ("ua-x2", "IDENT-X2-MARK"), ("ua-y1", "IDENT-Y1-MARK"), ("ua-a1", "IDENT-A1-MARK")]:
     os.makedirs(d + "/agents/" + i, exist_ok=True)
     open(d + "/agents/" + i + "/IDENTITY.md", "w").write("# " + i + "\n\n" + mark + ": this agent's identity.\n")
 PY
@@ -172,6 +180,18 @@ stop_gateway
 write_config on
 start_gateway TR9
 node scripts/smoke-teams-links.mjs reset || fail TR9 "see above"
+stop_gateway
+
+# TL12: replies held for approval.
+write_config off approval_required
+start_gateway TL12
+node scripts/smoke-teams-links.mjs approval || fail TL12 "see above"
+stop_gateway
+
+# TL13: Users' agents off.
+write_config off "" off
+start_gateway TL13
+node scripts/smoke-teams-links.mjs off || fail TL13 "see above"
 stop_gateway
 
 echo "Teams links smoke test passed"

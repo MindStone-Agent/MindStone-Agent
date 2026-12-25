@@ -110,7 +110,7 @@ import {
 } from "./user-agents.js";
 import { finishRemovalsAtStart, handleUserRequest, type UserApiDeps } from "./user-api.js";
 import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, testTurnPause } from "./store-work.js";
-import { confirmTeamsLinkCode, discardTeamsLinkCode, listTeamsLinks, noteTeamsLinkConversation, removeTeamsLinksOfUser, resolveTeamsLink, teamsConversationPart, teamsDefaultAgentId, teamsLinkCodeIn, TeamsLinksError, type TeamsLink, type TeamsLinkRole } from "./teams-links.js";
+import { confirmTeamsLinkCode, discardTeamsLinkCode, teamsLinkCodesWithin, listTeamsLinks, noteTeamsLinkConversation, removeTeamsLinksOfUser, resolveTeamsLink, teamsConversationPart, teamsDefaultAgentId, teamsLinkCodeIn, TeamsLinksError, type TeamsLink, type TeamsLinkRole } from "./teams-links.js";
 import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
 import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
 import { adminAgentsWriteDepsWithLock, withAdminWriteLock } from "./admin-write-lock.js";
@@ -12609,7 +12609,8 @@ export const TEAMS_LINK_INVALID_TEXT = "That code isn't valid or has expired. Ge
 export const TEAMS_LINK_RATE_LIMITED_TEXT = "Too many link attempts from this Teams account. Wait 10 minutes, then send a new code.";
 export const TEAMS_LINK_GROUP_TEXT =
   "Send a link code to me in a 1:1 chat, never here. Others can read this chat, so that code no longer works: get a new one in MindStone Console (Settings, Account, Microsoft Teams).";
-export const TEAMS_LINK_OFF_TEXT = "Linking a Teams account to a MindStone account isn't turned on for this install.";
+export const TEAMS_LINK_ALONE_TEXT =
+  "That message had a link code in it, so I didn't read it, and the code no longer works. Get a new one in MindStone Console (Settings, Account, Microsoft Teams) and send it to me on its own.";
 export const TEAMS_LINKS_UNAVAILABLE_TEXT = "Teams links can't be read on the gateway host right now. Ask your administrator to check it.";
 export const TEAMS_LINK_BROKEN_TEXT = "Teams linking isn't working on this install right now. Tell your MindStone Admin.";
 export const TEAMS_AGENT_UNAVAILABLE_TEXT =
@@ -12659,42 +12660,56 @@ async function teamsUserTurn(params: {
     writeConnectorRuntimeStatus({ connectorId, state: "running", lastError: `the Teams links file can't be used: ${detail}`, inboundCount: running.inboundCount, deniedCount: running.deniedCount, updatedAt: new Date().toISOString() });
   };
 
-  // A link code. Never stored, never logged, never given to a model, whatever the chat.
-  const code = teamsLinkCodeIn(params.triggerText) ?? teamsLinkCodeIn(message.text);
-  if (code) {
-    try {
-      if (!direct) {
-        // Others can read a group chat or a channel: a live code posted there is thrown away.
-        if (discardTeamsLinkCode(dataDir, code)) appendAdminAudit(dataDir, { action: "teams_link_code_discarded", connector: connectorId, chatType: message.chatType ?? "unknown" });
-        if (params.respond) await notice(TEAMS_LINK_GROUP_TEXT);
-        return { kind: "handled" };
+  // Link codes exist only with Users' agents on. Off, every message is answered as it always was.
+  if (multiUserEnabled(config)) {
+    // A code sent alone in a 1:1 chat: the confirm. Never stored, never logged, never given to a model.
+    const code = direct ? teamsLinkCodeIn(params.triggerText) ?? teamsLinkCodeIn(message.text) : undefined;
+    if (code) {
+      try {
+        const tenantId = typeof message.metadata?.teamsTenantId === "string" ? message.metadata.teamsTenantId : undefined;
+        if (!message.senderId || !tenantId) {
+          await notice(TEAMS_LINK_INVALID_TEXT);
+          return { kind: "handled" };
+        }
+        const confirmed = confirmTeamsLinkCode(dataDir, { canonicalCode: code, senderAadObjectId: message.senderId, tenantId, senderLabel: message.senderLabel });
+        if (confirmed.ok) {
+          appendAdminAudit(dataDir, { action: "teams_linked", userId: confirmed.userId, role: confirmed.role, source: "code", relinked: confirmed.relinked, sender: message.senderId, ...(confirmed.replacedSenders.length ? { replacedSenders: confirmed.replacedSenders } : {}) });
+          await notice(TEAMS_LINKED_TEXT);
+        } else {
+          appendAdminAudit(dataDir, { action: "teams_link_refused", reason: confirmed.reason, sender: message.senderId });
+          await notice(confirmed.reason === "rate_limited" ? TEAMS_LINK_RATE_LIMITED_TEXT : TEAMS_LINK_INVALID_TEXT);
+        }
+      } catch (error) {
+        linkStoreBroken(error);
+        await notice(TEAMS_LINK_BROKEN_TEXT);
       }
-      if (!multiUserEnabled(config)) {
-        await notice(TEAMS_LINK_OFF_TEXT);
-        return { kind: "handled" };
-      }
-      const tenantId = typeof message.metadata?.teamsTenantId === "string" ? message.metadata.teamsTenantId : undefined;
-      if (!message.senderId || !tenantId) {
-        await notice(TEAMS_LINK_INVALID_TEXT);
-        return { kind: "handled" };
-      }
-      const confirmed = confirmTeamsLinkCode(dataDir, { canonicalCode: code, senderAadObjectId: message.senderId, tenantId });
-      if (confirmed.ok) {
-        appendAdminAudit(dataDir, { action: "teams_linked", userId: confirmed.userId, role: confirmed.role, source: "code", relinked: confirmed.relinked });
-        await notice(TEAMS_LINKED_TEXT);
-      } else {
-        appendAdminAudit(dataDir, { action: "teams_link_refused", reason: confirmed.reason });
-        await notice(confirmed.reason === "rate_limited" ? TEAMS_LINK_RATE_LIMITED_TEXT : TEAMS_LINK_INVALID_TEXT);
-      }
-    } catch (error) {
-      linkStoreBroken(error);
-      await notice(TEAMS_LINK_BROKEN_TEXT);
+      return { kind: "handled" };
     }
-    return { kind: "handled" };
+    // A live code anywhere else (inside other text, or in a group chat or a channel, where others read it): thrown
+    // away, and the message isn't stored or answered by a model. Code-shaped text that isn't a live code is ordinary.
+    const within = [...new Set([...teamsLinkCodesWithin(params.triggerText), ...teamsLinkCodesWithin(message.text)])];
+    if (within.length > 0) {
+      let discarded = 0;
+      try {
+        for (const candidate of within) if (discardTeamsLinkCode(dataDir, candidate)) discarded += 1;
+      } catch (error) {
+        linkStoreBroken(error);
+        if (params.respond) await notice(TEAMS_LINK_BROKEN_TEXT);
+        return { kind: "handled" };
+      }
+      if (discarded > 0) {
+        appendAdminAudit(dataDir, { action: "teams_link_code_discarded", connector: connectorId, chatType: message.chatType ?? "unknown", ...(message.senderId ? { sender: message.senderId } : {}) });
+        if (params.respond) await notice(direct ? TEAMS_LINK_ALONE_TEXT : TEAMS_LINK_GROUP_TEXT);
+        return { kind: "handled" };
+      }
+    }
   }
 
   // A linked sender's 1:1 message. Group chats and channels, and any sender with no link, are answered as before.
   if (!direct || !message.senderId || !multiUserEnabled(config)) return undefined;
+  // Replies that wait for approval are decided in the install's queue, which the Admin reads: a User's own agent's
+  // replies never go there. With approval_required, a linked sender is answered as before linking.
+  if (connectorSendPolicy(connectorId, channelConfig) === "approval_required") return undefined;
   let link: TeamsLink | undefined;
   try {
     link = resolveTeamsLink(dataDir, message.senderId);

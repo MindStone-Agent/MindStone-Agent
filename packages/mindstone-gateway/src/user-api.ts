@@ -52,7 +52,7 @@ import {
 } from "@mindstone-agent/core";
 import { decideAdminAccess } from "./admin-api.js";
 import { callerOwns, claimsUserAgent, userAgentSessionKey, type TurnCaller } from "./user-agents.js";
-import { issueTeamsLinkCode, removeTeamsLinksOfUser, setTeamsLinkAgent, teamsConversationPart, teamsDefaultAgentId, teamsLinkOfUser, TeamsLinksError, type TeamsLinkRole } from "./teams-links.js";
+import { issueTeamsLinkCode, refreshTeamsLinkRole, removeTeamsLinksOfUser, setTeamsLinkAgent, teamsConversationPart, teamsDefaultAgentId, teamsLinkOfUser, TeamsLinksError, type TeamsLinkRole } from "./teams-links.js";
 
 /** What the routes take from the gateway (index.ts), so this module never imports it. */
 export type UserApiDeps = {
@@ -240,8 +240,11 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
   const config = deps.readConfig(configPath).config;
-  // Off (or no config has ever loaded): the routes don't exist, byte for byte the gateway's own "not found".
-  if (!multiUserEnabled(config)) return deps.sendJson(res, 404, NOT_FOUND);
+  // Off (or no config has ever loaded): the routes don't exist, byte for byte the gateway's own "not found". One is
+  // kept (#491): a person's unlink, so the Console can end a Teams link made while Users' agents were on (deleting
+  // the account), and the link never routes again when they're turned back on.
+  const unlinkWhileOff = url.pathname === "/user/teams/link" && req.method === "DELETE";
+  if (!multiUserEnabled(config) && !unlinkWhileOff) return deps.sendJson(res, 404, NOT_FOUND);
   // The role as the identity check recorded it (#394), as the gateway's other any-role routes (usage, a plan) read it.
   const gate = decideAdminAccess({ config, configPath, headers: req.headers, userRole: deps.userRoleOf(req), anyRole: true });
   if (!gate.allowed) return deps.sendJson(res, gate.status, { ok: false, error: gate.error });
@@ -390,14 +393,19 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
         return;
       }
       if (req.method === "GET") {
+        // The role the Console signed now: the default agent follows a promote or a demote.
+        refreshTeamsLinkRole(paths.dataDir, userId, role);
         const link = teamsLinkOfUser(paths.dataDir, userId);
         const owned = ownedAgents(config, caller, paths.dataDir).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
         deps.sendJson(res, 200, {
           ok: true,
           linked: Boolean(link),
-          ...(link ? { linkedAt: link.linkedAt, source: link.source } : {}),
+          // Which Teams account it is: its display name when it linked.
+          ...(link ? { linkedAt: link.linkedAt, source: link.source, ...(link.senderLabel ? { linkedAs: link.senderLabel } : {}) } : {}),
           // null: the default, which is defaultAgentId (null there: the connector's agent).
           agentId: link?.agentId ?? null,
+          // false: the chosen agent was removed or isn't the caller's any more, so Teams answers that it isn't available.
+          agentAvailable: !link?.agentId || owned.some((agent) => agent.id === link.agentId),
           defaultAgentId: teamsDefaultAgentId(role, owned) ?? null,
           // An Admin's first choice is the connector's agent, as before linking.
           choices: [...(role === "admin" ? [{ id: null, name: "The install's agent" }] : []), ...owned.map((agent) => ({ id: agent.id, name: agent.name }))],
@@ -416,6 +424,7 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
           if (!owned?.ok || !owned.record) return notFound(agentId);
         }
         if (!setTeamsLinkAgent(paths.dataDir, userId, agentId ?? undefined)) return refuse(404, { error: TEAMS_NOT_LINKED_TEXT, code: "not_linked" });
+        refreshTeamsLinkRole(paths.dataDir, userId, role);
         audit({ action: "teams_link_agent_set", agentId: agentId ?? null });
         deps.sendJson(res, 200, { ok: true, agentId: agentId ?? null });
         return;

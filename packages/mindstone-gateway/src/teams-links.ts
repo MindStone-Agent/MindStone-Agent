@@ -13,8 +13,9 @@ import { join } from "node:path";
  * **The code's rules.** 80 random bits (16 base32 characters, shown in four groups); single use; bound to the account
  * that asked for it; 10 minutes; at most TEAMS_LINK_CODE_ISSUES_PER_WINDOW issued per account and
  * TEAMS_LINK_CONFIRM_ATTEMPTS_PER_WINDOW tried per sender in TEAMS_LINK_WINDOW_MS. Only its SHA-256 is stored, compared
- * in constant time; the code is never written in clear or logged. The caller accepts it only in a 1:1 chat and never
- * passes it to a model.
+ * in constant time; the code is never written in clear or logged. The caller accepts it only in a 1:1 chat, as the whole
+ * message, and never passes it to a model; a live code anywhere else (inside other text, or in a group chat or channel)
+ * is thrown away and the message isn't stored.
  *
  * **Sources.** `resolveTeamsLink` reads the links made with a code. When Entra sign-in for the Console lands (#393), a
  * second source (an account signed in through Entra, matched by tenant and object id) plugs in beside it and returns
@@ -36,7 +37,7 @@ export type TeamsLinkRole = "user" | "admin";
 export type TeamsLink = {
   /** The Console account (LibreChat user id) the sender is linked to. */
   userId: string;
-  /** The account's role when it linked: an Admin's default Teams agent is the install's. */
+  /** The account's role, as of its last signed Console request about the link: an Admin's default Teams agent is the install's. */
   role: TeamsLinkRole;
   /** The tenant the linking message came from. */
   tenantId: string;
@@ -47,6 +48,8 @@ export type TeamsLink = {
   agentId?: string;
   /** The last 1:1 Teams conversation id, for the owner's reset route. */
   lastConversationId?: string;
+  /** The Teams display name that sent the code, so the account can see which Teams account it is linked to. */
+  senderLabel?: string;
 };
 
 type CodeEntry = { userId: string; role: TeamsLinkRole; expiresAt: number };
@@ -109,13 +112,30 @@ function showCode(canonical: string): string {
   return canonical.match(/.{4}/g)!.join("-");
 }
 
+/** A code as shown: four groups of four base32 characters, joined by dashes (case ignored). */
+const CODE_SHAPE = "([A-Za-z2-7]{4})-([A-Za-z2-7]{4})-([A-Za-z2-7]{4})-([A-Za-z2-7]{4})";
+const CODE_ALONE = new RegExp(`^\\s*${CODE_SHAPE}\\s*$`);
+const CODE_WITHIN = new RegExp(`(?<![A-Za-z0-9-])${CODE_SHAPE}(?![A-Za-z0-9-])`, "g");
+/** The most code-shaped pieces of one message that are checked against the live codes. */
+const CODES_CHECKED_PER_MESSAGE = 5;
+
 /**
- * The canonical code in a message, or undefined: 16 base32 characters, case and the group dashes or spaces ignored,
- * optionally after the word "link". Nothing else may be in the message, so ordinary text is never taken for a code.
+ * The canonical code when a message is a code and nothing else, or undefined. Only the shown form counts (four
+ * groups joined by dashes): ordinary words, even four words of four letters, are never taken for a code.
  */
 export function teamsLinkCodeIn(text: string): string | undefined {
-  const match = /^\s*(?:link\s+)?([A-Za-z2-7]{4})[\s-]?([A-Za-z2-7]{4})[\s-]?([A-Za-z2-7]{4})[\s-]?([A-Za-z2-7]{4})\s*$/i.exec(text);
+  const match = CODE_ALONE.exec(text);
   return match ? `${match[1]}${match[2]}${match[3]}${match[4]}`.toUpperCase() : undefined;
+}
+
+/** Every code-shaped piece of a message (at most CODES_CHECKED_PER_MESSAGE), canonical, for the discard check. */
+export function teamsLinkCodesWithin(text: string): string[] {
+  const found = new Set<string>();
+  for (const match of text.matchAll(CODE_WITHIN)) {
+    found.add(`${match[1]}${match[2]}${match[3]}${match[4]}`.toUpperCase());
+    if (found.size >= CODES_CHECKED_PER_MESSAGE) break;
+  }
+  return [...found];
 }
 
 /** A sliding-window limiter in memory: at most `max` events per key in `windowMs`. */
@@ -171,7 +191,7 @@ export function issueTeamsLinkCode(dataDir: string, account: { userId: string; r
 }
 
 export type TeamsLinkConfirmation =
-  | { ok: true; userId: string; role: TeamsLinkRole; relinked: boolean }
+  | { ok: true; userId: string; role: TeamsLinkRole; relinked: boolean; replacedSenders: string[] }
   | { ok: false; reason: "invalid" | "expired" | "rate_limited" };
 
 /**
@@ -181,7 +201,7 @@ export type TeamsLinkConfirmation =
  */
 export function confirmTeamsLinkCode(
   dataDir: string,
-  input: { canonicalCode: string; senderAadObjectId: string; tenantId: string },
+  input: { canonicalCode: string; senderAadObjectId: string; tenantId: string; senderLabel?: string },
   now = Date.now(),
 ): TeamsLinkConfirmation {
   const sender = input.senderAadObjectId.trim().toLowerCase();
@@ -202,13 +222,14 @@ export function confirmTeamsLinkCode(
     writeLinksFile(dataDir, file);
     return { ok: false, reason: "expired" };
   }
-  let relinked = false;
+  const replacedSenders: string[] = [];
   for (const [aad, link] of Object.entries(file.links)) {
     if (link.userId === entry.userId && aad !== sender) {
       delete file.links[aad];
-      relinked = true;
+      replacedSenders.push(aad);
     }
   }
+  const label = labelOf(input.senderLabel);
   const previous = file.links[sender];
   file.links[sender] = {
     userId: entry.userId,
@@ -218,9 +239,30 @@ export function confirmTeamsLinkCode(
     linkedAt: new Date(now).toISOString(),
     // The same person relinking the same Teams identity keeps their agent choice.
     ...(previous?.userId === entry.userId && previous.agentId ? { agentId: previous.agentId } : {}),
+    ...(label ? { senderLabel: label } : {}),
   };
   writeLinksFile(dataDir, file);
-  return { ok: true, userId: entry.userId, role: entry.role, relinked: relinked || (previous !== undefined && previous.userId !== entry.userId) };
+  return { ok: true, userId: entry.userId, role: entry.role, relinked: replacedSenders.length > 0 || (previous !== undefined && previous.userId !== entry.userId), replacedSenders };
+}
+
+/** A Teams display name as kept: one line, no control or format characters, at most 100 characters. */
+function labelOf(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const label = value.replace(/[\p{Cc}\p{Cf}]/gu, " ").replace(/\s+/g, " ").trim().slice(0, 100);
+  return label || undefined;
+}
+
+/** Keep the account's role current (its signed Console requests say what it is now). */
+export function refreshTeamsLinkRole(dataDir: string, userId: string, role: TeamsLinkRole): void {
+  const file = readLinksFile(dataDir);
+  let changed = false;
+  for (const link of Object.values(file.links)) {
+    if (link.userId === userId && link.role !== role) {
+      link.role = role;
+      changed = true;
+    }
+  }
+  if (changed) writeLinksFile(dataDir, file);
 }
 
 /**
@@ -319,9 +361,9 @@ export function removeTeamsLinksOfUser(dataDir: string, userId: string): boolean
 }
 
 /** Every link, for the Admin's list: who, how and when, and which agent; never a message, never a code. */
-export function listTeamsLinks(dataDir: string): Array<{ userId: string; role: TeamsLinkRole; source: "code" | "entra"; linkedAt: string; agentId?: string; senderAadObjectId: string }> {
+export function listTeamsLinks(dataDir: string): Array<{ userId: string; role: TeamsLinkRole; source: "code" | "entra"; linkedAt: string; agentId?: string; senderAadObjectId: string; senderLabel?: string }> {
   const file = readLinksFile(dataDir);
   return Object.entries(file.links)
-    .map(([aad, link]) => ({ userId: link.userId, role: link.role, source: link.source, linkedAt: link.linkedAt, ...(link.agentId ? { agentId: link.agentId } : {}), senderAadObjectId: aad }))
+    .map(([aad, link]) => ({ userId: link.userId, role: link.role, source: link.source, linkedAt: link.linkedAt, ...(link.agentId ? { agentId: link.agentId } : {}), senderAadObjectId: aad, ...(link.senderLabel ? { senderLabel: link.senderLabel } : {}) }))
     .sort((a, b) => (a.linkedAt < b.linkedAt ? -1 : 1));
 }

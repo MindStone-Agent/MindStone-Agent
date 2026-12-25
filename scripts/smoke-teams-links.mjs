@@ -137,9 +137,10 @@ const storedIn = (needle) => ({
   install: holding(installFiles(), needle).length > 0,
   x1: holding(filesUnder(userStore("ua-x1")), needle).length > 0,
   x2: holding(filesUnder(userStore("ua-x2")), needle).length > 0,
+  x3: holding(filesUnder(userStore("ua-x3")), needle).length > 0,
   y1: holding(filesUnder(userStore("ua-y1")), needle).length > 0,
 });
-const nowhere = { install: false, x1: false, x2: false, y1: false };
+const nowhere = { install: false, x1: false, x2: false, x3: false, y1: false };
 const linksFile = () => JSON.parse(readFileSync(join(DATA, "connectors", "teams", "links.json"), "utf8"));
 const audits = () => {
   const dir = join(DATA, "admin");
@@ -161,13 +162,17 @@ if (PHASE === "links") {
   {
     const replies = await dm("TR0", AAD.X, "TR0-MARK hello");
     same("TR0", replies.length, 1, "replies to an unlinked sender");
+    // Four words of four letters, and one of sixteen, are ordinary text: answered by the model, never taken for a code.
+    answered("TR0", await dm("TR0", AAD.X, "what does this mean"), "four four-letter words in a 1:1 chat");
+    answered("TR0", await dm("TR0", AAD.X, "internationalize"), "a sixteen-letter word in a 1:1 chat");
+    answered("TR0", await group("TR0", AAD.X, "what does this mean", true), "four four-letter words in a group chat");
     same("TR0", storedIn("TR0-MARK"), { ...nowhere, install: true }, "where the unlinked message was stored");
   }
 
   // TL0: the link state and the choices, before linking.
   {
     const x = await linkOf("user-x");
-    same("TL0", [x.linked, x.agentId, x.defaultAgentId, x.choices.map((c) => c.id), x.chats], [false, null, "ua-x1", ["ua-x1", "ua-x2"], "direct"], "user-x's link state");
+    same("TL0", [x.linked, x.agentId, x.defaultAgentId, x.choices.map((c) => c.id), x.chats], [false, null, "ua-x1", ["ua-x1", "ua-x2", "ua-x3"], "direct"], "user-x's link state");
     const a = await linkOf("user-a", "admin");
     same("TL0", [a.linked, a.defaultAgentId, a.choices], [false, null, [{ id: null, name: "The install's agent" }, { id: "ua-a1", name: "Admin one" }]], "an Admin's link state");
   }
@@ -183,13 +188,13 @@ if (PHASE === "links") {
     if (ttl < 9 * 60_000 || ttl > 10 * 60_000 + 5_000) F("TL1", `the code lasts ${ttl} ms, not 10 minutes`);
     same("TL1", await dm("TL1", AAD.X, cx), [INVALID], "the first code after a second was issued");
     const chats = modelRecords().length;
-    // Lower case, no dashes, after the word "link": the same code.
-    same("TL1", await dm("TL1", AAD.X, `link ${issued.json.code.replace(/-/g, "").toLowerCase()}`), [LINKED], "the reply to a live code in a 1:1 chat");
+    // In lower case: the same code.
+    same("TL1", await dm("TL1", AAD.X, ` ${issued.json.code.toLowerCase()} `), [LINKED], "the reply to a live code in a 1:1 chat");
     same("TL1", modelRecords().length, chats, "model calls for a link code");
     const x = await linkOf("user-x");
-    same("TL1", [x.linked, x.source], [true, "code"], "user-x's link after the code");
+    same("TL1", [x.linked, x.source, x.linkedAs], [true, "code", "Smoke sender"], "user-x's link after the code");
     same("TL1", (await adminLinks()).map((l) => [l.userId, l.senderAadObjectId]), [["user-x", AAD.X]], "the Admin's list");
-    if (!audits().some((line) => line.includes('"teams_linked"') && line.includes('"user-x"'))) F("TL1", "no teams_linked audit line");
+    if (!audits().some((line) => line.includes('"teams_linked"') && line.includes('"user-x"') && line.includes(`"sender":"${AAD.X}"`))) F("TL1", "no teams_linked audit line naming the sender");
     // The link code message is stored nowhere (TL9 checks every code against every file).
   }
   const usedByX = codes[codes.length - 1];
@@ -271,6 +276,11 @@ if (PHASE === "links") {
     answered("TL6", await dm("TL6", AAD.W, "TL6-MARK hello"), "W's message");
     if (!modelRecords().slice(before)[0]?.prompt.includes("IDENT-Y1-MARK")) F("TL6", "W's turn did not run on user-y's agent");
     same("TL6", storedIn("TL6-MARK"), { ...nowhere, y1: true }, "where W's message was stored");
+    // Promoted to Admin: their default becomes the connector's agent; demoted again, their own.
+    same("TL6", (await linkOf("user-y", "admin")).defaultAgentId, null, "user-y's default as an Admin");
+    same("TL6", await dm("TL6", AAD.W, "TL6B-MARK hello").then((r) => r.length), 1, "W's message after the promote");
+    same("TL6", storedIn("TL6B-MARK"), { ...nowhere, install: true }, "where W's message went after the promote");
+    same("TL6", (await linkOf("user-y", "user")).defaultAgentId, "ua-y1", "user-y's default as a User again");
   }
 
   // TL8: one link per account. Y's next code, sent by Y, moves user-y's link from W to Y.
@@ -327,6 +337,13 @@ if (PHASE === "links") {
     writeFileSync(join(DATA, "connectors", "teams", "links.json"), JSON.stringify(file, null, 2));
     same("TR5", await dm("TR5", AAD.X, "TR5-MARK again"), [UNAVAILABLE], "the reply for a missing agent");
     same("TR5", modelRecords().length, before, "model calls");
+    same("TR5", (await linkOf("user-x")).agentAvailable, false, "the link state with the chosen agent gone");
+    // The User's own agent on a model the install doesn't have: answered in words, nothing stored, no model call.
+    same("TR5", (await call("PUT", "/user/teams/link", as("user-x"), { agentId: "ua-x3" })).status, 200, "choosing ua-x3");
+    const noModel = await dm("TR5", AAD.X, "TR5B-MARK hello");
+    if (noModel.length !== 1 || String(noModel[0]).startsWith("CHAT-REPLY-OK") || !/model/i.test(String(noModel[0]))) F("TR5", `the reply for an agent with no model: ${JSON.stringify(noModel)}`);
+    same("TR5", modelRecords().length, before, "model calls after the agent with no model");
+    same("TR5", storedIn("TR5B-MARK"), nowhere, "where the message to an agent with no model was stored");
     same("TR5", storedIn("TR5-MARK"), nowhere, "where the refused messages were stored");
     same("TR5", (await call("PUT", "/user/teams/link", as("user-x"), { agentId: null })).status, 200, "back to the default");
   }
@@ -339,6 +356,18 @@ if (PHASE === "links") {
     same("TR6", storedIn("TR6-MARK"), { ...nowhere, install: true }, "where the next message was stored");
     same("TR6", (await call("DELETE", "/admin/teams/links/user-x", as("user-a", "admin"))).json?.removed, false, "a second revoke");
     if (!audits().some((line) => line.includes('"teams_link_revoked"') && line.includes('"user-x"'))) F("TR6", "no teams_link_revoked audit line");
+  }
+
+  // TL11: a live code inside other text, in a 1:1 chat: thrown away, never stored, never given to a model.
+  {
+    const cy4 = await code("TL11", "user-y");
+    const before = modelRecords().length;
+    same("TL11", await dm("TL11", AAD.Y, `TL11-MARK here is my code ${cy4} thanks`), [T.TEAMS_LINK_ALONE_TEXT], "a live code inside other text");
+    same("TL11", modelRecords().length, before, "model calls");
+    same("TL11", storedIn("TL11-MARK"), nowhere, "where the message was stored");
+    same("TL11", Object.values(linksFile().codes).filter((entry) => entry.userId === "user-y").length, 0, "user-y's codes after it");
+    same("TL11", await dm("TL11", AAD.Y, cy4), [INVALID], "the same code sent alone afterwards");
+    same("TL11", (await linkOf("user-y")).linked, true, "user-y is still linked to Y");
   }
 
   // TR7: the User's unlink.
@@ -410,6 +439,27 @@ if (PHASE === "links") {
   if (overlap.length) F("TR9", `the message after the reset is in the same session file as the one before: ${overlap.join(", ")}`);
   same("TR9", storedIn("TR9-AFTER").install, false, "the install store after the reset");
   console.log("reset ok");
+} else if (PHASE === "approval") {
+  // TL12: with replies held for approval, a linked sender is answered as before linking: a User's private replies are
+  // never written to the install's approval queue, which the Admin reads.
+  await dm("TL12", AAD.X, "TL12-MARK hello", { reply: false });
+  await sleep(3_000);
+  same("TL12", storedIn("TL12-MARK"), { ...nowhere, install: true }, "where the held turn was stored");
+  const approvals = filesUnder(join(DATA, "approvals"));
+  // The control: the held path ran (the connector's agent's draft is waiting in the install's queue).
+  if (holding(approvals, "connector_send").length === 0) F("TL12", "no draft was held: the approval path never ran");
+  if (holding(approvals, "user:").length > 0) F("TL12", "a User agent's session is in the install's approval queue");
+  console.log("approval ok");
+} else if (PHASE === "off") {
+  // TL13: with Users' agents off, nothing is taken for a code, and a person's unlink still works (account deletion).
+  answered("TL13", await dm("TL13", AAD.X, "AAAA-BBBB-CCCC-DDDD"), "a code-shaped message with Users' agents off");
+  answered("TL13", await dm("TL13", AAD.X, "TL13-MARK hello"), "a linked sender's message with Users' agents off");
+  same("TL13", storedIn("TL13-MARK"), { ...nowhere, install: true }, "where it was stored");
+  const unlinked = await call("DELETE", "/user/teams/link", as("user-x"));
+  same("TL13", [unlinked.status, unlinked.json?.removed], [200, true], "the unlink with Users' agents off");
+  same("TL13", Object.values(linksFile().links).some((link) => link.userId === "user-x"), false, "user-x's link after it");
+  same("TL13", (await call("GET", "/user/teams/link", as("user-x"))).status, 404, "the other routes with Users' agents off");
+  console.log("off ok");
 } else {
   F("setup", `unknown phase ${PHASE}`);
 }
