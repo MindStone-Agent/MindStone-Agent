@@ -12685,15 +12685,22 @@ async function sendConnectorNotice(params: { connectorId: string; ctx: Connector
   await drain(queue);
 }
 
-/** The `/agent` list (#772): the person's own choices only, the current one marked. */
-function teamsAgentListText(choices: ReadonlyArray<{ id: string | undefined; name: string }>, current: string | undefined, role: TeamsLinkRole): string {
-  if (choices.length === 0) return "You have no agents of your own yet, so the shared agent answers you here. Make one in MindStone Console.";
+/**
+ * The `/agent` list (#772): the person's own choices only, the current one marked. `stale`: the choice saved for
+ * Teams is an agent that is gone or no longer theirs, so Teams refuses their messages until they choose again.
+ */
+function teamsAgentListText(choices: ReadonlyArray<{ id: string | undefined; name: string }>, current: string | undefined, stale: boolean): string {
   const lines = choices.map((choice, index) => {
     const label = choice.id === undefined ? "the shared agent (send /agent shared)" : choice.name;
     return `${index + 1}. ${label}${choice.id === current ? " (answers you now)" : ""}`;
   });
-  const head = role === "admin" || choices.some((choice) => choice.id === current) ? "Your agents for this chat:" : "Your agents for this chat (the shared agent answers you now):";
-  return `${head}\n${lines.join("\n")}\nSend /agent <name> to switch.`;
+  if (stale) {
+    return choices.length === 0
+      ? "The agent you chose for Teams isn't available, and you have no agents of your own to choose. Make one in MindStone Console."
+      : `The agent you chose for Teams isn't available. Your agents for this chat:\n${lines.join("\n")}\nSend /agent <name> to choose another.`;
+  }
+  if (choices.length === 0) return "You have no agents of your own yet, so the shared agent answers you here. Make one in MindStone Console.";
+  return `Your agents for this chat:\n${lines.join("\n")}\nSend /agent <name> to switch.`;
 }
 
 async function teamsUserTurn(params: {
@@ -12801,12 +12808,15 @@ async function teamsUserTurn(params: {
       ...(agentLink.role === "admin" ? [{ id: undefined, name: TEAMS_AGENT_SHARED_NAME }] : []),
       ...owned.map((agent) => ({ id: agent.id as string | undefined, name: agent.name })),
     ];
+    const stale = agentLink.agentId !== undefined && !owned.some((agent) => agent.id === agentLink.agentId);
     if (agentCommand.name === undefined) {
-      await notice(teamsAgentListText(choices, current, agentLink.role));
+      await notice(teamsAgentListText(choices, current, stale));
       return { kind: "handled" };
     }
     const wanted = userAgentNameKey(agentCommand.name);
-    const exact = choices.filter((choice) => userAgentNameKey(choice.name) === wanted);
+    // An Admin's "shared" always means the install's agent, even beside an agent of their own named Shared.
+    const keyword = agentLink.role === "admin" && wanted === TEAMS_AGENT_SHARED_NAME;
+    const exact = keyword ? choices.filter((choice) => choice.id === undefined) : choices.filter((choice) => userAgentNameKey(choice.name) === wanted);
     const matches = exact.length > 0 ? exact : choices.filter((choice) => userAgentNameKey(choice.name).startsWith(wanted));
     if (matches.length === 0) {
       // Another person's agent, a removed one and a name nobody has: one answer.
@@ -12818,13 +12828,27 @@ async function teamsUserTurn(params: {
       return { kind: "handled" };
     }
     const chosen = matches[0]!;
+    // The audit line first: no line, no switch. Ids and the role (an Admin's null is the shared agent, a User's their
+    // oldest), never the message.
     try {
-      // The audit line first: no line, no switch. Ids only, never the message.
-      appendAdminAudit(dataDir, { action: "teams_agent_switched", userId: agentLink.userId, from: agentLink.agentId ?? null, to: chosen.id ?? null, source: "teams" });
-      setTeamsLinkAgent(dataDir, agentLink.userId, chosen.id);
+      appendAdminAudit(dataDir, { action: "teams_agent_switched", userId: agentLink.userId, role: agentLink.role, from: agentLink.agentId ?? null, to: chosen.id ?? null, source: "teams" });
+    } catch (error) {
+      // Not the links file's fault: said in the log only, and nothing switches.
+      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a Teams agent switch was refused: its audit line couldn't be written (${error instanceof Error ? error.message : String(error)})\n`);
+      await notice(TEAMS_LINK_BROKEN_TEXT);
+      return { kind: "handled" };
+    }
+    let saved: boolean;
+    try {
+      saved = setTeamsLinkAgent(dataDir, agentLink.userId, chosen.id);
     } catch (error) {
       linkStoreBroken(error);
       await notice(TEAMS_LINK_BROKEN_TEXT);
+      return { kind: "handled" };
+    }
+    if (!saved) {
+      // The link was removed (by another process) after it was read above: nothing switched.
+      await notice(TEAMS_AGENT_LINK_FIRST_TEXT);
       return { kind: "handled" };
     }
     await notice(chosen.id ? `Done: ${chosen.name} answers you here now. MindStone Console shows the same choice.` : "Done: the shared agent answers you here now. MindStone Console shows the same choice.");

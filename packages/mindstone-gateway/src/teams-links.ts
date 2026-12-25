@@ -177,9 +177,13 @@ export function teamsLinkCodeIn(text: string): string | undefined {
  * The whole message must be the command, so ordinary text that mentions /agent is ordinary text.
  */
 export function teamsAgentCommandIn(text: string): { name?: string } | undefined {
-  const match = /^\s*\/agent(?:\s+([^\n]+?))?\s*$/i.exec(text.normalize("NFKC").replace(/\p{Cf}/gu, ""));
+  // Read as the person typed it, like a link code: a rich-text message's tags and entities don't hide the command.
+  const plain = plainTextOf(text);
+  const match = /^\s*\/agent(?:\s+([^\n]+?))?\s*$/i.exec(plain);
   if (!match) return undefined;
-  return match[1] ? { name: match[1] } : {};
+  // A name of only spaces (or a space and an invisible character, taken out above) is no name: the list.
+  const name = match[1]?.trim();
+  return name ? { name } : {};
 }
 
 /**
