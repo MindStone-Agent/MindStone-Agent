@@ -117,13 +117,15 @@ function showCode(canonical: string): string {
 const ENTITIES: Readonly<Record<string, string>> = Object.freeze({ nbsp: " ", ndash: "-", mdash: "-", minus: "-", hyphen: "-", dash: "-", lt: "<", gt: ">", amp: "&", quot: '"', apos: "'" });
 
 /**
- * A message as a person typed it: HTML entities decoded, compatibility forms folded (NFKC, so full-width letters,
- * brackets and most dash forms become plain ones), HTML tags (a rich-text paste in Teams) turned into spaces, and
- * invisible format characters taken out. Every step is linear in the text's length: a tag is `<` and then anything
- * but `<` or `>` up to a `>`, so a long run of `<` can't make it backtrack.
+ * A message as a person typed it: HTML tags (the literal markup of a rich-text paste in Teams) turned into spaces
+ * first, so text that only becomes `<...>` later (an escaped `&lt;`, a full-width bracket) is never taken for a tag;
+ * then HTML entities decoded, compatibility forms folded (NFKC, so full-width letters and most dash forms become
+ * plain ones), and invisible format characters taken out. Every step is linear in the text's length: a tag is `<` and
+ * then anything but `<` or `>` up to a `>`, so a long run of `<` can't make it backtrack.
  */
 function plainTextOf(text: string): string {
   return text
+    .replace(/<[^<>]*>/g, " ")
     .replace(/&#(\d{1,7});|&#x([0-9a-f]{1,6});|&([a-z]{2,8});/gi, (whole, decimal: string | undefined, hex: string | undefined, name: string | undefined) => {
       const point = decimal !== undefined ? Number(decimal) : hex !== undefined ? parseInt(hex, 16) : undefined;
       if (point !== undefined) return point <= 0x10ffff ? String.fromCodePoint(point) : whole;
@@ -131,7 +133,6 @@ function plainTextOf(text: string): string {
       return Object.hasOwn(ENTITIES, key) ? ENTITIES[key]! : whole;
     })
     .normalize("NFKC")
-    .replace(/<[^<>]*>/g, " ")
     .replace(/\p{Cf}/gu, "");
 }
 
@@ -151,12 +152,15 @@ const LOOSE_GROUP = "([A-Za-z0-9]{4})";
 const SEP = "[^A-Za-z0-9]{0,12}";
 const CODE_LOOSE = new RegExp(`(?<![A-Za-z0-9])(?=${LOOSE_GROUP}${SEP}${LOOSE_GROUP}${SEP}${LOOSE_GROUP}${SEP}${LOOSE_GROUP}(?![A-Za-z0-9]))`, "g");
 
-/** A loosely typed candidate as the code it might be: digits a person types for the letters the code uses. */
+/**
+ * A loosely typed candidate as the code it might be: digits a person types for the letters the code uses. 0 is read
+ * as O and 8 as B; every 1 is read as I, or every 1 as L (not a mix: that would be 2^k candidates).
+ */
 function candidatesOf(loose: string): string[] {
-  const folded = loose.toUpperCase().replace(/0/g, "O").replace(/1/g, "I").replace(/8/g, "B");
-  // A code has no 0, 1, 8 or 9: anything still holding a digit other than 2 to 7 can't be one.
-  if (/[^A-Z2-7]/.test(folded)) return [];
-  return folded.includes("I") ? [folded, folded.replace(/I/g, "L")] : [folded];
+  const folded = loose.toUpperCase().replace(/0/g, "O").replace(/8/g, "B");
+  // A code has no 0, 1, 8 or 9: anything holding a digit other than 1 to 7 can't be one.
+  if (/[^A-Z1-7]/.test(folded)) return [];
+  return folded.includes("1") ? [folded.replace(/1/g, "I"), folded.replace(/1/g, "L")] : [folded];
 }
 
 /**

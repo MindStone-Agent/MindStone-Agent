@@ -85,16 +85,18 @@ every held notice skips review|packages/mindstone-gateway/src/index.ts|    if (!
 an unreviewed send isn't audited|packages/mindstone-gateway/src/index.ts|    appendAdminAudit(runtimePathsFromEnv().dataDir, { action: "connector_notice_unreviewed",|    void ({ action: "connector_notice_unreviewed",
 a code typed with spaces isn't checked|packages/mindstone-gateway/src/teams-links.ts|const SEP = "[^A-Za-z0-9]{0,12}";|const SEP = "-";
 a code after other four-letter words isn't seen|packages/mindstone-gateway/src/teams-links.ts|const CODE_LOOSE = new RegExp(`(?<![A-Za-z0-9])(?=${LOOSE_GROUP}${SEP}${LOOSE_GROUP}${SEP}${LOOSE_GROUP}${SEP}${LOOSE_GROUP}(?![A-Za-z0-9]))`, "g");|const CODE_LOOSE = new RegExp(`(?<![A-Za-z0-9])${LOOSE_GROUP}${SEP}${LOOSE_GROUP}${SEP}${LOOSE_GROUP}${SEP}${LOOSE_GROUP}(?![A-Za-z0-9])`, "g");
-a rich-text paste isn't read as the code|packages/mindstone-gateway/src/teams-links.ts|    .normalize("NFKC")\n    .replace(/<[^<>]*>/g, " ")\n|    .normalize("NFKC")\n
+a rich-text paste isn't read as the code|packages/mindstone-gateway/src/teams-links.ts|  return text\n    .replace(/<[^<>]*>/g, " ")\n|  return text\n
 the discard check's failure passes the message on|packages/mindstone-gateway/src/index.ts|        if (params.respond) await notice(TEAMS_LINK_BROKEN_TEXT);\n        return { kind: "handled" };\n      }\n      if (discarded > 0) {|        return undefined;\n      }\n      if (discarded > 0) {
 the tag strip backtracks on a run of <|packages/mindstone-gateway/src/teams-links.ts|    .replace(/<[^<>]*>/g, " ")|    .replace(/<[^>]*>/g, " ")
-compatibility forms aren't folded|packages/mindstone-gateway/src/teams-links.ts|    })\n    .normalize("NFKC")\n    .replace(/<[^<>]*>/g, " ")|    })\n    .replace(/<[^<>]*>/g, " ")
-invisible format characters aren't taken out|packages/mindstone-gateway/src/teams-links.ts|    .replace(/<[^<>]*>/g, " ")\n    .replace(/\p{Cf}/gu, "");|    .replace(/<[^<>]*>/g, " ");
+compatibility forms aren't folded|packages/mindstone-gateway/src/teams-links.ts|    })\n    .normalize("NFKC")\n    .replace(/\p{Cf}/gu, "");|    })\n    .replace(/\p{Cf}/gu, "");
+invisible format characters aren't taken out|packages/mindstone-gateway/src/teams-links.ts|    .normalize("NFKC")\n    .replace(/\p{Cf}/gu, "");|    .normalize("NFKC");
 entities aren't decoded|packages/mindstone-gateway/src/teams-links.ts|      return Object.hasOwn(ENTITIES, key) ? ENTITIES[key]! : whole;|      return whole;
 the text as it came isn't scanned|packages/mindstone-gateway/src/teams-links.ts|  for (const form of [text, plainTextOf(text)]) {|  for (const form of [plainTextOf(text)]) {
-digits typed for letters aren't folded|packages/mindstone-gateway/src/teams-links.ts|  const folded = loose.toUpperCase().replace(/0/g, "O").replace(/1/g, "I").replace(/8/g, "B");|  const folded = loose.toUpperCase();
+digits typed for letters aren't folded|packages/mindstone-gateway/src/teams-links.ts|  const folded = loose.toUpperCase().replace(/0/g, "O").replace(/8/g, "B");|  const folded = loose.toUpperCase();
 a failed link audit is taken for a broken links file|packages/mindstone-gateway/src/index.ts|          } catch (error) {\n            // The link is made and the code used|          } catch (error) {\n            if (error) throw error;\n            // The link is made and the code used
 the unreviewed notice goes out without its audit line|packages/mindstone-gateway/src/index.ts|      return;\n    }\n  }\n  const connector = getConnector(connectorId);\n  const outbound = {|    }\n  }\n  const connector = getConnector(connectorId);\n  const outbound = {
+a 1 isn't read as L|packages/mindstone-gateway/src/teams-links.ts|[folded.replace(/1/g, "I"), folded.replace(/1/g, "L")]|[folded.replace(/1/g, "I")]
+the tag strip runs after the entities are decoded|packages/mindstone-gateway/src/teams-links.ts|  return text\n    .replace(/<[^<>]*>/g, " ")\n|  return text\n    .replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")\n    .replace(/<[^<>]*>/g, " ")\n
 EOT
 
 killed=0

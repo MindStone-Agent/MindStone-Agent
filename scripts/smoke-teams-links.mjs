@@ -384,6 +384,7 @@ if (PHASE === "links") {
     ["with slashes", (c) => `TL14-MARK ${c.replace(/-/g, "/")}`],
     ["in full-width forms", (c) => `TL14-MARK ${c.replace(/[A-Z0-9-]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 0xfee0))}`],
     ["with a zero-width space inside a group", (c) => `TL14-MARK ${c.slice(0, 2)}\u200b${c.slice(2)}`],
+    ["in escaped brackets, in full-width forms", (c) => `TL14-MARK &lt;${c.replace(/[A-Z0-9-]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 0xfee0))}&gt;`],
   ].entries()) {
     const account = `user-q-${index}`;
     const live = await code("TL14", account);
@@ -400,11 +401,27 @@ if (PHASE === "links") {
     if (/[OIB]/.test(live)) foldable = { live, account: `user-fold-${i}` };
   }
   if (!foldable) F("TL14", "no code with O, I or B in 10 tries");
+  // And one with an L, typed with a 1 for every L (while any I stays a letter).
+  let withL;
+  for (let i = 1; i <= 10 && !withL; i++) {
+    const live = await code("TL14", `user-fold-l-${i}`);
+    if (/L/.test(live)) withL = { live, account: `user-fold-l-${i}` };
+  }
+  if (!withL) F("TL14", "no code with L in 10 tries");
+  const beforeL = modelRecords().length;
+  same("TL14", await dm("TL14", AAD.Z, `TL14-MARK ${withL.live.replace(/L/g, "1")}`), [T.TEAMS_LINK_ALONE_TEXT], "a live code with a 1 for every L");
+  same("TL14", modelRecords().length, beforeL, "model calls for a live code with a 1 for every L");
   const beforeFold = modelRecords().length;
   same("TL14", await dm("TL14", AAD.Z, `TL14-MARK ${foldable.live.replace(/O/g, "0").replace(/I/g, "1").replace(/B/g, "8")}`), [T.TEAMS_LINK_ALONE_TEXT], "a live code with digits for O, I and B");
   same("TL14", modelRecords().length, beforeFold, "model calls for a live code with digits for letters");
   same("TL14", Object.values(linksFile().codes).filter((entry) => entry.userId === foldable.account).length, 0, "that code after it");
   same("TL14", storedIn("TL14-MARK"), nowhere, "where the messages with a live code were stored");
+
+  // TL15b: an escaped "<" the person typed is text, never a tag: a code sent after one is not confirmed.
+  {
+    const cy = await code("TL15", "user-fold-esc");
+    same("TL15", await dm("TL15", AAD.Z, `&lt;note to self&gt; ${cy}`), [T.TEAMS_LINK_ALONE_TEXT], "a code after an escaped <...>");
+  }
 
   // TL15: one long message (a run of "<", the kind that makes a careless tag strip backtrack) is answered quickly.
   {
