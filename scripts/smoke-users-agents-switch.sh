@@ -507,8 +507,8 @@ await group("R9", async () => {
 });
 
 await group("R13", async () => {
-  const keys = (entry) => Object.keys(entry ?? {}).filter((k) => k !== "at" || true).sort().join(",");
-  const pick = (action) => { const e = lastAudit(action); return e; };
+  const keys = (entry) => Object.keys(entry ?? {}).sort().join(",");
+  const pick = (action) => lastAudit(action);
   // Through the gateway's route.
   if ((await put({ enabled: false, maxAgentsPerUser: 5 })).status !== 200) F("R13", "the route turning off");
   if ((await put({ enabled: true, maxAgentsPerUser: 7 })).status !== 200) F("R13", "the route turning on");

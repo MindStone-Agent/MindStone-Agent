@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# Mutation check for the Users' agents switch (#555, slice A): each guarantee is turned off
+# in a copy of the tree, the copy is built, and scripts/smoke-users-agents-switch.sh must fail on the check named for that mutant (its first FAIL line must contain the
+# mutant's expected text). A mutant that leaves the smoke green, or that fails some other check first, fails this check.
+# Every mutant must build (a mutant that doesn't compile is a failure of this check, never a kill). The working tree is
+# never changed: mutants are built in a temporary copy that links node_modules and vendor. Binds the smoke's port
+# (base+152), one mutant at a time. Takes a while.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-users-agents-switch-mutation.XXXXXX")"
+# The exit status survives the trap: macOS bash 3.2 exits 0 after an unbound-variable error in a script with an EXIT
+# trap (and $? reads 0 inside it), so a run that didn't reach its end is a failure here unless it exited non-zero itself.
+trap 'status=$?; rm -rf "${WORK}"; if [[ "${status}" -eq 0 && "${REACHED_END:-}" != "1" ]]; then echo "Users agents switch mutation check stopped before its end." >&2; status=1; fi; exit "${status}"' EXIT
+cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
+echo "== Users agents switch mutation check =="
+
+rsync -a --exclude node_modules --exclude vendor --exclude .git ./ "${WORK}/tree/"
+ln -s "${PROJECT_ROOT}/vendor" "${WORK}/tree/vendor"
+mkdir -p "${WORK}/tree/node_modules"
+for entry in node_modules/* node_modules/.bin node_modules/.package-lock.json; do
+  [[ -e "${entry}" ]] || continue
+  name="$(basename "${entry}")"
+  [[ "${name}" == "@mindstone-agent" ]] && continue
+  ln -s "${PROJECT_ROOT}/${entry}" "${WORK}/tree/node_modules/${name}"
+done
+mkdir -p "${WORK}/tree/node_modules/@mindstone-agent"
+for pkg in core gateway cli pi-adapter; do ln -s "../../packages/mindstone-${pkg}" "${WORK}/tree/node_modules/@mindstone-agent/${pkg}"; done
+
+# --force: a file put back by rsync keeps its old time, so an incremental build would keep the last mutant's output.
+build() { (cd "${WORK}/tree" && npm run build:mindstone -- --force >"${WORK}/build.log" 2>&1); }
+run_smoke() {
+  (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-users-agents-switch.sh >"${WORK}/smoke.log" 2>&1) || return 1
+  # A pass is the smoke's own last line, not only its exit code.
+  grep -q "^Users agents switch smoke test passed.$" "${WORK}/smoke.log"
+}
+
+
+# name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement | the FAIL text that must
+# kill it (the smoke's first failure must contain it: a failure of some other check is not a kill). After the build, the
+# mutated file's built JavaScript must pass `node --check`; a mutant that fails it is broken, never killed.
+#
+# Not here, with reasons:
+# - the switch's file lock: a second writer would be another process between the two locked steps; the gateway's own
+#   writes are serialized by the admin write lock, and the smoke has no second process writing the config.
+# - the signed-request requirement for the route on its own: with a Console key set the gateway's identity check
+#   refuses an unsigned request naming a user before any route runs (smoke-signed-identity's mutants), and the route's
+#   own kid test is M2b.
+MUTANTS=""
+IFS= read -r -d '' MUTANTS <<'EOT' || true
+M1 the migration skipped (no marker written)|packages/mindstone-core/src/multi-user/switch.ts|  if (ran {PIPE}{PIPE} read.state === "absent") {|  if (false) {|FAIL R1: no migration marker
+M2 no key check (the usable-key test removed)|packages/mindstone-core/src/multi-user/switch.ts|  if (consoleKey && usable < 1) return refusal(|  if (false) return refusal(|FAIL R2: turned on without a Console key
+M2b the key id not checked (only the key count tested)|packages/mindstone-core/src/multi-user/switch.ts|    if (!verified {PIPE}{PIPE} !configuredConsoleKeyIds(current).includes(verified)) return refusal(|    if (false) return refusal(|FAIL R2b: a request verified with no key was accepted
+M3 the fallback to the default agent put back (off, a ua- model answers as default)|packages/mindstone-gateway/src/index.ts|  if (looksLikeUserAgentModel(model) && !(m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]))) return NOT_A_USER_AGENT_ID;|  if (false) return NOT_A_USER_AGENT_ID;|FAIL R3: side effects of a ua- turn while off (chat): the model was called
+M3b the readable off refusal dropped (the generic refusal instead)|packages/mindstone-gateway/src/index.ts|  if (agentId === NOT_A_USER_AGENT_ID && !multiUserEnabled(config)) removed = {|  if (false) removed = {|FAIL R3: the chat answer doesn't say Users' agents are off
+M4 the cap not written|packages/mindstone-core/src/multi-user/switch.ts|multiUser.maxAgentsPerUser = change.maxAgentsPerUser;|multiUser.maxAgentsPerUser = stored.maxAgentsPerUser;|FAIL R4: cap unchanged
+M5 the limit off by one|packages/mindstone-core/src/wizard/config.ts|maxAgents > MAX_AGENTS_PER_USER_LIMIT)) issues.push|maxAgents > MAX_AGENTS_PER_USER_LIMIT + 1)) issues.push|FAIL R5: 1001 accepted
+M6 the generic-write refusal dropped (multiUser no longer host-only)|packages/mindstone-gateway/src/index.ts|  /^(.+\.)?multiUser(\.{PIPE}$)/,\n|\n|FAIL R6: a multiUser key carried in
+M6b multiUser an editable section|packages/mindstone-gateway/src/admin-api.ts|  "workspace",\n] as const;|  "workspace",\n  "multiUser",\n] as const;|FAIL R6: a generic write of multiUser.enabled answered
+M7 the advanced-settings permission not checked|packages/mindstone-gateway/src/users-agents-api.ts|    if (!deps.advancedSettings()) return refuse(403,|    if (false) return refuse(403,|FAIL R7: without the advanced-settings permission
+M8 the bootId never changes|packages/mindstone-gateway/src/index.ts|const GATEWAY_BOOT_ID = randomUUID();|const GATEWAY_BOOT_ID = "00000000-0000-4000-8000-000000000000";|FAIL R8: bootId unchanged across a restart
+M8b the doctor's answer without the bootId|packages/mindstone-gateway/src/index.ts|      bootId: GATEWAY_BOOT_ID,\n      report: {|      report: {|FAIL R8: the doctor's answer doesn't carry the new bootId
+M8c the restart's answer without the bootId|packages/mindstone-gateway/src/index.ts|startedAt: GATEWAY_STARTED_AT, bootId: GATEWAY_BOOT_ID });|startedAt: GATEWAY_STARTED_AT });|FAIL R8: the restart didn't answer the old bootId
+M9 the CLI writes the config directly (no plan)|packages/mindstone-cli/src/index.ts|  const result = await applyUsersAgentsChange({\n    configPath,|  writeMindStoneConfig(configPath, { ...(loaded.config ?? {}), multiUser: { ...(loaded.config?.multiUser ?? {}), ...change } } as never);\n  const result = await applyUsersAgentsChange({\n    configPath,|FAIL R9b: CLI turned on without a key
+M12 the flag written before the migration|packages/mindstone-core/src/multi-user/switch.ts|  const first = withFileLock(lockPath, "the Users' agents setting", planNow);|  const first = withFileLock(lockPath, "the Users' agents setting", () => { const p = planNow(); if (p.ok) writeMindStoneConfig(configPath, p.next); return p; });|FAIL R12: /user answered mid-migration
+M13 the CLI's audit line in another shape|packages/mindstone-core/src/multi-user/switch.ts|JSON.stringify({ at: now.toISOString(), ...event })|JSON.stringify({ ...event })|FAIL R13: the CLI's audit line shape differs
+M14 ua- config ids not refused|packages/mindstone-core/src/multi-user/switch.ts|    if (reservedConfigAgentIdCount(current) > 0) return refusal(|    if (false) return refusal(|FAIL P: a ua- config id
+M14b the turn pause variable not refused|packages/mindstone-core/src/multi-user/switch.ts|    if ((facts.env ?? process.env).MINDSTONE_TEST_TURN_PAUSE_FILE) return refusal(|    if (false) return refusal(|FAIL P: the turn pause variable
+M14c a bad marker not refused|packages/mindstone-core/src/multi-user/switch.ts|    if (readMultiUserMigrationMarker(dataDir).state === "bad") return refusal(|    if (false) return refusal(|FAIL P: a bad marker
+EOT
+
+# The parse sweep, before anything is built: every mutant's text is found exactly once in the working tree, each has
+# an expected failure, and no name is used twice. A mutant that fails here (or later doesn't build, or isn't in the
+# build) is never counted as killed.
+sweep_bad=0
+while IFS='|' read -r name file find replace expect; do
+  [[ -n "${name}" ]] || continue
+  if ! python3 -c '
+import sys
+unescape = lambda value: value.replace("\\n", "\n").replace("{PIPE}", "|")
+path, finds, replaces = sys.argv[1], [unescape(part) for part in sys.argv[2].split("{AND}")], [unescape(part) for part in sys.argv[3].split("{AND}")]
+if len(finds) != len(replaces):
+    sys.exit("the text to find and the replacement have different numbers of edits")
+text = open(path).read()
+for k, (find, replace) in enumerate(zip(finds, replaces)):
+    n = text.count(find)
+    if n != 1:
+        sys.exit("edit %d found %d times" % (k + 1, n))
+    text = text.replace(find, replace)
+' "${PROJECT_ROOT}/${file}" "${find}" "${replace}"; then echo "SWEEP: ${name}: its text is not found exactly once in ${file}"; sweep_bad=$((sweep_bad + 1)); fi
+  [[ -n "${expect}" ]] || { echo "SWEEP: ${name}: no expected failure"; sweep_bad=$((sweep_bad + 1)); }
+done <<<"${MUTANTS}"
+dupes="$(printf '%s\n' "${MUTANTS}" | awk -F'|' 'NF > 1 { split($1, w, " "); print w[1] }' | sort | uniq -d)"
+[[ -z "${dupes}" ]] || { echo "SWEEP: mutant names used twice: ${dupes}"; sweep_bad=$((sweep_bad + 1)); }
+# In anchors-only mode the loop below names each stale anchor by its mutant, so the sweep would only stop it early.
+[[ ${sweep_bad} -eq 0 ]] || anchors_only || { echo "Users agents switch mutation check failed: the parse sweep found ${sweep_bad} problem(s)."; exit 1; }
+# The smoke's own exit status survives an early stop: macOS bash 3.2 exits 0 after an unbound-variable error under an
+# EXIT trap, so a copy of the smoke with an unset variable read right after its trap must exit non-zero under this bash.
+if ! anchors_only; then
+python3 - "${PROJECT_ROOT}/scripts/smoke-users-agents-switch.sh" "${WORK}/early-stop-smoke.sh" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+lines = text.split("\n")
+at = [i for i, line in enumerate(lines) if re.match(r"^trap .* EXIT$", line)]
+if len(at) != 1:
+    sys.exit("the smoke has no single EXIT trap line to inject after")
+lines.insert(at[0] + 1, 'echo "${SMOKE_EARLY_STOP_SELFTEST_UNSET}"')
+open(sys.argv[2], "w").write("\n".join(lines))
+PY
+if (cd "${PROJECT_ROOT}" && "${BASH}" "${WORK}/early-stop-smoke.sh" </dev/null >"${WORK}/early-stop.log" 2>&1); then
+  echo "Users agents switch mutation check failed: the switch smoke exits 0 when it stops early (an unset variable after its trap)."
+  exit 1
+fi
+echo "early-stop self-test: the switch smoke exits non-zero when it stops early"
+fi
+anchors_only || echo "parse sweep: $(printf '%s\n' "${MUTANTS}" | grep -c '|') mutants, each found once"
+if [[ "${MUTANT_SWEEP_ONLY:-}" == "1" ]]; then REACHED_END=1; exit 0; fi
+
+anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes"
+
+not_applicable=()
+compiled=()
+killed=0
+ran=0
+survived=()
+broken=()
+wrong=()
+while IFS='|' read -r name file find replace expect; do
+  [[ -n "${name}" ]] || continue
+  # MUTANT_FILTER (a regular expression): run only the mutants whose names match it.
+  if ! anchors_only && [[ -n "${MUTANT_FILTER:-}" && ! "${name}" =~ ${MUTANT_FILTER} ]]; then continue; fi
+  ran=$((ran + 1))
+  rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+  if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
+import sys
+unescape = lambda value: value.replace("\\n", "\n").replace("{PIPE}", "|")
+path, finds, replaces = sys.argv[1], [unescape(part) for part in sys.argv[2].split("{AND}")], [unescape(part) for part in sys.argv[3].split("{AND}")]
+if len(finds) != len(replaces):
+    sys.exit("the text to find and the replacement have different numbers of edits")
+text = open(path).read()
+for k, (find, replace) in enumerate(zip(finds, replaces)):
+    if text.count(find) != 1:
+        sys.exit(f"edit {k + 1}: the text to find occurs {text.count(find)} times in {path}")
+    text = text.replace(find, replace)
+open(path, "w").write(text)
+PY
+  then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
+  if anchors_only; then anchors_ok; continue; fi
+  if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; continue; fi
+  # The mutant's built file parses: a mutant that breaks the syntax is never counted as killed.
+  built_js="${WORK}/tree/$(printf '%s' "${file}" | sed -e 's#/src/#/dist/#' -e 's#\.ts$#.js#')"
+  if ! node --check "${built_js}" 2>"${WORK}/check.log"; then broken+=("${name} (node --check fails on ${built_js#${WORK}/tree/})"); continue; fi
+  compiled+=("${name}")
+  # The mutant is in what was built: the replacement is in the built file and the original is not.
+  if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
+import sys, re
+unescape = lambda value: value.replace("\\n", "\n").replace("{PIPE}", "|")
+src, finds, replaces = sys.argv[1], [unescape(part) for part in sys.argv[2].split("{AND}")], [unescape(part) for part in sys.argv[3].split("{AND}")]
+built = src.replace("/src/", "/dist/").replace(".ts", ".js")
+norm = lambda value: re.sub(r"\s+", " ", value).strip()
+text = norm(open(built).read())
+for find, replace in zip(finds, replaces):
+    if norm(replace) not in text:
+        sys.exit(f"the mutant is not in {built}: {replace}")
+    if text.count(norm(find)) > norm(replace).count(norm(find)):
+        sys.exit(f"the original is still in {built}: {find}")
+PY
+  then broken+=("${name} (not in the build)"); continue; fi
+  if run_smoke; then
+    survived+=("${name}")
+    echo "SURVIVED: ${name}"
+  elif [[ -z "${expect}" ]] || ! grep -m1 -E '^FAIL' "${WORK}/smoke.log" | grep -qF -- "${expect}"; then
+    # The smoke failed, but not on the check this mutant is for (or its first failure isn't that check): not a kill.
+    wrong+=("${name}: wanted \"${expect}\", first failure: $(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160)")
+    echo "WRONG CHECK: ${name} (first failure: $(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160))"
+  else
+    killed=$((killed + 1))
+    # Which checks failed (units U*, gateway G*), and the first failure.
+    echo "killed: ${name} [$(grep -oE '^FAIL [A-Z0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
+  fi
+done <<<"${MUTANTS}"
+# anchors_finish exits; the EXIT trap above counts a run that stopped before REACHED_END as a failure.
+if anchors_only; then REACHED_END=1; anchors_finish users-agents-switch "exactly once"; fi
+rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+# A run of no mutants proves nothing: an empty list, or a filter that matches none, is a failure.
+if [[ "${ran}" -eq 0 ]]; then echo "no mutants ran (check MUTANT_FILTER)"; exit 1; fi
+
+if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
+if [[ ${#wrong[@]} -gt 0 ]]; then printf 'WRONG CHECK: %s\n' "${wrong[@]}"; fi
+if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 || ${#wrong[@]} -gt 0 ]]; then
+  echo "Users agents switch mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#broken[@]} broken, ${#wrong[@]} killed by another check."
+  exit 1
+fi
+REACHED_END=1
+echo "compiled and passed node --check: ${#compiled[@]} of ${ran}"
+echo "Users agents switch mutation check passed: all ${killed} mutants killed.${not_applicable[0]:+ Not applicable here: ${not_applicable[*]}.}"
