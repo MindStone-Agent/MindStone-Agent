@@ -1025,9 +1025,9 @@ A call: `{ id, at, userId, audience, agentId, personaId, conversationId, session
   is reachable.
 - **Admin routes** (`/admin/user-policy*`, `/admin/user-agents/*`) follow the admin API's rules
   above: the gateway credential, the admin credential and the role `admin`; every write needs
-  `x-mindstone-user-id` and is audited. After #394, the role must be the signed one.
+  `x-mindstone-user-id` and is audited. The role must be the signed one (#394).
 - **User routes** (`/user/*`) answer the forwarded user, any role, held to `x-mindstone-user-id`
-  server side, like #391's `/user/*` routes. After #394, only a signed identity.
+  server side, like #391's `/user/*` routes. Only a signed identity answers (#394).
 - The policy lives in `<dataDir>/admin/user-policy.json`. It is not part of `GET /admin/config`, and
   `PATCH /admin/config/<section>` can't write it.
 - **Users are named by their Console user id** in paths and bodies. The gateway computes each User's
@@ -1052,7 +1052,7 @@ A call: `{ id, at, userId, audience, agentId, personaId, conversationId, session
   kind.
 - **Keys** `__proto__`, `constructor` and `prototype` are refused anywhere in a body (`400`), as in
   the admin API's config merge.
-- **Etags:** one policy etag for every writer. Before the first write `GET` returns the etag `"missing"`; for an invalid file it returns `null`: Reset is the only policy write accepted, and writes that don't touch the policy still proceed (a `model`-only `PATCH /admin/user-agents`, Agents page moves other than to Chosen, agent create and delete, and removals, which skip the tidy-up, since Reset writes no lists and the install-id rule covers the rest). Otherwise a write sends the `GET`'s etag as `If-Match` (`428` without one; `412`, `stale`, when the policy changed). `If-Match: *` is accepted only on Reset. Every write returns the policy's new etag. The Agents page's access routes and the skill, persona and KB removal
+- **Etags:** one policy etag for every writer. Before the first write `GET` returns the etag `"missing"`; for an invalid file it returns `null`: Reset is the only policy write accepted, and writes that don't touch the policy still proceed (a `model`-only `PATCH /admin/user-agents`, Agents page moves other than to Chosen, agent create and delete, and removals, which skip the tidy-up, since Reset writes no lists and the install-id rule covers the rest). Otherwise a write sends the `GET`'s etag as `If-Match` (`428` without one; `412`, `stale`, when the policy changed). `If-Match: *` is accepted only on Reset. Every write returns the policy's new etag. The Agents page's write routes and the skill, persona and KB removal
   routes change only their own entries, inside the lock, and take no policy etag.
 
 | Endpoint | What it does |
@@ -1072,7 +1072,7 @@ each role level; each override, under both roles (the gateway doesn't know a Use
 policy is written); and each agent in the agent index, under its owner's key and both roles. The
 write is a widening if any grant appears after that wasn't there before. So deleting a narrowing
 override, turning `models.from` from `{ only }` back to `"install"`, or a list that gains one id and
-loses another, all count. A grant the install can't honour yet still counts: granting Users web
+loses another, all count. A grant the install can't honor yet still counts: granting Users web
 fetch while `tools.web.enabled` is off is a widening, so turning web back on later can't hand Users
 a grant nobody unlocked.
 
@@ -1087,9 +1087,9 @@ a grant nobody unlocked.
 | Personas | No: a persona's skill and KB lists are intersected with the User's grants, so it brings only its text (#395 Q1) |
 | The Admin's per-agent Ranked Recall switch back on | No: it returns the agent to the default and reads only its own memory and Documents, plus Admin KBs the policy already grants (#395 Q1) |
 | The plan tool, `kb_search`, the agent's own Documents | No |
+| Chosen Users (set only on the Agents page, #534): Admins only to Chosen, or adding a User to the list | Yes, the same as Everyone (`agents-write.ts:12-14`); removing a User stays free |
 | `agents.create`, `agents.max`, `models.from` | No |
 | `skills.builder`, `skills.sharing` | No |
-| Chosen Users (set only on the Agents page, #534) | No |
 
 Narrowing is always free. A widening without the permission is a `403`, `code: "advanced"`, whose
 `errors` name each widening path, and nothing is written. The permission lasts one hour, as for the
@@ -1140,7 +1140,8 @@ and new grant state (on or off, or ids), never any other content; a refused writ
   `creation_off`, `policy_unreadable`, `needs_agent_sandbox`, `off_by_admin`. The Console turns each into a sentence;
   it never shows a bare disabled control.
 - **Only granted items are named.** MCP tools, skills, KBs and personas appear by name only when
-  granted. Ungranted ones are the Admin's information, so only the category's state shows.
+  granted. The off-skill catalog a User's agent sees lists only items granted to that User, never an
+  Admin-only name; where something needs a grant, the text reads "ask your Admin to grant it". Ungranted ones are the Admin's information, so only the category's state shows.
 - With an invalid policy file, every category is off with `policy_unreadable`, and `agents.canCreate`
   is false.
 
@@ -1148,7 +1149,7 @@ and new grant state (on or off, or ids), never any other content; a refused writ
 
 | Route | Check |
 |---|---|
-| `POST /user/agents` | `agents.create` for the caller's role and override (`403`, `code: "creation_off"`), then `agents.max`, counted under the agent index's lock (`409`, `code: "limit_reached"`), then that `model` is one the caller may choose (`422`, `code: "model_not_allowed"`). Each refusal has a readable `error`. |
+| `POST /user/agents` | `agents.create` for the caller's role and override (`403`, `code: "creation_off"`), then that `model` is one the caller may choose (`422`, `code: "model_not_allowed"`), then `agents.max`, counted under the agent index's lock (`409`, `code: "limit_reached"`). The model's `422` comes before the cap's `409`, as on main (`user-api.ts:342-343`, `:359`). Each refusal has a readable `error`. |
 | `GET /user/agents/options` | Lists the same models as `GET /user/capabilities`. |
-| `PATCH /user/agents/<ua-id>` | Unchanged: `model` stays refused (`model_fixed`). |
+| `PATCH /user/agents/<ua-id>` | Unchanged: `model` stays refused (`model_fixed`), and `confirmModelChange` stays `403 admin_only`. The Admin's override exists only on `PATCH /admin/user-agents/<ua-id>`. |
 | An Owner's approval decision on a User agent's proposal | Checks `tools.memory` for that agent again when the Owner decides: `409`, `code: "not_allowed_now"`, if it was turned off since the proposal. |
