@@ -574,10 +574,12 @@ Upload the new certificate to the app registration first (step 2), so Entra acce
 Then replace the two files on the gateway host, under the same names. The connector reads them for each
 token request and each reply, and Test each time it runs, so the new certificate is used from the next
 one, with no restart. Copy each new file in under a temporary name, give it the same owner and mode as
-in step 1 (on the Docker stack, `chown node:node` and `chmod 600` on the temporary key file, as root,
-before the `mv`: a file `docker compose cp` brings in isn't the gateway user's, and a key it can't read
-stops the connector and fails the doctor), and `mv` it over the old one, so no read sees half a file. A reply sent between the two `mv`s fails ("don't match") and the reply queue
-sends it again; to have no such moment at all, keep the certificate and the key in one file, name it
+in step 1 (on the Docker stack, as root, before the `mv`: `chown node:node` on both temporary files
+and `chmod 600` on the key's. A file `docker compose cp` brings in is root's, and the `openssl` step's
+`umask 077` makes the certificate mode 600 as well as the key, so the gateway's user could read
+neither: a certificate or key it can't read fails every reply and the next start, and fails the
+doctor), and `mv` it over the old one, so no read sees half a file. A reply sent between the two `mv`s
+fails ("don't match") and the reply queue sends it again; to have no such moment at all, keep the certificate and the key in one file, name it
 in both settings, and replace that one file. Check that Teams still answers (Test, then a message),
 then delete the old certificate in Entra.
 

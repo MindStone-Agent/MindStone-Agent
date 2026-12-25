@@ -99,7 +99,7 @@ export function loadClientCertificate(
       // A file this user can't open (another user's, mode 600) is a refusal that names it, never a throw: the doctor
       // and the connector report it like any other problem.
       const code = (error as NodeJS.ErrnoException).code ?? "unreadable";
-      return { error: `${fileSetting} can't be read by this user (${code}): ${path}: make it the gateway's user's (chown), readable only by it (chmod 600)` };
+      return { error: `${fileSetting} can't be read by this user (${code}): ${path}: make it the gateway's user's (chown), readable only by it (chmod 600); if this check runs as another user than the gateway's, run it as the gateway's user` };
     }
     if (!resolved.present) return { error: `${fileSetting}: ${resolved.error ?? "can't be read"}` };
     if (fileSetting === "certificateKeyFile" && resolved.warning) warnings.push(resolved.warning.replace(/^secret file /, "the private key file "));

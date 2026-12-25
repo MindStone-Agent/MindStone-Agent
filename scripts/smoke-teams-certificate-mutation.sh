@@ -78,6 +78,9 @@ of two certificates for the key, the first is used (#480 review 2)|packages/mind
 the doctor compares the key's owner with the runtime folder's (#480 review 2)|packages/mindstone-core/src/doctor/doctor.ts|clientKeyOwnerProblem(certificate.keyPath, paths.dataDir, options.fileOwner)|clientKeyOwnerProblem(certificate.keyPath, paths.runtimeDir, options.fileOwner)
 the doctor's not-both rule reads tokenFile only (#480 review 2)|packages/mindstone-core/src/doctor/doctor.ts|    if (section.tokenEnv !== undefined {PIPE}{PIPE} section.tokenFile !== undefined) {|    if (section.tokenFile !== undefined) {
 the admin write check's not-both rule reads tokenFile only (#480 review 2)|packages/mindstone-gateway/src/connectors/teams.ts|  const hasSecret = teams.tokenEnv !== undefined {PIPE}{PIPE} teams.tokenFile !== undefined;|  const hasSecret = teams.tokenFile !== undefined;
+of two certificates for the key, the last in the file is used (#480 closing pass)|packages/mindstone-core/src/channels/client-certificate.ts|    .sort((a, b) => Date.parse(b.validTo) - Date.parse(a.validTo))[0];|    .reverse()[0];
+the doctor's not-both rule ignores an empty tokenFile (#480 closing pass)|packages/mindstone-core/src/doctor/doctor.ts|    if (section.tokenEnv !== undefined {PIPE}{PIPE} section.tokenFile !== undefined) {|    if (section.tokenEnv {PIPE}{PIPE} section.tokenFile) {
+the admin write check's not-both rule ignores an empty tokenFile (#480 closing pass)|packages/mindstone-gateway/src/connectors/teams.ts|  const hasSecret = teams.tokenEnv !== undefined {PIPE}{PIPE} teams.tokenFile !== undefined;|  const hasSecret = Boolean(teams.tokenEnv {PIPE}{PIPE} teams.tokenFile);
 EOT
 
 killed=0

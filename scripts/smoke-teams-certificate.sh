@@ -105,6 +105,7 @@ cat "${CERTS}/other.crt" "${CERTS}/short.crt" >"${CERTS}/noleaf.pem"   # two cer
 cp "${CERTS}/good.key" "${CERTS}/open.key"; chmod 644 "${CERTS}/open.key"
 cp "${CERTS}/good.key" "${CERTS}/locked.key"; chmod 000 "${CERTS}/locked.key"   # a key this user can't open
 cat "${CERTS}/good.crt" "${CERTS}/reuse.crt" >"${CERTS}/twoforkey.pem"         # two certificates for the same key
+cat "${CERTS}/reuse.crt" "${CERTS}/good.crt" >"${CERTS}/twoforkey-rev.pem"     # the same two, the later-ending one first
 REUSE_X5T="$(openssl x509 -in "${CERTS}/reuse.crt" -outform der | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
 export REUSE_X5T
 # The thumbprint, computed by openssl: the code under test must arrive at the same value.
@@ -155,6 +156,8 @@ refused("an expired certificate", load("good.crt", "good.key", new Date(notAfter
 refused("a certificate not valid yet", load("good.crt", "good.key", new Date(Date.now() - 86_400_000)), "isn't valid until");
 const two = load("twoforkey.pem", "good.key");
 assert.ok(two.ok && two.certificate.thumbprintS256 === process.env.REUSE_X5T, "C1 of two certificates for the key, the one that ends last is used");
+const twoRev = load("twoforkey-rev.pem", "good.key");
+assert.ok(twoRev.ok && twoRev.certificate.thumbprintS256 === process.env.REUSE_X5T, "C1 the later-ending one is used in either order");
 if (process.getuid?.() !== 0) {
   refused("a key file this user can't open", load("good.crt", "locked.key"), "can't be read by this user (EACCES)");
 }
@@ -202,6 +205,7 @@ assert.deepEqual(problems({ certificateFile: "a.crt", certificateKeyFile: "a.key
 assert.ok(problems({}).some((e) => e.includes("has no client secret") && e.includes("certificateFile and certificateKeyFile")), "C3 neither is refused, naming both ways");
 assert.ok(problems({ tokenFile: "secrets/teams-app.secret", certificateFile: "a.crt", certificateKeyFile: "a.key" }).some((e) => e.includes("not both")), "C3 both are refused");
 assert.ok(problems({ tokenEnv: "TEAMS_SECRET", certificateFile: "a.crt", certificateKeyFile: "a.key" }).some((e) => e.includes("not both")), "C3 a secret from an environment variable beside a certificate is refused too");
+assert.ok(problems({ tokenFile: "", certificateFile: "a.crt", certificateKeyFile: "a.key" }).some((e) => e.includes("not both")), "C3 an empty tokenFile beside a certificate is refused too");
 assert.ok(problems({ certificateFile: "a.crt" }).some((e) => e.includes("certificateKeyFile is missing")), "C3 half a certificate is refused");
 assert.ok(problems({ certificateKeyFile: "a.key" }).some((e) => e.includes("certificateFile is missing")), "C3 the other half is refused");
 assert.deepEqual(teamsHostOnlyChanges({}, { certificateFile: "a.crt", certificateKeyFile: "a.key" }).sort(), ["certificateFile", "certificateKeyFile"], "C3 both certificate settings are host-only");
@@ -426,6 +430,12 @@ writeFileSync(configPath, JSON.stringify(withEnv));
 const bothEnv = line();
 writeFileSync(configPath, original);
 assert.equal(bothEnv?.severity, "fail", `C8 a secret from an environment variable beside the certificate fails too: ${JSON.stringify(bothEnv)}`);
+const withEmpty = JSON.parse(original);
+withEmpty.channels.teams.tokenFile = "";
+writeFileSync(configPath, JSON.stringify(withEmpty));
+const bothEmpty = line();
+writeFileSync(configPath, original);
+assert.equal(bothEmpty?.severity, "fail", `C8 an empty tokenFile beside the certificate fails, as the connector refuses it: ${JSON.stringify(bothEmpty)}`);
 // A key file the doctor's user can't open is a failure line, never a crash of the whole doctor.
 const { chmodSync } = await import("node:fs");
 const keyFile = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/certs/teams.key`;
