@@ -12670,11 +12670,6 @@ export function unreviewedNoticeAllowed(id: string | undefined, text: string): b
 }
 
 /**
- * The gateway's own line in a conversation: no turn ran and nothing is stored. A connector whose replies wait for
- * approval sends nothing (a draft would be written to the approval queue); the Console shows a link's state itself.
- * The one exception is `unreviewed`: an allowlisted constant (UNREVIEWED_NOTICES), sent as it is and audited.
- */
-/**
  * The audit line for a line sent without review while replies wait for approval (#491, #784): written before the
  * send; false, and nothing may be sent, when it can't be. Ids and the conversation only, never the text.
  */
@@ -12688,6 +12683,11 @@ function auditUnreviewedNotice(connectorId: string, id: string | undefined, chat
   }
 }
 
+/**
+ * The gateway's own line in a conversation: no turn ran and nothing is stored. A connector whose replies wait for
+ * approval sends nothing (a draft would be written to the approval queue); the Console shows a link's state itself.
+ * The one exception is `unreviewed`: an allowlisted constant (UNREVIEWED_NOTICES), sent as it is and audited.
+ */
 async function sendConnectorNotice(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined; replyText: string; unreviewed?: UnreviewedNoticeId }): Promise<void> {
   const { connectorId, ctx, message, running, channelConfig, replyText } = params;
   if (connectorSendPolicy(connectorId, channelConfig) === "approval_required") {
