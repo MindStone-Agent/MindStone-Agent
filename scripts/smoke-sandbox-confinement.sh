@@ -98,13 +98,34 @@ mountinfo() { # mountinfo FILE [ROW...]: ROW is "path options"
 GOOD_MOUNTS="${TMP_DIR}/mountinfo"
 mountinfo "${GOOD_MOUNTS}" "/ ro,relatime" "${WS} rw,nosuid,nodev" "${PROJECT} rw,relatime" "${PROJECT}/.git ro,relatime" "${SCRATCH} rw,nosuid,nodev"
 
-start_server() { # start_server PORT [ENV=VALUE...]
-  local port="$1"; shift
-  env -i PATH="${PATH}" SANDBOX_PORT="${port}" SANDBOX_TOKEN_FILE="${TOKEN_FILE}" "$@" node "${SERVER}" >"${TMP_DIR}/server-${port}.log" 2>&1 &
-  PIDS+=("$!")
-  for _ in $(seq 1 100); do curl -fs "http://127.0.0.1:${port}/health" >/dev/null 2>&1 && return 0; sleep 0.05; done
-  echo "the exec server on ${port} did not start: $(cat "${TMP_DIR}/server-${port}.log")" >&2; exit 1
+# port_holder PORT: who listens on PORT, for a failure message (lsof where it's installed).
+port_holder() {
+  if command -v lsof >/dev/null 2>&1; then lsof -nP -iTCP:"$1" -sTCP:LISTEN 2>/dev/null | tail -n +2 | head -3; else echo "(lsof isn't installed: no process named)"; fi
 }
+# start_server PORT [ENV=VALUE...]: an exec server on PORT. A server stopped just before (P_BAD is used again and
+# again) may still hold the port for a moment, and a loaded machine can take seconds to start node: so the port must
+# be free first (up to 10 s), the server gets 30 s to answer, and a failure says who holds the port or what the
+# server logged.
+start_server() {
+  local port="$1" pid; shift
+  for _ in $(seq 1 200); do in_use "${port}" || break; sleep 0.05; done
+  if in_use "${port}"; then
+    echo "the port ${port} is still in use 10 s after the last exec server on it stopped; listening: $(port_holder "${port}")" >&2; exit 1
+  fi
+  env -i PATH="${PATH}" SANDBOX_PORT="${port}" SANDBOX_TOKEN_FILE="${TOKEN_FILE}" "$@" node "${SERVER}" >"${TMP_DIR}/server-${port}.log" 2>&1 &
+  pid=$!
+  PIDS+=("${pid}")
+  for _ in $(seq 1 600); do
+    curl -fs "http://127.0.0.1:${port}/health" >/dev/null 2>&1 && return 0
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      echo "the exec server on ${port} exited before it answered; its log: $(cat "${TMP_DIR}/server-${port}.log"); listening on ${port}: $(port_holder "${port}")" >&2; exit 1
+    fi
+    sleep 0.05
+  done
+  echo "the exec server on ${port} did not answer within 30 s; its log: $(cat "${TMP_DIR}/server-${port}.log")" >&2; exit 1
+}
+# stop_last: stops the last exec server started and waits for it to exit (start_server then waits for its port).
+stop_last() { kill "${PIDS[${#PIDS[@]}-1]}" 2>/dev/null || true; wait "${PIDS[${#PIDS[@]}-1]}" 2>/dev/null || true; }
 # call PORT ENDPOINT JSON: sets status and body.
 call() {
   status="$(curl -s -o "${TMP_DIR}/body" -w '%{http_code}' -H "authorization: Bearer ${TOKEN}" -H 'content-type: application/json' --data-binary "$3" "http://127.0.0.1:$1$2")" || status=000
@@ -261,7 +282,7 @@ bad_server() { # bad_server LABEL WANT ROW...
   check "(C12) ${label}: a command answers 503 ENOPROJECT and doesn't run" '[[ "${status}" == 503 && "${body}" == *"\"code\":\"ENOPROJECT\""* && ! -e "${PROJECT}/ran-here" ]]'
   call "${P_BAD}" /v1/project '{}'
   check "(C12) ${label}: /v1/project names the problem" '[[ "${status}" == 200 && "${body}" == *"\"problem\":"*"${want}"* ]]'
-  kill "${PIDS[${#PIDS[@]}-1]}"; wait "${PIDS[${#PIDS[@]}-1]}" 2>/dev/null || true
+  stop_last
 }
 bad_server no-project "is not a mount point" "/ ro" "${WS} rw" "${PROJECT}/.git ro"
 bad_server no-git "is not mounted on its own" "/ ro" "${WS} rw" "${PROJECT} rw"
@@ -273,7 +294,6 @@ bad_server git-writable "can be written" "/ ro" "${WS} rw" "${PROJECT} rw" "${PR
 chmod a-w "${PROJECT}/.git"
 
 echo "== (C15) the index is read through git: a split index, a SHA-256 repository, git failing =="
-stop_last() { kill "${PIDS[${#PIDS[@]}-1]}"; wait "${PIDS[${#PIDS[@]}-1]}" 2>/dev/null || true; }
 # alt_server DIR [ENV=VALUE...]: the exec server on P_BAD with DIR as its project, mounted as the stack mounts it.
 alt_server() {
   local dir="$1" file="${TMP_DIR}/mountinfo-alt"; shift
