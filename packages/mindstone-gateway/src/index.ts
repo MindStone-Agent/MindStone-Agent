@@ -113,6 +113,8 @@ import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, testTurnPause 
 import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
 import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
 import { adminAgentsWriteDepsWithLock, withAdminWriteLock } from "./admin-write-lock.js";
+import { handleUsersAgentsRequest } from "./users-agents-api.js";
+import { USERS_AGENTS_OFF_CODE, USERS_AGENTS_OFF_TEXT, readMultiUserMigrationMarker } from "@mindstone-agent/core";
 import { AGENT_RENAME_PROPOSAL_INSTRUCTIONS, renameTargetOf } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
@@ -2144,6 +2146,9 @@ export function agentIdFromModel(config: MindStoneConfig | undefined, model: str
   if (m && multiUserEnabled(config) && claimsUserAgent(m[1])) return m[1];
   if (multiUserEnabled(config) && looksLikeUserAgentModel(model)) return NOT_A_USER_AGENT_ID;
   if (m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]) && mayAddressAgent(config, m[1], audience)) return m[1];
+  // Users' agents off (#555): a User agent's model is refused (consoleTurnCaller answers that they are off), never
+  // answered by the default agent. A configured agent whose id takes the prefix keeps working while off.
+  if (looksLikeUserAgentModel(model) && !(m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]))) return NOT_A_USER_AGENT_ID;
   return "default";
 }
 
@@ -2189,8 +2194,13 @@ function removedAgentFor(config: MindStoneConfig | undefined, namedId: string | 
  * never the user, sender, session or message.
  */
 const AGENT_REMOVED_LOG_SURFACES: ReadonlySet<string> = new Set(["openai-chat-completions", "openai-responses", "gateway-rpc", "gateway-rest", "gateway-app-engine", "connector", "delegate"]);
-function logAgentRemoved(surface: string, agentId: string, connectorId?: string, hold?: "reply not sent: approval_required"): void {
+function logAgentRemoved(surface: string, agentId: string, connectorId?: string, hold?: "reply not sent: approval_required", code?: string): void {
   const listed = AGENT_REMOVED_LOG_SURFACES.has(surface) ? surface : "unlisted";
+  // Users' agents off (#555): the same answer, its own line (no id: the model named one only by its spelling).
+  if (code === USERS_AGENTS_OFF_CODE) {
+    console.warn(`[mindstone] multi_user_off: a ${listed} turn named a User agent while Users' agents are off and was refused; nothing was stored.`);
+    return;
+  }
   const connector = listed === "connector" && connectorId && getConnector(connectorId as Parameters<typeof getConnector>[0]) ? ` ${connectorId}` : "";
   console.warn(`[mindstone] agent_removed: a ${listed}${connector} turn${hold ? ` (${hold})` : ""} named a removed agent (${shownInMessage(agentId, 64)}) and was refused; nothing was stored.`);
 }
@@ -2812,7 +2822,7 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
       senderId: string;
       sessionKey: string;
       /** The request names an agent the Admin removed (#675): the entry point refuses it before anything is stored or asked. */
-      removed?: { id: string; code: string; text: string };
+      removed?: { id: string; code: string; text: string; status?: number };
     } {
   const forwarded = forwardedUser(req);
   const roleHeaderSent = roleHeaderSentOf(req);
@@ -2847,12 +2857,15 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   // metadata.agentId, else the model's `mindstone/<id>`), never the resolved one, which is already `default`. Not for
   // the gateway's own title and summary requests. A User is told only about an agent Users could use when it was
   // removed; for any other, the request goes on as for an id the User can't use.
-  let removed: { id: string; code: string; text: string } | undefined;
+  let removed: { id: string; code: string; text: string; status?: number } | undefined;
   if (!isTitleRequest(config, input.model) && !isSummaryRequest(config, input.model)) {
     const namedAgentId = typeof metadata.agentId === "string" && metadata.agentId ? metadata.agentId : /^mindstone\/([A-Za-z0-9_.-]+)$/.exec(model)?.[1];
     const removedEntry = removedAgentFor(config, namedAgentId);
     if (removedEntry && (audience === "owner" || removedEntry.usersCouldAsk === true)) removed = { id: removedEntry.id, ...removedAgentRefusal(removedEntry) };
   }
+  // Users' agents off (#555): a turn naming a User agent's model gets "Users' agents are off on this install", with
+  // nothing stored and no model asked (the removed agent's answer), never the default agent.
+  if (agentId === NOT_A_USER_AGENT_ID && !multiUserEnabled(config)) removed = { id: agentId, code: USERS_AGENTS_OFF_CODE, text: USERS_AGENTS_OFF_TEXT, status: 404 };
   const caller = turnCallerOf(forwarded, roleHeaderSent);
   // A User agent (#391), with Users' agents on: its owner's own turn runs as "agent_owner" in a session of its own,
   // `user:<user>:<agent>:<conversation>`, whatever the request's metadata says. Anyone else's request for it goes on to
@@ -5698,6 +5711,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     await handleShellToolsRequest(req, res, { configPath, dataDir: paths.dataDir, userId });
     return;
   }
+  if (url.pathname === "/admin/users-agents") return handleUsersAgentsRequest(req, res, { configPath, dataDir: paths.dataDir, userId }, usersAgentsDeps(paths.dataDir));
   // The Agents page's routes (#534): every agent the config defines, and what the form offers. Admins only (the gate
   // above); Users' own agents are never here (design §4.4).
   if (url.pathname === "/admin/agents" || url.pathname.startsWith("/admin/agents/")) {
@@ -5721,6 +5735,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       supervisor: supervisor ?? null,
       ...(evidence ? { supervisorConfirmed: evidence.ok, supervisorDetail: evidence.detail } : {}),
       startedAt: GATEWAY_STARTED_AT,
+      bootId: GATEWAY_BOOT_ID,
+      // Users' agents as this process reads them (#555), for a caller waiting for a restart after switching them.
+      multiUser: { enabled: multiUserEnabled(gateConfig.config), migrationVersion: (() => { const marker = readMultiUserMigrationMarker(paths.dataDir); return marker.state === "ok" ? marker.marker.version : null; })() },
       recentStarts: recentGatewayStarts(paths).length,
       // Signed forwarded identity (#394): whether this request's signature verified, and with which key.
       identity: identityStatusOf(req),
@@ -6016,6 +6033,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals });
     sendJson(res, 200, {
       ok: true,
+      // The process that made this report (#555): a caller after a restart keeps only a report from the new one.
+      bootId: GATEWAY_BOOT_ID,
       report: {
         ...report,
         checks: report.checks.map((entry) => ({
@@ -6530,7 +6549,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     recordRestart(paths, recent);
     restartRequested = true;
     appendAdminAudit(paths.dataDir, { userId, action: "restart_requested", supervisor });
-    sendJson(res, 202, { ok: true, restarting: true, supervisor, startedAt: GATEWAY_STARTED_AT });
+    sendJson(res, 202, { ok: true, restarting: true, supervisor, startedAt: GATEWAY_STARTED_AT, bootId: GATEWAY_BOOT_ID });
     res.once("finish", () => {
       if (supervisor === "managed") spawnRestartHelper(managedRestartPlan(paths) as ManagedRestartPlan, paths);
       // The gateway's own shutdown (main.ts): stop listening, stop the
@@ -8923,6 +8942,9 @@ const STORED_ID_NOTE = "an agent, persona or workflow id already in the gateway 
  */
 const HOST_ONLY_CONFIG_PATH = new RegExp([
   /^gateway\.(auth|admin|consoleIdentity)(\.|$)/,
+  // Users' agents (#555): switched only through PUT /admin/users-agents, never by a generic config write, and never
+  // carried inside another section (nothing else has a multiUser key).
+  /^(.+\.)?multiUser(\.|$)/,
   /^routing\.pi\.(agentDir|additionalExtensionPaths|additionalSkillPaths|additionalPromptTemplatePaths|additionalThemePaths)(\.|$)/,
   /^routing\.mock\.captureFile(\.|$)/,
   /^workspace\.root(\.|$)/,
@@ -9541,6 +9563,12 @@ function parseProviderRegistration(
 /** A JSON object body, or an error response (then undefined). */
 /** When this gateway process started, so the Console can see a restart happen (#90). */
 const GATEWAY_STARTED_AT = new Date().toISOString();
+/**
+ * This process's boot id (#555): random, made once at start, so a caller waiting for a restart can tell the new
+ * process from the old one (startedAt has millisecond resolution and a clock can step back). Returned by
+ * GET /admin/status, PUT /admin/users-agents, POST /admin/restart and GET /admin/doctor; never on /health.
+ */
+const GATEWAY_BOOT_ID = randomUUID();
 
 const SUPERVISORS = ["launchd", "managed", "systemd", "docker"] as const;
 type Supervisor = (typeof SUPERVISORS)[number];
@@ -10887,6 +10915,22 @@ function auditFinishedUpdateRun(dataDir: string, status: Record<string, unknown>
   }
 }
 
+/** The switch route's deps (#555): the admin write lock, the audit log, and the key id this request verified with. */
+function usersAgentsDeps(dataDir: string): Parameters<typeof handleUsersAgentsRequest>[3] {
+  return {
+    sendJson,
+    readBody: readAdminBody,
+    readConfig: readGatewayConfigFile,
+    configEtagOf: (configPath) => configEtag(readConfigText(configPath)),
+    ifMatchSatisfied,
+    advancedSettings: () => readAdminPermissions(dataDir).advancedSettings,
+    audit: (event) => appendAdminAudit(dataDir, event),
+    writeLock: withAdminWriteLock,
+    bootId: GATEWAY_BOOT_ID,
+    verifiedKid: (req) => { const identity = forwardedIdentityOf(req); return identity.state === "signed" && identity.scope === "request" ? identity.kid : undefined; },
+  };
+}
+
 function appendAdminAudit(dataDir: string, event: Record<string, unknown>): void {
   mkdirSync(`${dataDir}/admin`, { recursive: true });
   // Caller-chosen strings (user id, path) are capped so one entry stays small.
@@ -11407,8 +11451,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // A removed agent (#675): a 410 `agent_removed` for every caller (this route's rule, as for #561 and #638), with
     // nothing stored and no model asked.
     if (caller.removed) {
-      logAgentRemoved("openai-responses", caller.removed.id);
-      sendJson(res, AGENT_REMOVED_STATUS, openAiError(caller.removed.text, "invalid_request_error", caller.removed.code), AGENT_REMOVED_HEADERS);
+      logAgentRemoved("openai-responses", caller.removed.id, undefined, undefined, caller.removed.code);
+      sendJson(res, caller.removed.status ?? AGENT_REMOVED_STATUS, openAiError(caller.removed.text, "invalid_request_error", caller.removed.code), AGENT_REMOVED_HEADERS);
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
@@ -11598,7 +11642,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // text as the assistant's reply, streamed when asked, since the Console shows any non-2xx answer as a provider
     // failure; any other caller gets a 410 `agent_removed`.
     if (caller.removed) {
-      logAgentRemoved("openai-chat-completions", caller.removed.id);
+      logAgentRemoved("openai-chat-completions", caller.removed.id, undefined, undefined, caller.removed.code);
       if (roleHeaderSentOf(req)) {
         const noticeId = `chatcmpl-notice-${Date.now().toString(36)}`;
         const noticeModel = typeof input.model === "string" ? input.model : "mindstone/default";
@@ -11616,7 +11660,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         });
         return;
       }
-      sendJson(res, AGENT_REMOVED_STATUS, openAiError(caller.removed.text, "invalid_request_error", caller.removed.code), AGENT_REMOVED_HEADERS);
+      sendJson(res, caller.removed.status ?? AGENT_REMOVED_STATUS, openAiError(caller.removed.text, "invalid_request_error", caller.removed.code), AGENT_REMOVED_HEADERS);
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.

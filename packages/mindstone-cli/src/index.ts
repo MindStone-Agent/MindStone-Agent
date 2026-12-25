@@ -79,6 +79,12 @@ import {
   runMindStoneChatTurn,
   TERMINAL_APPROVALS_NOTE,
   runMindStoneConfigWizard,
+  applyUsersAgentsChange,
+  appendUsersAgentsAudit,
+  usersAgentsState,
+  USERS_AGENTS_CAP_LIMIT,
+  USERS_AGENTS_TEXT,
+  type UsersAgentsChange,
   runMindStoneOnboardingWizard,
   runtimePathsFromEnv,
   pathsForAgent,
@@ -131,6 +137,8 @@ function usage(): string {
     "  mindstone tui          Start styled MindStone-Agent TUI over the canonical MindStone session",
     "  mindstone config [--section NAME|--sections a,b] [--dry-run]",
     "                         Configure MindStone-Agent runtime settings or one section",
+    "  mindstone config --section multiUser [--users-agents on|off] [--max-agents-per-user N] [--yes] [--json]",
+    "                         Turn Users' agents on or off, and set how many agents each person may create",
     "  mindstone onboard      First-run onboarding with risk notice, config, and identity/user scaffold",
     "  mindstone reset        Reset the isolated local runtime after typed destructive confirmation",
     "  mindstone auth login openai-codex [--dry-run]",
@@ -1588,7 +1596,7 @@ async function runKbCommand(rawArgv: string[]): Promise<void> {
   throw new Error(`Unknown kb subcommand: ${sub} (expected list | ingest <id> | search <id> <query> | status [id])`);
 }
 
-const CONFIG_SECTION_VALUES: MindStoneConfigWizardSection[] = ["all", "workspace", "gateway", "routing", "context", "memory", "identity", "channels"];
+const CONFIG_SECTION_VALUES: MindStoneConfigWizardSection[] = ["all", "workspace", "gateway", "routing", "context", "memory", "identity", "channels", "multiUser"];
 
 function parseConfigWizardSection(value: string): MindStoneConfigWizardSection {
   if ((CONFIG_SECTION_VALUES as string[]).includes(value)) return value as MindStoneConfigWizardSection;
@@ -1605,6 +1613,81 @@ function parseConfigWizardSections(argv: string[]): MindStoneConfigWizardSection
     .filter(Boolean)
     .map(parseConfigWizardSection);
   return sections.length ? sections : undefined;
+}
+
+/**
+ * `mindstone config --section multiUser` (#555): Users' agents on or off, and the cap, through core's
+ * applyUsersAgentsChange (the same checks, migration and audit as the Console's switch, with source "cli"). With
+ * --users-agents or --max-agents-per-user it runs without prompts and needs --yes; with neither it asks. The CLI can't
+ * see the Console's private key: turning on needs a usable Console key on the gateway, and the doctor's
+ * multiUser.identity line shows the match after the restart.
+ */
+async function runUsersAgentsConfig(argv: string[]): Promise<void> {
+  const json = hasOption(argv, "--json");
+  const sections = parseConfigWizardSections(argv) ?? [];
+  const print = (lines: string[]) => { for (const line of lines) console.log(line); };
+  const fail = (code: string, text: string): void => {
+    if (json) console.log(JSON.stringify({ ok: false, code, error: text }));
+    else console.error(text);
+    process.exitCode = 1;
+  };
+  if (sections.some((section) => section !== "multiUser")) return fail("invalid_section", "multiUser is set on its own: run mindstone config --section multiUser with no other section.");
+  const paths = runtimePathsFromEnv();
+  const configPath = resolve(optionValue(argv, "--config") ?? resolveConfigPath(process.env, paths));
+  const loaded = loadMindStoneConfig(configPath);
+  if (loaded.error) return fail("config_unreadable", `Cannot load MindStone config at ${configPath}: ${loaded.error}`);
+  const current = usersAgentsState(loaded.config);
+  const switchFlag = optionValue(argv, "--users-agents");
+  const capFlag = optionValue(argv, "--max-agents-per-user");
+  const change: UsersAgentsChange = {};
+  if (switchFlag !== undefined || capFlag !== undefined) {
+    if (switchFlag !== undefined) {
+      if (switchFlag !== "on" && switchFlag !== "off") return fail("invalid_body", "--users-agents takes on or off.");
+      change.enabled = switchFlag === "on";
+    }
+    // The number as typed: the config validator decides (a whole number from 1 to 1000), so "2.5" and "x" are refused.
+    if (capFlag !== undefined) change.maxAgentsPerUser = /^-?\d+(\.\d+)?$/.test(capFlag.trim()) ? Number(capFlag.trim()) : capFlag;
+    if (!hasOption(argv, "--yes")) {
+      if (!json) print([...(change.enabled === true ? USERS_AGENTS_TEXT.turnOn : change.enabled === false ? USERS_AGENTS_TEXT.turnOff : [])]);
+      return fail("confirm_needed", "Nothing was changed: add --yes to apply.");
+    }
+  } else {
+    const prompter = makeTerminalPrompter();
+    try {
+      await prompter.note(`Users' agents are ${current.enabled ? "on" : "off"}; each person may create up to ${current.maxAgentsPerUser} agents.`, "Users' agents");
+      const choice = await prompter.select({ message: "Users' agents", options: [{ value: "on", label: "On" }, { value: "off", label: "Off" }], initialValue: current.enabled ? "on" : "off" });
+      const cap = await prompter.text({ message: `Agents each person may create (1 to ${USERS_AGENTS_CAP_LIMIT})`, initialValue: String(current.maxAgentsPerUser) });
+      change.enabled = choice === "on";
+      if (cap.trim() !== String(current.maxAgentsPerUser)) change.maxAgentsPerUser = /^-?\d+(\.\d+)?$/.test(cap.trim()) ? Number(cap.trim()) : cap;
+      if (change.enabled !== current.enabled) await prompter.note((change.enabled ? USERS_AGENTS_TEXT.turnOn : USERS_AGENTS_TEXT.turnOff).join("\n"), "What changes");
+      if (!(await prompter.confirm({ message: "Apply this?", initialValue: true }))) {
+        await prompter.outro?.("Nothing was changed.");
+        return;
+      }
+    } finally {
+      prompter.close();
+    }
+  }
+  const result = await applyUsersAgentsChange({
+    configPath,
+    dataDir: paths.dataDir,
+    change,
+    facts: { source: "cli", env: process.env },
+    userId: null,
+    audit: (event) => { appendUsersAgentsAudit(paths.dataDir, event); },
+  });
+  if (!result.ok) return fail(result.code, result.text);
+  const restart = "Restart the gateway to finish: mindstone gateway restart (native install), or docker compose restart gateway (Docker stack).";
+  if (json) {
+    console.log(JSON.stringify({ ok: true, ...result.after, actions: result.actions, migration: result.migration, restartRequired: result.restartRequired, overCapOwners: result.overCapOwners }));
+    return;
+  }
+  print([
+    `Users' agents are ${result.after.enabled ? "on" : "off"}; each person may create up to ${result.after.maxAgentsPerUser} agents.`,
+    ...(result.overCapOwners > 0 ? [`${result.overCapOwners} people have more agents than the new limit. They keep them all and can't create more until they have fewer.`] : []),
+    ...(result.actions.includes("turned_on") ? ["After the restart, mindstone doctor's multiUser.identity line shows whether the Console's signing key matches the gateway's."] : []),
+    ...(result.restartRequired ? [restart] : []),
+  ]);
 }
 
 async function runIdentityCommand(argv: string[]): Promise<void> {
@@ -2311,6 +2394,12 @@ async function main(): Promise<void> {
     });
     printDoctor(report);
     if (!report.ok) process.exitCode = 1;
+    return;
+  }
+
+  // Users' agents (#555): their own section, before the wizard, with no model discovery.
+  if (command === "config" && parseConfigWizardSections(process.argv)?.includes("multiUser")) {
+    await runUsersAgentsConfig(process.argv);
     return;
   }
 
