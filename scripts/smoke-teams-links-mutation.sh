@@ -93,7 +93,7 @@ invisible format characters aren't taken out|packages/mindstone-gateway/src/team
 entities aren't decoded|packages/mindstone-gateway/src/teams-links.ts|      return Object.hasOwn(ENTITIES, key) ? ENTITIES[key]! : whole;|      return whole;
 the text as it came isn't scanned|packages/mindstone-gateway/src/teams-links.ts|  for (const form of [text, plainTextOf(text)]) {|  for (const form of [plainTextOf(text)]) {
 digits typed for letters aren't folded|packages/mindstone-gateway/src/teams-links.ts|  const folded = loose.toUpperCase().replace(/0/g, "O").replace(/1/g, "I").replace(/8/g, "B");|  const folded = loose.toUpperCase();
-a failed link audit is taken for a broken links file|packages/mindstone-gateway/src/index.ts|            // The link is made and the code used: the audit's failure is said in the log, not as a links-file failure.\n|            throw error;\n
+a failed link audit is taken for a broken links file|packages/mindstone-gateway/src/index.ts|          } catch (error) {\n            // The link is made and the code used|          } catch (error) {\n            if (error) throw error;\n            // The link is made and the code used
 the unreviewed notice goes out without its audit line|packages/mindstone-gateway/src/index.ts|      return;\n    }\n  }\n  const connector = getConnector(connectorId);\n  const outbound = {|    }\n  }\n  const connector = getConnector(connectorId);\n  const outbound = {
 EOT
 
