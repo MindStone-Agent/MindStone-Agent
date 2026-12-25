@@ -455,7 +455,8 @@ async function importFromProject<T>(projectRoot: string, path: string): Promise<
  * their request carries the session's history as text, so a token in it fails them too. The stream
  * function is wrapped to give such a call the neutralizer only: it doesn't run extensions' hooks or
  * the classification backstop, which Pi never ran for it (the classified runtime still checks the
- * model). A call that brings its own onPayload (a turn) is passed on as it is.
+ * model). A call that brings its own onPayload (a turn) keeps it: that hook runs on every request of the call and its
+ * result is sent, and only the call's first request is read for its output limit (#755).
  *
  * The model sees rewritten tokens full-width, so it can copy that form into an edit or write. Before
  * each tool call runs, its file-content arguments get the raw form back for what the latest turn
@@ -466,9 +467,49 @@ function piModelId(model: unknown): string {
   return record && typeof record.provider === "string" && typeof record.id === "string" ? `${record.provider}/${record.id}` : "unknown/unknown";
 }
 
-export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike }): void {
+/**
+ * The output limit a provider request sets (#755): the first whole number above 0 among the fields Pi writes it to.
+ * `max_output_tokens` (OpenAI and Azure OpenAI Responses), `max_completion_tokens` then `max_tokens` (OpenAI-compatible
+ * completions, either field, and Anthropic's `max_tokens`), `config.maxOutputTokens` (Google and Vertex),
+ * `inferenceConfig.maxTokens` (Bedrock) and `maxTokens` (Mistral). Anything else, such as OpenAI Codex's request, which
+ * sends no limit, gives undefined.
+ */
+export function piSentOutputLimit(payload: unknown): number | undefined {
+  if (!payload || typeof payload !== "object") return undefined;
+  const request = payload as Record<string, unknown>;
+  const limit = (value: unknown): number | undefined => (typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined);
+  const field = (holder: unknown, key: string): unknown => (holder && typeof holder === "object" ? (holder as Record<string, unknown>)[key] : undefined);
+  return limit(request.max_output_tokens)
+    ?? limit(request.max_completion_tokens)
+    ?? limit(request.max_tokens)
+    ?? limit(field(request.config, "maxOutputTokens"))
+    ?? limit(field(request.inferenceConfig, "maxTokens"))
+    ?? limit(request.maxTokens);
+}
+
+/**
+ * The output limits a session's turn calls sent (#755, guardPiSessionProviderPayloads). Each call's limit is the one
+ * its first request sent: Pi's cache warmer replays a call's request with maxTokens 1 while its reply streams (and
+ * between turns), through the same onPayload, and that replay is never read as the call's limit. `messageEnded()` is
+ * called when an assistant message ends and keeps the newest call's limit then; `inForce()` gives that kept limit, so a
+ * request sent after the message (a later call's, or a cache warmer replay) never changes what the message is read
+ * against.
+ */
+export interface PiSentOutputLimits {
+  messageEnded(): void;
+  inForce(): number | undefined;
+}
+
+export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike }): PiSentOutputLimits {
+  // The limit the newest turn call's first request sent, and the one kept when the latest assistant message ended.
+  let latestSentLimit: number | undefined;
+  let sentLimitAtMessageEnd: number | undefined;
+  const limits: PiSentOutputLimits = {
+    messageEnded: () => { sentLimitAtMessageEnd = latestSentLimit; },
+    inForce: () => sentLimitAtMessageEnd,
+  };
   const agent = session.agent;
-  if (!agent) return;
+  if (!agent) return limits;
   const prior = agent.onPayload;
   // What the latest turn request had rewritten: the tool calls that follow answer that request, so
   // its scope is what the model saw full-width, and the only thing restored.
@@ -486,9 +527,28 @@ export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike })
   };
   const stream = agent.streamFunction;
   if (typeof stream === "function") {
-    agent.streamFunction = (model, context, options) => stream.call(agent, model, context, options?.onPayload
-      ? options
-      : { ...options, onPayload: (payload: unknown, model: unknown) => neutralizeProviderPayload(payload, model) });
+    agent.streamFunction = (model, context, options) => {
+      const turnPayload = options?.onPayload as ((payload: unknown, model: unknown) => unknown) | undefined;
+      // A call with no onPayload of its own (Pi's compaction and branch summaries) gets the neutralizer only, and
+      // sends no limit the rule reads.
+      if (!turnPayload) return stream.call(agent, model, context, { ...options, onPayload: (payload: unknown, model: unknown) => neutralizeProviderPayload(payload, model) });
+      // A turn call (a reply, a call after tool results, Pi's retry): its limit is the one its first request sent. Pi's cache warmer
+      // is started with this call's options (sdk.ts) and replays them with maxTokens 1 through the same onPayload, so
+      // every later request of the call is passed on and never read.
+      latestSentLimit = undefined;
+      let read = false;
+      return stream.call(agent, model, context, {
+        ...options,
+        onPayload: async (payload: unknown, payloadModel: unknown) => {
+          const outgoing = await turnPayload(payload, payloadModel);
+          if (!read) {
+            read = true;
+            latestSentLimit = piSentOutputLimit(outgoing === undefined ? payload : outgoing);
+          }
+          return outgoing;
+        },
+      });
+    };
   }
   // The way back: an edit or write tool call's file content gets the raw form of what that request
   // rewrote, before the tool runs (the built-ins and the sandbox's alike) and before extensions'
@@ -498,6 +558,7 @@ export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike })
     restoreFileToolArguments(context?.toolCall?.name, context?.args, lastRewrite);
     return priorBeforeToolCall ? priorBeforeToolCall.call(agent, context, signal) : undefined;
   };
+  return limits;
 }
 
 /** Which of Pi's two summary calls a request is (compaction.ts): the history ("<conversation>") or a split turn's prefix. */
@@ -749,15 +810,20 @@ export type PiWindowFullForm = "overflow" | "length_usage" | "length_no_usage";
  * - Pi's own classifier calls it an overflow (a provider's refusal as too big, a silent overflow whose input is over the
  *   window, or a length stop with no output at a full window), and it wrote nothing; or
  * - it stopped at "length", the provider reported usage, and it wrote at most 1 token in all; or it wrote more, all but
- *   at most 1 token of it reasoning, and the request with the output reached the window less PI_CONTEXT_SAFETY_TOKENS
- *   (#750). With usage, characters are never counted; or
+ *   at most 1 token of it reasoning, and either the request with the output reached the window less
+ *   PI_CONTEXT_SAFETY_TOKENS (#750), or the call's reply budget was one Pi cut to fit the window and the output reached
+ *   it (#755). With usage, characters are never counted; or
  * - it stopped at "length", the provider reported no usage, and it wrote at most PI_MUTE_MAX_WRITTEN_CHARS characters
  *   (text and thinking).
+ * `budget` is the call's reply budget: `sent`, the output limit its request sent (piSentOutputLimit; undefined when it
+ * sent none), and `asked`, the session model's maxTokens, which Pi cuts down to fit the window. Pi cut it when `sent` is
+ * below `asked`.
  */
 export function piWindowFullTurn(
   message: { stopReason?: unknown; errorMessage?: unknown; usage?: { input?: unknown; output?: unknown; cacheRead?: unknown; cacheWrite?: unknown; reasoning?: unknown }; content?: unknown } | undefined,
   contextWindow: number,
   isContextOverflow?: PiContextOverflowCheck,
+  budget?: { sent?: number; asked: number },
 ): PiWindowFullForm | undefined {
   if (!message) return undefined;
   const output = piAssistantOutput(message);
@@ -777,13 +843,16 @@ export function piWindowFullTurn(
     // At most 1 token written in all: a reply budget of 1 (Pi's floor when its estimate fills the window) or the
     // provider's own window. No model with a real budget stops there.
     if (usage.output <= 1) return "length_usage";
-    // More was written, all of it (or all but 1 token) reasoning: full only when the request and the output reached
-    // the window less the 4,096 Pi keeps out of every reply budget. A stop at a budget Pi cut reaches that line only
-    // when the provider counts the request at least as Pi estimated it; one Pi estimated high (reasoning it counted
-    // but the provider isn't sent again) falls below it and is answered as a reply with no text (#750).
+    // More was written, all of it (or all but 1 token) reasoning: full when the request and the output reached the
+    // window less the 4,096 Pi keeps out of every reply budget (#750). A stop at a budget Pi cut reaches that line only
+    // when the provider counts the request at least as Pi estimated it, so it is also full when the budget its request
+    // sent was below the one Pi was asked for and the output reached it (#755): the model spent all the room Pi left it.
+    // A stop at a budget Pi didn't cut, or below the one sent (a provider's own cap), is answered as a reply with no text.
     const used = usage.input + usage.cacheRead + usage.cacheWrite + usage.output;
+    const reasoningOnly = Math.max(0, usage.output - usage.reasoning) <= 1;
     const near = contextWindow > 0 && used >= contextWindow - PI_CONTEXT_SAFETY_TOKENS;
-    return Math.max(0, usage.output - usage.reasoning) <= 1 && near ? "length_usage" : undefined;
+    const cut = budget?.sent !== undefined && budget.asked > 0 && budget.sent < budget.asked && usage.output >= budget.sent;
+    return reasoningOnly && (near || cut) ? "length_usage" : undefined;
   }
   return output.written <= PI_MUTE_MAX_WRITTEN_CHARS ? "length_no_usage" : undefined;
 }
@@ -811,7 +880,7 @@ export function piMuteTurnLogLine(size: { tokens: number; window: number; floor?
       : note === "made_room"
         ? "a note that older messages were set aside, and what to send next"
         : "a note to start a new chat, split the request or attach it as a file";
-  const how = form === "overflow" ? " (the provider's refusal or usage says the window was full)" : form === "length_no_usage" ? " (a length stop with no usage and nothing written)" : form === "length_usage" ? " (a length stop with at most 1 token written)" : "";
+  const how = form === "overflow" ? " (the provider's refusal or usage says the window was full)" : form === "length_no_usage" ? " (a length stop with no usage and nothing written)" : form === "length_usage" ? " (a length stop with at most 1 token of text written; with its reasoning, the output can be larger)" : "";
   return `[mindstone] [compaction] the turn ended without an answer${how}: its last request was ${size.floor ? "at least about" : "about"} ${size.tokens} tokens of the model's window of ${size.window}; it is answered with ${told}`;
 }
 
@@ -2226,7 +2295,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         ...(sandboxTools || turnTools.length > 0 ? { customTools: [...(sandboxTools ?? []), ...turnTools] } : {}),
         sessionStartEvent: { type: "session_start", reason: "startup" },
       });
-      guardPiSessionProviderPayloads(session);
+      // The output limit each turn request sent, kept as each assistant message ends (#755).
+      const sentLimits = guardPiSessionProviderPayloads(session);
       // The request's overhead is known now: Pi's keep-recent room is bounded with it too (#642).
       const requestOverhead = piSessionRequestOverhead(session);
       boundPiKeepRecentByOverhead({ settingsManager: settingsManager as PiSettingsManagerLike, model, overheadTokens: sumOverhead(requestOverhead) });
@@ -2269,7 +2339,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       const unsubscribe = session.subscribe?.((event) => {
         const summary = record(event);
         if (event.type === "agent_start") runStarted = true;
-        if (event.type === "message_end" && event.message?.role === "assistant") lastAssistant = event.message as { usage?: { input?: unknown; output?: unknown; cacheRead?: unknown }; content?: unknown };
+        if (event.type === "message_end" && event.message?.role === "assistant") {
+          lastAssistant = event.message as { usage?: { input?: unknown; output?: unknown; cacheRead?: unknown }; content?: unknown };
+          sentLimits.messageEnded();
+        }
         if (event.type === "compaction_end") {
           logPiCompaction(event, compactionFailure);
           compactionFailure = undefined;
@@ -2342,7 +2415,9 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         const count = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
         const window = count((model as { contextWindow?: unknown }).contextWindow);
         const promptCount = count(lastAssistant?.usage?.input) + count(lastAssistant?.usage?.cacheRead);
-        const windowFull = piWindowFullTurn(lastAssistant, window, modules.isContextOverflow);
+        // The last call's reply budget (#755): the limit its request sent, against the session model's maxTokens (what
+        // the session was created with above, and what Pi cuts down to fit the window).
+        const windowFull = piWindowFullTurn(lastAssistant, window, modules.isContextOverflow, { sent: sentLimits.inForce(), asked: count(windowSessionModel(model, this.#contextManagement).maxTokens) });
         const manager = sessionManager as { getBranch?(): MindStonePiBranchEntry[]; appendCompaction?(summary: string, firstKeptEntryId: string | null, tokensBefore: number, details: unknown, fromHook: boolean): string };
         const windowFullOutcome = (): ReturnType<typeof windowFullCompaction> | undefined => {
           try {
