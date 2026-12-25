@@ -6,10 +6,11 @@ set -euo pipefail
 # (scripts/stub-teams-server.mjs) and a local model stub (scripts/stub-memory-learning.mjs, LEARN-SLOWREPLY and
 # LEARN-SLOWFAIL), with the threshold set to 11 s.
 #   P0 a fast 1:1 turn: no typing (the first waits 1 s) and no "still working" line
-#   P1 a slow 1:1 turn: typing sent, sent again every few seconds, the first send failing is not retried before the
+#   P1 a 1:1 turn of 24 s (LEARN-VERYSLOW): typing sent, sent again every few seconds, the first send failing is not retried before the
 #      next one is due, and nothing after the reply
 #   P2 a turn that fails: typing stops, no line
-#   P3 exactly one "still working" line past the threshold, before the reply, not before 11 s (the configured value)
+#   P3 exactly one "still working" line past the threshold (none at twice it), before the reply, not before 11 s
+#      (the configured value)
 #   P5 replies held for approval: the line is still sent (it is on the exact-constants allowlist), audited by id and
 #      conversation, never text; typing stops once the turn ends; the allowlist refuses other text under that id
 #   P6 a channel turn: no typing (Teams doesn't show one there), the line once

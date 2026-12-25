@@ -273,6 +273,8 @@
     "smoke:teams-admin-mutation": "./scripts/smoke-teams-admin-mutation.sh",
     "smoke:teams-links": "./scripts/smoke-teams-links.sh",
     "smoke:teams-links-mutation": "./scripts/smoke-teams-links-mutation.sh",
+    "smoke:teams-progress": "./scripts/smoke-teams-progress.sh",
+    "smoke:teams-progress-mutation": "./scripts/smoke-teams-progress-mutation.sh",
     "smoke:teams-secret-refs": "./scripts/smoke-teams-secret-refs.sh",
     "smoke:email": "./scripts/smoke-email.sh",
     "smoke:calendar": "./scripts/smoke-calendar.sh",

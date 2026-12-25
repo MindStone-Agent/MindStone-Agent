@@ -25,6 +25,7 @@
 //   chat request: "CHAT-REPLY-OK" (the turn's reply; ids are the gateway's).
 //     LEARN-SLOWREPLY   the chat reply after STUB_SLOW_REPLY_MS (default 13000), for a turn that runs long (#784)
 //     LEARN-SLOWFAIL    HTTP 400 after STUB_SLOW_FAIL_MS (default 3000): a turn that fails, not retried (#784)
+//     LEARN-VERYSLOW    the chat reply after STUB_VERY_SLOW_REPLY_MS (default 24000): past twice a threshold (#784)
 // Each request is recorded to STUB_LEARNING_RECORD as one JSON line:
 //   { role (chat | writer | decision | probe | show | tags), model, marker, user, questionIds, startedAt }
 //   (with STUB_LEARNING_RECORD_PROMPT=1, a chat request also records its prompt text and the delegate agent list)
@@ -37,6 +38,7 @@ const RECORD = process.env.STUB_LEARNING_RECORD;
 const SLOW_MS = Number(process.env.STUB_LEARNING_SLOW_MS ?? 4000);
 const SLOW_REPLY_MS = Number(process.env.STUB_SLOW_REPLY_MS ?? 13000);
 const SLOW_FAIL_MS = Number(process.env.STUB_SLOW_FAIL_MS ?? 3000);
+const VERY_SLOW_REPLY_MS = Number(process.env.STUB_VERY_SLOW_REPLY_MS ?? 24000);
 export const FAKE_KEY = "sk-proj-LEARNFAKEKEY0000111122223333";
 
 function textOf(content) {
@@ -164,6 +166,7 @@ const server = createServer((req, res) => {
     if (role === "chat" && marker === "LEARN-PERSONA") return respond(res, parsed, "A persona.\n\n```mindstone-persona-proposal\n{\"id\":\"ua-probe-persona\",\"name\":\"Probe\",\"voice\":\"Plain.\"}\n```");
     if (role === "chat" && marker === "LEARN-PROPOSE") return respond(res, parsed, "Noted.\n\n```mindstone-memory-proposal\n{\"path\":\"notes/ua-private.md\",\"content\":\"PROPOSE-MARK a private note.\"}\n```");
     if (role === "chat" && marker === "LEARN-SLOWREPLY") return respond(res, parsed, `CHAT-REPLY-OK ${marker}`, SLOW_REPLY_MS);
+    if (role === "chat" && marker === "LEARN-VERYSLOW") return respond(res, parsed, `CHAT-REPLY-OK ${marker}`, VERY_SLOW_REPLY_MS);
     if (role === "chat" && marker === "LEARN-SLOWFAIL") {
       setTimeout(() => {
         res.writeHead(400, { "content-type": "application/json" });

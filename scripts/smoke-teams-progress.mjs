@@ -105,14 +105,14 @@ if (PHASE === "main") {
     const { replies, typing } = await untilReply("P0", conv, since, "CHAT-REPLY-OK", { extra: 3_000 });
     same("P0", [replies.map((entry) => entry.text.startsWith("CHAT-REPLY-OK")), typing.length], [[true], 0], "a fast turn's replies and typing");
   }
-  // P1 and P3: a slow 1:1 turn (13 s), with its first typing send failing.
+  // P1 and P3: a slow 1:1 turn (24 s: past twice the threshold), with its first typing send failing.
   {
     const conv = dm("p1");
     await fetch(`${STUB}/_test/fail-typing`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ count: 1 }) });
-    const since = await post("P1", activity(conv, "personal", "LEARN-SLOWREPLY P1"));
+    const since = await post("P1", activity(conv, "personal", "LEARN-VERYSLOW P1"));
     const { reply, replies, typing } = await untilReply("P1", conv, since, "CHAT-REPLY-OK");
     // P1: typing from about 1 s, every few seconds, none after the reply.
-    if (typing.length < 3) F("P1", `typing sends during a 13 s turn: ${JSON.stringify(typing)}`);
+    if (typing.length < 5) F("P1", `typing sends during a 24 s turn: ${JSON.stringify(typing)}`);
     if (typing[0].at - since < 800) F("P1", `the first typing came ${typing[0].at - since} ms after the message (it waits 1 s)`);
     same("P1", typing[0].accepted, false, "the first typing send (failed on purpose)");
     // A failed typing send isn't retried: the next one is the next interval's (4 s), not a retry.
@@ -120,9 +120,10 @@ if (PHASE === "main") {
     for (let i = 1; i < typing.length; i++) if (typing[i].at - typing[i - 1].at < 3_000) F("P1", `two typing sends ${typing[i].at - typing[i - 1].at} ms apart`);
     const late = typing.filter((entry) => entry.at > reply.at);
     if (late.length) F("P1", `typing after the reply: ${JSON.stringify(late)} (reply at ${reply.at})`);
-    // P3: one "still working" line, at the configured 11 s (not the 30 s default, not earlier), before the reply.
+    // P3: one "still working" line, at the configured 11 s (not the 30 s default, not earlier), before the reply, and
+    // only one in a turn past twice the threshold.
     const lines = replies.filter((entry) => entry.text === STILL);
-    same("P3", lines.length, 1, `"still working" lines in a 13 s turn (${JSON.stringify(replies)})`);
+    same("P3", lines.length, 1, `"still working" lines in a 24 s turn (${JSON.stringify(replies)})`);
     if (lines[0].at - since < 10_500) F("P3", `the line came ${lines[0].at - since} ms after the message (threshold 11 s)`);
     if (lines[0].at > reply.at) F("P3", "the line came after the reply");
     same("P3", replies.map((entry) => entry.text === STILL ? "still" : entry.text.startsWith("CHAT-REPLY-OK") ? "reply" : entry.text), ["still", "reply"], "what the 1:1 chat got, in order");
