@@ -607,7 +607,8 @@ text that only mentions /agent is an ordinary message.
 - When the agent chosen for Teams is gone or no longer the person's, Teams refuses their messages, and `/agent` says
   so and lists the agents they can choose instead.
 - Each switch is audited (`teams_agent_switched`: the account, its role, the agent before and after; never the
-  message). If the audit line can't be written, nothing switches and the bot says Teams linking isn't working.
+  message). If the audit line can't be written, nothing switches and the bot says Teams linking isn't working. If the
+  choice then can't be saved, a second line (`teams_agent_switch_not_saved`) says so, and the bot says it too.
 - `/agent` is a typed command. Don't add it to the bot's command menu (the manifest's `commandLists`) yet: a menu pick
   sends the command's title as the message, and that hasn't been tested in a real tenant. A title without the slash
   would be an ordinary message to the person's agent.
@@ -635,7 +636,7 @@ shared agent), as before linking. People are told: their Console card says "Your
 replies before they're sent, so your Teams messages go to the shared agent, not your own", and so does the
 bot's link confirmation. MindStone's own fixed notices, such as link confirmations, are sent without
 review. Nothing an agent writes is. The gateway keeps an exact list of the notices that may skip review
-(today, only that confirmation), sends nothing else that way, and audits each one it sends
+(today, that confirmation and two fixed `/agent` lines: the one sent while replies are reviewed and the one sent in a group chat or a channel), sends nothing else that way, and audits each one it sends
 (`connector_notice_unreviewed`, with the notice's id and the conversation, never its text). The Console's
 Teams settings and status panel say the same next to the send policy.
 

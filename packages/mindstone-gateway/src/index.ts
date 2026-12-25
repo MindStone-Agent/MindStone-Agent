@@ -12631,7 +12631,7 @@ export const TEAMS_AGENT_UNAVAILABLE_TEXT =
 /**
  * The only lines sent without review while a connector's replies wait for approval (#491): the gateway's own fixed
  * constants, by id. Never a model's words, never user data, nothing put into them. Each send is audited by id and
- * conversation, never by text. Today there is one: the link confirmation that tells a person their Teams messages
+ * conversation, never by text. Today there are three: #772's two fixed /agent lines, and the link confirmation that tells a person their Teams messages
  * go to the shared agent while replies are reviewed.
  */
 const UNREVIEWED_NOTICES: Readonly<Record<string, string>> = Object.freeze({
@@ -12824,7 +12824,7 @@ async function teamsUserTurn(params: {
       return { kind: "handled" };
     }
     if (matches.length > 1) {
-      await notice(`More than one of your agents matches that: ${matches.map((choice) => choice.name).join(", ")}. Send /agent with the exact name.`);
+      await notice(`More than one of your agents matches that: ${matches.map((choice) => (choice.id === undefined ? "the shared agent (/agent shared)" : choice.name)).join(", ")}. Send /agent with the exact name.`);
       return { kind: "handled" };
     }
     const chosen = matches[0]!;
@@ -12838,16 +12838,26 @@ async function teamsUserTurn(params: {
       await notice(TEAMS_LINK_BROKEN_TEXT);
       return { kind: "handled" };
     }
+    // The switch was audited but didn't happen: a second line says so (best effort; the reply says it too).
+    const notSaved = (reason: "links_file" | "not_linked") => {
+      try {
+        appendAdminAudit(dataDir, { action: "teams_agent_switch_not_saved", userId: agentLink.userId, reason, source: "teams" });
+      } catch {
+        // the reply and the log still say it
+      }
+    };
     let saved: boolean;
     try {
       saved = setTeamsLinkAgent(dataDir, agentLink.userId, chosen.id);
     } catch (error) {
       linkStoreBroken(error);
+      notSaved("links_file");
       await notice(TEAMS_LINK_BROKEN_TEXT);
       return { kind: "handled" };
     }
     if (!saved) {
       // The link was removed (by another process) after it was read above: nothing switched.
+      notSaved("not_linked");
       await notice(TEAMS_AGENT_LINK_FIRST_TEXT);
       return { kind: "handled" };
     }

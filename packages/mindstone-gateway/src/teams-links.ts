@@ -178,7 +178,8 @@ export function teamsLinkCodeIn(text: string): string | undefined {
  */
 export function teamsAgentCommandIn(text: string): { name?: string } | undefined {
   // Read as the person typed it, like a link code: a rich-text message's tags and entities don't hide the command.
-  const plain = plainTextOf(text);
+  // Line breaks and the ends of block tags are line breaks first, so several paragraphs are several lines, as typed.
+  const plain = plainTextOf(text.replace(/<br\s*\/?>|<\/(?:p|div|li|pre|blockquote|h[1-6])\s*>/gi, "\n"));
   const match = /^\s*\/agent(?:\s+([^\n]+?))?\s*$/i.exec(plain);
   if (!match) return undefined;
   // A name of only spaces (or a space and an invisible character, taken out above) is no name: the list.

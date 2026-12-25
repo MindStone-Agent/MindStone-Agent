@@ -425,7 +425,7 @@ if (PHASE === "links") {
     const before = modelRecords().length;
     const choiceOfY = async () => (await linkOf("user-y")).agentId;
     const done = (name) => [`Done: ${name} answers you here now. MindStone Console shows the same choice.`];
-    const listY = (marked) => ["Yara one", "Al", "Alpha", "Shared"].map((name, index) => `${index + 1}. ${name}${name === marked ? " (answers you now)" : ""}`).join("\n");
+    const listY = (marked) => ["Yara one", "Al", "Alpha", "Shared", "Shared two"].map((name, index) => `${index + 1}. ${name}${name === marked ? " (answers you now)" : ""}`).join("\n");
     same("TA10", (await linkOf("user-y")).linked, true, "user-y is linked to Y");
     // TA10: an exact name wins over a longer one it begins.
     same("TA10", await dm("TA10", AAD.Y, "/agent al"), done("Al"), "an exact name that begins another");
@@ -455,6 +455,7 @@ if (PHASE === "links") {
     same("TA16", (await linkOf("user-y", "admin")).linked, true, "user-y as an Admin");
     same("TA16", await dm("TA16", AAD.Y, "/agent Shared"), done("the shared agent"), "an Admin's /agent Shared beside their own Shared");
     same("TA16", (await linkOf("user-y", "admin")).agentId, null, "the Admin's choice after /agent Shared");
+    same("TA16", await dm("TA16", AAD.Y, "/agent sh"), ["More than one of your agents matches that: the shared agent (/agent shared), Shared, Shared two. Send /agent with the exact name."], "an Admin's ambiguous start of shared");
     const asAdmin = audits().filter((line) => line.includes('"teams_agent_switched"')).at(-1) ?? "";
     same("TA16", [asAdmin.includes('"userId":"user-y"'), asAdmin.includes('"role":"admin"'), asAdmin.includes('"to":null')], [true, true, true], "the Admin's switch audit line");
     same("TA16", (await linkOf("user-y", "user")).linked, true, "user-y as a User again");
@@ -478,8 +479,26 @@ if (PHASE === "links") {
       const errorAfter = lastError();
       if (errorAfter !== errorBefore && String(errorAfter).includes("links file")) F("TA17", `the status blames the links file: ${errorAfter}`);
     }
-    same("TA10", modelRecords().length, before + 1, "model calls for TA10 to TA17 (only TA12's message)");
+    // TA18: a rich-text message of several paragraphs that starts with /agent is ordinary text, as typed lines are.
+    answered("TA18", await dm("TA18", AAD.Y, "<p>/agent</p><p>TA18-MARK tell me about the Alpha project</p><p>thanks</p>"), "a rich-text message of three paragraphs");
+    same("TA18", await choiceOfY(), "ua-y4", "the choice after a three-paragraph message");
+    // TA18: two paragraphs, /agent and a name, are /agent <name>, as two typed lines are.
+    same("TA18", await dm("TA18", AAD.Y, "<p>/agent</p><p>Yara one</p>"), done("Yara one"), "/agent and a name in two paragraphs");
+    same("TA18", await choiceOfY(), "ua-y1", "the choice after two paragraphs");
+    same("TA10", modelRecords().length, before + 2, "model calls for TA10 to TA18 (only TA12's and TA18's messages)");
     same("TA10", (await call("PUT", "/user/teams/link", as("user-y"), { agentId: null })).status, 200, "user-y back to the default");
+  }
+
+  // TA19 (#772): a choice that is gone, for an account with no agents of its own (V is linked to user-z in TL5).
+  {
+    const file = linksFile();
+    same("TA19", file.links[AAD.V]?.userId, "user-z", "V's link");
+    file.links[AAD.V].agentId = "ua-gone";
+    writeFileSync(join(DATA, "connectors", "teams", "links.json"), JSON.stringify(file, null, 2));
+    same("TA19", await dm("TA19", AAD.V, "/agent"), ["The agent you chose for Teams isn't available, and you have no agents of your own to choose. Make one in MindStone Console."], "the list with the choice gone and no agents");
+    delete file.links[AAD.V].agentId;
+    writeFileSync(join(DATA, "connectors", "teams", "links.json"), JSON.stringify(file, null, 2));
+    same("TA19", await dm("TA19", AAD.V, "/agent"), ["You have no agents of your own yet, so the shared agent answers you here. Make one in MindStone Console."], "the list with no agents");
   }
 
   // TL14: a live code typed another way (spaces, no separators, inside other text with an en dash): never confirmed,

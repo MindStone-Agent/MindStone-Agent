@@ -117,12 +117,16 @@ the reset is offered while replies are reviewed|packages/mindstone-gateway/src/u
 #772 an exact name doesn't win over one it begins|packages/mindstone-gateway/src/index.ts|    const matches = exact.length > 0 ? exact :|    const matches = [].length > 0 ? exact :
 #772 /agent inside other text is a command|packages/mindstone-gateway/src/teams-links.ts|  const match = /^\s*\/agent(?:|  const match = /\s*\/agent(?:
 #772 a blank name matches every agent|packages/mindstone-gateway/src/teams-links.ts|  const name = match[1]?.trim();|  const name = match[1];
-#772 rich text hides /agent|packages/mindstone-gateway/src/teams-links.ts|$/i.exec(plain);|$/i.exec(text);
-#772 a choice that is gone is listed as fine|packages/mindstone-gateway/src/index.ts|    const stale = agentLink.agentId !== undefined &&|    const stale = false &&
+#772 rich text hides /agent|packages/mindstone-gateway/src/teams-links.ts|  const plain = plainTextOf(text.replace(|  const plain = text.normalize("NFKC").replace(/\p{Cf}/gu, "") || (text.replace(
+#772 a choice that is gone is listed as fine|packages/mindstone-gateway/src/index.ts|    const stale = agentLink.agentId !== undefined &&|    const stale = agentLink.agentId !== undefined && owned.length < 0 &&
 #772 an Admin's shared loses to their own Shared|packages/mindstone-gateway/src/index.ts|    const keyword = agentLink.role === "admin" &&|    const keyword = false &&
 #772 an audit failure is blamed on the links file|packages/mindstone-gateway/src/index.ts|      // Not the links file's fault: said in the log only, and nothing switches.|      linkStoreBroken(error);
-#772 an audit failure still switches|packages/mindstone-gateway/src/index.ts|      await notice(TEAMS_LINK_BROKEN_TEXT);\n      return { kind: "handled" };\n    }\n    let saved: boolean;|      await notice(TEAMS_LINK_BROKEN_TEXT);\n    }\n    let saved: boolean;
+#772 an audit failure still switches|packages/mindstone-gateway/src/index.ts|      return { kind: "handled" };\n    }\n    // The switch was audited but didn't happen|    }\n    // The switch was audited but didn't happen
 #772 the switch's audit line has no role|packages/mindstone-gateway/src/index.ts|userId: agentLink.userId, role: agentLink.role, from:|userId: agentLink.userId, from:
+#772 rich-text paragraphs run together|packages/mindstone-gateway/src/teams-links.ts|  const plain = plainTextOf(text.replace(/<br|  const plain = plainTextOf(text || text.replace(/<br
+#772 an Admin's ambiguity names the shared agent "shared"|packages/mindstone-gateway/src/index.ts|(choice.id === undefined ? "the shared agent (/agent shared)" : choice.name)|(choice.name)
+#772 a gone choice with no agents is listed as no agents|packages/mindstone-gateway/src/index.ts|    return choices.length === 0\n      ? "The agent you chose|    return choices.length < 0\n      ? "The agent you chose
+#772 a User's shared means the shared agent|packages/mindstone-gateway/src/index.ts|    const keyword = agentLink.role === "admin" &&|    const keyword = true &&
 EOT
 
 killed=0

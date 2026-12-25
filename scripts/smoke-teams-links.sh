@@ -30,6 +30,7 @@ set -euo pipefail
 #        name, group chats never switching, an unlinked sender, an Admin's shared agent, and replies held for approval
 #   TA10-TA17 (#772) an exact name over one it begins, a unique start, /agent inside other text, a blank name, rich
 #        text, a choice that is gone, an Admin's "shared" beside their own Shared, and a switch whose audit line fails
+#   TA18-TA19 (#772) a rich-text message of several paragraphs is ordinary; a gone choice with no agents to choose
 #   TL11 a live code inside other text: thrown away, never stored, never given to a model
 #   TL14 a live code typed another way (spaces, no separators, en dashes, entities, slashes, angle brackets, full-width
 #        forms, a zero-width space, digits for letters, after other four-letter words): thrown away
@@ -152,12 +153,14 @@ json.dump({"version": 2, "agents": [
   rec("ua-y2", "console:user-y", "Al", "2026-12-02T00:00:00Z"),
   rec("ua-y3", "console:user-y", "Alpha", "2026-12-03T00:00:00Z"),
   rec("ua-y4", "console:user-y", "Shared", "2026-12-04T00:00:00Z"),
+  # A User's "shared" is a name like any other: with two that begin with it, the exact one wins.
+  rec("ua-y5", "console:user-y", "Shared two", "2026-12-05T00:00:00Z"),
   # On a model the install doesn't have (TR5): answered in words, nothing stored.
   rec("ua-x3", "console:user-x", "Xavier three", "2026-12-03T00:00:00Z", "stub/missing"),
   # An Admin with a User agent of their own: their Teams default is still the connector's agent (TR4).
   rec("ua-a1", "console:user-a", "Admin one", "2026-12-01T00:00:00Z"),
 ]}, open(d + "/agents/index.json", "w"))
-for i, mark in [("ua-x3", "IDENT-X3-MARK"), ("ua-x1", "IDENT-X1-MARK"), ("ua-x2", "IDENT-X2-MARK"), ("ua-y1", "IDENT-Y1-MARK"), ("ua-y2", "IDENT-Y2-MARK"), ("ua-y3", "IDENT-Y3-MARK"), ("ua-y4", "IDENT-Y4-MARK"), ("ua-a1", "IDENT-A1-MARK")]:
+for i, mark in [("ua-x3", "IDENT-X3-MARK"), ("ua-x1", "IDENT-X1-MARK"), ("ua-x2", "IDENT-X2-MARK"), ("ua-y1", "IDENT-Y1-MARK"), ("ua-y2", "IDENT-Y2-MARK"), ("ua-y3", "IDENT-Y3-MARK"), ("ua-y4", "IDENT-Y4-MARK"), ("ua-y5", "IDENT-Y5-MARK"), ("ua-a1", "IDENT-A1-MARK")]:
     os.makedirs(d + "/agents/" + i, exist_ok=True)
     open(d + "/agents/" + i + "/IDENTITY.md", "w").write("# " + i + "\n\n" + mark + ": this agent's identity.\n")
 PY
