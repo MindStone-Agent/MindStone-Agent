@@ -553,9 +553,9 @@ API. Paths that aren't absolute are read under the data folder (the table in Rou
    is wrong: a key file others can read or another user owns (warnings), a key that isn't the
    certificate's, a key under 2048 bits, an encrypted key, or a certificate that has expired
    (failures). It never shows the key.
-4. Go on to step 11. The card's client secret line reads "The app uses a certificate on the gateway
-   host.", and it has no **Client secret** field while the certificate is set (a secret saved beside
-   it would be refused, "not both"). **Test** works with the certificate. A Console from before
+4. Go on to step 11. The card says "The app uses a certificate on the gateway host. No client secret
+   is needed; the gateway refuses a secret beside it." in place of the **Client secret** field, and its
+   test button reads **Test the app ID and certificate**. Test works with the certificate. A Console from before
    certificate support (#480) instead asks for a client secret and won't save the card: update the
    Console, or set the app ID and tenant ID in the config on the host too.
 
