@@ -163,7 +163,7 @@ const status = mindStoneKbStatus(kbDir, "ot-security");
 assert.ok(!("error" in status));
 assert.equal(status.staleCount, 0, "re-ingest must clear staleness");
 
-const docs = discoverKnowledgebaseRecallDocuments(knowledgebasesForTurn({ config: { knowledgebases: { dir: kbDir } }, paths: defaultAgentPaths(), audience: "owner", components: {} }));
+const docs = discoverKnowledgebaseRecallDocuments(knowledgebasesForTurn({ config: { knowledgebases: { dir: kbDir } }, paths: defaultAgentPaths(), audience: "owner", components: {} }), { paths: defaultAgentPaths() });
 assert.equal(docs.length, 2, "one recall doc per indexed source");
 const seg = docs.find((doc) => doc.id === "kb:ot-security:guides/segmentation.md")!;
 assert.equal(seg.kind, "kb");

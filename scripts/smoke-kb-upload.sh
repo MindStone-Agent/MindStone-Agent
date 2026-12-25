@@ -641,7 +641,7 @@ async function main() {
 
   // Recall. By words, with no embedder: the fact in the last paragraph, and the one in the middle.
   const config = { knowledgebases: { dir: join(root, "none") } } as never;
-  const provider = (dir: string, withEmbedder = false) => createKnowledgebaseRecallProvider(knowledgebasesForTurn({ config, paths: defaultAgentPaths(), audience: "owner", components: { privateKnowledgebases: { personaId: "keeper", dir } } }), { embedder: (withEmbedder ? embedder : undefined) as never })!;
+  const provider = (dir: string, withEmbedder = false) => createKnowledgebaseRecallProvider(knowledgebasesForTurn({ config, paths: defaultAgentPaths(), audience: "owner", components: { privateKnowledgebases: { personaId: "keeper", dir } } }), { paths: defaultAgentPaths(), embedder: (withEmbedder ? embedder : undefined) as never })!;
   const partsOf = (hits: Array<{ id: string }>, document: { id: string }) => hits.filter((hit) => hit.id.includes(`:${document.id}.md#part-`));
   for (const [question, fact, part] of [["What is the archive vault combination?", LAST_FACT, 40], ["What is the reserve pump valve setting?", MIDDLE_FACT, 20]] as const) {
     const hits = await provider(kbs).search({ text: question, limit: 24 });
@@ -760,7 +760,7 @@ async function main() {
     assert.equal((await provider(logKbs).search({ text: "harbor crane inspection", limit: 24 })).filter(isQuotaHit).length, KB_RECALL_DEFAULTS.maxResults);
     // With `knowledgebases.recall.maxResults` of 4, sources found by meaning hold all 4 slots, and one
     // part found by words is added all the same.
-    const wide = createKnowledgebaseRecallProvider(knowledgebasesForTurn({ config: { knowledgebases: { dir: join(root, "none"), recall: { maxResults: 4 } } } as never, paths: defaultAgentPaths(), audience: "owner", components: { privateKnowledgebases: { personaId: "keeper", dir: logKbs } } }), { embedder: embedder as never })!;
+    const wide = createKnowledgebaseRecallProvider(knowledgebasesForTurn({ config: { knowledgebases: { dir: join(root, "none"), recall: { maxResults: 4 } } } as never, paths: defaultAgentPaths(), audience: "owner", components: { privateKnowledgebases: { personaId: "keeper", dir: logKbs } } }), { paths: defaultAgentPaths(), embedder: embedder as never })!;
     const wideFound = (await wide.search({ text: "harbor crane inspection booking slot", limit: 24 })).filter(isQuotaHit);
     assert.deepEqual([wideFound.filter((hit) => hit.metadata?.recallMode === "embedding").length, wideFound.filter((hit) => hit.metadata?.recallMode === "lexical").length], [KB_RESERVED_SLOTS, 1], "with maxResults of 4, four slots by meaning and one part found by words besides");
   }

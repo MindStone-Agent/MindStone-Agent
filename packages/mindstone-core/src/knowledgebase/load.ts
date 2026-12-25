@@ -16,7 +16,7 @@ import type {
   MindStoneKnowledgebaseCatalog,
   MindStoneKnowledgebaseSummary,
 } from "./types.js";
-import { madeByKnowledgebasesForTurn, type TurnKnowledgebases } from "./turn.js";
+import { knowledgebasesMadeForStore, madeByKnowledgebasesForTurn, type TurnKnowledgebases } from "./turn.js";
 import { KB_CHUNK_LIMITS, splitDocumentIntoParts, type KbDocumentPart } from "./chunks.js";
 import { uploadedDocumentHeader } from "./documents.js";
 import { questionWords, wordMatchScore } from "./words.js";
@@ -1001,8 +1001,12 @@ export type KnowledgebaseRecall = {
 
 type VectorLoader = (into: Map<string, KnowledgebaseDocumentVectors>) => void;
 
-/** How a turn's KB recall is read: the install's embedder (provider id and model); vectors made with another are left out. */
+/**
+ * How a turn's KB recall is read: the turn's own agent store, which must be the one its knowledge bases were decided
+ * for, and the install's embedder (provider id and model; vectors made with another are left out).
+ */
 export type KnowledgebaseRecallOptions = {
+  paths: MindStoneRuntimePaths;
   embedder?: { id: string; model: string };
 };
 
@@ -1014,14 +1018,16 @@ export type KnowledgebaseRecallOptions = {
  * order, each with its own list, narrowing and rules. #125: a persona's private KBs have ids
  * `pkb:<personaId>:<kbId>:<source>`, never `kb:`, so a private KB can't be mistaken for a global one with the same id.
  */
-export function discoverKnowledgebaseRecallDocuments(sources: TurnKnowledgebases, options: KnowledgebaseRecallOptions = {}): MemoryDocument[] {
+export function discoverKnowledgebaseRecallDocuments(sources: TurnKnowledgebases, options: KnowledgebaseRecallOptions): MemoryDocument[] {
   return discoverKnowledgebaseRecall(sources, options).documents;
 }
 
 /** The recall documents, plus each one's entry vectors where the KB has usable ones (#125 §5). */
-export function discoverKnowledgebaseRecall(sources: TurnKnowledgebases, options: KnowledgebaseRecallOptions = {}): KnowledgebaseRecall {
+export function discoverKnowledgebaseRecall(sources: TurnKnowledgebases, options: KnowledgebaseRecallOptions): KnowledgebaseRecall {
   // Only what knowledgebasesForTurn made: a copy or a spread with other folders is refused before anything is read.
   if (!madeByKnowledgebasesForTurn(sources)) throw new TypeError("knowledge bases not decided by knowledgebasesForTurn are refused");
+  // And only for the store it was made for: one agent's knowledge bases are never read in another agent's turn.
+  if (!knowledgebasesMadeForStore(sources, options.paths)) throw new TypeError("knowledge bases decided for another agent store are refused");
   const loaders: VectorLoader[] = [];
   let vectors: Map<string, KnowledgebaseDocumentVectors> | undefined;
   const dirs = new Map<string, string>();

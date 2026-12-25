@@ -63,8 +63,8 @@ const KB_SEARCH_LISTED = 12;
 
 export type KbSearchTurn = {
   config: MindStoneConfig | undefined;
-  /** The turn's agent store (#391): its recall-usage log gets the search's line. Absent: the default store. */
-  paths?: MindStoneRuntimePaths;
+  /** The turn's agent store (#391): its knowledge bases are read only for it, and its recall-usage log gets the search's line. */
+  paths: MindStoneRuntimePaths;
   audience: "owner" | "non_owner" | "tenant" | "agent_owner";
   /** The turn's recall scope (recallScope, else scope): hits are filtered by it as recall filters them. */
   scope?: Record<string, string>;
@@ -78,7 +78,7 @@ export type KbSearchTurn = {
 
 /** The recall documents this turn's KB recall searches: the turn's own knowledge bases, read again on each call. */
 function turnRecall(turn: KbSearchTurn, embedder?: MemoryEmbeddingProvider): KnowledgebaseRecall {
-  return discoverKnowledgebaseRecall(turn.knowledgebases, embedder ? { embedder } : {});
+  return discoverKnowledgebaseRecall(turn.knowledgebases, { paths: turn.paths, ...(embedder ? { embedder } : {}) });
 }
 
 type KbListing = { id: string; personaId?: string; name: string; description?: string };

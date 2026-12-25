@@ -102,7 +102,7 @@ const alpha = { privateKnowledgebases: { personaId: "alpha", dir: alphaDir } };
 const beta = { privateKnowledgebases: { personaId: "beta", dir: betaDir } };
 // The turn's knowledge bases, as the gateway's turn decides them for an owner's turn in the default store.
 const turnKbs = (config, components = {}) => core.knowledgebasesForTurn({ config, paths: core.defaultAgentPaths(), audience: "owner", components });
-const tools = (config = base, { components = {}, ...extra } = {}) => kbSearchToolsForTurn({ config, audience: "owner", knowledgebases: turnKbs(config, components), embedder: () => undefined, ...extra });
+const tools = (config = base, { components = {}, ...extra } = {}) => kbSearchToolsForTurn({ config, paths: core.defaultAgentPaths(), audience: "owner", knowledgebases: turnKbs(config, components), embedder: () => undefined, ...extra });
 const names = (config, extra) => tools(config, extra).map((t) => t.name);
 const search = async (params, config = base, extra = {}) => {
   const [tool] = tools(config, extra);
@@ -176,7 +176,7 @@ r = await search({ query: "quokka fact", limit: 2 });
 if (r.details.shown !== 2) bad.push("K3 limit 2: " + JSON.stringify(r.details));
 
 // K4. Framing.
-const raw = core.discoverKnowledgebaseRecall(turnKbs(base)).documents.find((d) => d.metadata?.kbId === "handbook");
+const raw = core.discoverKnowledgebaseRecall(turnKbs(base), { paths: core.defaultAgentPaths() }).documents.find((d) => d.metadata?.kbId === "handbook");
 if (!raw?.text.includes("mindstone kb search")) bad.push("K4 control: recall's text no longer points at the command-line search, so its removal is untested");
 const first = await search({ query: "Kestrelhall weekend hours" });
 const second = await search({ query: "Kestrelhall weekend hours" });
@@ -188,7 +188,7 @@ if (!markerOf(first.text) || markerOf(first.text) === markerOf(second.text)) bad
 if (first.text.includes("mindstone kb search")) bad.push("K4 the command-line pointer reached the model: " + first.text);
 
 // K5. Masking.
-const vaultRaw = core.discoverKnowledgebaseRecall(turnKbs(base)).documents.find((d) => d.metadata?.kbId === "vault")?.text ?? "";
+const vaultRaw = core.discoverKnowledgebaseRecall(turnKbs(base), { paths: core.defaultAgentPaths() }).documents.find((d) => d.metadata?.kbId === "vault")?.text ?? "";
 if (!vaultRaw.includes(TOKEN) || !vaultRaw.includes(CARD)) bad.push("K5 control: the vault's recall text should hold the token and the card: " + vaultRaw);
 r = await search({ query: "Vaultcard deploy token" });
 if (!r.text.includes("Vaultcard")) bad.push("K5 control: the vault is not found: " + r.text);
@@ -218,7 +218,7 @@ if (!r.text.includes("Vaultcard") || r.text.includes(CARD) || r.text.includes(TO
     const ingested = await core.ingestMindStoneKnowledgebase(G, "cut", {});
     if (!ingested.ok) { bad.push("K5 control: the edge KB didn't ingest: " + ingested.error); break; }
     const config = { routing: { mode: "pi-session" }, knowledgebases: { dir: G }, classification: { enabled: true } };
-    const [tool] = kbSearchToolsForTurn({ config, audience: "owner", knowledgebases: turnKbs(config), classified, embedder: () => undefined });
+    const [tool] = kbSearchToolsForTurn({ config, paths: core.defaultAgentPaths(), audience: "owner", knowledgebases: turnKbs(config), classified, embedder: () => undefined });
     const text = (await tool.execute("c", { query: "frobnitz" })).content[0].text;
     if (text.includes("(cut: this result had")) cutSeen += 1;
     // The cut falls inside the secret line: the line's start is shown and its end ("end.") is not.

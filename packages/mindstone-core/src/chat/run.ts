@@ -727,7 +727,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
             sqlite: input.config?.memory?.vectorStore === "sqlite-vec" ? createSqliteMemoryRecallProvider({ config: input.config, embeddingProvider: embedder }) : undefined,
             localDocuments: input.config?.memory?.localDocuments,
             fileMemory: fileMemoryDocuments,
-            knowledgebases: createKnowledgebaseRecallProvider(turnKnowledgebases, { embedder }),
+            knowledgebases: createKnowledgebaseRecallProvider(turnKnowledgebases, { paths, embedder }),
           }))(sharedQueryEmbedder(createMemoryEmbeddingProvider(input.config))),
           config: input.config?.memory?.recall,
           scope: input.recallScope ?? input.scope,

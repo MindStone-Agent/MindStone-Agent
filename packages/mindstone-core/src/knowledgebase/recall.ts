@@ -4,6 +4,7 @@ import { KB_RECALL_QUOTA } from "../memory/recall.js";
 import type { MemoryDocument, MemoryHit, MemoryQuery, MemoryRecallProvider } from "../memory/types.js";
 import { discoverKnowledgebaseRecall, type KnowledgebaseRecall } from "./load.js";
 import type { TurnKnowledgebases } from "./turn.js";
+import type { MindStoneRuntimePaths } from "../paths/runtime.js";
 import { cosineSimilarity } from "./vectors.js";
 import { questionHasOwnWords, questionWords, wordMatchScore } from "./words.js";
 import { withUsagePurpose } from "../usage/attribution.js";
@@ -85,9 +86,9 @@ function capPartsPerDocument<T extends MemoryHit>(hits: T[], perSource: number):
  */
 export function createKnowledgebaseRecallProvider(
   sources: TurnKnowledgebases,
-  options: { embedder?: MemoryEmbeddingProvider } = {},
+  options: { paths: MindStoneRuntimePaths; embedder?: MemoryEmbeddingProvider },
 ): MemoryRecallProvider | undefined {
-  const recall = discoverKnowledgebaseRecall(sources, { embedder: options.embedder });
+  const recall = discoverKnowledgebaseRecall(sources, { paths: options.paths, embedder: options.embedder });
   if (recall.documents.length === 0) return undefined;
   return new KnowledgebaseRecallProvider(recall, { embedder: options.embedder, ...sources.settings });
 }

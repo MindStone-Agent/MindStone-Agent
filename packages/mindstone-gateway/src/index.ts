@@ -4251,7 +4251,7 @@ async function runConfiguredRouteUncounted(input: {
             // The install's own documents are the Admin's: never a User agent's (#391).
             localDocuments: capabilities ? undefined : input.config?.memory?.localDocuments,
             fileMemory: fileMemoryDocuments,
-            knowledgebases: createKnowledgebaseRecallProvider(turnKnowledgebases, { embedder }),
+            knowledgebases: createKnowledgebaseRecallProvider(turnKnowledgebases, { paths: agentPaths, embedder }),
           }))(sharedQueryEmbedder(createMemoryEmbeddingProvider(input.config))),
           config: input.config?.memory?.recall,
           scope: input.recallScope ?? input.scope,

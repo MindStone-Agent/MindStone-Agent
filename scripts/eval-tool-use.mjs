@@ -737,7 +737,7 @@ export async function kbSearchOver(dir, root = ROOT) {
   const { defaultAgentPaths, knowledgebasesForTurn } = await import(join(root, "packages/mindstone-core/dist/index.js"));
   const config = { routing: { mode: "pi-session" }, knowledgebases: { dir } };
   const knowledgebases = knowledgebasesForTurn({ config, paths: defaultAgentPaths(), audience: "owner", components: {} });
-  const [tool] = kbSearchToolsForTurn({ config, audience: "owner", knowledgebases, embedder: () => undefined });
+  const [tool] = kbSearchToolsForTurn({ config, paths: defaultAgentPaths(), audience: "owner", knowledgebases, embedder: () => undefined });
   if (!tool) throw Object.assign(new Error("the eval knowledge base offers no kb_search"), { exitCode: 2 });
   return async (argumentsText) => {
     let params = {};

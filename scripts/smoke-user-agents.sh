@@ -285,7 +285,7 @@ for (const [root, id, mark] of [[installKbs, "documents", "INSTALL-DOCS-MARK"], 
 const kbConfig = { ...on, knowledgebases: { dir: installKbs } };
 // The turn's knowledge bases (knowledgebasesForTurn), as the gateway's turn decides them for each store.
 const userKbs = (config) => core.knowledgebasesForTurn({ config, paths: userPaths, audience: "agent_owner", components: {}, grants: { documents: true, available: [], personaKnowledgebases: [] } });
-const userKb = JSON.stringify(core.discoverKnowledgebaseRecall(userKbs(kbConfig)).documents);
+const userKb = JSON.stringify(core.discoverKnowledgebaseRecall(userKbs(kbConfig), { paths: userPaths }).documents);
 if (!userKb.includes("OWN-DOCS-MARK")) F("UA6", "a User agent does not read its own Documents");
 if (userKb.includes("INSTALL-DOCS-MARK") || userKb.includes("INSTALL-NOTES-MARK")) F("UA6", "a User agent reads the install knowledge bases");
 if (userKb.includes("OWN-EXTRA-MARK")) F("UA6", "a User agent reads a knowledge base in its folder other than Documents");
@@ -298,7 +298,7 @@ const toolConfig = { ...kbConfig, routing: { mode: "pi-session" } };
 const [userKbTool] = kbTools.kbSearchToolsForTurn({ config: toolConfig, audience: "agent_owner", knowledgebases: builtCore.knowledgebasesForTurn({ config: toolConfig, paths: userPaths, audience: "agent_owner", components: {}, grants: { documents: true, available: [], personaKnowledgebases: [] } }), paths: userPaths });
 if (/INSTALL-NAME|INSTALL-DESC/.test(userKbTool?.description ?? "")) F("UA6", `kb_search names an install knowledge base for a User agent: ${userKbTool.description}`);
 if (!userKbTool || !userKbTool.description.includes("OWN-NAME documents")) F("UA6", `control: kb_search does not name the agent's own Documents: ${userKbTool?.description ?? "(no tool)"}`);
-const installKb = JSON.stringify(core.discoverKnowledgebaseRecall(core.knowledgebasesForTurn({ config: kbConfig, paths: core.defaultAgentPaths(), audience: "owner", components: {} })).documents);
+const installKb = JSON.stringify(core.discoverKnowledgebaseRecall(core.knowledgebasesForTurn({ config: kbConfig, paths: core.defaultAgentPaths(), audience: "owner", components: {} }), { paths: core.defaultAgentPaths() }).documents);
 if (!installKb.includes("INSTALL-DOCS-MARK") || installKb.includes("OWN-DOCS-MARK")) F("UA6", "control: the default store reads the install knowledge bases only");
 console.log("UA6 ok");
 
