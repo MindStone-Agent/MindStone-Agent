@@ -90,7 +90,7 @@ import { WEB_SEARCH_KEY_ADDRESS, assertSecretRecordsWritable, bindSecretAddress,
 import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_FIX, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
 import { AGENT_REMOVED_CODE, mayAddressAgent, removedAgentDelegateText, removedAgentNamed, removedAgentRefusal, type RemovedAgentEntry } from "@mindstone-agent/core";
 import { PROVIDER_QUOTA_CODE, PROVIDER_QUOTA_HEADERS, PROVIDER_QUOTA_STATUS, PROVIDER_QUOTA_USER_TEXT, providerQuotaKind, providerQuotaText, type ProviderQuotaKind, type ProviderQuotaRefusal } from "@mindstone-agent/core";
-import { AgentPathsError, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
+import { AgentPathsError, userAgentNameKey, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
 import {
   INSTALL_CALLER,
   NO_USER_AGENT_MODEL_TEXT,
@@ -110,7 +110,7 @@ import {
 } from "./user-agents.js";
 import { finishRemovalsAtStart, handleUserRequest, type UserApiDeps } from "./user-api.js";
 import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, testTurnPause } from "./store-work.js";
-import { confirmTeamsLinkCode, discardTeamsLinkCodes, teamsLinkCodesWithin, listTeamsLinks, noteTeamsLinkConversation, removeTeamsLinksOfUser, resolveTeamsLink, teamsConversationPart, teamsDefaultAgentId, teamsLinkCodeIn, TeamsLinksError, type TeamsLink, type TeamsLinkRole } from "./teams-links.js";
+import { confirmTeamsLinkCode, discardTeamsLinkCodes, teamsAgentCommandIn, teamsLinkCodesWithin, setTeamsLinkAgent, listTeamsLinks, noteTeamsLinkConversation, removeTeamsLinksOfUser, resolveTeamsLink, teamsConversationPart, teamsDefaultAgentId, teamsLinkCodeIn, TeamsLinksError, type TeamsLink, type TeamsLinkRole } from "./teams-links.js";
 import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
 import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
 import { adminAgentsWriteDepsWithLock, withAdminWriteLock } from "./admin-write-lock.js";
@@ -12606,6 +12606,15 @@ type TeamsUserTurn =
 
 export const TEAMS_LINKED_TEXT =
   "Done: this Teams account is linked to your MindStone account. What you send me in this 1:1 chat now goes to the agent you choose for Teams in MindStone Console (Settings, Account, Microsoft Teams). Group chats and channels are unchanged.";
+/** #772: a person's own `/agent` command in a Teams 1:1 chat, answered here, never by a model and never stored. */
+export const TEAMS_AGENT_REVIEWED_TEXT =
+  "While your Admin reviews Teams replies, /agent can't switch agents. Your Teams messages go to the shared agent until that policy is off.";
+export const TEAMS_AGENT_ONLY_DIRECT_TEXT = "Use /agent in a 1:1 chat with me: it can't switch agents in a group chat or a channel.";
+export const TEAMS_AGENT_LINK_FIRST_TEXT =
+  "Link your Teams account first (MindStone Console, Settings, Account, Microsoft Teams). Then /agent lists your agents.";
+export const TEAMS_AGENT_NONE_TEXT = "None of your agents goes by that name. Send /agent to see them.";
+/** What an Admin types to choose the install's agent (it is also listed first). */
+export const TEAMS_AGENT_SHARED_NAME = "shared";
 /** The confirmation while Teams replies wait for the Admin's approval: linked people are answered by the shared agent. */
 export const TEAMS_LINKED_REVIEWED_TEXT =
   "Done: this Teams account is linked to your MindStone account. Your Admin reviews Teams replies before they're sent, so your Teams messages go to the shared agent, not your own.";
@@ -12627,8 +12636,11 @@ export const TEAMS_AGENT_UNAVAILABLE_TEXT =
  */
 const UNREVIEWED_NOTICES: Readonly<Record<string, string>> = Object.freeze({
   teams_linked_reviewed: TEAMS_LINKED_REVIEWED_TEXT,
+  // #772: what /agent answers while replies are reviewed, and in a group chat or a channel. No names, no list.
+  teams_agent_reviewed: TEAMS_AGENT_REVIEWED_TEXT,
+  teams_agent_only_direct: TEAMS_AGENT_ONLY_DIRECT_TEXT,
 });
-export type UnreviewedNoticeId = "teams_linked_reviewed";
+export type UnreviewedNoticeId = "teams_linked_reviewed" | "teams_agent_reviewed" | "teams_agent_only_direct";
 
 /** Whether a line may go out without review: it is exactly the allowlisted constant with that id. */
 export function unreviewedNoticeAllowed(id: string | undefined, text: string): boolean {
@@ -12673,6 +12685,17 @@ async function sendConnectorNotice(params: { connectorId: string; ctx: Connector
   await drain(queue);
 }
 
+/** The `/agent` list (#772): the person's own choices only, the current one marked. */
+function teamsAgentListText(choices: ReadonlyArray<{ id: string | undefined; name: string }>, current: string | undefined, role: TeamsLinkRole): string {
+  if (choices.length === 0) return "You have no agents of your own yet, so the shared agent answers you here. Make one in MindStone Console.";
+  const lines = choices.map((choice, index) => {
+    const label = choice.id === undefined ? "the shared agent (send /agent shared)" : choice.name;
+    return `${index + 1}. ${label}${choice.id === current ? " (answers you now)" : ""}`;
+  });
+  const head = role === "admin" || choices.some((choice) => choice.id === current) ? "Your agents for this chat:" : "Your agents for this chat (the shared agent answers you now):";
+  return `${head}\n${lines.join("\n")}\nSend /agent <name> to switch.`;
+}
+
 async function teamsUserTurn(params: {
   connectorId: string;
   ctx: ConnectorContext;
@@ -12686,7 +12709,7 @@ async function teamsUserTurn(params: {
   const config = loadGatewayConfig().config;
   const dataDir = runtimePathsFromEnv().dataDir;
   const direct = message.chatType === "direct";
-  const notice = (replyText: string) => sendConnectorNotice({ connectorId, ctx, message, running, channelConfig, replyText });
+  const notice = (replyText: string, unreviewed?: UnreviewedNoticeId) => sendConnectorNotice({ connectorId, ctx, message, running, channelConfig, replyText, ...(unreviewed ? { unreviewed } : {}) });
   const linkStoreBroken = (error: unknown) => {
     const detail = error instanceof Error ? error.message : String(error);
     process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the Teams links file can't be used: ${detail}\n`);
@@ -12743,6 +12766,69 @@ async function teamsUserTurn(params: {
         return { kind: "handled" };
       }
     }
+  }
+
+  // #772: `/agent`, the person's own agent list and switch. Answered here, never by a model, never stored.
+  const agentCommand = multiUserEnabled(config) ? teamsAgentCommandIn(params.triggerText) ?? teamsAgentCommandIn(message.text) : undefined;
+  if (agentCommand) {
+    const reviewed = connectorSendPolicy(connectorId, channelConfig) === "approval_required";
+    if (!direct) {
+      // Never switches anything here; said only when the bot was @mentioned.
+      if (params.respond) await notice(TEAMS_AGENT_ONLY_DIRECT_TEXT, "teams_agent_only_direct");
+      return { kind: "handled" };
+    }
+    if (reviewed) {
+      await notice(TEAMS_AGENT_REVIEWED_TEXT, "teams_agent_reviewed");
+      return { kind: "handled" };
+    }
+    let agentLink: TeamsLink | undefined;
+    try {
+      agentLink = message.senderId ? resolveTeamsLink(dataDir, message.senderId) : undefined;
+    } catch (error) {
+      linkStoreBroken(error);
+      await notice(TEAMS_LINK_BROKEN_TEXT);
+      return { kind: "handled" };
+    }
+    if (!agentLink) {
+      await notice(TEAMS_AGENT_LINK_FIRST_TEXT);
+      return { kind: "handled" };
+    }
+    const agentCaller = turnCallerOf({ userId: agentLink.userId, userRole: agentLink.role }, true);
+    const owned = ownedUserAgents(config, agentCaller).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const current = agentLink.agentId ?? teamsDefaultAgentId(agentLink.role, owned);
+    // The choices: an Admin's shared agent first, then the person's own agents, oldest first. Nothing else is named.
+    const choices: Array<{ id: string | undefined; name: string }> = [
+      ...(agentLink.role === "admin" ? [{ id: undefined, name: TEAMS_AGENT_SHARED_NAME }] : []),
+      ...owned.map((agent) => ({ id: agent.id as string | undefined, name: agent.name })),
+    ];
+    if (agentCommand.name === undefined) {
+      await notice(teamsAgentListText(choices, current, agentLink.role));
+      return { kind: "handled" };
+    }
+    const wanted = userAgentNameKey(agentCommand.name);
+    const exact = choices.filter((choice) => userAgentNameKey(choice.name) === wanted);
+    const matches = exact.length > 0 ? exact : choices.filter((choice) => userAgentNameKey(choice.name).startsWith(wanted));
+    if (matches.length === 0) {
+      // Another person's agent, a removed one and a name nobody has: one answer.
+      await notice(TEAMS_AGENT_NONE_TEXT);
+      return { kind: "handled" };
+    }
+    if (matches.length > 1) {
+      await notice(`More than one of your agents matches that: ${matches.map((choice) => choice.name).join(", ")}. Send /agent with the exact name.`);
+      return { kind: "handled" };
+    }
+    const chosen = matches[0]!;
+    try {
+      // The audit line first: no line, no switch. Ids only, never the message.
+      appendAdminAudit(dataDir, { action: "teams_agent_switched", userId: agentLink.userId, from: agentLink.agentId ?? null, to: chosen.id ?? null, source: "teams" });
+      setTeamsLinkAgent(dataDir, agentLink.userId, chosen.id);
+    } catch (error) {
+      linkStoreBroken(error);
+      await notice(TEAMS_LINK_BROKEN_TEXT);
+      return { kind: "handled" };
+    }
+    await notice(chosen.id ? `Done: ${chosen.name} answers you here now. MindStone Console shows the same choice.` : "Done: the shared agent answers you here now. MindStone Console shows the same choice.");
+    return { kind: "handled" };
   }
 
   // A linked sender's 1:1 message. Group chats and channels, and any sender with no link, are answered as before.

@@ -173,6 +173,16 @@ export function teamsLinkCodeIn(text: string): string | undefined {
 }
 
 /**
+ * The `/agent` command in a message (#772): undefined when the message isn't one; `{}` to list; `{ name }` to switch.
+ * The whole message must be the command, so ordinary text that mentions /agent is ordinary text.
+ */
+export function teamsAgentCommandIn(text: string): { name?: string } | undefined {
+  const match = /^\s*\/agent(?:\s+([^\n]+?))?\s*$/i.exec(text.normalize("NFKC").replace(/\p{Cf}/gu, ""));
+  if (!match) return undefined;
+  return match[1] ? { name: match[1] } : {};
+}
+
+/**
  * Every piece of a message that might be a code, however it was typed, canonical, for the discard check. Both the
  * text as it came and its plain form are scanned: stripping a tag must never hide a code (`<CODE>`, or a stray `<`).
  */
