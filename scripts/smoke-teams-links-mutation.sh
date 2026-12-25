@@ -98,10 +98,11 @@ the unreviewed notice goes out without its audit line|packages/mindstone-gateway
 a 1 isn't read as L|packages/mindstone-gateway/src/teams-links.ts|[folded.replace(/1/g, "I"), folded.replace(/1/g, "L")]|[folded.replace(/1/g, "I")]
 the tag strip runs after the entities are decoded|packages/mindstone-gateway/src/teams-links.ts|  return text\n    .replace(/<[^<>]*>/g, " ")\n|  return text\n    .replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")\n    .replace(/<[^<>]*>/g, " ")\n
 every 1 read as I, then every I as L (the round-4 defect)|packages/mindstone-gateway/src/teams-links.ts|[folded.replace(/1/g, "I"), folded.replace(/1/g, "L")]|[folded.replace(/1/g, "I"), folded.replace(/1/g, "I").replace(/I/g, "L")]
-the link state never offers the reset|packages/mindstone-gateway/src/user-api.ts|          levelReset: teamsLevelResetOf(link, owned, role, deps.classificationOn(config)),|          levelReset: null,
+the link state never offers the reset|packages/mindstone-gateway/src/user-api.ts|          levelReset: deps.teamsRepliesReviewed(config) ? null : teamsLevelResetOf(link, owned, role, deps.classificationOn(config)),|          levelReset: null,
 the reset is offered with classification off|packages/mindstone-gateway/src/user-api.ts|  if (!link?.lastConversationId {PIPE}{PIPE} !classificationOn) return null;|  if (!link?.lastConversationId) return null;
 the reset is offered with no Teams conversation|packages/mindstone-gateway/src/user-api.ts|  if (!link?.lastConversationId {PIPE}{PIPE} !classificationOn) return null;|  if (!link {PIPE}{PIPE} !classificationOn) return null;
 the reset is offered on an agent that isn't the caller's|packages/mindstone-gateway/src/user-api.ts|  return agentId && owned.some((agent) => agent.id === agentId) ? { agentId } : null;|  return agentId ? { agentId } : null;
+the reset is offered while replies are reviewed|packages/mindstone-gateway/src/user-api.ts|          levelReset: deps.teamsRepliesReviewed(config) ? null : teamsLevelResetOf(|          levelReset: teamsLevelResetOf(
 EOT
 
 killed=0

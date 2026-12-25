@@ -187,7 +187,7 @@ node scripts/smoke-teams-links.mjs reset || fail TR9 "see above"
 stop_gateway
 
 # TL12: replies held for approval.
-write_config off approval_required
+write_config on approval_required
 start_gateway TL12
 node scripts/smoke-teams-links.mjs approval || fail TL12 "see above"
 stop_gateway

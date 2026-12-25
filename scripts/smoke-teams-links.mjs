@@ -493,7 +493,16 @@ if (PHASE === "links") {
   await dm("TR9", AAD.X, "TR9-BEFORE hello");
   // The link state offers the reset on the agent the Teams chat uses (what the Console's button reads).
   same("TR9", (await linkOf("user-x")).levelReset, { agentId: "ua-x1" }, "levelReset with classification on and a Teams conversation");
-  same("TR9", (await linkOf("user-z")).levelReset, null, "levelReset for a linked account with no agent of its own");
+  // A linked account with no agent of its own, given a Teams conversation so the row reaches its own guard.
+  {
+    const path = join(DATA, "connectors", "teams", "links.json");
+    const saved = readFileSync(path, "utf8");
+    const file = JSON.parse(saved);
+    Object.values(file.links).find((entry) => entry.userId === "user-z").lastConversationId = "a:probe-z";
+    writeFileSync(path, JSON.stringify(file, null, 2));
+    same("TR9", (await linkOf("user-z")).levelReset, null, "levelReset for a linked account with no agent of its own");
+    writeFileSync(path, saved);
+  }
   // Null when the agent Teams uses isn't the caller's own (answered as for an agent that doesn't exist: nothing named).
   {
     const path = join(DATA, "connectors", "teams", "links.json");
@@ -532,6 +541,10 @@ if (PHASE === "links") {
   // never written to the install's approval queue, which the Admin reads. The person is told: the Console card says
   // so, and so does the bot's confirmation, which is sent at once (a fixed line, no model's words).
   same("TL12", (await linkOf("user-x")).repliesReviewed, true, "the link state says replies are reviewed");
+  // With classification on (this phase) and X's Teams conversation from TR9, the reset isn't offered: the shared agent
+  // answers while replies are reviewed, so X's own conversation isn't the one in use.
+  same("TL12", linksFile().links[AAD.X]?.lastConversationId !== undefined, true, "X still has a Teams conversation (the row's control)");
+  same("TL12", (await linkOf("user-x")).levelReset, null, "levelReset while replies are reviewed");
   // Only the allowlisted constant, by its id, may skip review: no other text, and no other id.
   same("TL12", [
     T.unreviewedNoticeAllowed("teams_linked_reviewed", T.TEAMS_LINKED_REVIEWED_TEXT),

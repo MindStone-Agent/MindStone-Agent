@@ -428,9 +428,10 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
           // shared agent, not their own, until that policy is off.
           repliesReviewed: deps.teamsRepliesReviewed(config),
           // The Teams conversation whose classification level the caller can reset (#531), on which of their agents:
-          // set when classification is on, the link has a Teams 1:1 conversation, and the agent Teams uses (the chosen
-          // one, else the default) is the caller's own. null otherwise.
-          levelReset: teamsLevelResetOf(link, owned, role, deps.classificationOn(config)),
+          // set when classification is on, the link has a Teams 1:1 conversation, the agent Teams uses (the chosen
+          // one, else the default) is the caller's own, and Teams replies aren't held for approval (then the shared
+          // agent answers, and the person's own conversation isn't the one in use). null otherwise.
+          levelReset: deps.teamsRepliesReviewed(config) ? null : teamsLevelResetOf(link, owned, role, deps.classificationOn(config)),
         });
         return;
       }
