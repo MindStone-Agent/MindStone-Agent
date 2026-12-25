@@ -275,6 +275,8 @@
     "smoke:teams-links-mutation": "./scripts/smoke-teams-links-mutation.sh",
     "smoke:teams-progress": "./scripts/smoke-teams-progress.sh",
     "smoke:teams-progress-mutation": "./scripts/smoke-teams-progress-mutation.sh",
+    "smoke:teams-files": "./scripts/smoke-teams-files.sh",
+    "smoke:teams-files-mutation": "./scripts/smoke-teams-files-mutation.sh",
     "smoke:teams-secret-refs": "./scripts/smoke-teams-secret-refs.sh",
     "smoke:email": "./scripts/smoke-email.sh",
     "smoke:calendar": "./scripts/smoke-calendar.sh",

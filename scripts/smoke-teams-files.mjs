@@ -1,4 +1,4 @@
-// The test half of scripts/smoke-teams-files.sh (#785), run by it. Phases: `units` (FU, no gateway), `main` (F1 to F7,
+// The test half of scripts/smoke-teams-files.sh (#785), run by it. Phases: `units` (FU, no gateway), `main` (F1, F1e to F7,
 // F2r, F2s, F2t, M, N, F9; sendPolicy auto), `approval` (F8), `classification` (C), `leak` (FL, after the gateway
 // stopped). Exits 1 at the first failed row, naming it.
 import { randomUUID } from "node:crypto";
@@ -110,6 +110,9 @@ if (PHASE === "units") {
   const before = requests.length;
   same("FU", (await files.fetchTeamsAttachment({ name: "a.txt", downloadUrl: `${spOrigin}/plain`, tenantId: "t" }, { token: async () => { throw new Error("no"); } })).reason, "unavailable", "a token provider that fails");
   same("FU", requests.length, before, "requests after a token provider failed, for a URL that isn't pre-authorized");
+  // A provider that never answers is cut off by the download's time limit (the race is this test's own guard).
+  const hung = files.fetchTeamsAttachment({ name: "a.txt", downloadUrl: `${spOrigin}/plain`, tenantId: "t" }, { token: () => new Promise(() => {}), timeoutMs: 1_000 });
+  same("FU", await Promise.race([hung.then((r) => r.reason), sleep(6_000).then(() => "still waiting")]), "unavailable", "a token provider that never answers");
   sp.close();
   storage.close();
   delete process.env.MINDSTONE_TEAMS_ALLOW_STUB;
@@ -217,6 +220,8 @@ if (PHASE === "main") {
     tohttp: { location: `http://example.invalid/f?${MARK}` },
     ...Object.fromEntries([0, 1, 2, 3, 4].map((i) => [`five${i}`, { location: `${addr(`five${i + 1}`)}` }])),
     five5: { body: "FIVE-OK", contentType: "text/plain" },
+    nul: { bodyBase64: Buffer.from("a\u0000b").toString("base64"), contentType: "text/plain" },
+    empty: { body: "", contentType: "text/plain" },
     ...Object.fromEntries([0, 1, 2, 3, 4, 5].map((i) => [`six${i}`, { location: `${addr(`six${i + 1}`)}` }])),
     six6: { body: "SIX-OK", contentType: "text/plain" },
     small: { body: "small", contentType: "text/plain" },
@@ -238,16 +243,38 @@ if (PHASE === "main") {
     const onlyPrompt = modelCalls().at(-1).prompt ?? "";
     if (!onlyPrompt.includes(block("notes.txt", TEXT))) F("F1", `a file-only message's turn doesn't carry the file: ${JSON.stringify(onlyPrompt.slice(-300))}`);
   }
-  // F2: addresses refused without a request.
+  // F1e: an empty file is left out as the Console leaves it out; only an empty file and no text: no turn.
+  {
+    const calls = modelCalls().length;
+    const replies = await send("F1e", activity(dm("f1e"), "personal", "F1E-MARK hello", [attachment("empty.txt", "empty")]));
+    if (!replies.length || !String(replies[0]).startsWith("CHAT-REPLY-OK")) F("F1e", `the reply: ${JSON.stringify(replies)}`);
+    same("F1e", modelCalls().length, calls + 1, "model calls");
+    const prompt = modelCalls().at(-1).prompt ?? "";
+    if (!prompt.includes("F1E-MARK hello") || prompt.includes("empty.txt") || prompt.includes("Attached document(s)")) F("F1e", "the turn with an empty file isn't the message alone");
+    // Only an empty file: the file is fetched (the path ran), then nothing is sent and no model is called.
+    const fetched = (await fileRequests()).filter((r) => r.id === "empty").length;
+    const res = await fetch(`${STUB}/_test/send`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target: `${BASE}/api/messages`, activity: activity(dm("f1e-only"), "personal", undefined, [attachment("empty.txt", "empty")]), jwt: {} }) });
+    same("F1e", (await res.json()).status, 200, "the gateway's answer to a message with only an empty file");
+    const until = Date.now() + 10_000;
+    while (Date.now() < until && (await fileRequests()).filter((r) => r.id === "empty").length === fetched) await sleep(150);
+    same("F1e", (await fileRequests()).filter((r) => r.id === "empty").length, fetched + 1, "downloads of the empty file in a message with only it");
+    await sleep(3_000);
+    same("F1e", (await sentList()).filter((entry) => entry.conversationId === dm("f1e-only")).length, 0, "replies to a message with only an empty file");
+    same("F1e", modelCalls().length, calls + 1, "model calls for a message with only an empty file");
+  }
+  // F2: addresses refused without a request. The hosts are .invalid: a mutant that let one through can't reach a
+  // real host (FU holds the SharePoint host rules on the parsed hostname, with no request).
   {
     const requests = (await fileRequests()).length;
-    for (const [i, url] of [`https://evilsharepoint.com/f?tempauth=${MARK}`, `http://contoso.sharepoint.com/f?tempauth=${MARK}`].entries()) {
+    for (const [i, url] of [`https://contoso.sharepoint.com.invalid/f?tempauth=${MARK}`, `http://contoso.sharepoint.com.invalid/f?tempauth=${MARK}`].entries()) {
       await refused("F2", activity(dm(`f2-${i}`), "personal", `F2-MARK-${i}`, [{ contentType: CT, name: "a.txt", content: { downloadUrl: url, fileType: "txt" } }]), UNAVAILABLE, "a.txt", `F2-MARK-${i}`);
     }
     await refused("F2", activity(dm("f2-n"), "personal", "F2-MARK-n", [attachment("a.txt", "small", { tempauth: false })]), UNAVAILABLE, "a.txt", "F2-MARK-n");
     same("F2", (await fileRequests()).length, requests, "file requests for refused addresses");
   }
-  // F2r: a redirect to this machine, a private network or a metadata address: refused, said in the log.
+  // F2r: a redirect to this machine, a private network or a metadata address: refused, said in the log. Loopback
+  // stays first: under a mutant that skips the check its connection is refused and the row stops the run, so no
+  // request ever goes to the private or metadata addresses after it.
   for (const i of [0, 1, 2, 3]) {
     const logBefore = gatewayLog().length;
     await refused("F2r", activity(dm(`f2r-${i}`), "personal", `F2R-MARK-${i}`, [attachment("a.txt", `private${i}`)]), UNAVAILABLE, "a.txt", `F2R-MARK-${i}`);
@@ -285,6 +312,8 @@ if (PHASE === "main") {
   }
   // F6: not UTF-8.
   await refused("F6", activity(dm("f6"), "personal", "F6-MARK", [attachment("cafe.txt", "latin1")]), UNSUPPORTED, "cafe.txt", "F6-MARK");
+  // F6: a NUL byte (valid UTF-8, but not text).
+  await refused("F6", activity(dm("f6n"), "personal", "F6N-MARK", [attachment("nul.txt", "nul")]), UNSUPPORTED, "nul.txt", "F6N-MARK");
   // F7: a download that fails.
   await refused("F7", activity(dm("f7"), "personal", "F7-MARK", [attachment("a.txt", "fails")]), UNAVAILABLE, "a.txt", "F7-MARK");
   // M: two good files and a bad one between them: refused, naming the bad one.
@@ -303,6 +332,8 @@ if (PHASE === "main") {
     if (!replies.length || !String(replies[0]).startsWith("CHAT-REPLY-OK")) F("F9", `the reply: ${JSON.stringify(replies)}`);
     same("F9", (await fileRequests()).length, requests, "file requests for a group chat's file");
   }
+  // F1: no download in this phase carried an Authorization header (no file token until #480).
+  same("F1", (await fileRequests()).filter((r) => r.authorization !== null).length, 0, "file requests with an Authorization header");
   console.log("main ok");
 } else if (PHASE === "approval") {
   await setFiles({ pdfbytes: { body: "%PDF", contentType: "application/pdf" }, fails: { status: 500 } });

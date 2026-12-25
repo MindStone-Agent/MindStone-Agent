@@ -330,7 +330,9 @@ People can't chat with an Azure bot until it is part of a Teams app.
    for file downloads ([Send and receive files](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/bots-filesv4),
    updated November 20, 2026):
    - **From January 15, 2027,** also declare the resource-specific permission `File.ReadSelected.User`
-     under `authorization.permissions.resourceSpecific`. Before that date Teams rejects a manifest that
+     under `authorization.permissions.resourceSpecific`:
+     `"authorization": { "permissions": { "resourceSpecific": [ { "name": "File.ReadSelected.User", "type": "Application" } ] } }`.
+     Before that date Teams rejects a manifest that
      declares it ("users can't install your app, and users who already have it stay on the previous
      version"), so don't add it earlier. An app set up before January 15 adds it and is published again
      after that date.

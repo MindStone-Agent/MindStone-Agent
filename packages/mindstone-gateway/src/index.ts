@@ -12685,7 +12685,7 @@ export function unreviewedNoticeAllowed(id: string | undefined, text: string): b
  * only the exact constant may go out) and nothing is stored or sent to a model. A log line says what kind of failure
  * it was, never a name or an address.
  */
-async function readTeamsFiles(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined }): Promise<{ ok: true; block: string } | { ok: false }> {
+async function readTeamsFiles(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined }): Promise<{ ok: true; block?: string } | { ok: false }> {
   const { connectorId, message, channelConfig } = params;
   const files = message.files ?? [];
   const refuse = async (constant: string, id: UnreviewedNoticeId, name: string | undefined, why: string): Promise<{ ok: false }> => {
@@ -12707,8 +12707,9 @@ async function readTeamsFiles(params: { connectorId: string; ctx: ConnectorConte
     }
     read.push({ name: result.name, text: result.text });
   }
+  // Files with no text give no block (the Console leaves them out).
   const block = teamsAttachedDocumentsBlock(read);
-  return block === undefined ? { ok: false } : { ok: true, block };
+  return block === undefined ? { ok: true } : { ok: true, block };
 }
 
 /**
@@ -13076,7 +13077,9 @@ async function handleConnectorInboundTurn(params: {
   if (connectorId === "teams" && message.files && message.files.length > 0) {
     const files = await readTeamsFiles({ connectorId, ctx, message, running, channelConfig });
     if (!files.ok) return;
-    userText = `${files.block}\n${userText}`;
+    if (files.block !== undefined) userText = `${files.block}\n${userText}`;
+    // Only empty files and no text: nothing to send, as a message with no text.
+    else if (!userText) return;
   }
   const connectorUserLabel = labelEntry(connectorClassification.policy, { text: userText });
   appendTranscriptEntry({

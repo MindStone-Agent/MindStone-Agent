@@ -104,13 +104,32 @@ function extensionOf(file: ConnectorInboundFile): string {
   return dot >= 0 ? file.name.slice(dot + 1).trim().toLowerCase() : "";
 }
 
+/** Settles as `promise` does, or rejects when `signal` aborts first. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason);
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 /**
  * Fetches one file and reads it as text. A failure says only what kind it was (`why`), never an address.
  * `options.token`, when given, is asked for a token; a downloadUrl with no `tempauth` is fetched only with one.
  */
 export async function fetchTeamsAttachment(
   file: ConnectorInboundFile,
-  options: { token?: TeamsFileTokenProvider; conversationTenantId?: string } = {},
+  options: { token?: TeamsFileTokenProvider; conversationTenantId?: string; timeoutMs?: number } = {},
 ): Promise<TeamsFileRead> {
   const name = file.name;
   const unsupported = (why: string): TeamsFileRead => ({ ok: false, reason: "unsupported", name, why });
@@ -122,14 +141,17 @@ export async function fetchTeamsAttachment(
   if (problem) return unavailable(`its address is ${problem}`);
   const start = new URL(file.downloadUrl);
   const stubOrigins = stubFilesOrigins();
+  // One time limit covers the token request and the download with its redirects.
+  const signal = AbortSignal.timeout(options.timeoutMs ?? TEAMS_FILE_TIMEOUT_MS);
 
   let bearer: string | undefined;
   if (options.token) {
     const tenantId = file.tenantId || options.conversationTenantId;
     if (tenantId) {
       try {
-        bearer = await options.token(`${start.origin}/.default`, tenantId);
+        bearer = await untilAborted(options.token(`${start.origin}/.default`, tenantId), signal);
       } catch {
+        if (signal.aborted) return unavailable("the file token request timed out");
         bearer = undefined;
       }
     }
@@ -137,7 +159,6 @@ export async function fetchTeamsAttachment(
   // Only a pre-authorized address works without a token: SharePoint would refuse any other, so it isn't sent.
   if (!bearer && !preAuthorized(start)) return unavailable("no file token, and its address isn't pre-authorized");
 
-  const signal = AbortSignal.timeout(TEAMS_FILE_TIMEOUT_MS);
   let url = start;
   for (let hop = 0; ; hop += 1) {
     const stubHop = stubOrigins.has(url.origin);
@@ -207,11 +228,13 @@ export async function fetchTeamsAttachment(
 /**
  * The block put in front of the message, byte for byte as the Console builds it for a chat attachment read as text
  * (packages/api/src/files/context.ts, extractFileContext): the files in order, each with its name and its text.
+ * A file with no text is left out, as the Console leaves it out; no file with text gives no block.
  * The Console also cuts a file's text to a token limit; files here are refused past TEAMS_FILE_MAX_BYTES instead.
  */
 export function teamsAttachedDocumentsBlock(files: ReadonlyArray<{ name: string; text: string }>): string | undefined {
   let resultText = "";
   for (const file of files) {
+    if (!file.text) continue;
     resultText += `${!resultText ? "Attached document(s):\n```md" : "\n\n---\n\n"}# "${file.name}"\n${file.text}\n`;
   }
   if (!resultText) return undefined;

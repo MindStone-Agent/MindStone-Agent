@@ -66,12 +66,16 @@ a scheme in a name isn't broken|packages/mindstone-gateway/src/connectors/teams-
 a long name isn't cut|packages/mindstone-gateway/src/connectors/teams-files.ts|  if (characters.length > 100) cleaned = |  if (characters.length > 999) cleaned = 
 the block isn't the Console's|packages/mindstone-gateway/src/connectors/teams-files.ts|}# "${file.name}"|}# ${file.name}
 more than 5 files are read|packages/mindstone-gateway/src/index.ts|  if (files.length > TEAMS_FILE_MAX_COUNT) return refuse(|  if (files.length > 99) return refuse(
-a refused file still sends the message|packages/mindstone-gateway/src/index.ts|    if (!files.ok) return;\n    userText = `${files.block}|    if (files.ok) userText = `${files.block}
-the block and the message aren't joined the Console's way|packages/mindstone-gateway/src/index.ts|    userText = `${files.block}|    userText = `${files.block} 
+a refused file still sends the message|packages/mindstone-gateway/src/index.ts|    if (!files.ok) return;\n    if (files.block !== undefined) userText|    if (files.ok && files.block !== undefined) userText
+the block and the message aren't joined the Console's way|packages/mindstone-gateway/src/index.ts|(files.block !== undefined) userText = `${files.block}|(files.block !== undefined) userText = `${files.block} 
 the name goes out while replies are reviewed|packages/mindstone-gateway/src/index.ts|    const replyText = reviewed {PIPE}{PIPE} name === undefined ? constant :|    const replyText = name === undefined ? constant :
 the refusal never names the file|packages/mindstone-gateway/src/index.ts|    const replyText = reviewed {PIPE}{PIPE} name === undefined ? constant : `${constant} ("${teamsQuotedFileName(name)}")`;|    const replyText = constant; void teamsQuotedFileName;
 a refusal under approval isn't allowlisted|packages/mindstone-gateway/src/index.ts|  teams_file_unsupported: TEAMS_FILE_UNSUPPORTED_TEXT,\n|
 a group chat's file is read|packages/mindstone-gateway/src/connectors/teams.ts|  if (activity.conversation?.conversationType !== "personal") return [];|  void activity;
+a NUL byte is read as text|packages/mindstone-gateway/src/connectors/teams-files.ts|    if (body.includes(0)) return unsupported("not text");|    void body;
+an empty file goes in the block|packages/mindstone-gateway/src/connectors/teams-files.ts|    if (!file.text) continue;|    void file;
+a message with only empty files runs a turn|packages/mindstone-gateway/src/index.ts|    else if (!userText) return;|    else void userText;
+the token wait has no time limit|packages/mindstone-gateway/src/connectors/teams-files.ts|        bearer = await untilAborted(options.token(`${start.origin}/.default`, tenantId), signal);|        bearer = await options.token(`${start.origin}/.default`, tenantId);
 a file-only message is dropped|packages/mindstone-gateway/src/connectors/teams.ts|  if (!text && files.length === 0) return undefined;|  if (!text) return undefined;
 EOT
 
