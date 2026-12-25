@@ -1,0 +1,385 @@
+// The test half of scripts/smoke-teams-links.sh (#491): run by it, with the gateway, the Teams stub and the model stub
+// already up. `node scripts/smoke-teams-links.mjs links` runs TL1 to TL9 and TR1 to TR8; `reset` runs TR9 (classification
+// on, a new gateway process). Exits 1 at the first failed row, naming it.
+import { randomUUID } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const { IDENTITY_HEADERS, signedHeaders } = await import(`${process.env.PROJECT_ROOT}/scripts/lib/sign-identity.mjs`);
+const gw = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/index.js`);
+const api = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/user-api.js`);
+
+const PHASE = process.argv[2];
+const { BASE, TEAMS_STUB_URL: STUB, DATA, LOG_DIR, UNIT_DIR } = process.env;
+const TENANT = process.env.TEAMS_SMOKE_TENANT_ID;
+const BOT_ID = `28:${process.env.TEAMS_SMOKE_APP_ID}`;
+const SERVICE_URL = `${STUB}/teams/`;
+const { privateKey } = JSON.parse(process.env.TL_IDENTITY_KEYS);
+const AAD = {
+  X: "0a0a0a0a-0000-4000-8000-00000000000a",
+  Y: "0b0b0b0b-0000-4000-8000-00000000000b",
+  Z: "0c0c0c0c-0000-4000-8000-00000000000c",
+  W: "0d0d0d0d-0000-4000-8000-00000000000d",
+  V: "0e0e0e0e-0000-4000-8000-00000000000e",
+  A: "0f0f0f0f-0000-4000-8000-00000000000f",
+  U: "01010101-0000-4000-8000-000000000001", // not on allowedSenders
+};
+const CODES_FILE = join(UNIT_DIR, "codes.json");
+const codes = existsSync(CODES_FILE) ? JSON.parse(readFileSync(CODES_FILE, "utf8")) : [];
+
+const F = (row, what) => {
+  console.error(`FAIL ${row}: ${what}`);
+  process.exit(1);
+};
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const answered = (row, replies, what) => {
+  if (replies.length !== 1 || !String(replies[0]).startsWith("CHAT-REPLY-OK")) F(row, `${what}: got ${JSON.stringify(replies)}, want one model reply`);
+};
+const same = (row, got, want, what) => {
+  if (JSON.stringify(got) !== JSON.stringify(want)) F(row, `${what}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+};
+
+// --- The Console's side: signed requests to /user and /admin ---
+const sign = (method, target, bodyText, headers) => {
+  const identity = Object.fromEntries(Object.entries(headers).filter(([name]) => IDENTITY_HEADERS.includes(name.toLowerCase())));
+  return { ...headers, ...signedHeaders({ privateKey, headers: identity, scope: "request", method, target, body: bodyText ?? null }) };
+};
+const as = (user, role = "user") => ({ "x-mindstone-admin-token": process.env.TL_ADMIN_TOKEN, "x-mindstone-user-role": role, "x-mindstone-user-id": user });
+async function call(method, path, headers, body, { signed = true } = {}) {
+  const text = body === undefined ? undefined : JSON.stringify(body);
+  const base = { authorization: `Bearer ${process.env.TL_GATEWAY_TOKEN}`, "content-type": "application/json", ...headers };
+  const res = await fetch(BASE + path, { method, headers: signed ? sign(method, path, text, base) : base, ...(text === undefined ? {} : { body: text }) });
+  const out = await res.text();
+  let json;
+  try {
+    json = JSON.parse(out);
+  } catch {}
+  return { status: res.status, text: out, json, headers: res.headers };
+}
+async function issue(user, role = "user") {
+  const res = await call("POST", "/user/teams/link-code", as(user, role));
+  if (res.status === 200 && res.json?.code) {
+    codes.push(res.json.code);
+    writeFileSync(CODES_FILE, JSON.stringify(codes));
+  }
+  return res;
+}
+async function code(row, user, role) {
+  const res = await issue(user, role);
+  if (res.status !== 200) F(row, `a code for ${user}: ${res.status} ${res.text}`);
+  return res.json.code;
+}
+const linkOf = async (user, role) => {
+  const res = await call("GET", "/user/teams/link", as(user, role));
+  if (res.status !== 200) F("link state", `GET /user/teams/link for ${user}: ${res.status} ${res.text}`);
+  return res.json;
+};
+const adminLinks = async () => (await call("GET", "/admin/teams/links", as("user-a", "admin"))).json?.links ?? [];
+
+// --- The Teams side: activities the stub signs and posts, and the replies it receives ---
+const sentList = async () => (await (await fetch(`${STUB}/_test/sent`)).json()).sent;
+function activity(conv, type, text, aad, extra = {}) {
+  return {
+    type: "message",
+    id: `act-${randomUUID()}`,
+    timestamp: new Date().toISOString(),
+    serviceUrl: SERVICE_URL,
+    channelId: "msteams",
+    from: { id: `29:${aad.slice(0, 8)}`, name: "Smoke sender", aadObjectId: aad },
+    recipient: { id: BOT_ID, name: "MindStone" },
+    conversation: { id: conv, conversationType: type, tenantId: TENANT },
+    channelData: { tenant: { id: TENANT } },
+    text,
+    ...extra,
+  };
+}
+const dmOf = (aad) => `a:dm-${aad.slice(0, 8)}`;
+const GROUP = "19:group-smoke@thread.v2";
+/** Sends one activity and returns the reply texts that came back (none within 2.5 s when no reply is expected). */
+async function teams(row, act, { reply = true } = {}) {
+  const before = (await sentList()).length;
+  const res = await fetch(`${STUB}/_test/send`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target: `${BASE}/api/messages`, activity: act, jwt: {} }) });
+  const { status } = await res.json();
+  if (status !== 200) F(row, `the gateway answered the activity ${status}`);
+  const until = Date.now() + (reply ? 30_000 : 2_500);
+  while (Date.now() < until) {
+    const sent = await sentList();
+    if (reply && sent.length > before) {
+      await sleep(300); // a second reply would be a defect: give it the chance to show
+      return (await sentList()).slice(before).map((entry) => entry.body.text);
+    }
+    await sleep(100);
+  }
+  return (await sentList()).slice(before).map((entry) => entry.body.text);
+}
+const dm = (row, aad, text, options) => teams(row, activity(dmOf(aad), "personal", text, aad), options);
+const mention = { entities: [{ type: "mention", text: "<at>MindStone</at>", mentioned: { id: BOT_ID, name: "MindStone" } }] };
+const group = (row, aad, text, mentioned, options) => teams(row, activity(GROUP, "groupChat", mentioned ? `<at>MindStone</at> ${text}` : text, aad, mentioned ? mention : {}), options);
+
+// --- What was stored, and what the model was asked ---
+const modelRecords = () => readFileSync(process.env.STUB_LEARNING_RECORD, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((record) => record.role === "chat");
+function filesUnder(dir, skip = () => false) {
+  const out = [];
+  if (!existsSync(dir)) return out;
+  for (const name of readdirSync(dir)) {
+    const full = join(dir, name);
+    if (skip(full)) continue;
+    const stat = statSync(full);
+    if (stat.isDirectory()) out.push(...filesUnder(full, skip));
+    else if (stat.isFile()) out.push(full);
+  }
+  return out;
+}
+const holding = (files, needle) => files.filter((file) => readFileSync(file).includes(needle));
+const userStore = (id) => join(DATA, "agents", id);
+const installFiles = () => filesUnder(DATA, (path) => path === join(DATA, "agents"));
+const storedIn = (needle) => ({
+  install: holding(installFiles(), needle).length > 0,
+  x1: holding(filesUnder(userStore("ua-x1")), needle).length > 0,
+  x2: holding(filesUnder(userStore("ua-x2")), needle).length > 0,
+  y1: holding(filesUnder(userStore("ua-y1")), needle).length > 0,
+});
+const nowhere = { install: false, x1: false, x2: false, y1: false };
+const linksFile = () => JSON.parse(readFileSync(join(DATA, "connectors", "teams", "links.json"), "utf8"));
+const audits = () => {
+  const dir = join(DATA, "admin");
+  const lines = [];
+  for (const file of filesUnder(dir)) lines.push(...readFileSync(file, "utf8").split("\n").filter(Boolean));
+  return lines;
+};
+
+const T = gw;
+const LINKED = T.TEAMS_LINKED_TEXT;
+const INVALID = T.TEAMS_LINK_INVALID_TEXT;
+const RATE = T.TEAMS_LINK_RATE_LIMITED_TEXT;
+const GROUP_LINE = T.TEAMS_LINK_GROUP_TEXT;
+const UNAVAILABLE = T.TEAMS_AGENT_UNAVAILABLE_TEXT;
+for (const [name, value] of Object.entries({ LINKED, INVALID, RATE, GROUP_LINE, UNAVAILABLE })) if (typeof value !== "string") F("setup", `${name} isn't exported`);
+
+if (PHASE === "links") {
+  // TR0 (control): before any link, a 1:1 message goes to the connector's agent.
+  {
+    const replies = await dm("TR0", AAD.X, "TR0-MARK hello");
+    same("TR0", replies.length, 1, "replies to an unlinked sender");
+    same("TR0", storedIn("TR0-MARK"), { ...nowhere, install: true }, "where the unlinked message was stored");
+  }
+
+  // TL0: the link state and the choices, before linking.
+  {
+    const x = await linkOf("user-x");
+    same("TL0", [x.linked, x.agentId, x.defaultAgentId, x.choices.map((c) => c.id), x.chats], [false, null, "ua-x1", ["ua-x1", "ua-x2"], "direct"], "user-x's link state");
+    const a = await linkOf("user-a", "admin");
+    same("TL0", [a.linked, a.defaultAgentId, a.choices[0]], [false, null, { id: null, name: "The install's agent" }], "an Admin's link state");
+  }
+
+  // TL1: link.
+  const cx = await code("TL1", "user-x");
+  {
+    if (!/^[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}$/.test(cx)) F("TL1", `the code isn't four groups of four base32 characters: ${cx}`);
+    const issued = await issue("user-x"); // a second code replaces the first: one live code per account
+    if (issued.status !== 200) F("TL1", `a second code: ${issued.status}`);
+    if (issued.headers.get("cache-control") !== "no-store") F("TL1", `the code was sent without Cache-Control: no-store (${issued.headers.get("cache-control")})`);
+    const ttl = Date.parse(issued.json.expiresAt) - Date.now();
+    if (ttl < 9 * 60_000 || ttl > 10 * 60_000 + 5_000) F("TL1", `the code lasts ${ttl} ms, not 10 minutes`);
+    same("TL1", await dm("TL1", AAD.X, cx), [INVALID], "the first code after a second was issued");
+    const chats = modelRecords().length;
+    // Lower case, no dashes, after the word "link": the same code.
+    same("TL1", await dm("TL1", AAD.X, `link ${issued.json.code.replace(/-/g, "").toLowerCase()}`), [LINKED], "the reply to a live code in a 1:1 chat");
+    same("TL1", modelRecords().length, chats, "model calls for a link code");
+    const x = await linkOf("user-x");
+    same("TL1", [x.linked, x.source], [true, "code"], "user-x's link after the code");
+    same("TL1", (await adminLinks()).map((l) => [l.userId, l.senderAadObjectId]), [["user-x", AAD.X]], "the Admin's list");
+    if (!audits().some((line) => line.includes('"teams_linked"') && line.includes('"user-x"'))) F("TL1", "no teams_linked audit line");
+    // The link code message is stored nowhere (TL9 checks every code against every file).
+  }
+  const usedByX = codes[codes.length - 1];
+
+  // TL2: reused, and from another sender.
+  {
+    same("TL2", await dm("TL2", AAD.X, usedByX), [INVALID], "a reused code");
+    same("TL2", await dm("TL2", AAD.Z, usedByX), [INVALID], "a used code from another sender");
+    same("TL2", (await adminLinks()).map((l) => l.senderAadObjectId), [AAD.X], "links after a used code from another sender");
+  }
+
+  // TR1: a linked sender's 1:1 message, on the User's first agent (the oldest), as that agent's own turn.
+  {
+    const before = modelRecords().length;
+    answered("TR1", await dm("TR1", AAD.X, "TR1-MARK hello"), "the reply on the User's agent");
+    const records = modelRecords().slice(before);
+    same("TR1", records.length, 1, "model calls");
+    if (!records[0].prompt.includes("IDENT-X1-MARK") || records[0].prompt.includes("IDENT-X2-MARK")) F("TR1", "the turn did not run as ua-x1 (its identity is not in the prompt)");
+    same("TR1", storedIn("TR1-MARK"), { ...nowhere, x1: true }, "where the linked message was stored");
+    same("TR1", linksFile().links[AAD.X].lastConversationId, dmOf(AAD.X), "the 1:1 conversation remembered for the reset");
+  }
+
+  // TR2: the chosen agent; another User's and a missing one get the same refusal.
+  {
+    const put = (agentId) => call("PUT", "/user/teams/link", as("user-x"), { agentId });
+    same("TR2", (await put("ua-x2")).status, 200, "choosing ua-x2");
+    same("TR2", (await linkOf("user-x")).agentId, "ua-x2", "the chosen agent");
+    const before = modelRecords().length;
+    answered("TR2", await dm("TR2", AAD.X, "TR2-MARK hello"), "the reply on the chosen agent");
+    if (!modelRecords().slice(before)[0]?.prompt.includes("IDENT-X2-MARK")) F("TR2", "the turn did not run as ua-x2");
+    same("TR2", storedIn("TR2-MARK"), { ...nowhere, x2: true }, "where the message was stored");
+    const others = await put("ua-y1");
+    const missing = await put("ua-nope");
+    same("TR2", [others.status, others.text], [missing.status, missing.text], "another User's agent and a missing one");
+    same("TR2", others.status, 404, "another User's agent");
+    same("TR2", (await linkOf("user-x")).agentId, "ua-x2", "the choice after the refusals");
+    same("TR2", (await put(5)).status, 422, "an agent id that isn't text");
+    same("TR2", (await call("PUT", "/user/teams/link", as("user-y"), { agentId: "ua-y1" })).json?.code, "not_linked", "choosing with no link");
+    same("TR2", (await put(null)).status, 200, "back to the default");
+  }
+
+  // TR3: a linked sender's group chat message stays on the connector's agent.
+  {
+    same("TR3", (await group("TR3", AAD.X, "TR3-MARK hello", true)).length, 1, "replies in the group chat");
+    same("TR3", storedIn("TR3-MARK"), { ...nowhere, install: true }, "where the group message was stored");
+  }
+
+  // TL4: a code in a group chat.
+  {
+    const cg = await code("TL4", "user-x");
+    same("TL4", await group("TL4", AAD.X, cg, true), [GROUP_LINE], "the reply to a code in a group chat");
+    const cg2 = await code("TL4", "user-x");
+    same("TL4", await group("TL4", AAD.X, cg2, false, { reply: false }), [], "replies to an unmentioned code in a group chat");
+    same("TL4", Object.keys(linksFile().codes).length, 0, "codes left after both were posted in the group chat");
+    same("TL4", await dm("TL4", AAD.X, cg2), [INVALID], "a code posted in a group chat, sent again in 1:1");
+  }
+
+  // TL3: expired.
+  {
+    const cy = await code("TL3", "user-y");
+    const file = linksFile();
+    for (const entry of Object.values(file.codes)) if (entry.userId === "user-y") entry.expiresAt = Date.now() - 1000;
+    writeFileSync(join(DATA, "connectors", "teams", "links.json"), JSON.stringify(file, null, 2));
+    same("TL3", await dm("TL3", AAD.Y, cy), [INVALID], "an expired code");
+    same("TL3", Object.values(linksFile().codes).filter((entry) => entry.userId === "user-y").length, 0, "the expired code was removed");
+    same("TL3", (await linkOf("user-y")).linked, false, "user-y after an expired code");
+  }
+
+  // TL6: a code from account Y, sent by sender W, links W to Y only.
+  {
+    const cy2 = await code("TL6", "user-y");
+    same("TL6", await dm("TL6", AAD.W, cy2), [LINKED], "the reply to Y's code from W");
+    const links = Object.fromEntries((await adminLinks()).map((l) => [l.senderAadObjectId, l.userId]));
+    same("TL6", links, { [AAD.X]: "user-x", [AAD.W]: "user-y" }, "the links");
+    const before = modelRecords().length;
+    answered("TL6", await dm("TL6", AAD.W, "TL6-MARK hello"), "W's message");
+    if (!modelRecords().slice(before)[0]?.prompt.includes("IDENT-Y1-MARK")) F("TL6", "W's turn did not run on user-y's agent");
+    same("TL6", storedIn("TL6-MARK"), { ...nowhere, y1: true }, "where W's message was stored");
+  }
+
+  // TL7: a sender not on allowedSenders is never answered and never links.
+  {
+    const cz = await code("TL7", "user-z");
+    same("TL7", await dm("TL7", AAD.U, cz, { reply: false }), [], "replies to a sender not on allowedSenders");
+    same("TL7", Object.values(linksFile().codes).filter((entry) => entry.userId === "user-z").length, 1, "the code after an unlisted sender sent it");
+    same("TL7", (await linkOf("user-z")).linked, false, "user-z after an unlisted sender sent its code");
+  }
+
+  // TL5: rate limits. user-z has asked for one code (TL7): four more are allowed, the sixth isn't.
+  {
+    for (let i = 2; i <= 5; i++) same("TL5", (await issue("user-z")).status, 200, `code ${i} of 5`);
+    const sixth = await issue("user-z");
+    same("TL5", [sixth.status, sixth.json?.code], [429, "rate_limited"], "the sixth code in 10 minutes");
+    const live = codes[codes.length - 1]; // the fifth: one live code per account
+    // Z sent one confirm in TL2: four wrong codes make five, so the live code is the sixth attempt.
+    for (let i = 0; i < 4; i++) same("TL5", await dm("TL5", AAD.Z, "AAAA-BBBB-CCCC-DDDD"), [INVALID], `wrong code ${i + 1}`);
+    same("TL5", await dm("TL5", AAD.Z, live), [RATE], "a live code as a sender's sixth attempt");
+    same("TL5", (await linkOf("user-z")).linked, false, "user-z after the limit");
+    // The control: the same code from another sender links (the refusal was the limit, not the code).
+    same("TL5", await dm("TL5", AAD.V, live), [LINKED], "the same code from a sender under the limit");
+  }
+
+  // TR4: an Admin's default is the connector's agent.
+  {
+    const ca = await code("TR4", "user-a", "admin");
+    same("TR4", await dm("TR4", AAD.A, ca), [LINKED], "an Admin's code");
+    const before = modelRecords().length;
+    answered("TR4", await dm("TR4", AAD.A, "TR4-MARK hello"), "the Admin's message");
+    if (/IDENT-[XY][12]-MARK/.test(modelRecords().slice(before)[0]?.prompt ?? "")) F("TR4", "the Admin's turn ran on a User agent");
+    same("TR4", storedIn("TR4-MARK"), { ...nowhere, install: true }, "where the Admin's message was stored");
+  }
+
+  // TR5: a chosen agent that is no longer the User's: the fixed line, nothing stored, no model call.
+  {
+    const file = linksFile();
+    file.links[AAD.X].agentId = "ua-y1";
+    writeFileSync(join(DATA, "connectors", "teams", "links.json"), JSON.stringify(file, null, 2));
+    const before = modelRecords().length;
+    same("TR5", await dm("TR5", AAD.X, "TR5-MARK hello"), [UNAVAILABLE], "the reply for another User's agent");
+    file.links[AAD.X].agentId = "ua-gone";
+    writeFileSync(join(DATA, "connectors", "teams", "links.json"), JSON.stringify(file, null, 2));
+    same("TR5", await dm("TR5", AAD.X, "TR5-MARK again"), [UNAVAILABLE], "the reply for a missing agent");
+    same("TR5", modelRecords().length, before, "model calls");
+    same("TR5", storedIn("TR5-MARK"), nowhere, "where the refused messages were stored");
+    same("TR5", (await call("PUT", "/user/teams/link", as("user-x"), { agentId: null })).status, 200, "back to the default");
+  }
+
+  // TR6: the Admin's revoke (the Console's call when it disables or deletes an account).
+  {
+    const revoked = await call("DELETE", "/admin/teams/links/user-x", as("user-a", "admin"));
+    same("TR6", [revoked.status, revoked.json?.removed], [200, true], "the revoke");
+    answered("TR6", await dm("TR6", AAD.X, "TR6-MARK hello"), "the next message");
+    same("TR6", storedIn("TR6-MARK"), { ...nowhere, install: true }, "where the next message was stored");
+    same("TR6", (await call("DELETE", "/admin/teams/links/user-x", as("user-a", "admin"))).json?.removed, false, "a second revoke");
+    if (!audits().some((line) => line.includes('"teams_link_revoked"') && line.includes('"user-x"'))) F("TR6", "no teams_link_revoked audit line");
+  }
+
+  // TR7: the User's unlink.
+  {
+    const removed = await call("DELETE", "/user/teams/link", as("user-y"));
+    same("TR7", [removed.status, removed.json?.removed], [200, true], "the unlink");
+    answered("TR7", await dm("TR7", AAD.W, "TR7-MARK hello"), "the next message");
+    same("TR7", storedIn("TR7-MARK"), { ...nowhere, install: true }, "where the next message was stored");
+  }
+
+  // TR8: access.
+  {
+    same("TR8", (await call("POST", "/user/teams/link-code", as("user-x"), undefined, { signed: false })).status, 401, "an unsigned code request");
+    same("TR8", (await call("GET", "/admin/teams/links", as("user-x"))).status, 403, "a User listing links");
+    same("TR8", (await call("DELETE", "/admin/teams/links/user-a", as("user-x"))).status, 403, "a User revoking a link");
+    same("TR8", (await call("POST", "/user/agents/ua-x1/classification/reset", as("user-x"))).status, 404, "the reset with classification off");
+  }
+
+  // TL9: no code anywhere.
+  {
+    const files = [...filesUnder(process.env.MINDSTONE_AGENT_RUNTIME_DIR), ...filesUnder(LOG_DIR)];
+    for (const shown of codes) {
+      const canonical = shown.replace(/-/g, "");
+      for (const form of [shown, canonical, canonical.toLowerCase()]) {
+        const found = holding(files, form);
+        if (found.length) F("TL9", `a code was written to ${found.join(", ")}`);
+      }
+    }
+    console.log(`TL9 ok: ${codes.length} codes, ${files.length} files`);
+  }
+  console.log("links ok");
+} else if (PHASE === "reset") {
+  // TR9: the owner reset, with classification on. A new process: the confirm limits start again.
+  const cx = await code("TR9", "user-x");
+  same("TR9", await dm("TR9", AAD.X, cx), [LINKED], "relinking X");
+  await dm("TR9", AAD.X, "TR9-BEFORE hello");
+  const before = holding(filesUnder(userStore("ua-x1")), "TR9-BEFORE");
+  if (before.length === 0) F("TR9", "the message before the reset was not stored in ua-x1");
+  const reset = await call("POST", "/user/agents/ua-x1/classification/reset", as("user-x"));
+  same("TR9", [reset.status, reset.json?.generation], [200, 1], "the owner's reset");
+  const others = await call("POST", "/user/agents/ua-y1/classification/reset", as("user-x"));
+  const missing = await call("POST", "/user/agents/ua-nope/classification/reset", as("user-x"));
+  same("TR9", [others.status, others.text], [missing.status, missing.text], "another User's agent and a missing one");
+  same("TR9", others.status, 404, "another User's agent");
+  same("TR9", (await call("POST", "/user/agents/ua-y1/classification/reset", as("user-y"))).json?.code, "no_conversation", "an owner with no Teams conversation");
+  await dm("TR9", AAD.X, "TR9-AFTER hello");
+  const after = holding(filesUnder(userStore("ua-x1")), "TR9-AFTER");
+  if (after.length === 0) F("TR9", "the message after the reset was not stored in ua-x1");
+  // The session transcripts only (a memory or vector index holds every session's words).
+  const sessionFiles = (list) => list.filter((file) => file.includes("/transcripts/") && file.endsWith(".jsonl"));
+  if (sessionFiles(before).length === 0 || sessionFiles(after).length === 0) F("TR9", `no transcript holds the messages: ${before.join(", ")} / ${after.join(", ")}`);
+  const overlap = sessionFiles(after).filter((file) => sessionFiles(before).includes(file) && readFileSync(file).includes("TR9-BEFORE"));
+  if (overlap.length) F("TR9", `the message after the reset is in the same session file as the one before: ${overlap.join(", ")}`);
+  same("TR9", storedIn("TR9-AFTER").install, false, "the install store after the reset");
+  console.log("reset ok");
+} else {
+  F("setup", `unknown phase ${PHASE}`);
+}
