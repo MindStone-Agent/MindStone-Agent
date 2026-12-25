@@ -190,7 +190,8 @@ console.log("UA3 ok");
 
 // UA4: what a User agent turn may use.
 const caps = ua.capabilitiesForTurn(on, userPaths, { rankedRecall: true });
-if (!caps || caps.web !== false || caps.delegate !== false || caps.rankedRecall !== true || Object.keys(caps).length !== 3) F("UA4", `capabilities: ${JSON.stringify(caps)}`);
+// Its knowledge base grants (#530): its own Documents, no install knowledge base and no persona's private one.
+if (!caps || caps.web !== false || caps.delegate !== false || caps.rankedRecall !== true || JSON.stringify(caps.knowledgebases) !== JSON.stringify({ documents: true, available: [], personaKnowledgebases: [] }) || Object.keys(caps).length !== 4) F("UA4", `capabilities: ${JSON.stringify(caps)}`);
 const comps = ua.userAgentTurnComponents();
 if (!Array.isArray(comps.skills) || comps.skills.length || !Array.isArray(comps.globalKnowledgebases) || comps.globalKnowledgebases.length || !Array.isArray(comps.stepKnowledgebases) || comps.stepKnowledgebases.length) F("UA4", `a User agent turn components are not empty lists: ${JSON.stringify(comps)}`);
 // Each turn gets its own lists: what one turn adds to them never reaches the next.
