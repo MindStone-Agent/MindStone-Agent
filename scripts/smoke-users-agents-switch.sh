@@ -431,11 +431,13 @@ await group("R3", async () => {
     const callsBefore = stubCalls();
     const before = manifest();
     const r = await send();
-    await sleep(300);
+    await sleep(1000);
     const effects = [];
     if (stubCalls() !== callsBefore) effects.push(`the model was called ${stubCalls() - callsBefore} time(s)`);
     const changed = manifestDiff(before, manifest());
-    if (changed.length) effects.push(`written: ${changed.slice(0, 6).join(", ")}`);
+    // Named by kind, then every path: a transcript, a Pi session, memory, a usage row, or anything else written.
+    const kinds = [["transcript", /transcript/i], ["Pi session", /pi-session|sessions?\//i], ["memory", /memory/i], ["usage row", /usage/i]].filter(([, re]) => changed.some((path) => re.test(path))).map(([kind]) => kind);
+    if (changed.length) effects.push(`written (${kinds.join(", ") || "other"}): ${changed.slice(0, 12).join(", ")}`);
     if (effects.length) F("R3", `side effects of a ua- turn while off (${label}): ${effects.join("; ")}`);
     if (!r.text.includes("Users' agents are off on this install") || (label !== "chat stream" && !r.text.includes("multi_user_off"))) F("R3", `the ${label} answer doesn't say Users' agents are off: ${r.status} ${r.text.slice(0, 300)}`);
     if (r.text.includes("STUB-REPLY-OK")) F("R3", `a User agent's model answered by the default agent (${label})`);

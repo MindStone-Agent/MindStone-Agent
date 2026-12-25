@@ -6,6 +6,19 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Added
+- **The switch for Users' agents (#555, first part): `PUT /admin/users-agents` and `mindstone config --section multiUser`, off by default.** One core function (`applyUsersAgentsChange`) decides and applies every change to `multiUser.enabled` and `multiUser.maxAgentsPerUser`; the Console's Settings card and the stack installer's flag come in the next parts.
+  - **Turning on** needs a usable Console key on the gateway and, from the Console, the request itself verified with one of those keys (`409 console_key_missing` or `console_not_signing`, with a plain sentence, and nothing changed). It refuses what the doctor would fail with the flag on (agent ids starting `ua-`, an unreadable migration marker, the turn pause test variable). It then runs the multi-user migration (record-only steps `defaultStore` and `approvalsOwner`), writes its marker `<dataDir>/admin/multi-user-migration.json`, and writes the flag last, so a request in between still sees it off. The answer says to restart the gateway.
+  - **Turning off** writes only the flag: every User agent's data stays on disk, unread.
+  - **The cap** is a whole number from 1 to 1000; a lowered cap removes nothing, and the answer counts the owners over it.
+  - **Who:** the admin credential, the role `admin`, and the advanced-settings permission. Generic config writes can't touch `multiUser`: `PATCH /admin/config/multiUser` stays a `404`, and a `multiUser` key inside any other section is refused as host-only.
+  - **Audit:** `users_agents_turned_on`, `users_agents_turned_off`, `users_agents_cap_changed` and `refused`, with `source` `console` or `cli`.
+  - **`mindstone config --section multiUser`** asks, or runs with `--users-agents on|off`, `--max-agents-per-user N`, `--yes` and `--json`. It isn't part of `all`. It needs a usable Console key to turn on; the doctor's `multiUser.identity` line shows the match after the restart.
+- **A boot id (#555).** `GET /admin/status`, `POST /admin/restart`, `GET /admin/doctor` and the switch's answers carry `bootId`, a random id made when the gateway process starts, so a caller can tell a restarted gateway from the old one. Status also gives `multiUser: { enabled, migrationVersion }`. `/health` doesn't carry it.
+
+### Fixed
+- **With Users' agents off, a User agent's model is no longer answered by the default agent (#555).** A turn whose model names `mindstone/ua-...` now gets "Users' agents are off on this install." (`multi_user_off`), with no model asked and nothing stored, instead of a reply from the install's default agent in the default store.
+
 ## [0.3.19-beta] - 2026-12-25
 
 Tested with **MindStone Console 0.2.14-beta**.
