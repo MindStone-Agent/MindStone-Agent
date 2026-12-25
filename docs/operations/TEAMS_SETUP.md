@@ -551,7 +551,7 @@ API. Paths that aren't absolute are read under the data folder (the table in Rou
    `tokenEnv`, keeping the rest of the file (its owner and mode too):
 
    ```bash
-   docker compose exec gateway node -e 'const fs=require("fs"),f="/home/node/.mindstone-agent/data/config.json",c=JSON.parse(fs.readFileSync(f,"utf8"));const t=((c.channels??={}).teams??={enabled:false});delete t.tokenFile;delete t.tokenEnv;t.certificateFile="certs/teams.crt";t.certificateKeyFile="certs/teams.key";fs.writeFileSync(f,JSON.stringify(c,null,2)+"\n")'
+   docker compose exec gateway node -e 'const fs=require(`fs`),f=`/home/node/.mindstone-agent/data/config.json`,c=JSON.parse(fs.readFileSync(f,`utf8`));const t=((c.channels??={}).teams??={enabled:false});delete t.tokenFile;delete t.tokenEnv;t.certificateFile=`certs/teams.crt`;t.certificateKeyFile=`certs/teams.key`;fs.writeFileSync(f,JSON.stringify(c,null,2)+`\n`)'
    ```
 
    On a native install, edit `<data folder>/config.json` with any editor.
@@ -561,7 +561,7 @@ API. Paths that aren't absolute are read under the data folder (the table in Rou
    certificate ending within 30 days (warnings); a client secret still in the section, a key that isn't
    the certificate's, a key under 2048 bits, an encrypted key, or a certificate that has expired
    (failures). It never shows the key. A certificate file may hold the CA's certificates too, in any
-   order: the app's is the one that is the key's.
+   order: the app's is the one that is the key's (of two for the same key, the one that ends last).
 4. Go on to step 11. The card says "The app uses a certificate on the gateway host. No client secret
    is needed; the gateway refuses a secret beside it." in place of the **Client secret** field, and its
    test button reads **Test the app ID and certificate**. Test works with the certificate. A Console from before
@@ -573,8 +573,10 @@ API. Paths that aren't absolute are read under the data folder (the table in Rou
 Upload the new certificate to the app registration first (step 2), so Entra accepts both for a while.
 Then replace the two files on the gateway host, under the same names. The connector reads them for each
 token request and each reply, and Test each time it runs, so the new certificate is used from the next
-one, with no restart. Copy each new file in under a temporary name and `mv` it over the old one, so no
-read sees half a file. A reply sent between the two `mv`s fails ("don't match") and the reply queue
+one, with no restart. Copy each new file in under a temporary name, give it the same owner and mode as
+in step 1 (on the Docker stack, `chown node:node` and `chmod 600` on the temporary key file, as root,
+before the `mv`: a file `docker compose cp` brings in isn't the gateway user's, and a key it can't read
+stops the connector and fails the doctor), and `mv` it over the old one, so no read sees half a file. A reply sent between the two `mv`s fails ("don't match") and the reply queue
 sends it again; to have no such moment at all, keep the certificate and the key in one file, name it
 in both settings, and replace that one file. Check that Teams still answers (Test, then a message),
 then delete the old certificate in Entra.

@@ -92,7 +92,15 @@ export function loadClientCertificate(
     } catch {
       return { error: `${fileSetting} not found: ${path}` };
     }
-    const resolved = resolveConnectorCredential({ tokenFile: file }, { connectorId: options.connectorId, fileSetting, env, paths });
+    let resolved: ReturnType<typeof resolveConnectorCredential>;
+    try {
+      resolved = resolveConnectorCredential({ tokenFile: file }, { connectorId: options.connectorId, fileSetting, env, paths });
+    } catch (error) {
+      // A file this user can't open (another user's, mode 600) is a refusal that names it, never a throw: the doctor
+      // and the connector report it like any other problem.
+      const code = (error as NodeJS.ErrnoException).code ?? "unreadable";
+      return { error: `${fileSetting} can't be read by this user (${code}): ${path}: make it the gateway's user's (chown), readable only by it (chmod 600)` };
+    }
     if (!resolved.present) return { error: `${fileSetting}: ${resolved.error ?? "can't be read"}` };
     if (fileSetting === "certificateKeyFile" && resolved.warning) warnings.push(resolved.warning.replace(/^secret file /, "the private key file "));
     return { value: resolved.value, path };
@@ -132,7 +140,10 @@ export function loadClientCertificate(
   const keyBits = privateKey.asymmetricKeyDetails?.modulusLength ?? 0;
   if (keyBits < MIN_RSA_BITS) return { ok: false, error: `certificateKeyFile's RSA key is ${keyBits} bits: use at least ${MIN_RSA_BITS}` };
   // A chain file may hold the CA's certificates too, in any order: the app's certificate is the one that is the key's.
-  const certificate = certificates.find((candidate) => candidate.checkPrivateKey(privateKey));
+  // Of the key's certificates (a renewal can sit beside the old one), the one that ends last.
+  const certificate = certificates
+    .filter((candidate) => candidate.checkPrivateKey(privateKey))
+    .sort((a, b) => Date.parse(b.validTo) - Date.parse(a.validTo))[0];
   if (!certificate) return { ok: false, error: `the certificate (certificateFile) and the private key (certificateKeyFile) don't match: name the key the certificate was made from${certificates.length > 1 ? ` (none of the file's ${certificates.length} certificates is the key's)` : ""}` };
 
   const now = options.now ?? new Date();

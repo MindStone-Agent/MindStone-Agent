@@ -598,7 +598,8 @@ function teamsSettings(ctx: ConnectorContext): TeamsSettings {
 /**
  * The app's credential (#480): the client secret the framework resolved (tokenEnv/tokenFile), or the certificate the
  * host names (certificateFile, certificateKeyFile), never both. A certificate is loaded and checked here, each time
- * the settings are read, so a renewed certificate is used from the next start or Test; its key never leaves this
+ * the settings are read (startup, each token request and reply, and Test), so a renewed certificate is used from the
+ * next one; its key never leaves this
  * process except as a signature.
  */
 function teamsCredential(ctx: ConnectorContext): TeamsCredential {

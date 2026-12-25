@@ -53,7 +53,7 @@ the admin write check takes a secret and a certificate together|packages/mindsto
 the admin write check still asks for a secret beside a certificate|packages/mindstone-gateway/src/connectors/teams.ts|  if (!hasSecret && !hasCertificate) problems.push(|  if (!hasSecret) problems.push(
 half a certificate passes the admin write check|packages/mindstone-gateway/src/connectors/teams.ts|      if (typeof value !== "string" {PIPE}{PIPE} !value.trim()) problems.push({ field: "certificateFile"|      if (false) problems.push({ field: "certificateFile"
 the certificate settings writable from the admin API|packages/mindstone-gateway/src/connectors/teams.ts|"tenantIdFile", "certificateFile", "certificateKeyFile"]|"tenantIdFile"]
-a key that isn't the certificate's accepted|packages/mindstone-core/src/channels/client-certificate.ts|  const certificate = certificates.find((candidate) => candidate.checkPrivateKey(privateKey));|  const certificate = certificates[0];
+a key that isn't the certificate's accepted|packages/mindstone-core/src/channels/client-certificate.ts|    .filter((candidate) => candidate.checkPrivateKey(privateKey))|    .filter((candidate) => Boolean(candidate))
 a 1024-bit key accepted|packages/mindstone-core/src/channels/client-certificate.ts|const MIN_RSA_BITS = 2048;|const MIN_RSA_BITS = 1024;
 an encrypted key not named as such|packages/mindstone-core/src/channels/client-certificate.ts|  if (keyMatch[1] === "ENCRYPTED PRIVATE KEY" {PIPE}{PIPE} /Proc-Type:\s*4,ENCRYPTED/.test(keyMatch[0])) {|  if (keyMatch.index < 0) {
 an EC key not named as such|packages/mindstone-core/src/channels/client-certificate.ts|  if (keyMatch[1] === "EC PRIVATE KEY") return|  if (false) return
@@ -70,9 +70,14 @@ the doctor passes a certificate beside a client secret (#480 review)|packages/mi
 the admin PATCH doesn't count the certificate as the secret's field (#480 review)|packages/mindstone-gateway/src/connectors/teams.ts|  tokenFile: ["tokenFile", "tokenEnv", "certificateFile", "certificateKeyFile"],|  tokenFile: ["tokenFile", "tokenEnv"],
 the admin PATCH doesn't count a secret as the certificate's field (#480 review)|packages/mindstone-gateway/src/connectors/teams.ts|  certificateFile: ["certificateFile", "certificateKeyFile", "tokenFile", "tokenEnv"],|  certificateFile: ["certificateFile"],
 the doctor's owner rule passes any owner (#480 review)|packages/mindstone-core/src/channels/client-certificate.ts|  if (keyUid === dataUid) return undefined;|  if (keyUid >= 0) return undefined;
-a chain file read for its first certificate only (#480 review)|packages/mindstone-core/src/channels/client-certificate.ts|  const certificate = certificates.find((candidate) => candidate.checkPrivateKey(privateKey));|  const certificate = certificates[0]?.checkPrivateKey(privateKey) ? certificates[0] : undefined;
+a chain file read for its first certificate only (#480 review)|packages/mindstone-core/src/channels/client-certificate.ts|    .filter((candidate) => candidate.checkPrivateKey(privateKey))|    .filter((candidate, index) => index === 0 && candidate.checkPrivateKey(privateKey))
 the key not registered for redaction (#480 review)|packages/mindstone-gateway/src/connectors/teams.ts|    ctx.registerSecret?.(loaded.certificate.keyPem);|    void loaded.certificate.keyPem;
 the assertion not registered for redaction (#480 review)|packages/mindstone-gateway/src/connectors/teams.ts|  ctx.registerSecret?.(assertion);|  void assertion;
+a key file this user can't open throws instead of being refused (#480 review 2)|packages/mindstone-core/src/channels/client-certificate.ts|    } catch (error) {\n      // A file this user can't open|    } catch (error) {\n      if (error) throw error;\n      // A file this user can't open
+of two certificates for the key, the first is used (#480 review 2)|packages/mindstone-core/src/channels/client-certificate.ts|    .sort((a, b) => Date.parse(b.validTo) - Date.parse(a.validTo))[0];|    [0];
+the doctor compares the key's owner with the runtime folder's (#480 review 2)|packages/mindstone-core/src/doctor/doctor.ts|clientKeyOwnerProblem(certificate.keyPath, paths.dataDir, options.fileOwner)|clientKeyOwnerProblem(certificate.keyPath, paths.runtimeDir, options.fileOwner)
+the doctor's not-both rule reads tokenFile only (#480 review 2)|packages/mindstone-core/src/doctor/doctor.ts|    if (section.tokenEnv !== undefined {PIPE}{PIPE} section.tokenFile !== undefined) {|    if (section.tokenFile !== undefined) {
+the admin write check's not-both rule reads tokenFile only (#480 review 2)|packages/mindstone-gateway/src/connectors/teams.ts|  const hasSecret = teams.tokenEnv !== undefined {PIPE}{PIPE} teams.tokenFile !== undefined;|  const hasSecret = teams.tokenFile !== undefined;
 EOT
 
 killed=0

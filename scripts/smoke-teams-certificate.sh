@@ -96,13 +96,17 @@ mkcert good 2048 90
 mkcert other 2048 90
 mkcert short 1024 90
 mkcert soon 2048 5
-mkcert reuse 2048 90 good   # another certificate for the same key: a different thumbprint
+mkcert reuse 2048 365 good   # another certificate for the same key, ending later: a different thumbprint
 openssl ecparam -name prime256v1 -genkey -noout -out "${CERTS}/ec.key" >/dev/null 2>&1
 openssl pkcs8 -topk8 -in "${CERTS}/good.key" -out "${CERTS}/encrypted.key" -passout pass:smoke-only -v2 aes-256-cbc >/dev/null 2>&1
 cat "${CERTS}/good.crt" "${CERTS}/good.key" >"${CERTS}/both.pem"; chmod 600 "${CERTS}/both.pem"
 cat "${CERTS}/other.crt" "${CERTS}/good.crt" >"${CERTS}/chain.pem"     # another certificate first, then the app's
 cat "${CERTS}/other.crt" "${CERTS}/short.crt" >"${CERTS}/noleaf.pem"   # two certificates, neither the key's
 cp "${CERTS}/good.key" "${CERTS}/open.key"; chmod 644 "${CERTS}/open.key"
+cp "${CERTS}/good.key" "${CERTS}/locked.key"; chmod 000 "${CERTS}/locked.key"   # a key this user can't open
+cat "${CERTS}/good.crt" "${CERTS}/reuse.crt" >"${CERTS}/twoforkey.pem"         # two certificates for the same key
+REUSE_X5T="$(openssl x509 -in "${CERTS}/reuse.crt" -outform der | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
+export REUSE_X5T
 # The thumbprint, computed by openssl: the code under test must arrive at the same value.
 GOOD_X5T="$(openssl x509 -in "${CERTS}/good.crt" -outform der | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
 export GOOD_X5T
@@ -149,6 +153,11 @@ refused("only half the settings", loadClientCertificate({ certificateFile: "good
 const notAfter = new Date(new X509Certificate(readFileSync(`${dir}/good.crt`)).validTo);
 refused("an expired certificate", load("good.crt", "good.key", new Date(notAfter.getTime() + 86_400_000)), "expired on");
 refused("a certificate not valid yet", load("good.crt", "good.key", new Date(Date.now() - 86_400_000)), "isn't valid until");
+const two = load("twoforkey.pem", "good.key");
+assert.ok(two.ok && two.certificate.thumbprintS256 === process.env.REUSE_X5T, "C1 of two certificates for the key, the one that ends last is used");
+if (process.getuid?.() !== 0) {
+  refused("a key file this user can't open", load("good.crt", "locked.key"), "can't be read by this user (EACCES)");
+}
 const chain = load("chain.pem", "good.key");
 assert.ok(chain.ok && chain.certificate.thumbprintS256 === process.env.GOOD_X5T, "C1 a chain file with another certificate first loads the app's");
 refused("a chain file with none of the key's certificates", load("noleaf.pem", "good.key"), "none of the file's 2 certificates is the key's");
@@ -192,6 +201,7 @@ const problems = (section: Record<string, unknown>) => teamsChannelConfigProblem
 assert.deepEqual(problems({ certificateFile: "a.crt", certificateKeyFile: "a.key" }), [], "C3 a certificate stands in for the client secret");
 assert.ok(problems({}).some((e) => e.includes("has no client secret") && e.includes("certificateFile and certificateKeyFile")), "C3 neither is refused, naming both ways");
 assert.ok(problems({ tokenFile: "secrets/teams-app.secret", certificateFile: "a.crt", certificateKeyFile: "a.key" }).some((e) => e.includes("not both")), "C3 both are refused");
+assert.ok(problems({ tokenEnv: "TEAMS_SECRET", certificateFile: "a.crt", certificateKeyFile: "a.key" }).some((e) => e.includes("not both")), "C3 a secret from an environment variable beside a certificate is refused too");
 assert.ok(problems({ certificateFile: "a.crt" }).some((e) => e.includes("certificateKeyFile is missing")), "C3 half a certificate is refused");
 assert.ok(problems({ certificateKeyFile: "a.key" }).some((e) => e.includes("certificateFile is missing")), "C3 the other half is refused");
 assert.deepEqual(teamsHostOnlyChanges({}, { certificateFile: "a.crt", certificateKeyFile: "a.key" }).sort(), ["certificateFile", "certificateKeyFile"], "C3 both certificate settings are host-only");
@@ -410,13 +420,36 @@ const both = line();
 writeFileSync(configPath, original);
 assert.equal(both?.severity, "fail", `C8 a secret beside the certificate fails: ${JSON.stringify(both)}`);
 assert.ok(both?.detail?.includes("not both") && both.detail.includes("remove tokenFile and tokenEnv"), `C8 the doctor says what to remove: ${both?.detail}`);
+const withEnv = JSON.parse(original);
+withEnv.channels.teams.tokenEnv = "TEAMS_SECRET";
+writeFileSync(configPath, JSON.stringify(withEnv));
+const bothEnv = line();
+writeFileSync(configPath, original);
+assert.equal(bothEnv?.severity, "fail", `C8 a secret from an environment variable beside the certificate fails too: ${JSON.stringify(bothEnv)}`);
+// A key file the doctor's user can't open is a failure line, never a crash of the whole doctor.
+const { chmodSync } = await import("node:fs");
+const keyFile = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/certs/teams.key`;
+if (process.getuid?.() !== 0) {
+  chmodSync(keyFile, 0o000);
+  let locked;
+  try { locked = line(); } finally { chmodSync(keyFile, 0o600); }
+  assert.equal(locked?.severity, "fail", `C8 an unreadable key file is a failure line: ${JSON.stringify(locked)}`);
+  assert.ok(locked?.detail?.includes("can't be read by this user"), `C8 it says why: ${locked?.detail}`);
+}
 // The doctor checks the key's owner against the data folder's (a file another user owns can't be made without root,
 // so the owner lookup is the doctor's own option here).
 const keyPathSeen: string[] = [];
-const notMine = getMindStoneDoctorReport({ env: process.env, fileOwner: (path) => { keyPathSeen.push(path); return { uid: path.endsWith("teams.key") ? 0 : 1000 }; } }).checks.find((c) => c.id === "connector.teams.certificate");
+const dataDir = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone`;
+const notMine = getMindStoneDoctorReport({ env: process.env, fileOwner: (path) => {
+  keyPathSeen.push(path);
+  if (path.endsWith("certs/teams.key")) return { uid: 0 };
+  if (path.replace(/\/+$/, "") === dataDir) return { uid: 1000 };
+  throw new Error(`the owner rule asked about ${path}`);
+} }).checks.find((c) => c.id === "connector.teams.certificate");
 assert.equal(notMine?.severity, "warn", `C8 a key another user owns is a warning: ${JSON.stringify(notMine)}`);
 assert.ok(notMine?.detail?.includes("owned by uid 0, not uid 1000, which owns the data folder"), `C8 the owner warning names both: ${notMine?.detail}`);
 assert.ok(keyPathSeen.some((path) => path.endsWith("certs/teams.key")), "C8 the owner lookup was asked about the key file");
+assert.ok(keyPathSeen.some((path) => path.replace(/\/+$/, "") === dataDir), "C8 and compared it with the data folder's owner");
 const RealDate = Date;
 const later = new RealDate(RealDate.now() + 400 * 86_400_000);
 // The doctor reads "now" from the clock: a year on, the 90-day certificate has expired.
