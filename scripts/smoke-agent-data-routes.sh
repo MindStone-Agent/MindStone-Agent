@@ -33,14 +33,14 @@ set -euo pipefail
 #   T  the agent id in the path: `..`, `%2e%2e`, double-encoded and encoded-slash traversal, a non-ua- id and an
 #      over-long id never reach a store
 #   OFF with Users' agents off, the data routes are the gateway's plain "not found", for a real id and an unknown one
-#   S  the guard (a source scan, run last), then its own rows on seeded copies of the source (GS). What it catches:
-#      a listed per-agent reader called by name, through `.call` or `.apply`, through `x["name"]`, under an import
-#      alias, or referenced without a call (held in a variable, passed along), anywhere in packages/mindstone-gateway/src
-#      and its subfolders and not on the exact allowlist; a call in agent-data-routes.ts without `store.paths`; a data
-#      route that doesn't call the sink first; a cast that could forge an AgentDataStore (`as AgentDataStore`, `as
-#      unknown as AgentDataStore`, `as any` in a file that names the type) outside the sink. Residual, not caught: a
-#      reader reached by a name built at run time or through another module's re-export under a new name, and a store
-#      forged through a type alias, an angle-bracket cast or an untyped value
+#   S  the guard (a source scan, run last), then its own rows on seeded copies of the source (GS). The scan
+#      counts every reference to a listed function in the TypeScript and JavaScript sources; it can't see raw file reads or names built at run time.
+#      In packages/mindstone-gateway/src and its subfolders, a reference (a call by name, through `.call`, `.apply` or
+#      `x["name"]`, under an import alias, or a use without a call) not on the exact allowlist fails it; so does a call
+#      in agent-data-routes.ts without `store.paths`, a data route that doesn't call the sink first, and a cast that
+#      could forge an AgentDataStore (`as AgentDataStore`, `as unknown as AgentDataStore`, `as any` in a file that names
+#      the type) outside the sink. Residuals: raw file reads; names built at run time; a function another module
+#      re-exports under a new name; a store forged through a type alias, an angle-bracket cast or an untyped value
 #   Binds gateway port base+152 (serialize per smoke protocol).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -554,7 +554,7 @@ working-note.ts #update writeWorkingNote 2 | the same
 export function scan(dir) {
   const allowed = new Map(ALLOWED.map((row) => [row.key, row.count]));
   const files = [];
-  const walk = (d) => { for (const n of readdirSync(d).sort()) { const p = join(d, n); if (statSync(p).isDirectory()) walk(p); else if (n.endsWith(".ts") && !n.endsWith(".test.ts") && !n.endsWith(".d.ts")) files.push(p); } };
+  const walk = (d) => { for (const n of readdirSync(d).sort()) { const p = join(d, n); if (statSync(p).isDirectory()) walk(p); else if (/\.(ts|mts|cts|js|mjs|cjs)$/.test(n) && !/\.test\.[mc]?[tj]s$/.test(n) && !n.endsWith(".d.ts")) files.push(p); } };
   walk(dir);
   const parsed = new Map(files.map((p) => [relative(dir, p), ts.createSourceFile(relative(dir, p), readFileSync(p, "utf8"), ts.ScriptTarget.Latest, true)]));
   const fnName = (sf, node) => {
@@ -676,6 +676,7 @@ const SEEDS = [
   ["a subfolder", { "connectors/agent-data-sub.ts": `import { peekWorkingNote } ${CORE}\nexport function seed(key: string) { return peekWorkingNote(key); }\n` }, "connectors/agent-data-sub.ts seed peekWorkingNote: 1 use(s)"],
   ["peekTodoState in a new file", { "seed-peek-todo.ts": `import { peekTodoState } ${CORE}\nexport function seed(key: string) { return peekTodoState(key); }\n` }, "seed-peek-todo.ts seed peekTodoState: 1 use(s)"],
   ["readTodoState in a new file", { "seed-read-todo.ts": `import { readTodoState } from "./todo-tool.js";\nexport function seed(key: string) { return readTodoState(key); }\n` }, "seed-read-todo.ts seed readTodoState: 1 use(s)"],
+  ["a JavaScript file", { "seed-js.mjs": `import { peekWorkingNote } ${CORE}\nexport function seed(key) { return peekWorkingNote(key); }\n` }, "seed-js.mjs seed peekWorkingNote: 1 use(s)"],
   ["a namespace property (control)", { "seed-namespace.ts": `import * as core ${CORE}\nexport function seed(key: string) { return core.peekWorkingNote(key); }\n` }, "seed-namespace.ts seed peekWorkingNote: 1 use(s)"],
   ["readTodoState inside planAnswer, no store", { "agent-data-routes.ts": ["  const sessionKey = store.sessionKeyFor(input.conversationId);\n", "  const sessionKey = store.sessionKeyFor(input.conversationId);\n  void readTodoState(sessionKey);\n"] }, "agent-data-routes.ts calls readTodoState without the sink's store"],
   ["peekTodoState in the admin working note route", { "index.ts": ["    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config));\n", "    void peekTodoState(sessionKey, paths);\n    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config));\n"] }, "index.ts handleAdminRequest peekTodoState: 1 use(s)"],

@@ -338,11 +338,11 @@ store for its owner only (an Admin reaches their own User agents here), with the
 user as the turn builds it, never taken from the request. Those routes take a signed User identity (the install
 caller gets `user_required`, as on every `/user` route), check the id's format before any lookup, and give everyone
 else the turn's 404, with the same status, body and headers. A source scan in CI (`smoke:agent-data-routes`, check
-S) covers the gateway's `src` folder and its subfolders: it fails when a listed per-agent reader is called by name,
-through `.call`, `.apply` or `x["name"]`, under an import alias, or referenced without a call, outside its allowlist;
-when a route body calls one without the sink's store; and when a cast that could forge the store type appears
-outside the sink. A reader reached by a name built at run time or re-exported under another name, and a store forged
-through a type alias or an untyped value, are a residual it doesn't catch. Rows 7, 8 and 18 (the learned list,
+S) covers the gateway's `src` folder and its subfolders. It counts every reference to a listed function in the
+TypeScript and JavaScript sources; it can't see raw file reads or names built at run time. A reference not on its
+allowlist fails it, and so does a route body calling one without the sink's store, or a cast that could forge the
+store type outside the sink. Residuals: raw file reads; names built at run time; a function another module re-exports
+under a new name; a store forged through a type alias, an angle-bracket cast or an untyped value. Rows 7, 8 and 18 (the learned list,
 weights, files out) follow in the next slices.
 
 ### 4.2 Target entities

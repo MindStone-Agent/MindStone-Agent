@@ -6,15 +6,14 @@
  * - Every body here takes an AgentDataStore: the store the gateway's one sink (agentDataStore, in index.ts) resolved
  *   for this request, after the turn's owner check. No body resolves a store, names a session key from the request on
  *   the owner mount, or reads any path but the store's (`store.paths`).
- * - The guard in scripts/smoke-agent-data-routes.sh (check S) is a source scan of packages/mindstone-gateway/src and
- *   its subfolders. It fails when a listed per-agent reader is used anywhere not on its allowlist: called by name,
- *   through `.call` or `.apply`, through `x["name"]` or under an import alias, or referenced without a call. It also
- *   fails when a body here calls one without `store.paths`. A reader reached by a name built at run time, or through
- *   another module's re-export under a new name, is a residual it doesn't catch.
+ * - The guard in scripts/smoke-agent-data-routes.sh (check S) counts every reference to a listed function in the TypeScript and JavaScript sources; it can't see raw file reads or names built at run time
+ *   (packages/mindstone-gateway/src and its subfolders). A reference not on its allowlist fails it, and so does a
+ *   call here without `store.paths`. Residuals: raw file reads; names built at run time; a function another module
+ *   re-exports under a new name.
  * - An AgentDataStore is built only by the sink: its brand is a symbol this module declares and never exports. The
  *   guard counts the casts that could forge one (`as AgentDataStore`, `as unknown as AgentDataStore`, and `as any` in a
- *   file that names the type): one, in the sink. Other forgeries (a type alias, an angle-bracket cast, an `any` value)
- *   are the same residual.
+ *   file that names the type): one, in the sink. Residual: a store forged through a type alias, an angle-bracket cast
+ *   or an untyped value.
  * - Each body answers with a status and a body; the mount sends it.
  */
 import { clearTodo, peekWorkingNote, todoSettings, type AgentPaths, type MindStoneConfig, type UserAgentRecord } from "@mindstone-agent/core";
