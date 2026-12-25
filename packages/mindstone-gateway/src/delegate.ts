@@ -3,13 +3,14 @@
  * configured agent, or to the same agent with a fresh context.
  *
  * Gateway-owned, not a Pi package. A child is one turn of that agent run through the gateway's own
- * route, so it gets that agent's persona and model, and exactly the audience, tool permission and
- * scope of the turn that asked: never more than its parent had. A child gets no `delegate` tool
+ * route, so it gets that agent's model and its own persona (#534; the asking turn's persona when it
+ * has none), and exactly the audience, tool permission and scope of the turn that asked, with skills
+ * and knowledge bases capped at the parent's: never more than its parent had. A child gets no `delegate` tool
  * (depth 1). A child's reply comes back to the asking agent framed as outside content, the way an MCP
  * result is. A child that fails comes back as a short line, never as a failed parent turn.
  */
 import { randomBytes } from "node:crypto";
-import { DELEGATE_SESSION_MARKER, seenOutsideText, type MindStoneConfig } from "@mindstone-agent/core";
+import { agentSetting, DELEGATE_SESSION_MARKER, seenOutsideText, type MindStoneConfig } from "@mindstone-agent/core";
 
 export const DELEGATE_TOOL_NAME = "delegate";
 /** Route metadata: a function that returns the tools the gateway adds to this turn, delegate and the memory tools (#120) (a function, so metadata written as JSON never carries it). */
@@ -39,7 +40,9 @@ export type DelegateToolDefinition = {
 /** What a child's run ended with. `reason` is safe to show to the turn's audience. */
 export type DelegateChildOutcome =
   | { ok: true; text: string; proposalsDropped: boolean }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; code?: undefined }
+  /** The agent was removed (#675): `reason` is the whole answer, written for the model. */
+  | { ok: false; code: "agent_removed"; reason: string };
 
 function boundedInt(value: unknown, fallback: number, min: number, max: number): number {
   return typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
@@ -59,7 +62,7 @@ export function delegationLimits(config: MindStoneConfig | undefined): Delegatio
  * agent (a Console turn runs as `default`, a connector turn as routing.defaultAgentId), so both read as
  * routing.defaultAgentId when it is set. Otherwise one agent would be offered an alias of itself.
  */
-function canonicalAgentId(config: MindStoneConfig | undefined, id: string): string {
+export function canonicalAgentId(config: MindStoneConfig | undefined, id: string): string {
   const configuredDefault = config?.routing?.defaultAgentId;
   return id === "default" && typeof configuredDefault === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(configuredDefault) ? configuredDefault : id;
 }
@@ -76,6 +79,15 @@ function configuredAgentIds(config: MindStoneConfig | undefined): string[] {
   return [...ids].sort();
 }
 
+/** The per-agent delegation switches (#534) of one agent's entry; a value that isn't an object is malformed. */
+function agentDelegation(config: MindStoneConfig | undefined, agentId: string): { malformed: boolean; askable?: unknown; mayAsk?: unknown; askSelf?: unknown } {
+  const value = agentSetting(config, agentId, "delegation");
+  if (value === undefined || value === null) return { malformed: false };
+  if (typeof value !== "object" || Array.isArray(value)) return { malformed: true };
+  const record = value as Record<string, unknown>;
+  return { malformed: false, askable: record.askable, mayAsk: record.mayAsk, askSelf: record.askSelf };
+}
+
 /**
  * The agents this turn may delegate to, or none. Off with `routing.pi.noExtensions`, outside the
  * `pi-session` route, and when `routing.delegation.enabled` is false.
@@ -84,6 +96,14 @@ function configuredAgentIds(config: MindStoneConfig | undefined): string[] {
  *   `routing.delegation.agents`, for a Console user's turn only those it may address (`mayAddress`,
  *   the gateway's own check for routing.nonOwnerAgents), for a tenant (App Engine) run any listed one.
  * - The agent the turn runs as (self-delegation, a fresh context) only when `agents` names it.
+ * Then each agent's own switches (`agents.<id>.delegation`, #534), for every audience:
+ * - `askable: false` takes the agent out of every other agent's list (a value that isn't true or
+ *   unset, or a `delegation` that isn't an object, does too: it fails closed);
+ * - the turn's agent's `mayAsk` ("all" or unset: no change; a list: only those; anything else: none);
+ * - its `askSelf`: unset keeps the listing rule above; true offers it without the listing; false never.
+ *   This is the one switch that offers what the install-wide list doesn't: the child is the same agent
+ *   with the same audience, so it gets nothing new.
+ * These narrow what the install allows and never widen it (askSelf aside).
  * With no agent to name, there is no tool.
  */
 export function delegateAgentsForTurn(
@@ -104,17 +124,40 @@ export function delegateAgentsForTurn(
     ? undefined
     : new Set((Array.isArray(rawAgents) && rawAgents.every((id) => typeof id === "string") ? rawAgents as string[] : ["default"]).map((id) => canonicalAgentId(config, id)));
   const configured = configuredAgentIds(config);
+  const own = agentDelegation(config, turnAgentId);
   turnAgentId = canonicalAgentId(config, turnAgentId);
   // The agent the turn runs as is offered only when `agents` names it: a fresh install with one agent
-  // has no delegate tool, so a turn with no tools stays one (#290's no-tools statement).
-  const self = listed?.has(turnAgentId) === true && /^[A-Za-z0-9_.-]{1,64}$/.test(turnAgentId) ? [turnAgentId] : [];
+  // has no delegate tool, so a turn with no tools stays one (#290's no-tools statement). Its own
+  // askSelf (#534) decides instead when set; a list that isn't one of names still fails closed.
+  const listedSelf = listed?.has(turnAgentId) === true;
+  const malformedList = rawAgents !== undefined && !(Array.isArray(rawAgents) && rawAgents.every((id) => typeof id === "string"));
+  const selfAllowed = own.malformed || (own.askSelf !== undefined && typeof own.askSelf !== "boolean")
+    ? false
+    : own.askSelf === true ? (malformedList ? listedSelf : true)
+    : own.askSelf === false ? false
+    : listedSelf;
+  const self = selfAllowed && /^[A-Za-z0-9_.-]{1,64}$/.test(turnAgentId) ? [turnAgentId] : [];
+  // This agent's mayAsk (#534): "all" or unset, no change; a list of names, only those; anything else, none.
+  const mayAsk: Set<string> | undefined = own.malformed
+    ? new Set()
+    : own.mayAsk === undefined || own.mayAsk === "all"
+    ? undefined
+    : Array.isArray(own.mayAsk) && own.mayAsk.every((id) => typeof id === "string")
+    ? new Set((own.mayAsk as string[]).map((id) => canonicalAgentId(config, id)))
+    : new Set();
+  // The other agent lets itself be asked (#534): askable true or unset, in a well-formed delegation.
+  const askable = (id: string): boolean => {
+    const theirs = agentDelegation(config, id);
+    return !theirs.malformed && (theirs.askable === undefined || theirs.askable === true);
+  };
+  const perAgent = (id: string): boolean => askable(id) && (!mayAsk || mayAsk.has(id));
   if (audience === "owner") {
-    const others = configured.filter((id) => id !== turnAgentId && (!listed || listed.has(id)));
+    const others = configured.filter((id) => id !== turnAgentId && (!listed || listed.has(id)) && perAgent(id));
     return [...self, ...others];
   }
   // Others for a non-owner turn: those listed, and for a Console user only those it may address. An App
   // Engine (tenant) run isn't limited by routing.nonOwnerAgents (its agent is the one in its URL).
-  const others = configured.filter((id) => id !== turnAgentId && listed?.has(id) === true && (audience === "tenant" || mayAddress(config, id, audience)));
+  const others = configured.filter((id) => id !== turnAgentId && listed?.has(id) === true && (audience === "tenant" || mayAddress(config, id, audience)) && perAgent(id));
   return [...self, ...others];
 }
 
@@ -325,6 +368,7 @@ export function createDelegateTool(input: {
           const why = timedOut ? `it took longer than ${Math.round(input.limits.timeoutMs / 1000)} s` : "the turn was stopped";
           return result(`${agent} did not answer: ${why}.`, { ok: false, agent, reason: timedOut ? "timeout" : "stopped" });
         }
+        if (!outcome.ok && outcome.code === "agent_removed") return result(outcome.reason, { ok: false, agent, reason: "agent_removed" });
         if (!outcome.ok) return result(`${agent} did not answer: ${outcome.reason}.`, { ok: false, agent, reason: "failed" });
         const notes = outcome.proposalsDropped
           ? [`(${agent}'s reply proposed actions for approval; they were not recorded. To do them, propose them yourself.)`]

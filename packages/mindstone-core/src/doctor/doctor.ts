@@ -1,20 +1,28 @@
-import { webToolsSettings } from "../tools/web-config.js";
+import { webSearchSecretName, webToolsSettings } from "../tools/web-config.js";
 import { kbSearchSettings } from "../tools/kb-search-config.js";
 import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
 import { gatewayCredentialFiles, nonConformingSecretNames } from "../security/secret-names.js";
+import { STORED_SECRET_OWNER_RULE, WEB_SEARCH_KEY_ADDRESS, caseVariantSecretNames, connectorSecretRefusal, describeSecretOwner, findCrossOwnerSecretCopies, readSecretRecords, shownInMessage, storedSecretAddressRefusal, readSecretOwnerRecords, secretOwnerFix, secretOwnerRecordsPath, storedSecretOwner, storedSecretUseRefusal, storedSecretValueIndex } from "../security/secret-owners.js";
+import { readMcpRegistry } from "../mcp/registry.js";
+import { resolveConnectorSecretPath } from "../channels/credentials.js";
 import { configIdIssues } from "../security/config-ids.js";
-import { existsSync, readFileSync } from "node:fs";
+import { readRemovedAgentsRecord, removedAgentsPath } from "../config/removed-agents.js";
+import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityKeyEntries, consoleIdentityKeyId, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentityPrivateKeyPlaces, consoleIdentityRawKey, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
-import { displayEmbeddingUrl, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
+import { displayEmbeddingUrl, hostSetOllamaEmbeddingAddress, openAiEmbeddingAddressElsewhere, OPENAI_BASE_URL_NOT_READ, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
-import { USER_AGENT_ID_PREFIX, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
+import { USER_AGENT_ID_PREFIX, agentIdCaseTwins, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
+import { unlistedUserAgentFolders } from "../paths/user-agent-index.js";
+import { agentFolderIn } from "../paths/agent-folder.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
-import { discoverMindStonePersonas, loadMindStonePersona, personasDirFromConfig } from "../persona/index.js";
-import { buildMindStoneSkillsPrompt, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig, skillsLoadOnDemand } from "../skills/index.js";
+import { SETUP_INCOMPLETE_FIX, isSetupIncomplete } from "../routing/setup-incomplete.js";
+import { discoverMindStonePersonas, loadMindStonePersona, personaFolderCaseMismatch, personaFolderNameForMessage, personasDirFromConfig } from "../persona/index.js";
+import { buildMindStoneSkillsPrompt, checkSkillFilesMirrorRoot, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig, skillsLoadOnDemand } from "../skills/index.js";
 import { discoverMindStoneKnowledgebases, knowledgebasesDirFromConfig } from "../knowledgebase/index.js";
 import { harnessVersion, verifyPack } from "../packs/lifecycle.js";
 import { installedPackDir, listInstalledPackIds, listStaleStaging, packPathsFromConfig, readPackLock, readReceipt, readTrustStore } from "../packs/store.js";
@@ -30,19 +38,29 @@ import {
   evaluateConnectorAccess,
   getConnectorVisibilityStatuses,
 } from "../channels/index.js";
-import { getIsolatedModelsStatus } from "../provider/local-models.js";
-import { PROVIDER_KEY_SOURCES_ENV, findRefusedKeySources, printableKeySourceText, providerKeySourcesAllowed } from "../provider/key-sources.js";
+import { getIsolatedModelsStatus, providerKeyFix, providerKeyRule } from "../provider/local-models.js";
+import { PROVIDER_KEY_SOURCES_ENV, findPinnedKeySourceRefusals, findRefusedKeySources, findStoredCredentialCopies, printableKeySourceText, providerKeySourcesAllowed } from "../provider/key-sources.js";
+import { ANTHROPIC_SIGN_IN_AS_KEY_WARNING, ANTHROPIC_SIGN_IN_ENV_UNUSED_WARNING, ANTHROPIC_SIGN_IN_ENV_WARNING, ANTHROPIC_SIGN_IN_WARNING, anthropicSignInStored, anthropicSignInTokenInEnv, anthropicSignInTokenInEnvIsUsed, anthropicSignInTokenStoredAsKey, anthropicStoredKeyUnresolved, anthropicStoredKeyUnresolvedWarning } from "../provider/subscription-sign-in.js";
 import { getMindStoneGatewayStatus } from "../status/gateway.js";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, enabledPiBuiltinTools, getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
 import { shellToolsView } from "../status/shell-tools.js";
 import { getMindStoneWebChatStatus } from "../status/webchat.js";
-import { loadMindStoneConfig, resolveConfigPath } from "../config/load.js";
+import { CONFIG_NOT_AN_OBJECT, loadMindStoneConfig, resolveConfigPath } from "../config/load.js";
 import { agentDescriptionProblem } from "../config/agent-description.js";
+import { agentDelegationIssues } from "../config/agent-entry.js";
 import type { MindStoneConfig } from "../config/types.js";
 import { classificationDoctorChecks } from "../classification/doctor.js";
 import { MCP_STACK_URLS_ENV, mcpStackUrlList, mcpStackUrlListRefusal } from "../mcp/address.js";
-import { resolveAgentModelId } from "../chat/run.js";
+import { isAgentModelAlias, resolveAgentModelId } from "../chat/run.js";
+import { modelAllowed, modelAllowlist } from "../config/model-allowlist.js";
 import type { MindStoneDoctorCheck, MindStoneDoctorReport, MindStoneDoctorSeverity } from "./types.js";
+import { agentFileProblems } from "../identity/agent-file.js";
+import { ENV_LOCAL_MAX_BYTES, envLocalExportStatus } from "./env-local.js";
+
+/** Line numbers as text: "3", "3 and 7", "3, 7 and 9". */
+function lineList(lines: number[]): string {
+  return lines.length < 2 ? lines.join("") : `${lines.slice(0, -1).join(", ")} and ${lines[lines.length - 1]}`;
+}
 
 /**
  * Connectors that deliver every turn as a channel or thread turn, never as
@@ -96,6 +114,8 @@ export type MindStoneDoctorOptions = {
    * read the gateway's credentials, so it flags gateway credential variables by name only.
    */
   holdsGatewayCredential?: (value: string) => boolean;
+  /** MCP servers whose stored token holds a gateway credential (the gateway's doctor checks them with its own guards). */
+  mcpStoredSecretRefusals?: string[];
 };
 
 export type StackAddressDoctorResult = { ok: boolean; address?: string; message?: string; off?: boolean };
@@ -225,6 +245,86 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   const checks: MindStoneDoctorCheck[] = [];
 
   check(checks, existsSync(paths.runtimeDir) ? "pass" : "fail", "runtime.dir", "Runtime directory exists", paths.runtimeDir);
+  // env.local as the two loaders read it (#641): the launchd service and the bare `mindstone` command load every
+  // assignment; scripts/env.sh exports only `export` lines and names already exported. LINE NUMBERS ONLY: nothing
+  // read from the file (no name, no value) is ever put in a check. The path and error codes are ours. No env.local:
+  // no line.
+  {
+    const envLocal = envLocalExportStatus(paths.runtimeDir);
+    if (envLocal.state === "read") {
+      const unexported = envLocal.unexportedLines;
+      if (unexported.length > 0) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal",
+          unexported.length === 1
+            ? `env.local line ${unexported[0]} looks like an assignment without export; add export at the start of that line`
+            : `lines ${lineList(unexported)} of env.local look like assignments without export; add export at the start of each`,
+          `${envLocal.path}: through scripts/env.sh (npm run mindstone, start-gateway.sh, the Docker entrypoint) a gateway gets such a variable only if its name is already exported, and never a hosted provider key unless MSA_ALLOW_HOST_PROVIDER_ENV=1 (docs/operations/ISOLATION.md)`,
+        );
+      } else if (envLocal.uncheckedFrom === undefined && envLocal.unclosedQuoteLine === undefined) {
+        check(checks, "pass", "runtime.envLocal", `Every assignment in env.local starts with "export"`, envLocal.path);
+      }
+      if (envLocal.uncheckedFrom !== undefined) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.unchecked",
+          envLocal.uncheckedReason === "declare"
+            ? `env.local line ${envLocal.uncheckedFrom} uses declare, typeset or local, which the launchd service and the bare mindstone command skip; write it as export NAME=value. Lines before it may also need export, and lines after it are not checked.`
+            : `env.local line ${envLocal.uncheckedFrom} onward not checked: the doctor doesn't read the shell syntax there. Lines before it may also need export; check every assignment in the file by hand.`,
+          envLocal.path,
+        );
+      }
+      if (envLocal.unclosedQuoteLine !== undefined) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.unclosed",
+          `env.local line ${envLocal.unclosedQuoteLine} opens a quote that is never closed; bash stops there, so every scripts/env.sh start fails`,
+          `Fix: close the quote in ${envLocal.path}`,
+        );
+      }
+      const multiline = envLocal.multilineLines;
+      if (multiline.length > 0) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.multiline",
+          multiline.length === 1
+            ? `env.local line ${multiline[0]} starts a value that spans lines; the launchd service and the bare mindstone command read only its first line`
+            : `lines ${lineList(multiline)} of env.local start values that span lines; the launchd service and the bare mindstone command read only their first line`,
+          `Fix: put each value on one line in ${envLocal.path}`,
+        );
+      }
+      if (envLocal.crLines > 0) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.crlf",
+          envLocal.crLines === 1
+            ? "1 line of env.local ends in a carriage return (Windows line endings); under scripts/env.sh a value at the end of that line ends in a CR"
+            : `${envLocal.crLines} lines of env.local end in a carriage return (Windows line endings); under scripts/env.sh a value at the end of such a line ends in a CR`,
+          `Fix: save it with Unix (LF) line endings: ${envLocal.path}`,
+        );
+      }
+      const spaces = envLocal.badSpaceLines;
+      if (spaces.length > 0) {
+        check(
+          checks,
+          "warn",
+          "runtime.envLocal.spaces",
+          `${spaces.length === 1 ? `env.local line ${spaces[0]} has` : `lines ${lineList(spaces)} of env.local have`} a character bash doesn't treat as a space; every scripts/env.sh start fails`,
+          `Fix: replace it with a plain space or remove it (a byte order mark, a no-break space, a form feed, a carriage return) in ${envLocal.path}`,
+        );
+      }
+    } else if (envLocal.state === "unreadable") {
+      check(checks, "warn", "runtime.envLocal", "env.local can't be read as a file", `${envLocal.path}: ${envLocal.code}. Fix: make it a regular file the gateway's user can read, or remove it`);
+    } else if (envLocal.state === "tooLarge") {
+      check(checks, "warn", "runtime.envLocal", `env.local is over ${ENV_LOCAL_MAX_BYTES / 1024 / 1024} MiB, so the doctor doesn't read it`, `${envLocal.path}: ${envLocal.bytes} bytes`);
+    }
+  }
   check(checks, existsSync(paths.piAgentDir) ? "pass" : "fail", "pi.agentDir", "Isolated Pi agent directory exists", paths.piAgentDir);
   check(checks, existsSync(paths.piSessionDir) ? "pass" : "fail", "pi.sessionDir", "Isolated Pi session directory exists", paths.piSessionDir);
   check(checks, existsSync(paths.dataDir) ? "pass" : "fail", "mindstone.dataDir", "MindStone data directory exists", paths.dataDir);
@@ -246,7 +346,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
 
   check(checks, "pass", "config.exists", "Config file exists", loadedConfig.path);
   if (loadedConfig.error) {
-    check(checks, "fail", "config.parse", "Config parses as JSON", loadedConfig.error);
+    check(checks, "fail", "config.parse", loadedConfig.error === CONFIG_NOT_AN_OBJECT ? "Config is a JSON object" : "Config parses as JSON", loadedConfig.error);
     const summary = summarize(checks);
     return { ok: summary.fail === 0, checks, summary };
   }
@@ -258,8 +358,51 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     const idIssues = configIdIssues(config);
     check(checks, idIssues.length ? "fail" : "pass", "config.ids", idIssues.length ? "An id setting isn't one folder name; fix it in the config file on the gateway host" : "Agent, persona and workflow ids are folder names", idIssues.length ? idIssues.join("; ") : undefined);
   }
+  // Signed forwarded identity (#394): enforced with no usable Console key refuses every request that names a user.
+  // On a stack, the installer writes MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS to gateway.env, empty when the Console it
+  // built doesn't sign (an older Console): then the fix is to update the Console.
+  const stackConsoleOlder = env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS === "";
+  if (consoleIdentityLockedOut(config)) {
+    check(checks, "fail", "identity.consoleKey", consoleIdentitySet(config)
+      ? "gateway.consoleIdentity is set but holds no usable ed25519 public key (publicKeys: one or two ed25519:<base64> strings), so every Console request that names a user is refused. Fix it on the gateway host"
+      : stackConsoleOlder
+        ? "Users' agents are on (multiUser.enabled), but the Console in this stack is older than signed identity, so no Console key is configured and every Console request that names a user is refused. Update the Console (run the installer with a Console release that signs), or turn multiUser.enabled off"
+        : "Users' agents are on (multiUser.enabled), but no Console public key is configured (gateway.consoleIdentity.publicKeys), so every Console request that names a user is refused. Update the Console to a release that signs and configure its key on the gateway host, or turn multiUser.enabled off");
+  } else if (consoleIdentityEnforced(config)) {
+    const keyIds = [...new Set(consoleIdentityKeyEntries(config).map(consoleIdentityRawKey).filter((raw): raw is Buffer => raw !== undefined).map(consoleIdentityKeyId))];
+    check(checks, "pass", "identity.consoleKey", `Signed identity is enforced with ${keyIds.length} Console key${keyIds.length === 1 ? "" : "s"}`, `key id${keyIds.length === 1 ? "" : "s"}: ${keyIds.join(", ")}`);
+  } else {
+    // No warning (no key and Users' agents off): forwarded identity is trusted as before signed identity.
+    check(checks, "pass", "identity.consoleKey", stackConsoleOlder
+      ? "Signed identity isn't enforced: the Console in this stack is older than signed identity. Update the Console (run the installer with a Console release that signs) and the installer sets up its key"
+      : "Signed identity isn't enforced: no Console key is configured and Users' agents are off, so the identity the Console forwards is trusted as before");
+  }
+  // Every stored key entry must be a public key; never the Console's private key (#394). Named by place, never value.
+  {
+    const entryIssues = consoleIdentitySet(config) ? consoleIdentityConfigIssues(config) : [];
+    if (entryIssues.length) check(checks, "fail", "identity.consoleKey.entries", "gateway.consoleIdentity holds something that isn't an ed25519 public key (never put the Console's private key here). Fix it on the gateway host", entryIssues.join("; "));
+    const privatePlaces = consoleIdentityPrivateKeyPlaces(config);
+    if (privatePlaces.length) check(checks, "fail", "identity.consoleKey.private", "A private key is stored under gateway.consoleIdentity; the gateway never needs one. Remove it on the gateway host", privatePlaces.join("; "));
+    const misnamed = consoleIdentityMisnamedBlocks(config);
+    if (misnamed.length) check(checks, "warn", "identity.consoleKey.name", "A setting named like the Console's key isn't read: only gateway.consoleIdentity is", misnamed.join(", "));
+  }
+  // Admin surfaces must not serve Users' chats (#394): a stored default session that names one is ignored where
+  // signed identity is enforced, and said here.
+  {
+    const storedDefault: unknown = config?.session?.defaultSessionKey;
+    if (consoleIdentityEnforced(config) && namesUserConsoleSession(typeof storedDefault === "string" ? storedDefault.trim() : storedDefault)) {
+      check(checks, "fail", "session.defaultSessionKey", "session.defaultSessionKey names a User's Console conversation, so it is ignored and turns without a session use the agent's main session. Set it to the agent's main session on the gateway host");
+    }
+  }
   // Users' agents (#391): the prefix kept for their ids, the agent index and the migration marker.
   {
+    // The record of removed agents (#675): one that can't be read means removed agents answer as unknown ones. The
+    // path only, never what the file holds.
+    const removedRecord = readRemovedAgentsRecord(paths.dataDir);
+    if (!removedRecord.ok) check(checks, "warn", "agents.removedRecord", "The record of removed agents can't be read, so a chat that still names a removed agent is answered as for an unknown agent. Fix: remove the file or restore it from a backup", removedAgentsPath(paths.dataDir));
+    // Agent ids that differ only in letter case (#674): on a disk that ignores case they share one folder.
+    const twins = agentIdCaseTwins(config);
+    if (twins.length > 0) check(checks, "warn", "config.agentIds.caseTwins", `Agent ids that differ only in letter case share one folder on a disk that ignores case: ${twins.map(([a, b]) => `"${a}" and "${b}"`).join("; ")}. The Agents page won't rename or remove either; rename one on the gateway host`);
     const reserved = reservedConfigAgentIdCount(config);
     const on = multiUserEnabled(config);
     if (reserved > 0 && !on) check(checks, "warn", "config.agentIds.reserved", `${reserved} agent id(s) in the config (keys of agents, or routing.defaultAgentId) start with "${USER_AGENT_ID_PREFIX}" in some case, which is kept for Users' agents: they still work as configured agents, but rename them on the gateway host before turning multiUser on`);
@@ -279,9 +422,31 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         index.problems.length ? index.problems.map((problem) => `${problem.place}: ${problem.reason}`).join("; ") : undefined,
       );
     }
-    // Who a request is for is read from headers the Console forwards, and they aren't signed yet (#394): any holder of
-    // the service token can name any user. Users' agents must not be released before that is fixed.
-    if (on) check(checks, "warn", "multiUser.identityUnsigned", "Users' agents are on, but the user a request is for isn't signed yet: any holder of the service token can act as any user. Keep this install private until signed identity ships (#394)");
+    // A User agent's folder that the index doesn't list (#391): left by a removal that couldn't finish, or by a turn that
+    // resolved its store just before its agent was removed. Its data stays on disk until the Admin removes it.
+    if (index) {
+      const unlisted = unlistedUserAgentFolders(paths.dataDir, new Set(index.agents.map((agent) => agent.id)));
+      if (unlisted.length) check(checks, "warn", "multiUser.unlistedFolders", `${unlisted.length} folder(s) under the agents folder have a User agent's id but no agent in the index (left by a removal); remove them on the gateway host once nothing needs them`, unlisted.join(", "));
+      // A User agent (listed, or one whose removal hasn't finished) whose name the agents folder holds only in another
+      // case or spelling (agentFolder's "case_twin"): its store is refused and its removal can't finish until that
+      // entry is moved, and nothing else says so.
+      const agentsDir = join(paths.dataDir, "agents");
+      let names: string[] | undefined;
+      try { names = readdirSync(agentsDir); } catch { names = undefined; }
+      const twins = names === undefined ? [] : [...new Set([...index.agents.map((agent) => agent.id), ...index.removing.map((entry) => entry.id)])].filter((id) => { const f = agentFolderIn(agentsDir, names!, id); return !f.ok && f.reason === "case_twin"; }).sort();
+      if (twins.length) check(checks, "warn", "multiUser.caseTwins", `${twins.length} User agent(s) have an entry of the same name in another case or spelling in the agents folder, so they can't be used or removed; move that entry on the gateway host`, twins.join(", "));
+    }
+    // A smoke test's pause for User agent turns (gateway store-work.ts) must never be set on a real install.
+    if (env.MINDSTONE_TEST_TURN_PAUSE_FILE) check(checks, "fail", "multiUser.testTurnPause", "MINDSTONE_TEST_TURN_PAUSE_FILE is set in the environment this doctor runs in: a test setting that pauses Users' agents' turns; unset it on the gateway host (the gateway says so in its log at start when it is set in its own environment)");
+    // Who a request is for (#394): with Users' agents on, signed identity is enforced, and the user a request names is
+    // the one the Console signed. That holds only with a usable Console public key; without one it can't be verified.
+    if (on) {
+      if (consoleIdentityEnforced(config) && !consoleIdentityLockedOut(config)) {
+        check(checks, "pass", "multiUser.identity", "Users' agents are on, and the user a request names is verified: a Console request that names a user needs a valid signature");
+      } else {
+        check(checks, "fail", "multiUser.identity", "Users' agents are on, but the user a request names can't be verified: there is no usable Console public key (gateway.consoleIdentity.publicKeys). Update the Console to a release that signs and configure its key on the gateway host (the stack installer does both), or turn multiUser.enabled off");
+      }
+    }
     const marker = readMultiUserMigrationMarker(paths.dataDir);
     if (marker.state === "bad") check(checks, "fail", "multiUser.migration", "The multi-user migration marker can't be read", `${multiUserMigrationMarkerPath(paths.dataDir)}: ${marker.reason}`);
     else if (!on) check(checks, "pass", "multiUser.migration", "Users' agents are off; no migration is needed");
@@ -314,6 +479,13 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     if (identity.error) {
       check(checks, "warn", `agent.${identity.agentId}.load`, `Identity loads for ${identity.agentId}`, identity.error);
     }
+  }
+  // Each agent's configured files as the one resolver judges them (#674, agentFileProblems): one refused (a folder in
+  // agents/ spelled another way) is not used; one outside the agent's folder still loads, but no new agent gets it.
+  {
+    const byAgent = new Map<string, string[]>();
+    for (const problem of agentFileProblems(config, loadedConfig.path)) byAgent.set(problem.agentId, [...(byAgent.get(problem.agentId) ?? []), problem.text]);
+    for (const [agentId, texts] of byAgent) check(checks, "warn", `agent.${agentId}.files`, `Identity and user file paths for ${agentId}`, texts.join("; "));
   }
 
   const sessionMode = config?.session?.mode ?? "single";
@@ -552,6 +724,25 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   } else {
     check(checks, "info", "memory.embedding", "Embedding provider is unset", "fine until autoRecall is enabled");
   }
+  // Memory's ollama: embedder reads its key only from EMBEDDER_API_KEY; OLLAMA_API_KEY is Ollama Cloud's.
+  {
+    const address = hostSetOllamaEmbeddingAddress(config, env);
+    if (address && env.OLLAMA_API_KEY?.trim() && !env.EMBEDDER_API_KEY?.trim()) {
+      check(checks, "warn", "memory.embedding.ollamaApiKey", "Memory's Ollama embedder doesn't use OLLAMA_API_KEY",
+        `OLLAMA_API_KEY is set, and memory embeds with Ollama at ${displayEmbeddingUrl(address)}, an address set on the gateway's host. Memory's embedder reads its key only from EMBEDDER_API_KEY: set that if this Ollama needs a key. OLLAMA_API_KEY is one of Ollama Cloud's key variables; for Ollama Cloud, MINDSTONE_OLLAMA_CLOUD_API_KEY is the one to use.`);
+    }
+  }
+  // Memory's openai: embedder reads OPENAI_API_KEY only for OpenAI's own address, and its address only from
+  // EMBEDDER_BASE_URL. Names variables only; an address is shown masked.
+  {
+    const openai = openAiEmbeddingAddressElsewhere(config, env);
+    if (openai?.refused) {
+      check(checks, "warn", "memory.embedding.openaiApiKey", "Memory's OpenAI embedder doesn't read OPENAI_BASE_URL", OPENAI_BASE_URL_NOT_READ);
+    } else if (openai && env.OPENAI_API_KEY?.trim() && !env.EMBEDDER_API_KEY?.trim()) {
+      check(checks, "warn", "memory.embedding.openaiApiKey", "Memory's OpenAI embedder doesn't send OPENAI_API_KEY to this address",
+        `memory's OpenAI embedder embeds at ${displayEmbeddingUrl(openai.baseUrl)} and OPENAI_API_KEY is set. At an address other than OpenAI's own, the embedder reads its key only from EMBEDDER_API_KEY, which has no value: set EMBEDDER_API_KEY if this endpoint needs a key. OPENAI_API_KEY is sent only to OpenAI's own address.`);
+    }
+  }
 
   // Learning from conversations and the working note (#317 phase 2): on or off, the decision model, whether it
   // is refused or answers on /v1/systemone, and its calibration state ("not calibrated" until one exists).
@@ -632,9 +823,12 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
 
   const routingMode = config?.routing?.mode ?? "placeholder";
   if (!(["placeholder", "mock", "pi", "pi-session"] as string[]).includes(routingMode)) {
-    check(checks, "fail", "routing.mode", "Routing mode is valid", routingMode);
+    check(checks, "fail", "routing.mode", "Routing mode is valid", `${routingMode} is not a routing mode, so no model answers chats and every chat is told setup isn't finished. Fix: ${SETUP_INCOMPLETE_FIX}`);
+  } else if (isSetupIncomplete(config)) {
+    // No model or routing set up (#561): every chat is answered that setup isn't finished, so this is a failure.
+    check(checks, "fail", "routing.mode", "No model configured", `routing.mode is ${routingMode}, so no model answers chats and every chat is told setup isn't finished. Fix: ${SETUP_INCOMPLETE_FIX}`);
   } else {
-    check(checks, routingMode === "placeholder" ? "warn" : "pass", "routing.mode", "Routing mode is configured", routingMode);
+    check(checks, "pass", "routing.mode", "Routing mode is configured", routingMode);
   }
   if ((routingMode === "pi" || routingMode === "pi-session") && !config?.routing?.defaultModel) {
     check(checks, "warn", "routing.model", "Pi routing default model is configured", "routing.defaultModel is unset");
@@ -651,6 +845,45 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     const unknown = nonOwnerAgents.filter((id) => !Object.prototype.hasOwnProperty.call(config?.agents ?? {}, id));
     const named = [...new Set(["default", ...nonOwnerAgents.filter((id) => !unknown.includes(id))])].join(", ");
     check(checks, unknown.length > 0 ? "warn" : "pass", "routing.nonOwnerAgents", "Regular users can address only the agents an admin listed", unknown.length > 0 ? `${named}; not configured as agents: ${unknown.join(", ")}` : named);
+    // The Agents page writes this list the first time an agent is made "Admins only" (#534), so an agent added by hand
+    // after that is hidden from regular users until it is listed: name each one, so the Admin can tell.
+    const adminsOnly = Object.keys(config?.agents ?? {}).filter((id) => id !== "default" && !nonOwnerAgents.includes(id));
+    if (adminsOnly.length > 0) {
+      check(checks, "info", "routing.nonOwnerAgents.adminsOnly", "Agents only admins can address", `${adminsOnly.join(", ")}; add an id to routing.nonOwnerAgents (Everyone on the Agents page) to open it to regular users`);
+    }
+  }
+
+  // The models agents may use (#538). Nothing is enforced at turn time: an agent on a model outside the list
+  // keeps working. No line at all while the list is unset, so an install without one reads as before.
+  {
+    const allowlist = modelAllowlist(config);
+    if (allowlist.kind === "invalid") {
+      check(checks, "warn", "routing.availableModels", "routing.availableModels is ignored", `${allowlist.problem}; until it is fixed every model counts as allowed`);
+    } else if (allowlist.kind === "list") {
+      const defaultAgentId = config?.routing?.defaultAgentId ?? "default";
+      const outside: string[] = [];
+      const unchecked: string[] = [];
+      // Only the Pi routes run the models the list names (the mock and placeholder routes have their own).
+      const modelRoute = routingMode === "pi" || routingMode === "pi-session";
+      for (const id of modelRoute ? [...new Set([defaultAgentId, ...Object.keys(config?.agents ?? {})])] : []) {
+        const model = resolveAgentModelId({ config, agentId: id });
+        // An alias here means neither the agent nor the install names a model, so the turn runs on Pi's own
+        // default (its settings, or the first available model), which this check can't see.
+        if (isAgentModelAlias(model, config)) unchecked.push(id);
+        else if (!modelAllowed(allowlist, model)) outside.push(`${id} (${model}${model.includes("/") ? "" : ", no provider named"})`);
+      }
+      const notes = [
+        ...(outside.length > 0 ? [`${outside.join(", ")}. They keep working; choose a model from the list for each, or add the model to the list`] : []),
+        ...(unchecked.length > 0 ? [`no model is set for ${unchecked.map((id) => `agent ${id}`).join(", ")} (no defaultModel of its own, and routing.defaultModel is unset or an agent alias), so ${unchecked.length === 1 ? "it runs" : "they run"} on Pi's own default model, which the list can't check; set routing.defaultModel to a model in the list, or give ${unchecked.length === 1 ? "the agent" : "each agent"} its own`] : []),
+      ];
+      if (!modelRoute) {
+        check(checks, "info", "routing.availableModels", "Agents' models aren't checked on this route", `routing.mode is ${routingMode}; the list is checked on the pi and pi-session routes`);
+      } else if (notes.length > 0) {
+        check(checks, "warn", "routing.availableModels", "Some agents may use a model outside routing.availableModels", notes.join(". "));
+      } else {
+        check(checks, "pass", "routing.availableModels", "Every agent uses a model in routing.availableModels", `${allowlist.ids.size} model${allowlist.ids.size === 1 ? "" : "s"} allowed`);
+      }
+    }
   }
 
   const piSessionSafety = getPiSessionSafetyStatus({
@@ -689,6 +922,28 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       "Pi-session compaction reserve floor is at least 20k tokens",
       String(piSessionSafety.compaction.reserveTokensFloor),
     );
+    // routing.pi.compaction.enabled: false (#507): no summary as a conversation nears the limit. What is left is the
+    // sliding window and one overflow retry; in auto_compact mode, the retry alone.
+    check(
+      checks,
+      piSessionSafety.compaction.thresholdCompactionOff ? "warn" : "pass",
+      "piSession.thresholdCompaction",
+      "Pi-session threshold compaction is on",
+      piSessionSafety.compaction.thresholdCompactionOff
+        ? piSessionSafety.compaction.contextMode === "auto_compact"
+          ? "off (routing.pi.compaction.enabled: false) with no sliding window (auto_compact): every long conversation reaches the model's limit and relies on one overflow retry; a request still too long after it is not recovered (#522)"
+          : "off (routing.pi.compaction.enabled: false): long conversations rely on the sliding window and one overflow retry"
+        : "on",
+    );
+    if (piSessionSafety.compaction.thresholdCompactionIgnored) {
+      check(
+        checks,
+        "info",
+        "piSession.thresholdCompactionIgnored",
+        "routing.pi.compaction.enabled: false has no effect with routing.pi.noExtensions",
+        "threshold compaction stays on: the extension that turns it off doesn't load without MindStone's extensions",
+      );
+    }
     check(
       checks,
       piSessionSafety.compaction.safeguardFallback ? "pass" : "info",
@@ -859,10 +1114,32 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     );
   }
 
+  // A Claude subscription sign-in stored before #497: it keeps working until replaced, but is no longer offered.
+  {
+    const configuredDir = typeof config?.routing?.pi?.agentDir === "string" && config.routing.pi.agentDir.trim() ? resolvePath(paths.root, config.routing.pi.agentDir) : undefined;
+    const signInDir = configuredDir ?? paths.piAgentDir;
+    if (anthropicSignInStored(signInDir)) {
+      check(checks, "warn", "provider.anthropicSignIn", "Claude subscription sign-in is no longer offered", ANTHROPIC_SIGN_IN_WARNING);
+    }
+    if (anthropicSignInTokenStoredAsKey(signInDir, env)) {
+      check(checks, "warn", "provider.anthropicSignInAsKey", "An Anthropic sign-in token is stored as an API key", ANTHROPIC_SIGN_IN_AS_KEY_WARNING);
+    }
+    // A stored Anthropic API key that resolves to nothing here: Pi then reads the environment instead (variable names only).
+    const unresolvedKey = anthropicStoredKeyUnresolved(signInDir, env);
+    if (unresolvedKey) {
+      check(checks, "warn", "provider.anthropicKeyUnresolved", "The stored Anthropic API key resolves to nothing", anthropicStoredKeyUnresolvedWarning(unresolvedKey.unsetNames));
+    }
+    // ANTHROPIC_OAUTH_TOKEN, which Pi also reads: whether it is set, never its value.
+    if (anthropicSignInTokenInEnv(env)) {
+      check(checks, "warn", "provider.anthropicSignInEnv", "A Claude subscription sign-in token is set in the environment", anthropicSignInTokenInEnvIsUsed(signInDir, env) ? ANTHROPIC_SIGN_IN_ENV_WARNING : ANTHROPIC_SIGN_IN_ENV_UNUSED_WARNING);
+    }
+  }
+
   // Provider key sources (GHSA-95v5-rhf2-g45c): the gateway's Pi agent directory, and the isolated one when routing.pi.agentDir names another.
   // A relative routing.pi.agentDir is the gateway's: it runs from the project root.
   const keySourceDirs = [paths.piAgentDir, ...(typeof config?.routing?.pi?.agentDir === "string" && config.routing.pi.agentDir.trim() ? [resolvePath(paths.root, config.routing.pi.agentDir)] : [])];
   const refusedKeySources = findRefusedKeySources(keySourceDirs, config, { env, ...(options.holdsGatewayCredential ? { holdsGatewayCredential: options.holdsGatewayCredential } : {}) });
+  const pinnedKeySources = findPinnedKeySourceRefusals(keySourceDirs);
   if (providerKeySourcesAllowed()) {
     check(
       checks,
@@ -871,7 +1148,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       `Provider key sources the gateway would otherwise refuse are allowed (${PROVIDER_KEY_SOURCES_ENV}=1)`,
       `set on the gateway host; they are not refused${refusedKeySources.length ? ` (${refusedKeySources.length} in use)` : ""}`,
     );
-  } else if (refusedKeySources.length === 0) {
+  } else if (refusedKeySources.length === 0 && pinnedKeySources.length === 0) {
     check(checks, "pass", "provider.keySources", "No provider key or header value is refused as a key source");
   } else {
     const usedIds = new Set<string>();
@@ -891,6 +1168,160 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         `${source.file} in ${printableKeySourceText(source.dir)}; the gateway doesn't use the provider until that value is changed on the gateway host, or the host operator sets ${PROVIDER_KEY_SOURCES_ENV}=1`,
       );
     }
+  }
+
+  // A pinned provider's (a local provider's, Ollama Cloud's) key or header value from anywhere but a stored key or its own variable: not used, with or without the flag.
+  {
+    const usedIds = new Set<string>();
+    for (const source of pinnedKeySources) {
+      const shownId = printableKeySourceText(source.providerId);
+      let id = `provider.pinnedKeySource.${shownId}`;
+      for (let count = 2; usedIds.has(id); count += 1) id = `provider.pinnedKeySource.${shownId} (${count})`;
+      usedIds.add(id);
+      const from = source.source.kind === "bang" ? "runs a command" : `reads ${printableKeySourceText(source.source.name)}`;
+      check(
+        checks,
+        "fail",
+        id,
+        `Provider ${shownId}: its ${printableKeySourceText(source.field)} ${from}; not used`,
+        `${source.file} in ${printableKeySourceText(source.dir)}; ${providerKeyRule(source.providerId)}. Fix: ${providerKeyFix(source.providerId)}`,
+      );
+    }
+  }
+
+  // Stored literal keys holding the gateway's own credential: saved before such values were refused, and still sent.
+  if (options.holdsGatewayCredential) {
+    const usedIds = new Set<string>();
+    for (const copy of findStoredCredentialCopies(keySourceDirs, options.holdsGatewayCredential)) {
+      const shownId = printableKeySourceText(copy.providerId);
+      let id = `provider.storedKey.${shownId}`;
+      for (let count = 2; usedIds.has(id); count += 1) id = `provider.storedKey.${shownId} (${count})`;
+      usedIds.add(id);
+      check(
+        checks,
+        "warn",
+        id,
+        `Provider ${shownId}: its ${printableKeySourceText(copy.field)} holds the gateway's own credential`,
+        `${copy.file} in ${printableKeySourceText(copy.dir)}; it was stored before such values were refused and is still sent: store a different key on the gateway host`,
+      );
+    }
+  }
+  // The stored secret ownership rule: a provider value that is a copy of a stored secret the provider doesn't own
+  // (named, never the value), an MCP server or the web search tool naming another owner's secret, and anything that
+  // couldn't be checked, said so: an unreadable store or file is never reported as clean.
+  {
+    const skip = gatewayCredentialFiles(config, configPath);
+    const found = findCrossOwnerSecretCopies(keySourceDirs, paths.dataDir, { skip });
+    const records = readSecretOwnerRecords(paths.dataDir);
+    const couldNot = [
+      ...found.readProblems,
+      ...(found.unchecked.length ? [`${found.unchecked.length} provider value${found.unchecked.length === 1 ? "" : "s"} not checked and not used (${[...new Set(found.unchecked.map((entry) => entry.error))].join("; ")})`] : []),
+      ...found.unreadableFiles.map((file) => `${file} can't be read`),
+      ...(records.error ? [`${records.error} (${secretOwnerRecordsPath(paths.dataDir)}), so every request carrying a stored value is refused until they can`] : []),
+    ];
+    // Each stored secret that can't be read, by name with its owner: only the settings that use it are held back.
+    {
+      const index = storedSecretValueIndex(paths.dataDir, skip);
+      const owners = records.error ? undefined : records.records;
+      for (const name of index.unreadable) {
+        const owner = owners ? storedSecretOwner(paths.dataDir, name, owners) : undefined;
+        check(
+          checks,
+          "fail",
+          `secrets.unreadable.${printableKeySourceText(name)}`,
+          `The stored secret ${shownInMessage(name, 64)} can't be read; ${owner ? `${describeSecretOwner(owner)}'s settings that use it aren't used` : "nothing that uses it is used"}`,
+          `${join(paths.dataDir, "secrets", name)}; its owner's settings are held back as a whole, since the gateway can't tell which of the owner's values is this secret's, and a copy of it in another owner's settings isn't recognized until it can be read; a value of it read before stays matched by the outbound guard until the gateway restarts. Fix: make the file readable by the gateway (or remove it), then run the doctor again`,
+        );
+      }
+      if (index.folderUnreadable) {
+        check(
+          checks,
+          "fail",
+          "secrets.folder",
+          `The stored secrets folder ${join(paths.dataDir, "secrets")} can't be listed`,
+          "only the stored values read before are matched by the outbound guard, until the gateway restarts; settings that read a stored secret from it fail to read it. Fix: make the folder readable by the gateway, then run the doctor again",
+        );
+      }
+    }
+    const usedIds = new Set<string>();
+    const lineId = (base: string) => {
+      let id = base;
+      for (let count = 2; usedIds.has(id); count += 1) id = `${base} (${count})`;
+      usedIds.add(id);
+      return id;
+    };
+    for (const entry of found.entries) {
+      const shownId = printableKeySourceText(entry.providerId);
+      const user = { kind: "provider" as const, id: entry.providerId };
+      const whose = entry.copy.owner ? `belongs to ${describeSecretOwner(entry.copy.owner)}` : "has no owner";
+      const mismatch = entry.copy.addressMismatch;
+      check(
+        checks,
+        "fail",
+        lineId(`provider.secretOwner.${shownId}`),
+        mismatch
+          ? `Provider ${shownId}: its ${printableKeySourceText(entry.field)} holds the stored secret ${shownInMessage(entry.copy.name, 64)}, which ${mismatch.boundTo ? `was entered for ${shownInMessage(mismatch.boundTo)}` : "isn't bound to an address yet"}; not sent to ${shownInMessage(mismatch.sentTo)}`
+          : `Provider ${shownId}: its ${printableKeySourceText(entry.field)} holds a copy of the stored secret ${shownInMessage(entry.copy.name, 64)}, which ${whose}; not used`,
+        `${entry.file} in ${printableKeySourceText(entry.dir)}; ${STORED_SECRET_OWNER_RULE}. Fix: ${secretOwnerFix(user)}`,
+      );
+    }
+    let mcpServers: Array<{ id: string; url: string; secret?: string }> = [];
+    try {
+      mcpServers = readMcpRegistry(paths).servers;
+    } catch {
+      couldNot.push("the MCP server list can't be read");
+    }
+    for (const server of mcpServers) {
+      if (typeof server.secret !== "string" || !server.secret) continue;
+      const user = { kind: "mcp" as const, id: server.id };
+      const refusal = storedSecretUseRefusal(paths.dataDir, server.secret, user) ?? storedSecretAddressRefusal(paths.dataDir, server.secret, user, server.url, { requireBound: true });
+      if (refusal) check(checks, "fail", lineId(`mcp.secretOwner.${printableKeySourceText(server.id)}`), `MCP server ${shownInMessage(server.id, 64)}: its token, the stored secret ${shownInMessage(server.secret, 64)}, isn't sent`, printableKeySourceText(refusal));
+    }
+    const webSecret = webSearchSecretName((config?.tools as { web?: { search?: { tokenFile?: string } } } | undefined)?.web?.search?.tokenFile);
+    if (webSecret) {
+      const refusal = storedSecretUseRefusal(paths.dataDir, webSecret, { kind: "web-search" }) ?? storedSecretAddressRefusal(paths.dataDir, webSecret, { kind: "web-search" }, WEB_SEARCH_KEY_ADDRESS, { requireBound: true });
+      if (refusal) check(checks, "fail", lineId("tools.webSearch.secretOwner"), `The web search key, the stored secret ${shownInMessage(webSecret, 64)}, isn't sent`, printableKeySourceText(refusal));
+    }
+    // Each connector's credential files: a stored secret is read only by the connector that owns it, and Synapse's
+    // (the one connector address not pinned) only at the address it was entered for.
+    for (const [connectorId, section] of Object.entries((config?.channels ?? {}) as Record<string, unknown>)) {
+      if (!section || typeof section !== "object" || Array.isArray(section)) continue;
+      const settings = section as Record<string, unknown>;
+      const baseUrl = connectorId === "synapse" && typeof settings.baseUrl === "string" && settings.baseUrl.trim() ? settings.baseUrl.trim() : undefined;
+      for (const [setting, value] of Object.entries(settings)) {
+        if (!/File$/.test(setting) || typeof value !== "string" || !value.trim()) continue;
+        const refusal = connectorSecretRefusal(paths.dataDir, connectorId, setting, resolveConnectorSecretPath(value, paths), baseUrl ? { address: baseUrl } : {});
+        if (refusal) check(checks, "fail", lineId(`connector.secretOwner.${printableKeySourceText(connectorId)}.${printableKeySourceText(setting)}`), `Connector ${shownInMessage(connectorId, 64)}: its ${shownInMessage(setting, 64)} isn't read`, printableKeySourceText(refusal));
+      }
+    }
+    // Secrets the upgrade step gave to the connector whose settings named them, when they had no owner: named, so each can be checked.
+    for (const [name, record] of readSecretRecords(paths.dataDir).records) {
+      if (!record.adopted || record.owner?.kind !== "connector") continue;
+      check(checks, "warn", `secrets.adoptedAtUpgrade.${shownInMessage(name, 64)}`, `The stored secret ${shownInMessage(name, 64)}, which had no owner, was given to connector ${shownInMessage(record.owner.id, 64)} when the stored secret ownership rule arrived, because its settings named it`, "only that connector reads it; if it isn't that connector's token, store the right one in the connector's own setting");
+    }
+    // Secrets the upgrade step bound to the address they were sent to when the rule arrived: named, so each can be checked.
+    for (const [name, record] of readSecretRecords(paths.dataDir).records) {
+      if (record.boundBy !== "upgrade" || !record.address) continue;
+      check(checks, "warn", `secrets.boundAtUpgrade.${shownInMessage(name, 64)}`, `The stored secret ${shownInMessage(name, 64)} was bound to ${shownInMessage(record.address)} when the stored secret ownership rule arrived`, "it is sent only there; if that isn't the address it was entered for, enter the key again in its owner's own setting");
+    }
+    for (const variant of caseVariantSecretNames(paths.dataDir)) {
+      check(checks, "warn", lineId(`secrets.caseVariant.${printableKeySourceText(variant.name)}`), `The stored secret ${printableKeySourceText(variant.name)} differs from ${printableKeySourceText(variant.like)} (${describeSecretOwner(variant.owner)}'s name) only in case or in letters this filesystem folds; it isn't used`, "stored secret names are matched exactly, byte for byte, and a secret isn't stored or removed under a name this filesystem folds onto another. Fix: remove it, or enter the key again in its owner's own setting");
+    }
+    if (couldNot.length) {
+      check(checks, "fail", "secrets.ownership", "The stored secret ownership rule couldn't be checked; nothing here is known to be clean", `${couldNot.map((item) => printableKeySourceText(item)).join("; ")}. Fix: make them readable by the gateway (or remove what can't be read), then run the doctor again`);
+    } else if (usedIds.size === 0) {
+      check(checks, "pass", "secrets.ownership", "Every stored secret in use is used by its owner");
+    }
+  }
+
+  for (const serverId of options.mcpStoredSecretRefusals ?? []) {
+    check(
+      checks,
+      "warn",
+      `mcp.storedSecret.${printableKeySourceText(serverId)}`,
+      `MCP server ${printableKeySourceText(serverId)}: its stored token holds the gateway's own credential`,
+      "it was saved before such values were refused, and is refused each time it is used: store a different token",
+    );
   }
 
   const personasDir = personasDirFromConfig(config, paths);
@@ -943,6 +1374,10 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   } else if (disabledSkills.ids.size > 0) {
     check(checks, "pass", "skills.disabled", "Disabled skills", `out of the prompt until an admin enables them: ${[...disabledSkills.ids].sort().join(", ")}`);
   }
+  // Off by default (#462): installed, on only with a persona or workflow step that lists them, or once enabled.
+  if (disabledSkills.ok && disabledSkills.offByDefault.size > 0) {
+    check(checks, "info", "skills.offByDefault", "Skills off by default", `${disabledSkills.offByDefault.size} installed skill(s) are off until an Admin enables them, or while a persona or workflow step that lists them answers: ${[...disabledSkills.offByDefault].sort().join(", ")}`);
+  }
   // Installed skills share one prompt budget; one that doesn't fit is in the prompt by name only,
   // which looks like a skill that doesn't work. Say which.
   // Measured as the gateway's owner turn measures it: an active persona with its own skill list loads only
@@ -982,6 +1417,29 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
             ? `routing.mode is ${config?.routing?.mode ?? "placeholder"}, which runs no gateway tools: every skill's full text is in the prompt, within the budget`
             : "routing.pi.noExtensions is set, which takes away skill_load: every skill's full text is in the prompt, within the budget",
     );
+  }
+
+  // Skills with files (#403): their files reach the agent only through the sandbox's read-only /skills mount,
+  // which the gateway fills from MINDSTONE_SKILL_FILES_DIR. Said when an installed skill has files and they
+  // can't reach it, and a folder the gateway would refuse to manage fails.
+  const skillsWithFiles = skills.filter((skill) => skill.source === "installed" && !skill.error && (skill.fileCount ?? 0) > 0);
+  if (skillsWithFiles.length > 0) {
+    const ids = skillsWithFiles.map((skill) => skill.id).join(", ");
+    const mirror = env.MINDSTONE_SKILL_FILES_DIR;
+    if (!mirror) {
+      check(checks, "warn", "skills.files", "Skills' files reach the sandbox", `installed skills with files (${ids}), but this gateway has no skill-files folder (MINDSTONE_SKILL_FILES_DIR, set by the Docker stack): the agent can't read their files, and is told so`);
+    } else if (config?.sandbox?.enabled !== true) {
+      check(checks, "warn", "skills.files", "Skills' files reach the sandbox", `installed skills with files (${ids}), but sandbox.enabled is not true: only the sandbox mounts their files, so the agent can't read them`);
+    } else {
+      const root = checkSkillFilesMirrorRoot(mirror, { dataDir: paths.dataDir, skillsDir });
+      check(
+        checks,
+        root.ok ? "pass" : "fail",
+        "skills.files",
+        "Skills' files reach the sandbox",
+        root.ok ? `${skillsWithFiles.length} installed skill(s) with files, published read-only at /skills in the sandbox: ${ids}` : `${root.error}; the gateway won't publish skills' files until it is fixed`,
+      );
+    }
   }
 
   // Pack checks (design §9). Never contacts a registry — receipt/lock/trust state only.
@@ -1084,14 +1542,27 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     const troubled = connectorStatuses.filter(
       (status) => status.runtime.state === "error" || (status.credential.configured && !status.credential.present),
     );
+    // A connector waiting to start again (#486) is not a failure: its start
+    // failed transiently and is being retried.
+    const retrying = connectorStatuses.filter((status) => status.runtime.state === "retrying");
     const deadLetters = connectorStatuses.filter((status) => status.queue.dead > 0);
     check(
       checks,
-      troubled.length > 0 || deadLetters.length > 0 ? "warn" : "pass",
+      troubled.length > 0 || retrying.length > 0 || deadLetters.length > 0 ? "warn" : "pass",
       "connectors.catalog",
       "Channel connectors healthy",
       [
         `${connectorStatuses.length} configured`,
+        ...(retrying.length
+          ? [
+              `retrying (not a failure): ${retrying
+                .map(
+                  (status) =>
+                    `${status.connectorId} (attempt ${status.runtime.retryAttempt ?? "?"}, next retry at ${status.runtime.nextRetryAt ?? "unknown"}${status.runtime.lastError ? `: ${status.runtime.lastError}` : ""})`,
+                )
+                .join("; ")}`,
+            ]
+          : []),
         ...(troubled.length
           ? [
               `troubled: ${troubled
@@ -1221,6 +1692,44 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       check(checks, "warn", "agents.description", "Agent descriptions follow the Console's rule", `${bad.join(" · ")}. Edit it in config.json, or in MindStone settings > Agent descriptions when the agent is listed there`);
     } else if (described.length) {
       check(checks, "pass", "agents.description", "Agent descriptions follow the Console's rule", `${described.length} set`);
+    }
+  }
+
+  // Each agent's own persona (#534): it answers the agent's turns, and one that doesn't load fails them
+  // closed (no skills, no knowledge bases). Only when an agent sets one.
+  {
+    const withPersona = Object.entries(config?.agents ?? {}).filter(([, agent]) =>
+      Boolean(agent) && typeof agent === "object" && Object.hasOwn(agent, "persona") && (agent as { persona?: unknown }).persona !== null && (agent as { persona?: unknown }).persona !== undefined && (agent as { persona?: unknown }).persona !== "");
+    if (withPersona.length) {
+      const personasDir = personasDirFromConfig(config, paths);
+      const bad = withPersona.flatMap(([id, agent]) => {
+        const value = (agent as { persona?: unknown }).persona;
+        if (typeof value !== "string") return [`agents.${id}.persona is not a persona id`];
+        if (!value.trim()) return [`agents.${id}.persona is only spaces (use null or "" for no persona)`];
+        const loaded = loadMindStonePersona(personasDir, value);
+        if (!loaded.ok) return [`agents.${id}.persona ${JSON.stringify(value.slice(0, 64))} doesn't load: ${loaded.error}`];
+        const onDisk = personaFolderCaseMismatch(personasDir, value);
+        return onDisk ? [`agents.${id}.persona ${JSON.stringify(value.slice(0, 64))} differs in letter case from its folder ${personaFolderNameForMessage(onDisk)}`] : [];
+      });
+      if (bad.length) {
+        check(checks, "warn", "agents.persona", "Agents' own personas load", `${bad.join(" · ")}. An agent whose persona doesn't load answers with no skills and no knowledge bases until it is fixed: change or clear agents.<id>.persona. A persona can't be created under an id the config already uses; if you add that folder by hand, the agent answers with it at once`);
+      } else {
+        check(checks, "pass", "agents.persona", "Agents' own personas load", withPersona.map(([id, agent]) => `${id}: ${String((agent as { persona?: unknown }).persona)}`).join(", "));
+      }
+    }
+  }
+
+  // Each agent's delegation switches (#534): the same rules the admin API checks, on the file as it is.
+  {
+    const withDelegation = Object.entries(config?.agents ?? {}).filter(([, agent]) =>
+      Boolean(agent) && typeof agent === "object" && Object.hasOwn(agent, "delegation") && (agent as { delegation?: unknown }).delegation !== null && (agent as { delegation?: unknown }).delegation !== undefined);
+    if (withDelegation.length) {
+      const issues = agentDelegationIssues(config);
+      if (issues.length) {
+        check(checks, "warn", "agents.delegation", "Agents' delegation switches are valid", `${issues.join(" · ")}. A switch that isn't valid narrows delegation (the agent may be hidden or ask no one); fix it in config.json`);
+      } else {
+        check(checks, "pass", "agents.delegation", "Agents' delegation switches are valid", `${withDelegation.length} set`);
+      }
     }
   }
 

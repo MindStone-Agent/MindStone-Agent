@@ -162,7 +162,7 @@ In this document those are **Admin agents**. Users' agents are new records (sect
 
 | Surface | Rule today | Evidence |
 |---|---|---|
-| Auto recall | `owner` or `tenant` | `index.ts:3259` |
+| Ranked Recall | `owner` or `tenant` | `index.ts:3259` |
 | Recall of `owner` transcripts | excluded for all but `owner` turns | `index.ts:3276` |
 | Memory index in prompt | `owner` only | `index.ts:3290` |
 | Invariants | `owner`, or documents marked `invariant_audience: all` | `index.ts:3285` |
@@ -314,6 +314,13 @@ built-in tools, skills and personas off), read by the turn's tool assembly; #395
 15: a User agent's own IDENTITY.md, USER.md and handoff, from its folder. Row 19: approvals carry `ownerKey` and
 `agentId`, and only the owner sees or decides a User agent's. Session keys are `user:<userKey>:<agentId>:<conversation>`.
 
+**Built in part b.** `/user/agents` (list, options, create, rename, purpose, Ranked Recall, remove) and the owner's
+approvals routes, every one through the same owner check as a turn, with the same 404. The model is chosen at creation
+from the install's list of available models (`routing.availableModels`, #546), or `routing.defaultModel` with no list,
+then fixed; with neither set, creation is refused readably. The cap is `multiUser.maxAgentsPerUser` (default 5, on the
+gateway host until #395 moves it into the User policy). The index writer writes version 2 under a lock, carries version
+1 entries forward as `model: null` (they follow `routing.defaultModel`), and keeps entries the reader leaves out.
+
 ### 4.2 Target entities
 
 The data model is User, then many agents, each with its own memory, personas, skills and sandbox.
@@ -322,7 +329,7 @@ The data model is User, then many agents, each with its own memory, personas, sk
 |---|---|---|
 | Admin | LibreChat account, role ADMIN | Can be several. Each can own many agents (Q2). |
 | User | LibreChat account, role USER; `userKey = consoleSessionKeyPart(LibreChat user id)` | Key from `experiential-weights.ts:79-82`. The LibreChat id stays the same when a sign-in provider is turned on, provided the account is relinked first (13). |
-| Agent | `id` (opaque, prefixed `ua-`, so it cannot collide with `config.agents`), `ownerKey`, `name`, `description`, `enabledPersonas[]`, `skills[]` (which of the Owner's private skills it uses), `sandbox` settings, `createdAt` | Kept in `<dataDir>/agents/index.json` (version 2 adds `model`, locked at creation, `rankedRecall`, on unless turned off, and `updatedAt`; version 1 entries are read with no model and Ranked Recall on; the Admin's per-agent "off" lives in the policy, not here, so the Owner's switch can't undo it, 5.1). A User may have up to `users.agents.max` agents (an Admin cap, 5.1). Admin agents are today's `config.agents`. |
+| Agent | `id` (opaque, prefixed `ua-`, so it cannot collide with `config.agents`), `ownerKey`, `name`, `description`, `enabledPersonas[]`, `skills[]` (which of the Owner's private skills it uses), `sandbox` settings, `createdAt` | Kept in `<dataDir>/agents/index.json` (version 2 adds `model`, locked at creation, `rankedRecall`, on unless turned off, and `updatedAt`; version 1 entries are read with no model and Ranked Recall on; the Admin's per-agent "off" lives in the policy, not here, so the Owner's switch can't undo it, 5.1). A User may have up to `maxAgentsPerUser` (an Admin cap, 5.1). Admin agents are today's `config.agents`. |
 | Persona | unchanged on disk, plus availability in the policy | Admin-made only. |
 | Skill | Admin (`skillsDir`), User-private (`<dataDir>/users/<userKey>/skills`), shared (copied into `skillsDir` with `sharedFrom` and the approval id) | Section 9. |
 
@@ -360,6 +367,11 @@ one does, the Console gets its own picker. Either way, the gateway checks owners
     model not on the allowlist at creation, is refused with a human-readable message in the reply
     ("This agent uses <model>, chosen when it was created. To use a different model, create a new
     agent."), never a bare 403.
+  - **Data classification still decides** (#324): a User agent's turn runs on the agent's model on
+    every turn, except where a data-classification route sends restricted content to its configured
+    model (content above the agent's model's clearance, under a level whose outcome is `route`). That
+    turn runs on the route's model, as any other turn would, and the agent's record keeps its model.
+    The data-protection rule wins over the lock.
   - **Admin override** (Q21, decided): if the Admin changes a locked agent's model, for example when a
     model is retired, the Console shows the new model's context size, warns if the conversation is
     longer than the new window, applies the change from the next message, and audits it. This is
@@ -399,7 +411,7 @@ and `knowledgebases.dir` settings apply to the default store only. Earlier draft
 and Pi sessions under their own override folders; one root is one place to confine and check, a
 smaller surface for the isolation tests. The cost: an install that keeps transcripts or Pi
 sessions on a separate volume through those settings gets a User agent's under `<dataDir>`
-(a known limit until #394).
+(a known limit).
 
 **The default store.** `default`, every configured agent and any id without the `ua-` prefix keep
 today's paths exactly: nothing moves. A `ua-` id resolves only when it matches `^ua-[a-z0-9]+$`,
@@ -1548,14 +1560,27 @@ initialization only copies them unresolved (2.1). So issue 3b signs where the he
 resolved: in `resolveConfigHeaders` and `resolveHeaders`. That covers chat, titles, activity
 labels and the model list. The model list is signed too, because it names a User's agents.
 
-- **The signature.** An HMAC over `userId`, role, model, `conversationId` and a timestamp.
+- **The signature.** Ed25519, not an HMAC: an HMAC key would have to sit on the gateway too, and
+  the key must be the Console's only. The gateway holds public keys only. The contract, with test
+  vectors, is `docs/gateway/SIGNED_IDENTITY.md`.
+- **What is signed.** `userId`, role, model, `conversationId` and a timestamp, plus the history
+  and parent-message headers (they decide whether a request takes back recorded turns) and the
+  key id. Absent and empty headers sign differently.
 - **The key.** Only the Console holds it, and it is separate from the service token.
-- **No single-use nonce.** `run.ts` resolves the headers once at `:2340` and reuses them for
-  every model call in the run, so a single-use nonce would break multi-call runs. The gateway
-  instead accepts a signature until its timestamp window ends (proposal: 5 minutes). A replay
-  inside that window can only repeat the same user, role, model and conversation, which the
-  gateway would serve that user anyway.
-- **The Console's own proxy routes** sign the same way.
+- **No single-use nonce for chat.** `run.ts` resolves the headers once at `:2340` and reuses them
+  for every model call in the run, so a single-use nonce would break multi-call runs. The gateway
+  instead accepts a `chat` signature until its timestamp window ends (300 s back, 30 s ahead).
+  A replay inside that window can send any message to that User's agent in that conversation
+  and read the answer; this is a stated residual.
+- **The Console's own proxy routes** sign with a second scope, `request`, which also binds the
+  method, the path and query and the body, carries a random nonce, and is single-use within a
+  30 s window.
+- **Body metadata.** A signed request's `metadata.agentId` and `metadata.sessionKey` are ignored:
+  the signed model and conversation decide the agent and session.
+- **Where the gateway checks it.** Once per request, right after the service-token check, in
+  `packages/mindstone-gateway/src/identity-signature.ts`; every reader of who a request is for
+  reads that result. It is enforced where a Console key is configured or `multiUser.enabled` is
+  on, and there the install caller's session routes don't serve Users' Console conversations.
 
 | # | Threat | Today | Target mitigation |
 |---|---|---|---|

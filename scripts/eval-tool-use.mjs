@@ -48,6 +48,8 @@
 //   --timeout-ms N      per turn (default 300000)
 //   --json PATH         write the full results as JSON
 //   --keep-runtime      keep the throwaway runtime and print where it is
+// TOOL_USE_EVAL_PORT_BASE=<port>: the gateway, the recorder and the sandbox stand-in listen on it, +1 and +2 (else on
+// free ports the system picks).
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -143,6 +145,23 @@ export const EVAL_BUILTIN_SKILL_IDS = Object.freeze([
   "deliverable-tracker",
 ]);
 
+/**
+ * Every built-in skill's id (#462: each is seeded, qa on and the rest off by default), for the eval's
+ * defaults-seeded.json, so the gateway adds no skill to the eval's skills folders. Read from the built core by
+ * loadEvalBuiltinSkillIds before any case runs; writing a config before that is an error, never an empty list.
+ */
+let evalAllBuiltinSkillIds;
+export async function loadEvalBuiltinSkillIds(root = ROOT) {
+  const core = await import(join(root, "packages/mindstone-core/dist/index.js"));
+  evalAllBuiltinSkillIds = Object.freeze(core.builtinMindStoneSkills().map((skill) => skill.artifact.id));
+  if (!evalAllBuiltinSkillIds.includes("qa")) throw Object.assign(new Error("the built-in qa skill is missing"), { exitCode: 2 });
+  return evalAllBuiltinSkillIds;
+}
+function builtinSkillIdsForEval() {
+  if (!evalAllBuiltinSkillIds) throw new Error("the built-in skill ids are not loaded (loadEvalBuiltinSkillIds)");
+  return evalAllBuiltinSkillIds;
+}
+
 /** The built-in personas' ids, as the core finds them: each folder in its assets/personas holding a PERSONA.md. */
 export function builtinPersonaIdsForEval() {
   const dir = join(ROOT, "packages/mindstone-core/assets/personas");
@@ -182,7 +201,8 @@ export async function loadEvalSkillTool(skillsDir) {
   // The built-in skills a base persona suggests (a suggestedSkills entry that is a built-in skill's id), as an install
   // that set up those personas has them: a case can expect one loaded, and every case must tell them apart.
   for (const skill of evalPersonaSkills(core)) core.writeInstalledMindStoneSkill(skillsDir, skill.artifact, skill.skillMarkdown ?? "");
-  writeFileSync(join(skillsDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: ["qa"] })}\n`);
+  // Every built-in counts as seeded (#462 installs the others off by default): the eval's skills are exactly these.
+  writeFileSync(join(skillsDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: core.builtinMindStoneSkills().map((skill) => skill.artifact.id) })}\n`);
   skillLoadTool = core.createSkillLoadTool({ skillsDir });
   return skillLoadTool;
 }
@@ -343,7 +363,17 @@ export function turnConfig(tools) {
   return { noExtensions: !memory, delegate: set.has("delegate"), sandbox, builtins, web: set.has("web_fetch"), webSearch: set.has("web_search"), agentSaves, todo: set.has("todo"), kbSearch: set.has("kb_search"), skills: set.has("skill_load"), memoryFeedback };
 }
 
+/**
+ * TOOL_USE_EVAL_PORT_BASE (for smokes held to a port range): the gateway listens on it, the recorder on base+1 and the
+ * sandbox stand-in on base+2. Without it, each takes a free port the system picks.
+ */
+function evalPort(offset) {
+  const base = Number(process.env.TOOL_USE_EVAL_PORT_BASE);
+  return Number.isInteger(base) && base > 0 ? base + offset : 0;
+}
+
 function freePort() {
+  if (evalPort(0)) return Promise.resolve(evalPort(0));
   return new Promise((resolvePort, reject) => {
     const server = createNetServer();
     server.unref();
@@ -515,7 +545,8 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
         }
         const offered = (Array.isArray(parsed.tools) ? parsed.tools : []).map((tool) => tool?.function?.name ?? tool?.name).filter(Boolean);
         const { stream: _stream, stream_options: _streamOptions, ...rest } = parsed;
-        if (offered.length === 0 || !turn) {
+        // A case that checks what the reply proposes (#543) may offer no tools: its turn is recorded all the same.
+        if ((offered.length === 0 && !turn?.case?.proposals) || !turn) {
           stop = open(res, parsed);
           const answer = await upstream("/chat/completions", { ...rest, model, stream: false }, abort.signal);
           stop();
@@ -605,7 +636,7 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
       }
     });
   });
-  return new Promise((resolveServer) => server.listen(0, "127.0.0.1", () => resolveServer(server)));
+  return new Promise((resolveServer) => server.listen(evalPort(1), "127.0.0.1", () => resolveServer(server)));
 }
 
 /**
@@ -619,7 +650,7 @@ function startSandboxTripwire(counter) {
     counter.contacts += 1;
     socket.destroy();
   });
-  return new Promise((resolveServer) => server.listen(0, "127.0.0.1", () => resolveServer(server)));
+  return new Promise((resolveServer) => server.listen(evalPort(2), "127.0.0.1", () => resolveServer(server)));
 }
 
 function writeConfig(runtime, model, tools) {
@@ -636,13 +667,15 @@ function writeConfig(runtime, model, tools) {
     pi: { agentDir: join(runtime, "eval-pi-agent"), gatewayBuiltinTools: turn.builtins, noExtensions: turn.noExtensions, noSkills: true, noContextFiles: true },
   };
   config.sandbox = { enabled: turn.sandbox };
-  // No installed skills: the gateway seeds the default qa skill (#342 item 4) into a skills directory without a
-  // defaults-seeded.json, so the eval's own directory starts with one that says qa is seeded already. A case that
-  // lists skill_load (#342 item 5) gets the folder holding EVAL_SKILLS instead (written by loadEvalSkillTool).
+  // No installed skills: the gateway seeds the built-in skills (#342 item 4: qa on; #462: the others off by default)
+  // into a skills directory without a defaults-seeded.json, so the eval's own directory starts with one that says
+  // every built-in is seeded already. A case that lists skill_load (#342 item 5) gets the folder holding EVAL_SKILLS
+  // instead (written by loadEvalSkillTool). The "Available to turn on" block and skill_describe (#462) are off
+  // (skills.listAvailable false), so every case's prompt and tools are what they were before #462.
   const skillsDir = join(runtime, turn.skills ? "eval-skills-installed" : "eval-skills");
   mkdirSync(skillsDir, { recursive: true });
-  writeFileSync(join(skillsDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: ["qa"] })}\n`);
-  config.skills = { ...config.skills, dir: skillsDir };
+  writeFileSync(join(skillsDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: builtinSkillIdsForEval() })}\n`);
+  config.skills = { ...config.skills, dir: skillsDir, listAvailable: false };
   // No built-in personas either: the gateway seeds them (persona/defaults.ts) into a personas folder without a
   // defaults-seeded.json, and seeding one installs its skills, which would change every case's prompt. The eval's own
   // personas folder starts with one that says every built-in persona is seeded already.
@@ -730,6 +763,45 @@ function gatewayEnv(extra) {
   return { ...env, ...extra };
 }
 
+/**
+ * The kinds of the cards a case's turn recorded (#543): the `approval_proposed` events in the transcripts of its own
+ * conversation (a session key ending ":<conversation id>"), never another case's.
+ */
+export function proposedKindsOf(runtime, conversationId) {
+  const root = join(runtime, "mindstone");
+  const files = [];
+  const walk = (dir) => {
+    let entries = [];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.name.endsWith(".jsonl") && path.includes("transcripts")) files.push(path);
+    }
+  };
+  walk(root);
+  const kinds = [];
+  for (const file of files) {
+    for (const line of readFileSync(file, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      let entry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (entry?.metadata?.event !== "approval_proposed" || typeof entry.metadata.kind !== "string") continue;
+      if (!String(entry.sessionKey ?? "").endsWith(`:${conversationId}`)) continue;
+      kinds.push(entry.metadata.kind);
+    }
+  }
+  return kinds;
+}
+
 async function waitForHealth(url, gateway, ms) {
   const until = Date.now() + ms;
   while (Date.now() < until) {
@@ -768,6 +840,8 @@ async function main() {
   for (const built of ["packages/mindstone-gateway/dist/main.js", "packages/mindstone-core/dist/index.js"]) {
     if (!existsSync(join(ROOT, built))) usage(`${built} is missing: run npm run build:mindstone first`);
   }
+  // Every built-in skill counts as seeded in the eval's skills folders (#462).
+  await loadEvalBuiltinSkillIds();
   const apiKey = args.apiKeyEnv ? process.env[args.apiKeyEnv] : undefined;
 
   const runtime = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "mindstone-agent-tool-use-eval."));
@@ -883,11 +957,13 @@ async function main() {
       if (!error && turn.recorderError) error = `the recorder hit an error during the turn: ${turn.recorderError}`;
       error ??= offerProblem(turn.requests, testCase.tools);
       if (!error && sandbox.contacts > contactsBefore) error = "the sandbox was contacted: a tool ran";
-      const verdict = error ? undefined : scoreCase(testCase, turn.calls.map((c) => c.name), turn.calls);
+      // The cards this case's own turn recorded (#543), from its own conversation's transcript only.
+      const proposed = testCase.proposals ? proposedKindsOf(runtime, `eval-${runId}-${testCase.id}`) : [];
+      const verdict = error ? undefined : scoreCase(testCase, turn.calls.map((c) => c.name), turn.calls, proposed);
       const callText = turn.calls.length ? turn.calls.map((c) => `${c.name}(${c.arguments.length > 120 ? `${c.arguments.slice(0, 117)}...` : c.arguments})${c.argumentsValid ? "" : " [arguments not a JSON object]"}`).join(", ") : "no calls";
       const want = [toolSet(testCase.expected), ...(testCase.alternatives ?? []).map(toolSet)].map((t) => (t.length ? t.join("+") : "none")).join(" | ");
       if (error) console.log(`ERROR ${testCase.id}: ${error}`);
-      else console.log(`${verdict.pass ? "PASS " : "FAIL "} ${testCase.id}: called ${callText}; expected ${want}${verdict.allowedExtra.length ? `; allowed extra ${verdict.allowedExtra.join(", ")}` : ""}${verdict.extra.length ? `; over-call ${verdict.extra.join(", ")}` : ""}${verdict.missing.length ? `; missed ${verdict.missing.join(", ")}` : ""}${verdict.finalTodo && !verdict.finalTodo.ok ? `; finalTodo: ${verdict.finalTodo.reason}` : ""}${turn.stoppedAtRounds ? "; stopped at the round limit" : ""}`);
+      else console.log(`${verdict.pass ? "PASS " : "FAIL "} ${testCase.id}: called ${callText}; expected ${want}${verdict.allowedExtra.length ? `; allowed extra ${verdict.allowedExtra.join(", ")}` : ""}${verdict.extra.length ? `; over-call ${verdict.extra.join(", ")}` : ""}${verdict.missing.length ? `; missed ${verdict.missing.join(", ")}` : ""}${verdict.finalTodo && !verdict.finalTodo.ok ? `; finalTodo: ${verdict.finalTodo.reason}` : ""}${verdict.proposals ? `; proposals: ${verdict.proposals.ok ? `recorded ${verdict.proposals.recorded.join(", ")}` : verdict.proposals.reason}` : ""}${turn.stoppedAtRounds ? "; stopped at the round limit" : ""}`);
       results.push({
         id: testCase.id,
         tools: testCase.tools,

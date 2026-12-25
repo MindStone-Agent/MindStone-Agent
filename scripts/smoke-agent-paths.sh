@@ -9,7 +9,8 @@ set -euo pipefail
 #   U2 (P2) a User agent's store is confined: every per-agent path and every file its helpers write is under
 #      <dataDir>/agents/<id>/ (the env and config overrides don't apply to it) and nothing in the default store
 #      changes; refused ids (bad pattern, unlisted, any while multiUser is off) are a typed AgentPathsError;
-#      a "ua-" config key works only while multiUser is off; an unknown non-"ua-" id is the default store
+#      a "ua-" config key works only while multiUser is off; an unknown non-"ua-" id is the default store; an
+#      entry this disk treats as the agent's name ("ß" for "ss", "ſ", "ﬁ"; probed per pair) refused, never read or written
 #   U3 (P3) the agent index and migration marker readers, and the doctor's multi-user lines (a fresh install
 #      has no multi-user warning); a new "ua-" config key is refused, an existing one never blocks a save
 #   U6 (#504 review) the web tools read the conversation level in the turn's own store
@@ -22,7 +23,7 @@ set -euo pipefail
 #      before anything is stored; an unknown non-"ua-" id still runs in the default store, as before
 #   G2 (P6) with multiUser on: an unlisted and a listed User agent are refused the same way; the refusal body
 #      is the same bytes for all four reasons on each surface, and the gateway keeps serving
-#   G3 (#504 review) a listed User agent's own turn, sent by its owner (MSA-2's owner check): every write in its store,
+#   G3 (#504 review) a listed User agent's own turn, sent by its owner (#391's second slice: the owner check): every write in its store,
 #      no delegation offered, the default store unchanged
 #   G4 (#504 review) a not-routed turn's prompt window and event in the turn's store; a connector whose default agent
 #      can't be used stores nothing
@@ -38,6 +39,12 @@ UNIT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-agent-paths-units.XXXXXX"
 mkdir -p "${LOG_DIR}"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 100))"
+# Without MINDSTONE_SMOKE_PORT_BASE, refuse to start when something already listens on the default gateway port:
+# another smoke on the same default would take this one's requests, or this one would take its.
+if [[ -z "${MINDSTONE_SMOKE_PORT_BASE:-}" ]] && (exec 3<>"/dev/tcp/127.0.0.1/${GATEWAY_PORT}") 2>/dev/null; then
+  echo "FAIL: port ${GATEWAY_PORT} is already in use; set MINDSTONE_SMOKE_PORT_BASE to a free range" >&2
+  exit 1
+fi
 BASE="http://127.0.0.1:${GATEWAY_PORT}"
 
 cleanup() {
@@ -60,6 +67,10 @@ if [[ "${SMOKE_SKIP_BUILD:-}" != "1" ]]; then npm run build:mindstone >/dev/null
 DATA="${TEMP_RUNTIME}/mindstone"
 CONFIG="${DATA}/config.json"
 export DATA CONFIG UNIT_DIR PROJECT_ROOT
+# A test Console key pair, made in this run (#394): with multiUser on the gateway enforces signed identity, so G3 and
+# G4 give the gateway its public key and sign the owner's turns as the Console does (scripts/lib/sign-identity.mjs).
+AGENT_PATHS_IDENTITY_KEYS="$(node --input-type=module -e 'import { generateIdentityKeys } from "./scripts/lib/sign-identity.mjs"; console.log(JSON.stringify(generateIdentityKeys()));')"
+export AGENT_PATHS_IDENTITY_KEYS
 
 # --- U1 (P1). The default store, byte for byte ---
 npx tsx -e '
@@ -188,6 +199,9 @@ writeFileSync(join(D, "agents", "index.json"), JSON.stringify({ version: 1, agen
   { id: "ua-dang1", ownerKey: "user:five", name: "Dangling link", createdAt: NOW },
   { id: "ua-deep1", ownerKey: "user:six", name: "Link inside", createdAt: NOW },
   { id: "ua-case1", ownerKey: "user:seven", name: "Case twin", createdAt: NOW },
+  { id: "ua-ss1", ownerKey: "user:eight", name: "Fold ss", createdAt: NOW },
+  { id: "ua-s1", ownerKey: "user:eight", name: "Fold s", createdAt: NOW },
+  { id: "ua-fi1", ownerKey: "user:eight", name: "Fold fi", createdAt: NOW },
 ] }));
 const on = { multiUser: { enabled: true }, agents: { default: {}, helper: {} }, memory: { files: { memoryDir: base + "/override-memory", journalsDir: "override-journals" } }, knowledgebases: { dir: base + "/override-kbs" } };
 const off = { ...on, multiUser: { enabled: false } };
@@ -265,12 +279,34 @@ mkdirSync(join(D, "agents", "ua-deep1"), { recursive: true });
 symlinkSync(rt.transcriptDir, join(D, "agents", "ua-deep1", "transcripts"));
 const deep = core.tryPathsForAgent("ua-deep1", { config: on });
 if (deep.ok || deep.error.code !== "store_outside") F(`ua-deep1: a store folder that is a link was not refused (${deep.ok ? "ok" : deep.error.code})`);
-// A configured agent folder that differs only in case: on a case-insensitive disk it is ua-case1, so ua-case1 is refused.
+// A folder that differs only in case: on a case-insensitive disk it is ua-case1, so ua-case1 is refused. The folder of
+// an agent is found by its exact name in the agents folder (agentFolder), so it is refused on every disk, whatever
+// realpath returns there (Linux returns the name as given, even in a casefold folder).
 mkdirSync(join(D, "agents", "UA-CASE1"), { recursive: true });
-const caseInsensitive = existsSync(join(D, "agents", "ua-case1"));
 const twin = core.tryPathsForAgent("ua-case1", { config: on });
-if (caseInsensitive && (twin.ok || twin.error.code !== "store_outside")) F(`ua-case1: a folder named in another case was taken as its store (${twin.ok ? twin.paths.agentRoot : twin.error.code})`);
-if (!caseInsensitive && !twin.ok) F("ua-case1 was refused on a case-sensitive disk, where UA-CASE1 is another folder");
+if (twin.ok || twin.error.code !== "store_outside") F(`ua-case1: a folder named in another case was taken as its store (${twin.ok ? twin.paths.agentRoot : twin.error.code})`);
+// Spellings this disk may treat as the name of an agent that the listing rule alone does not ("\u00df" for "ss", "\u017f" for
+// "s", "\ufb01" for "fi" on macOS APFS and Linux casefold). Probed per pair the way the mutation suites probe case: the
+// other spelling is made, and this disk folds it when the plain name then exists. Where it folds, the store is refused
+// (the disk is asked when no entry has the exact name); on every disk, that folder is never read or written through
+// the store. This holds the guarantee the retired "P2 a folder in another case taken as the store" (realpath swap) held.
+mkdirSync(join(base, "fold-probe"), { recursive: true });
+for (const [plain, other] of [["ua-ss1", "ua-\u00df1"], ["ua-s1", "ua-\u017f1"], ["ua-fi1", "ua-\ufb011"]]) {
+  mkdirSync(join(base, "fold-probe", other));
+  const folds = existsSync(join(base, "fold-probe", plain));
+  mkdirSync(join(D, "agents", other));
+  writeFileSync(join(D, "agents", other, "IDENTITY.md"), "# TWIN-SECRET\n");
+  const resolved = core.tryPathsForAgent(plain, { config: on });
+  // What a turn does with the store it resolved: read its identity, write its todos.
+  let readSecret = false;
+  if (resolved.ok) {
+    readSecret = String(core.loadUserAgentIdentity(plain, resolved.paths.agentRoot, "x").identity?.identityMarkdown ?? "").includes("TWIN-SECRET");
+    core.writeTodoItems({ sessionKey: "agent:fold:main", items: [{ text: "planted", status: "pending" }] }, resolved.paths);
+  }
+  const left = readdirSync(join(D, "agents", other)).join(",");
+  if (readSecret || left !== "IDENTITY.md") F(`${plain}: its store reached ${JSON.stringify(other)}, which this disk treats as its name (secret read ${readSecret}, that folder now holds ${left})`);
+  if (folds && (resolved.ok || resolved.error.code !== "store_outside")) F(`${plain}: ${JSON.stringify(other)} in its place was not refused on a disk that folds them (${resolved.ok ? resolved.paths.agentRoot : resolved.error.code})`);
+}
 // With User agents on, the prefix in another case is refused; off, such an id is the default store as before.
 const upper = core.tryPathsForAgent("UA-abc1", { config: on });
 if (upper.ok || upper.error.code !== "invalid_agent_id") F(`UA-abc1 with multiUser on was not refused (${upper.ok ? upper.paths.store : upper.error.code})`);
@@ -287,6 +323,7 @@ console.log("U2 ok");
 
 # --- U3 (P3). The readers, the doctor lines, the reserved prefix ---
 npx tsx -e '
+import { generateKeyPairSync } from "node:crypto";
 import { cpSync, mkdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 (async () => {
@@ -336,11 +373,14 @@ if (sev(doctorFor((c, data) => { c.multiUser = { enabled: true }; writeFileSync(
 if (sev(doctorFor((c) => { c.agents = { ...c.agents, "ua-old": {} }; }), "config.agentIds.reserved") !== "warn") F("an existing ua- key with multiUser off is not a warning");
 if (sev(doctorFor((c) => { c.agents = { ...c.agents, "ua-old": {} }; c.multiUser = { enabled: true }; }), "config.agentIds.reserved") !== "fail") F("a ua- key with multiUser on does not fail");
 if (sev(doctorFor((c) => { c.routing = { ...c.routing, defaultAgentId: "ua-x1" }; }), "config.agentIds.reserved") !== "warn") F("a ua- default agent id with multiUser off is not a warning");
-// The test-only switch is gone (MSA-2): setting its old variable adds no doctor line. With User agents on, the
-// doctor warns that the forwarded user is not signed yet (#394).
+// The test-only switch is gone (#391, second slice): setting its old variable adds no doctor line. With User agents on, the
+// doctor says whether the user a request names can be verified (#394): it passes only with a usable Console public key.
 if (doctorFor(undefined, { MINDSTONE_TEST_USER_AGENT_TURNS: "1" }).line("multiUser.testTurns")) F("the doctor still has a line for the removed test switch");
-if (sev(doctorFor((c) => { c.multiUser = { enabled: true }; }), "multiUser.identityUnsigned") !== "warn") F("on: no warning that the forwarded user is not signed");
-if (doctorFor(undefined).line("multiUser.identityUnsigned")) F("off: a warning about the forwarded user");
+const consoleKey = "ed25519:" + generateKeyPairSync("ed25519").publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("base64");
+if (sev(doctorFor((c) => { c.multiUser = { enabled: true }; c.gateway = { ...c.gateway, consoleIdentity: { publicKeys: [consoleKey] } }; }), "multiUser.identity") !== "pass") F("on with a Console key: the user a request names is not reported verified");
+if (sev(doctorFor((c) => { c.multiUser = { enabled: true }; }), "multiUser.identity") !== "fail") F("on with no Console key: the doctor does not fail saying the user cannot be verified");
+if (sev(doctorFor((c) => { c.multiUser = { enabled: true }; c.gateway = { ...c.gateway, consoleIdentity: { publicKeys: [] } }; }), "multiUser.identity") !== "fail") F("on with an empty key list: the doctor does not fail saying the user cannot be verified");
+if (doctorFor(undefined).line("multiUser.identity") || doctorFor(undefined).line("multiUser.identityUnsigned")) F("off: a line about the forwarded user");
 
 // F3: a new ua- key is refused; one already there never blocks a save.
 const withKey = { agents: { default: {}, "ua-new": {} } };
@@ -626,6 +666,8 @@ c["onboarding"] = {**c.get("onboarding", {}), "identity": {"mode": "defer"}}
 c["memory"] = {**c.get("memory", {}), "vectorStore": "sqlite-vec", "autoRecall": True, "implicitLearning": {"enabled": True}}
 c["memory"].pop("embeddingProvider", None)
 c["multiUser"] = {"enabled": True}
+# The Console's public key (#394): the owner's turns below are signed with the matching test key.
+c.setdefault("gateway", {})["consoleIdentity"] = {"publicKeys": [json.loads(os.environ["AGENT_PATHS_IDENTITY_KEYS"])["publicKey"]]}
 json.dump(c, open(p, "w"), indent=2)
 PY
 if [[ "$(cat "${DATA}/agents/index.json" 2>/dev/null)" != *ua-abc1* ]]; then fail G3 "ua-abc1 is not listed"; fi
@@ -633,13 +675,19 @@ if [[ "$(cat "${DATA}/agents/index.json" 2>/dev/null)" != *ua-abc1* ]]; then fai
 gateway_pid=$!
 for _ in $(seq 1 40); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -s "${BASE}/health" >/dev/null || fail G3 "the gateway did not start"
-grep -q "the user a request is for isn't signed yet" "${LOG_DIR}/gateway-g3.log" || fail G3 "the gateway did not warn that Users' agents trust unsigned identity"
+# Signed identity is enforced with the Console's key (#394): the start log says so, and has no line saying the user
+# can't be verified.
+grep -q "\[identity\] Console identity is enforced with 1 key(s)" "${LOG_DIR}/gateway-g3.log" || fail G3 "the start log does not say signed identity is enforced with the Console's key"
+if grep -q "can't be verified" "${LOG_DIR}/gateway-g3.log"; then fail G3 "the start log says the user a request names can't be verified, with the Console's key configured"; fi
 BASE="${BASE}" node --input-type=module <<'JS' || fail G3 "a User agent turn (see above)"
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { signedHeaders } from "./scripts/lib/sign-identity.mjs";
 const F = (what) => { console.error(`FAIL G3: ${what}`); process.exit(1); };
+// The owner's identity headers, signed as the Console signs a chat turn (#394): the chat scope, bound to the model.
+const owner = (conversationId, model) => signedHeaders({ privateKey: JSON.parse(process.env.AGENT_PATHS_IDENTITY_KEYS).privateKey, scope: "chat", model, headers: { "x-mindstone-user-role": "user", "x-mindstone-user-id": "smoke-owner", "x-mindstone-conversation-id": conversationId } });
 const rt = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
 const D = process.env.DATA;
 const R = join(D, "agents", "ua-abc1");
@@ -655,7 +703,7 @@ await sleep(1500);
 const before = snapshot();
 const res = await fetch(`${process.env.BASE}/v1/chat/completions`, {
   method: "POST",
-  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-user-role": "user", "x-mindstone-user-id": "smoke-owner", "x-mindstone-conversation-id": "ua-conv-1" },
+  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", ...owner("ua-conv-1", "mindstone/ua-abc1") },
   body: JSON.stringify({ model: "mindstone/ua-abc1", messages: [{ role: "user", content: "LEARN-FACT my favourite colour is teal" }] }),
 });
 const raw = await res.text();
@@ -697,7 +745,7 @@ await sleep(2000);
 // A second User agent turn whose reply proposes a memory write: the proposal event is in the User store.
 const res2 = await fetch(`${process.env.BASE}/v1/chat/completions`, {
   method: "POST",
-  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-user-role": "user", "x-mindstone-user-id": "smoke-owner", "x-mindstone-conversation-id": "ua-conv-2" },
+  headers: { authorization: `Bearer ${process.env.AGENT_PATHS_GATEWAY_TOKEN}`, "content-type": "application/json", ...owner("ua-conv-2", "mindstone/ua-abc1") },
   body: JSON.stringify({ model: "mindstone/ua-abc1", messages: [{ role: "user", content: "LEARN-PROPOSE keep a note" }] }),
 });
 if (res2.status !== 200) F(`the proposing User agent turn: ${res2.status} ${(await res2.text()).slice(0, 300)}`);
@@ -735,8 +783,19 @@ gateway_pid=$!
 for _ in $(seq 1 40); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -s "${BASE}/health" >/dev/null || fail G4 "the gateway did not start"
 DEFAULT_BEFORE="$(transcripts)"
-post_as_owner() { curl -s -o "${LOG_DIR}/body" -w '%{http_code}' -X POST "${AUTH[@]}" -H "x-mindstone-user-role: user" -H "x-mindstone-user-id: smoke-owner" -H "x-mindstone-conversation-id: pw-conv" -d "$2" "${BASE}$1"; }
-[[ "$(post_as_owner /v1/chat/completions '{"model":"mindstone/ua-abc1","messages":[{"role":"user","content":"PW-MARKER for the prompt window"}]}')" == 501 ]] || fail G4 "a not-routed User agent turn: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
+# The owner's turn, signed as the Console signs a chat turn (#394): the chat scope, bound to the model the body names.
+owner_signature() { node --input-type=module -e 'import { signIdentity } from "./scripts/lib/sign-identity.mjs"; console.log(signIdentity({ privateKey: JSON.parse(process.env.AGENT_PATHS_IDENTITY_KEYS).privateKey, scope: "chat", model: process.argv[1], headers: { "x-mindstone-user-role": "user", "x-mindstone-user-id": "smoke-owner", "x-mindstone-conversation-id": "pw-conv" } }));' "$1"; }
+post_as_owner() { curl -s -o "${LOG_DIR}/body" -w '%{http_code}' -X POST "${AUTH[@]}" -H "x-mindstone-user-role: user" -H "x-mindstone-user-id: smoke-owner" -H "x-mindstone-conversation-id: pw-conv" -H "x-mindstone-identity-signature: $(owner_signature mindstone/ua-abc1)" -d "$2" "${BASE}$1"; }
+# The owner's Console turn (#561): an unconfigured install answers it in the chat, with the User setup line.
+[[ "$(post_as_owner /v1/chat/completions '{"model":"mindstone/ua-abc1","messages":[{"role":"user","content":"PW-MARKER for the prompt window"}]}')" == 200 ]] || fail G4 "the owner's not-routed Console turn: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
+BODY_FILE="${LOG_DIR}/body" node -e '
+const b = JSON.parse(require("node:fs").readFileSync(process.env.BODY_FILE, "utf8"));
+const want = "This agent isn'"'"'t set up yet. Ask your Admin to finish setup in the Console.";
+if (b.choices?.[0]?.message?.content !== want) { console.error(`FAIL G4: the owner was not answered with the User setup line: ${JSON.stringify(b).slice(0, 300)}`); process.exit(1); }
+' || exit 1
+# The same owner on the responses endpoint: no Console conversion, so 503 setup_incomplete with the prompt window it read.
+[[ "$(post_as_owner /v1/responses '{"model":"mindstone/ua-abc1","input":"PW-MARKER for the prompt window"}')" == 503 ]] || fail G4 "a not-routed User agent turn: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
+grep -Eq '"code": ?"setup_incomplete"' "${LOG_DIR}/body" || fail G4 "the not-routed User agent turn is not setup_incomplete: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
 BODY_FILE="${LOG_DIR}/body" node -e '
 const fs = require("node:fs");
 const path = require("node:path");
@@ -747,7 +806,7 @@ if (!(pw?.promptEntries >= 1)) fail(`the prompt window was read from another sto
 const dir = path.join(process.env.DATA, "agents", "ua-abc1", "transcripts");
 const lines = fs.existsSync(dir) ? fs.readdirSync(dir).flatMap((f) => fs.readFileSync(path.join(dir, f), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l))) : [];
 if (!lines.some((e) => e.role === "user" && String(e.text).includes("PW-MARKER"))) fail("the message is not in the User agent store");
-if (!lines.some((e) => e.metadata?.event === "routing_not_implemented")) fail("the not-routed event is not in the User agent store");
+if (!lines.some((e) => e.metadata?.event === "setup_incomplete")) fail("the not-routed event is not in the User agent store");
 ' || exit 1
 # The connector: its default agent (ua-x1) is unlisted, so the message is neither stored nor answered.
 mkdir -p "${DATA}/connectors/loopback"
@@ -756,10 +815,13 @@ for _ in $(seq 1 50); do grep -q "a message was not stored or answered" "${LOG_D
 grep -q "a message was not stored or answered" "${LOG_DIR}/gateway-g4.log" || fail G4 "the connector did not refuse its unlisted default agent"
 if grep -rq "C1-MARKER" "${DATA}/transcripts" "${DATA}/agents" 2>/dev/null; then fail G4 "a connector stored a message for an agent it can't use"; fi
 [[ "$(transcripts)" == "${DEFAULT_BEFORE}" ]] || fail G4 "the default store's transcripts changed"
+# REST on the same unconfigured install: 503 setup_incomplete, never not_implemented.
+[[ "$(post /chat/send '{"text":"REST on an unconfigured install"}')" == 503 ]] || fail G4 "a not-routed REST turn: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
+grep -Eq '"code": ?"setup_incomplete"' "${LOG_DIR}/body" || fail G4 "the not-routed REST turn is not setup_incomplete: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-300)"
 echo "G4 ok"
 
 # --- G5. A connector whose default agent is a listed User agent: refused too (a connector has no User) ---
-# Before MSA-2 a test-only switch let this run (and its session rotation was read from the agent's store). With the
+# Before #391's second slice a test-only switch let this run (and its session rotation was read from the agent's store). With the
 # owner check, a connector owns no User agent: the message is neither stored nor answered, in any store.
 for pid in ${gateway_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; done
 unset gateway_pid

@@ -13,7 +13,7 @@ pass), `APP_ENGINE.md` (scope model and Agent Mesh), `../refactor/MEMORY_STRATEG
 
 One MindStone-Agent gateway, running as a container inside an enterprise Microsoft 365 tenant,
 is one Digital Employee: an Entra-governed directory identity, addressable in Teams, reading and
-sending mail, with the LCA layers intact (append-only record, structured memory and index, auto recall,
+sending mail, with the LCA layers intact (append-only record, structured memory and index, Ranked Recall,
 live context, consolidation with a human on the approved tier) and every action attributable to
 the identity that performed it. A second and third employee run either as more containers or as
 logically isolated agents in one gateway (Agent Mesh).
@@ -203,7 +203,7 @@ below is **pending** today. "Ceiling" is the highest claim reachable without a r
 | W7 | Graph mail connector | Gmail connector (smoke-tested); Graph documented as second pass | `connectors/graph-mail.ts` on the #16 contract: delta query on the configured mailbox (scoped in Exchange through role-based access control for applications, which replaced application access policies; the Entra-level mail grant must not also be present or the union defeats the scope), send via Graph, `defaultSendPolicy: "approval_required"` as email already has, scope set on the turn (`tenantId`, `agentId`; `userId` only when the mailbox is a delegated mailbox owned by a person, per D4). Same identity as W4 | smoke-tested against a Graph stub | W4 |
 | W8 | Engagement scope and redaction | `appId`/`tenantId`/`userId`/`agentId` scope, enforced on the file recall path | Add `engagementId` to the scope model and filter; persona route rules can set it; redaction entries (`record_redacted` event naming entry ids and reason) with re-derivation of memory files, index, and handoffs. Sequenced first because W1 stamps scope and W3b indexes it | smoke-tested | none |
 | W9 | Memory as a service for other agents | No recall endpoint; recall is in-process in `memory/recall.ts`. Gateway routes are `/health`, `/webchat`, `/status`, `/rpc`, `/ws`, `/chat/*`, `/v1/*`, and `POST /agents/:agentId/runs` (the Agent Mesh route, which already accepts `appId`/`tenantId`/`userId` and is the natural home for the new endpoints) | Add a gateway recall endpoint (scope-filtered, approved memory only) and an observe endpoint (append an observation for the next consolidation run); an MCP server exposing them as `lca_recall` / `lca_observe`; an Agent Framework context provider (`before_run` → recall, `after_run` → observe) as a thin client. Neither bypasses the gate | smoke-tested | W3b, W5 |
-| W10 | Foundry hosted-agent spike | OpenResponses-compatible `/v1/responses`, non-streaming, 404 unless `gateway.http.responses.enabled`, 501 unless routing is configured; the hosted-agent Responses protocol is a platform-managed event stream, so streaming is a known gap before the spike starts | Test the gateway container against the hosted-agent Responses contract; document the remaining gap | pending until run | none (W4 if Entra auth is used) |
+| W10 | Foundry hosted-agent spike | OpenResponses-compatible `/v1/responses`, non-streaming, 404 unless `gateway.http.responses.enabled`, 503 `setup_incomplete` unless routing is configured; the hosted-agent Responses protocol is a platform-managed event stream, so streaming is a known gap before the spike starts | Test the gateway container against the hosted-agent Responses contract; document the remaining gap | pending until run | none (W4 if Entra auth is used) |
 | W11 | Agent 365 SDK onboarding | No OpenTelemetry and no MCP in the harness; Pi has no MCP by design | Observability exporter wired at the runner (`runner/provider-route-runner.ts` and the `AgentRunner` stream; spans: run, tool call, inference); a Pi extension that exposes MCP servers as tools, fed by the SDK's Work IQ registration; registry appearance | smoke-tested with an in-memory exporter and a stub MCP server; registry appearance is live only | W4 |
 
 Sequencing for a tenant pilot: W8 first (the engagement dimension W3b indexes and W1 and W7
@@ -220,7 +220,7 @@ the shared record (an Azure Files mount the job can read is the interim); W6 dep
   does not edit. A locked Blob immutability policy enforces the same rule at the platform.
 - Persistent-identity precedence: `IDENTITY.md`/`USER.md` first, persona overlay below, never overriding
   identity, user boundaries, or safety (`PERSONAS.md`).
-- Auto recall runs inside the harness on every turn; the recall-usage log records, it does not weight.
+- Ranked Recall runs inside the harness on every turn; the recall-usage log records, it does not weight.
 - Approvals are fail-closed and auditable; `connector_mutation` has no auto path.
 - No enterprise-support claims until the L1 live leg defined in `TEAMS_CONNECTOR_DESIGN.md` §7
   (to be added to `LIVE_UAT_RUNBOOK.md` at implementation) passes in a real tenant, and then the

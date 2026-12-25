@@ -406,6 +406,33 @@ check("the characters the stream parses are at most 16 times the reply's length,
   if (!filter.shown.includes("Next paragraph one.") || filter.holding) throw new Error(`the split closing line was missed: shown ${JSON.stringify(filter.shown.slice(-200))}`);
 });
 
+// The gateway's per-push hold check (holdingProposalLine, after every push the read isn't holding): one line
+// still being written grows to 100 K characters (base64, minified JSON), in 5-character pushes. Its work must stay
+// bounded per push however long the line gets (#416 review round 2: it walked the whole open line each time,
+// 4.7 to 8.8 s of CPU at 100 K).
+check("one long line still being written: the per-push hold check stays bounded (100 K characters, 5-character pushes)", () => {
+  const rows: string[] = [];
+  for (const piece of ["lore ", "abcd", "mmmm"]) {
+    const filter = new core.ReplyStreamFilter();
+    filter.push("Here is the data: ");
+    let checks = 0;
+    let slowest = 0;
+    for (let at = 0; at < 100_000; at += piece.length) {
+      const pushed = cpu();
+      filter.push(piece);
+      const before = cpu();
+      void filter.holdingProposalLine;
+      const after = cpu();
+      checks += after - before;
+      slowest = Math.max(slowest, after - pushed);
+    }
+    rows.push(`"${piece}": checks ${ms(checks)}, slowest push and check ${ms(slowest)}`);
+    if (slowest > PUSH_MS) throw new Error(`a push and its hold check took ${ms(slowest)}, over ${ms(PUSH_MS)} ("${piece}")`);
+    if (checks > 300 * scale) throw new Error(`the hold checks over a 100 K line took ${ms(checks)}, over ${ms(300 * scale)} ("${piece}")`);
+  }
+  console.log(`  long open line: ${rows.join("; ")}`);
+});
+
 if (failures.length) {
   console.log(`Persona proposal block cost smoke failed: ${failures.length} check(s): ${failures.join("; ")}`);
   process.exit(1);

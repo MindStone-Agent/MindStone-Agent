@@ -413,6 +413,8 @@ for (const file of files) for (const line of fs.readFileSync(file, "utf8").split
 if (noText["conv-pi-stop"] !== 0) { console.error("a stopped pi-mode turn was recorded as a model that returned no text"); process.exit(1); }
 if (noText["conv-pi-empty"] !== 1) { console.error("control: " + noText["conv-pi-empty"] + " no-text failures recorded for the pi-mode turn whose model ended with no text"); process.exit(1); }
 ' || fail "a stopped pi-mode turn"
-if grep -q 'failed (pi/[^)]*): the model returned no text (stop reason: aborted)' "${TEMP_RUNTIME}/gateway-pi.log"; then fail "the gateway log has the stopped pi-mode turn as a model that returned no text"; fi
+# The route log names a model that wrote nothing without its stop reason, so the stopped turn and the control
+# turn would read alike: only the control's line may be there.
+[[ "$(grep -c 'failed (pi/[^)]*): the model returned no text$' "${TEMP_RUNTIME}/gateway-pi.log")" == "1" ]] || fail "the gateway log has the stopped pi-mode turn as a model that returned no text, or not the control turn's line"
 
 echo "PASS: a chat turn whose client goes away is stopped (streamed or not): its model call is cut short, the conversation answers the next message at once with the stopped question and the shown part of the reply still in it, a turn in another conversation and another request on the same conversation are untouched, a streamed turn stopped before any text is sent nothing and stores no reply, a turn read to its end is not a stop, and in the pi routing mode a stopped turn is not a model that returned no text"

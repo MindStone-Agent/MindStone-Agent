@@ -12,6 +12,7 @@ import { todoConfigIssues } from "../tools/todo.js";
 import { skillsConfigIssues } from "../skills/prompt.js";
 import { classificationPolicyFor } from "../classification/ledger.js";
 import { loadMindStoneConfig, resolveConfigPath, resolvePathRelativeToConfig } from "../config/load.js";
+import { configWriteTarget, writeFileAtomicSync } from "../config/write.js";
 import type {
   GatewayAuthConfig,
   MindStoneApprovalMode,
@@ -26,13 +27,28 @@ import type {
   MindStoneWorkStyle,
 } from "../config/types.js";
 import type { MindStoneModelInfo, MindStoneProviderInfo } from "../provider/index.js";
+import { subscriptionSignInOffered } from "../provider/subscription-sign-in.js";
 import {
   LOCAL_PROVIDER_PRESETS,
+  OLLAMA_CLOUD_KEY_ENV_NAMES,
+  literalConfigValue,
+  providerKeyRule,
   readIsolatedModelsConfig,
   probeOpenAiCompatibleModels,
   upsertIsolatedProvider,
   type LocalProviderPreset,
 } from "../provider/local-models.js";
+import { MODELS_JSON_BUSY } from "../provider/models-file-lock.js";
+
+/**
+ * What to do when the isolated models.json can't be updated: another process holding its lock past the wait is
+ * temporary (try again); anything else is the file itself (fix or remove it).
+ */
+function modelsJsonNextStep(error: string): string {
+  return error === MODELS_JSON_BUSY
+    ? "Another process is updating that file. Try again in a moment."
+    : "Fix or remove that file, then rerun this setup.";
+}
 import {
   BUILT_IN_MINDSTONE_PROFILES,
   getBuiltInMindStoneProfile,
@@ -42,7 +58,13 @@ import {
 } from "../profile/index.js";
 import type { MindStonePrompter, MindStoneSelectOption } from "./prompter.js";
 import { configIdIssues, isConfigId, isInsideFolder } from "../security/config-ids.js";
-import { configReservedAgentIdIssues } from "../paths/agent.js";
+import { agentDelegationIssues } from "../config/agent-entry.js";
+import { modelAllowlistProblem } from "../config/model-allowlist.js";
+import { configAgentIdAsciiIssues, configAgentIdCaseTwinIssues, configReservedAgentIdIssues } from "../paths/agent.js";
+import { agentFolder } from "../paths/agent-folder.js";
+import { configAgentFolderSpellingIssues, resolveAgentFile, type AgentFileKind } from "../identity/agent-file.js";
+import { MAX_AGENTS_PER_USER_LIMIT } from "../paths/user-agent-index.js";
+import { consoleIdentityConfigIssues, consoleIdentityEnforced, namesUserConsoleSession } from "../security/console-identity.js";
 
 export type MindStoneConfigWizardSection =
   | "all"
@@ -260,14 +282,42 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
     }
   }
 
+  // The models agents may use (#538): a non-empty list of provider/model ids, or unset. Only a value the write
+  // changes is checked: one already stored (hand-edited) never blocks an unrelated save, as with ids, and the
+  // doctor warns about it. Clearing it is always accepted.
+  if (config.routing?.availableModels !== undefined) {
+    const stored = (options.before as MindStoneConfig | undefined)?.routing?.availableModels;
+    const changed = options.before === undefined || JSON.stringify(stored) !== JSON.stringify(config.routing.availableModels);
+    const problem = modelAllowlistProblem(config.routing.availableModels);
+    if (problem && changed) issues.push(`routing.availableModels ${problem}`);
+  }
+
   // Ids the code turns into folder names (GHSA-95v5-rhf2-g45c): one folder name each.
   issues.push(...configIdIssues(config, options.before));
+  // Each agent's delegation switches (#534): types, and mayAsk names configured agents.
+  issues.push(...agentDelegationIssues(config, options.before));
   // A new agent id may not take the prefix kept for Users' agents (#391); one already in the config never blocks a save.
   issues.push(...configReservedAgentIdIssues(config, options.before));
+  // A new agent id may not differ from another only in letter case (#674); a pair already in the config still loads.
+  issues.push(...configAgentIdCaseTwinIssues(config, options.before));
+  // A new agent id is lowercase ASCII (#674): new keys only, so an id already in the config still loads and saves.
+  issues.push(...configAgentIdAsciiIssues(config, options.before));
   {
     const multiUser: unknown = (config as { multiUser?: unknown }).multiUser;
     if (multiUser !== undefined && (!multiUser || typeof multiUser !== "object" || Array.isArray(multiUser))) issues.push("multiUser must be an object ({ enabled: true or false })");
     else if (multiUser !== undefined && (multiUser as { enabled?: unknown }).enabled !== undefined && typeof (multiUser as { enabled?: unknown }).enabled !== "boolean") issues.push("multiUser.enabled must be true or false");
+    const maxAgents: unknown = multiUser && typeof multiUser === "object" ? (multiUser as { maxAgentsPerUser?: unknown }).maxAgentsPerUser : undefined;
+    if (maxAgents !== undefined && (typeof maxAgents !== "number" || !Number.isInteger(maxAgents) || maxAgents < 1 || maxAgents > MAX_AGENTS_PER_USER_LIMIT)) issues.push(`multiUser.maxAgentsPerUser must be a whole number from 1 to ${MAX_AGENTS_PER_USER_LIMIT}`);
+  }
+
+  // Signed forwarded identity (#394): the Console's public keys, and, where it is enforced, a default session that
+  // would open a User's Console conversation (only when this write sets or changes it).
+  issues.push(...consoleIdentityConfigIssues(config, options.before));
+  const defaultSessionKey: unknown = typeof config.session?.defaultSessionKey === "string" ? config.session.defaultSessionKey.trim() : config.session?.defaultSessionKey;
+  const storedDefault: unknown = (options.before as MindStoneConfig | undefined)?.session?.defaultSessionKey;
+  const beforeDefault: unknown = typeof storedDefault === "string" ? storedDefault.trim() : storedDefault;
+  if (consoleIdentityEnforced(config) && defaultSessionKey !== beforeDefault && namesUserConsoleSession(defaultSessionKey)) {
+    issues.push("session.defaultSessionKey can't be a User's Console conversation");
   }
 
   // The usage price table and retention (#323).
@@ -297,9 +347,10 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
   return issues;
 }
 
+/** Writes the config whole (never partly written, for a reader at the same moment), through a link to its target, keeping its mode. */
 export function writeMindStoneConfig(configPath: string, config: MindStoneConfig): void {
-  mkdirSync(dirname(configPath), { recursive: true });
-  writeFileSync(configPath, stableJson(config), "utf-8");
+  const { target, mode, owner } = configWriteTarget(configPath);
+  writeFileAtomicSync(target, stableJson(config), mode, owner);
 }
 
 function withDefaultOnboardingConfig(config: MindStoneConfig): MindStoneConfig {
@@ -513,8 +564,8 @@ async function configureGateway(config: MindStoneConfig, prompter: MindStoneProm
 }
 
 function providerAuthMethod(providerId: string): string {
-  if (["openai-codex", "github-copilot"].includes(providerId)) return "subscription/OAuth";
-  if (providerId === "anthropic") return "Claude subscription OAuth or API key";
+  if (subscriptionSignInOffered(providerId)) return "ChatGPT Plus/Pro sign-in";
+  if (providerId === "anthropic") return "API key";
   return "API key/env/auth file";
 }
 
@@ -562,8 +613,9 @@ function defaultProviderEnvVar(providerId: string): string {
   return map[providerId] ?? `${providerId.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_API_KEY`;
 }
 
+/** Only the sign-ins MindStone offers (#497): ChatGPT Plus/Pro for now. */
 function supportsSubscriptionLogin(providerId: string): boolean {
-  return ["openai-codex", "anthropic", "github-copilot"].includes(providerId);
+  return subscriptionSignInOffered(providerId);
 }
 
 async function maybeSetupProviderAuth(params: {
@@ -589,7 +641,7 @@ async function maybeSetupProviderAuth(params: {
     { value: "skip", label: "Skip account connection for now", hint: "you can still choose a model; live calls will fail until auth exists" },
   ];
   if (supportsSubscriptionLogin(params.provider.id)) {
-    authOptions.push({ value: "login", label: "Use subscription/OAuth login", hint: "ChatGPT Plus/Pro, Claude Pro/Max, or Copilot; MindStone connects it here" });
+    authOptions.push({ value: "login", label: "Use subscription/OAuth login", hint: "ChatGPT Plus/Pro; MindStone connects it here" });
   }
   authOptions.push(
     { value: "env", label: "Use an environment variable", hint: `stores $${defaultProviderEnvVar(params.provider.id)} in isolated auth.json` },
@@ -708,7 +760,7 @@ async function finishCustomProviderRegistration(params: CustomProviderSetupParam
       [
         `Could not update the isolated models.json: ${result.error}`,
         `File: ${result.path}`,
-        "Fix or remove that file, then rerun this setup.",
+        modelsJsonNextStep(result.error),
       ].join("\n"),
       "Provider registration failed",
     );
@@ -757,7 +809,8 @@ async function setupLocalModelProvider(params: CustomProviderSetupParams): Promi
     ...params,
     preset,
     baseUrl,
-    apiKey,
+    // The key entered here is stored as it is typed: "$NAME" or "!cmd" in it is text, not a variable or a command.
+    apiKey: apiKey === undefined ? undefined : literalConfigValue(apiKey),
     probeApiKey: apiKey,
     manualModelHint: "model id as served, e.g. llama3.1:8b",
   });
@@ -792,10 +845,19 @@ async function setupOllamaCloudProvider(params: CustomProviderSetupParams): Prom
   let apiKey: string | undefined;
   let probeApiKey: string | undefined;
   if (keyChoice === "env") {
+    // Ollama Cloud's key is read only from OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY: any other name would
+    // be refused when the key is used.
+    const keyEnvProblem = (name: string) => (OLLAMA_CLOUD_KEY_ENV_NAMES.includes(name) ? undefined : `${providerKeyRule(preset.providerId)}`);
     const envVar = trimOrUndefined(await prompter.text({
       message: "API key environment variable",
-      initialValue: "OLLAMA_API_KEY",
-    })) ?? "OLLAMA_API_KEY";
+      initialValue: "MINDSTONE_OLLAMA_CLOUD_API_KEY",
+      validate: (value) => (value.trim() ? keyEnvProblem(value.trim()) : undefined),
+    })) ?? "MINDSTONE_OLLAMA_CLOUD_API_KEY";
+    const envProblem = keyEnvProblem(envVar);
+    if (envProblem) {
+      await prompter.note(`${envProblem}. Rerun this setup and choose one of those variables, or paste the key.`, "Variable not used");
+      return undefined;
+    }
     apiKey = `$${envVar}`;
     probeApiKey = process.env[envVar];
     if (!probeApiKey) {
@@ -811,7 +873,7 @@ async function setupOllamaCloudProvider(params: CustomProviderSetupParams): Prom
       sensitive: true,
     }));
     if (!probeApiKey) return undefined;
-    apiKey = probeApiKey;
+    apiKey = literalConfigValue(probeApiKey);
   } else {
     await prompter.note(
       "Without a key the provider stays unavailable to routing. Rerun `mindstone config --section routing` after you have one.",
@@ -1521,7 +1583,8 @@ async function ensureDecisionModelProvider(config: MindStoneConfig, decisionMode
       [
         `Could not update the isolated models.json: ${result.error}`,
         `File: ${result.path}`,
-        `The decision model ${decisionModel} will be refused until the ${preset.name} provider exists: fix or remove that file, then rerun this setup.`,
+        `The decision model ${decisionModel} will be refused until the ${preset.name} provider exists.`,
+        modelsJsonNextStep(result.error),
       ].join("\n"),
       "Provider registration failed",
     );
@@ -1675,7 +1738,9 @@ export async function runMindStoneConfigWizard(
     after = next;
   }
 
-  const issues = validateMindStoneConfig(after, { before });
+  // An identity or user file this run sets (the agent id's default `agents/<id>/...` included) opens only folders in
+  // agents/ named as the disk stores them (#674, resolveAgentFile): never one stored under another spelling.
+  const issues = [...validateMindStoneConfig(after, { before }), ...configAgentFolderSpellingIssues(after, before, configPath)];
   if (issues.length > 0) {
     await prompter.note(issues.map((issue) => `- ${issue}`).join("\n"), "Config validation failed");
     throw new Error("MindStone config validation failed");
@@ -2088,6 +2153,9 @@ function resolveOnboardingAgentPaths(config: MindStoneConfig, configPath: string
   const fromId = (file: string): string => {
     const path = resolvePathRelativeToConfig(`agents/${agentId}/${file}`, configPath);
     if (!isConfigId(agentId) || !isInsideFolder(agentsRoot, path)) throw new Error("the default agent's id isn't one folder name in the agents folder");
+    // Its folder by its exact name (#674, agentFolder): an entry stored under another spelling is another folder's.
+    const found = agentFolder(agentsRoot, agentId);
+    if (!found.ok && found.reason !== "missing") throw new Error("the default agent's folder in the agents folder is stored under another spelling (or can't be read), so its files would be another folder's");
     // A link there, even one to nothing, is never written through (the folder check can't follow a link to nothing).
     for (const at of [path, `${path}.pre-onboarding-placeholder.bak`]) {
       let link = false;
@@ -2100,11 +2168,16 @@ function resolveOnboardingAgentPaths(config: MindStoneConfig, configPath: string
     }
     return path;
   };
-  return {
-    agentId,
-    identityPath: agent?.identityPath ? resolvePathRelativeToConfig(agent.identityPath, configPath) : fromId("IDENTITY.md"),
-    userPath: agent?.userPath ? resolvePathRelativeToConfig(agent.userPath, configPath) : fromId("USER.md"),
+  // A configured file goes through the one resolver (#674, resolveAgentFile): every folder it names in agents/ (setup's
+  // own `agents/<id>/...` included) must be named as the disk stores it, so one stored under another spelling or
+  // reached from outside agents/ through a link is another folder's, and nothing is written there.
+  const fileOf = (kind: AgentFileKind, file: string): string => {
+    const configured = resolveAgentFile({ configPath, agentId, agent, kind });
+    if (!configured.ok && configured.reason === "unset") return fromId(file);
+    if (!configured.ok) throw new Error("the default agent's file names a folder in the agents folder stored under another spelling, reached from outside it through a link, or that can't be read, so it would be another folder's");
+    return configured.path;
   };
+  return { agentId, identityPath: fileOf("identity", "IDENTITY.md"), userPath: fileOf("user", "USER.md") };
 }
 
 function readFileIfExists(path: string): string | undefined {

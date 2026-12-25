@@ -207,6 +207,9 @@ c.setdefault("gateway", {})["auth"] = {"mode": "none"}
 c["gateway"].setdefault("http", {}).setdefault("chatCompletions", {})["enabled"] = True
 c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(root / "stub-pi-agent"), "builtinTools": [], "noExtensions": True, "additionalExtensionPaths": [str(root / "slow-load.ts")], "noSkills": True, "noContextFiles": True}}
 c["workspace"] = {"root": os.environ["WORK"]}
+# The "Available to turn on" block (#462) lists the built-ins that are off on every turn; the trimmed-window cases send
+# a paste sized against the context window, so the block is off here. smoke-skill-availability.sh checks it.
+c["skills"] = {**c.get("skills", {}), "listAvailable": False}
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
 
@@ -229,6 +232,8 @@ require("http").createServer((req, res) => {
     const seen = (Array.isArray(body.messages) ? body.messages : []).filter((m) => m.role === "user" || m.role === "assistant").map((m) => m.role + ":" + text(m));
     n += 1;
     fs.appendFileSync(process.env.STUB_LOG, JSON.stringify(seen) + "\n");
+    // A Pi summary request (a compaction) has a system prompt that opens with this line: SUMMARIZATION_SYSTEM_PROMPT in vendor/pi/packages/coding-agent/src/core/compaction/utils.ts, used by compaction.ts and branch-summarization.ts. Its log line number is kept apart, so turn() can tell it from a chat request.
+    if ((Array.isArray(body.messages) ? body.messages : []).some((m) => m.role === "system" && text(m).startsWith("You are a context summarization assistant."))) fs.appendFileSync(process.env.STUB_LOG + ".compaction", n + "\n");
     const last = seen.filter((s) => s.startsWith("user:")).at(-1) || "user:";
     let ctl = {}; try { ctl = JSON.parse(fs.readFileSync(process.env.STUB_CTL, "utf8")); } catch {}
     if (ctl.failOnce && !fs.existsSync(process.env.STUB_CTL + "." + ctl.failOnce)) { fs.writeFileSync(process.env.STUB_CTL + "." + ctl.failOnce, ""); ctl.status = 500; }
@@ -274,7 +279,11 @@ async function turn(label, conversation, messages, options = {}) {
   const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model: options.model ?? "mindstone/default", messages, ...(options.metadata ? { metadata: options.metadata } : {}) }), signal: options.signal ?? AbortSignal.timeout(120000) });
   const body = await response.json().catch(() => ({}));
   if (response.status !== 200 && !options.mayFail) fail(label + ": status " + response.status + " " + JSON.stringify(body).slice(0, 300));
-  const saw = JSON.parse(fs.readFileSync(process.env.STUB_LOG, "utf8").trim().split("\n").at(-1));
+  const stubLines = fs.readFileSync(process.env.STUB_LOG, "utf8").trim().split("\n");
+  // A compaction request after the reply is Pi's own: when it is the last request the model was sent, the check below would read it as the turn's input. The fixture has outgrown its token budget; say so.
+  const compactionFile = process.env.STUB_LOG + ".compaction";
+  if (fs.existsSync(compactionFile) && fs.readFileSync(compactionFile, "utf8").split("\n").includes(String(stubLines.length))) fail("a compaction request reached the stub during " + label + "; the fixture no longer fits under the threshold");
+  const saw = JSON.parse(stubLines.at(-1));
   return { status: response.status, reply: body.choices?.[0]?.message?.content ?? "", saw };
 }
 const ctl = (orders) => fs.writeFileSync(process.env.STUB_CTL, JSON.stringify(orders));
@@ -407,7 +416,7 @@ expect("the record followed the edited first message: a regenerate sees the turn
 {
   const held = [];
   for (let i = 1; i <= 6; i += 1) { held.push(U(`Turn ${i}: remember the number ${i * 7}.`)); const r = await turn("conv-trim252 setup", "conv-trim252", [...held], { history: FULL, parent: i === 1 ? ROOT : "msg-" + (i - 1) }); held.push(A(r.reply)); }
-  const pasted = U("Here is a long document to summarise:\n" + "lorem ipsum dolor sit amet ".repeat(4000).trimEnd());
+  const pasted = U("Here is a long document to summarise:\n" + "lorem ipsum dolor sit amet ".repeat(2000).trimEnd());
   t = await turn("a long conversation trimmed to its newest message", "conv-trim252", [pasted], { history: FULL, parent: "msg-6-reply" });
   expect("trimmed to the newest message (its parent the previous reply): the session keeps every turn", t.saw, [...held, pasted]);
   held.push(pasted, A(t.reply));

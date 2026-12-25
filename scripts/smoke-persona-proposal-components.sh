@@ -440,6 +440,19 @@ if (!found) { console.error("no " + process.env.KIND + " card for " + process.en
 process.stdout.write(found.id);' "${DATA}/approvals/actions.json"
 }
 status_of() { ID="$1" node -e 'const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).actions; process.stdout.write(a.find((x) => x.id === process.env.ID)?.status ?? "none");' "${DATA}/approvals/actions.json"; }
+# tty_record <recording> <command...>: run a command on a pseudo-terminal and record its output (#608). The two
+# `script` flavors take different arguments: BSD/macOS `script -q <file> <command...>`, util-linux
+# `script -q -c "<command>" <file>`.
+tty_record() {
+  local recording="$1"; shift
+  if script --version 2>&1 | grep -qi 'util-linux'; then
+    local command
+    printf -v command '%q ' "$@"
+    script -q -c "${command% }" "${recording}"
+  else
+    script -q "${recording}" "$@"
+  fi
+}
 
 NEW_SKILL='{"id":"beta-new","label":"Beta","description":"A proposed skill.","whenToUse":["when asked"],"outputs":["a note"],"safetyNotes":["none"],"instructions":"# Beta\n\nSkill body SKILLBODY-beta-new."}'
 P2_JSON='{"id":"p2","name":"Proposed Two","voice":"Plain and short.","components":{"skills":["alpha-skill"],"knowledgebases":["g1"],"new":{"skills":['"${NEW_SKILL}"'],"workflows":[{"id":"wf-p2","steps":[{"id":"route-it","kind":"route","when":{"messagePrefix":"p2:"}}]}],"privateKnowledgebases":[{"id":"notes","sources":[{"text":"# Notes\n\nThe private reference code is PPROP-9901 for this collection."}]}]}}}'
@@ -451,8 +464,9 @@ node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));
 PERSONA_CARD="$(card p2 persona_create)"; SKILL_CARD="$(card p2 skill_install)"; WF_CARD="$(card p2 workflow_create)"; KB_CARD="$(card p2 persona_kb_create)"
 # The owner's turn was told this install's ids (#160).
 node -e 'const l=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean); process.stdout.write(JSON.parse(l.pop()).messages.map((m)=>m.text??"").join("\n"))' "${CAPTURE}" > "${TEMP_RUNTIME}/owner.prompt"
-# qa is installed by default (#360), so it is listed with the sentinel skill.
-grep -qF "installed skills: alpha-skill, qa; workflows: none; shared knowledge bases: g1." "${TEMP_RUNTIME}/owner.prompt" || { echo "the owner's turn wasn't told this install's ids: $(grep -o 'On this install.*' "${TEMP_RUNTIME}/owner.prompt")" >&2; exit 1; }
+# qa is installed by default (#360), and the other built-ins too, off by default (#462): a persona can list them (it
+# brings them on), so they are listed with the sentinel skill.
+grep -qF "installed skills: alpha-skill, assessment-plan, calendar-help, control-mapping, deck-builder, deck-review, deliverable-tracker, email-triage, exec-summary, findings-writeup, integration-builder, market-research, meeting-notes, policy-gap-review, proposal-writer, qa; workflows: none; shared knowledge bases: g1." "${TEMP_RUNTIME}/owner.prompt" || { echo "the owner's turn wasn't told this install's ids: $(grep -o 'On this install.*' "${TEMP_RUNTIME}/owner.prompt")" >&2; exit 1; }
 echo "cards ok"
 # The CLI shows everything each card holds before it is approved (#125 review).
 shows() { # shows <card> <text>...
@@ -637,9 +651,15 @@ const fs = require("fs"); const f = process.argv[1]; const store = JSON.parse(fs
 store.actions.push({ id: "00000000-dead-4bee-8000-000000000003", kind: "memory_write", connectorId: "chat", status: "pending", summary: "memory write proposal: notes/x.md",
   memory: { path: "notes/x\u001b[8m.md", content: "Visible line.\n\u001b[8mHIDDEN-MEM\u001b[0m\nTag:\u{E0041}\u{E0042}\nEnd." } });
 fs.writeFileSync(f, JSON.stringify(store));' "${DATA}/approvals/actions.json"
-(sleep 3; printf '\r') | script -q "${TEMP_RUNTIME}/prompt.rec" ./scripts/mindstone approvals approve 00000000-dead-4bee-8000-000000000003 >/dev/null 2>&1 || true
-grep -q 'u{1b}\[8mHIDDEN-MEM' "${TEMP_RUNTIME}/prompt.rec" || { echo "the approve prompt didn't show the memory content: $(cat -v "${TEMP_RUNTIME}/prompt.rec" | head -40)" >&2; exit 1; }
-if grep -q $'\x1b\[8mHIDDEN' "${TEMP_RUNTIME}/prompt.rec" || grep -q $'\xf3\xa0\x81\x81' "${TEMP_RUNTIME}/prompt.rec"; then echo "the approve prompt sent a raw escape or tag character to the terminal" >&2; exit 1; fi
+PROMPT_REC="${TEMP_RUNTIME}/prompt.rec"
+rm -f "${PROMPT_REC}"
+# The prompt is declined (the \r answers no), so the CLI's own status isn't the check: a recording is. Without one,
+# the check below would read a missing file, so say plainly that nothing was recorded.
+prompt_status=0
+(sleep 3; printf '\r') | tty_record "${PROMPT_REC}" ./scripts/mindstone approvals approve 00000000-dead-4bee-8000-000000000003 >"${TEMP_RUNTIME}/prompt.out" 2>&1 || prompt_status=$?
+[[ -s "${PROMPT_REC}" ]] || { echo "the approve prompt was not recorded, or script refused to start (script exited ${prompt_status}): $(cat -v "${TEMP_RUNTIME}/prompt.out" 2>/dev/null | head -20)" >&2; exit 1; }
+grep -q 'u{1b}\[8mHIDDEN-MEM' "${PROMPT_REC}" || { echo "the approve prompt didn't show the memory content: $(cat -v "${PROMPT_REC}" | head -40)" >&2; exit 1; }
+if grep -q $'\x1b\[8mHIDDEN' "${PROMPT_REC}" || grep -q $'\xf3\xa0\x81\x81' "${PROMPT_REC}"; then echo "the approve prompt sent a raw escape or tag character to the terminal" >&2; exit 1; fi
 [[ "$(status_of 00000000-dead-4bee-8000-000000000003)" == pending ]] || { echo "the cancelled prompt decided the card" >&2; exit 1; }
 ./scripts/mindstone approvals show 00000000-dead-4bee-8000-000000000003 > "${TEMP_RUNTIME}/mem-show.txt"
 # (The CLI's own colours are escapes too: only the proposal's own sequence is looked for.)

@@ -1,5 +1,6 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { PERSONA_COMPONENT_LIMITS } from "../channels/approval.js";
 
 /**
  * A persona the agent proposes for itself (#105), held on a `persona_create`
@@ -31,6 +32,7 @@ export const PERSONA_PROPOSAL_INSTRUCTIONS = [
   '"components":{"skills":[],"workflows":[],"knowledgebases":[],"new":{"skills":[],"workflows":[],"privateKnowledgebases":[]}}',
   "The block is removed from what the user sees, so say in a sentence or two what the persona is. Don't say yourself that it is up for approval or where to approve it: where the owner reads your reply, that is added for them. A persona sets your voice, working style, and the skills, workflows and knowledge bases you use in it: it never overrides your core identity, the user's boundaries or safety rules. Don't claim it is active until the user says they switched to it.",
   "Once switched to, a persona is used in every chat, including other people's chats and connectors, so keep private details about the user out of it and out of its knowledge bases: those belong in USER.md.",
+  "Never propose a persona just to carry a name. A name the user gives you is a name change, proposed on its own (its format is in your instructions where you can propose one), not a persona.",
 ].join("\n");
 
 /** The ids a persona proposal can list (#160): what the owner has installed now. */
@@ -52,7 +54,9 @@ const CATALOG_SHOWN = 40;
 export function personaProposalInstructions(catalog?: PersonaComponentCatalog, lastProposalFeedback?: string): string {
   // What happened to the proposal in the agent's last reply (#416): `lastPersonaProposalFeedback`'s line.
   const feedback = lastProposalFeedback?.trim() ? [lastProposalFeedback.trim()] : [];
-  if (!catalog) return [PERSONA_PROPOSAL_INSTRUCTIONS, ...feedback].join("\n");
+  // Each list field's exact shape, with the code's own caps (#448: a list of objects where ids belong is refused).
+  const lists = `Each list is a JSON array: \`boundaries\` holds up to ${LIMITS.boundaries} one-line strings; \`components.skills\`, \`components.workflows\` and \`components.knowledgebases\` each hold up to ${PERSONA_COMPONENT_LIMITS.listed} ids as plain strings, never objects (for example "components":{"skills":["qa"]}, with an id that exists here); the lists under \`new\` hold whole new skills, workflows and knowledge bases as objects, within the limits above.`;
+  if (!catalog) return [PERSONA_PROPOSAL_INSTRUCTIONS, lists, ...feedback].join("\n");
   const shown = (ids: string[]) => {
     if (!ids.length) return "none";
     const head = ids.slice(0, CATALOG_SHOWN).join(", ");
@@ -60,12 +64,15 @@ export function personaProposalInstructions(catalog?: PersonaComponentCatalog, l
   };
   return [
     PERSONA_PROPOSAL_INSTRUCTIONS,
-    `On this install, the existing ids are: installed skills: ${shown(catalog.skills)}; workflows: ${shown(catalog.workflows)}; shared knowledge bases: ${shown(catalog.knowledgebases)}. List only the ones this persona needs from these, not all of them (or leave a list out: no skills listed means every skill), up to ${CATALOG_SHOWN} per list, and in a new workflow's steps name only these skills and knowledge bases, or new ones the persona brings. A listed id that isn't here is left out of the proposal, and your reply says which; a proposal whose lists end up empty, or whose new workflow names any other id, isn't saved.`,
+    lists,
+    `On this install, the existing ids are: installed skills: ${shown(catalog.skills)}; workflows: ${shown(catalog.workflows)}; shared knowledge bases: ${shown(catalog.knowledgebases)}. List only the ones this persona needs from these, not all of them (or leave a list out: no skills listed means every skill), up to ${PERSONA_COMPONENT_LIMITS.listed} per list, and in a new workflow's steps name only these skills and knowledge bases, or new ones the persona brings. A listed id that isn't here is left out of the proposal, and your reply says which; a proposal whose lists end up empty, or whose new workflow names any other id, isn't saved.`,
     ...feedback,
   ].join("\n");
 }
 
-const LIMITS = { name: 60, description: 300, voice: 1500, workingStyle: 1500, boundary: 300, boundaries: 12 };
+/** A persona proposal's text limits (the repair's shape text reads them too, #448). */
+export const PERSONA_PROPOSAL_TEXT_LIMITS = { name: 60, description: 300, voice: 1500, workingStyle: 1500, boundary: 300, boundaries: 12 } as const;
+const LIMITS = PERSONA_PROPOSAL_TEXT_LIMITS;
 
 /**
  * Characters an approver can't see: controls, format characters (bidi

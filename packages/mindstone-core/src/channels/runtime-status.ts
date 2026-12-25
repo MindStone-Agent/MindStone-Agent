@@ -13,12 +13,16 @@ import { resolveConnectorSendPolicy, type ConnectorSendPolicy } from "./approval
  * CLI READ it from any process. Failures land here instead of crashing the
  * Gateway — that is the visibility contract.
  */
-export type ConnectorRuntimeState = "running" | "stopped" | "error" | "never_started";
+export type ConnectorRuntimeState = "running" | "stopped" | "error" | "never_started" | "retrying";
 
 export type ConnectorRuntimeStatusFile = {
   connectorId: string;
   state: ConnectorRuntimeState;
   lastError?: string;
+  /** State `retrying` (#486): the failed start attempts so far. */
+  retryAttempt?: number;
+  /** State `retrying` (#486): when the next start attempt runs (ISO time). */
+  nextRetryAt?: string;
   startedAt?: string;
   stoppedAt?: string;
   inboundCount?: number;
@@ -78,7 +82,7 @@ export function getConnectorVisibilityStatuses(
     .map((connectorId) => {
       const channelConfig = channels[connectorId] ?? {};
       const ref = connectorCredentialRefFromChannelConfig(channelConfig);
-      const resolved = ref ? resolveConnectorCredential(ref, options) : undefined;
+      const resolved = ref ? resolveConnectorCredential(ref, { ...options, connectorId }) : undefined;
       const connectorDefault = getConnector(connectorId)?.defaultSendPolicy;
       const effective = resolveConnectorSendPolicy({ connectorDefault, channelConfig });
       return {

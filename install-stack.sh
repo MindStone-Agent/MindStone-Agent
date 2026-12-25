@@ -60,6 +60,12 @@ Options:
   --admin-email EMAIL   Create the Console admin without prompts: the password is
                         generated into <dir>/admin-password (mode 600), never printed
   --admin-name NAME     The admin's display name, 3 to 80 characters. Default: Admin
+  --console-port N      The Console's port on 127.0.0.1. Default: 3080. A port you give is
+                        never changed: if it is in use the installer stops. Without one, a
+                        busy default is replaced by a free port (you are asked at a
+                        terminal; otherwise the next free one, 3081 to 3099)
+  --gateway-port N      The gateway's port on 127.0.0.1. Default: 19789. The same way
+                        (otherwise the next free one, 19790 to 19809)
   --with-ollama         Also run Ollama in a container (Linux, or no Ollama on this machine)
   --without-ollama      Go back to Ollama on this machine (undoes --with-ollama)
   --ollama-url URL      Ollama as the gateway container sees it, ending in /v1.
@@ -79,13 +85,14 @@ Environment (only these names are read; COMPOSE_* and the other variables
 compose.yml uses come from <dir>/.env only, and are unset for the installer's
 own docker compose commands):
   MINDSTONE_DIR, MINDSTONE_REF, CONSOLE_REF
-  CONSOLE_PORT               the Console's port on 127.0.0.1. Default: 3080
-  MINDSTONE_GATEWAY_PORT     the gateway's port on 127.0.0.1. Default: 19789
+  CONSOLE_PORT               same as --console-port (the flag wins). Default: 3080
+  MINDSTONE_GATEWAY_PORT     same as --gateway-port (the flag wins). Default: 19789
   MINDSTONE_PROJECT          the Docker Compose project name. Default: mindstone-stack
   MINDSTONE_OLLAMA_BASE_URL  same as --ollama-url
-Set them on bash, not on curl:
+Give a port with its flag, as in
   curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/install-stack.sh | \
-    CONSOLE_PORT=3090 bash -s -- --admin-email you@example.com
+    bash -s -- --console-port 3090 --admin-email you@example.com
+A variable goes on bash, not on curl: CONSOLE_PORT=3090 bash -s -- ...
 
 Your own changes to the stack (a GPU for Ollama, extra mounts) go in
 <dir>/compose.override.yml: the installer uses it and never overwrites it.
@@ -98,8 +105,102 @@ log() { printf '\033[38;5;214m[MindStone]\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m[MindStone warning]\033[0m %s\n' "$*" >&2; }
 fail() {
   printf '\033[31m[MindStone install error]\033[0m %s\n' "$*" >&2
+  [[ -z "${ROLLBACK_ARMED}" ]] || rollback_refused_build
   exit 1
 }
+# A run that stops between the start of the build and the stack's start (#394: a refusal, a failed build, a crash, an
+# interrupt): the stack's images go back to the ids they had before it (a tag the build added is taken off), and .env,
+# compose.yml, librechat.yaml and console.env.example to what they were, so a later `docker compose up` (or the
+# Console's restart, which reads librechat.yaml) runs what was running, never what was refused. main records them
+# and arms this from just before the build until gateway.env has its key.
+ROLLBACK_ARMED=""
+ROLLBACK_IMAGES=""
+ROLLBACK_ENV_TEXT=""
+ROLLBACK_FILES_DIR=""
+ROLLBACK_FILES=(compose.yml librechat.yaml console.env.example)
+rollback_refused_build() {
+  local name id now images_failed=""
+  # A rollback can't be cut short by Ctrl-C or a TERM: it always runs to its end. A Ctrl-C still reaches the docker call
+  # running then, which docker may cancel; the read-back below then names that tag.
+  trap '' INT TERM
+  ROLLBACK_ARMED=""
+  # Each tag is then read back: what docker says it names now, not whether the command succeeded (the image it should
+  # name may be gone). One that isn't back, or that docker can't read back, is named, and the stack isn't called as it
+  # was.
+  while read -r name id; do
+    [[ -n "${name}" ]] || continue
+    if [[ -n "${id}" ]]; then
+      docker tag "${id}" "${name}" >/dev/null 2>&1 </dev/null || true
+    else
+      docker image rm "${name}" >/dev/null 2>&1 </dev/null || true
+    fi
+    now="$(image_id "${name}")" || now="(unreadable)"
+    [[ "${now}" != "${id}" ]] || continue
+    images_failed+=" ${name}"
+    if [[ -n "${id}" ]]; then
+      printf '\033[31m[MindStone install error]\033[0m %s\n' "The image ${name} couldn't be put back to ${id}: tag it back before the next docker compose up." >&2
+    else
+      printf '\033[31m[MindStone install error]\033[0m %s\n' "The image ${name} couldn't be taken off (it wasn't there before this run): remove it before the next docker compose up." >&2
+    fi
+  done <<<"${ROLLBACK_IMAGES}"
+  # .env and the files the run downloaded: each written beside itself, then renamed over it, so a file is the old one or
+  # the run's, never part of one (a full disk). A file that can't be put back doesn't stop the others; then the saved
+  # copies (.env's among them) are kept and named.
+  local file failed=""
+  if [[ -n "${ENV_FILE:-}" && -f "${ENV_FILE}" ]]; then
+    if (umask 077; if [[ -n "${ROLLBACK_ENV_TEXT}" ]]; then printf '%s\n' "${ROLLBACK_ENV_TEXT}" >"${ENV_FILE}.rollback"; else : >"${ENV_FILE}.rollback"; fi) && mv -f "${ENV_FILE}.rollback" "${ENV_FILE}"; then :
+    else rm -f "${ENV_FILE}.rollback"; failed+=" .env"; fi
+  fi
+  if [[ -n "${ROLLBACK_FILES_DIR}" && -n "${INSTALL_DIR:-}" ]]; then
+    for file in "${ROLLBACK_FILES[@]}"; do
+      if [[ -f "${ROLLBACK_FILES_DIR}/${file}" ]]; then
+        if cp "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}.rollback" && mv -f "${INSTALL_DIR}/${file}.rollback" "${INSTALL_DIR}/${file}"; then :
+        else rm -f "${INSTALL_DIR}/${file}.rollback"; failed+=" ${file}"; fi
+      else
+        rm -f "${INSTALL_DIR}/${file}" || failed+=" ${file}"
+      fi
+    done
+  fi
+  if [[ -n "${failed}" ]]; then
+    printf '\033[31m[MindStone install error]\033[0m %s\n' "Nothing was stopped or started, but${failed} couldn't be put back: the copies from before this run are in ${ROLLBACK_FILES_DIR:-(none)}. Copy them into ${INSTALL_DIR:-the install folder} before the next docker compose up or Console restart." >&2
+    # Kept: on_exit_rollback removes the folder only while this names it.
+    ROLLBACK_FILES_DIR=""
+  elif [[ -z "${images_failed}" ]]; then
+    printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was stopped or started: the stack's images, .env, compose.yml and librechat.yaml are as they were before this run." >&2
+  fi
+}
+# image_id NAME: the id of the image the tag NAME names, or nothing when docker says there is no such image. Returns 1
+# when docker can't say (the daemon not answering, say): a failed inspect counts as "no such image" only when docker
+# says so, since both exit 1.
+image_id() {
+  local id
+  if id="$(docker image inspect -f '{{.Id}}' "$1" 2>/dev/null </dev/null)"; then printf '%s' "${id}"; return 0; fi
+  [[ "$(docker image inspect -f '{{.Id}}' "$1" 2>&1 >/dev/null </dev/null)" == *"No such image"* ]]
+}
+# A service's own image in `docker compose config --format json` on stdin (indented two spaces a level, as Compose
+# prints it): its image:, or nothing when it names none. Read only inside that service's block of services.
+service_image() {
+  awk -v want="    \"$1\": {" '
+    !in_s { if ($0 == "  \"services\": {") in_s = 1; next }
+    !in_v { if ($0 ~ /^  [}]/) exit; if ($0 == want) in_v = 1; next }
+    /^    [}]/ { exit }
+    /^      "image": "/ { sub(/^      "image": "/, ""); sub(/",?$/, ""); print; exit }'
+}
+# Armed means the build has started and the stack hasn't: however the run ends (a crash under set -e or set -u, an
+# interrupt, a kill), the rollback runs. Decided by ROLLBACK_ARMED, never by $?: bash 3.2 gives an EXIT trap status 0
+# after an unbound-variable error, so an armed exit is made non-zero here.
+on_exit_rollback() {
+  local status=$?
+  if [[ -n "${ROLLBACK_ARMED:-}" ]]; then
+    rollback_refused_build
+    [[ "${status}" -ne 0 ]] || status=1
+  fi
+  [[ -z "${ROLLBACK_FILES_DIR:-}" ]] || rm -rf "${ROLLBACK_FILES_DIR}"
+  exit "${status}"
+}
+trap on_exit_rollback EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # ---------------------------------------------------------------------------
 # Helpers. Values are passed to awk through the environment, never as
@@ -145,6 +246,123 @@ random_hex() {
   else
     od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'
   fi
+}
+
+random_base64() {
+  # $1 bytes of randomness, as base64 on one line.
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -base64 "$1"
+  else
+    head -c "$1" /dev/urandom | base64
+  fi | tr -d '\r\n'
+}
+
+# ---------------------------------------------------------------------------
+# Signed identity (#394, docs/gateway/SIGNED_IDENTITY.md). The Console signs the identity it forwards with a key only
+# it holds (console.env's MINDSTONE_IDENTITY_SIGNING_KEY); the gateway verifies with the public half. Both are set up
+# here, in one run, and only when the Console and the gateway being installed both support it.
+GATEWAY_IDENTITY_MARKER="deploy/markers/signed-identity-v1"
+# Run with node in the Console image just built, which reads console.env: prints NO_SIGNER when the image doesn't
+# carry the signer's marker (a Console older than signed identity), NO_KEY when console.env has no usable key, and
+# otherwise the public key and its id. Never the private key. install-stack.ps1 runs the same script.
+read -r -d '' DERIVE_CONSOLE_KEY_JS <<'JS' || true
+const fs = require("fs");
+const crypto = require("crypto");
+if (!fs.existsSync("/app/packages/api/markers/signed-identity-signer-v1")) {
+  console.log("NO_SIGNER");
+  process.exit(0);
+}
+const match = /^ed25519-priv:([A-Za-z0-9+/]{43}=)$/.exec(process.env.MINDSTONE_IDENTITY_SIGNING_KEY || "");
+const seed = match ? Buffer.from(match[1], "base64") : Buffer.alloc(0);
+if (seed.length !== 32) {
+  console.log("NO_KEY");
+  process.exit(0);
+}
+try {
+  const privateKey = crypto.createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), seed]), format: "der", type: "pkcs8" });
+  const spki = crypto.createPublicKey(privateKey).export({ format: "der", type: "spki" });
+  const raw = spki.subarray(spki.length - 32);
+  console.log("PUBLIC_KEY=ed25519:" + raw.toString("base64"));
+  console.log("KEY_ID=" + crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16));
+} catch {
+  console.log("NO_KEY");
+}
+JS
+# Run with node in this install's gateway image, its data volume mounted read-only at /v, no network: whether Users'
+# agents are on (multiUser.enabled true, as the gateway reads it). Prints on, off (no config yet), or "unknown: " and why.
+read -r -d '' USERS_AGENTS_JS <<'JS' || true
+const fs = require("fs");
+let text;
+try {
+  text = fs.readFileSync("/v/data/config.json", "utf8");
+} catch (error) {
+  console.log(error && error.code === "ENOENT" ? "off" : "unknown: it couldn't be opened (" + ((error && error.code) || "error") + ")");
+  process.exit(0);
+}
+let config;
+try {
+  config = JSON.parse(text.replace(/^\uFEFF/, ""));
+} catch {
+  console.log("unknown: it doesn't parse as JSON");
+  process.exit(0);
+}
+console.log(config && config.multiUser && config.multiUser.enabled === true ? "on" : "off");
+JS
+# Run with node in the MindStone-Agent image just built, in its working folder: whether it carries the gateway's
+# verifier (signed identity's code, packages/mindstone-gateway/dist/identity-signature.js). Prints HAS_VERIFIER or
+# NO_VERIFIER. This covers a build context or a compose.override.yml that the files' marker can't speak for.
+read -r -d '' GATEWAY_VERIFIER_JS <<'JS' || true
+const fs = require("fs");
+console.log(fs.existsSync("packages/mindstone-gateway/dist/identity-signature.js") ? "HAS_VERIFIER" : "NO_VERIFIER");
+JS
+
+# Whether the MindStone-Agent being installed verifies signed identity: its files (a local checkout, or GitHub at the
+# pinned ref) carry the marker. Prints yes or no; returns 1 when GitHub can't be reached.
+gateway_verifies_identity() {
+  local files="$1" code
+  if [[ "${files}" == /* ]]; then
+    if [[ -f "${files}/${GATEWAY_IDENTITY_MARKER}" ]]; then printf yes; else printf no; fi
+    return 0
+  fi
+  code="$(curl -sSL --retry 3 -o /dev/null -w '%{http_code}' "${files}/${GATEWAY_IDENTITY_MARKER}" 2>/dev/null)" || code=""
+  case "${code}" in
+    200) printf yes ;;
+    404) printf no ;;
+    *) return 1 ;;
+  esac
+}
+
+# Whether the Console being installed signs identity: its files (a local checkout, the installer's clone, or GitHub at
+# the pinned ref) carry the signer's marker. Prints yes or no; returns 1 when GitHub can't be reached.
+CONSOLE_SIGNER_MARKER="packages/api/markers/signed-identity-signer-v1"
+console_signs_identity() {
+  local files="$1" code
+  if [[ "${files}" == /* ]]; then
+    if [[ -f "${files}/${CONSOLE_SIGNER_MARKER}" ]]; then printf yes; else printf no; fi
+    return 0
+  fi
+  code="$(curl -sSL --retry 3 -o /dev/null -w '%{http_code}' "${files}/${CONSOLE_SIGNER_MARKER}" 2>/dev/null)" || code=""
+  case "${code}" in
+    200) printf yes ;;
+    404) printf no ;;
+    *) return 1 ;;
+  esac
+}
+
+# Whether Users' agents are on in this install's gateway: on, off, or "unknown: " and why. Off when it has no data volume
+# yet (a fresh install has no flag).
+# Read with its own gateway image (the one its containers use, else the one compose built), without network.
+users_agents_state() {
+  local volume="${COMPOSE_PROJECT_NAME}_gateway-runtime" image="" out
+  docker volume inspect "${volume}" >/dev/null 2>&1 || { printf off; return 0; }
+  [[ ! -f "${INSTALL_DIR}/compose.yml" ]] || image="$(dc images -q gateway 2>/dev/null | head -n 1)" || image=""
+  if [[ -z "${image}" ]] && docker image inspect "${COMPOSE_PROJECT_NAME}-gateway" >/dev/null 2>&1; then image="${COMPOSE_PROJECT_NAME}-gateway"; fi
+  [[ -n "${image}" ]] || { printf 'unknown: there is no gateway image to read it with'; return 0; }
+  out="$(docker run --rm -i --network none --entrypoint node -v "${volume}:/v:ro" "${image}" - <<<"${USERS_AGENTS_JS}" 2>/dev/null)" || out=""
+  case "${out}" in
+    on | off | "unknown: "*) printf '%s' "${out}" ;;
+    *) printf "unknown: the gateway image couldn't read the volume" ;;
+  esac
 }
 
 sha256_hex() {
@@ -296,6 +514,11 @@ clone_console() {
   sgit -C "${next}" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD || { rm -rf "${next}"; fail "The Console at ${ref} could not be checked out."; }
   commit="$(sgit -C "${next}" rev-parse HEAD)"
   [[ -f "${next}/Dockerfile" && -f "${next}/mindstone/librechat.yaml" && -f "${next}/mindstone/.env.example" ]] || { rm -rf "${next}"; fail "The Console at ${ref} is not a MindStone Console checkout (no Dockerfile or mindstone/ files)."; }
+  # Signed identity (#394): a Console that can't sign, with Users' agents on, is refused before it replaces the stack's.
+  # (Refused or not decides whether the fetched files go: with Users' agents off, they replace the stack's as usual.)
+  if [[ "$(console_signs_identity "${next}")" == "no" ]]; then
+    (refuse_console_lockout) || { rm -rf "${next}"; exit 1; }
+  fi
   rm -rf "${dir}"
   [[ ! -e "${dir}" ]] || { rm -rf "${next}"; fail "${dir} could not be replaced (a folder you can't delete, from an earlier run as another user?). Remove it and run this again."; }
   mv "${next}" "${dir}" || fail "The Console's clone could not be moved into ${dir}."
@@ -362,7 +585,7 @@ print_delete_commands() {
   files="$(printf '%s ' "${CREATED_FILES[@]}")"
   cat <<MSG
 To delete the stack's data as well, which can't be undone:
-  docker volume rm ${project}_gateway-runtime ${project}_pi-agent ${project}_pi-sessions ${project}_console-data ${project}_meili-data ${project}_sandbox-token ${project}_egress-config
+  docker volume rm ${project}_gateway-runtime ${project}_pi-agent ${project}_pi-sessions ${project}_console-data ${project}_meili-data ${project}_sandbox-token ${project}_egress-config ${project}_skill-files
   docker volume rm ${project}_ollama-models    # only if you used --with-ollama
   cd "${INSTALL_DIR}" && rm -rf data updater backups ${CONSOLE_CLONE_NAME} ${CONSOLE_CLONE_NAME}.new ${CONSOLE_CLONE_NAME}.new.err && rm -f ${files}&& find . -maxdepth 1 -type f \( -name 'compose.yml.bak.*' -o -name 'librechat.yaml.bak.*' -o -name 'console.env.example.bak.*' \) -delete && cd .. && rmdir "${INSTALL_DIR}"
 (Only the files the installer made are deleted; rmdir then fails, and leaves the folder, if you added files of your own such as compose.override.yml.)
@@ -600,6 +823,7 @@ remove_updater_agent() {
 main() {
   local arg_ref="" arg_console_ref="" arg_ollama_url="" admin_email="" admin_name="" ollama_mode="" uninstall=0
   local arg_source="" arg_console_source="" from_github=0 updater_mode="" updater_flag=""
+  local arg_console_port="" arg_gateway_port=""
 
   INSTALL_DIR="${MINDSTONE_DIR:-${HOME}/${DEFAULT_DIR_NAME}}"
   while [[ $# -gt 0 ]]; do
@@ -612,6 +836,8 @@ main() {
       --from-github) from_github=1; shift ;;
       --admin-email) [[ $# -ge 2 ]] || fail "--admin-email needs an address"; admin_email="$2"; shift 2 ;;
       --admin-name) [[ $# -ge 2 ]] || fail "--admin-name needs a name"; admin_name="$2"; shift 2 ;;
+      --console-port) [[ $# -ge 2 ]] || fail "--console-port needs a port number"; arg_console_port="$2"; shift 2 ;;
+      --gateway-port) [[ $# -ge 2 ]] || fail "--gateway-port needs a port number"; arg_gateway_port="$2"; shift 2 ;;
       --with-ollama) ollama_mode="stack"; shift ;;
       --without-ollama) ollama_mode="host"; shift ;;
       --ollama-url) [[ $# -ge 2 ]] || fail "--ollama-url needs a URL"; arg_ollama_url="$2"; shift 2 ;;
@@ -700,7 +926,6 @@ MSG
   [[ -n "${CONSOLE_REF_NAME}" ]] || CONSOLE_REF_NAME="$(setting CONSOLE_REF "" "" main)"
   MINDSTONE_REF="${MINDSTONE_REF_NAME}"
   CONSOLE_REF="${CONSOLE_REF_NAME}"
-  CONSOLE_PORT="$(setting CONSOLE_PORT "" CONSOLE_PORT 3080)"
   # Local checkouts to build from: a flag, else the one an earlier run kept in
   # .env. No shell variable is read for these. A build context set in .env by
   # hand that isn't an absolute path (a git URL, say) is left as it is, and the
@@ -739,8 +964,91 @@ MSG
     # Compose reads the build context from .env: a path with characters it treats specially would be misread.
     [[ "${INSTALL_DIR}" =~ ^/[A-Za-z0-9._/@+\ -]*$ ]] || fail "${INSTALL_DIR}: the install folder's path may hold only letters, digits, spaces and . _ / @ + - for the Console to be built there. Choose another --dir."
   fi
-  MINDSTONE_GATEWAY_PORT="$(setting MINDSTONE_GATEWAY_PORT "" MINDSTONE_GATEWAY_PORT 19789)"
   COMPOSE_PROJECT_NAME="$(setting COMPOSE_PROJECT_NAME "" MINDSTONE_PROJECT mindstone-stack)"
+
+  # -------------------------------------------------------------------------
+  # The two host ports (#525), settled before anything is downloaded, cloned, built or asked.
+  # A port given by a flag or by CONSOLE_PORT / MINDSTONE_GATEWAY_PORT is the person's choice and is
+  # never changed: if it is in use, the run stops. A port nobody chose (the default, or the one .env
+  # kept) that is in use is replaced: at a terminal the person is asked, otherwise the next free port
+  # in a small range is taken and said so. A port this stack's own containers publish is free (a re-run).
+  PORT_NOTES=()
+  port_usable() { # whether PORT is free, or published by this stack already
+    ! port_in_use "$1" || port_is_ours "$1"
+  }
+  valid_port_number() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+  next_free_port() { # next_free_port LOW HIGH START AVOID: the first free port from START up, then from LOW; empty when none
+    local low="$1" high="$2" start="$3" avoid="$4" p
+    (( start >= low && start <= high )) || start="${low}"
+    for (( p = start; p <= high; p++ )); do
+      [[ "${p}" != "${avoid}" ]] && ! port_in_use "${p}" && { printf '%s' "${p}"; return; }
+    done
+    for (( p = low; p < start; p++ )); do
+      [[ "${p}" != "${avoid}" ]] && ! port_in_use "${p}" && { printf '%s' "${p}"; return; }
+    done
+    return 0
+  }
+  choose_port() { # choose_port VAR LABEL FLAG ENV_NAME ARG DEFAULT LOW HIGH OTHER OTHER_LABEL OTHER_EXPLICIT  (sets VAR)
+    local var="$1" label="$2" flag="$3" env_name="$4" arg="$5" default="$6" low="$7" high="$8" other="$9" other_label="${10}" other_explicit="${11}"
+    local explicit_via="" value stored suggestion answer reason heading
+    if [[ -n "${arg}" ]]; then explicit_via="${flag}"
+    elif [[ -n "${!env_name:-}" ]]; then explicit_via="${env_name}"
+    fi
+    value="$(setting "${env_name}" "${arg}" "${env_name}" "${default}")"
+    valid_port_number "${value}" || fail "Not a port number: ${value}${explicit_via:+ (${explicit_via})}"
+    value=$((10#${value}))
+    if [[ -n "${explicit_via}" ]]; then
+      # Both ports given, and the same: the only conflict that stops the run. A port given alone that
+      # is the other one's default moves the other one.
+      [[ "${value}" != "${other}" || "${other_explicit}" != 1 ]] || fail "The Console and the gateway can not share port ${value} (${explicit_via}). Choose another with ${flag} <port>."
+      port_usable "${value}" || fail "Port ${value} on 127.0.0.1 is already in use (${explicit_via}). Stop what uses it, or choose another port with ${flag} <port>."
+      printf -v "${var}" '%s' "${value}"
+      return
+    fi
+    if [[ "${value}" != "${other}" ]] && port_usable "${value}"; then
+      printf -v "${var}" '%s' "${value}"
+      return
+    fi
+    stored="${value}"
+    if [[ "${value}" == "${other}" ]]; then
+      reason="${stored} is the ${other_label}'s port"
+      heading="Port ${stored} is the ${other_label}'s port."
+    else
+      reason="${stored} is in use"
+      heading="Port ${stored} is in use."
+    fi
+    suggestion="$(next_free_port "${low}" "${high}" "$((value + 1))" "${other}")"
+    if have_tty; then
+      while :; do
+        if [[ -n "${suggestion}" ]]; then printf '%s Port for the %s [%s]: ' "${heading}" "${label}" "${suggestion}" >/dev/tty
+        else printf '%s Port for the %s: ' "${heading}" "${label}" >/dev/tty
+        fi
+        IFS= read -r answer </dev/tty || fail "No answer for the ${label} port. Choose one with ${flag} <port>."
+        [[ -n "${answer}" ]] || answer="${suggestion}"
+        if [[ -z "${answer}" ]]; then printf 'Enter a port number.\n' >/dev/tty
+        elif ! [[ "${answer}" =~ ^[0-9]{1,5}$ ]]; then printf 'That is not a port number.\n' >/dev/tty
+        elif (( 10#${answer} < 1024 || 10#${answer} > 65535 )); then printf 'The port must be from 1024 to 65535.\n' >/dev/tty
+        elif [[ "$((10#${answer}))" == "${other}" ]]; then printf 'That is the other port the stack uses (%s).\n' "${other}" >/dev/tty
+        elif ! port_usable "$((10#${answer}))"; then printf 'Port %s is in use too.\n' "$((10#${answer}))" >/dev/tty
+        else suggestion="$((10#${answer}))"; break
+        fi
+      done
+    else
+      [[ -n "${suggestion}" ]] || fail "${heading} No port from ${low} to ${high} is free. Stop what uses it, or choose a port with ${flag} <port>."
+    fi
+    printf -v "${var}" '%s' "${suggestion}"
+    PORT_NOTES+=("$(printf '%s' "${label:0:1}" | tr '[:lower:]' '[:upper:]')${label:1} port changed from ${stored} to ${suggestion} because ${reason}.")
+    log "${PORT_NOTES[${#PORT_NOTES[@]}-1]}"
+  }
+  local gateway_first gateway_given=0 console_given=0 gateway_via=""
+  gateway_first="$(setting MINDSTONE_GATEWAY_PORT "${arg_gateway_port}" MINDSTONE_GATEWAY_PORT 19789)"
+  if [[ -n "${arg_gateway_port}" ]]; then gateway_given=1; gateway_via=" (--gateway-port)"
+  elif [[ -n "${MINDSTONE_GATEWAY_PORT:-}" ]]; then gateway_given=1; gateway_via=" (MINDSTONE_GATEWAY_PORT)"
+  fi
+  if [[ -n "${arg_console_port}" || -n "${CONSOLE_PORT:-}" ]]; then console_given=1; fi
+  valid_port_number "${gateway_first}" || fail "Not a port number: ${gateway_first}${gateway_via}"
+  choose_port CONSOLE_PORT Console --console-port CONSOLE_PORT "${arg_console_port}" 3080 3081 3099 "$((10#${gateway_first}))" gateway "${gateway_given}"
+  choose_port MINDSTONE_GATEWAY_PORT gateway --gateway-port MINDSTONE_GATEWAY_PORT "${arg_gateway_port}" 19789 19790 19809 "${CONSOLE_PORT}" Console "${console_given}"
   local profiles ollama_url
   profiles="$(env_get "${ENV_FILE}" COMPOSE_PROFILES)"
   case "${ollama_mode}" in
@@ -753,12 +1061,6 @@ MSG
   previous_ollama_url="$(env_get "${ENV_FILE}" OLLAMA_BASE_URL)"
   ollama_url="$(setting OLLAMA_BASE_URL "${ollama_url}" MINDSTONE_OLLAMA_BASE_URL "${HOST_OLLAMA_URL}")"
 
-  for port in "${CONSOLE_PORT}" "${MINDSTONE_GATEWAY_PORT}"; do
-    if ! [[ "${port}" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
-      fail "Not a port number: ${port}"
-    fi
-  done
-  [[ "${CONSOLE_PORT}" != "${MINDSTONE_GATEWAY_PORT}" ]] || fail "CONSOLE_PORT and MINDSTONE_GATEWAY_PORT must differ."
   [[ "${COMPOSE_PROJECT_NAME}" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "MINDSTONE_PROJECT must be lowercase letters, digits, - and _."
   for ref in "${MINDSTONE_REF}" "${CONSOLE_REF}"; do
     # The refs go into download URLs and into git: no "..", which a URL path collapses into
@@ -795,6 +1097,46 @@ MSG
   if [[ "${console_clone}" == "1" ]]; then
     console_ref_check="$(pin_ref "the MindStone Console" "${CONSOLE_GIT_URL}" "${CONSOLE_REPO}" "${CONSOLE_REF_NAME}" "--console-ref v0.2.4-beta")" || exit 1
   fi
+  # Signed identity (#394): whether the MindStone-Agent being installed verifies it, which Users' agents need. Checked
+  # here on its files, before anything is written, and again on the image built (after the build, before anything
+  # stops or starts), which a build context or compose.override.yml can change.
+  local gateway_verifies="" users_agents=""
+  # A refusal when Users' agents can't be read: refuse_unreadable_flag STATE WHAT WAY_OUT.
+  refuse_unreadable_flag() {
+    fail "Whether Users' agents are on couldn't be read from the gateway's config.json (data/config.json in the ${COMPOSE_PROJECT_NAME}_gateway-runtime volume): ${1#unknown: }. $2, which Users' agents need. Fix config.json (the gateway's mindstone doctor names the problem; if its image is gone, start the stack once), or $3, then re-run."
+  }
+  local identity_files="${RAW_MSA}/${MINDSTONE_REF}"
+  [[ -z "${MINDSTONE_SOURCE}" ]] || identity_files="${MINDSTONE_SOURCE}"
+  gateway_verifies="$(gateway_verifies_identity "${identity_files}")" || fail "github.com/${MSA_REPO} couldn't be reached to check MindStone-Agent at ${MINDSTONE_REF_NAME}. Check this machine's internet connection and run this again."
+  if [[ "${gateway_verifies}" != "yes" ]]; then
+    users_agents="$(users_agents_state)"
+    case "${users_agents}" in
+      off) ;;
+      on) fail "MindStone-Agent at ${MINDSTONE_REF_NAME} predates signed identity (it has no ${GATEWAY_IDENTITY_MARKER}), which Users' agents need: install a version that has it, or turn multiUser.enabled off first. Nothing was changed." ;;
+      *) refuse_unreadable_flag "${users_agents}" "MindStone-Agent at ${MINDSTONE_REF_NAME} predates signed identity" "install a version that has it" ;;
+    esac
+  fi
+  # A Console that can't sign, while Users' agents are on: the gateway would have no Console key and refuse every
+  # Console request that names a user. Refused, never installed with enforcement quietly off (#394). Checked as early
+  # as the Console's files can be read (a checkout here; a clone here on GitHub at its pinned commit, then its files
+  # before they replace the stack's), and in every case again in the Console image, before anything is stopped or
+  # started. A Console built from a git URL (CONSOLE_BUILD_CONTEXT in .env) is checked in its image only: GitHub's files
+  # at CONSOLE_REF aren't what compose builds there, so its build comes first.
+  refuse_console_lockout() {
+    [[ -n "${users_agents}" ]] || users_agents="$(users_agents_state)"
+    case "${users_agents}" in
+      off) ;;
+      on) fail "Users' agents are on, but this Console can't sign requests: update the Console (CONSOLE_REF) or turn multiUser.enabled off, then re-run." ;;
+      *) refuse_unreadable_flag "${users_agents}" "This Console can't sign requests" "install a Console release that signs (CONSOLE_REF)" ;;
+    esac
+  }
+  local console_signs=""
+  if [[ -n "${CONSOLE_SOURCE}" ]]; then
+    console_signs="$(console_signs_identity "${CONSOLE_SOURCE}")"
+  elif [[ "${console_clone}" == "1" ]]; then
+    console_signs="$(console_signs_identity "${RAW_CONSOLE}/${console_ref_check}")" || fail "github.com/${CONSOLE_REPO} couldn't be reached to check the MindStone Console at ${CONSOLE_REF_NAME}. Check this machine's internet connection and run this again."
+  fi
+  [[ "${console_signs}" != "no" ]] || refuse_console_lockout
   # The address the gateway container uses for Ollama.
   [[ "${ollama_url}" =~ ^https?://[^/[:space:]]+(/[^[:space:]]*)?$ ]] || fail "Not an http(s) URL for Ollama: ${ollama_url}"
   local ollama_host="${ollama_url#*://}"
@@ -873,14 +1215,6 @@ MSG
   log "Console port:       127.0.0.1:${CONSOLE_PORT}   gateway port: 127.0.0.1:${MINDSTONE_GATEWAY_PORT}"
   log "Compose project:    ${COMPOSE_PROJECT_NAME}"
 
-  # Both ports must be free, or held by this stack already (a re-run).
-  local name
-  for name in CONSOLE_PORT MINDSTONE_GATEWAY_PORT; do
-    if port_in_use "${!name}" && ! port_is_ours "${!name}"; then
-      fail "Port ${!name} on 127.0.0.1 is already in use (${name}). Stop what uses it (a native MindStone gateway uses 19789), or choose another port: curl ... | ${name}=<port> bash -s -- ..."
-    fi
-  done
-
   make_install_dir
   chmod 700 "${INSTALL_DIR}"
   [[ -f "${INSTALL_DIR}/${MARKER}" ]] || printf 'This folder is a MindStone stack install (install-stack.sh). Delete it only with the commands --uninstall prints.\n' >"${INSTALL_DIR}/${MARKER}"
@@ -892,6 +1226,16 @@ MSG
   previous_local_source="$(env_get "${ENV_FILE}" MINDSTONE_LOCAL_SOURCE 2>/dev/null || true)"
   [[ -f "${ENV_FILE}" ]] || { (umask 077; : >"${ENV_FILE}"); }
   chmod 600 "${ENV_FILE}"
+
+  # .env as it was, for a refusal after the build (rollback_refused_build). It holds no secrets.
+  ROLLBACK_ENV_TEXT="$(cat "${ENV_FILE}")"
+  # The Console's clone (#174), before .env is written: its files are checked before they replace the stack's (#394).
+  local console_commit=""
+  if [[ "${console_clone}" == "1" ]]; then
+    log "Cloning the Console at ${CONSOLE_REF_NAME}..."
+    console_commit="$(clone_console "${CONSOLE_REF_NAME}")"
+    log "MindStone Console:  commit ${console_commit}"
+  fi
 
   # Compose's own settings (no secrets): read by every `docker compose` in the install dir.
   env_set "${ENV_FILE}" COMPOSE_PROJECT_NAME <<<"${COMPOSE_PROJECT_NAME}"
@@ -919,11 +1263,7 @@ MSG
   elif [[ "${from_github}" == "1" ]]; then
     env_unset "${ENV_FILE}" MINDSTONE_BUILD_CONTEXT
   fi
-  local console_commit=""
   if [[ "${console_clone}" == "1" ]]; then
-    log "Cloning the Console at ${CONSOLE_REF_NAME}..."
-    console_commit="$(clone_console "${CONSOLE_REF_NAME}")"
-    log "MindStone Console:  commit ${console_commit}"
     # The commit the clone is at is the Console's ref (#461), as MINDSTONE_REF is MindStone-Agent's.
     CONSOLE_REF="${console_commit}"
     env_set "${ENV_FILE}" CONSOLE_REF <<<"${CONSOLE_REF}"
@@ -957,6 +1297,14 @@ MSG
   [[ -z "${CONSOLE_SOURCE}" ]] || console_files="${CONSOLE_SOURCE}"
   [[ "${console_clone}" != "1" ]] || console_files="${INSTALL_DIR}/${CONSOLE_CLONE_NAME}"
   log "Getting the stack's files..."
+  # The files below as they were, for a rollback (rollback_refused_build).
+  ROLLBACK_FILES_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-install-files.XXXXXX")"
+  # .env as it was too, so a copy is kept if it can't be put back.
+  if [[ -n "${ROLLBACK_ENV_TEXT}" ]]; then printf '%s\n' "${ROLLBACK_ENV_TEXT}" >"${ROLLBACK_FILES_DIR}/.env"; else : >"${ROLLBACK_FILES_DIR}/.env"; fi
+  local kept_file
+  for kept_file in "${ROLLBACK_FILES[@]}"; do
+    [[ ! -f "${INSTALL_DIR}/${kept_file}" ]] || cp -p "${INSTALL_DIR}/${kept_file}" "${ROLLBACK_FILES_DIR}/${kept_file}"
+  done
   download "${msa_files}/deploy/docker/compose.yml" "${INSTALL_DIR}/compose.yml"
   download "${console_files}/mindstone/librechat.yaml" "${INSTALL_DIR}/librechat.yaml"
   download "${console_files}/mindstone/.env.example" "${INSTALL_DIR}/console.env.example"
@@ -1034,6 +1382,18 @@ MSG
   fill_if_empty "${console_env}" MINDSTONE_ADMIN_TOKEN 32
   fill_if_empty "${console_env}" MEILI_MASTER_KEY 32
   fill_if_empty "${gateway_env}" MINDSTONE_AGENT_GATEWAY_TOKEN 32
+  fill_signing_key_if_empty() {
+    # fill_signing_key_if_empty FILE: the Console's identity signing key (#394), an Ed25519 seed written as
+    # ed25519-priv:<base64 of 32 bytes>, only when FILE has none. Only a whole key is written; the count below
+    # stops the run when there is none.
+    local seed
+    if [[ -z "$(env_get "$1" MINDSTONE_IDENTITY_SIGNING_KEY)" ]]; then
+      seed="$(random_base64 32)"
+      [[ ! "${seed}" =~ ^[A-Za-z0-9+/]{43}=$ ]] || printf 'ed25519-priv:%s' "${seed}" | env_set "$1" MINDSTONE_IDENTITY_SIGNING_KEY
+      seed=""
+    fi
+  }
+  fill_signing_key_if_empty "${console_env}"
   # The search index's key is the same in both files: console.env holds it.
   local meili_key
   meili_key="$(env_get "${console_env}" MEILI_MASTER_KEY)"
@@ -1064,18 +1424,96 @@ MSG
   umask 022
 
   local secret_count
-  secret_count="$(grep -cE '^(CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN|MEILI_MASTER_KEY)=.+' "${console_env}" || true)"
-  [[ "${secret_count}" == "7" ]] || fail "console.env should have 7 secrets set; it has ${secret_count}."
+  # The signing key counts only in its own form (ed25519-priv:<base64 of 32 bytes>).
+  secret_count="$(grep -cE '^((CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN|MEILI_MASTER_KEY)=.+|MINDSTONE_IDENTITY_SIGNING_KEY=ed25519-priv:[A-Za-z0-9+/]{43}=)$' "${console_env}" || true)"
+  [[ "${secret_count}" == "8" ]] || fail "console.env should have 8 secrets set; it has ${secret_count}. A MINDSTONE_IDENTITY_SIGNING_KEY that isn't ed25519-priv:<base64 of 32 bytes> doesn't count: delete its line, and this run makes a new one."
   log "Secrets are in ${console_env}, ${gateway_env} and ${search_env} (mode 600)."
 
   # -------------------------------------------------------------------------
   # Build and start
   log "Building and starting the stack. The first build takes several minutes..."
+  # The stack's images before the build (#394): every service the build builds, so a refusal, a failed build or an
+  # interrupt puts them back (rollback_refused_build). Each service's own image: its image: in the resolved config
+  # (compose.override.yml's included), else Compose's own name, <project>-<service>. Never a line of `config --images`
+  # for it, which lists the service's dependencies too, in no set order; that list only cross-checks the name.
+  # Read without resolving env_file (--no-env-resolution): the image names need none of console.env's secrets. A Compose
+  # that can't do this falls back to Compose's own names, with the cross-check below.
+  local service image_name image_id_before config_json listed
+  config_json="$(dc config --format json --no-env-resolution 2>/dev/null)" || config_json=""
+  ROLLBACK_IMAGES=""
+  for service in gateway sandbox egress console; do
+    image_name="$(service_image "${service}" <<<"${config_json}")"
+    [[ -n "${image_name}" ]] || image_name="${COMPOSE_PROJECT_NAME}-${service}"
+    listed="$(dc config --images "${service}" 2>/dev/null)" || listed=""
+    if [[ -n "${listed}" ]] && ! grep -qxF "${image_name}" <<<"${listed}"; then
+      warn "docker compose config --images doesn't list ${image_name} for the ${service} service: if this run stops before the stack starts, the ${service} image may not be put back."
+    fi
+    image_id_before="$(image_id "${image_name}")" || fail "The stack's images couldn't be read (docker image inspect ${image_name} failed with an error other than No such image): is the Docker daemon answering? Nothing was built; run this again once it is."
+    ROLLBACK_IMAGES+="${image_name} ${image_id_before}"$'\n'
+  done
+  ROLLBACK_ARMED=1
+  dc build || fail "docker compose build failed (see above). Run this again."
+  # The MindStone-Agent image just built (#394): whether it carries the gateway's verifier. Without it, and with
+  # Users' agents on (or unreadable), refused here, before anything stops or starts.
+  local gateway_built="" built=""
+  built="$(dc run --rm --no-deps -T --entrypoint node gateway - <<<"${GATEWAY_VERIFIER_JS}")" || built=""
+  if grep -qx "HAS_VERIFIER" <<<"${built}"; then gateway_built=yes
+  elif grep -qx "NO_VERIFIER" <<<"${built}"; then gateway_built=no
+  else gateway_built=unchecked
+  fi
+  # A check that couldn't run counts as no verifier (never as one): refused with Users' agents on, and no key otherwise.
+  if [[ "${gateway_built}" == "unchecked" ]]; then
+    [[ -n "${users_agents}" ]] || users_agents="$(users_agents_state)"
+    case "${users_agents}" in
+      off) ;;
+      on) fail "The MindStone-Agent image just built couldn't be checked for signed identity (docker compose run gateway failed; see above), which Users' agents need. Run this again, or turn multiUser.enabled off first." ;;
+      *) refuse_unreadable_flag "${users_agents}" "The MindStone-Agent image just built couldn't be checked for signed identity" "run this again once it can be checked" ;;
+    esac
+  elif [[ "${gateway_built}" != "yes" ]]; then
+    [[ -n "${users_agents}" ]] || users_agents="$(users_agents_state)"
+    case "${users_agents}" in
+      off) ;;
+      on) fail "The MindStone-Agent image just built predates signed identity, which Users' agents need: build a version that has it (check MINDSTONE_BUILD_CONTEXT in .env and compose.override.yml), or turn multiUser.enabled off first." ;;
+      *) refuse_unreadable_flag "${users_agents}" "The MindStone-Agent image just built predates signed identity" "build a version that has it (MINDSTONE_BUILD_CONTEXT in .env, compose.override.yml)" ;;
+    esac
+  fi
+  # The Console's public key for the gateway (#394), from the Console image just built: the key pair is set up only
+  # when that Console signs (its image carries the signer's marker) and the gateway image just built verifies.
+  # Otherwise gateway.env's MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS is left empty, and the gateway's entrypoint removes
+  # any key it had. Only the public key leaves the Console's container.
+  local identity_public_key="" identity_key_id="" identity_note="" derived=""
+  if [[ "${gateway_built}" == "yes" ]]; then
+    derived="$(dc run --rm --no-deps -T --entrypoint node console - <<<"${DERIVE_CONSOLE_KEY_JS}")" || fail "The Console's public key couldn't be read from its image (docker compose run console failed; see above). The stack wasn't restarted; run this again."
+    identity_public_key="$(sed -n 's|^PUBLIC_KEY=\(ed25519:[A-Za-z0-9+/]\{43\}=\)$|\1|p' <<<"${derived}" | tail -n 1)"
+    identity_key_id="$(sed -n 's|^KEY_ID=\([0-9a-f]\{16\}\)$|\1|p' <<<"${derived}" | tail -n 1)"
+    if [[ -n "${identity_public_key}" && -n "${identity_key_id}" ]]; then
+      log "Signed identity: the gateway verifies the Console's key (key id ${identity_key_id})."
+    elif grep -qx "NO_SIGNER" <<<"${derived}"; then
+      identity_public_key=""
+      # The backstop: a Console image that can't sign, with Users' agents on, is refused before anything stops.
+      refuse_console_lockout
+      identity_note="The Console in this stack is older than signed identity; enforcement stays off until it is updated."
+      warn "${identity_note}"
+    else
+      fail "The Console in this stack signs identity, but its key in ${console_env} couldn't be read (MINDSTONE_IDENTITY_SIGNING_KEY must be ed25519-priv:<base64 of 32 bytes>). The stack wasn't restarted; delete that line and run this again for a new key."
+    fi
+    derived=""
+  else
+    if [[ "${gateway_built}" == "unchecked" ]]; then
+      warn "Signed identity: the MindStone-Agent image just built couldn't be checked for it, so no Console key is set up."
+    else
+      log "Signed identity: the MindStone-Agent image just built doesn't verify it, so no Console key is set up."
+    fi
+  fi
+  printf '%s' "${identity_public_key}" | env_set "${gateway_env}" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS
+  # gateway.env has the key that goes with the images just built: from here a stop puts back nothing.
+  ROLLBACK_ARMED=""
+  # Nothing is stopped or started before the checks above.
   if [[ -z "${profiles}" ]]; then
     # Back from --with-ollama: the in-stack Ollama stops; its models volume stays.
     dc --profile ollama rm --stop --force ollama >/dev/null 2>&1 || true
   fi
-  dc up -d --build --remove-orphans
+  dc up -d --remove-orphans
 
   wait_for() {
     # wait_for NAME URL SECONDS
@@ -1213,6 +1651,9 @@ MindStone is running.
 
   Open http://localhost:${CONSOLE_PORT}
 MSG
+  local note_index
+  for (( note_index = 0; note_index < ${#PORT_NOTES[@]}; note_index++ )); do printf '  %s\n' "${PORT_NOTES[note_index]}"; done
+  [[ -z "${identity_note}" ]] || printf '  %s\n' "${identity_note}"
   case "${admin_status}" in
     generated)
       cat <<MSG

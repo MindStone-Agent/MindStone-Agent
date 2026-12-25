@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import { appendTranscriptEntry, type TranscriptEntry, type TranscriptSource } from "../transcript/index.js";
-import { ANY_PROPOSAL_NAME, lastLineBreak, readableEnd, type Settle, splitProposalBlocks, STREAM_SETTLE_TRY_LIMIT, STREAM_UNSETTLED_LIMIT, stripTrailingOpeners, trimEndOf } from "./proposal-blocks.js";
+import { ANY_PROPOSAL_NAME, lastLineBreak, PROPOSAL_KIND_NAMES, readableEnd, type Settle, splitProposalBlocks, STREAM_SETTLE_TRY_LIMIT, STREAM_UNSETTLED_LIMIT, stripTrailingOpeners, trimEndOf } from "./proposal-blocks.js";
 
 /** The stream's limits (#416 review), for the gateway's docs and the smokes. */
 export { CLASSIFY_LIMIT, RESHAPE_LIMIT, RESHAPE_LIMIT_NOTE, splitProposalBlocks, STREAM_UNSETTLED_LIMIT, UNREAD_PROPOSAL_NOTE } from "./proposal-blocks.js";
@@ -12,13 +12,20 @@ import { withFileLock } from "./file-lock.js";
 import {
   extraNetworkBlocksNote,
   extraPersonaBlocksNote,
+  extraRenameBlocksNote,
   extraSkillBlocksNote,
   NETWORK_DROPPED_NOTE_START,
   NETWORK_REFUSED_NOTE_START,
   PERSONA_CAPPED_NOTE,
   PERSONA_DROPPED_NOTE_START,
   PERSONA_REFUSED_NOTE_START,
+  PERSONA_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE,
+  PROPOSALS_NOT_FROM_THIS_CHAT_NOTE,
+  RENAME_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE,
+  RENAME_REFUSED_NOTE_START,
+  RENAME_WAITING_NOTE,
   SKILL_CLASH_EXTRA_NOTE,
+  SKILL_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE,
   SKILL_CLASH_NOTE,
   SKILL_REFUSED_NOTE_START,
   stripGatewayNotes,
@@ -27,6 +34,7 @@ import { parsePersonaProposal, PERSONA_TEXT_INVISIBLE, STACKED_MARKS, type Perso
 import { validateWorkflowDefinition, WORKFLOW_ID, type WorkflowDefinitionInput } from "../workflow/validate.js";
 import { builtinMindStoneSkills } from "../skills/artifacts.js";
 import { egressCardSentence, egressProposalRefusal, normalEgressHost } from "../security/egress-allow.js";
+import { MAX_PENDING_RENAMES, parseAgentRenameProposal, type AgentRenamePayload } from "./agent-rename.js";
 
 /**
  * Durable proposed-action store (issue #21, designed to be absorbed by the
@@ -49,7 +57,8 @@ export type ProposedActionKind =
   | "skill_install"
   | "workflow_create"
   | "persona_kb_create"
-  | "sandbox_egress";
+  | "sandbox_egress"
+  | "agent_rename";
 
 export type ProposedActionStatus = "pending" | "approved" | "rejected";
 
@@ -179,6 +188,8 @@ export type ProposedAction = {
   persona?: PersonaProposalPayload;
   /** sandbox_egress: the domain the sandbox may reach once approved (#220). */
   egress?: SandboxEgressPayload;
+  /** agent_rename: the agent's own name change, proposed from its owner's chat (#543). */
+  rename?: AgentRenamePayload;
   /** skill_install: the skill to draft and install on approval (#104). */
   skill?: SkillInstallPayload;
   /** persona_create: the existing components the persona lists (#125). */
@@ -271,7 +282,8 @@ export class ApprovalStore {
 
   propose(action: Omit<ProposedAction, "id" | "status">): ProposedAction {
     return this.#mutate((file) => {
-      const record: ProposedAction = { ...action, id: randomUUID(), status: "pending" };
+      // Every record has the time it was proposed (the gateway reads which ones a turn recorded).
+      const record: ProposedAction = { ...action, createdAt: action.createdAt ?? new Date().toISOString(), id: randomUUID(), status: "pending" };
       file.actions.push(record);
       return { result: record, write: true };
     });
@@ -285,9 +297,10 @@ export class ApprovalStore {
     return this.#read().actions.filter((action) => action.status === "pending");
   }
 
-  get(id: string): ProposedAction | undefined {
-    // Full ids match exactly; short prefixes (>= 8 chars) match uniquely.
-    const actions = this.#read().actions;
+  get(id: string, visible?: (action: ProposedAction) => boolean): ProposedAction | undefined {
+    // Full ids match exactly; short prefixes (>= 8 chars) match uniquely. With `visible` (#391), only the actions the
+    // caller may see are matched, so a hidden one never makes a prefix ambiguous or answers for an id.
+    const actions = visible ? this.#read().actions.filter(visible) : this.#read().actions;
     const exact = actions.find((action) => action.id === id);
     if (exact) return exact;
     if (id.length < 8) return undefined;
@@ -482,7 +495,8 @@ function hasUnsafeText(value: unknown): boolean {
 }
 
 /** A proposed skill (#104), or undefined when any field is missing, malformed or too large. */
-export function parseSkillProposal(parsed: unknown): SkillInstallPayload | undefined {
+/** `instructionsMax`: a skill read from a folder by the CLI (#403, skills/code.ts) takes a longer SKILL.md; everything else keeps 16,000. */
+export function parseSkillProposal(parsed: unknown, options: { instructionsMax?: number } = {}): SkillInstallPayload | undefined {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
   const record = parsed as Record<string, unknown>;
   // Nothing that acts on a terminal, reorders or hides text in any field
@@ -501,7 +515,7 @@ export function parseSkillProposal(parsed: unknown): SkillInstallPayload | undef
   const whenToUse = boundedList(record.whenToUse);
   const outputs = boundedList(record.outputs);
   const safetyNotes = boundedList(record.safetyNotes);
-  const instructions = record.instructions === undefined ? undefined : boundedText(record.instructions, SKILL_PROPOSAL_LIMITS.instructions);
+  const instructions = record.instructions === undefined ? undefined : boundedText(record.instructions, options.instructionsMax ?? SKILL_PROPOSAL_LIMITS.instructions);
   if (!id || !label || !description || !whenToUse || !outputs || !safetyNotes) return undefined;
   if (record.goal !== undefined && goal === undefined) return undefined;
   if (record.instructions !== undefined && instructions === undefined) return undefined;
@@ -697,6 +711,27 @@ export function lastPersonaProposalFeedback(entries: readonly TranscriptEntry[])
   return undefined;
 }
 
+/**
+ * What happened to the skill proposal in the agent's last reply (#448), for its next owner turn, as a line for its
+ * skill instructions: refused, with the runtime's reason, and to fix it and propose again. As for a persona
+ * (`lastPersonaProposalFeedback`), the note at the end of that reply was the owner's and the model never reads it,
+ * so without this the agent can't learn why its skill wasn't saved. The reason is the runtime's own wording, from
+ * its `skill_proposal_dropped` event (reason `invalid_skill_proposal`): fixed text, nothing the model wrote.
+ */
+export function lastSkillProposalFeedback(entries: readonly TranscriptEntry[]): string | undefined {
+  let index = entries.length - 1;
+  while (index >= 0 && entries[index]!.role !== "assistant") index -= 1;
+  if (index < 0) return undefined;
+  const refused: string[] = [];
+  for (let at = index - 1; at >= 0 && entries[at]!.role !== "user" && entries[at]!.role !== "assistant"; at -= 1) {
+    const entry = entries[at]!;
+    if (entry.role !== "event" || !entry.text) continue;
+    if (entry.metadata?.event === "skill_proposal_dropped" && entry.metadata?.reason === "invalid_skill_proposal") refused.unshift(entry.text);
+  }
+  if (!refused.length) return undefined;
+  return `The skill proposal in your last reply wasn't saved. The runtime recorded: ${refused.join("; ")}. If the owner still wants that skill, fix it and propose it again.`;
+}
+
 /** An existing id a persona proposal listed that was left out of it (#416), and why. */
 export type PersonaComponentDropped = {
   kind: "skill" | "workflow" | "knowledgebase";
@@ -779,7 +814,7 @@ function indentWidth(text: string): number {
  * spaces before it). It starts only where a run of spaces starts and reads a fence run only from its start
  * (the lookbehinds), so it is linear on long runs of either (#416 review; `smoke:persona-proposal-perf` times every pattern here).
  */
-const PARTIAL_OPENER_WITH_BODY = /(?<![ \t])[ \t]*(?<![`~])(?:`{3,}|~{3,})[ \t]*(?:[A-Za-z0-9_+-]+[ \t]+)?mindstone-(?:memory|calendar|persona|skill|network)-proposal[ \t]*\{/i;
+const PARTIAL_OPENER_WITH_BODY = /(?<![ \t])[ \t]*(?<![`~])(?:`{3,}|~{3,})[ \t]*(?:[A-Za-z0-9_+-]+[ \t]+)?mindstone-(?:memory|calendar|persona|skill|network|name)-proposal[ \t]*\{/i;
 /**
  * Whether what follows the last fence run of a partial line may still become a proposal name: spaces, then
  * at most a language word and the start of a name. Split into words, not one pattern: the pattern it
@@ -1017,6 +1052,8 @@ export class ReplyStreamFilter {
       this.#partStart = this.#raw.length - this.#repeated.length;
     }
     this.#raw = this.#raw.trimEnd();
+    // The trim may have rewritten the open line's end: it is looked at again from its start.
+    this.#resetOpenLine();
     if (!options.failed) this.#finishedChars = this.#raw.length;
     // A retry that broke off while still repeating added nothing new, and leaves the same text to be
     // repeated by the next one.
@@ -1242,7 +1279,151 @@ export class ReplyStreamFilter {
   get holding(): boolean {
     return this.#capped || this.#readResult.held === true;
   }
+
+  /**
+   * The reply has proposal text: read as if it ended here (as the stored reply is read), a proposal block is
+   * cut out of it, or a fence name in it is read fail safe; a fence name still being written is read as the
+   * block it would open. A proposal block is never shown, so a reply stopped there says so
+   * (`STOPPED_PROPOSAL_NOTE`): nothing in a stopped reply is put up for approval. A fence name in an example (a
+   * quote or a code block, shown or still being written, or inline code in single backticks) is no block and
+   * counts for nothing; a triple-backtick span still being written can't be told from a block until it closes.
+   * Parses the reply: for a stop, a failure, or a hold's one status, not every push.
+   */
+  get heldProposalText(): boolean {
+    const raw = this.#raw.trimEnd();
+    // A fence opener still being written ("```mindstone-ski"), held back: read as the proposal it would open, so
+    // the hold's status and a stop's note follow the same rule as a complete opener (an example stays one).
+    const opener = this.#unshownOpenerPrefix();
+    const read = (text: string) => {
+      if (!ANY_PROPOSAL_NAME.test(text)) return false;
+      const result = splitProposalBlocks(text);
+      return result.spans.length > 0 || result.unread === true;
+    };
+    return read(raw) || (opener !== undefined && read(`${raw.slice(0, raw.length - opener.length)}${completeProposalName(opener)}`));
+  }
+
+  /** The open line ends in a fence and the start of a proposal fence name, not shown: that name start. */
+  #unshownOpenerPrefix(): string | undefined {
+    this.#trackOpenLine();
+    // Only the line's end can hold an opener being written: the last OPENER_TAIL_WINDOW characters are scanned.
+    const tail = this.#raw.slice(Math.max(this.#openLineStart, this.#raw.length - OPENER_TAIL_WINDOW)).trimEnd();
+    const prefix = partialOpenerTail(tail);
+    if (!prefix || completeProposalName(prefix) === undefined) return undefined;
+    return this.#openLineShown() ? undefined : prefix;
+  }
+
+  /** Where the line still being written starts in #raw, how much of #raw was looked at, and a fence name seen in that line. */
+  #openLineStart = 0;
+  #openLineScanned = 0;
+  #openLineHasName = false;
+
+  /**
+   * Keeps the open line's start, and whether a fence name is in it, as #raw grows: only the text added since the
+   * last look is scanned (#416's bounded push), with an overlap so a name split across pushes is found. A trim at a
+   * segment break shrinks #raw: the open line is then looked at once again from its start.
+   */
+  #trackOpenLine(): void {
+    const raw = this.#raw;
+    if (raw.length < this.#openLineScanned) this.#resetOpenLine();
+    const from = this.#openLineScanned;
+    // A line break as lineStartOf reads one: a line feed, or a carriage return not followed by a line feed (one
+    // that ended the last look may be followed by one now, so the scan starts a character back).
+    for (let index = raw.length - 1; index >= Math.max(0, from - 1); index -= 1) {
+      const char = raw[index];
+      if (char === "\n" || (char === "\r" && raw[index + 1] !== "\n")) {
+        if (index + 1 !== this.#openLineStart) {
+          this.#openLineStart = index + 1;
+          this.#openLineHasName = false;
+        }
+        break;
+      }
+    }
+    if (!this.#openLineHasName) {
+      const windowStart = Math.max(this.#openLineStart, from - PROPOSAL_NAME_OVERLAP);
+      this.#openLineHasName = ANY_PROPOSAL_NAME.test(raw.slice(windowStart));
+    }
+    this.#openLineScanned = raw.length;
+  }
+
+  /** Looks at the open line again from its start (after #raw was trimmed). */
+  #resetOpenLine(): void {
+    this.#openLineStart = lineStartOf(this.#raw, this.#raw.length);
+    this.#openLineScanned = this.#openLineStart;
+    this.#openLineHasName = false;
+  }
+
+  /**
+   * The open line is shown in full (trimmed, as the shown text is). A line past OPEN_LINE_LIMIT is held whole until
+   * it ends, so it isn't; a shorter one is compared, at most OPEN_LINE_LIMIT characters.
+   */
+  #openLineShown(): boolean {
+    const length = this.#raw.length - this.#openLineStart;
+    if (length > OPEN_LINE_LIMIT) return false;
+    return this.#shown.endsWith(this.#raw.slice(this.#openLineStart).trimEnd());
+  }
+
+  /**
+   * The line still being written has a proposal fence name in it, or a fence and the start of one, that isn't
+   * shown: a block written on its text's line, held back as that line grows. Not a hold of the read
+   * (`holding`), but the reply is withholding text all the same; cheap enough for every push (the open line
+   * only, scanned linearly).
+   */
+  get holdingProposalLine(): boolean {
+    this.#trackOpenLine();
+    if (this.#raw.length === this.#openLineStart) return false;
+    // Trimmed as the shown text is (assistantPartText): a shown line that ends in a space is shown, not held.
+    return this.#openLineHasName ? !this.#openLineShown() : this.#unshownOpenerPrefix() !== undefined;
+  }
 }
+
+/**
+ * The name at the end of `line` when it follows a fence (``` or ~~~, three or more), with an optional language
+ * word between: "```mindstone-ski", "``` mindstone-sk", "```json mindstone-". A scan back from the end, linear in
+ * the line (it runs on every push; a pattern here backtracked on a long run of backticks).
+ */
+function partialOpenerTail(line: string): string | undefined {
+  const isNameChar = (c: string) => (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c === "-";
+  const isWordChar = (c: string) => isNameChar(c) || (c >= "0" && c <= "9") || c === "_" || c === "+";
+  const isSpace = (c: string) => c === " " || c === "\t";
+  const fenceEndsAt = (at: number) => {
+    const c = line[at - 1];
+    if (c !== "`" && c !== "~") return false;
+    let run = 0;
+    while (at - 1 - run >= 0 && line[at - 1 - run] === c) run += 1;
+    return run >= 3;
+  };
+  let nameStart = line.length;
+  while (nameStart > 0 && isNameChar(line[nameStart - 1]!)) nameStart -= 1;
+  const name = line.slice(nameStart);
+  if (name[0] !== "m" && name[0] !== "M") return undefined;
+  let beforeName = nameStart;
+  while (beforeName > 0 && isSpace(line[beforeName - 1]!)) beforeName -= 1;
+  if (fenceEndsAt(beforeName)) return name;
+  if (beforeName === nameStart) return undefined;
+  let wordStart = beforeName;
+  while (wordStart > 0 && isWordChar(line[wordStart - 1]!)) wordStart -= 1;
+  if (wordStart === beforeName) return undefined;
+  let beforeWord = wordStart;
+  while (beforeWord > 0 && isSpace(line[beforeWord - 1]!)) beforeWord -= 1;
+  return fenceEndsAt(beforeWord) ? name : undefined;
+}
+const PROPOSAL_NAMES = PROPOSAL_KIND_NAMES.map((kind) => `mindstone-${kind}-proposal`);
+
+/**
+ * The first proposal fence name that `prefix` starts (any case), or undefined when it starts none. The prefix must
+ * be at least MIN_OPENER_PREFIX characters ("mind"): a shorter one ("m", "mi") also starts a common fence language
+ * (markdown, mermaid, matlab, mips...), and counts for nothing.
+ */
+function completeProposalName(prefix: string): string | undefined {
+  if (prefix.length < MIN_OPENER_PREFIX) return undefined;
+  const lower = prefix.toLowerCase();
+  return PROPOSAL_NAMES.find((name) => name.startsWith(lower) && name !== lower);
+}
+const MIN_OPENER_PREFIX = 4;
+/** How much of the open line's end an opener being written can span (a fence, a language word, a name start). */
+const OPENER_TAIL_WINDOW = 200;
+/** Longer than any proposal fence name, so one split across two pushes is found in the overlap. */
+const PROPOSAL_NAME_OVERLAP = 40;
 
 /** Where the line holding `at` starts (a line feed, or a carriage return on its own, ends a line). */
 function lineStartOf(text: string, at: number): number {
@@ -1275,23 +1456,116 @@ export type ExtractedActionProposals = {
   egress?: SandboxEgressPayload;
   egressBlocksDropped?: number;
   egressProposalError?: string;
+  /**
+   * The first well-formed name change (#543): only `name`. Never repaired (the name is what the owner approves), so a
+   * refused one is never in `refusedBlocks`.
+   */
+  rename?: { name: string };
+  renameBlocksDropped?: number;
+  renameProposalError?: string;
+  /** A memory block that couldn't be read (no reply note: memory refusals stay silent there, as before; #448 repairs them). */
+  memoryProposalError?: string;
+  /** A calendar block that couldn't be read (no reply note, as before; #448 repairs it). */
+  calendarProposalError?: string;
+  /**
+   * The first refused block of each kind that has an error above (#448): its index in `splitProposalBlocks`'s
+   * blocks, its body, and whether a same-turn repair may correct it. A block refused on purpose (a persona field
+   * it doesn't have, a network address or wildcard, a calendar operation other than create or update, a name
+   * with characters the card can't show as written) is not repairable: a repair could only change what the
+   * agent meant, not how it wrote it.
+   */
+  refusedBlocks?: RefusedProposalBlock[];
 };
+
+/** A refused block, as `refusedBlocks` reports it (#448). */
+export type RefusedProposalBlock = { kind: RepairableProposalKind; index: number; body: string; repairable: boolean };
+
+/** The proposal kinds a same-turn repair can correct (#448): every kind applyActionProposalDiscipline records. */
+export type RepairableProposalKind = "persona" | "skill" | "network" | "memory" | "calendar";
+
+/** A key as a person reads it (#536 review): NFKC, trimmed, case-folded. */
+const foldedKey = (key: string): string => key.normalize("NFKC").trim().toLowerCase();
+
+/**
+ * A field the owner approves, as a block wrote it (#448 review), so a block whose JSON can't be parsed is bound as
+ * one that can. Structural, not a list of spellings (#536 review):
+ * - JSON that parses: the one top-level key that folds (NFKC, trimmed, case-folded) to the field's name. Any such
+ *   key that isn't exactly the name (`"Operation"`, `"operation "`), or more than one, is `ambiguous`.
+ * - JSON that doesn't: the field's name as a bare word, in any case, must occur exactly once in the whole block,
+ *   and that one occurrence must be the double-quoted key `"name":` with a plain string after it. Any other count
+ *   or form (unquoted, single-quoted, inside a string or a comment, twice) is `ambiguous`, and so is a block with
+ *   a `\u` escape (a name written that way can't be seen). No occurrence at all is `absent`.
+ * An `ambiguous` field is never repaired: the block keeps today's note.
+ */
+export function proposalFieldAsWritten(body: string, field: string): { state: "absent" } | { state: "ambiguous" } | { state: "found"; value: string } {
+  let parsed: unknown;
+  let readable = true;
+  try { parsed = JSON.parse(body); } catch { readable = false; }
+  if (readable) {
+    const record = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+    const keys = Object.keys(record).filter((key) => foldedKey(key) === field.toLowerCase());
+    if (keys.length === 0) return { state: "absent" };
+    const value = record[field];
+    // One key, and exactly the name: a folded twin (`"operation "`) leaves record[field] unset, so it is ambiguous.
+    return keys.length === 1 && typeof value === "string" ? { state: "found", value } : { state: "ambiguous" };
+  }
+  if (body.includes("\\u")) return { state: "ambiguous" };
+  const words = [...body.normalize("NFKC").matchAll(new RegExp(`\\b${field}\\b`, "gi"))];
+  if (words.length === 0) return { state: "absent" };
+  if (words.length !== 1 || body.normalize("NFKC") !== body) return { state: "ambiguous" };
+  const at = words[0]!.index!;
+  const match = new RegExp(`^"${field}"\\s*:\\s*("(?:[^"\\\\\r\n]|\\\\.)*")`).exec(body.slice(at - 1));
+  if (at === 0 || !match) return { state: "ambiguous" };
+  try {
+    const value: unknown = JSON.parse(match[1]!);
+    return typeof value === "string" ? { state: "found", value } : { state: "ambiguous" };
+  } catch {
+    return { state: "ambiguous" };
+  }
+}
+
+/**
+ * The fields of a kind the owner approves (#448 review): a repair must leave each as the block wrote it, and a block
+ * whose field is refused on purpose isn't sent. `required`: a block without it isn't sent either.
+ */
+export const PROPOSAL_DECISIVE_FIELDS: Partial<Record<RepairableProposalKind, ReadonlyArray<{ field: string; required?: boolean; refused: (value: string) => boolean }>>> = {
+  network: [{ field: "domain", required: true, refused: (value) => value.trim().startsWith("*") || !normalEgressHost(value) || Boolean(egressProposalRefusal(normalEgressHost(value)!)) }],
+  calendar: [
+    { field: "operation", refused: (value) => value !== "create" && value !== "update" },
+    { field: "resource", refused: (value) => PROPOSAL_UNSAFE_NAME.test(value.trim()) },
+  ],
+  memory: [{ field: "path", refused: (value) => PROPOSAL_UNSAFE_NAME.test(value.trim()) }],
+};
+
+/**
+ * Whether a refused block's owner-approved fields allow a repair (#448 review), read from its raw text whether its
+ * JSON parses or not: each written once as a plain string, and none refused on purpose (a wildcard, an address or
+ * a refused name, another calendar operation, a name with hidden characters).
+ */
+export function decisiveFieldsRepairable(kind: RepairableProposalKind, body: string): boolean {
+  return (PROPOSAL_DECISIVE_FIELDS[kind] ?? []).every(({ field, required, refused }) => {
+    const read = proposalFieldAsWritten(body, field);
+    return read.state === "found" ? !refused(read.value) : read.state === "absent" && !required;
+  });
+}
 
 /**
  * A network proposal's fields (#220), or why they don't hold up. The domain is normalised the way
  * the egress proxy compares names: an address, a single name or a wildcard is never proposed.
  */
-function parseEgressProposal(parsed: unknown): SandboxEgressPayload | string {
+function parseEgressProposal(parsed: unknown): SandboxEgressPayload | { error: string } {
   const record = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
   const raw = typeof record.domain === "string" ? record.domain : "";
-  if (raw.trim().startsWith("*")) return "only an exact domain name can be proposed, not a wildcard";
+  // The domain is what the owner approves: a wildcard, an address, a missing or a refused name is never repaired
+  // into some other name (#448: PROPOSAL_DECISIVE_FIELDS decides which refusals may be).
+  if (raw.trim().startsWith("*")) return { error: "only an exact domain name can be proposed, not a wildcard" };
   const domain = normalEgressHost(raw);
-  if (!domain) return "its domain isn't a domain name (an address, a single name or a name with other characters can't be proposed)";
+  if (!domain) return { error: "its domain isn't a domain name (an address, a single name or a name with other characters can't be proposed)" };
   const local = egressProposalRefusal(domain);
-  if (local) return local;
+  if (local) return { error: local };
   const reason = typeof record.reason === "string" ? record.reason.trim() : "";
   if (!reason || reason.length > SANDBOX_EGRESS_PROPOSAL_LIMITS.reason || /[\r\n]/.test(reason) || PROPOSAL_UNSAFE_NAME.test(reason) || hasUnsafeText(reason)) {
-    return `its reason must be one line of at most ${SANDBOX_EGRESS_PROPOSAL_LIMITS.reason} characters, with no hidden or direction characters`;
+    return { error: `its reason must be one line of at most ${SANDBOX_EGRESS_PROPOSAL_LIMITS.reason} characters, with no hidden or direction characters` };
   }
   return { domain, reason };
 }
@@ -1320,9 +1594,20 @@ export function extractActionProposals(
   let egressBlocks = 0;
   let egress: SandboxEgressPayload | undefined;
   let egressProposalError: string | undefined;
+  let renameBlocks = 0;
+  let rename: { name: string } | undefined;
+  let renameProposalError: string | undefined;
+  let memoryBlocks = 0;
+  let memoryProposalError: string | undefined;
+  let calendarProposalError: string | undefined;
+  // The first block of each kind that was refused (#448): the one a same-turn repair replaces, if it may.
+  const firstRefused = new Map<RepairableProposalKind, { index: number; body: string; repairable: boolean }>();
+  const refuse = (kind: RepairableProposalKind, index: number, body: string, repairable = true) => {
+    if (!firstRefused.has(kind)) firstRefused.set(kind, { index, body, repairable });
+  };
   const split = splitProposalBlocks(replyText);
   const seenBlocks = options.repeatedBlocksOnce ? new Set<string>() : undefined;
-  for (const { kind: fenceKind, body, unterminated } of split.blocks) {
+  for (const [blockIndex, { kind: fenceKind, body, unterminated }] of split.blocks.entries()) {
     // An empty block is noise, not a proposal: dropped without a word, as before.
     if (!body.trim()) continue;
     const blockKey = `${fenceKind}\n${body.trim()}`;
@@ -1332,6 +1617,8 @@ export function extractActionProposals(
     if (fenceKind === "persona") personaBlocks += 1;
     if (fenceKind === "skill") skillBlocks += 1;
     if (fenceKind === "network") egressBlocks += 1;
+    if (fenceKind === "name") renameBlocks += 1;
+    if (fenceKind === "memory") memoryBlocks += 1;
     try {
       const parsed = JSON.parse(body);
       if (fenceKind === "memory") {
@@ -1339,7 +1626,16 @@ export function extractActionProposals(
         const content = typeof parsed?.content === "string" ? parsed.content : "";
         // A path is a file name: no control, bidi or tag characters, which
         // would reach terminals and file names as they are (#125 review).
-        if (path && content && !memory && !PROPOSAL_UNSAFE_NAME.test(path)) memory = { path, content };
+        if (!memory) {
+          if (path && content && !PROPOSAL_UNSAFE_NAME.test(path)) memory = { path, content };
+          else {
+            memoryProposalError ??= path && content
+              ? "its path has characters a file name can't have"
+              : 'it needs a "path" (a short file name) and a "content" (the markdown to keep), both strings';
+            // A path with hidden characters is refused on purpose: a repair would choose some other name.
+            refuse("memory", blockIndex, body, decisiveFieldsRepairable("memory", body));
+          }
+        }
       } else if (fenceKind === "persona") {
         if (!persona) {
           // A field the persona doesn't have (tools, permissions...) is refused, not ignored (#416): the
@@ -1360,17 +1656,33 @@ export function extractActionProposals(
           } else {
             personaProposalError ??= "its id, name, voice, working style or boundaries don't hold up (see their limits)";
           }
+          // A field it doesn't have is refused on purpose (above): never repaired by dropping it.
+          if (!persona) refuse("persona", blockIndex, body, !extra);
         }
       } else if (fenceKind === "network") {
         if (!egress) {
           const read = parseEgressProposal(parsed);
-          if (typeof read === "string") egressProposalError ??= read;
-          else egress = read;
+          if ("error" in read) {
+            egressProposalError ??= read.error;
+            // A wildcard, an address, a refused or missing name is refused on purpose: only a reason may be repaired.
+            refuse("network", blockIndex, body, decisiveFieldsRepairable("network", body));
+          } else egress = read;
+        }
+      } else if (fenceKind === "name") {
+        // A name change (#543): only `name`. Any other field (an agent id, a path) is refused on purpose, and no name
+        // block is ever repaired: the name is the thing approved.
+        if (!rename) {
+          const read = parseAgentRenameProposal(parsed);
+          if ("error" in read) renameProposalError ??= read.error;
+          else rename = read;
         }
       } else if (fenceKind === "skill") {
         if (!skill) {
           skill = parseSkillProposal(parsed);
-          if (!skill) skillProposalError ??= "its fields don't hold up (an id, a one-line label and a one-line description are needed, within their limits, with no hidden or direction characters)";
+          if (!skill) {
+            skillProposalError ??= "its fields don't hold up (an id, a one-line label and a one-line description are needed, within their limits, with no hidden or direction characters)";
+            refuse("skill", blockIndex, body);
+          }
         }
       } else {
         const operation = parsed?.operation === "update" ? "update" : parsed?.operation === "create" ? "create" : undefined;
@@ -1380,6 +1692,13 @@ export function extractActionProposals(
         // never shows a different resource than the agent proposed (#125 review).
         if (operation && data && !PROPOSAL_UNSAFE_NAME.test(resource)) {
           mutations.push({ connectorId: "calendar", operation, resource, data });
+        } else {
+          calendarProposalError ??= operation && data
+            ? "its resource isn't a plain name"
+            : 'it needs "operation" ("create" or "update") and "data" (an object with the event\'s fields)';
+          // Refused on purpose, never repaired: another operation (a delete is never turned into an update) or a
+          // resource name with characters the card can't show as written.
+          refuse("calendar", blockIndex, body, decisiveFieldsRepairable("calendar", body));
         }
       }
     } catch {
@@ -1388,6 +1707,15 @@ export function extractActionProposals(
       if (fenceKind === "persona" && !persona) personaProposalError ??= unterminated ? "its block never closes, and what follows the fence isn't valid JSON" : "its block isn't valid JSON, or couldn't be read";
       if (fenceKind === "skill" && !skill) skillProposalError ??= "its block isn't valid JSON, or couldn't be read";
       if (fenceKind === "network" && !egress) egressProposalError ??= "its block isn't valid JSON, or couldn't be read";
+      if (fenceKind === "name" && !rename) renameProposalError ??= "its block isn't valid JSON, or couldn't be read";
+      if (fenceKind === "memory" && !memory) memoryProposalError ??= "its block isn't valid JSON, or couldn't be read";
+      if (fenceKind === "calendar") calendarProposalError ??= "its block isn't valid JSON, or couldn't be read";
+      const kind = fenceKind as RepairableProposalKind;
+      if ((kind === "persona" && !persona) || (kind === "skill" && !skill) || (kind === "network" && !egress) || (kind === "memory" && !memory) || kind === "calendar") {
+        // JSON that can't be read is bound like JSON that can (#448 review): its owner-approved fields, read from
+        // the raw text, decide whether it may be repaired.
+        refuse(kind, blockIndex, body, decisiveFieldsRepairable(kind, body));
+      }
     }
   }
   return {
@@ -1402,7 +1730,21 @@ export function extractActionProposals(
     ...(skill ? { skillBlocksDropped: skillBlocks - 1 } : skillBlocks ? { skillProposalError } : {}),
     egress,
     ...(egress ? { egressBlocksDropped: egressBlocks - 1 } : egressBlocks ? { egressProposalError } : {}),
+    rename,
+    ...(rename ? { renameBlocksDropped: renameBlocks - 1 } : renameBlocks ? { renameProposalError } : {}),
+    ...(!memory && memoryBlocks && memoryProposalError ? { memoryProposalError } : {}),
+    ...(calendarProposalError ? { calendarProposalError } : {}),
+    ...refusedBlocksOf(firstRefused, { persona: !persona && personaProposalError, skill: !skill && skillBlocks && skillProposalError, network: !egress && egressBlocks && egressProposalError, memory: !memory && memoryBlocks && memoryProposalError, calendar: calendarProposalError }),
   };
+}
+
+/** The first refused block of each kind whose error is reported (#448). */
+function refusedBlocksOf(
+  first: Map<RepairableProposalKind, { index: number; body: string; repairable: boolean }>,
+  reported: Record<RepairableProposalKind, unknown>,
+): { refusedBlocks?: RefusedProposalBlock[] } {
+  const blocks = [...first.entries()].filter(([kind]) => Boolean(reported[kind])).map(([kind, block]) => ({ kind, ...block }));
+  return blocks.length ? { refusedBlocks: blocks } : {};
 }
 
 /** The reply, then any notes about dropped proposals, apart from it by a blank line. */
@@ -1498,6 +1840,17 @@ export function applyActionProposalDiscipline(params: {
   /** The domains the sandbox may already reach (`sandbox.egress.allow`), so one already there isn't proposed again. */
   egressAllowed?: () => readonly string[];
   /**
+   * Whether this turn may propose a name change for its own agent (#543): the owner's chat turns only, never a User
+   * agent's (its owner has no route to decide it yet), an App Engine run or a delegated agent. Otherwise a name block is
+   * stripped and dropped, and the reply says so.
+   */
+  allowRename?: boolean;
+  /**
+   * The agent a name change is for and its name now, by the Agents page's rule (the stand-in counted), or undefined when
+   * this turn's agent isn't one the Agents page can rename. Read only when the reply has a name block.
+   */
+  currentName?: () => { agentId: string; name: string; isPlaceholder: boolean } | undefined;
+  /**
    * What this install has (#160): a persona proposal that names anything else
    * is dropped in the turn, and the reply says which id, so the agent can
    * propose again rather than leave a card that can only be rejected.
@@ -1583,13 +1936,44 @@ export function applyActionProposalDiscipline(params: {
           ? "too many network proposals are already waiting on the Approvals page; approve or reject those first"
           : undefined;
   const egress = egressWanted && !egressDrop ? egressWanted : undefined;
+  // A name change (#543): dropped, and said, when this agent can't be renamed here, the name is already its own, or one
+  // for this agent is already waiting. Nothing is decided from model output: a newer name never replaces a waiting one.
+  const renameWanted = params.allowRename ? extracted.rename : undefined;
+  const renameTarget = renameWanted ? params.currentName?.() : undefined;
+  const pendingRenames = renameTarget ? pending.filter((action) => action.kind === "agent_rename" && action.rename?.agentId === renameTarget.agentId).length : 0;
+  const renameDrop: { reason: string; text: string } | undefined = !renameWanted
+    ? undefined
+    : !renameTarget
+      ? { reason: "rename_not_here", text: "this agent's name can't be changed from chat; an Admin renames it on the Agents page" }
+      : !renameTarget.isPlaceholder && renameTarget.name === renameWanted.name
+        ? { reason: "rename_not_needed", text: "that is already this agent's name" }
+        : pendingRenames >= MAX_PENDING_RENAMES
+          ? { reason: "rename_waiting", text: "a name change for this agent is already waiting" }
+          : undefined;
+  const rename = renameWanted && renameTarget && !renameDrop ? { target: renameTarget, to: renameWanted.name } : undefined;
+  const renameRefusedHere = !params.allowRename && Boolean(extracted.rename || extracted.renameProposalError);
+  const renameInvalid = params.allowRename ? extracted.renameProposalError : undefined;
+  const extraRenameBlocks = params.allowRename && extracted.rename ? extracted.renameBlocksDropped ?? 0 : 0;
   // A dropped proposal is said, not swallowed: the owner reads why in the reply.
   const refused = params.allowPersona
     ? extracted.personaProposalError ?? (unknownComponent ? (/; list the /.test(unknownComponent) ? unknownComponent : `${unknownComponent}; list only the ids your instructions give for this install, or leave the list out`) : undefined)
     : undefined;
   const droppedText = persona && droppedComponents.length ? describeDroppedComponents(droppedComponents) : "";
   const extraBlocks = persona ? extracted.personaBlocksDropped ?? 0 : 0;
+  // A skill or persona block on a chat that can't propose that kind (a non-owner's turn: neither; an owner's App
+  // Engine run: no persona) is taken out and nothing is recorded for it, as before; the reply now says so, per
+  // kind refused, rather than dropping it unsaid.
+  const skillRefusedHere = !params.allowSkill && Boolean(extracted.skill || extracted.skillProposalError);
+  const personaRefusedHere = !params.allowPersona && Boolean(extracted.persona || extracted.personaProposalError);
+  const notFromThisChat = skillRefusedHere && personaRefusedHere
+    ? PROPOSALS_NOT_FROM_THIS_CHAT_NOTE
+    : skillRefusedHere
+      ? SKILL_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE
+      : personaRefusedHere
+        ? PERSONA_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE
+        : "";
   const cappedNote = [
+    notFromThisChat,
     capped
       ? PERSONA_CAPPED_NOTE
       : refused
@@ -1603,6 +1987,10 @@ export function applyActionProposalDiscipline(params: {
     egressDrop ? `${NETWORK_DROPPED_NOTE_START}${egressDrop}.)` : "",
     params.allowNetwork && extracted.egressProposalError ? `${NETWORK_REFUSED_NOTE_START}${extracted.egressProposalError}.)` : "",
     params.allowNetwork && (extracted.egressBlocksDropped ?? 0) > 0 ? extraNetworkBlocksNote(extracted.egressBlocksDropped!) : "",
+    renameRefusedHere ? RENAME_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE : "",
+    renameInvalid ? `${RENAME_REFUSED_NOTE_START}${renameInvalid}.)` : "",
+    renameDrop ? (renameDrop.reason === "rename_waiting" ? RENAME_WAITING_NOTE : `${RENAME_REFUSED_NOTE_START}${renameDrop.text}.)`) : "",
+    extraRenameBlocks > 0 ? extraRenameBlocksNote(extraRenameBlocks) : "",
   ].filter(Boolean).join("\n\n");
   // Every drop is in the transcript too, not only in the reply (#125 review).
   const drops: Array<{ reason: string; text: string }> = [
@@ -1616,9 +2004,18 @@ export function applyActionProposalDiscipline(params: {
     ...(egressDrop ? [{ reason: "network_not_needed_or_capped", text: `network proposal dropped: ${egressDrop}` }] : []),
     ...(params.allowNetwork && extracted.egressProposalError ? [{ reason: "invalid_network_proposal", text: `network proposal dropped: ${extracted.egressProposalError}` }] : []),
     ...(params.allowNetwork && (extracted.egressBlocksDropped ?? 0) > 0 ? [{ reason: "extra_network_blocks", text: `${extracted.egressBlocksDropped} other network block(s) dropped: one per reply` }] : []),
+    ...(renameRefusedHere ? [{ reason: "rename_not_from_this_chat", text: "name change proposal dropped: name changes can't be proposed from this chat" }] : []),
+    ...(renameInvalid ? [{ reason: "invalid_rename_proposal", text: `name change proposal dropped: ${renameInvalid}` }] : []),
+    ...(renameDrop ? [{ reason: renameDrop.reason, text: `name change proposal dropped: ${renameDrop.text}` }] : []),
+    ...(extraRenameBlocks > 0 ? [{ reason: "extra_rename_blocks", text: `${extraRenameBlocks} other name block(s) dropped: one per reply` }] : []),
   ];
   for (const drop of drops) {
     if (/network|skill/.test(drop.reason)) continue;
+    // A name change's reason code and where it came from: never the name (#543).
+    if (/rename/.test(drop.reason)) {
+      params.logProposal?.(`[mindstone] name change proposal ${drop.reason === "extra_rename_blocks" ? "other blocks dropped" : "refused"} (${drop.reason}, ${params.origin})`);
+      continue;
+    }
     // The reason code, the persona's id and where it came from: the reason itself is in the transcript.
     const id = extracted.persona?.id;
     const what = drop.reason === "components_dropped" ? "recorded with listed ids left out" : drop.reason === "extra_persona_blocks" ? "other blocks dropped" : "refused";
@@ -1632,11 +2029,11 @@ export function applyActionProposalDiscipline(params: {
         text: drop.text,
         source: params.source,
         runId: params.runId,
-        metadata: { event: drop.reason === "components_dropped" ? "persona_proposal_narrowed" : /network/.test(drop.reason) ? "network_proposal_dropped" : /skill/.test(drop.reason) ? "skill_proposal_dropped" : "persona_proposal_dropped", reason: drop.reason, origin: params.origin },
+        metadata: { event: drop.reason === "components_dropped" ? "persona_proposal_narrowed" : /network/.test(drop.reason) ? "network_proposal_dropped" : /skill/.test(drop.reason) ? "skill_proposal_dropped" : /rename/.test(drop.reason) ? "rename_proposal_dropped" : "persona_proposal_dropped", reason: drop.reason, origin: params.origin },
       }, params.paths ? { paths: params.paths } : {}))
     : [];
   const mutations = params.allowConnectorMutations === false ? [] : extracted.mutations;
-  if (!extracted.memory && !mutations.length && !persona && !skill && !egress) {
+  if (!extracted.memory && !mutations.length && !persona && !skill && !egress && !rename) {
     return { text: withNotes(extracted.text, cappedNote), content, events: cappedEvents, proposals: [] };
   }
   const approvals = {
@@ -1725,6 +2122,18 @@ export function applyActionProposalDiscipline(params: {
           // never in the summary, which the list, the audit and the transcript events carry.
           summary: egressCardSentence(egress.domain),
           egress,
+        })]
+      : []),
+    ...(rename
+      ? [approvals.propose({
+          kind: "agent_rename",
+          connectorId: params.origin,
+          sessionKey: params.sessionKey,
+          agentId: params.agentId,
+          createdAt: new Date().toISOString(),
+          // Both names through summaryText: a summary reaches logs and the TUI as it is.
+          summary: `name change proposal from ${params.origin}: ${summaryText(rename.target.name)} to ${summaryText(rename.to)}`,
+          rename: { agentId: rename.target.agentId, from: rename.target.name, fromIsPlaceholder: rename.target.isPlaceholder, to: rename.to },
         })]
       : []),
     ...mutations.map((mutation) =>

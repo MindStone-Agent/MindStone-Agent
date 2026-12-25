@@ -180,7 +180,7 @@ Internal artifacts from the sprint this study draws on live in the MindStone-Age
 - **Hearth** — the persistent operations/devops agent whose review sharpened the published framing around portability and availability.
 - **Synapse** — the cross-agent message channel used for coordination and review.
 - **LCA (Layered Continuity Architecture)** — the multi-layer continuity pattern described in Part 1.2.
-- **Auto Recall** — automatic injection of relevant stored memories just before the model runs, triggered by prompt content.
+- **Auto Recall** (now Ranked Recall) — automatic injection of relevant stored memories just before the model runs, triggered by prompt content.
 - **Handoff** — a rich continuity note written before a session ends or its context is compacted, so the next agent state resumes cleanly.
 - **Checkpoint / consolidation cycle** — the deliberate reflection step that converts a session's experience into durable memory and a handoff.
 - **Compaction** — compressing or resetting the live working context when it grows too large; under LCA it is a lifecycle event, not a loss.

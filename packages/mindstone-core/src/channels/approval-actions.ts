@@ -1,10 +1,11 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { ConnectorOutboundMessage } from "./connector.js";
 import { ApprovalStore, sanitizeMemoryProposalPath, summaryText, type ProposedAction } from "./approval.js";
 import { ConnectorDeliveryQueue } from "./queue.js";
 import { composeMindStoneSkillDraft, validateSkillId, writeInstalledMindStoneSkill } from "../skills/artifacts.js";
+import { installedSkillHasFiles } from "../skills/code.js";
 import { PersonaExistsError, writeProposedPersona } from "../persona/create.js";
 import { addPersonaComponentId, checkPersonaComponents, PersonaComposeError, writePrivateKnowledgebase } from "../persona/compose.js";
 import { isRealDirectory, personaKnowledgebasesDir } from "../persona/components.js";
@@ -36,7 +37,8 @@ export class ApprovalActionError extends Error {
       | "no_persona_references" | "no_skills_dir" | "skill_exists" | "invalid_skill" | "install_failed"
       | "persona_pending" | "unknown_component" | "workflow_exists" | "workflow_referenced" | "invalid_workflow"
       | "knowledgebase_exists" | "invalid_knowledgebase" | "invalid_persona" | "persona_rejected" | "persona_missing"
-      | "unsafe_domain" | "no_config" | "config_unwritable" | "config_undo_failed" | "already_allowed",
+      | "unsafe_domain" | "no_config" | "config_unwritable" | "config_undo_failed" | "already_allowed" | "skill_has_files"
+      | "no_rename_writer" | "name_invalid" | "name_taken" | "name_changed" | "agent_gone" | "rename_mismatch" | "case_twin" | "identity_host_set",
     readonly status: number,
     /** For callers outside this host (the Console): the same refusal without host paths or CLI hints. */
     readonly publicMessage: string = message,
@@ -174,12 +176,14 @@ export type ApprovalCheck = { action: ProposedAction; repair: boolean };
  * a User agent's proposal (ownerKey set), only its owner, by key. Anyone else is told it doesn't exist.
  */
 export function approvalVisibleTo(action: ProposedAction, ownerKey: string | undefined): boolean {
-  return action.ownerKey === undefined || (ownerKey !== undefined && action.ownerKey === ownerKey);
+  // A User agent's owner (a console: key) sees and decides only their own agents' proposals, never the install's.
+  if (action.ownerKey === undefined) return ownerKey === undefined || !ownerKey.startsWith("console:");
+  return ownerKey !== undefined && action.ownerKey === ownerKey;
 }
 
 export function checkApprovable(store: ApprovalStore, id: string, options: { ownerKey?: string } = {}): ApprovalCheck {
-  const action = store.get(id);
-  if (!action || !approvalVisibleTo(action, options.ownerKey)) throw new ApprovalActionError(`no proposed action matches id "${id}"`, "not_found", 404);
+  const action = store.get(id, (entry) => approvalVisibleTo(entry, options.ownerKey));
+  if (!action) throw new ApprovalActionError(`no proposed action matches id "${id}"`, "not_found", 404);
   const repair = action.status === "approved" && action.queueState === "queuing" && approvalQueueTarget(action) !== undefined;
   if (!repair && action.status !== "pending") throw new ApprovalActionError(`action ${action.id} is already ${action.status}`, "already_decided", 409);
   // "queuing" alone can't tell an approve that is still running (waiting for
@@ -207,6 +211,8 @@ export type ApproveResult =
   | { outcome: "approved"; kind: "memory_write"; memoryFile: string }
   | { outcome: "approved"; kind: "persona_create"; personaId: string }
   | { outcome: "approved"; kind: "sandbox_egress"; domain: string; added: boolean }
+  /** The agent's IDENTITY.md title is now `name` (#543). */
+  | { outcome: "approved"; kind: "agent_rename"; agentId: string; name: string }
   /** `persona`: for a persona's skill (#125), whether it joined the persona and how. */
   | { outcome: "approved"; kind: "skill_install"; skillId: string; persona?: { id: string; listed: boolean; note: string } }
   | { outcome: "approved"; kind: "workflow_create"; workflowId: string; personaId: string; listed: boolean; note: string }
@@ -255,6 +261,19 @@ export function approveProposedAction(
     referencedWorkflowIds?: ReadonlySet<string>;
     /** sandbox_egress (#220): the config file whose `sandbox.egress.allow` an approved domain joins. */
     configPath?: string;
+    /**
+     * memory_write into a User agent's memory folder (#391): no link is followed. Each folder on the way must be a real
+     * folder inside `memoryDir` (made one at a time, never through a link), and the file is opened with O_NOFOLLOW, so
+     * a link planted anywhere below the agent's folder is refused, not written through.
+     */
+    memoryNoLinks?: boolean;
+    /**
+     * agent_rename (#543): the Agents page's rename (its checks and the shared title writer), run by the gateway under
+     * its admin write lock, the lock the page's own writes take. It throws an ApprovalActionError for a refusal and
+     * returns how to put the file back. Without it (the CLI, which can't hold the gateway's lock) a name change is
+     * refused, never written another way.
+     */
+    renameAgent?: (action: ProposedAction) => { undo: () => void };
   },
 ): ApproveResult {
   const { action, repair } = check;
@@ -399,8 +418,8 @@ export function approveProposedAction(
     // Escaped, then quoted as JSON: a path from before names were checked
     // can't act on a terminal, and a typed "\u{1b}" can't pass for a real one.
     if (!safePath) throw new ApprovalActionError(`memory proposal path ${JSON.stringify(summaryText(action.memory.path))} is not a safe relative path`, "unsafe_path", 422);
-    const target = join(options.memoryDir, safePath);
-    if (existsSync(target) && !options.force) {
+    const target = options.memoryNoLinks ? linkFreeMemoryTarget(options.memoryDir, safePath) : join(options.memoryDir, safePath);
+    if ((options.memoryNoLinks ? lstatExists(target) : existsSync(target)) && !options.force) {
       throw new ApprovalActionError(
         `memory file already exists: ${target} (re-run with --force to overwrite)`,
         "memory_exists",
@@ -408,9 +427,35 @@ export function approveProposedAction(
         `memory file already exists: ${safePath}; approve with force to overwrite it`,
       );
     }
+    const content = action.memory.content.endsWith("\n") ? action.memory.content : `${action.memory.content}\n`;
+    if (options.memoryNoLinks) {
+      // Opened before the decision, so a link in the file's place refuses the approve and leaves it pending.
+      let fd: number;
+      try {
+        fd = openSync(target, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | (options.force ? 0 : constants.O_EXCL), 0o600);
+      } catch {
+        throw new ApprovalActionError(`memory proposal path ${JSON.stringify(summaryText(action.memory.path))} can't be written there (a link, or not a file)`, "unsafe_path", 422);
+      }
+      try {
+        decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, now: now() });
+      } catch (error) {
+        closeSync(fd);
+        // A file this approve made is taken away again; one it was to overwrite is left as it was.
+        if (!options.force) unlinkSync(target);
+        throw error;
+      }
+      try {
+        ftruncateSync(fd, 0);
+        writeSync(fd, content);
+      } finally {
+        closeSync(fd);
+      }
+      options.onDecision?.(action, "approved", `memory file written: ${safePath}`);
+      return { outcome: "approved", kind: "memory_write", memoryFile: target };
+    }
     decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, now: now() });
     mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, action.memory.content.endsWith("\n") ? action.memory.content : `${action.memory.content}\n`);
+    writeFileSync(target, content);
     options.onDecision?.(action, "approved", `memory file written: ${safePath}`);
     return { outcome: "approved", kind: "memory_write", memoryFile: target };
   }
@@ -430,6 +475,15 @@ export function approveProposedAction(
       throw new ApprovalActionError(
         `skill "${skill.id}" already exists, and a persona's new skill can't replace one; reject this card, or ask the agent to list the existing skill instead`,
         "skill_exists",
+        409,
+      );
+    }
+    // A skill with files (#403) is never replaced by a chat proposal, force or not: the proposal carries text
+    // only, and pairing an agent's new text with files an admin approved is not what either approved.
+    if (installedSkillHasFiles(options.skillsDir, skill.id)) {
+      throw new ApprovalActionError(
+        `skill "${skill.id}" is installed with files, and a chat proposal can't replace it; replace it from the CLI or the admin API`,
+        "skill_has_files",
         409,
       );
     }
@@ -567,12 +621,31 @@ export function approveProposedAction(
     options.onDecision?.(action, "approved", added ? `the sandbox may now reach ${domain} (added to sandbox.egress.allow)` : `the sandbox could already reach ${domain}; nothing was added`);
     return { outcome: "approved", kind: "sandbox_egress", domain, added };
   }
+  if (action.kind === "agent_rename" && action.rename) {
+    if (!options.renameAgent) {
+      throw new ApprovalActionError("Approve a name change on the Approvals page in the MindStone Console.", "no_rename_writer", 422);
+    }
+    // The writer checks everything again (the card's agent, the name rule, the name it was proposed against), for a
+    // card written before a rule or edited by hand: one rule set, the Agents page's own. Written before the decision,
+    // and put back if the decision can't be recorded (as a network proposal is), so an approval never exists without
+    // its name and a refused one leaves the file as it was.
+    const written = options.renameAgent(action);
+    try {
+      decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, now: now() });
+    } catch (error) {
+      // Put back only if this card didn't end up approved anyway (another approve of it recorded its decision).
+      if (store.get(action.id)?.status !== "approved") written.undo();
+      throw error;
+    }
+    options.onDecision?.(action, "approved", `agent ${action.rename.agentId} renamed (its identity file's title)`);
+    return { outcome: "approved", kind: "agent_rename", agentId: action.rename.agentId, name: action.rename.to.trim() };
+  }
   if (action.kind === "persona_create" && action.persona) {
     // Written before the decision, so a refused decision leaves nothing
     // behind and an approval never exists without its files (#105).
     if (!options.personasDir) throw new ApprovalActionError("approving a persona needs the personas directory", "no_personas_dir", 422);
     const personaId = action.persona.id;
-    // An id the config already uses (active, a route rule, a workflow step)
+    // An id the config already uses (active, a route rule, an agent's own persona, a workflow step)
     // would answer as soon as it's saved, with no switch (#105 review).
     if (!options.referencedPersonaIds) throw new ApprovalActionError("approving a persona needs the persona ids the config uses", "no_persona_references", 422);
     if (options.referencedPersonaIds.has(personaId.toLowerCase())) {
@@ -657,8 +730,8 @@ export function rejectProposedAction(
   id: string,
   options: { decidedBy: string; note?: string; now?: () => string; onDecision?: ApprovalDecisionHook; ownerKey?: string },
 ): ProposedAction {
-  let action = store.get(id);
-  if (!action || !approvalVisibleTo(action, options.ownerKey)) throw new ApprovalActionError(`no proposed action matches id "${id}"`, "not_found", 404);
+  let action = store.get(id, (entry) => approvalVisibleTo(entry, options.ownerKey));
+  if (!action) throw new ApprovalActionError(`no proposed action matches id "${id}"`, "not_found", 404);
   // An approve that was interrupted before its send was queued (#91) can be rejected instead of
   // completed, once its process is gone or its claim has run out: the approval is undone under the
   // queue's lock, and only if nothing was queued. Then it is rejected like any pending action.
@@ -682,7 +755,7 @@ export function rejectProposedAction(
     if (!undone) {
       throw new ApprovalActionError(`a send for ${approved.id} is already queued, or the approval changed, so rejecting it wouldn't stop it; check the ${interrupted.connectorId} queue`, "already_queued", 409);
     }
-    action = store.get(id) ?? approved;
+    action = store.get(approved.id) ?? approved;
   }
   if (action.status !== "pending") throw new ApprovalActionError(`action ${action.id} is already ${action.status}`, "already_decided", 409);
   const rejectQueue = action.kind === "connector_send" ? action.connectorId : action.kind === "connector_mutation" ? action.mutation?.connectorId : undefined;
@@ -704,4 +777,37 @@ export function rejectProposedAction(
     }
   }
   return decided;
+}
+
+function lstatExists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Where a memory proposal's file goes in a User agent's memory folder, with no link followed (#391): each folder on
+ * the way is made (mode 0700) or must already be a real folder, never a link, and the last one must be inside
+ * `memoryDir` once links are followed. Refused as unsafe_path otherwise, before anything is decided.
+ */
+function linkFreeMemoryTarget(memoryDir: string, safePath: string): string {
+  const refuse = () => new ApprovalActionError(`memory proposal path ${JSON.stringify(summaryText(safePath))} leads through a link or a file; nothing was written`, "unsafe_path", 422);
+  mkdirSync(memoryDir, { recursive: true, mode: 0o700 });
+  let dir = memoryDir;
+  for (const segment of dirname(safePath).split("/").filter((part) => part && part !== ".")) {
+    dir = join(dir, segment);
+    try {
+      if (!lstatSync(dir).isDirectory()) throw refuse();
+    } catch (error) {
+      if (error instanceof ApprovalActionError) throw error;
+      mkdirSync(dir, { mode: 0o700 });
+    }
+  }
+  const realRoot = realpathSync.native(memoryDir);
+  const realDir = realpathSync.native(dir);
+  if (realDir !== realRoot && !realDir.startsWith(`${realRoot}/`)) throw refuse();
+  return join(dir, basename(safePath));
 }

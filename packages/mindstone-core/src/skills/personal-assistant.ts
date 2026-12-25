@@ -14,7 +14,7 @@ import type { MindStoneSkillDefinition } from "./types.js";
  *   connector is a design, not live).
  * - Reminders: nothing runs on a timer yet; reminders come with scheduled tasks.
  */
-export const PERSONAL_ASSISTANT_SKILL_VERSION = "1.0.1";
+export const PERSONAL_ASSISTANT_SKILL_VERSION = "1.0.2";
 
 const DOCS = "https://github.com/MindStone-Agent/MindStone-Agent/blob/main/docs/operations";
 const CONNECTORS_WHERE =
@@ -24,9 +24,9 @@ const NO_CONSOLE_STEPS = "Don't give Console steps for this connector: the Conso
 export const EMAIL_TRIAGE_SKILL: MindStoneSkillDefinition = {
   id: "email-triage",
   label: "Email triage",
-  description: "Triages email: summarizes a thread, finds commitments and follow-ups, and drafts a reply. In a chat the draft is for the owner to send; on a turn the email connector delivered, the reply waits for approval.",
+  description: "Triages email: summarizes a thread, finds commitments and follow-ups, and drafts a reply. In a chat the draft is yours to send; for email the email connector delivered, the reply waits for approval.",
   whenToUse: [
-    "A turn that starts with an [email] envelope from the email connector",
+    "An email the email connector delivered (the message starts with an [email] envelope)",
     "Someone pastes an email or a thread and asks for a summary, the action items or a reply",
     "Someone asks you to check, sort or answer their email",
   ],
@@ -75,7 +75,7 @@ You help the owner deal with email: summarize, find what's owed, and draft repli
 export const CALENDAR_HELP_SKILL: MindStoneSkillDefinition = {
   id: "calendar-help",
   label: "Calendar help",
-  description: "Helps plan the owner's schedule and proposes Google Calendar events to create or change; each one is applied only after the owner approves it.",
+  description: "Helps plan a schedule and proposes Google Calendar events to create or change; each one is applied only after it is approved.",
   whenToUse: [
     "Someone asks to schedule, book, move or rename a meeting or event",
     "Someone asks for help planning their week or fitting something into their schedule",
@@ -121,7 +121,7 @@ You help with the owner's schedule. You can propose calendar events; the owner a
 export const MEETING_NOTES_SKILL: MindStoneSkillDefinition = {
   id: "meeting-notes",
   label: "Meeting notes",
-  description: "Turns a meeting transcript or rough notes the owner pastes or attaches into clean notes: summary, decisions, action items with owners and due dates, and open questions.",
+  description: "Turns a pasted or attached meeting transcript or rough notes into clean notes: summary, decisions, action items with owners and due dates, and open questions.",
   whenToUse: [
     "Someone pastes or attaches a meeting transcript or notes and asks for a summary or minutes",
     "Someone asks for the decisions, action items or next steps from a meeting",
@@ -169,7 +169,7 @@ You turn a transcript or rough notes into notes people can act on.
 export const DELIVERABLE_TRACKER_SKILL: MindStoneSkillDefinition = {
   id: "deliverable-tracker",
   label: "Deliverable tracker",
-  description: "Keeps the owner's list of deliverables: saves each one they ask you to track, lists them back from memory, and plans the steps of one with a plan.",
+  description: "Keeps a list of deliverables: saves each one you are asked to track, lists them back from memory, and plans the steps of one with a plan.",
   whenToUse: [
     "Someone asks you to track, add or remember a deliverable, a commitment or a deadline they owe",
     "Someone asks what they owe, what's due, or for their deliverables list",

@@ -31,6 +31,9 @@ export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
 export REFS_GATEWAY_TOKEN="refs-gateway-${RAND}"
 export REFS_OTHER_CONNECTOR_TOKEN="refs-other-connector-${RAND}"
+# App id refs' values that aren't GUIDs and aren't any credential: plain text, and a GUID with text after it.
+export REFS_APP_ID_NOT_GUID="refs-app-id-${RAND}"
+export REFS_APP_ID_GUID_PLUS="0f0f0f0f-1111-2222-3333-444444444444-${RAND}"
 ADMIN_TOKEN="refs-admin-${RAND}"
 TEAMS_SECRET="refs-teams-secret-${RAND}"
 APP_ID="11111111-2222-3333-4444-555555555555"
@@ -176,6 +179,21 @@ case "${code}" in
 esac
 grep -qF "client_id=${REFS_GATEWAY_TOKEN}" "${REQUESTS}" && fail R3 "a gateway credential went out as client_id"
 nothing_sent "R3 a gateway credential as the app id"
+# An app id from a ref that holds no credential, only text that isn't a GUID: no earlier check refuses it, so this
+# reaches the GUID rule itself (#574): from a variable, from a file, and a GUID with text after it (#620 review).
+# Test answers that the app id isn't a GUID, and nothing goes out as client_id.
+# Recorded as connector teams' (the stored secret ownership rule): a file with no owner is refused before the GUID rule.
+(umask 077; printf '%s\n' "${REFS_APP_ID_NOT_GUID}" >"${DATA}/secrets/teams-app-id.secret")
+node -e 'const fs = require("fs"); const file = `${process.argv[1]}/admin/secret-owners.json`; let data = { owners: {} }; try { data = JSON.parse(fs.readFileSync(file, "utf8")); } catch {} data.owners = data.owners ?? {}; data.owners["teams-app-id.secret"] = { owner: "connector:teams", storedAt: new Date().toISOString() }; fs.mkdirSync(`${process.argv[1]}/admin`, { recursive: true }); fs.writeFileSync(file, JSON.stringify(data, null, 2));' "${DATA}"
+for ref in '{"appIdEnv":"REFS_APP_ID_NOT_GUID"}' '{"appIdFile":"secrets/teams-app-id.secret"}' '{"appIdEnv":"REFS_APP_ID_GUID_PLUS"}'; do
+  set_teams "$(node -e 'const t = JSON.parse(process.argv[1]); delete t.appId; console.log(JSON.stringify({ ...t, ...JSON.parse(process.argv[2]) }))' "$(teams_json true "${appid_extra}")" "${ref}")"
+  : >"${REQUESTS}"
+  expect "$(call POST /admin/connectors/teams/test '{}')" 200 "R3 an app id ref that isn't a GUID, ${ref}"
+  node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(b.test && b.test.ok === false && /app id must be/.test(b.test.detail) ? 0 : 1)' "${BODY}" || fail R3 "a non-GUID app id from ${ref} passed Test: $(cat "${BODY}")"
+  grep -qF "client_id=${REFS_APP_ID_NOT_GUID}" "${REQUESTS}" && fail R3 "a non-GUID app id from ${ref} went out as client_id"
+  grep -qF "client_id=${REFS_APP_ID_GUID_PLUS}" "${REQUESTS}" && fail R3 "a GUID with text after it from ${ref} went out as client_id"
+  nothing_sent "R3 an app id ref that isn't a GUID, ${ref}"
+done
 # A secret file holding a gateway credential's value is refused at Test.
 (umask 077; printf '%s\n' "${ADMIN_TOKEN}" >"${DATA}/secrets/teams-copy.secret")
 copy_extra="{\"tokenFile\":\"secrets/teams-copy.secret\",\"tokenUrl\":\"${LISTENER}/t\"}"

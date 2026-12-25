@@ -16,6 +16,7 @@ import {
   type MindStoneConfig,
   type MindStoneConnector,
 } from "@mindstone-agent/core";
+import { ConnectorConfigError, ConnectorHttpError } from "./start-retry.js";
 
 /**
  * Microsoft Teams connector (issue #32, design #20: docs/operations/TEAMS_CONNECTOR_DESIGN.md).
@@ -500,7 +501,7 @@ async function fetchJson(url: string, init: RequestInit, label: string): Promise
   if (!response.ok || !payload || typeof payload !== "object") {
     // Only a short OAuth error code, never a body.
     const code = typeof payload?.error === "string" && /^[a-z_]{1,64}$/.test(payload.error) ? ` (${payload.error})` : "";
-    throw new Error(`Teams ${label} request failed: HTTP ${response.status}${code}`);
+    throw new ConnectorHttpError(response.status, `Teams ${label} request failed: HTTP ${response.status}${code}`);
   }
   return payload;
 }
@@ -518,8 +519,8 @@ function resolveIdentifier(ctx: ConnectorContext, plainKey: string, envKey: stri
   const plain = ctx.channelConfig[plainKey];
   const hasRef = ctx.channelConfig[envKey] !== undefined || ctx.channelConfig[fileKey] !== undefined;
   if (plain !== undefined) {
-    if (hasRef) throw new Error(`Teams ${label}: set ${plainKey} or ${envKey}/${fileKey}, not both`);
-    if (typeof plain !== "string" || !plain.trim()) throw new Error(`Teams ${label} (${plainKey}) must be a non-empty string`);
+    if (hasRef) throw new ConnectorConfigError(`Teams ${label}: set ${plainKey} or ${envKey}/${fileKey}, not both`);
+    if (typeof plain !== "string" || !plain.trim()) throw new ConnectorConfigError(`Teams ${label} (${plainKey}) must be a non-empty string`);
     return plain.trim();
   }
   return resolveRef(ctx, envKey, fileKey, label);
@@ -527,8 +528,8 @@ function resolveIdentifier(ctx: ConnectorContext, plainKey: string, envKey: stri
 
 function resolveRef(ctx: ConnectorContext, envKey: string, fileKey: string, label: string): string {
   const ref = connectorCredentialRefFromChannelConfig({ tokenEnv: ctx.channelConfig[envKey], tokenFile: ctx.channelConfig[fileKey] });
-  const resolved = ref ? resolveConnectorCredential(ref) : undefined;
-  if (!resolved?.present) throw new Error(`Teams ${label} unresolved (${envKey}/${fileKey})${resolved && !resolved.present && resolved.error ? `: ${resolved.error}` : ""}`);
+  const resolved = ref ? resolveConnectorCredential(ref, { connectorId: "teams", fileSetting: fileKey }) : undefined;
+  if (!resolved?.present) throw new ConnectorConfigError(`Teams ${label} unresolved (${envKey}/${fileKey})${resolved && !resolved.present && resolved.error ? `: ${resolved.error}` : ""}`);
   return resolved.value;
 }
 
@@ -543,20 +544,20 @@ type TeamsSettings = {
 
 /** Everything the connector needs, resolved and validated; throws (fail closed) on anything missing. */
 function teamsSettings(ctx: ConnectorContext): TeamsSettings {
-  if (!ctx.credential) throw new Error("Teams app password is not resolved (configure tokenEnv or tokenFile)");
+  if (!ctx.credential) throw new ConnectorConfigError("Teams app password is not resolved (configure tokenEnv or tokenFile)");
   // Lower case, as Entra writes GUIDs: the token audience is compared with it.
   const appId = resolveIdentifier(ctx, "appId", "appIdEnv", "appIdFile", "app id").toLowerCase();
   // A GUID even from a ref, so an appIdFile or appIdEnv can't carry anything else out as client_id (#415 review).
-  if (!GUID.test(appId)) throw new Error("Teams app id must be the app (client) GUID");
+  if (!GUID.test(appId)) throw new ConnectorConfigError("Teams app id must be the app (client) GUID");
   const tenantId = resolveIdentifier(ctx, "tenantId", "tenantIdEnv", "tenantIdFile", "tenant id").toLowerCase();
   // An empty or malformed tenant would allow nobody anyway; refuse to start instead.
-  if (!GUID.test(tenantId)) throw new Error("Teams tenant id must be the directory (tenant) GUID");
+  if (!GUID.test(tenantId)) throw new ConnectorConfigError("Teams tenant id must be the directory (tenant) GUID");
   let allowedServiceUrls = DEFAULT_ALLOWED_SERVICE_URLS;
   if (ctx.channelConfig.allowedServiceUrls !== undefined) {
     const raw = ctx.channelConfig.allowedServiceUrls;
-    if (!Array.isArray(raw) || raw.length === 0) throw new Error("Teams allowedServiceUrls must be a non-empty list of URLs");
+    if (!Array.isArray(raw) || raw.length === 0) throw new ConnectorConfigError("Teams allowedServiceUrls must be a non-empty list of URLs");
     allowedServiceUrls = raw.map((entry) => {
-      if (typeof entry !== "string" || !isSecureOrLoopbackUrl(entry.trim())) throw new Error("Teams allowedServiceUrls holds an entry that is not an https URL (a loopback stub only with the stub flag)");
+      if (typeof entry !== "string" || !isSecureOrLoopbackUrl(entry.trim())) throw new ConnectorConfigError("Teams allowedServiceUrls holds an entry that is not an https URL (a loopback stub only with the stub flag)");
       return entry.trim();
     });
   }
@@ -564,11 +565,11 @@ function teamsSettings(ctx: ConnectorContext): TeamsSettings {
   const openIdMetadataUrl = stringSetting(ctx, "openIdMetadataUrl") ?? DEFAULT_OPENID_METADATA_URL;
   // The client secret goes to tokenUrl, so it must be the tenant's Entra token endpoint (#415 review).
   const tokenUrlProblem = teamsTokenUrlProblem(tokenUrl, tenantId);
-  if (tokenUrlProblem) throw new Error(`Teams ${tokenUrlProblem}`);
+  if (tokenUrlProblem) throw new ConnectorConfigError(`Teams ${tokenUrlProblem}`);
   // The metadata decides which keys are trusted, so the override is not a way to switch validation
   // off: it may point only at Microsoft's Bot Framework login host, or a loopback stub with the stub flag.
   if (!isAllowedOpenIdMetadataUrl(openIdMetadataUrl)) {
-    throw new Error("Teams openIdMetadataUrl may only be https://login.botframework.com/… (a loopback stub only with the stub flag)");
+    throw new ConnectorConfigError("Teams openIdMetadataUrl may only be https://login.botframework.com/… (a loopback stub only with the stub flag)");
   }
   return { appId, appPassword: ctx.credential, tenantId, tokenUrl, openIdMetadataUrl, allowedServiceUrls };
 }
@@ -775,7 +776,7 @@ export const TEAMS_CONNECTOR: MindStoneConnector = {
 
   async startInbound(ctx, onMessage): Promise<ConnectorInboundHandle> {
     const settings = teamsSettings(ctx);
-    if (!ctx.registerHttpRoute) throw new Error("Teams needs the Gateway's HTTP server to receive activities; this host has none");
+    if (!ctx.registerHttpRoute) throw new ConnectorConfigError("Teams needs the Gateway's HTTP server to receive activities; this host has none");
     // Validate everything up front: bad metadata or credentials fail VISIBLY at startup.
     const keys = new BotFrameworkKeys(settings.openIdMetadataUrl);
     await keys.refresh();
@@ -881,7 +882,7 @@ export const TEAMS_CONNECTOR: MindStoneConnector = {
     });
     await response.body?.cancel().catch(() => undefined);
     if (response.status === 401 || response.status === 403) botTokens.delete(botTokenKey(settings));
-    if (!response.ok) throw new Error(`Teams send failed: HTTP ${response.status}`);
+    if (!response.ok) throw new ConnectorHttpError(response.status, `Teams send failed: HTTP ${response.status}`);
   },
 
   async probe(ctx) {

@@ -22,6 +22,8 @@ export type MindStoneProviderInfo = {
   authStatus?: MindStoneProviderAuthStatus;
   modelCount: number;
   availableModelCount: number;
+  /** Why the provider isn't used for its key sources (the rule and the fix), when it is refused; never a value. */
+  refused?: string;
 };
 
 export type MindStoneChatMessage = {
@@ -58,4 +60,9 @@ export interface MindStoneModelProvider {
   id: string;
   listModels(): Promise<MindStoneModelInfo[]> | MindStoneModelInfo[];
   completeChat(request: MindStoneChatRequest): Promise<MindStoneChatResult>;
+  /**
+   * Whether a model id a caller names runs as exactly that model, never as a fallback (#638). Left out by a provider
+   * with no model registry, which runs any id it is given.
+   */
+  knowsModel?(modelId: string): Promise<boolean>;
 }

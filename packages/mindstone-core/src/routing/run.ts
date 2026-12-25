@@ -126,6 +126,16 @@ export type MindStoneRouteInput = {
      * offered skill_load (the gateway's pi-session turns); absent or false: every skill's full text.
      */
     loadOnDemand?: boolean;
+    /** What happened to the skill proposal in the agent's last reply (#448): `lastSkillProposalFeedback`'s line. */
+    lastProposalFeedback?: string;
+    /** The "Available to turn on" block (#462); absent: on. */
+    listAvailable?: boolean;
+    /** The turn is offered skill_describe (#462). */
+    describeTool?: boolean;
+    /** The personas and workflows whose lists bring each off-by-default skill on (#462). */
+    comesWith?: Readonly<Record<string, readonly string[]>>;
+    /** Called when the turn carries skills in full (not the catalog), so none can be loaded and counted (#462). */
+    onFullForm?: () => void;
   };
   signal?: AbortSignal;
   metadata?: Record<string, unknown>;
@@ -229,7 +239,24 @@ export function buildMindStoneRoutePlan(input: Omit<MindStoneRouteInput, "provid
     : buildMemoryIndexPromptFromDocuments(input.memoryIndex.documents, {
         maxPromptTokens: input.memoryIndex.maxPromptTokens ?? defaultMemoryIndexBudgetTokens(contextWindowTokens),
       });
-  const skills = input.skills?.enabled && input.skills.skillsDir ? buildMindStoneSkillsPrompt(input.skills.skillsDir, { only: input.skills.only, loadOnDemand: input.skills.loadOnDemand === true }) : undefined;
+  const skills = input.skills?.enabled && input.skills.skillsDir
+    ? buildMindStoneSkillsPrompt(input.skills.skillsDir, {
+        only: input.skills.only,
+        loadOnDemand: input.skills.loadOnDemand === true,
+        lastProposalFeedback: input.skills.lastProposalFeedback,
+        listAvailable: input.skills.listAvailable,
+        describeTool: input.skills.describeTool,
+        comesWith: input.skills.comesWith,
+      })
+    : undefined;
+  // Skills in full on this turn (#462): a skill used here leaves no skill_load to count.
+  if (skills && skills.mode === "full" && skills.inPrompt.length + skills.listedOnly.length > 0) {
+    try {
+      input.skills?.onFullForm?.();
+    } catch {
+      // Recording never fails a turn.
+    }
+  }
   const workingNoteText = input.workingNote?.promptText?.trim() ? input.workingNote.promptText.trim() : undefined;
   const todoPlanText = input.todoPlan?.promptText?.trim() ? input.todoPlan.promptText.trim() : undefined;
   const promptWindow = buildPromptWindow({

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "./runtime.js";
 import { isInsideFolder } from "../security/config-ids.js";
+import { agentFolder } from "./agent-folder.js";
 
 /**
  * Where an agent's own data lives (#391, MULTI_USER_AGENTS_DESIGN.md §4.3).
@@ -156,21 +157,21 @@ const USER_AGENT_STORE_ENTRIES = [
 
 /**
  * Whether a User agent's folder is where its id says, once links are followed: inside `agentsDir` (a folder not made
- * yet counts by the nearest one that is) and, when it exists, exactly `<agentsDir>/<id>` there in the case it has on
- * disk (realpathSync.native), so a link to another agent's folder, or a configured agent's folder that differs only in
- * case on a case-insensitive disk, is refused. Each top-level store entry (USER_AGENT_STORE_ENTRIES) that exists must
- * be that entry itself, not a link; anything below them isn't checked. Checked when the store is resolved: a link
- * someone with write access to the host's data folder plants below the top level, or afterwards, isn't caught (the
- * host's data folder is the trust boundary). The files the gateway itself creates or reads by name in a User agent's
- * folder (IDENTITY.md, USER.md, an approved memory file) are opened without following links.
+ * yet counts by the nearest one that is); found in the agents folder by its exact name (agentFolder), so an entry whose
+ * name differs only in case, or that this disk treats as the same name (on macOS "ua-ß1" for "ua-ss1"), refuses it,
+ * whatever realpath returns there; and, when it exists, exactly
+ * `<agentsDir>/<id>` once links are followed (realpathSync.native), so a link to another agent's folder is refused.
+ * Each top-level store entry (USER_AGENT_STORE_ENTRIES) that exists must be that entry itself, not a link; anything
+ * below them isn't checked. Checked when the store is resolved: a link someone with write access to the host's data
+ * folder plants below the top level, or afterwards, isn't caught (the host's data folder is the trust boundary). The
+ * files the gateway reads by name in a User agent's folder (IDENTITY.md and USER.md) are opened without following links.
  */
 function storeStaysInPlace(agentsDir: string, agentRoot: string, id: string): boolean {
   if (!isInsideFolder(agentsDir, agentRoot)) return false;
-  try {
-    lstatSync(agentRoot);
-  } catch {
-    return true; // Nothing in its place yet (not even a link).
-  }
+  const found = agentFolder(agentsDir, id);
+  // "missing": nothing of that name yet, in any case or spelling this disk treats as the same (not even a link).
+  // Another such entry in its place, or an agents folder that can't be listed, is refused.
+  if (!found.ok) return found.reason === "missing";
   let root: string;
   try {
     root = realpathSync.native(agentRoot);
@@ -247,6 +248,11 @@ export type UserAgentIndex = {
   agents: UserAgentRecord[];
   /** Each entry or file problem, by place and reason; never a value. */
   problems: Array<{ place: string; reason: string }>;
+  /**
+   * Agents whose removal started and hasn't finished (version 2 `removed: true`): never used, listed or counted, and
+   * only their owner's removal may finish them (#391 part b). Their ids stay taken until the entry goes.
+   */
+  removing: Array<{ id: string; ownerKey: string; name: string }>;
 };
 
 /** The version the index is written in. Version 1 (`id, ownerKey, name, createdAt`) is still read. */
@@ -254,6 +260,11 @@ export const USER_AGENT_INDEX_VERSION = 2;
 const USER_AGENT_INDEX_VERSIONS_READ: readonly number[] = [1, 2];
 /** A model id as an agent records it: `provider/model`, one line, at most 200 characters. */
 const RECORD_MODEL_ID = /^[^/\s]+\/\S+$/;
+
+/** Whether a model id can be kept in an agent's record (the reader's rule): `provider/model`, one line, at most 200 characters. */
+export function isRecordModelId(model: unknown): model is string {
+  return typeof model === "string" && model.length <= 200 && RECORD_MODEL_ID.test(model);
+}
 
 export function userAgentIndexPath(dataDir: string): string {
   return join(dataDir, "agents", "index.json");
@@ -268,20 +279,30 @@ export function userAgentIndexPath(dataDir: string): string {
  */
 export function readUserAgentIndex(dataDir: string): UserAgentIndex {
   const path = userAgentIndexPath(dataDir);
-  if (!existsSync(path)) return { exists: false, agents: [], problems: [] };
+  if (!existsSync(path)) return { exists: false, agents: [], problems: [], removing: [] };
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(path, "utf-8"));
   } catch {
-    return { exists: true, agents: [], problems: [{ place: "the file", reason: "it isn't readable JSON" }] };
+    return { exists: true, agents: [], problems: [{ place: "the file", reason: "it isn't readable JSON" }], removing: [] };
   }
+  return { exists: true, ...userAgentIndexEntries(parsed) };
+}
+
+/**
+ * The checked entries of a parsed agent index (readUserAgentIndex's rules), for the reader and for the writer, which
+ * reads the file itself without following a link. In version 2, `model: null` is an agent carried forward from version
+ * 1 by the writer: it follows the install's routing.defaultModel, as a version 1 entry does.
+ */
+export function userAgentIndexEntries(parsed: unknown): Pick<UserAgentIndex, "agents" | "problems" | "removing"> {
   const file = parsed as { version?: unknown; agents?: unknown } | null;
   if (!file || typeof file !== "object" || Array.isArray(file) || !USER_AGENT_INDEX_VERSIONS_READ.includes(file.version as number) || !Array.isArray(file.agents)) {
-    return { exists: true, agents: [], problems: [{ place: "the file", reason: `it isn't a version 1 or ${USER_AGENT_INDEX_VERSION} agent index ({ version: ${USER_AGENT_INDEX_VERSION}, agents: [...] })` }] };
+    return { agents: [], problems: [{ place: "the file", reason: `it isn't a version 1 or ${USER_AGENT_INDEX_VERSION} agent index ({ version: ${USER_AGENT_INDEX_VERSION}, agents: [...] })` }], removing: [] };
   }
   const v2 = file.version === 2;
   const agents: UserAgentRecord[] = [];
   const problems: UserAgentIndex["problems"] = [];
+  const removing: UserAgentIndex["removing"] = [];
   const seen = new Set<string>();
   file.agents.forEach((raw, index) => {
     const place = `entry ${index + 1}`;
@@ -292,8 +313,15 @@ export function readUserAgentIndex(dataDir: string): UserAgentIndex {
     for (const field of ["ownerKey", "name", "createdAt"] as const) {
       if (typeof entry[field] !== "string" || !(entry[field] as string).trim()) return problems.push({ place, reason: `it has no ${field}` });
     }
+    // A removal that started: the agent is gone for everyone; its owner's removal finishes it.
+    if (v2 && entry.removed === true) {
+      seen.add(entry.id);
+      removing.push({ id: entry.id, ownerKey: entry.ownerKey as string, name: entry.name as string });
+      return undefined;
+    }
     if (v2) {
-      if (typeof entry.model !== "string" || entry.model.length > 200 || !RECORD_MODEL_ID.test(entry.model)) return problems.push({ place, reason: "its model isn't a model id written as provider/model" });
+      // null: carried forward from version 1 (the install's default model); anything else must be a model id.
+      if (entry.model !== null && !isRecordModelId(entry.model)) return problems.push({ place, reason: "its model isn't a model id written as provider/model (or null, for an agent carried forward from version 1)" });
       if (typeof entry.rankedRecall !== "boolean") return problems.push({ place, reason: "its rankedRecall isn't true or false" });
       if (entry.description !== undefined && typeof entry.description !== "string") return problems.push({ place, reason: "its description isn't text" });
     }
@@ -304,13 +332,13 @@ export function readUserAgentIndex(dataDir: string): UserAgentIndex {
       name: entry.name as string,
       createdAt: entry.createdAt as string,
       description: v2 && typeof entry.description === "string" ? entry.description : "",
-      model: v2 ? (entry.model as string) : null,
+      model: v2 ? (entry.model as string | null) : null,
       rankedRecall: v2 ? (entry.rankedRecall as boolean) : true,
       ...(typeof entry.updatedAt === "string" ? { updatedAt: entry.updatedAt } : {}),
     });
     return undefined;
   });
-  return { exists: true, agents, problems };
+  return { agents, problems, removing };
 }
 
 /** One listed User agent's record, or undefined. */
@@ -350,7 +378,8 @@ export function readMultiUserMigrationMarker(dataDir: string): { state: "absent"
   return { state: "ok", marker: { version: MULTI_USER_MIGRATION_VERSION, steps: { ...(steps as Record<string, string>) } } };
 }
 
-// --- Reserved agent ids (F3): a new `config.agents` key may not start with "ua-".
+// --- Reserved agent ids (F3): a new `config.agents` key may not start with "ua-", nor be a word the agents API's
+// routes use ("options", #534).
 
 const RESERVED_AGENT_ID_RULE = `can't start with "${USER_AGENT_ID_PREFIX}" (in any case), which is kept for Users' agents`;
 
@@ -360,6 +389,28 @@ const RESERVED_AGENT_ID_RULE = `can't start with "${USER_AGENT_ID_PREFIX}" (in a
  */
 function hasReservedPrefix(id: string): boolean {
   return id.toLowerCase().startsWith(USER_AGENT_ID_PREFIX);
+}
+
+/**
+ * Agent ids the Agents page (#534) uses as words in its routes, so no agent can take one: `/admin/agents/options` is the
+ * options route, and an agent named "options" could never be read, changed or removed there; `new` names the
+ * Console's New agent page beside the agents' own pages, so an agent named "new" could never be opened there. Compared in any case.
+ */
+export const RESERVED_AGENT_ROUTE_IDS: readonly string[] = ["options", "new"];
+const RESERVED_ROUTE_ID_RULE = `can't be ${RESERVED_AGENT_ROUTE_IDS.map((id) => `"${id}"`).join(" or ")} (in any case), which the Agents page uses as a route`;
+
+function isReservedRouteId(id: string): boolean {
+  return RESERVED_AGENT_ROUTE_IDS.includes(id.toLowerCase());
+}
+
+/** Whether an id is kept away from configured agents: the User agent prefix or a route word, in any case. */
+export function isReservedAgentId(id: string): boolean {
+  return hasReservedPrefix(id) || isReservedRouteId(id);
+}
+
+/** Whether an id starts with the prefix kept for Users' agents, in any case (`ua-`, `UA-`, ...). */
+export function hasUserAgentIdPrefix(id: string): boolean {
+  return hasReservedPrefix(id);
 }
 
 /**
@@ -376,6 +427,10 @@ export function configReservedAgentIdIssues(config: unknown, before?: unknown): 
     if (Object.keys(agents).some((key) => hasReservedPrefix(key) && (checkAll || !Object.hasOwn(hadKeys, key)))) {
       issues.push(`an agent's id (a key of agents) ${RESERVED_AGENT_ID_RULE}`);
     }
+    // A word the Agents page uses as a route (#534), the same way: only a key the write adds counts.
+    if (Object.keys(agents).some((key) => isReservedRouteId(key) && (checkAll || !Object.hasOwn(hadKeys, key)))) {
+      issues.push(`an agent's id (a key of agents) ${RESERVED_ROUTE_ID_RULE}`);
+    }
   }
   // The default agent's id too: connectors and the Console fall back to it, and its identity folder is
   // `<dataDir>/agents/<id>/`, where a User agent's store would be. One already in the config never blocks a save.
@@ -383,6 +438,90 @@ export function configReservedAgentIdIssues(config: unknown, before?: unknown): 
   const hadDefault = (before as { routing?: { defaultAgentId?: unknown } } | undefined)?.routing?.defaultAgentId;
   if (typeof defaultId === "string" && hasReservedPrefix(defaultId) && (checkAll || defaultId !== hadDefault)) {
     issues.push(`routing.defaultAgentId ${RESERVED_AGENT_ID_RULE}`);
+  }
+  if (typeof defaultId === "string" && isReservedRouteId(defaultId) && (checkAll || defaultId !== hadDefault)) {
+    issues.push(`routing.defaultAgentId ${RESERVED_ROUTE_ID_RULE}`);
+  }
+  return issues;
+}
+
+/**
+ * Whether an id is lowercase ASCII (#674): every character is printable ASCII and none is a capital letter. A disk that
+ * ignores letter case folds more than ASCII case (APFS treats "ſ" as "s", "ß" as "ss" and "ﬁ" as "fi"), and no
+ * rule here can know every disk's folding, so a new id is held to the one set every disk stores as written.
+ */
+export function isLowercaseAsciiAgentId(id: string): boolean {
+  return /^[\x20-\x7e]+$/.test(id) && !/[A-Z]/.test(id);
+}
+
+const LOWERCASE_ASCII_RULE = "must be lowercase ASCII for a new id (no capital letters and no characters outside ASCII), so no disk can fold it into another agent's folder";
+
+/**
+ * A new agent id that isn't lowercase ASCII (isLowercaseAsciiAgentId): a key the write adds to `agents`, or a
+ * `routing.defaultAgentId` the write sets to an id that isn't already an `agents` key. New keys only: an id already in
+ * the config still loads and saves, and choosing an existing agent as the default never counts. Names no value.
+ */
+export function configAgentIdAsciiIssues(config: unknown, before?: unknown): string[] {
+  const issues: string[] = [];
+  const checkAll = before === undefined;
+  const had = (before as { agents?: unknown } | undefined)?.agents;
+  const hadKeys = had && typeof had === "object" && !Array.isArray(had) ? (had as object) : {};
+  const agents = (config as { agents?: unknown } | undefined)?.agents;
+  if (agents && typeof agents === "object" && !Array.isArray(agents)) {
+    if (Object.keys(agents).some((key) => !isLowercaseAsciiAgentId(key) && (checkAll || !Object.hasOwn(hadKeys, key)))) {
+      issues.push(`an agent's id (a key of agents) ${LOWERCASE_ASCII_RULE}`);
+    }
+  }
+  const defaultId = (config as { routing?: { defaultAgentId?: unknown } } | undefined)?.routing?.defaultAgentId;
+  const hadDefault = (before as { routing?: { defaultAgentId?: unknown } } | undefined)?.routing?.defaultAgentId;
+  if (typeof defaultId === "string" && !isLowercaseAsciiAgentId(defaultId) && (checkAll || (defaultId !== hadDefault && !Object.hasOwn(hadKeys, defaultId)))) {
+    issues.push(`routing.defaultAgentId ${LOWERCASE_ASCII_RULE}`);
+  }
+  return issues;
+}
+
+/**
+ * The agent ids a config names that differ only in letter case (#674): each `agents` key, `default` (always an
+ * agent's id) and `routing.defaultAgentId`, as pairs of the two spellings. On a disk that ignores letter case the two
+ * share one folder (`agents/Default/` is `agents/default/`), so neither can be given files of its own.
+ */
+export function agentIdCaseTwins(config: unknown): Array<[string, string]> {
+  const c = (config ?? {}) as { agents?: unknown; routing?: { defaultAgentId?: unknown } };
+  const ids = new Set<string>(["default"]);
+  if (c.agents && typeof c.agents === "object" && !Array.isArray(c.agents)) for (const key of Object.keys(c.agents)) ids.add(key);
+  if (typeof c.routing?.defaultAgentId === "string") ids.add(c.routing.defaultAgentId);
+  const list = [...ids];
+  const pairs: Array<[string, string]> = [];
+  for (let i = 0; i < list.length; i += 1) {
+    for (let j = i + 1; j < list.length; j += 1) if (list[i]!.toLowerCase() === list[j]!.toLowerCase()) pairs.push([list[i]!, list[j]!]);
+  }
+  return pairs;
+}
+
+/** The id an agent's id differs from only in letter case (agentIdCaseTwins), or undefined. */
+export function agentIdCaseTwin(config: unknown, id: string): string | undefined {
+  for (const [a, b] of agentIdCaseTwins(config)) {
+    if (a === id) return b;
+    if (b === id) return a;
+  }
+  return undefined;
+}
+
+/**
+ * An agent id a write adds that differs only in letter case from another (#674): a new `agents` key, or a new
+ * `routing.defaultAgentId`, that is a case twin (agentIdCaseTwins) of an `agents` key, `default` or the default agent.
+ * Only an id the write adds or changes counts, so a config that already has a twin still loads and saves (the doctor
+ * names the pair). Names the two ids.
+ */
+export function configAgentIdCaseTwinIssues(config: unknown, before?: unknown): string[] {
+  const checkAll = before === undefined;
+  const had = (before as { agents?: unknown } | undefined)?.agents;
+  const hadKeys = had && typeof had === "object" && !Array.isArray(had) ? (had as object) : {};
+  const hadDefault = (before as { routing?: { defaultAgentId?: unknown } } | undefined)?.routing?.defaultAgentId;
+  const added = (id: string) => checkAll || (!Object.hasOwn(hadKeys, id) && id !== hadDefault && id !== "default");
+  const issues: string[] = [];
+  for (const [a, b] of agentIdCaseTwins(config)) {
+    if (added(a) || added(b)) issues.push(`the agent ids "${a.slice(0, 64)}" and "${b.slice(0, 64)}" differ only in letter case, so on a disk that ignores case they share one folder; choose another id`);
   }
   return issues;
 }

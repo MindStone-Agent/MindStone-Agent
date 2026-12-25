@@ -15,6 +15,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-classification-mutation.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 echo "== Classification mutation check =="
 
 # The copy: everything but node_modules, vendor and .git; node_modules entries are links to this
@@ -46,8 +47,8 @@ run_smoke() {
 }
 
 # The unmutated copy passes first, or nothing below means anything.
-if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated copy: smoke passes"
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes"
 
 # name | file | text to find (exactly once) | replacement
 # (read, not $(cat <<EOF): bash 3.2 misparses a quote inside a heredoc in a command substitution.)
@@ -74,7 +75,7 @@ the last check on the model Pi resolved (pi-session)|packages/mindstone-gateway/
 the last check counts a level risen since preflight|packages/mindstone-core/src/classification/turn.ts|      if (now) levels.push(now.level);|      void now;
 a turn records only what it adds|packages/mindstone-core/src/classification/turn.ts|      level: classified.ledger.added.level,|      level: classified.ledger.level,
 a late refusal drops the turn's raise|packages/mindstone-gateway/src/index.ts|        dropConversationRaise({ sessionKey: input.sessionKey, runId: raiseToken }, { paths: agentPaths });|        void raiseToken;
-a refused turn doesn't move the conversation path|packages/mindstone-gateway/src/index.ts|    if (!classificationRefused(routed.body)) recordConversationPath(|    if (true as boolean) recordConversationPath(
+a refused turn doesn't move the conversation path|packages/mindstone-gateway/src/index.ts|    if (!turnNotAsked(routed.body)) recordConversationPath(|    if (true as boolean) recordConversationPath(
 the last check on the model Pi resolved (pi route)|packages/mindstone-gateway/src/pi-provider.ts|    if (typeof classificationCheck === "function") (classificationCheck|    if (typeof classificationCheck === "function" && (false as boolean)) (classificationCheck
 a handoff is recorded at the level of its whole tail|packages/mindstone-core/src/classification/ledger.ts|  return maxLevel(policy.order, entries.filter((entry) => entry.role !== "event").map((entry) => ledgerEntryLabel(policy, entry).level), turnLevel);|  return maxLevel(policy.order, [], turnLevel);
 an unreadable raise makes the sidecar unreadable|packages/mindstone-core/src/classification/sidecar.ts|    if (raises.length !== parsed.raises.length) return undefined;|    void raises;
@@ -124,6 +125,7 @@ while IFS= read -r line; do
   # Split on the first unescaped "|": the find text and the replacement may hold "\|".
   find_text="$(python3 -c 'import re,sys; parts=re.split(r"(?<!\\)\|", sys.argv[1], maxsplit=1); print(parts[0].replace("\\|","|").replace("\\n","\n"), end="")' "${rest}")"
   replace_text="$(python3 -c 'import re,sys; parts=re.split(r"(?<!\\)\|", sys.argv[1], maxsplit=1); print(parts[1].replace("\\|","|").replace("\\n","\n"), end="")' "${rest}")"
+  if anchors_only; then anchors_edit "${WORK}/tree/${file}" "${find_text}" "${replace_text}"; anchors_mutant "${name}"; continue; fi
   cp "${WORK}/tree/${file}" "${WORK}/original"
   FIND="${find_text}" REPLACE="${replace_text}" python3 - "${WORK}/tree/${file}" <<'PY'
 import os, sys
@@ -146,6 +148,7 @@ PY
   fi
   cp "${WORK}/original" "${WORK}/tree/${file}"
 done <<<"${MUTANTS}"
+if anchors_only; then anchors_finish classification "exactly once"; fi
 
 if [[ "${total}" -lt 58 ]]; then echo "only ${total} mutants were read; expected 58"; exit 1; fi
 echo "${killed} of ${total} mutants killed"

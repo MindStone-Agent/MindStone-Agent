@@ -8,7 +8,7 @@
 //   GET  /gmail/v1/users/me/threads/:id          -> thread with messages
 //   POST /gmail/v1/users/me/messages/send        -> capture the raw MIME send
 // plus test control endpoints:
-//   POST /_test/push   {from, subject, body, threadId?} -> add a mailbox message
+//   POST /_test/push   {from, subject, body, threadId?, headers?: [{name, value}]} -> add a mailbox message (headers: e.g. Authentication-Results)
 //   POST /_test/fail   {count}                  -> fail the next N sends (HTTP 500)
 //   GET  /_test/sent                            -> captured sends (raw + decoded MIME)
 //   GET  /_test/state                           -> token exchanges + observed queries
@@ -74,6 +74,7 @@ const server = createServer(async (req, res) => {
             { name: "Subject", value: body.subject ?? "(no subject)" },
             { name: "Date", value: new Date().toUTCString() },
             { name: "Message-ID", value: `<${id}@stub.local>` },
+            ...(Array.isArray(body.headers) ? body.headers : []),
           ],
           body: { data: base64Url(text) },
         },

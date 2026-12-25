@@ -64,8 +64,24 @@ import {
   type TranscriptEntry,
   type TranscriptSource,
 } from "../transcript/index.js";
-import { applyActionProposalDiscipline, lastPersonaProposalFeedback } from "../channels/approval.js";
+import { applyActionProposalDiscipline, lastPersonaProposalFeedback, lastSkillProposalFeedback } from "../channels/approval.js";
+import { AGENT_RENAME_PROPOSAL_INSTRUCTIONS, agentRenameTarget } from "../channels/agent-rename.js";
 import { skillsDirFromConfig } from "../skills/artifacts.js";
+import { skillsListAvailable } from "../skills/prompt.js";
+import { recordMindStoneSkillsFullForm } from "../skills/usage.js";
+
+let terminalUsageWarned = false;
+/**
+ * A terminal turn (`mindstone chat`, the TUI, App Engine from the CLI) carries skills in full, so nothing it uses is
+ * loaded and counted (#462): it records that, in the skills directory it read them from, so the Skills page treats
+ * the next 30 days as unknown and suggests nothing. The same marker, helper and hourly limit as the gateway's
+ * full-form turns. A write that fails is said once, on stderr: the gateway can't see it.
+ */
+function recordTerminalSkillsFullForm(skillsDir: string): void {
+  if (recordMindStoneSkillsFullForm(skillsDir) || terminalUsageWarned) return;
+  terminalUsageWarned = true;
+  console.warn(`[mindstone] couldn't record that this chat had skills in its prompt (${skillsDir}/.usage): until it can, the Skills page may suggest turning off a skill only used here`);
+}
 
 export type MindStoneRunnerStreamTranscriptOptions = {
   persistTranscriptEvents?: boolean;
@@ -234,6 +250,14 @@ export function buildIdentityFormationPrompt(input: {
   agentId: string;
   entries: TranscriptEntry[];
   config?: MindStoneConfig;
+  /**
+   * The name the agent was given on the Agents page (#534), read from its forming IDENTITY.md (core's
+   * formingIdentityName). With it, the prompt seeds that name and the agent's purpose in place of the onboarding
+   * naming seeds, states the name as fixed, and never invites a new one.
+   */
+  givenName?: string;
+  /** The agent's purpose (`agents.<id>.description`), seeded with `givenName`. */
+  purpose?: string;
 }): { enabled: boolean; promptText: string; mode?: string } | undefined {
   const onboarding = input.config?.onboarding;
   if (!onboarding) return undefined;
@@ -245,12 +269,17 @@ export function buildIdentityFormationPrompt(input: {
   const profile = seedValue(onboarding.profile?.label) ?? input.config?.agents?.[input.agentId]?.profileId ?? "MindStone agent";
   const projectContext = seedValue(onboarding.preferences?.projectContext);
   const mode = onboarding.identity?.mode ?? "defer";
-  const candidateName = seedValue(onboarding.identity?.candidateName);
-  const identityDirection = seedValue(onboarding.identity?.identityDirection);
-  const namingNotes = seedValue(onboarding.identity?.namingNotes);
+  const givenName = seedValue(input.givenName);
+  // A name given on the Agents page replaces the onboarding naming seeds, which were written for the first agent.
+  const candidateName = givenName ? undefined : seedValue(onboarding.identity?.candidateName);
+  const identityDirection = givenName ? undefined : seedValue(onboarding.identity?.identityDirection);
+  const namingNotes = givenName ? undefined : seedValue(onboarding.identity?.namingNotes);
+  const purpose = givenName ? seedValue(input.purpose) : undefined;
 
   const seedLines = [
     `- Agent id: ${input.agentId}`,
+    givenName ? `- Name (fixed, given by the owner): ${givenName}` : undefined,
+    purpose ? `- Purpose: ${purpose}` : undefined,
     `- Base profile: ${profile}`,
     `- Identity emergence mode: ${mode}`,
     projectContext ? `- User/project context: ${projectContext}` : undefined,
@@ -258,6 +287,14 @@ export function buildIdentityFormationPrompt(input: {
     identityDirection ? `- Identity direction seed: ${identityDirection}` : undefined,
     namingNotes ? `- Naming notes: ${namingNotes}` : undefined,
   ].filter((line): line is string => Boolean(line));
+  const namingLines = givenName
+    ? [`- Your name is ${givenName}. It is fixed: do not offer other names or ask the user to name you. If the user gives you a new name, propose it as a name change.`]
+    : [
+      "- Also ask about naming/voice naturally, but do not make naming the center of the response.",
+      "- If the onboarding seed already gives enough signal, you may offer 1–3 tentative candidate names, but do not treat any name as final until the user approves it.",
+      "- If there is a candidate name seed, treat it as a seed, not final, unless the user clearly approved it.",
+      "- When the user gives you a name, propose it as a name change (the name proposal format is in your instructions).",
+    ];
 
   return {
     enabled: true,
@@ -292,11 +329,9 @@ export function buildIdentityFormationPrompt(input: {
       "  6. Anything I should not do — boundaries, annoyances, privacy concerns, approval rules?",
       "  7. What would make me feel genuinely helpful to you day-to-day?",
       "",
-      "- Also ask about naming/voice naturally, but do not make naming the center of the response.",
-      "- If the onboarding seed already gives enough signal, you may offer 1–3 tentative candidate names, but do not treat any name as final until the user approves it.",
-      "- If there is a candidate name seed, treat it as a seed, not final, unless the user clearly approved it.",
+      ...namingLines,
       "- If the user asks your name or you are continuing after a provider-identity mistake, explicitly correct course: you should answer as the MindStone companion, not default to the underlying model identity.",
-      "- Make clear that after the user answers, you'll put a working persona up for their approval (the persona proposal format is in your instructions).",
+      "- Make clear that after the user answers, you'll put a working persona up for their approval (the persona proposal format is in your instructions). A persona never carries your name: a name is proposed as a name change, on its own.",
       "- Do not write or claim to have written IDENTITY.md, USER.md, memory, or config. Durable identity changes require explicit user approval in a later step.",
       "- Keep the response warm, direct, and not corporate. This is a conversation, not a performance.",
     ].join("\n"),
@@ -601,13 +636,14 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
     workflowId: input.route?.workflowId,
     personaId: input.route?.personaId,
     turn: {
+      agentId: input.agentId,
       sessionKey: input.sessionKey,
       sourceChannel: input.source?.channel,
       sourceSubstrate: input.source?.substrate,
       messageText: [...entries].reverse().find((entry) => entry.role === "user")?.text,
     },
   });
-  // Deterministic routing authority (App Engine): request > workflow decision > config rules/active.
+  // Deterministic routing authority (App Engine): request > workflow decision > the agent's own persona > config rules/active.
   const personaResolution = input.route?.personaId
     ? loadRoutePersonaContextById({
         config: input.config,
@@ -622,6 +658,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
       })
     : resolveRoutePersonaContext({
         config: input.config,
+        agentId: input.agentId,
         sessionKey: input.sessionKey,
         sourceChannel: input.source?.channel,
         sourceSubstrate: input.source?.substrate,
@@ -677,7 +714,10 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
         handoffReplay,
         identityFormation,
         // With this install's ids, so a proposal never copies the example's (#160).
-        ownerInstructions: ownerContext ? personaProposalInstructions(personaComponentCatalogFromConfig(input.config), lastPersonaProposalFeedback(entries)) : undefined,
+        // A name change (#543) only for an agent the Agents page can rename: an owner turn of any other gets no instruction.
+        ownerInstructions: ownerContext
+          ? [personaProposalInstructions(personaComponentCatalogFromConfig(input.config), lastPersonaProposalFeedback(entries)), ...(!input.scope && agentRenameTarget(input.config, input.configPath, input.agentId) ? [AGENT_RENAME_PROPOSAL_INSTRUCTIONS] : [])].join("\n\n")
+          : undefined,
         memoryRecall: {
           enabled: isAutoRecallEnabled(input.config),
           // One query embedding for memory and KB recall (#125 §5).
@@ -714,7 +754,8 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
         },
         // Installed skills, and how to propose one (#104): the owner's turns only. In full: a CLI chat runs no
         // gateway tools, so it has no skill_load to load a catalog's skills with (#342 item 5).
-        skills: { enabled: ownerContext, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills, loadOnDemand: false },
+        // What happened to the skill proposal in the agent's last reply (#448), as on the gateway.
+        skills: { enabled: ownerContext, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills, loadOnDemand: false, lastProposalFeedback: ownerContext ? lastSkillProposalFeedback(entries) : undefined, listAvailable: skillsListAvailable(input.config), onFullForm: () => recordTerminalSkillsFullForm(skillsDirFromConfig(input.config)) },
         signal: input.signal,
         // With classification on, the Pi provider's last check on the model it actually resolved.
         metadata: classified ? { ...input.metadata, [CLASSIFICATION_MODEL_CHECK_METADATA_KEY]: classificationModelCheck({ classified, sessionKey: input.sessionKey }) } : input.metadata,
@@ -922,6 +963,10 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
     // Only the owner's turns may propose a persona (#105).
     allowPersona: ownerContext,
     allowSkill: ownerContext,
+    // The agent's own name change (#543): the owner's unscoped turns (never an App Engine run), for an agent the Agents
+    // page lists.
+    allowRename: ownerContext && !input.scope,
+    currentName: () => agentRenameTarget(input.config, input.configPath, input.agentId),
     componentCatalog: () => personaComponentCatalogFromConfig(input.config),
     approvalsNote: ownerContext ? input.approvalsNote : undefined,
   });

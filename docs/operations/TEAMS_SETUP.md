@@ -167,7 +167,7 @@ proxy that terminates HTTPS runs on the same machine as the gateway and forwards
 
 | Install | Gateway address on the host | Notes |
 |---|---|---|
-| Docker stack | `127.0.0.1:19789` (or the port `MINDSTONE_GATEWAY_PORT` sets) | The Console is on `127.0.0.1:3080` ([STACK_DEPLOYMENT.md](https://github.com/MindStone-Agent/MindStone-Agent/blob/main/docs/operations/STACK_DEPLOYMENT.md) section 3). |
+| Docker stack | `127.0.0.1:19789` (or the port `MINDSTONE_GATEWAY_PORT` sets) | The Console is on `127.0.0.1:3080` (or the Console port the installer's summary gave; use it in the Caddy example below) ([STACK_DEPLOYMENT.md](https://github.com/MindStone-Agent/MindStone-Agent/blob/main/docs/operations/STACK_DEPLOYMENT.md) section 3). |
 | Native install | `127.0.0.1:19789` (or the port you chose: [README](https://github.com/MindStone-Agent/MindStone-Agent/blob/main/README.md), "Using another port") | Run the proxy on the machine where `mindstone gateway` runs. |
 
 Microsoft doesn't publish a fixed list of addresses its service connects from, so you can't limit
@@ -219,7 +219,7 @@ teams.example.com {
 ### Option B: sharing the Console's host name (Caddy)
 
 The Console has its own `GET /api/messages`, so route only `POST /api/messages` to the gateway and send
-everything else, that `GET` included, to the Console:
+everything else, that `GET` included, to the Console (3080 here: use your Console port, and your gateway port in place of 19789, if the installer chose others):
 
 ```
 console.example.com {

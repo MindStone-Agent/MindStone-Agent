@@ -70,8 +70,34 @@ export function estimatePromptTokens(value: unknown): number {
   return Math.ceil(text.length / 4) + 4;
 }
 
+function textParts(content: unknown): string {
+  // A lone part is read as a one-part list, and a bare string part as text, as the gateway stores them
+  // (transcriptContentWithoutAttachmentData keeps a string part as a string).
+  const parts = Array.isArray(content) ? content : content && typeof content === "object" ? [content] : [];
+  return parts
+    .map((part) => (typeof part === "string" ? part : part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : ""))
+    .filter(Boolean)
+    .join("\n");
+}
+
+/**
+ * An entry's text is counted once (#508). A chat turn is stored with the same message as `text` and as
+ * `content`, so adding both counted it twice. `content` adds to the count only what `text` doesn't carry:
+ * a string that differs from it, or the parts of a structured message (images, tool calls) besides text
+ * that `text` already holds.
+ */
 function estimateEntryTokens(entry: TranscriptEntry): number {
-  return estimatePromptTokens(entry.text) + estimatePromptTokens(entry.content) + 4;
+  const text = typeof entry.text === "string" ? entry.text : "";
+  const content = entry.content;
+  if (content === undefined || content === null || content === "") return estimatePromptTokens(text) + 4;
+  if (!text) return estimatePromptTokens(content) + 4;
+  if (typeof content === "string") {
+    if (content.includes(text)) return estimatePromptTokens(content) + 4;
+    if (text.includes(content)) return estimatePromptTokens(text) + 4;
+    return estimatePromptTokens(text) + estimatePromptTokens(content) + 4;
+  }
+  const parts = textParts(content);
+  return estimatePromptTokens(content) + (parts && parts.includes(text) ? 0 : estimatePromptTokens(text)) + 4;
 }
 
 function utilizationPercent(tokens: number, contextWindowTokens: number): number {
