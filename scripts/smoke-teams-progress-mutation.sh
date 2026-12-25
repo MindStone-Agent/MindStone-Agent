@@ -53,7 +53,7 @@ no typing indicator|packages/mindstone-gateway/src/index.ts|  if (message.chatTy
 typing isn't sent again|packages/mindstone-gateway/src/index.ts|      const every = setInterval(typeOnce, TEAMS_TYPING_EVERY_MS);|      const every = setTimeout(() => undefined, TEAMS_TYPING_EVERY_MS);
 the first typing doesn't wait|packages/mindstone-gateway/src/index.ts|    }, TEAMS_TYPING_FIRST_MS);|    }, 0);
 progress never stops|packages/mindstone-gateway/src/index.ts|    stopped = true;\n    for (const timer of timers) clearTimeout(timer);|    void timers;
-a failed typing send is retried|packages/mindstone-gateway/src/index.ts|    inFlight = connector.sendTyping(ctx, { chatId }).catch((error: unknown) => {|    inFlight = connector.sendTyping(ctx, { chatId }).catch(() => connector?.sendTyping?.(ctx, { chatId })).catch((error: unknown) => {
+a failed typing send is retried|packages/mindstone-gateway/src/index.ts|    inFlight = connector.sendTyping(ctx, { chatId }).catch(|    inFlight = connector.sendTyping(ctx, { chatId }).catch(() => connector?.sendTyping?.(ctx, { chatId })).catch(
 typing in a channel|packages/mindstone-gateway/src/index.ts|  if (message.chatType !== "channel") {\n    const first = setTimeout(() => {|  if (message.chatType !== "channel" {PIPE}{PIPE} true) {\n    const first = setTimeout(() => {
 no "still working" line|packages/mindstone-gateway/src/index.ts|    void sendConnectorNotice({ ...params, replyText: TEAMS_STILL_WORKING_TEXT, unreviewed: "teams_still_working" }).catch(() => undefined);|    void params;
 the line comes back every threshold|packages/mindstone-gateway/src/index.ts|  const stillWorking = setTimeout(() => {|  const stillWorking = setInterval(() => {
