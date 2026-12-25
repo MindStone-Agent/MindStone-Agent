@@ -590,6 +590,23 @@ nothing is taken for a code, and every message is answered as before.
    Teams. With no choice made, a User's first agent (the oldest one they made) answers. An Admin's default
    is the connector's agent, as before linking, and their own agents are offered after it.
 
+**Switching agents from Teams (`/agent`):** in their 1:1 chat with the bot, a linked person can send `/agent` to
+list their own agents (oldest first, the one answering marked) and `/agent <name>` to switch (any case; the start of a
+name is enough when only one of their agents begins that way). An Admin's list starts with the shared agent, which
+`/agent shared` chooses. A switch is the same choice the Console's card shows, and a choice made on the card is the one
+`/agent` shows. `/agent` is answered by MindStone itself: it never reaches a model and isn't stored.
+- Another person's agent, or a name nobody has, gets "None of your agents goes by that name".
+- A name that matches more than one of the person's agents switches neither: the bot lists those agents and asks
+  for the exact name.
+- In a group chat or a channel, `/agent` never switches anything. When the bot is @mentioned it answers "Use /agent
+  in a 1:1 chat with me"; otherwise it's ignored.
+- While Teams replies wait for approval, `/agent` switches nothing and answers "While your Admin reviews Teams
+  replies, /agent can't switch agents...".
+- Each switch is audited (`teams_agent_switched`: the account, the agent before and after; never the message).
+- `/agent` is a typed command. Teams can also show it in the bot's command menu: add a `commandLists` entry for the
+  `personal` scope (title `agent`, description "List or switch your agents") to the bot in the app manifest of step 8.
+  That's optional; the typed command works without it.
+
 **What stays the same:**
 
 - **`allowedSenders` still applies first.** A Teams account the connector refuses gets no answer, and a

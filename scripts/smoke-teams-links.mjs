@@ -259,22 +259,22 @@ if (PHASE === "links") {
     same("TA2", [switched[0].includes('"userId":"user-x"'), switched[0].includes('"from":null'), switched[0].includes('"to":"ua-x2"'), switched[0].includes("xavier TWO")], [true, true, true, false], "the switch's audit line (ids, never the message)");
     answered("TA2", await dm("TA2", AAD.X, "TA2-MARK hello"), "a message after the switch");
     same("TA2", storedIn("TA2-MARK"), { ...nowhere, x2: true }, "where the next message went");
-    // TA3: a choice made in the Console is the one /agent shows.
-    same("TA3", (await put("ua-x1")).status, 200, "choosing Xavier one in the Console");
+    // TA3: a choice made in the Console is the one /agent shows (not the default, Xavier one, nor the last Teams switch).
+    same("TA3", (await put("ua-x3")).status, 200, "choosing Xavier three in the Console");
     const [after] = await dm("TA3", AAD.X, "/agent");
-    if (!(after ?? "").includes("1. Xavier one (answers you now)") || (after ?? "").includes("Xavier two (answers")) F("TA3", `the list after a Console choice: ${JSON.stringify(after)}`);
+    if (!(after ?? "").includes("3. Xavier three (answers you now)") || /Xavier (one|two) \(answers/.test(after ?? "")) F("TA3", `the list after a Console choice: ${JSON.stringify(after)}`);
     // TA4: another person's agent, and a name nobody has: one answer, and nothing switches.
     const other = await dm("TA4", AAD.X, "/agent Yara one");
     const missing = await dm("TA4", AAD.X, "/agent nobody-by-this-name");
     same("TA4", [other, missing], [[T.TEAMS_AGENT_NONE_TEXT], [T.TEAMS_AGENT_NONE_TEXT]], "another person's agent and a missing one");
-    same("TA4", (await linkOf("user-x")).agentId, "ua-x1", "the choice after the refusals");
+    same("TA4", (await linkOf("user-x")).agentId, "ua-x3", "the choice after the refusals");
     // TA5: a name that matches more than one of the person's agents switches neither and lists only theirs.
     same("TA5", await dm("TA5", AAD.X, "/agent xavier"), ["More than one of your agents matches that: Xavier one, Xavier two, Xavier three. Send /agent with the exact name."], "an ambiguous name");
-    same("TA5", (await linkOf("user-x")).agentId, "ua-x1", "the choice after an ambiguous name");
+    same("TA5", (await linkOf("user-x")).agentId, "ua-x3", "the choice after an ambiguous name");
     // TA6: in a group chat, never a switch: the 1:1 line when mentioned, nothing otherwise, nothing stored.
     same("TA6", await group("TA6", AAD.X, "/agent Xavier two", true), [T.TEAMS_AGENT_ONLY_DIRECT_TEXT], "/agent in a group chat, mentioned");
     same("TA6", await group("TA6", AAD.X, "/agent Xavier two", false, { reply: false }), [], "/agent in a group chat, not mentioned");
-    same("TA6", (await linkOf("user-x")).agentId, "ua-x1", "the choice after /agent in a group chat");
+    same("TA6", (await linkOf("user-x")).agentId, "ua-x3", "the choice after /agent in a group chat");
     // TA7: an unlinked sender is told to link first.
     same("TA7", await dm("TA7", AAD.Z, "/agent"), [T.TEAMS_AGENT_LINK_FIRST_TEXT], "/agent from an unlinked sender");
     same("TA1", modelRecords().length, before + 1, "model calls for the /agent rows (only TA2's message)");

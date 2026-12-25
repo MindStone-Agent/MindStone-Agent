@@ -8,6 +8,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ### What's new for you
 - **Teams 1:1 chats can reach each person's own agent.** With Users' agents on, a person gets a one-time code in the Console and sends it to the bot in a Teams 1:1 chat. Their 1:1 messages then go to the agent they choose (their first agent by default; an Admin's default stays the connector's agent), as their own turn. Group chats and channels are unchanged, and so is an install with Users' agents off. A code works only alone in a 1:1 chat; anywhere else it stops working and the message isn't stored. An Admin sees and revokes links, and the Console revokes a link when it disables or deletes the account. With replies held for approval, linked people are answered by the shared agent, as before linking, and are told so in the Console and in the bot's link confirmation. See TEAMS_SETUP.md, "Linking Teams to MindStone accounts" (#491).
+- **Switch agents from Teams with `/agent`** (#772). In a 1:1 chat with the bot, a linked person sends `/agent` to list their own agents and `/agent <name>` to switch; the Console's Teams card shows the same choice. It never reaches a model, isn't stored, and never switches anything in a group chat or a channel, or while Teams replies wait for approval. Each switch is audited. See TEAMS_SETUP.md, "Switching agents from Teams".
 - **A person can reset their own Teams conversation's classification level** on their own agent (`POST /user/agents/<id>/classification/reset`, with data classification on) (#491, #531).
 
 ### Fixed
