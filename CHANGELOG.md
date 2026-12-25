@@ -6,11 +6,25 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+## [0.3.19-beta] - 2026-12-25
+
+Tested with **MindStone Console 0.2.14-beta**.
+
+### What's new for you
+- **Memory's OpenAI embedder keeps its key with OpenAI.** It reads `OPENAI_API_KEY` only for OpenAI's own address, and takes its address only from `EMBEDDER_BASE_URL`. To point `openai:` at your own address, set `EMBEDDER_BASE_URL` and, if that address needs a key, `EMBEDDER_API_KEY`. See Before you upgrade.
+- **The memory step's Test and the doctor name a missing key.** When memory's OpenAI or OpenAI-compatible embedder sends a request without a key and the address answers HTTP 401 or 403, the Test and the doctor now say which variable memory reads and how to set it on the stack or a native install. At OpenAI's own address, a Test with no key sends nothing and says why.
+- **A reasoning model's stop near a full window is read as full when Pi cut its reply budget.** In `pi-session` routing, a reply that spent all of a budget Pi had cut to fit the window now gets the window-full note and sets the oldest turns aside, instead of "the model returned no text". This resolves the 0.3.18-beta known limit on most providers; see Known limits.
+
 ### Before you upgrade
 - **Memory's OpenAI embedder now reads `OPENAI_API_KEY` only for OpenAI's own address, and reads its address only from `EMBEDDER_BASE_URL`.** To point `openai:` at an address of your own, set the address in `EMBEDDER_BASE_URL` and its key in `EMBEDDER_API_KEY`. This affects you if memory embeds with `openai:` and you set its address with `OPENAI_BASE_URL`, or you set `EMBEDDER_BASE_URL` and relied on `OPENAI_API_KEY` for the key there. If `OPENAI_BASE_URL` was your embedder's address, memory now stops and says so until you set `EMBEDDER_BASE_URL`. On the Docker stack, add them to `~/.mindstone-stack/gateway.env` and run `cd ~/.mindstone-stack && docker compose up -d gateway`; a restart from the Console or `docker compose restart gateway` keeps the old environment. On a native install, add them as `export` lines in `.runtime/env.local`, then restart the gateway. Until then:
   - with `EMBEDDER_BASE_URL` and only `OPENAI_API_KEY`, the embed request goes to your address with no key. If the address needs one, the memory step's **Test** says it answered HTTP 401 (or 403) and that no key was sent, and recall finds memories by their words.
   - with `OPENAI_BASE_URL` set to another address and no `EMBEDDER_BASE_URL`, memory doesn't embed, and the **Test** says `OPENAI_BASE_URL` isn't read. Nothing is sent until you set `EMBEDDER_BASE_URL` or remove `OPENAI_BASE_URL`.
   `openai:` at OpenAI's own address (the default), `openai-compatible:`, `ollama:` and the enterprise embedders work as before. `OPENAI_BASE_URL` set to OpenAI's own address keeps working.
+
+### Known limits
+- **On Bedrock, Mistral and OpenAI Codex, the cut-budget rule above doesn't apply,** so 0.3.18-beta's known limit still holds there. Bedrock and Mistral don't report reasoning tokens, and OpenAI Codex is sent no output limit.
+- **On an OpenAI-compatible provider, a `samplingParams.max_tokens` in `models.json` below the model's own output cap** makes every budget look cut. A reasoning stop that used it all can then be read as a full window.
+- **When the cut-budget rule applies, the provider's count can sit well below the window,** for example when Pi overestimates images. The window-full note then quotes that count against the window, and compaction finds nothing to set aside.
 
 ### Changed
 - **Memory's `openai:` embedder reads `OPENAI_API_KEY` only for OpenAI's own address, and its address only from `EMBEDDER_BASE_URL`** (#763). `EMBEDDER_API_KEY` is read first and sent to the address memory embeds at, as before. `OPENAI_API_KEY` is the fallback only when that address is `https://api.openai.com/v1`, compared as the URL parser reads it: case, the default port and dot segments don't matter, and another scheme, host, port, path, user name or query is another address. `OPENAI_BASE_URL` is no longer read as an address; set to another address with no `EMBEDDER_BASE_URL`, memory doesn't embed and says so: the memory step's **Test**, the doctor, and every other embed (turn and knowledge-base indexing, the re-embeds, recall) send nothing. The memory step's **Test** and the doctor's no-key text now say that at an address other than OpenAI's own, the embedder reads its key only from `EMBEDDER_API_KEY`. The README and the API reference say so. `mindstone doctor` and the Console's doctor add `memory.embedding.openaiApiKey`, a warning when memory embeds with `openai:` at an address other than OpenAI's own, `OPENAI_API_KEY` is set, and `EMBEDDER_API_KEY` isn't, or when `OPENAI_BASE_URL` is set to another address and `EMBEDDER_BASE_URL` isn't.
@@ -1263,7 +1277,8 @@ The full list follows.
 
 The first beta. See the README, and the git log up to tag `v0.1.0-beta`, for its contents.
 
-[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.18-beta...HEAD
+[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.19-beta...HEAD
+[0.3.19-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.18-beta...v0.3.19-beta
 [0.3.18-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.17-beta...v0.3.18-beta
 [0.3.17-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.16-beta...v0.3.17-beta
 [0.3.16-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.15-beta...v0.3.16-beta
