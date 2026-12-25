@@ -4,11 +4,11 @@ set -euo pipefail
 # The switch for Users' agents (#555, slice A): PUT /admin/users-agents, `mindstone config --section multiUser`, and the
 # gateway's boot id. Non-live: a local model stub, no model is ever called outside this machine.
 #   R0 the switch reads off on a fresh install: GET /admin/users-agents, /user/agents a 404, a bootId on status
-#   R3m off, every spelling of a User agent's id on both paths (metadata.agentId from the install caller, and the
-#      model from the install caller and a signed User): exact, another case, full-width, zero-width, a trailing space,
-#      two slashes; each on chat, a stream and responses: no model call and nothing written (no transcript, Pi session,
-#      memory or usage row); the model path's answer says Users' agents are off, a stream as a stream
-#   S  off, core's id resolution refuses every spelling of the prefix (multi_user_off), except a configured agent's id
+#   RM a mock install: its listed mindstone/mock is answered; mindstone/Mock is refused with no side effects
+#   R3m off (Rule A): from the service token and an Admin, an id that isn't exactly in the caller's model list (another
+#      case, full-width, an invisible U+034F, a Cyrillic lookalike, junk, a misspelled default) is refused on chat, a
+#      stream and responses, on the model and on metadata.agentId: no model call and nothing written (no transcript,
+#      Pi session, memory or usage row); the exact ua- id gets "Users' agents are off on this install" for every caller
 #   R6 generic config writes can't touch multiUser: PATCH /admin/config/multiUser (any case) is a 404, and a multiUser
 #      key carried in every editable section is refused; the config file is unchanged
 #   R7 permission: without the advanced-settings permission 403 advanced; a signed role USER refused by the admin gate
@@ -25,9 +25,11 @@ set -euo pipefail
 #   R3 off: 200; every /user route the same 404 bytes as before; a mindstone/ua- turn by its owner gets "Users' agents
 #      are off on this install", with no model call and nothing written (no transcript, Pi session, memory or usage
 #      row); the agents folder, index and marker unchanged; the Admin's default turn works; a user: session key named
-#      while off leaves the agent's folder unread
+#      while off leaves the agent's folder unread; R3m's refusals for that real id; a User's lookalike of their own
+#      agent's id (and an unknown id) is answered by the default agent (#137), never reaching their agent or another's
 #   R12 turn-on race: paused inside the migration, /user/agents is a 404 and a ua- turn is refused; a cap change from
-#      the CLI made meanwhile is kept (the write re-plans on the config as it is then); after, 200
+#      the CLI made meanwhile is kept (the write re-plans on the config as it is then); after, 200; on, R3m's refusals
+#      and the User's lookalikes again
 #   R9 the CLI: refused without a key (exit 1, nothing changed), on with a key, the cap's rule, --yes needed and the
 #      "what changes" text shown, alone only, a missing --config path refused with nothing created
 #   R9e the CLI turns off with the Console key removed, and with a key no Console holds; turning on still needs a key
@@ -254,36 +256,58 @@ const noSideEffects = async (group, label, send) => {
   if (r.text.includes("STUB-REPLY-OK")) F(group, `answered by the default agent (${label})`);
   return r;
 };
-// The spellings of a User agent's id that name it another way than exactly (#555).
-const spellings = (id) => [["exact", id], ["other case", id.toUpperCase()], ["full-width", id.replace("ua-", "\uff55\uff41-")], ["zero-width", `\u200b${id}`], ["trailing space", `${id} `], ["two slashes", `mindstone//${id}`]];
+// Ids that aren't exactly in a caller's model list (#555, Rule A): another case, full-width letters, an invisible
+// combining character (U+034F), a Cyrillic lookalike, junk, and a misspelling.
+const lookalikes = (id) => [["case", id.toUpperCase()], ["full-width", id.replace("ua-", "\uff55\uff41-")], ["invisible U+034F", id.replace("ua-", "u\u034fa-")], ["Cyrillic a", id.replace("ua-", "u\u0430-")], ["junk", "zq-7x9q"], ["misspelled default", "defualt"]];
 const installChat = (body) => unsignedCall("POST", "/v1/chat/completions", {}, body);
 const installResponses = (body) => unsignedCall("POST", "/v1/responses", {}, body);
-// Every off turn naming a User agent, on both paths and three surfaces, for one id.
-const offTurns = async (group, id) => {
-  for (const [name, spelled] of spellings(id)) {
-    const metadata = { agentId: spelled };
-    for (const [surface, send] of [
-      ["chat", () => installChat({ model: "mindstone/default", metadata, messages: [{ role: "user", content: "hello" }] })],
-      ["stream", () => installChat({ model: "mindstone/default", metadata, stream: true, messages: [{ role: "user", content: "hello" }] })],
-      ["responses", () => installResponses({ model: "mindstone/default", metadata, input: "hello" })],
-    ]) {
-      const r = await noSideEffects(group, `metadata ${name}, ${surface}`, send);
-      if (r.status < 400) F(group, `metadata ${name}, ${surface}: not refused: ${r.status} ${r.text.slice(0, 200)}`);
-    }
-    const model = name === "two slashes" ? spelled : `mindstone/${spelled}`;
-    for (const [surface, send] of [
+const adminHeaders = { "x-mindstone-user-role": "admin", "x-mindstone-user-id": "admin-one", "x-mindstone-conversation-id": "conv-1" };
+const REFUSED = /model_not_found|isn't in your model list|multi_user_off|agent_unavailable|Users' agents are off on this install/;
+// The service token and an Admin (Rule A): every lookalike refused, with no model call and nothing written, on chat, a
+// stream and responses, on the model and (the install caller's only) on metadata.agentId. The exact id while off gets
+// the off answer, for every caller.
+const strictTurns = async (group, id, off = true) => {
+  for (const [name, spelled] of [["exact", id], ...lookalikes(id)]) {
+    const model = `mindstone/${spelled}`;
+    const sends = [
       ["install chat", () => installChat({ model, messages: [{ role: "user", content: "hello" }] })],
-      ["User chat", () => chat("user-one", model, "hello")],
-      ["User stream", () => chat("user-one", model, "hello", "user", { stream: true })],
-      ["User responses", () => responses("user-one", model, "hello")],
-    ]) {
-      const r = await noSideEffects(group, `model ${name}, ${surface}`, send);
-      if (!r.text.includes("Users' agents are off on this install")) F(group, `model ${name}, ${surface}: the answer doesn't say Users' agents are off: ${r.status} ${r.text.slice(0, 200)}`);
-      if (surface === "User stream" && (!r.type.includes("text/event-stream") || !r.text.includes("data: [DONE]"))) F(group, `the off answer's stream form (model ${name}): ${r.type} ${r.text.slice(0, 120)}`);
-      if (surface !== "User stream" && !r.text.includes("multi_user_off")) F(group, `model ${name}, ${surface}: no multi_user_off code: ${r.text.slice(0, 200)}`);
+      ["install stream", () => installChat({ model, stream: true, messages: [{ role: "user", content: "hello" }] })],
+      ["install responses", () => installResponses({ model, input: "hello" })],
+      ["Admin chat", () => call("POST", "/v1/chat/completions", adminHeaders, { model, messages: [{ role: "user", content: "hello" }] })],
+      ["Admin stream", () => call("POST", "/v1/chat/completions", adminHeaders, { model, stream: true, messages: [{ role: "user", content: "hello" }] })],
+      ["Admin responses", () => call("POST", "/v1/responses", adminHeaders, { model, input: "hello" })],
+      ["metadata chat", () => installChat({ model: "mindstone/default", metadata: { agentId: spelled }, messages: [{ role: "user", content: "hello" }] })],
+      ["metadata stream", () => installChat({ model: "mindstone/default", metadata: { agentId: spelled }, stream: true, messages: [{ role: "user", content: "hello" }] })],
+      ["metadata responses", () => installResponses({ model: "mindstone/default", metadata: { agentId: spelled }, input: "hello" })],
+    ];
+    for (const [surface, send] of sends) {
+      const r = await noSideEffects(group, `${name}, ${surface}`, send);
+      if (!REFUSED.test(r.text)) F(group, `${name}, ${surface}: not refused: ${r.status} ${r.text.slice(0, 200)}`);
+      // A notice (the model list's refusal, or the off answer) streams as a stream; the owner check's 404 is JSON.
+      if (surface === "Admin stream" && !r.text.includes("agent_unavailable") && (!r.type.includes("text/event-stream") || !r.text.includes("data: [DONE]"))) F(group, `the refusal's stream form (${name}): ${r.type} ${r.text.slice(0, 120)}`);
+    }
+    if (name === "exact" && off) {
+      for (const send of [() => installChat({ model, messages: [{ role: "user", content: "hello" }] }), () => chat("user-one", model, "hello")]) {
+        const r = await noSideEffects(group, "exact, off answer", send);
+        if (!r.text.includes("Users' agents are off on this install")) F(group, `exact: the answer doesn't say Users' agents are off: ${r.status} ${r.text.slice(0, 200)}`);
+      }
+      const s = await noSideEffects(group, "exact, User stream", () => chat("user-one", model, "hello", "user", { stream: true }));
+      if (!s.type.includes("text/event-stream") || !s.text.includes("data: [DONE]") || !s.text.includes("Users' agents are off on this install")) F(group, `the off answer's stream form (exact): ${s.type} ${s.text.slice(0, 120)}`);
     }
   }
 };
+// Users (#137, #675): a lookalike of their own agent's id gets the default agent's answer, the same as an unknown id,
+// so nothing tells them which hidden ids exist; it never reaches their agent or another User's.
+const userLookalikes = async (group, id) => {
+  const agentsBefore = manifest(join(D, "agents"));
+  for (const [name, spelled] of lookalikes(id)) {
+    const r = await chat("user-one", `mindstone/${spelled}`, "hello");
+    if (r.status !== 200 || !r.text.includes("STUB-REPLY-OK")) F(group, `a User's ${name} was not answered by the default agent like an unknown id: ${r.status} ${r.text.slice(0, 200)}`);
+  }
+  const changed = manifestDiff(agentsBefore, manifest(join(D, "agents")));
+  if (changed.length) F(group, `a User's lookalike reached a User agent's store: ${changed.join(", ")}`);
+};
+
 const status = () => call("GET", "/admin/status", ADMIN);
 const chat = (user, model, text, role = "user", extra = {}) => call("POST", "/v1/chat/completions", { "x-mindstone-user-role": role, "x-mindstone-user-id": user, "x-mindstone-conversation-id": "conv-1" }, { model, messages: [{ role: "user", content: text }], ...extra });
 const responses = (user, model, text, role = "user") => call("POST", "/v1/responses", { "x-mindstone-user-role": role, "x-mindstone-user-id": user, "x-mindstone-conversation-id": "conv-1" }, { model, input: text });
@@ -323,27 +347,25 @@ await group("R0", async () => {
   userAgents404 = ua.text;
 });
 
-await group("R3m", async () => {
-  // Off from the start (no switch used yet): a User agent's id that doesn't exist, every spelling, both paths.
-  await offTurns("R3m", "ua-abcdef123456");
+await group("RM", async () => {
+  // A mock install (ruling 1): its listed model mindstone/mock is answered, and mindstone/Mock is refused, with no side effects.
+  const kept = readFileSync(CONFIG, "utf8");
+  const c = JSON.parse(kept);
+  c.routing = { ...c.routing, mode: "mock", defaultModel: "mindstone/mock" };
+  writeFileSync(CONFIG, JSON.stringify(c, null, 2));
+  try {
+    const ok = await installChat({ model: "mindstone/mock", messages: [{ role: "user", content: "hello mock" }] });
+    if (ok.status !== 200 || REFUSED.test(ok.text)) F("RM", `mindstone/mock on a mock install was not answered: ${ok.status} ${ok.text.slice(0, 200)}`);
+    // The answered turn's background work (the recall index) settles first, so the refused turn's check sees only itself.
+    for (let i = 0, last = ""; i < 20; i += 1) { await sleep(500); const now = JSON.stringify([...manifest()]); if (now === last) break; last = now; }
+    const bad = await noSideEffects("RM", "mindstone/Mock", () => installChat({ model: "mindstone/Mock", messages: [{ role: "user", content: "hello" }] }));
+    if (!REFUSED.test(bad.text)) F("RM", `mindstone/Mock was not refused: ${bad.status} ${bad.text.slice(0, 200)}`);
+  } finally { writeFileSync(CONFIG, kept); }
 });
 
-await group("S", async () => {
-  const off = cfg();
-  for (const [name, spelled] of spellings("ua-abc1")) {
-    const got = core.tryPathsForAgent(spelled, { config: off });
-    if (got.ok) F("S", `off, ${name} (${JSON.stringify(spelled)}) got the ${got.paths.store} store`);
-  }
-  // A configured agent whose id takes the prefix keeps working while off (F3), whatever its case.
-  for (const id of ["ua-conf1", "UA-Conf1"]) {
-    const got = core.tryPathsForAgent(id, { config: { ...off, agents: { ...off.agents, [id]: { id } } } });
-    if (!got.ok || got.paths.store !== "default") F("S", `off, the configured agent ${id} stopped working: ${JSON.stringify(got.error?.code)}`);
-  }
-  const on = { ...off, multiUser: { enabled: true } };
-  for (const [name, spelled] of spellings("ua-abc1").slice(1)) {
-    const got = core.tryPathsForAgent(spelled, { config: on });
-    if (got.ok || got.error.code !== "invalid_agent_id") F("S", `on, ${name} not refused as invalid: ${JSON.stringify(got.ok ? got.paths.store : got.error.code)}`);
-  }
+await group("R3m", async () => {
+  // Off from the start (no switch used yet): a User agent's id that doesn't exist, and every lookalike, both paths.
+  await strictTurns("R3m", "ua-abcdef123456");
 });
 
 await group("R6", async () => {
@@ -404,8 +426,10 @@ await group("R2b", async () => {
 await group("P", async () => {
   const c = cfg();
   const facts = { source: "console", verifiedConsoleKeyId: KEYS.kid, env: {} };
-  const reserved = core.planUsersAgentsChange({ ...c, agents: { ...c.agents, "ua-old": { id: "ua-old" } } }, { enabled: true }, facts, D);
-  if (reserved.ok || reserved.code !== "reserved_ids") F("P", `a ua- config id: ${JSON.stringify(reserved).slice(0, 200)}`);
+  for (const id of ["ua-old", "UA-Bot", "Ua-bot"]) {
+    const reserved = core.planUsersAgentsChange({ ...c, agents: { ...c.agents, [id]: { id } } }, { enabled: true }, facts, D);
+    if (reserved.ok || reserved.code !== "reserved_ids" || reserved.text !== core.USERS_AGENTS_TEXT.reservedIds) F("P", `a ${id} config id: ${JSON.stringify(reserved).slice(0, 200)}`);
+  }
   const paused = core.planUsersAgentsChange(c, { enabled: true }, { ...facts, env: { MINDSTONE_TEST_TURN_PAUSE_FILE: "/x" } }, D);
   if (paused.ok || paused.code !== "test_pause_set") F("P", `the turn pause variable: ${JSON.stringify(paused).slice(0, 200)}`);
   writeFileSync(MARKER, "{ not json");
@@ -440,6 +464,9 @@ await group("R4", async () => {
     if (made.status !== 201 && made.status !== 200) F("R4", `creating an agent: ${made.status} ${made.text}`);
     userAgentIds.push(made.json?.agent?.id ?? made.json?.id);
   }
+  // Another User's agent, which no lookalike may reach (R3, R12).
+  const theirs = await call("POST", "/user/agents", as("user-two"), { name: "Theirs", model: "stub/chat" });
+  if (theirs.status !== 201) F("R4", `creating another User's agent: ${theirs.status} ${theirs.text}`);
   const got = await put({ maxAgentsPerUser: 1 });
   if (got.status !== 200 || got.json?.maxAgentsPerUser !== 1 || cfg().multiUser?.maxAgentsPerUser !== 1) F("R4", `cap unchanged: ${got.status} ${got.text}`);
   if (got.json.overCapOwners !== 1 || got.json.restartRequired !== false) F("R4", `the answer: ${got.text}`);
@@ -510,7 +537,8 @@ await group("R3", async () => {
     if (r.status !== 404 || r.text !== userAgents404) F("R3", `${method} ${path} with Users' agents off: ${r.status} ${r.text}`);
   }
   // The owner's own conversation with their real agent, and the install caller naming it, every spelling and surface.
-  await offTurns("R3", id);
+  await strictTurns("R3", id);
+  await userLookalikes("R3", id);
   const admin = await chat("admin-one", "mindstone/default", "hello", "admin");
   if (admin.status !== 200 || !admin.text.includes("STUB-REPLY-OK")) F("R3", `the Admin's default turn: ${admin.status} ${admin.text.slice(0, 300)}`);
   // The install caller naming a User agent's session key while off: the default store's own session, never the agent's.
@@ -544,6 +572,10 @@ await group("R12", async () => {
     rmSync(pause, { force: true });
   }
   const done = await pending;
+  // On again: the service token and an Admin are refused for every lookalike, and a User's lookalike of their own
+  // agent is answered by the default agent like an unknown id, never by their agent or another User's.
+  await strictTurns("R12", userAgentIds[0], false);
+  await userLookalikes("R12", userAgentIds[0]);
   if (done.status !== 200 || done.json?.enabled !== true) F("R12", `turning on after the pause: ${done.status} ${done.text}`);
   if (cfg().multiUser?.maxAgentsPerUser !== 3 || done.json.maxAgentsPerUser !== 3) F("R12", `a CLI change made during the migration was lost: the cap is ${cfg().multiUser?.maxAgentsPerUser}, answered ${done.json.maxAgentsPerUser}`);
   const capLine = lastAudit("users_agents_cap_changed");
@@ -613,6 +645,9 @@ await group("R9e", async () => {
       if (off.status !== 0 || cfg().multiUser?.enabled !== false) F("R9e", `the CLI couldn't turn off with ${label}: exit ${off.status} ${off.stdout}${off.stderr}`);
       const line = lastAudit("users_agents_turned_off");
       if (line?.source !== "cli") F("R9e", `with ${label}: the audit line ${JSON.stringify(line)}`);
+      // The cap needs no key either.
+      const cap = await CLI(["--max-agents-per-user", "4", "--yes", "--json"]);
+      if (cap.status !== 0 || cfg().multiUser?.maxAgentsPerUser !== 4) F("R9e", `the CLI couldn't change the cap with ${label}: exit ${cap.status} ${cap.stdout}${cap.stderr}`);
       const on = await CLI(["--users-agents", "on", "--yes", "--json"]);
       // Turning on still needs a usable key: refused with the key removed; with a key no Console holds it is usable,
       // and only a request the Console signs could show it isn't the Console's.
@@ -636,12 +671,23 @@ await group("R9f", async () => {
     if (r.status !== 0 || sha(CONFIG) !== before || existsSync(MARKER) || audit().length !== auditBefore) F("R9f", `--dry-run wrote (${args.join(" ")}): exit ${r.status}, config ${sha(CONFIG) === before ? "kept" : "changed"}, marker ${existsSync(MARKER) ? "written" : "absent"}`);
     if (!r.stdout.includes("Dry run:") || !r.stdout.includes("Nothing was written.")) F("R9f", `--dry-run doesn't say so: ${r.stdout}`);
   }
+  // The form a script uses: --dry-run --json, on and off, writes nothing either.
+  for (const want of ["on", "off"]) {
+    if ((await CLI(["--users-agents", want === "on" ? "off" : "on", "--yes"])).status !== 0) F("R9f", "control: the starting state");
+    const before = sha(CONFIG);
+    rmSync(MARKER, { force: true });
+    const auditBefore = audit().length;
+    const r = await CLI(["--users-agents", want, "--yes", "--dry-run", "--json"]);
+    const out = (() => { try { return JSON.parse(r.stdout); } catch { return {}; } })();
+    if (r.status !== 0 || out.dryRun !== true || out.enabled !== (want === "on") || sha(CONFIG) !== before || existsSync(MARKER) || audit().length !== auditBefore) F("R9f", `--dry-run --json wrote (${want}): exit ${r.status}, ${r.stdout.slice(0, 120)}, config ${sha(CONFIG) === before ? "kept" : "changed"}, marker ${existsSync(MARKER) ? "written" : "absent"}, audit +${audit().length - auditBefore}`);
+  }
   // A refusal is said, and nothing is written.
   await withoutKeyAsync(async () => {
     await CLI(["--users-agents", "off", "--yes"]);
     const before = sha(CONFIG);
+    const auditBefore = audit().length;
     const r = await CLI(["--users-agents", "on", "--dry-run", "--json"]);
-    if (r.status !== 1 || !r.stdout.includes("console_key_missing") || sha(CONFIG) !== before) F("R9f", `a refused --dry-run: exit ${r.status} ${r.stdout}`);
+    if (r.status !== 1 || !r.stdout.includes("console_key_missing") || sha(CONFIG) !== before || audit().length !== auditBefore) F("R9f", `a refused --dry-run: exit ${r.status} ${r.stdout}, audit +${audit().length - auditBefore}`);
   });
   if ((await CLI(["--users-agents", "on", "--max-agents-per-user", "5", "--yes"])).status !== 0) F("R9f", "back on");
 });

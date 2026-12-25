@@ -2139,28 +2139,42 @@ async function proposalRepairAnswer(config: MindStoneConfig | undefined, modelId
 export function agentIdFromModel(config: MindStoneConfig | undefined, model: string, metadataAgentId: unknown, audience: RouteAudience = "owner"): string {
   if (typeof metadataAgentId === "string" && metadataAgentId) return metadataAgentId;
   const m = /^mindstone\/([A-Za-z0-9_.-]+)$/.exec(model);
-  // Users' agents on (#391): a "ua-" id names that User agent, never "default"; its owner is checked where its store is
-  // resolved (turnAgentStore), and anyone else is refused. A model that spells one another way than `mindstone/<id>`
-  // (another case, full-width forms, spaces, zero-width or control characters, more than one slash, no "mindstone/") is
-  // refused too: never the default agent. Other strings that are not a ua- id keep the fallback to "default".
-  if (m && multiUserEnabled(config) && claimsUserAgent(m[1])) return m[1];
-  if (multiUserEnabled(config) && looksLikeUserAgentModel(model)) return NOT_A_USER_AGENT_ID;
+  // Exact identity (#555): only a `mindstone/<id>` written exactly names an agent. Users' agents on (#391): an exact
+  // "ua-" id names that User agent, never "default"; its owner is checked where its store is resolved (turnAgentStore).
+  // Any other spelling is not an agent: for a User it falls back to "default" like an unknown id (#137), and from the
+  // service token or an Admin it is refused before this is reached (consoleTurnCaller, namesUnlistedId).
+  if (m && multiUserEnabled(config) && m[1].startsWith("ua-")) return m[1];
   if (m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]) && mayAddressAgent(config, m[1], audience)) return m[1];
-  // Users' agents off (#555): a User agent's model is refused (consoleTurnCaller answers that they are off), never
+  // Users' agents off (#555): an exact User agent model is refused (consoleTurnCaller answers that they are off), never
   // answered by the default agent. A configured agent whose id takes the prefix keeps working while off.
-  if (!multiUserEnabled(config) && looksLikeUserAgentModel(model) && !(m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]))) return NOT_A_USER_AGENT_ID;
+  if (m && !multiUserEnabled(config) && m[1].startsWith("ua-") && !(config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]))) return NOT_A_USER_AGENT_ID;
   return "default";
 }
 
-/** A refused stand-in for a model that looks like a User agent but isn't written exactly (#391): never a valid id. */
+/** A refused stand-in for an exact User agent model while Users' agents are off (#555): never a valid id. */
 const NOT_A_USER_AGENT_ID = "ua-";
 
-/** A model id that spells a User agent's, folded as below, with or without "mindstone/" (the hyphen only). */
-function looksLikeUserAgentModel(model: string): boolean {
-  // Folded the way session keys are (#391): whatever its case, full-width forms, spaces, or zero-width and control
-  // characters, a spelling of a ua- id is answered as an agent this request can't use.
-  const folded = model.normalize("NFKC").replace(/[\s\p{Cc}\p{Cf}]/gu, "").toLowerCase();
-  return /^(mindstone\/+)?ua-/.test(folded);
+/** The answer to a model or metadata.agentId the caller's own model list doesn't hold (#555, Rule A). */
+const MODEL_NOT_LISTED_CODE = "model_not_found";
+const MODEL_NOT_LISTED_TEXT = "That model isn't in your model list. Choose one from the list.";
+
+/**
+ * Rule A (#555), for the service token and Admins: whether a turn names an id that isn't exactly one this caller may
+ * use. A metadata.agentId (the unsigned install caller's only) must be `default`, a configured agent id, or start with
+ * "ua-" exactly (that goes on to the owner check and its own refusal). A `mindstone/...` model must be exactly an id
+ * of the caller's own model list (openAiModels: its agents, the default-model entries, its own User agents), or
+ * `mindstone/default`, or an exact `mindstone/ua-...` (the owner check, or the off answer). Other models (a provider's
+ * own ids) keep today's routing. Title and summary requests are decided before this.
+ */
+function namesUnlistedId(config: MindStoneConfig | undefined, model: string, metadataAgentId: unknown, caller: TurnCaller): boolean {
+  if (typeof metadataAgentId === "string" && metadataAgentId) {
+    const id = metadataAgentId;
+    return !(id === "default" || id.startsWith("ua-") || Boolean(config?.agents && Object.prototype.hasOwnProperty.call(config.agents, id)));
+  }
+  if (!model.startsWith("mindstone/")) return false;
+  if (model === "mindstone/default" || /^mindstone\/ua-[A-Za-z0-9_.-]+$/.test(model)) return false;
+  const listed = (openAiModels(config, "owner", caller) as { data: Array<{ id: string }> }).data.map((entry) => entry.id);
+  return !listed.includes(model);
 }
 
 // mayAddressAgent (#137) is core's (config/removed-agents.ts): the Agents page records with it whether Users could use
@@ -2197,6 +2211,10 @@ const AGENT_REMOVED_LOG_SURFACES: ReadonlySet<string> = new Set(["openai-chat-co
 function logAgentRemoved(surface: string, agentId: string, connectorId?: string, hold?: "reply not sent: approval_required", code?: string): void {
   const listed = AGENT_REMOVED_LOG_SURFACES.has(surface) ? surface : "unlisted";
   // Users' agents off (#555): the same answer, its own line (no id: the model named one only by its spelling).
+  if (code === MODEL_NOT_LISTED_CODE) {
+    console.warn(`[mindstone] model_not_found: a ${listed} turn named an id that isn't in its caller's model list and was refused; nothing was stored.`);
+    return;
+  }
   if (code === USERS_AGENTS_OFF_CODE) {
     console.warn(`[mindstone] multi_user_off: a ${listed} turn named a User agent while Users' agents are off and was refused; nothing was stored.`);
     return;
@@ -2867,6 +2885,11 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   // nothing stored and no model asked (the removed agent's answer), never the default agent.
   if (agentId === NOT_A_USER_AGENT_ID && !multiUserEnabled(config)) removed = { id: agentId, code: USERS_AGENTS_OFF_CODE, text: USERS_AGENTS_OFF_TEXT, status: 404 };
   const caller = turnCallerOf(forwarded, roleHeaderSent);
+  // Rule A (#555): from the install's service token or an Admin (the owner audience), a model or metadata.agentId that
+  // isn't exactly an id of this caller's model list is refused, with nothing stored and no model asked (the removed
+  // agent's answer). Users keep the default agent's answer for an unknown or a hidden id (#137, #675), so nothing tells
+  // them which hidden ids exist.
+  if (audience === "owner" && !removed && !isTitleRequest(config, input.model) && !isSummaryRequest(config, input.model) && namesUnlistedId(config, model, metadata.agentId, caller)) removed = { id: model, code: MODEL_NOT_LISTED_CODE, text: MODEL_NOT_LISTED_TEXT, status: 404 };
   // A User agent (#391), with Users' agents on: its owner's own turn runs as "agent_owner" in a session of its own,
   // `user:<user>:<agent>:<conversation>`, whatever the request's metadata says. Anyone else's request for it goes on to
   // the entry point's store check, which refuses it before anything is stored.

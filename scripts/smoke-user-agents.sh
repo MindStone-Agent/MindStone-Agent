@@ -4,8 +4,8 @@ set -euo pipefail
 # Users' agents at turn time (#391, second slice, part a). Non-live: a local model stub, no model is ever called.
 #   UA1 the agent index: version 1 still read (no model, Ranked Recall on), version 2 read, bad entries left out
 #   UA2 the owner check: turnAgentStore for the install, an Admin, the owner and another User; agentIdFromModel never
-#       turns a "ua-" model into "default", with Users' agents on or off (#555: off, it is refused, and a configured
-#       ua- agent id keeps working)
+#       turns an exact "ua-" model into "default", with Users' agents on or off (#555: off, it is refused, and a
+#       configured ua- agent id keeps working); any other spelling is "default" for a User, like an unknown id
 #   UA3 session keys: user:<user>:<agent>:<conversation>; the "user:" prefix kept; per-store state keys; the
 #       session-key readers (owner, conversation label)
 #   UA4 what a User agent's turn may use (capabilitiesForTurn and every tool gate)
@@ -157,7 +157,10 @@ if (store("ua-zzz9", on, ONE).ok || store("ua-a1", off, ONE).ok) F("UA2", "an un
 if (store("ua-a1", on, ua.turnCallerOf({ userId: "ONE", userRole: "user" }, true)).ok) F("UA2", "an owner key in another case owns the agent");
 for (const id of ["default", "helper", "someone"]) if (store(id, on, INSTALL).paths?.store !== "default") F("UA2", `${id} is not the default store`);
 if (gw.agentIdFromModel(on, "mindstone/ua-a1", undefined, "non_owner") !== "ua-a1") F("UA2", "a User agent model fell back to default with Users' agents on");
-if (gw.agentIdFromModel(on, "mindstone/UA-a1", undefined, "non_owner") !== "UA-a1") F("UA2", "the prefix in another case fell back to default with Users' agents on");
+// Exact identity (#555): only "mindstone/ua-" written exactly names a User agent; for a User any other spelling is the
+// default agent, like an unknown id (#137), so nothing tells them which ids exist (the service token and Admins are
+// refused earlier, in consoleTurnCaller). It never names a User agent's store.
+if (gw.agentIdFromModel(on, "mindstone/UA-a1", undefined, "non_owner") !== "default") F("UA2", "the prefix in another case did not fall back to default for a User with Users' agents on");
 // With Users' agents off (#555): a ua- model is refused, never answered by the default agent; a configured agent
 // whose id takes the prefix keeps working while off.
 {
@@ -165,12 +168,12 @@ if (gw.agentIdFromModel(on, "mindstone/UA-a1", undefined, "non_owner") !== "UA-a
   if (offId === "default" || store(offId, off, ONE).ok) F("UA2", `with Users' agents off a ua- model ran as ${offId}`);
   if (gw.agentIdFromModel({ ...off, agents: { ...(off.agents ?? {}), "ua-a1": { id: "ua-a1" } } }, "mindstone/ua-a1", undefined, "owner") !== "ua-a1") F("UA2", "with Users' agents off a configured ua- agent stopped working");
 }
-// A model that looks like a User agent but isn't written exactly is refused (never the default agent) with them on.
+// A model that looks like a User agent but isn't written exactly: for a User, the default agent (#555, ruling 2).
 for (const model of ["MindStone/ua-a1", "mindstone/ua-a1 ", " mindstone/ua-a1", "ua-a1", "UA-a1", "mindstone/ ua-a1", "mindstone//ua-a1", "\u200bmindstone/ua-a1", "\uff4dindstone/ua-a1", "mindstone/\uff55\uff41-a1", "mindstone/ua\u0000-a1"]) {
   const id = gw.agentIdFromModel(on, model, undefined, "non_owner");
-  if (id === "default" || store(id, on, ONE).ok) F("UA2", `a model written ${JSON.stringify(model)} ran as ${id}`);
+  if (id !== "default") F("UA2", `a model written ${JSON.stringify(model)} ran as ${id}, not the default agent`);
   const offId = gw.agentIdFromModel(off, model, undefined, "non_owner");
-  if (offId === "default" || store(offId, off, ONE).ok) F("UA2", `with Users' agents off ${JSON.stringify(model)} ran as ${offId}`);
+  if (offId !== "default") F("UA2", `with Users' agents off ${JSON.stringify(model)} ran as ${offId}, not the default agent`);
 }
 // Other strings that are not a ua- id keep the existing fallback to the default agent (the hyphen only).
 for (const model of ["mindstone/ua_a1", "mindstone/ua\u2010a1", "mindstone/helper-ua-a1"]) {
@@ -614,10 +617,21 @@ const unknownResp = await post("/v1/responses", { model: "mindstone/ua-zzz9", in
 if (unknownOai.status !== 404 || unknownResp.status !== 404) F("GU2", `control: an unknown id: ${unknownOai.status} ${unknownResp.status}`);
 const oaiCases = [
   ["User 2 naming Atlas", { model: "mindstone/ua-a1" }, who("user", "user-two", "r1")],
-  ["User 2 naming Atlas in another case", { model: "mindstone/UA-a1" }, who("user", "user-two", "r1")],
   ["an Admin naming Atlas", { model: "mindstone/ua-a1" }, who("admin", "user-admin", "r1")],
   ["the install naming Atlas in metadata", { model: "mindstone/default", metadata: { agentId: "ua-a1" } }, {}],
   ["User 1 naming an agent whose folder holds a link", { model: "mindstone/ua-l1" }, who("user", "user-one", "r1")],
+];
+for (const [label, body, headers] of oaiCases) {
+  const r = await post("/v1/chat/completions", { ...body, messages: [{ role: "user", content: "REFUSED-PROBE" }] }, headers);
+  if (r.status !== 404 || r.text !== unknownOai.text) F("GU2", `chat completions, ${label}: ${r.status} ${r.text.slice(0, 200)}`);
+  const s = await post("/v1/responses", { ...body, input: "REFUSED-PROBE" }, headers);
+  if (s.status !== 404 || s.text !== unknownResp.text) F("GU2", `responses, ${label}: ${s.status} ${s.text.slice(0, 200)}`);
+}
+// Exact identity (#555, the PM's ruling 2): a User's model that names Atlas another way than exactly is not an agent.
+// It gets the default agent's answer, the same as any unknown id (#137), so nothing tells a User which ids exist; it
+// never reaches Atlas's store or any User agent's.
+const lookalikeCases = [
+  ["User 2 naming Atlas in another case", { model: "mindstone/UA-a1" }, who("user", "user-two", "r1")],
   ["User 2 naming Atlas with the prefix in another case", { model: "MindStone/ua-a1" }, who("user", "user-two", "r1")],
   ["User 2 naming Atlas with a trailing space", { model: "mindstone/ua-a1 " }, who("user", "user-two", "r1")],
   ["User 1 naming Atlas not written exactly", { model: "MindStone/ua-a1" }, who("user", "user-one", "r1")],
@@ -626,12 +640,14 @@ const oaiCases = [
   ["User 2 naming Atlas after a zero-width space", { model: "\u200bmindstone/ua-a1" }, who("user", "user-two", "r1")],
   ["User 2 naming Atlas with a full-width m", { model: "\uff4dindstone/ua-a1" }, who("user", "user-two", "r1")],
 ];
-for (const [label, body, headers] of oaiCases) {
-  const r = await post("/v1/chat/completions", { ...body, messages: [{ role: "user", content: "REFUSED-PROBE" }] }, headers);
-  if (r.status !== 404 || r.text !== unknownOai.text) F("GU2", `chat completions, ${label}: ${r.status} ${r.text.slice(0, 200)}`);
-  const s = await post("/v1/responses", { ...body, input: "REFUSED-PROBE" }, headers);
-  if (s.status !== 404 || s.text !== unknownResp.text) F("GU2", `responses, ${label}: ${s.status} ${s.text.slice(0, 200)}`);
+for (const [label, body, headers] of lookalikeCases) {
+  const r = await post("/v1/chat/completions", { ...body, messages: [{ role: "user", content: "LEARN-NONE LOOKALIKE-PROBE" }] }, headers);
+  if (r.status !== 200) F("GU2", `chat completions, ${label}: not the default agent's answer: ${r.status} ${r.text.slice(0, 200)}`);
+  const s = await post("/v1/responses", { ...body, input: "LEARN-NONE LOOKALIKE-PROBE" }, headers);
+  if (s.status !== 200) F("GU2", `responses, ${label}: not the default agent's answer: ${s.status} ${s.text.slice(0, 200)}`);
 }
+const lookalikeStored = grepData("LOOKALIKE-PROBE");
+if (lookalikeStored.some((f) => f.startsWith("agents/"))) F("GU2", `a User's lookalike of Atlas reached a User agent's store: ${lookalikeStored.join(", ")}`);
 // An Admin naming Atlas in metadata (#394): a signed request's metadata.agentId is dropped for every role, so the turn
 // is the Admin's own, on the agent its model names (the default), and never reaches Atlas or any User agent's store.
 for (const [label, path, body] of [["chat completions", "/v1/chat/completions", { model: "mindstone/default", metadata: { agentId: "ua-a1" }, messages: [{ role: "user", content: "LEARN-NONE ADMIN-METADATA-PROBE" }] }], ["responses", "/v1/responses", { model: "mindstone/default", metadata: { agentId: "ua-a1" }, input: "LEARN-NONE ADMIN-METADATA-PROBE" }]]) {
