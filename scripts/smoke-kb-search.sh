@@ -55,7 +55,7 @@ MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}/unit-runtime" node --input-type=mod
 import fs from "node:fs";
 import path from "node:path";
 import * as core from "./packages/mindstone-core/dist/index.js";
-import { KB_SEARCH_DEFAULT_LIMIT, KB_SEARCH_HIT_MAX_CHARS, KB_SEARCH_MAX_LIMIT, KB_SEARCH_MAX_OUTPUT_CHARS, kbSearchToolsForTurn } from "./packages/mindstone-gateway/dist/kb-search-tool.js";
+import { KB_SEARCH_DEFAULT_LIMIT, KB_SEARCH_HIT_MAX_CHARS, KB_SEARCH_MAX_LIMIT, KB_SEARCH_MAX_OUTPUT_CHARS, frameKbResult, kbSearchToolsForTurn } from "./packages/mindstone-gateway/dist/kb-search-tool.js";
 import { TOOL_WHEN_TO_USE, toolsStatement } from "./packages/mindstone-gateway/dist/pi-tools-statement-extension.js";
 import { changedPaths, isAdvancedChange, mergeConfigPatch } from "./packages/mindstone-gateway/dist/admin-api.js";
 const bad = [];
@@ -204,6 +204,18 @@ if (!r.text.includes("Vaultcard") || r.text.includes(CARD) || r.text.includes(TO
 // K5, across the cut: the token and the card sit where a hit's 2,000-character cut falls (the padding moves them
 // two characters a step), and no piece of either is shown: they are masked before the cut.
 {
+  // The pieces of the token or the card in a framed result, read with the frame's random marker taken out: the marker is
+  // hex and can hold "4111" and two more digits, which would match the card's pattern in the intro and on both marker lines.
+  const shownPieces = (framed) => {
+    const marker = /^----- ([0-9a-f]+) begin$/m.exec(framed)?.[1];
+    const body = marker ? framed.split(marker).join("") : framed;
+    return [...body.matchAll(/ghp_[A-Za-z0-9]+|4111(?:[ ]?\d){2,}/g)].map((m) => m[0]);
+  };
+  // Control: a marker holding 411185 is not a piece, and a card piece in a frame with that marker still is.
+  const lookalike = frameKbResult("cut", "frobnitz plain words.", undefined, "0a411185bc9d7e6f");
+  if (![...lookalike.matchAll(/4111(?:[ ]?\d){2,}/g)].length) bad.push("K5 control: the lookalike marker should match the card pattern before it is taken out");
+  if (shownPieces(lookalike).length) bad.push(`K5 control: a marker holding 411185 was read as a piece: ${shownPieces(lookalike).join(", ")}`);
+  if (shownPieces(frameKbResult("cut", "frobnitz card 4111 11", undefined, "0a411185bc9d7e6f")).join() !== "4111 11") bad.push("K5 control: a card piece in a framed result was not found");
   const edgeRoot = path.join(process.env.KB_ROOT, "..", "kbs-edge");
   let cutSeen = 0, cutThroughSecret = 0;
   for (let extra = 0; extra < 60; extra += 2) {
@@ -223,7 +235,7 @@ if (!r.text.includes("Vaultcard") || r.text.includes(CARD) || r.text.includes(TO
     if (text.includes("(cut: this result had")) cutSeen += 1;
     // The cut falls inside the secret line: the line's start is shown and its end ("end.") is not.
     if (text.includes("frobnitz card") && !text.includes(" end.")) cutThroughSecret += 1;
-    const pieces = [...text.matchAll(/ghp_[A-Za-z0-9]+|4111(?:[ ]?\d){2,}/g)].map((m) => m[0]);
+    const pieces = shownPieces(text);
     if (pieces.length) bad.push(`K5 a piece of a secret or card was shown across the cut (padding ${extra}): ${pieces.join(", ")}`);
   }
   if (cutSeen === 0 || cutThroughSecret === 0) bad.push(`K5 control: the cut never fell inside the secret line (cut ${cutSeen}, through it ${cutThroughSecret}): the check proves nothing`);
