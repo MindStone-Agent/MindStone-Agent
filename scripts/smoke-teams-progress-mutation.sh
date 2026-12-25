@@ -101,7 +101,7 @@ PY
   else
     killed=$((killed + 1))
     # Which rows failed, and the first failure.
-    echo "killed: ${name} [$(grep -oE '^FAIL P[0-9U]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160))"
+    echo "killed: ${name} [$(grep -oE '^FAIL P[0-9A-Za-z]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160))"
   fi
 done <<<"${MUTANTS}"
 if anchors_only; then anchors_finish teams-progress "exactly once"; fi
