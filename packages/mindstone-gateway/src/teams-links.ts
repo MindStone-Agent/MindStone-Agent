@@ -117,15 +117,13 @@ function showCode(canonical: string): string {
 const ENTITIES: Readonly<Record<string, string>> = Object.freeze({ nbsp: " ", ndash: "-", mdash: "-", minus: "-", hyphen: "-", dash: "-", lt: "<", gt: ">", amp: "&", quot: '"', apos: "'" });
 
 /**
- * A message as a person typed it: compatibility forms folded (NFKC, so full-width letters and most dash forms become
- * plain ones), invisible format characters taken out, HTML tags (a rich-text paste in Teams) turned into spaces and
- * entities decoded, then folded again. Every step is linear in the text's length: a tag is `<` and then anything but
- * `<` or `>` up to a `>`, so a long run of `<` can't make it backtrack.
+ * A message as a person typed it: HTML entities decoded, compatibility forms folded (NFKC, so full-width letters,
+ * brackets and most dash forms become plain ones), HTML tags (a rich-text paste in Teams) turned into spaces, and
+ * invisible format characters taken out. Every step is linear in the text's length: a tag is `<` and then anything
+ * but `<` or `>` up to a `>`, so a long run of `<` can't make it backtrack.
  */
 function plainTextOf(text: string): string {
   return text
-    .normalize("NFKC")
-    .replace(/<[^<>]*>/g, " ")
     .replace(/&#(\d{1,7});|&#x([0-9a-f]{1,6});|&([a-z]{2,8});/gi, (whole, decimal: string | undefined, hex: string | undefined, name: string | undefined) => {
       const point = decimal !== undefined ? Number(decimal) : hex !== undefined ? parseInt(hex, 16) : undefined;
       if (point !== undefined) return point <= 0x10ffff ? String.fromCodePoint(point) : whole;
@@ -133,6 +131,7 @@ function plainTextOf(text: string): string {
       return Object.hasOwn(ENTITIES, key) ? ENTITIES[key]! : whole;
     })
     .normalize("NFKC")
+    .replace(/<[^<>]*>/g, " ")
     .replace(/\p{Cf}/gu, "");
 }
 

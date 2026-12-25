@@ -380,6 +380,7 @@ if (PHASE === "links") {
     ["after other four-letter words", (c) => `TL14-MARK will meet ${c.replace(/-/g, " ")} soon`],
     ["in angle brackets", (c) => `TL14-MARK <${c}>`],
     ["with an HTML entity for each dash", (c) => `TL14-MARK ${c.replace(/-/g, "&#8211;")}`],
+    ["with a named HTML entity for each dash", (c) => `TL14-MARK ${c.replace(/-/g, "&ndash;")}`],
     ["with slashes", (c) => `TL14-MARK ${c.replace(/-/g, "/")}`],
     ["in full-width forms", (c) => `TL14-MARK ${c.replace(/[A-Z0-9-]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 0xfee0))}`],
     ["with a zero-width space inside a group", (c) => `TL14-MARK ${c.slice(0, 2)}\u200b${c.slice(2)}`],
