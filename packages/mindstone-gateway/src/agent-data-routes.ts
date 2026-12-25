@@ -1,7 +1,7 @@
 /**
  * An agent's own data outside the turn (#531; MULTI_USER_AGENTS_DESIGN.md §4.1, §4.4): the route bodies, each written
- * once and mounted twice, on the admin routes (the default store) and under `/user/agents/<ua-id>/…` (the caller's own
- * User agent).
+ * once and mounted on the admin routes (the default store), under `/user/agents/<ua-id>/…` (the caller's own User
+ * agent), or both. The classification reset (#491) is mounted under `/user/agents` only.
  *
  * - Every body here takes an AgentDataStore: the store the gateway's one sink (agentDataStore, in index.ts) resolved
  *   for this request, after the turn's owner check. No body resolves a store, names a session key from the request on

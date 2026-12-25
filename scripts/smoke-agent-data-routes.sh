@@ -29,8 +29,8 @@ set -euo pipefail
 #      agent's conversation answers as an unknown key does
 #   X  one answer for an agent the caller can't use: for User one, User two and the Admin, the others' agents, an
 #      unknown id, a removed one and malformed ones get the same status, body and headers (compared byte for byte, with
-#      only Date left out) on GET, DELETE and PUT of the plan route and GET, POST and DELETE of the working note
-#      route, and each audit line says agent_unavailable
+#      only Date left out) on GET, DELETE and PUT of the plan route, GET, POST and DELETE of the working note route
+#      and POST and GET of the classification reset, and each audit line says agent_unavailable
 #   T  the agent id in the path: `..`, `%2e%2e`, double-encoded and encoded-slash traversal, a non-ua- id and an
 #      over-long id never reach a store
 #   R  the classification reset (#531 on #491) is a data route: the sink first (X holds its POST and GET), and with
@@ -278,7 +278,7 @@ await group("D0", async () => {
 await group("I", async () => {
   const before = snapshot(STORE_DIRS);
   const audits = auditLines().length;
-  for (const [method, target] of [["GET", plan("ua-a1", "c1")], ["DELETE", plan("ua-a1", "c1")], ["GET", note("ua-a1", "c1")], ["GET", plan("ua-nope1", "c1")]]) {
+  for (const [method, target] of [["GET", plan("ua-a1", "c1")], ["DELETE", plan("ua-a1", "c1")], ["GET", note("ua-a1", "c1")], ["GET", plan("ua-nope1", "c1")], ["POST", "/user/agents/ua-a1/classification/reset"], ["POST", "/user/agents/ua-nope1/classification/reset"]]) {
     // The service token naming no user is the install caller, which owns nothing: the same 400 bytes as every /user route.
     const bare = await raw(method, target, ADMIN_TOKEN);
     const bareRoute = await raw("PATCH", "/user/agents/ua-a1", ADMIN_TOKEN);
@@ -306,7 +306,7 @@ await group("IB", async () => {
   const { recordForwardedIdentity } = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/dist/identity-signature.js");
   const before = snapshot(STORE_DIRS);
   const audits = auditLines().length;
-  for (const [method, target] of [["GET", plan("ua-a1", "c1")], ["DELETE", plan("ua-a1", "c1")], ["GET", note("ua-a1", "c1")]]) {
+  for (const [method, target] of [["GET", plan("ua-a1", "c1")], ["DELETE", plan("ua-a1", "c1")], ["GET", note("ua-a1", "c1")], ["POST", "/user/agents/ua-a1/classification/reset"]]) {
     const req = { method, url: target, headers: { ...AUTH, ...ONE } };
     const headers = { "x-mindstone-user-id": "user-one", "x-mindstone-user-role": "user", "x-mindstone-conversation-id": null, "x-mindstone-history": null, "x-mindstone-parent-message-id": null };
     recordForwardedIdentity(req, { state: "unsigned", headers, signatureSent: false });

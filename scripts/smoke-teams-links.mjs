@@ -522,6 +522,8 @@ if (PHASE === "links") {
   if (before.length === 0) F("TR9", "the message before the reset was not stored in ua-x1");
   const reset = await call("POST", "/user/agents/ua-x1/classification/reset", as("user-x"));
   same("TR9", [reset.status, reset.json?.generation], [200, 1], "the owner's reset");
+  const resetLine = audits().filter((line) => line.includes('"user_classification_session_reset"')).at(-1) ?? "";
+  same("TR9", [resetLine.includes('"userId":"user-x"'), resetLine.includes('"agentId":"ua-x1"'), resetLine.includes('"generation":1')], [true, true, true], "the owner's reset audit line");
   const others = await call("POST", "/user/agents/ua-y1/classification/reset", as("user-x"));
   const missing = await call("POST", "/user/agents/ua-nope/classification/reset", as("user-x"));
   same("TR9", [others.status, others.text], [missing.status, missing.text], "another User's agent and a missing one");

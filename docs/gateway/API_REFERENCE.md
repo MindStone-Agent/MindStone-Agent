@@ -214,9 +214,10 @@ DELETE /admin/teams/links/<userId>   -> 200 { ok, removed }   audited as teams_l
 ```
 
 The Console sends the `DELETE` when it disables an account or before it deletes one. The next message from that Teams account is answered as an unlinked sender's. Both routes are served whether or not Users' agents are on.
+
 #### An agent's own data: `/user/agents/<ua-id>/…` (#531)
 
-A User agent's data outside the turn, for its owner. Each route is the same code as its admin route, which reads only the default store; here it reads only the named agent's own store (`<dataDir>/agents/<id>/`). The first slice covers a conversation's plan and working note; the memory, files and Documents routes follow.
+A User agent's data outside the turn, for its owner. The plan and working note routes are the same code as their admin routes, which read only the default store; here each route reads only the named agent's own store (`<dataDir>/agents/<id>/`). The classification reset (#491) is mounted here only (the Admin's reset is its own route). The first slice covers a conversation's plan and working note; the memory, files and Documents routes follow.
 
 ```
 GET    /user/agents/<id>/conversations/<conversation>/plan           -> 200 { ok, items: [{ text, status }], counts, updatedAt? }
