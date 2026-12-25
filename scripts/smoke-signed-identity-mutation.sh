@@ -45,6 +45,7 @@
 #   M87 the doctor's identity check dropped (#713)  M88 the doctor exits 0 on a failed check (#713)
 #   M89 the start's wait counts from the launch again (#713, smoke)
 #   M90 the identity check's 413 for a signed body over 12 MiB not logged (#770)
+#   M91 that 413's line shows the body's first bytes  M92 that 413's line shows the request's signature (#770)
 #   UM14 forwardedUserOf reads raw headers              UM14b roleHeaderSentOf reads the raw header
 #   UM15 the admin gate reads the raw role header       UM16 usage attribution reads raw headers
 set -euo pipefail
@@ -418,11 +419,19 @@ run_mutant M89 "4c the first signed request after a delayed gateway start: 200" 
 mutate "${MODULE}" '        this.logRefusal("request_too_large", req, parsed.kid, headers["x-mindstone-user-id"]);
 ' ''
 run_mutant M90 "11 the gateway log records the identity check's 413"
+mutate "${MODULE}" '      chunks.length = 0;
+' '      (req as unknown as { bodyHead?: string }).bodyHead = Buffer.concat(chunks).subarray(0, 64).toString("utf8");
+      chunks.length = 0;
+'
+mutate "${MODULE}" '    this.log(`[identity] refused ${code}: ${req.method ?? "?"} ${path} kid=${kid ?? "-"} user=${user}${held}`);' '    this.log(`[identity] refused ${code}: ${req.method ?? "?"} ${path} kid=${kid ?? "-"} user=${user}${held}${code === "request_too_large" ? ` body=${(req as unknown as { bodyHead?: string }).bodyHead}` : ""}`);'
+run_mutant M91 "11 no over-limit body in the logs"
+mutate "${MODULE}" '    this.log(`[identity] refused ${code}: ${req.method ?? "?"} ${path} kid=${kid ?? "-"} user=${user}${held}`);' '    this.log(`[identity] refused ${code}: ${req.method ?? "?"} ${path} kid=${kid ?? "-"} user=${user}${held}${code === "request_too_large" ? ` ${String(req.headers[IDENTITY_SIGNATURE_HEADER])}` : ""}`);'
+run_mutant M92 "11 no signature in the logs"
 if anchors_only; then anchors_finish signed-identity "exactly once, or where N is named the Nth occurrence of OLD, which occurs exactly T times"; fi
 
 # Every mutant in this file, each killed: a run with none, or (unfiltered) with fewer, fails. MUTATION_EXPECT overrides
 # the count for a filtered run (the harness self-test).
-EXPECTED_MUTANTS=91
+EXPECTED_MUTANTS=93
 if (( killed == 0 )); then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 expected_count="${MUTATION_EXPECT:-}"
 if [[ -z "${expected_count}" && -z "${ONLY:-}" ]]; then expected_count="${EXPECTED_MUTANTS}"; fi
