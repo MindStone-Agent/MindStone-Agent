@@ -405,7 +405,7 @@ if (process.argv[2] === "early") {
     if (text(turn).includes("HERON-INSTALL-SHARED")) F("K3", `with ${label}, a User store recalled the install's other knowledge base (HERON-INSTALL-SHARED)`);
   }
   console.log("K3 sink ok");
-  // K4a to K4j (the persona knowledge base grant) are in persona-grant.mjs, run after the gateway turns.
+  // K4a to K4j (the persona knowledge base grant) are in persona-grant.mjs, run after the gateway turns and R1.
   // K8: a User store reads nothing for any audience but its owner's. Control: its owner's turn has a folder to read.
   if (sink(atlas, "agent_owner", {}, NO_GRANT).folders.length === 0) F("K8", "control: the owner's turn of a User store has no knowledge base folder");
   for (const audience of ["owner", "tenant", "non_owner"]) {
@@ -661,9 +661,197 @@ node "${UNIT_DIR}/gateway.mjs" || fail K "the gateway checks (see above)"
 
 node "${UNIT_DIR}/sink.mjs" late || fail K5 "the turn's knowledge bases read directly (see above)"
 
+# R1 is a tripwire for the common way a new reader would be added, not a proof that every reader goes through the
+# sink: isolation rests on knowledgebasesForTurn and its runtime brand (K10). It checks the listed names against the
+# exact list below, one reason a line. Before the real count, it shows that each seeded reader below is seen.
+cat >"${UNIT_DIR}/readers.mjs" <<'JS'
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+const root = process.env.PROJECT_ROOT;
+const READERS = [
+  "knowledgebasesForTurn",
+  "knowledgebasesDirFromConfig",
+  "documentsKbRoot",
+  "personaKnowledgebasesDir",
+  "readablePersonaKnowledgebasesDir",
+  "personaPrivateKnowledgebasesDir",
+  "discoverKnowledgebaseRecall",
+  "discoverKnowledgebaseRecallDocuments",
+  "createKnowledgebaseRecallProvider",
+  "discoverMindStoneKnowledgebases",
+  "loadMindStoneKnowledgebase",
+  "searchMindStoneKnowledgebase",
+  "readMindStoneKbIndex",
+  "listKbDocuments",
+  "mindStoneKbStatus",
+  "readKbVectors",
+  "locateSharedDocumentsKnowledgebase",
+  "listPrivateKnowledgebaseSources",
+  "loadableKnowledgebaseIds",
+  "unknownKnowledgebaseIds",
+  "privateKnowledgebaseLocation",
+  "knowledgebaseSourcesAt",
+  "loadFolderSourceDocuments",
+  "loadUrlSourceDocument",
+  "ingestMindStoneKnowledgebase",
+  "ingestApprovedPrivateKnowledgebase",
+  "readKbReembedState",
+  "knowledgebaseReembedState",
+  "reembedStaleKnowledgebase",
+  "resetKnowledgebaseReembed"
+];
+// file | function | references | why
+const ALLOWED = `
+packages/mindstone-cli/src/index.ts|knowledgebasesDirFromConfig|4|the host's mindstone kb and persona commands: the install's and persona knowledge bases
+packages/mindstone-cli/src/index.ts|personaKnowledgebasesDir|2|the host's mindstone kb and persona commands: the install's and persona knowledge bases
+packages/mindstone-cli/src/index.ts|readablePersonaKnowledgebasesDir|2|the host's mindstone kb and persona commands: the install's and persona knowledge bases
+packages/mindstone-cli/src/index.ts|discoverMindStoneKnowledgebases|4|the host's mindstone kb and persona commands: the install's and persona knowledge bases
+packages/mindstone-cli/src/index.ts|searchMindStoneKnowledgebase|2|the host's mindstone kb and persona commands: the install's and persona knowledge bases
+packages/mindstone-cli/src/index.ts|mindStoneKbStatus|2|the host's mindstone kb and persona commands: the install's and persona knowledge bases
+packages/mindstone-core/src/channels/approval-actions.ts|personaKnowledgebasesDir|2|an approved persona proposal's private KB (Admin approval)
+packages/mindstone-core/src/chat/run.ts|knowledgebasesForTurn|2|the core chat turn: its knowledge bases from the turn's one decision, and its step id check
+packages/mindstone-core/src/chat/run.ts|personaKnowledgebasesDir|2|the core chat turn: its knowledge bases from the turn's one decision, and its step id check
+packages/mindstone-core/src/chat/run.ts|createKnowledgebaseRecallProvider|2|the core chat turn: its knowledge bases from the turn's one decision, and its step id check
+packages/mindstone-core/src/chat/run.ts|unknownKnowledgebaseIds|2|the core chat turn: its knowledge bases from the turn's one decision, and its step id check
+packages/mindstone-core/src/doctor/doctor.ts|knowledgebasesDirFromConfig|2|doctor on the host: the install's knowledge bases
+packages/mindstone-core/src/doctor/doctor.ts|discoverMindStoneKnowledgebases|2|doctor on the host: the install's knowledge bases
+packages/mindstone-core/src/knowledgebase/documents.ts|listKbDocuments|3|the uploaded documents list (Admin and upload routes)
+packages/mindstone-core/src/knowledgebase/load.ts|knowledgebasesForTurn|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
+packages/mindstone-core/src/knowledgebase/load.ts|knowledgebasesDirFromConfig|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
+packages/mindstone-core/src/knowledgebase/load.ts|discoverKnowledgebaseRecall|2|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
+packages/mindstone-core/src/knowledgebase/load.ts|discoverKnowledgebaseRecallDocuments|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
+packages/mindstone-core/src/knowledgebase/load.ts|discoverMindStoneKnowledgebases|4|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
+packages/mindstone-core/src/knowledgebase/load.ts|loadMindStoneKnowledgebase|11|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
+packages/mindstone-core/src/knowledgebase/load.ts|searchMindStoneKnowledgebase|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
+packages/mindstone-core/src/knowledgebase/load.ts|readMindStoneKbIndex|3|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
+packages/mindstone-core/src/knowledgebase/load.ts|mindStoneKbStatus|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
+packages/mindstone-core/src/knowledgebase/load.ts|readKbVectors|6|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
+packages/mindstone-core/src/knowledgebase/load.ts|loadableKnowledgebaseIds|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
+packages/mindstone-core/src/knowledgebase/load.ts|unknownKnowledgebaseIds|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
+packages/mindstone-core/src/knowledgebase/recall.ts|discoverKnowledgebaseRecall|2|the recall provider, on the turn's knowledge bases
+packages/mindstone-core/src/knowledgebase/recall.ts|createKnowledgebaseRecallProvider|1|the recall provider, on the turn's knowledge bases
+packages/mindstone-core/src/knowledgebase/shared.ts|knowledgebasesDirFromConfig|2|the Documents folder helpers for the upload routes
+packages/mindstone-core/src/knowledgebase/shared.ts|documentsKbRoot|1|the Documents folder helpers for the upload routes
+packages/mindstone-core/src/knowledgebase/shared.ts|locateSharedDocumentsKnowledgebase|1|the Documents folder helpers for the upload routes
+packages/mindstone-core/src/knowledgebase/turn.ts|knowledgebasesForTurn|1|the turn's one decision itself
+packages/mindstone-core/src/knowledgebase/turn.ts|knowledgebasesDirFromConfig|3|the turn's one decision itself
+packages/mindstone-core/src/knowledgebase/turn.ts|documentsKbRoot|2|the turn's one decision itself
+packages/mindstone-core/src/knowledgebase/turn.ts|personaPrivateKnowledgebasesDir|2|the turn's one decision itself: a User agent's granted persona folder, worked out here
+packages/mindstone-core/src/knowledgebase/vectors.ts|readKbVectors|1|the vectors file reader's definition
+packages/mindstone-core/src/persona/components.ts|personaKnowledgebasesDir|2|resolveTurnComponents: where a persona's private KBs are, for the turn's one decision
+packages/mindstone-core/src/persona/components.ts|readablePersonaKnowledgebasesDir|2|resolveTurnComponents: where a persona's private KBs are, for the turn's one decision
+packages/mindstone-core/src/persona/components.ts|personaPrivateKnowledgebasesDir|2|the one folder check for resolveTurnComponents and the turn's one decision
+packages/mindstone-core/src/persona/compose.ts|knowledgebasesDirFromConfig|2|persona editing and the proposal catalog (owner turns, Admin): the install's and persona KB ids
+packages/mindstone-core/src/persona/compose.ts|personaKnowledgebasesDir|3|persona editing and the proposal catalog (owner turns, Admin): the install's and persona KB ids
+packages/mindstone-core/src/persona/compose.ts|readablePersonaKnowledgebasesDir|2|persona editing and the proposal catalog (owner turns, Admin): the install's and persona KB ids
+packages/mindstone-core/src/persona/compose.ts|listPrivateKnowledgebaseSources|2|persona editing and the proposal catalog (owner turns, Admin): the install's and persona KB ids
+packages/mindstone-core/src/persona/compose.ts|loadableKnowledgebaseIds|3|persona editing and the proposal catalog (owner turns, Admin): the install's and persona KB ids
+packages/mindstone-core/src/persona/compose.ts|privateKnowledgebaseLocation|1|persona editing and the proposal catalog (owner turns, Admin): the install's and persona KB ids
+packages/mindstone-core/src/persona/compose.ts|knowledgebaseSourcesAt|2|persona editing and the proposal catalog (owner turns, Admin): the install's and persona KB ids
+packages/mindstone-core/src/status/status.ts|knowledgebasesDirFromConfig|2|status on the host: the install's knowledge bases
+packages/mindstone-core/src/status/status.ts|discoverMindStoneKnowledgebases|2|status on the host: the install's knowledge bases
+packages/mindstone-gateway/src/index.ts|knowledgebasesForTurn|2|the gateway turn's knowledge bases, decided once from its store
+packages/mindstone-gateway/src/index.ts|knowledgebasesDirFromConfig|6|the re-embed queue (background) and the Admin KB routes
+packages/mindstone-gateway/src/index.ts|documentsKbRoot|3|the Admin's Documents upload routes, the default store
+packages/mindstone-gateway/src/index.ts|personaKnowledgebasesDir|2|the turn's step id check: a persona's own folder
+packages/mindstone-gateway/src/index.ts|readablePersonaKnowledgebasesDir|5|the re-embed queue (background) and the Admin persona KB routes
+packages/mindstone-gateway/src/index.ts|createKnowledgebaseRecallProvider|2|the gateway turn's KB recall, on its knowledge bases
+packages/mindstone-gateway/src/index.ts|discoverMindStoneKnowledgebases|2|the Admin KB list
+packages/mindstone-gateway/src/index.ts|listKbDocuments|4|the Admin's Documents routes
+packages/mindstone-gateway/src/index.ts|mindStoneKbStatus|3|the Admin KB routes
+packages/mindstone-gateway/src/index.ts|locateSharedDocumentsKnowledgebase|2|the Admin's Documents upload routes
+packages/mindstone-gateway/src/index.ts|listPrivateKnowledgebaseSources|2|persona KB routes (Admin)
+packages/mindstone-gateway/src/index.ts|unknownKnowledgebaseIds|2|the turn's step id check, on the folder the turn's one decision names
+packages/mindstone-gateway/src/index.ts|privateKnowledgebaseLocation|2|persona KB routes (Admin)
+packages/mindstone-gateway/src/index.ts|knowledgebaseSourcesAt|4|persona KB routes (Admin)
+packages/mindstone-gateway/src/kb-search-tool.ts|discoverKnowledgebaseRecall|2|kb_search, on the turn's knowledge bases; a KB's name from the folder its documents came from
+packages/mindstone-gateway/src/kb-search-tool.ts|loadMindStoneKnowledgebase|2|kb_search, on the turn's knowledge bases; a KB's name from the folder its documents came from
+packages/mindstone-cli/src/index.ts|ingestMindStoneKnowledgebase|2|the host's mindstone kb ingest
+packages/mindstone-cli/src/index.ts|ingestApprovedPrivateKnowledgebase|2|the host's approvals apply: an approved persona proposal's private KB
+packages/mindstone-core/src/knowledgebase/load.ts|loadFolderSourceDocuments|2|the KB library itself: ingest of a folder source
+packages/mindstone-core/src/knowledgebase/load.ts|loadUrlSourceDocument|2|the KB library itself: ingest of a URL source
+packages/mindstone-core/src/knowledgebase/load.ts|ingestMindStoneKnowledgebase|2|the KB library itself: ingest
+packages/mindstone-core/src/knowledgebase/load.ts|ingestApprovedPrivateKnowledgebase|1|the KB library itself: definition
+packages/mindstone-core/src/knowledgebase/load.ts|readKbReembedState|3|the KB library itself: status and re-embed
+packages/mindstone-core/src/knowledgebase/load.ts|knowledgebaseReembedState|1|the KB library itself: definition
+packages/mindstone-core/src/knowledgebase/load.ts|reembedStaleKnowledgebase|1|the KB library itself: definition
+packages/mindstone-core/src/knowledgebase/load.ts|resetKnowledgebaseReembed|1|the KB library itself: definition
+packages/mindstone-core/src/knowledgebase/sources.ts|loadFolderSourceDocuments|1|the source readers' definitions
+packages/mindstone-core/src/knowledgebase/sources.ts|loadUrlSourceDocument|1|the source readers' definitions
+packages/mindstone-core/src/knowledgebase/vectors.ts|readKbReembedState|1|the re-embed state reader's definition
+packages/mindstone-gateway/src/index.ts|ingestMindStoneKnowledgebase|3|the Admin persona KB ingest route and the Documents upload index
+packages/mindstone-gateway/src/index.ts|ingestApprovedPrivateKnowledgebase|2|an approved persona proposal's private KB (Admin approval)
+packages/mindstone-gateway/src/index.ts|knowledgebaseReembedState|2|the Admin KB lists
+packages/mindstone-gateway/src/index.ts|reembedStaleKnowledgebase|2|the re-embed queue (background)
+packages/mindstone-gateway/src/index.ts|resetKnowledgebaseReembed|3|the Admin KB reset routes (install and persona KBs)
+`.trim().split("\n").map((line) => line.split("|"));
+const want = new Map(ALLOWED.map(([file, name, count]) => [`${file} ${name}`, Number(count)]));
+const sources = new Map();
+const walk = (dir) => {
+  for (const name of readdirSync(dir).sort()) {
+    const path = join(dir, name);
+    if (statSync(path).isDirectory()) walk(path);
+    else if (/\.(ts|mts|cts|tsx|js|mjs|cjs)$/.test(name) && !/\.d\.[mc]?ts$/.test(name)) sources.set(relative(root, path), readFileSync(path, "utf8"));
+  }
+};
+for (const pkg of readdirSync(join(root, "packages")).sort()) {
+  const src = join(root, "packages", pkg, "src");
+  try { if (statSync(src).isDirectory()) walk(src); } catch { /* a package without sources */ }
+}
+if (sources.size < 100) { console.error(`FAIL R1: control: only ${sources.size} source files found under packages/*/src`); process.exit(1); }
+const PATTERNS = READERS.map((name) => [name, new RegExp(`(?<![\\w$])${name}(?![\\w$])`, "g")]);
+// Every reference: the name not part of a longer name, on a line that doesn't start as a comment.
+const count = (files) => {
+  const got = new Map();
+  for (const [file, text] of files) {
+    const code = text.split("\n").filter((line) => !/^\s*(\/\/|\/\*|\*)/.test(line)).join("\n");
+    for (const [name, pattern] of PATTERNS) {
+      const references = code.match(pattern)?.length ?? 0;
+      if (references > 0) got.set(`${file} ${name}`, references);
+    }
+  }
+  return got;
+};
+const outside = (got) => {
+  const wrong = [];
+  for (const [key, references] of got) if (want.get(key) !== references) wrong.push(`${key}: ${references} reference(s), the list allows ${want.get(key) ?? 0}`);
+  for (const [key, references] of want) if (!got.has(key)) wrong.push(`${key}: no reference, the list has ${references} (remove the line)`);
+  return wrong;
+};
+// Each seeded reader must be seen, in a new file or one more in a listed file.
+const CORE = `from "@mindstone-agent/core";`;
+const GW = "packages/mindstone-gateway/src";
+const SEEDS = [
+  ["a direct call", `${GW}/seed.ts`, `import { discoverMindStoneKnowledgebases } ${CORE}\nexport const ids = (dir: string) => discoverMindStoneKnowledgebases(dir);\n`],
+  ["a call in a nested folder", `${GW}/a/b/seed.ts`, `import { discoverMindStoneKnowledgebases } ${CORE}\nexport const ids = (dir: string) => discoverMindStoneKnowledgebases(dir);\n`],
+  ["an import alias", `${GW}/seed.ts`, `import { knowledgebasesDirFromConfig as kbDir } ${CORE}\nexport const dir = () => kbDir(undefined);\n`],
+  ["a namespace import", `${GW}/seed.ts`, `import * as core ${CORE}\nexport const ids = (dir: string) => core.discoverMindStoneKnowledgebases(dir);\n`],
+  ["a name in brackets", `${GW}/seed.ts`, `import * as core ${CORE}\nexport const ids = (dir: string) => core["discoverMindStoneKnowledgebases"](dir);\n`],
+  ["a call through .call", `${GW}/seed.ts`, `import { discoverMindStoneKnowledgebases } ${CORE}\nexport const ids = (dir: string) => discoverMindStoneKnowledgebases.call(null, dir);\n`],
+  ["a function held in a const", `${GW}/seed.ts`, `import * as core ${CORE}\nconst read = core.discoverMindStoneKnowledgebases;\nexport const ids = (dir: string) => read(dir);\n`],
+  ["a space before the parenthesis", `${GW}/seed.ts`, `import * as core ${CORE}\nexport const ids = (dir: string) => core.discoverMindStoneKnowledgebases (dir);\n`],
+  ["a line break before the parenthesis", `${GW}/seed.ts`, `import * as core ${CORE}\nexport const ids = (dir: string) => core.discoverMindStoneKnowledgebases\n  (dir);\n`],
+  ["a dynamic import", `${GW}/seed.ts`, `export const ids = async (dir: string) => (await import("@mindstone-agent/core")).discoverMindStoneKnowledgebases(dir);\n`],
+  ["a JavaScript file", `${GW}/seed.js`, `import { discoverMindStoneKnowledgebases } ${CORE}\nexport const ids = (dir) => discoverMindStoneKnowledgebases(dir);\n`],
+  ["an optional call", `${GW}/seed.ts`, `import * as core ${CORE}\nexport const kb = (dir: string) => core.loadMindStoneKnowledgebase?.(dir, "documents");\n`],
+  ["the KB index reader", `${GW}/seed.ts`, `import { readMindStoneKbIndex } ${CORE}\nexport const index = readMindStoneKbIndex;\n`],
+  ["the uploaded documents list", `${GW}/seed.ts`, `import { listKbDocuments } ${CORE}\nexport const list = listKbDocuments;\n`],
+  ["one more decision in kb_search", `${GW}/kb-search-tool.ts`, `\nexport const again = knowledgebasesForTurn;\n`],
+];
+for (const [label, file, text] of SEEDS) {
+  const files = new Map(sources);
+  files.set(file, (files.get(file) ?? "") + text);
+  if (!outside(count(files)).some((line) => line.startsWith(`${file} `))) { console.error(`FAIL R1: control: a seeded reader (${label}, in ${file}) is not seen`); process.exit(1); }
+}
+const wrong = outside(count(sources));
+if (wrong.length) { console.error(`FAIL R1: a KB reader outside the allowlist: ${wrong.join("; ")}`); process.exit(1); }
+console.log(`R1 ok (${want.size} listed references in ${sources.size} source files; ${SEEDS.length} seeded readers seen)`);
+JS
+node "${UNIT_DIR}/readers.mjs" || fail R1 "the KB reader allowlist (see above)"
+
 # K4a to K4j: the persona knowledge base grant (#766), on knowledgebasesForTurn directly with filled grants, as #395
 # will pass them and with the answering persona #398 will set. Production passes an empty list, so no User sees this yet.
-# They run after the gateway turns, so a mutant those turns catch is theirs to name.
+# They run after the gateway turns and R1, so a mutant those catch is theirs to name.
 # Each row checks its own guarantee, and each holds a control that only a working grant passes. The personas are
 # their own folder here (personas.dir), so the gateway turns below keep the fixture above. Arguments name rows to run
 # (none: every row, in order).
@@ -903,193 +1091,5 @@ if (runs("K4j")) {
 }
 JS
 node "${UNIT_DIR}/persona-grant.mjs" || fail K4 "the persona knowledge base grant read directly (see above)"
-
-# R1 is a tripwire for the common way a new reader would be added, not a proof that every reader goes through the
-# sink: isolation rests on knowledgebasesForTurn and its runtime brand (K10). It checks the listed names against the
-# exact list below, one reason a line. Before the real count, it shows that each seeded reader below is seen.
-cat >"${UNIT_DIR}/readers.mjs" <<'JS'
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
-const root = process.env.PROJECT_ROOT;
-const READERS = [
-  "knowledgebasesForTurn",
-  "knowledgebasesDirFromConfig",
-  "documentsKbRoot",
-  "personaKnowledgebasesDir",
-  "readablePersonaKnowledgebasesDir",
-  "personaPrivateKnowledgebasesDir",
-  "discoverKnowledgebaseRecall",
-  "discoverKnowledgebaseRecallDocuments",
-  "createKnowledgebaseRecallProvider",
-  "discoverMindStoneKnowledgebases",
-  "loadMindStoneKnowledgebase",
-  "searchMindStoneKnowledgebase",
-  "readMindStoneKbIndex",
-  "listKbDocuments",
-  "mindStoneKbStatus",
-  "readKbVectors",
-  "locateSharedDocumentsKnowledgebase",
-  "listPrivateKnowledgebaseSources",
-  "loadableKnowledgebaseIds",
-  "unknownKnowledgebaseIds",
-  "privateKnowledgebaseLocation",
-  "knowledgebaseSourcesAt",
-  "loadFolderSourceDocuments",
-  "loadUrlSourceDocument",
-  "ingestMindStoneKnowledgebase",
-  "ingestApprovedPrivateKnowledgebase",
-  "readKbReembedState",
-  "knowledgebaseReembedState",
-  "reembedStaleKnowledgebase",
-  "resetKnowledgebaseReembed"
-];
-// file | function | references | why
-const ALLOWED = `
-packages/mindstone-cli/src/index.ts|knowledgebasesDirFromConfig|4|the host's mindstone kb and persona commands: the install's and persona knowledge bases
-packages/mindstone-cli/src/index.ts|personaKnowledgebasesDir|2|the host's mindstone kb and persona commands: the install's and persona knowledge bases
-packages/mindstone-cli/src/index.ts|readablePersonaKnowledgebasesDir|2|the host's mindstone kb and persona commands: the install's and persona knowledge bases
-packages/mindstone-cli/src/index.ts|discoverMindStoneKnowledgebases|4|the host's mindstone kb and persona commands: the install's and persona knowledge bases
-packages/mindstone-cli/src/index.ts|searchMindStoneKnowledgebase|2|the host's mindstone kb and persona commands: the install's and persona knowledge bases
-packages/mindstone-cli/src/index.ts|mindStoneKbStatus|2|the host's mindstone kb and persona commands: the install's and persona knowledge bases
-packages/mindstone-core/src/channels/approval-actions.ts|personaKnowledgebasesDir|2|an approved persona proposal's private KB (Admin approval)
-packages/mindstone-core/src/chat/run.ts|knowledgebasesForTurn|2|the core chat turn: its knowledge bases from the turn's one decision, and its step id check
-packages/mindstone-core/src/chat/run.ts|personaKnowledgebasesDir|2|the core chat turn: its knowledge bases from the turn's one decision, and its step id check
-packages/mindstone-core/src/chat/run.ts|createKnowledgebaseRecallProvider|2|the core chat turn: its knowledge bases from the turn's one decision, and its step id check
-packages/mindstone-core/src/chat/run.ts|unknownKnowledgebaseIds|2|the core chat turn: its knowledge bases from the turn's one decision, and its step id check
-packages/mindstone-core/src/doctor/doctor.ts|knowledgebasesDirFromConfig|2|doctor on the host: the install's knowledge bases
-packages/mindstone-core/src/doctor/doctor.ts|discoverMindStoneKnowledgebases|2|doctor on the host: the install's knowledge bases
-packages/mindstone-core/src/knowledgebase/documents.ts|listKbDocuments|3|the uploaded documents list (Admin and upload routes)
-packages/mindstone-core/src/knowledgebase/load.ts|knowledgebasesForTurn|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
-packages/mindstone-core/src/knowledgebase/load.ts|knowledgebasesDirFromConfig|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
-packages/mindstone-core/src/knowledgebase/load.ts|discoverKnowledgebaseRecall|2|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
-packages/mindstone-core/src/knowledgebase/load.ts|discoverKnowledgebaseRecallDocuments|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
-packages/mindstone-core/src/knowledgebase/load.ts|discoverMindStoneKnowledgebases|4|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
-packages/mindstone-core/src/knowledgebase/load.ts|loadMindStoneKnowledgebase|11|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
-packages/mindstone-core/src/knowledgebase/load.ts|searchMindStoneKnowledgebase|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
-packages/mindstone-core/src/knowledgebase/load.ts|readMindStoneKbIndex|3|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
-packages/mindstone-core/src/knowledgebase/load.ts|mindStoneKbStatus|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
-packages/mindstone-core/src/knowledgebase/load.ts|readKbVectors|6|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
-packages/mindstone-core/src/knowledgebase/load.ts|loadableKnowledgebaseIds|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
-packages/mindstone-core/src/knowledgebase/load.ts|unknownKnowledgebaseIds|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
-packages/mindstone-core/src/knowledgebase/recall.ts|discoverKnowledgebaseRecall|2|the recall provider, on the turn's knowledge bases
-packages/mindstone-core/src/knowledgebase/recall.ts|createKnowledgebaseRecallProvider|1|the recall provider, on the turn's knowledge bases
-packages/mindstone-core/src/knowledgebase/shared.ts|knowledgebasesDirFromConfig|2|the Documents folder helpers for the upload routes
-packages/mindstone-core/src/knowledgebase/shared.ts|documentsKbRoot|1|the Documents folder helpers for the upload routes
-packages/mindstone-core/src/knowledgebase/shared.ts|locateSharedDocumentsKnowledgebase|1|the Documents folder helpers for the upload routes
-packages/mindstone-core/src/knowledgebase/turn.ts|knowledgebasesForTurn|1|the turn's one decision itself
-packages/mindstone-core/src/knowledgebase/turn.ts|knowledgebasesDirFromConfig|3|the turn's one decision itself
-packages/mindstone-core/src/knowledgebase/turn.ts|documentsKbRoot|2|the turn's one decision itself
-packages/mindstone-core/src/knowledgebase/turn.ts|personaPrivateKnowledgebasesDir|2|the turn's one decision itself: a User agent's granted persona folder, worked out here
-packages/mindstone-core/src/knowledgebase/vectors.ts|readKbVectors|1|the vectors file reader's definition
-packages/mindstone-core/src/persona/components.ts|personaKnowledgebasesDir|2|resolveTurnComponents: where a persona's private KBs are, for the turn's one decision
-packages/mindstone-core/src/persona/components.ts|readablePersonaKnowledgebasesDir|2|resolveTurnComponents: where a persona's private KBs are, for the turn's one decision
-packages/mindstone-core/src/persona/components.ts|personaPrivateKnowledgebasesDir|2|the one folder check for resolveTurnComponents and the turn's one decision
-packages/mindstone-core/src/persona/compose.ts|knowledgebasesDirFromConfig|2|persona editing and the proposal catalog (owner turns, Admin): the install's and persona KB ids
-packages/mindstone-core/src/persona/compose.ts|personaKnowledgebasesDir|3|persona editing and the proposal catalog (owner turns, Admin): the install's and persona KB ids
-packages/mindstone-core/src/persona/compose.ts|readablePersonaKnowledgebasesDir|2|persona editing and the proposal catalog (owner turns, Admin): the install's and persona KB ids
-packages/mindstone-core/src/persona/compose.ts|listPrivateKnowledgebaseSources|2|persona editing and the proposal catalog (owner turns, Admin): the install's and persona KB ids
-packages/mindstone-core/src/persona/compose.ts|loadableKnowledgebaseIds|3|persona editing and the proposal catalog (owner turns, Admin): the install's and persona KB ids
-packages/mindstone-core/src/persona/compose.ts|privateKnowledgebaseLocation|1|persona editing and the proposal catalog (owner turns, Admin): the install's and persona KB ids
-packages/mindstone-core/src/persona/compose.ts|knowledgebaseSourcesAt|2|persona editing and the proposal catalog (owner turns, Admin): the install's and persona KB ids
-packages/mindstone-core/src/status/status.ts|knowledgebasesDirFromConfig|2|status on the host: the install's knowledge bases
-packages/mindstone-core/src/status/status.ts|discoverMindStoneKnowledgebases|2|status on the host: the install's knowledge bases
-packages/mindstone-gateway/src/index.ts|knowledgebasesForTurn|2|the gateway turn's knowledge bases, decided once from its store
-packages/mindstone-gateway/src/index.ts|knowledgebasesDirFromConfig|6|the re-embed queue (background) and the Admin KB routes
-packages/mindstone-gateway/src/index.ts|documentsKbRoot|3|the Admin's Documents upload routes, the default store
-packages/mindstone-gateway/src/index.ts|personaKnowledgebasesDir|2|the turn's step id check: a persona's own folder
-packages/mindstone-gateway/src/index.ts|readablePersonaKnowledgebasesDir|5|the re-embed queue (background) and the Admin persona KB routes
-packages/mindstone-gateway/src/index.ts|createKnowledgebaseRecallProvider|2|the gateway turn's KB recall, on its knowledge bases
-packages/mindstone-gateway/src/index.ts|discoverMindStoneKnowledgebases|2|the Admin KB list
-packages/mindstone-gateway/src/index.ts|listKbDocuments|4|the Admin's Documents routes
-packages/mindstone-gateway/src/index.ts|mindStoneKbStatus|3|the Admin KB routes
-packages/mindstone-gateway/src/index.ts|locateSharedDocumentsKnowledgebase|2|the Admin's Documents upload routes
-packages/mindstone-gateway/src/index.ts|listPrivateKnowledgebaseSources|2|persona KB routes (Admin)
-packages/mindstone-gateway/src/index.ts|unknownKnowledgebaseIds|2|the turn's step id check, on the folder the turn's one decision names
-packages/mindstone-gateway/src/index.ts|privateKnowledgebaseLocation|2|persona KB routes (Admin)
-packages/mindstone-gateway/src/index.ts|knowledgebaseSourcesAt|4|persona KB routes (Admin)
-packages/mindstone-gateway/src/kb-search-tool.ts|discoverKnowledgebaseRecall|2|kb_search, on the turn's knowledge bases; a KB's name from the folder its documents came from
-packages/mindstone-gateway/src/kb-search-tool.ts|loadMindStoneKnowledgebase|2|kb_search, on the turn's knowledge bases; a KB's name from the folder its documents came from
-packages/mindstone-cli/src/index.ts|ingestMindStoneKnowledgebase|2|the host's mindstone kb ingest
-packages/mindstone-cli/src/index.ts|ingestApprovedPrivateKnowledgebase|2|the host's approvals apply: an approved persona proposal's private KB
-packages/mindstone-core/src/knowledgebase/load.ts|loadFolderSourceDocuments|2|the KB library itself: ingest of a folder source
-packages/mindstone-core/src/knowledgebase/load.ts|loadUrlSourceDocument|2|the KB library itself: ingest of a URL source
-packages/mindstone-core/src/knowledgebase/load.ts|ingestMindStoneKnowledgebase|2|the KB library itself: ingest
-packages/mindstone-core/src/knowledgebase/load.ts|ingestApprovedPrivateKnowledgebase|1|the KB library itself: definition
-packages/mindstone-core/src/knowledgebase/load.ts|readKbReembedState|3|the KB library itself: status and re-embed
-packages/mindstone-core/src/knowledgebase/load.ts|knowledgebaseReembedState|1|the KB library itself: definition
-packages/mindstone-core/src/knowledgebase/load.ts|reembedStaleKnowledgebase|1|the KB library itself: definition
-packages/mindstone-core/src/knowledgebase/load.ts|resetKnowledgebaseReembed|1|the KB library itself: definition
-packages/mindstone-core/src/knowledgebase/sources.ts|loadFolderSourceDocuments|1|the source readers' definitions
-packages/mindstone-core/src/knowledgebase/sources.ts|loadUrlSourceDocument|1|the source readers' definitions
-packages/mindstone-core/src/knowledgebase/vectors.ts|readKbReembedState|1|the re-embed state reader's definition
-packages/mindstone-gateway/src/index.ts|ingestMindStoneKnowledgebase|3|the Admin persona KB ingest route and the Documents upload index
-packages/mindstone-gateway/src/index.ts|ingestApprovedPrivateKnowledgebase|2|an approved persona proposal's private KB (Admin approval)
-packages/mindstone-gateway/src/index.ts|knowledgebaseReembedState|2|the Admin KB lists
-packages/mindstone-gateway/src/index.ts|reembedStaleKnowledgebase|2|the re-embed queue (background)
-packages/mindstone-gateway/src/index.ts|resetKnowledgebaseReembed|3|the Admin KB reset routes (install and persona KBs)
-`.trim().split("\n").map((line) => line.split("|"));
-const want = new Map(ALLOWED.map(([file, name, count]) => [`${file} ${name}`, Number(count)]));
-const sources = new Map();
-const walk = (dir) => {
-  for (const name of readdirSync(dir).sort()) {
-    const path = join(dir, name);
-    if (statSync(path).isDirectory()) walk(path);
-    else if (/\.(ts|mts|cts|tsx|js|mjs|cjs)$/.test(name) && !/\.d\.[mc]?ts$/.test(name)) sources.set(relative(root, path), readFileSync(path, "utf8"));
-  }
-};
-for (const pkg of readdirSync(join(root, "packages")).sort()) {
-  const src = join(root, "packages", pkg, "src");
-  try { if (statSync(src).isDirectory()) walk(src); } catch { /* a package without sources */ }
-}
-if (sources.size < 100) { console.error(`FAIL R1: control: only ${sources.size} source files found under packages/*/src`); process.exit(1); }
-const PATTERNS = READERS.map((name) => [name, new RegExp(`(?<![\\w$])${name}(?![\\w$])`, "g")]);
-// Every reference: the name not part of a longer name, on a line that doesn't start as a comment.
-const count = (files) => {
-  const got = new Map();
-  for (const [file, text] of files) {
-    const code = text.split("\n").filter((line) => !/^\s*(\/\/|\/\*|\*)/.test(line)).join("\n");
-    for (const [name, pattern] of PATTERNS) {
-      const references = code.match(pattern)?.length ?? 0;
-      if (references > 0) got.set(`${file} ${name}`, references);
-    }
-  }
-  return got;
-};
-const outside = (got) => {
-  const wrong = [];
-  for (const [key, references] of got) if (want.get(key) !== references) wrong.push(`${key}: ${references} reference(s), the list allows ${want.get(key) ?? 0}`);
-  for (const [key, references] of want) if (!got.has(key)) wrong.push(`${key}: no reference, the list has ${references} (remove the line)`);
-  return wrong;
-};
-// Each seeded reader must be seen, in a new file or one more in a listed file.
-const CORE = `from "@mindstone-agent/core";`;
-const GW = "packages/mindstone-gateway/src";
-const SEEDS = [
-  ["a direct call", `${GW}/seed.ts`, `import { discoverMindStoneKnowledgebases } ${CORE}\nexport const ids = (dir: string) => discoverMindStoneKnowledgebases(dir);\n`],
-  ["a call in a nested folder", `${GW}/a/b/seed.ts`, `import { discoverMindStoneKnowledgebases } ${CORE}\nexport const ids = (dir: string) => discoverMindStoneKnowledgebases(dir);\n`],
-  ["an import alias", `${GW}/seed.ts`, `import { knowledgebasesDirFromConfig as kbDir } ${CORE}\nexport const dir = () => kbDir(undefined);\n`],
-  ["a namespace import", `${GW}/seed.ts`, `import * as core ${CORE}\nexport const ids = (dir: string) => core.discoverMindStoneKnowledgebases(dir);\n`],
-  ["a name in brackets", `${GW}/seed.ts`, `import * as core ${CORE}\nexport const ids = (dir: string) => core["discoverMindStoneKnowledgebases"](dir);\n`],
-  ["a call through .call", `${GW}/seed.ts`, `import { discoverMindStoneKnowledgebases } ${CORE}\nexport const ids = (dir: string) => discoverMindStoneKnowledgebases.call(null, dir);\n`],
-  ["a function held in a const", `${GW}/seed.ts`, `import * as core ${CORE}\nconst read = core.discoverMindStoneKnowledgebases;\nexport const ids = (dir: string) => read(dir);\n`],
-  ["a space before the parenthesis", `${GW}/seed.ts`, `import * as core ${CORE}\nexport const ids = (dir: string) => core.discoverMindStoneKnowledgebases (dir);\n`],
-  ["a line break before the parenthesis", `${GW}/seed.ts`, `import * as core ${CORE}\nexport const ids = (dir: string) => core.discoverMindStoneKnowledgebases\n  (dir);\n`],
-  ["a dynamic import", `${GW}/seed.ts`, `export const ids = async (dir: string) => (await import("@mindstone-agent/core")).discoverMindStoneKnowledgebases(dir);\n`],
-  ["a JavaScript file", `${GW}/seed.js`, `import { discoverMindStoneKnowledgebases } ${CORE}\nexport const ids = (dir) => discoverMindStoneKnowledgebases(dir);\n`],
-  ["an optional call", `${GW}/seed.ts`, `import * as core ${CORE}\nexport const kb = (dir: string) => core.loadMindStoneKnowledgebase?.(dir, "documents");\n`],
-  ["the KB index reader", `${GW}/seed.ts`, `import { readMindStoneKbIndex } ${CORE}\nexport const index = readMindStoneKbIndex;\n`],
-  ["the uploaded documents list", `${GW}/seed.ts`, `import { listKbDocuments } ${CORE}\nexport const list = listKbDocuments;\n`],
-  ["one more decision in kb_search", `${GW}/kb-search-tool.ts`, `\nexport const again = knowledgebasesForTurn;\n`],
-];
-for (const [label, file, text] of SEEDS) {
-  const files = new Map(sources);
-  files.set(file, (files.get(file) ?? "") + text);
-  if (!outside(count(files)).some((line) => line.startsWith(`${file} `))) { console.error(`FAIL R1: control: a seeded reader (${label}, in ${file}) is not seen`); process.exit(1); }
-}
-const wrong = outside(count(sources));
-if (wrong.length) { console.error(`FAIL R1: a KB reader outside the allowlist: ${wrong.join("; ")}`); process.exit(1); }
-console.log(`R1 ok (${want.size} listed references in ${sources.size} source files; ${SEEDS.length} seeded readers seen)`);
-JS
-node "${UNIT_DIR}/readers.mjs" || fail R1 "the KB reader allowlist (see above)"
 
 echo "User agent knowledge bases smoke test passed."
