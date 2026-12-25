@@ -32,7 +32,8 @@
 #        GET /admin/config never shows it; the doctor fails on each, naming its place.
 #     9. With the advanced-settings permission on, a signed Admin's config write adding a public key, or removing the
 #        keys: refused, nothing changed.
-#     11. No key, signature or signed message in the gateway log or /admin/logs; refusals logged with a user-id hash.
+#     11. No key, signature or signed message in the gateway log or /admin/logs; refusals logged with a user-id hash,
+#        the identity check's 413 for a signed body over 12 MiB included, with no body, signature or user id on its line.
 #     12. Admin surfaces must not serve Users' chats: the bare token can't list, read, inject into, send to, abort or
 #        continue (owner metadata.sessionKey) a User's Console session, or a case variant of its key, over HTTP, RPC
 #        over HTTP, RPC over WebSocket and the REST runs route; the session's transcript is unchanged; a signed Admin's
@@ -573,13 +574,21 @@ check("WS control: the bare token upgrades", (await upgrade({})) === "open");
 const conversationAlone = await raw("POST", "/v1/chat/completions", { "x-mindstone-conversation-id": "c-alone" }, JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: "x" }] }));
 check("2 a conversation id alone, unsigned: 401", conversationAlone.status === 401 && conversationAlone.body.code === "identity_signature_required", conversationAlone);
 
-// 11. Logs.
+// 11. Logs. First a signed request whose body is over the 12 MiB the identity check reads (#770): its 413 is logged
+// like every other refusal, and its line carries no body, signature or claimed user id (the rows below).
+const overLimitMarker = "over-limit-body-770-marker";
+const overLimitBody = overLimitMarker.padEnd(12 * 1024 * 1024 + 1, " ");
+const overLimitPath = "/admin/knowledgebases/documents/sources";
+const overLimitSig = signIdentity({ privateKey: KEY, scope: "request", method: "POST", target: overLimitPath, body: overLimitBody, headers: ADMIN });
+const overLimit = await raw("POST", overLimitPath, { ...ADMIN, [SIGNATURE_HEADER]: overLimitSig, ...ADMIN_CREDENTIAL }, overLimitBody);
 const logs = await call("GET", "/admin/logs?lines=500", { identity: ADMIN });
 const logText = gatewayLog() + JSON.stringify(logs.body.lines ?? []);
 const seed = process.env.SMOKE_PRIVATE_KEY.slice("ed25519-priv:".length);
 check("11 the gateway log records refusals", /\[identity\] refused identity_signature_required: POST \/v1\/chat\/completions kid=- user=[0-9a-f]{8}/.test(gatewayLog()), gatewayLog().split("\n").filter((l) => l.includes("[identity]")).slice(0, 5));
+check("11 the gateway log records the identity check's 413", new RegExp(`\\[identity\\] refused request_too_large: POST ${overLimitPath} kid=${process.env.SMOKE_KID} user=[0-9a-f]{8}`).test(gatewayLog()), { status: overLimit.status, code: overLimit.body.code, lines: gatewayLog().split("\n").filter((l) => l.includes("[identity]")).slice(-5) });
 check("11 no private key in the logs", !logText.includes(seed), "the seed appears");
-check("11 no signature in the logs", !logText.includes(sig6.slice(sig6.indexOf("sig=") + 4)) && !/sig=[A-Za-z0-9_-]{20}/.test(logText), "a signature appears");
+check("11 no signature in the logs", !logText.includes(sig6.slice(sig6.indexOf("sig=") + 4)) && !logText.includes(overLimitSig.slice(overLimitSig.indexOf("sig=") + 4)) && !/sig=[A-Za-z0-9_-]{20}/.test(logText), "a signature appears");
+check("11 no over-limit body in the logs", !logText.includes(overLimitMarker), "the body appears");
 check("11 no signed message in the logs", !logText.includes("mindstone-identity-v1"), "a message appears");
 check("11 no claimed user id in the refusal lines", !gatewayLog().split("\n").filter((l) => l.includes("[identity]")).some((l) => l.includes("6650f1c2a9b3e4d5f6a7b8")), "a user id appears");
 finish();
