@@ -12620,16 +12620,34 @@ export const TEAMS_LINK_BROKEN_TEXT = "Teams linking isn't working on this insta
 export const TEAMS_AGENT_UNAVAILABLE_TEXT =
   "The agent you chose for Teams isn't available. Choose one in MindStone Console (Settings, Account, Microsoft Teams), then send your message again.";
 /**
+ * The only lines sent without review while a connector's replies wait for approval (#491): the gateway's own fixed
+ * constants, by id. Never a model's words, never user data, nothing put into them. Each send is audited by id and
+ * conversation, never by text. Today there is one: the link confirmation that tells a person their Teams messages
+ * go to the shared agent while replies are reviewed.
+ */
+const UNREVIEWED_NOTICES: Readonly<Record<string, string>> = Object.freeze({
+  teams_linked_reviewed: TEAMS_LINKED_REVIEWED_TEXT,
+});
+export type UnreviewedNoticeId = "teams_linked_reviewed";
+
+/** Whether a line may go out without review: it is exactly the allowlisted constant with that id. */
+export function unreviewedNoticeAllowed(id: string | undefined, text: string): boolean {
+  return typeof id === "string" && Object.hasOwn(UNREVIEWED_NOTICES, id) && UNREVIEWED_NOTICES[id] === text;
+}
+
+/**
  * The gateway's own line in a conversation: no turn ran and nothing is stored. A connector whose replies wait for
  * approval sends nothing (a draft would be written to the approval queue); the Console shows a link's state itself.
- * `evenWhenHeld`: the one exception, the link confirmation, a fixed line with no model's words in it, so a person
- * is told at once that their messages go to the shared agent while replies are reviewed (#491).
+ * The one exception is `unreviewed`: an allowlisted constant (UNREVIEWED_NOTICES), sent as it is and audited.
  */
-async function sendConnectorNotice(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined; replyText: string; evenWhenHeld?: boolean }): Promise<void> {
+async function sendConnectorNotice(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined; replyText: string; unreviewed?: UnreviewedNoticeId }): Promise<void> {
   const { connectorId, ctx, message, running, channelConfig, replyText } = params;
-  if (!params.evenWhenHeld && connectorSendPolicy(connectorId, channelConfig) === "approval_required") {
-    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a notice was not sent: replies wait for approval\n`);
-    return;
+  if (connectorSendPolicy(connectorId, channelConfig) === "approval_required") {
+    if (!unreviewedNoticeAllowed(params.unreviewed, replyText)) {
+      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a notice was not sent: replies wait for approval\n`);
+      return;
+    }
+    appendAdminAudit(runtimePathsFromEnv().dataDir, { action: "connector_notice_unreviewed", connector: connectorId, notice: params.unreviewed, conversation: message.chatId ?? null });
   }
   const connector = getConnector(connectorId);
   const outbound = {
@@ -12682,7 +12700,7 @@ async function teamsUserTurn(params: {
           appendAdminAudit(dataDir, { action: "teams_linked", userId: confirmed.userId, role: confirmed.role, source: "code", relinked: confirmed.relinked, sender: message.senderId, ...(confirmed.replacedSenders.length ? { replacedSenders: confirmed.replacedSenders } : {}) });
           // While replies are reviewed, linked people are answered by the shared agent: they're told so, at once.
           const reviewed = connectorSendPolicy(connectorId, channelConfig) === "approval_required";
-          await sendConnectorNotice({ connectorId, ctx, message, running, channelConfig, replyText: reviewed ? TEAMS_LINKED_REVIEWED_TEXT : TEAMS_LINKED_TEXT, evenWhenHeld: reviewed });
+          await sendConnectorNotice({ connectorId, ctx, message, running, channelConfig, replyText: reviewed ? TEAMS_LINKED_REVIEWED_TEXT : TEAMS_LINKED_TEXT, ...(reviewed ? { unreviewed: "teams_linked_reviewed" as const } : {}) });
         } else {
           appendAdminAudit(dataDir, { action: "teams_link_refused", reason: confirmed.reason, sender: message.senderId });
           await notice(confirmed.reason === "rate_limited" ? TEAMS_LINK_RATE_LIMITED_TEXT : TEAMS_LINK_INVALID_TEXT);

@@ -609,9 +609,11 @@ are held in the install's approval queue, which the Admin reads. A person's own 
 there, so on such an install a linked person's 1:1 messages are answered by the connector's agent (the
 shared agent), as before linking. People are told: their Console card says "Your Admin reviews Teams
 replies before they're sent, so your Teams messages go to the shared agent, not your own", and so does the
-bot's link confirmation. That confirmation is the one line sent without waiting for approval: it is the
-gateway's fixed text, with no model's words in it. The Console's status panel says the same next to the
-Teams send policy.
+bot's link confirmation. MindStone's own fixed notices, such as link confirmations, are sent without
+review. Nothing an agent writes is. The gateway keeps an exact list of the notices that may skip review
+(today, only that confirmation), sends nothing else that way, and audits each one it sends
+(`connector_notice_unreviewed`, with the notice's id and the conversation, never its text). The Console's
+Teams settings and status panel say the same next to the send policy.
 
 **Unlinking and revoking:** a person can unlink in **Settings, Account, Microsoft Teams**. On the
 **Users** page an Admin sees which accounts are linked, and since when, and can revoke one there. The

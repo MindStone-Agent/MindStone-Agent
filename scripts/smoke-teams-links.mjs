@@ -445,8 +445,22 @@ if (PHASE === "links") {
   // never written to the install's approval queue, which the Admin reads. The person is told: the Console card says
   // so, and so does the bot's confirmation, which is sent at once (a fixed line, no model's words).
   same("TL12", (await linkOf("user-x")).repliesReviewed, true, "the link state says replies are reviewed");
+  // Only the allowlisted constant, by its id, may skip review: no other text, and no other id.
+  same("TL12", [
+    T.unreviewedNoticeAllowed("teams_linked_reviewed", T.TEAMS_LINKED_REVIEWED_TEXT),
+    T.unreviewedNoticeAllowed("teams_linked_reviewed", T.TEAMS_LINKED_TEXT),
+    T.unreviewedNoticeAllowed("teams_linked_reviewed", `${T.TEAMS_LINKED_REVIEWED_TEXT} `),
+    T.unreviewedNoticeAllowed(undefined, T.TEAMS_LINKED_REVIEWED_TEXT),
+    T.unreviewedNoticeAllowed("constructor", T.TEAMS_LINKED_REVIEWED_TEXT),
+  ], [true, false, false, false, false], "what may skip review");
+  // Every other notice waits: a wrong code gets no reply while replies are reviewed.
+  same("TL12", await dm("TL12", AAD.Y, "AAAA-BBBB-CCCC-DDDD", { reply: false }), [], "a held notice (a wrong code)");
   const cy = await code("TL12", "user-y");
   same("TL12", await dm("TL12", AAD.Y, cy), [T.TEAMS_LINKED_REVIEWED_TEXT], "the confirmation while replies are reviewed");
+  // Audited by its id and the conversation, never by its text.
+  const sent = audits().filter((line) => line.includes('"connector_notice_unreviewed"'));
+  same("TL12", sent.length, 1, "audit lines for unreviewed notices");
+  same("TL12", [sent[0].includes('"notice":"teams_linked_reviewed"'), sent[0].includes(`"conversation":"${dmOf(AAD.Y)}"`), sent[0].includes("reviews Teams replies")], [true, true, false], "the audit line");
   await dm("TL12", AAD.X, "TL12-MARK hello", { reply: false });
   await sleep(3_000);
   same("TL12", storedIn("TL12-MARK"), { ...nowhere, install: true }, "where the held turn was stored");

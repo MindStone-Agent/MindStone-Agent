@@ -77,9 +77,12 @@ the role isn't refreshed from the Console|packages/mindstone-gateway/src/user-ap
 a gone agent shows as available|packages/mindstone-gateway/src/user-api.ts|          agentAvailable: !link?.agentId {PIPE}{PIPE} owned.some((agent) => agent.id === link.agentId),|          agentAvailable: true,
 the unlink refused with Users' agents off|packages/mindstone-gateway/src/user-api.ts|  const unlinkWhileOff = url.pathname === "/user/teams/link" && req.method === "DELETE";|  const unlinkWhileOff = url.pathname === "/never";
 an agent with no model to run on is asked anyway|packages/mindstone-gateway/src/index.ts|  const modelRefusal = await userAgentModelRequestRefusal(config, store.record, agentId, undefined);|  const modelRefusal = (await userAgentModelRequestRefusal(config, store.record, agentId, undefined)) && undefined;
-the reviewed confirmation is held, not sent|packages/mindstone-gateway/src/index.ts|replyText: reviewed ? TEAMS_LINKED_REVIEWED_TEXT : TEAMS_LINKED_TEXT, evenWhenHeld: reviewed });|replyText: reviewed ? TEAMS_LINKED_REVIEWED_TEXT : TEAMS_LINKED_TEXT, evenWhenHeld: false });
+the reviewed confirmation is held, not sent|packages/mindstone-gateway/src/index.ts|, ...(reviewed ? { unreviewed: "teams_linked_reviewed" as const } : {}) });|, ...(reviewed ? {} : {}) });
 the confirmation doesn't say replies are reviewed|packages/mindstone-gateway/src/index.ts|replyText: reviewed ? TEAMS_LINKED_REVIEWED_TEXT : TEAMS_LINKED_TEXT,|replyText: TEAMS_LINKED_TEXT,
 the link state doesn't say replies are reviewed|packages/mindstone-gateway/src/user-api.ts|          repliesReviewed: deps.teamsRepliesReviewed(config),|          repliesReviewed: false,
+any text can skip review under its id|packages/mindstone-gateway/src/index.ts|  return typeof id === "string" && Object.hasOwn(UNREVIEWED_NOTICES, id) && UNREVIEWED_NOTICES[id] === text;|  return typeof id === "string" && Object.hasOwn(UNREVIEWED_NOTICES, id);
+every held notice skips review|packages/mindstone-gateway/src/index.ts|    if (!unreviewedNoticeAllowed(params.unreviewed, replyText)) {|    if (params.unreviewed === "never") {
+an unreviewed send isn't audited|packages/mindstone-gateway/src/index.ts|    appendAdminAudit(runtimePathsFromEnv().dataDir, { action: "connector_notice_unreviewed",|    void ({ action: "connector_notice_unreviewed",
 EOT
 
 killed=0
