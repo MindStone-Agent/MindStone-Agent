@@ -520,7 +520,9 @@ writeFileSync(join(installKbs, "notes", "kb.json"), JSON.stringify({ name: "Note
 writeFileSync(join(installKbs, "notes", "sources", "n.md"), "# Notes\n\nThe Kestrelquill plan is INSTALL-KB-MARK.\n");
 if (!(await core.ingestMindStoneKnowledgebase(installKbs, "notes", {})).ok) F("U8", "control: the install KB did not ingest");
 const kbs = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/src/kb-search-tool.ts");
-const [kbTool] = kbs.kbSearchToolsForTurn({ config: { routing: { mode: "pi-session" }, knowledgebases: { dir: installKbs } }, audience: "agent_owner", components: {}, embedder: () => undefined, paths: userPaths });
+const kbConfig = { routing: { mode: "pi-session" }, knowledgebases: { dir: installKbs } };
+const kbTurn = core.knowledgebasesForTurn({ config: kbConfig, paths: userPaths, audience: "agent_owner", components: {}, grants: { documents: true, available: [], personaKnowledgebases: [] } });
+const [kbTool] = kbs.kbSearchToolsForTurn({ config: kbConfig, audience: "agent_owner", knowledgebases: kbTurn, embedder: () => undefined, paths: userPaths });
 if (!kbTool) F("U8", "control: kb_search not offered");
 const found = JSON.stringify(await kbTool.execute("u8", { query: "Kestrelquill plan" }));
 if (found.includes("INSTALL-KB-MARK")) F("U8", "a User agent searched the install knowledge bases");

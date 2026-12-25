@@ -4,7 +4,6 @@ import type { MindStoneConfig } from "../config/types.js";
 import { memoryEmbeddingSpec, type MemoryEmbeddingProvider } from "../memory/embedding.js";
 import type { MemoryDocument } from "../memory/types.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
-import { agentDataDir, isUserAgentStore } from "../paths/agent.js";
 import type {
   MindStoneKbIndex,
   MindStoneKbIndexEntry,
@@ -17,6 +16,7 @@ import type {
   MindStoneKnowledgebaseCatalog,
   MindStoneKnowledgebaseSummary,
 } from "./types.js";
+import type { TurnKnowledgebases } from "./turn.js";
 import { KB_CHUNK_LIMITS, splitDocumentIntoParts, type KbDocumentPart } from "./chunks.js";
 import { uploadedDocumentHeader } from "./documents.js";
 import { questionWords, wordMatchScore } from "./words.js";
@@ -843,6 +843,11 @@ function withReembedState(
   return { ...status, reason, reembed };
 }
 
+/** An index entry of a folder or URL source a kb.json names, not of a file in the KB's own `sources` folder. */
+function externalSourceEntry(entry: MindStoneKbIndexEntry): boolean {
+  return entry.origin !== undefined || /^(folder|url):/.test(entry.sourcePath);
+}
+
 /**
  * Whether an index entry's document is gone (#279): a part of an uploaded
  * document whose stored file is no longer under `sources/`. A removed
@@ -970,22 +975,14 @@ export type KnowledgebaseRecall = {
    * "10" of "(part 3 of 10)" is not a word of the part.
    */
   partWordText?: Map<string, string>;
+  /** The knowledge bases folder a recall document was read from, by its id: the folder its KB's name is read from. */
+  kbDirOf?: (documentId: string) => string | undefined;
 };
 
 type VectorLoader = (into: Map<string, KnowledgebaseDocumentVectors>) => void;
 
+/** How a turn's KB recall is read: the install's embedder (provider id and model); vectors made with another are left out. */
 export type KnowledgebaseRecallOptions = {
-  config?: MindStoneConfig;
-  paths?: MindStoneRuntimePaths;
-  only?: string[];
-  /**
-   * A workflow step's KB ids. They narrow each kind on its own: global
-   * collections only if the step names one of them, private KBs only if it
-   * names one of those. Naming only private KBs leaves global recall as it was.
-   */
-  step?: string[];
-  private?: { personaId: string; dir: string };
-  /** The install's embedder (provider id and model): vectors made with another are left out. */
   embedder?: { id: string; model: string };
 };
 
@@ -993,27 +990,19 @@ export type KnowledgebaseRecallOptions = {
  * KB participation in Auto Recall: one summary+pointer MemoryDocument per indexed source
  * (kind "kb"). Summaries and citations only — full content stays behind `mindstone kb search`.
  *
- * #125: `only` limits the global collections to the active persona's list
- * (absent: all of them), and `private` adds that persona's own KBs. Their ids
- * are `pkb:<personaId>:<kbId>:<source>`, never `kb:`, so a private KB can't be
- * mistaken for a global one with the same id.
+ * What is read is the turn's `TurnKnowledgebases` (knowledgebasesForTurn, turn.ts), and nothing else: its folders in
+ * order, each with its own list, narrowing and rules. #125: a persona's private KBs have ids
+ * `pkb:<personaId>:<kbId>:<source>`, never `kb:`, so a private KB can't be mistaken for a global one with the same id.
  */
-export function discoverKnowledgebaseRecallDocuments(options: KnowledgebaseRecallOptions = {}): MemoryDocument[] {
-  return discoverKnowledgebaseRecall(options).documents;
-}
-
-/** The one knowledge base a User agent's turn reads (#530): its own Documents KB (SHARED_DOCUMENTS_KB in shared.ts). */
-export const USER_AGENT_DOCUMENTS_KB_ID = "documents";
-
-/** The folder a User agent's own knowledge bases are in: `<dataDir>/agents/<id>/knowledgebases` (documentsKbRoot). */
-export function userAgentKnowledgebasesDir(paths: MindStoneRuntimePaths): string {
-  return join(agentDataDir(paths), "knowledgebases");
+export function discoverKnowledgebaseRecallDocuments(sources: TurnKnowledgebases, options: KnowledgebaseRecallOptions = {}): MemoryDocument[] {
+  return discoverKnowledgebaseRecall(sources, options).documents;
 }
 
 /** The recall documents, plus each one's entry vectors where the KB has usable ones (#125 §5). */
-export function discoverKnowledgebaseRecall(options: KnowledgebaseRecallOptions = {}): KnowledgebaseRecall {
+export function discoverKnowledgebaseRecall(sources: TurnKnowledgebases, options: KnowledgebaseRecallOptions = {}): KnowledgebaseRecall {
   const loaders: VectorLoader[] = [];
   let vectors: Map<string, KnowledgebaseDocumentVectors> | undefined;
+  const dirs = new Map<string, string>();
   const recall: KnowledgebaseRecall = {
     documents: [],
     vectors: () => {
@@ -1023,52 +1012,33 @@ export function discoverKnowledgebaseRecall(options: KnowledgebaseRecallOptions 
       }
       return vectors;
     },
+    kbDirOf: (documentId) => dirs.get(documentId),
   };
-  if (options.config?.knowledgebases?.recall?.enabled === false) return recall;
-  // A User agent's turn (#391, #530): only that agent's own Documents knowledge base, never the install's knowledge
-  // bases (the install's Documents KB included) or a persona's private ones. Links in it are left out.
-  if (isUserAgentStore(options.paths)) {
-    knowledgebaseRecallDocuments(recall, loaders, userAgentKnowledgebasesDir(options.paths!), {
-      only: [USER_AGENT_DOCUMENTS_KB_ID],
+  for (const folder of sources.folders) {
+    knowledgebaseRecallDocuments(recall, loaders, dirs, folder.dir, {
+      only: folder.only,
+      step: folder.step,
       embedder: options.embedder,
-      noLinks: true,
-      idPrefix: "kb:",
-      label: "Knowledgebase",
-      titleTag: "KB",
-      searchCommand: "kb_search",
-    });
-    return recall;
-  }
-  knowledgebaseRecallDocuments(recall, loaders, knowledgebasesDirFromConfig(options.config, options.paths), {
-    only: options.only,
-    step: options.step,
-    embedder: options.embedder,
-    idPrefix: "kb:",
-    label: "Knowledgebase",
-    titleTag: "KB",
-    searchCommand: "mindstone kb search",
-  });
-  if (options.private) {
-    knowledgebaseRecallDocuments(recall, loaders, options.private.dir, {
-      step: options.step,
-      embedder: options.embedder,
-      noLinks: true,
-      idPrefix: `pkb:${options.private.personaId}:`,
-      label: `Persona ${options.private.personaId} private knowledgebase`,
-      titleTag: `Persona KB`,
-      searchCommand: `mindstone kb search --persona ${options.private.personaId}`,
-      personaId: options.private.personaId,
+      noLinks: folder.noLinks,
+      ownFilesOnly: folder.ownFilesOnly,
+      idPrefix: folder.idPrefix,
+      label: folder.label,
+      titleTag: folder.titleTag,
+      searchCommand: folder.searchCommand,
+      personaId: folder.personaId,
     });
   }
   return recall;
 }
 
-function knowledgebaseRecallDocuments(recall: KnowledgebaseRecall, loaders: VectorLoader[], kbDir: string, options: {
-  only?: string[];
-  step?: string[];
+function knowledgebaseRecallDocuments(recall: KnowledgebaseRecall, loaders: VectorLoader[], dirs: Map<string, string>, kbDir: string, options: {
+  only?: readonly string[];
+  step?: readonly string[];
   embedder?: { id: string; model: string };
   /** Private KBs: a KB whose kb.json, index.json or vectors.json is a link is left out. */
   noLinks?: boolean;
+  /** Only the KB's own files: entries of folder and URL sources are left out. */
+  ownFilesOnly?: boolean;
   idPrefix: string;
   label: string;
   titleTag: string;
@@ -1094,6 +1064,7 @@ function knowledgebaseRecallDocuments(recall: KnowledgebaseRecall, loaders: Vect
     for (const entry of index.entries) {
       // A removed document's parts are in the index until it is made again: never recalled meanwhile.
       if (uploadedDocumentGone(loaded.kb.sourcesDir, entry, gone)) continue;
+      if (options.ownFilesOnly && externalSourceEntry(entry)) continue;
       const list = bySource.get(entry.sourcePath) ?? [];
       list.push(entry);
       bySource.set(entry.sourcePath, list);
@@ -1118,6 +1089,7 @@ function knowledgebaseRecallDocuments(recall: KnowledgebaseRecall, loaders: Vect
         for (const entry of entries) {
           const line = `- ${entry.citation}: ${entry.text}`;
           const id = `${kbSource}#part-${String(entry.part).padStart(5, "0")}`;
+          dirs.set(id, kbDir);
           recall.documents.push({
             id,
             kind: "kb",
@@ -1142,6 +1114,7 @@ function knowledgebaseRecallDocuments(recall: KnowledgebaseRecall, loaders: Vect
       const lines = entries.map((entry) => `- ${entry.citation}: ${entry.summary}`);
       const footer = [`Full content: ${options.searchCommand} ${summary.id} "<query>"`];
       const id = `${options.idPrefix}${summary.id}:${sourcePath}`;
+      dirs.set(id, kbDir);
       recall.documents.push({
         id,
         kind: "kb",

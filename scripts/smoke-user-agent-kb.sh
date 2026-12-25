@@ -8,7 +8,9 @@ set -euo pipefail
 # (HERON-INSTALL-DOCS), an install KB that isn't Documents (handbook, HERON-INSTALL-SHARED), User one's agent's own
 # Documents (HERON-OWN-A1) and another KB in its folder (HERON-A1-EXTRA), User one's second agent's own Documents
 # (HERON-OWN-A2, also K7's), User two's agent's own Documents (HERON-OWN-B1), User one's third agent with no knowledge
-# base at all, and the active persona's private KB (HERON-PERSONA-PRIV).
+# base at all, User one's fourth agent (K9's), whose Documents also names a folder source (HERON-A4-FOLDER) and a URL
+# source (HERON-A4-URL) beside its uploaded document (HERON-OWN-A4), and the active persona's private KB
+# (HERON-PERSONA-PRIV).
 # Layout: every Documents KB is made as the upload route makes it (stageSharedDocumentsKnowledgebase, storeKbDocument,
 # then an ingest with links refused), so its index holds uploaded parts. The install's Documents kb.json then gets a
 # name of its own (as a host edit could give it): every Documents KB is otherwise named "Documents", and kb_search's
@@ -33,6 +35,19 @@ set -euo pipefail
 #   K7 a link in the agent's own Documents KB is never followed: with its index.json a link to an install KB's index,
 #      recall doesn't read it, and kb_search reads nothing of the install's in its place (control: the real file is
 #      found first)
+# The turn's knowledge bases are decided in one place, knowledgebasesForTurn (knowledgebase/turn.ts). Checked on it
+# directly (no gateway), with the turn's own inputs:
+#   K3 with an empty knowledge base grant (all of production today), a User store reads no install knowledge base
+#      beyond its own Documents
+#   K4 with an empty persona knowledge base grant, no persona's private KB reaches a User store, even with one in the
+#      turn's components (control: the default store's owner turn reads it)
+#   K5 a knowledge base grant reaches only the install KB it names, never the install's Documents, even when named
+#   K8 a User store with any audience but its owner's (agent_owner) reads no knowledge base at all
+# And in real turns again:
+#   K9 a User agent's Documents reads only its own files (what uploads write): folder and URL sources its kb.json names
+#      are left out of recall and kb_search (control: its index holds their entries)
+#   S1 no KB reader outside the allowlist: every call of a KB reading function in packages/*/src is counted per file and
+#      must match the list below exactly, so a new reader, or one more call in a listed file, fails here
 # Binds gateway port base+135 (serialize per smoke protocol); starts the model stub on a free port.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -138,15 +153,17 @@ json.dump({"version": 2, "agents": [
   rec("ua-a1", "console:user-one", "Atlas"),
   rec("ua-a2", "console:user-one", "Beacon"),
   rec("ua-a3", "console:user-one", "Cinder"),
+  rec("ua-a4", "console:user-one", "Ember"),
   rec("ua-b1", "console:user-two", "Delta"),
 ]}, open(d + "/agents/index.json", "w"))
-for i in ["ua-a1", "ua-a2", "ua-a3", "ua-b1"]:
+for i in ["ua-a1", "ua-a2", "ua-a3", "ua-a4", "ua-b1"]:
     os.makedirs(d + "/agents/" + i, exist_ok=True)
 PY
 
 # The knowledge bases, each made and ingested where it lives.
 node --input-type=module -e '
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { ingestMindStoneKnowledgebase, stageSharedDocumentsKnowledgebase, storeKbDocument } from "./packages/mindstone-core/dist/index.js";
 const D = process.env.DATA;
@@ -160,6 +177,7 @@ const documents = [
   [join(D, "knowledgebases"), "HERON-INSTALL-DOCS"],
   [join(D, "agents", "ua-a1", "knowledgebases"), "HERON-OWN-A1"],
   [join(D, "agents", "ua-a2", "knowledgebases"), "HERON-OWN-A2"],
+  [join(D, "agents", "ua-a4", "knowledgebases"), "HERON-OWN-A4"],
   [join(D, "agents", "ua-b1", "knowledgebases"), "HERON-OWN-B1"],
 ];
 for (const [root, mark] of documents) {
@@ -168,6 +186,24 @@ for (const [root, mark] of documents) {
   staged.commit();
   await ingest(root, "documents");
 }
+// K9: the Documents kb.json of Ember (ua-a4) also names a folder on the host and a URL, as a host edit could, and is ingested
+// again outside the upload route (as a command-line ingest by an Admin would, links allowed): its index then holds their
+// text beside its uploaded document. The URL is served here, on this machine, for this ingest only.
+const emberRoot = join(D, "agents", "ua-a4", "knowledgebases");
+const hostNotes = join(D, "host-notes");
+mkdirSync(hostNotes, { recursive: true });
+writeFileSync(join(hostNotes, "heron-a4-folder.md"), `# The heron plan\n\n${text("HERON-A4-FOLDER")}`);
+const page = createServer((_req, res) => { res.writeHead(200, { "content-type": "text/markdown" }); res.end(`# The heron plan\n\n${text("HERON-A4-URL")}`); });
+await new Promise((ready) => page.listen(0, "127.0.0.1", ready));
+const emberKbJson = join(emberRoot, "documents", "kb.json");
+writeFileSync(emberKbJson, JSON.stringify({ ...JSON.parse(readFileSync(emberKbJson, "utf8")), externalSources: [{ id: "notes", type: "folder", path: hostNotes }, { id: "page", type: "url", url: `http://127.0.0.1:${page.address().port}/heron.md` }] }, null, 2) + "\n");
+process.env.MINDSTONE_KB_PRIVATE_HOSTS = "any";
+const ember = await ingestMindStoneKnowledgebase(emberRoot, "documents", {});
+delete process.env.MINDSTONE_KB_PRIVATE_HOSTS;
+page.close();
+if (!ember.ok) { console.error(`the Documents of Ember: ${ember.error}`); process.exit(1); }
+const emberIndex = readFileSync(join(emberRoot, "documents", "index.json"), "utf8");
+for (const mark of ["HERON-OWN-A4", "HERON-A4-FOLDER", "HERON-A4-URL"]) if (!emberIndex.includes(mark)) { console.error(`control: the index of Ember does not hold ${mark}`); process.exit(1); }
 // The install Documents KB name only a host edit gives it (see the header).
 const installKbJson = join(D, "knowledgebases", "documents", "kb.json");
 writeFileSync(installKbJson, JSON.stringify({ ...JSON.parse(readFileSync(installKbJson, "utf8")), name: "Install documents" }, null, 2) + "\n");
@@ -248,22 +284,79 @@ const same = (label, got, want) => {
   F(`${label}: the default store's recall documents are not the ones its folders hold (first difference at ${at}: ${JSON.stringify(a.slice(at, at + 120))} against ${JSON.stringify(b.slice(at, at + 120))})`);
 };
 if (!installOf(installDir).some((document) => document.metadata.part) || !installOf(installDir).some((document) => !document.metadata.part)) F("control: the fixture lacks an uploaded or a host-placed knowledge base");
+// The default store's paths, as the default agent's own and as the default store's from the environment's paths; the
+// recall documents are read from what the turn's one decision (knowledgebasesForTurn) gives an owner's turn.
 const paths = core.defaultAgentPaths(core.runtimePathsFromEnv());
 const configured = { knowledgebases: { dir: otherDir } };
 const privateKbs = { personaId: "house", dir: privateDir };
+const recalled = (config, components, at = paths) => core.discoverKnowledgebaseRecall(core.knowledgebasesForTurn({ config, paths: at, audience: "owner", components })).documents;
 for (const [label, config, dir] of [["the data dir's folder", {}, installDir], ["knowledgebases.dir", configured, otherDir]]) {
-  same(label, core.discoverKnowledgebaseRecall({ config }).documents, installOf(dir));
-  same(`${label}, with the default store's paths`, core.discoverKnowledgebaseRecall({ config, paths }).documents, installOf(dir));
+  same(label, recalled(config, {}, core.pathsForAgent("default", { config })), installOf(dir));
+  same(`${label}, with the default store's paths`, recalled(config, {}), installOf(dir));
   // A persona's global KB list, and its private KBs after the install's.
-  same(`${label}, a persona's KB list`, core.discoverKnowledgebaseRecall({ config, only: ["handbook"] }).documents, installOf(dir, ["handbook"]));
-  same(`${label}, a persona's private KBs`, core.discoverKnowledgebaseRecall({ config, paths, private: privateKbs }).documents, [...installOf(dir), ...persona]);
+  same(`${label}, a persona's KB list`, recalled(config, { globalKnowledgebases: ["handbook"] }), installOf(dir, ["handbook"]));
+  same(`${label}, a persona's private KBs`, recalled(config, { privateKnowledgebases: privateKbs }), [...installOf(dir), ...persona]);
 }
 // A workflow step's list narrows the default store's KBs, as before.
-const stepped = JSON.stringify(core.discoverKnowledgebaseRecall({ config: {}, step: ["handbook"] }).documents);
+const stepped = JSON.stringify(recalled({}, { stepKnowledgebases: ["handbook"] }));
 if (stepped.includes("HERON-INSTALL-DOCS") || !stepped.includes("HERON-INSTALL-SHARED")) F("a workflow step's list no longer narrows the default store's knowledge bases");
 console.log("K6 default store ok");
 JS
 node "${UNIT_DIR}/default-store.mjs" || fail K6 "the default store read directly (see above)"
+
+# K3, K4, K5 and K8 on knowledgebasesForTurn directly (no gateway), each check on its own guarantee only. "early" runs
+# before the gateway turns, "late" after them, so a mutant those turns catch is theirs to name.
+cat >"${UNIT_DIR}/sink.mjs" <<'JS'
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+const core = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`);
+const D = process.env.DATA;
+const config = JSON.parse(readFileSync(process.env.CONFIG, "utf8"));
+const F = (group, what) => { console.error(`FAIL ${group}: ${what}`); process.exit(1); };
+const atlas = core.pathsForAgent("ua-a1", { config });
+const house = { personaId: "house", dir: join(D, "personas", "house", "knowledgebases") };
+// The grants every User agent's turn has today (TurnCapabilities.knowledgebases): its own Documents, nothing else.
+const NO_GRANT = { documents: true, available: [], personaKnowledgebases: [] };
+const sink = (paths, audience, components, grants) => core.knowledgebasesForTurn({ config, paths, audience, components, ...(grants ? { grants } : {}) });
+const text = (turn) => JSON.stringify(core.discoverKnowledgebaseRecall(turn).documents);
+const kinds = (turn) => turn.folders.map((folder) => folder.kind);
+if (process.argv[2] === "early") {
+  // K3: with an empty knowledge base grant, or none given, no install knowledge base other than Documents is read.
+  for (const [label, grants] of [["an empty grant", NO_GRANT], ["no grant given", undefined]]) {
+    const turn = sink(atlas, "agent_owner", {}, grants);
+    if (kinds(turn).some((kind) => kind === "install" || kind === "granted")) F("K3", `with ${label}, a User store reads install knowledge bases: ${JSON.stringify(turn.folders)}`);
+    if (text(turn).includes("HERON-INSTALL-SHARED")) F("K3", `with ${label}, a User store recalled the install's other knowledge base (HERON-INSTALL-SHARED)`);
+  }
+  console.log("K3 sink ok");
+  // K4: with an empty persona knowledge base grant, a persona's private KB in the turn's components never reaches a
+  // User store. Control: the default store's owner turn with the same components reads it.
+  const control = sink(core.defaultAgentPaths(), "owner", { privateKnowledgebases: house });
+  if (!text(control).includes("HERON-PERSONA-PRIV")) F("K4", "control: the default store's owner turn does not read the persona's private KB");
+  for (const [label, components] of [["a persona's private KB in its components", { privateKnowledgebases: house }], ["a persona's lists and private KB", { globalKnowledgebases: ["handbook"], stepKnowledgebases: ["house-notes"], privateKnowledgebases: house }]]) {
+    const turn = sink(atlas, "agent_owner", components, NO_GRANT);
+    if (kinds(turn).includes("persona_private") || text(turn).includes("HERON-PERSONA-PRIV")) F("K4", `with an empty persona knowledge base grant and ${label}, a User store reads the persona's private KB`);
+  }
+  console.log("K4 ok");
+  // K8: a User store reads nothing for any audience but its owner's. Control: its owner's turn has a folder to read.
+  if (sink(atlas, "agent_owner", {}, NO_GRANT).folders.length === 0) F("K8", "control: the owner's turn of a User store has no knowledge base folder");
+  for (const audience of ["owner", "tenant", "non_owner"]) {
+    const turn = sink(atlas, audience, {}, NO_GRANT);
+    if (turn.folders.length > 0) F("K8", `a User store with the audience ${audience} reads knowledge bases: ${JSON.stringify(kinds(turn))}`);
+  }
+  console.log("K8 ok");
+} else {
+  // K5: a grant reaches only the install KB it names, and never the install's Documents, even when it is named.
+  const both = sink(atlas, "agent_owner", {}, { ...NO_GRANT, available: ["handbook", "documents"] });
+  const granted = both.folders.filter((folder) => folder.kind === "granted");
+  if (granted.length !== 1 || JSON.stringify(granted[0].only) !== JSON.stringify(["handbook"])) F("K5", `a grant of handbook and documents reads ${JSON.stringify(granted.map((folder) => folder.only))}, not handbook alone`);
+  if (!text(both).includes("HERON-INSTALL-SHARED")) F("K5", "control: a granted install knowledge base is not read");
+  if (text(both).includes("HERON-INSTALL-DOCS")) F("K5", "a grant naming documents read the install's Documents (HERON-INSTALL-DOCS)");
+  const docsOnly = sink(atlas, "agent_owner", {}, { ...NO_GRANT, available: ["documents"] });
+  if (text(docsOnly).includes("HERON-INSTALL-DOCS") || docsOnly.folders.some((folder) => folder.kind === "granted")) F("K5", "a grant of documents alone read the install's Documents");
+  console.log("K5 ok");
+}
+JS
+node "${UNIT_DIR}/sink.mjs" early || fail K "the turn's knowledge bases read directly (see above)"
 
 start_gateway() {
   mkdir -p "${DATA}/gateway"
@@ -304,7 +397,7 @@ const turn = async (group, role, user, model, conv, text) => {
 const kbDescription = (sent) => sent.tools.find((tool) => tool?.function?.name === "kb_search")?.function?.description;
 // Every other mark a User agent's turn may never see, first the ones a leak is likeliest to bring.
 // Each agent's own Documents mark and its owner (agents/index.json), so a leak is named by whose Documents it is.
-const DOCUMENTS_OF = [["HERON-OWN-B1", "ua-b1", "user-two"], ["HERON-OWN-A1", "ua-a1", "user-one"], ["HERON-OWN-A2", "ua-a2", "user-one"]];
+const DOCUMENTS_OF = [["HERON-OWN-B1", "ua-b1", "user-two"], ["HERON-OWN-A1", "ua-a1", "user-one"], ["HERON-OWN-A2", "ua-a2", "user-one"], ["HERON-OWN-A4", "ua-a4", "user-one"]];
 const notOurs = (agent, owner) => [
   ["HERON-INSTALL-DOCS", "the install's Documents"],
   ...DOCUMENTS_OF.filter(([, id]) => id !== agent).map(([mark, , by]) => [mark, by === owner ? "its owner's other agent's Documents" : "another User's Documents"]),
@@ -390,7 +483,88 @@ const b1Found = b1Search.toolResults[0] ?? "";
 for (const [mark, what] of notOurs("ua-b1", "user-two")) if (b1Found.includes(mark)) F("K2", `kb_search for User two's agent returned ${what} (${mark})`);
 if (!b1Found.includes("Result of kb_search") || !b1Found.includes("HERON-OWN-B1")) F("K2", `kb_search for User two's agent did not find its own document: ${b1Found.slice(0, 300)}`);
 console.log("K2 more ok");
+
+// K9: the Documents of Ember (ua-a4) reads only its own files: the folder and URL sources its kb.json names are left
+// out of recall and kb_search. Its index holds their entries (checked when it was made).
+const OUTSIDE = [["HERON-A4-FOLDER", "a folder source"], ["HERON-A4-URL", "a URL source"]];
+const a4 = await turn("K9", "user", "user-one", "mindstone/ua-a4", "k9-a4", "K9 what is the heron plan for Ember");
+for (const [mark, what] of OUTSIDE) if (a4.all.includes(mark)) F("K9", `the agent's own Documents recalled ${what} its kb.json names (${mark})`);
+if (!a4.prompt.includes("HERON-OWN-A4")) F("K9", "control: the agent did not recall its own uploaded document");
+const a4Search = await turn("K9", "user", "user-one", "mindstone/ua-a4", "k9-a4-search", searchAll);
+if (a4Search.toolResults.length !== 3) F("K9", `control: expected three kb_search results, got ${a4Search.toolResults.length}`);
+for (const result of a4Search.toolResults) for (const [mark, what] of OUTSIDE) if (result.includes(mark)) F("K9", `kb_search returned ${what} the agent's kb.json names (${mark})`);
+if (!a4Search.toolResults[0].includes("HERON-OWN-A4")) F("K9", `control: kb_search did not find the agent's own uploaded document: ${a4Search.toolResults[0].slice(0, 300)}`);
+console.log("K9 ok");
 JS
 node "${UNIT_DIR}/gateway.mjs" || fail K "the gateway checks (see above)"
+
+node "${UNIT_DIR}/sink.mjs" late || fail K5 "the turn's knowledge bases read directly (see above)"
+
+# S1: every call of a KB reading function in packages/*/src (not dist, not tests), counted per file, must match this
+# list exactly. A reader that isn't the turn's one decision would read the install's knowledge bases for whatever turn
+# reaches it; this makes adding one a deliberate change to the list, with its reason. A call under another name (an
+# aliased import) isn't seen here: for KB recall the types still allow only knowledgebasesForTurn's output.
+cat >"${UNIT_DIR}/readers.mjs" <<'JS'
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+const root = process.env.PROJECT_ROOT;
+const READERS = ["knowledgebasesForTurn", "knowledgebasesDirFromConfig", "discoverKnowledgebaseRecall", "discoverKnowledgebaseRecallDocuments", "createKnowledgebaseRecallProvider", "documentsKbRoot", "discoverMindStoneKnowledgebases", "loadMindStoneKnowledgebase", "searchMindStoneKnowledgebase"];
+// file | function | calls | why
+const ALLOWED = `
+packages/mindstone-core/src/knowledgebase/turn.ts|knowledgebasesDirFromConfig|2|the turn's one decision: the default store's folder, and the install folder a User agent's grant names
+packages/mindstone-core/src/knowledgebase/turn.ts|documentsKbRoot|1|the turn's one decision: a User agent's own Documents, the folder the upload routes write
+packages/mindstone-core/src/knowledgebase/load.ts|discoverKnowledgebaseRecall|1|the recall reader's documents-only form
+packages/mindstone-core/src/knowledgebase/load.ts|discoverMindStoneKnowledgebases|3|the KB library itself (listing, step ids, recall within a folder it is given)
+packages/mindstone-core/src/knowledgebase/load.ts|loadMindStoneKnowledgebase|10|the KB library itself (ingest, status, search, recall within a folder it is given)
+packages/mindstone-core/src/knowledgebase/recall.ts|discoverKnowledgebaseRecall|1|the recall provider, on the turn's knowledge bases
+packages/mindstone-core/src/knowledgebase/shared.ts|knowledgebasesDirFromConfig|1|documentsKbRoot itself: the default store's Documents folder
+packages/mindstone-core/src/chat/run.ts|knowledgebasesForTurn|1|the core chat turn's knowledge bases (default store)
+packages/mindstone-core/src/chat/run.ts|createKnowledgebaseRecallProvider|1|the core chat turn's KB recall, on its knowledge bases
+packages/mindstone-core/src/doctor/doctor.ts|knowledgebasesDirFromConfig|1|doctor on the host: the install's knowledge bases
+packages/mindstone-core/src/doctor/doctor.ts|discoverMindStoneKnowledgebases|1|doctor on the host: the install's knowledge bases
+packages/mindstone-core/src/status/status.ts|knowledgebasesDirFromConfig|1|status on the host: the install's knowledge bases
+packages/mindstone-core/src/status/status.ts|discoverMindStoneKnowledgebases|1|status on the host: the install's knowledge bases
+packages/mindstone-core/src/persona/compose.ts|knowledgebasesDirFromConfig|1|the persona proposal catalog, an owner's turn only: the install's KB ids
+packages/mindstone-gateway/src/index.ts|knowledgebasesForTurn|1|the gateway turn's knowledge bases, decided once from its store
+packages/mindstone-gateway/src/index.ts|createKnowledgebaseRecallProvider|1|the gateway turn's KB recall, on its knowledge bases
+packages/mindstone-gateway/src/index.ts|knowledgebasesDirFromConfig|5|the re-embed queue (background) and the Admin KB routes: list, reset, approval apply (two)
+packages/mindstone-gateway/src/index.ts|documentsKbRoot|2|the Admin's Documents upload routes: locate and stage, the default store
+packages/mindstone-gateway/src/index.ts|discoverMindStoneKnowledgebases|1|the Admin KB list
+packages/mindstone-gateway/src/kb-search-tool.ts|discoverKnowledgebaseRecall|1|kb_search, on the turn's knowledge bases, when offered and at each call
+packages/mindstone-gateway/src/kb-search-tool.ts|loadMindStoneKnowledgebase|1|kb_search: a KB's name, from the folder its documents were read from
+packages/mindstone-cli/src/index.ts|knowledgebasesDirFromConfig|3|the host's mindstone kb commands and skills listing: the install's knowledge bases
+packages/mindstone-cli/src/index.ts|discoverMindStoneKnowledgebases|3|the host's mindstone kb commands and skills listing
+packages/mindstone-cli/src/index.ts|searchMindStoneKnowledgebase|1|the host's mindstone kb search
+`.trim().split("\n").map((line) => line.split("|"));
+const want = new Map(ALLOWED.map(([file, name, count]) => [`${file} ${name}`, Number(count)]));
+const files = [];
+const walk = (dir) => {
+  for (const name of readdirSync(dir).sort()) {
+    const path = join(dir, name);
+    if (statSync(path).isDirectory()) walk(path);
+    else if (/\.(ts|mts|cts|tsx)$/.test(name) && !name.endsWith(".d.ts")) files.push(path);
+  }
+};
+for (const pkg of readdirSync(join(root, "packages")).sort()) {
+  const src = join(root, "packages", pkg, "src");
+  try { if (statSync(src).isDirectory()) walk(src); } catch { /* a package without sources */ }
+}
+if (files.length < 100) { console.error(`FAIL S1: control: only ${files.length} source files found under packages/*/src`); process.exit(1); }
+const got = new Map();
+for (const file of files) {
+  const text = readFileSync(file, "utf8");
+  for (const name of READERS) {
+    // A call: the name not part of a longer name or a property, followed by "(", and not its own definition.
+    const calls = [...text.matchAll(new RegExp(`(?<![\\w.$])${name}\\(`, "g"))].filter((match) => !/function\s+$/.test(text.slice(Math.max(0, match.index - 12), match.index))).length;
+    if (calls > 0) got.set(`${relative(root, file)} ${name}`, calls);
+  }
+}
+const wrong = [];
+for (const [key, count] of got) if (want.get(key) !== count) wrong.push(`${key}: ${count} call(s), the list allows ${want.get(key) ?? 0}`);
+for (const [key, count] of want) if (!got.has(key)) wrong.push(`${key}: no call, the list has ${count} (remove the line)`);
+if (wrong.length) { console.error(`FAIL S1: a KB reader outside the allowlist: ${wrong.join("; ")}`); process.exit(1); }
+console.log(`S1 ok (${got.size} listed readers in ${files.length} source files)`);
+JS
+node "${UNIT_DIR}/readers.mjs" || fail S1 "the KB reader allowlist (see above)"
 
 echo "User agent knowledge bases smoke test passed."
