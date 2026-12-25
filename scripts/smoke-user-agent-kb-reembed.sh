@@ -10,33 +10,33 @@ set -euo pipefail
 # Delta's index), Ember (ua-a4: violins, also holding a folder source, a URL source, a source file that became a link and
 # a removed document in its index) and Flint (ua-a5: eight parts, for a removal mid-run); User two's agent Delta (ua-b1:
 # boats). Rows:
-#   S0 control with m1: each store's vectors say m1; the doctor counts 5 current, 1 can't be read; Atlas recalls its
+#   U0 control with m1: each store's vectors say m1; the doctor counts 5 current, 1 can't be read; Atlas recalls its
 #      own document by meaning
-#   S1 after the change to m2, the doctor counts the User stores waiting (5) and the one that can't be read, and its
+#   U1 after the change to m2, the doctor counts the User stores waiting (5) and the one that can't be read, and its
 #      text holds no agent id
-#   S2 a User agent's own chat (Delta's) embeds its own store again and only its own: every other store's files, the
+#   U2 a User agent's own chat (Delta's) embeds its own store again and only its own: every other store's files, the
 #      install's knowledge bases included, are byte-for-byte unchanged, nothing else was sent to the embedder, and its
 #      vectors are bound to its own index
-#   S3 a User store's re-embed is never held back by the install's Documents being indexed (its own in-flight key):
+#   U3 a User store's re-embed is never held back by the install's Documents being indexed (its own in-flight key):
 #      Atlas's chat embeds its store again while the install's Documents index runs; Atlas then recalls by meaning
-#   S4 a removal marked while a User store is embedded again stops the run: nothing more is written into that store
-#   S5 an owner's chat with the install's Auto Recall off still embeds User stores again (the gate split), store by
+#   U4 a removal marked while a User store is embedded again stops the run: nothing more is written into that store
+#   U5 an owner's chat with the install's Auto Recall off still embeds User stores again (the gate split), store by
 #      store, Beacon (Ranked Recall off) included and Ember after Cinder's store that can't be read, while the install's
 #      own KBs wait for its Auto Recall; Cinder's store, a link in it, is never embedded again
-#   S6 only the entries a User turn may read are sent to the embedder: never a folder source's, a URL source's, a
+#   U6 only the entries a User turn may read are sent to the embedder: never a folder source's, a URL source's, a
 #      linked source file's or a removed document's (#530's own rule); Ember then recalls its own document by meaning
-#   S7 with the install's Auto Recall on again the install's KBs are embedded again as before and recalled by meaning;
+#   U7 with the install's Auto Recall on again the install's KBs are embedded again as before and recalled by meaning;
 #      the doctor then counts none waiting; every store's vectors are bound to its own index
-#   S8 unit (no gateway): the re-embed refuses a target userAgentKnowledgebaseTargets didn't make, a folder other than
+#   U8 unit (no gateway): the re-embed refuses a target userAgentKnowledgebaseTargets didn't make, a folder other than
 #      its target's, and a store whose knowledge bases folder was swapped for a link after it was resolved; the in-flight
 #      key is per store
-#   S9 after a change to m3, given-up User stores: the doctor counts them, the Admin's retry for User agents (counts
+#   U9 after a change to m3, given-up User stores: the doctor counts them, the Admin's retry for User agents (counts
 #      only) clears them, a User's and an unsigned caller are refused
-#   S10 Users' agents off: an owner's chat embeds no User store; turned on again, the next owner's chat embeds one
+#   U10 Users' agents off: an owner's chat embeds no User store; turned on again, the next owner's chat embeds one
 #      without waiting out the pause
-#   S11 counts only: no User agent's id in the doctor, the retry's answers, the gateway log's knowledge base lines or the
+#   U11 counts only: no User agent's id in the doctor, the retry's answers, the gateway log's knowledge base lines or the
 #      admin audit's knowledge base lines
-#   S12 the doctor reads at most 200 User stores a run and says how many more it didn't check
+#   U12 the doctor reads at most 200 User stores a run and says how many more it didn't check
 # SMOKE_KEEP_GOING=1 records each failure and goes on (to show which rows fail on a tree without this change); the
 # exit is still 1 on any failure. Binds gateway port base+163 and the stub embedder's port base+164.
 
@@ -127,7 +127,7 @@ JS
 node "${UNIT_DIR}/embedder.mjs" >"${LOG_DIR}/embedder.log" 2>&1 &
 embed_pid=$!
 for _ in $(seq 1 40); do curl -s "${STUB}/_test/state" >/dev/null 2>&1 && break; sleep 0.25; done
-curl -s "${STUB}/_test/state" >/dev/null || fail S0 "the stub embedder did not start"
+curl -s "${STUB}/_test/state" >/dev/null || fail U0 "the stub embedder did not start"
 
 UKR_IDENTITY_KEYS="$(node --input-type=module -e 'import { generateIdentityKeys } from "./scripts/lib/sign-identity.mjs"; console.log(JSON.stringify(generateIdentityKeys()));')"
 export UKR_IDENTITY_KEYS
@@ -226,7 +226,7 @@ rmSync(join(emberSources, `${removed.id}.md`));
 const emberIndex = readFileSync(join(ember, "documents", "index.json"), "utf8");
 for (const mark of ["MARK-A4-OWN", "MARK-A4-REMOVED", "MARK-A4-FOLDER", "MARK-A4-URL", "MARK-A4-LINKED"]) if (!emberIndex.includes(mark)) F(`control: the index of Ember does not hold ${mark}`);
 JS
-node "${UNIT_DIR}/seed.mjs" || fail S0 "the knowledge bases were not made"
+node "${UNIT_DIR}/seed.mjs" || fail U0 "the knowledge bases were not made"
 
 start_gateway() {
   mkdir -p "${DATA}/gateway"
@@ -235,9 +235,9 @@ start_gateway() {
   for _ in $(seq 1 60); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
   curl -s "${BASE}/health" >/dev/null || fail "$1" "the gateway did not start"
 }
-start_gateway S0
+start_gateway U0
 # A signature made within two seconds of the gateway's start is refused as one from before a restart.
 sleep 3
 
-node "${PROJECT_ROOT}/scripts/smoke-user-agent-kb-reembed-checks.mjs" || fail S "the re-embed checks (see above)"
+node "${PROJECT_ROOT}/scripts/smoke-user-agent-kb-reembed-checks.mjs" || fail U "the re-embed checks (see above)"
 echo "User agent knowledge base re-embed smoke test passed."
