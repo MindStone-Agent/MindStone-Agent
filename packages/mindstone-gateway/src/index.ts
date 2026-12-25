@@ -370,6 +370,7 @@ import {
   decideGatewayAuth,
   discoverFileMemoryDocuments,
   createKnowledgebaseRecallProvider,
+  knowledgebasesForTurn,
   recallScopeForMemoryScope,
   scopeFromRequest,
   scopedSessionKey,
@@ -4095,6 +4096,15 @@ async function runConfiguredRouteUncounted(input: {
           decision: decisionForAnsweringPersona(workflowOutcome?.decision, input.route?.personaId),
           privateAllowed: privateKnowledgebasesAllowed(input.audience),
         }));
+    // The knowledge bases this turn reads (#530), decided once from its store: recall, kb_search and the step ids below
+    // read only this. A User agent's turn reads its own Documents and what its grants name, never the persona lists.
+    const turnKnowledgebases = knowledgebasesForTurn({
+      config: input.config,
+      paths: agentPaths,
+      audience: input.audience,
+      components: turnComponents,
+      ...(capabilities ? { grants: capabilities.knowledgebases } : {}),
+    });
     // Delegation (#177): this turn's delegate tool, unless this run is itself a child (depth 1).
     const delegateChild = isDelegateChildRun(input.metadata);
     // No delegation from a User agent's turn (#391, design §5.3: delegation among a User's own agents is later work),
@@ -4181,7 +4191,7 @@ async function runConfiguredRouteUncounted(input: {
         paths: agentPaths,
         audience: input.audience,
         ...((input.recallScope ?? input.scope) ? { scope: input.recallScope ?? input.scope } : {}),
-        components: turnComponents,
+        knowledgebases: turnKnowledgebases,
         ...(classified ? { classified } : {}),
       }),
       // web_search and web_fetch (#342 item 2): the owner's by default, gated by the classification ceiling.
@@ -4294,15 +4304,7 @@ async function runConfiguredRouteUncounted(input: {
             // The install's own documents are the Admin's: never a User agent's (#391).
             localDocuments: capabilities ? undefined : input.config?.memory?.localDocuments,
             fileMemory: fileMemoryDocuments,
-            knowledgebases: createKnowledgebaseRecallProvider({
-              config: input.config,
-              // A User agent's turn reads only its own Documents knowledge base (#530).
-              ...(capabilities ? { paths: agentPaths } : {}),
-              only: turnComponents.globalKnowledgebases,
-              step: turnComponents.stepKnowledgebases,
-              private: turnComponents.privateKnowledgebases,
-              embedder,
-            }),
+            knowledgebases: createKnowledgebaseRecallProvider(turnKnowledgebases, { paths: agentPaths, embedder }),
           }))(sharedQueryEmbedder(createMemoryEmbeddingProvider(input.config))),
           config: input.config?.memory?.recall,
           scope: input.recallScope ?? input.scope,
@@ -4687,7 +4689,7 @@ async function runConfiguredRouteUncounted(input: {
           route.skills,
           privateKnowledgebasesAllowed(input.audience)
             ? unknownKnowledgebaseIds(turnComponents.stepKnowledgebases, [
-                knowledgebasesDirFromConfig(input.config),
+                turnKnowledgebases.installDir,
                 // The persona's own folder, even when its private KBs weren't
                 // searched (a link): an id that exists isn't a typo.
                 personaResult.persona ? personaKnowledgebasesDir(personaResult.persona.dir) : undefined,
