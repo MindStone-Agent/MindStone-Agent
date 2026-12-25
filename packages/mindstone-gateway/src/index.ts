@@ -12824,7 +12824,7 @@ async function teamsUserTurn(params: {
       return { kind: "handled" };
     }
     if (matches.length > 1) {
-      await notice(`More than one of your agents matches that: ${matches.map((choice) => (choice.id === undefined ? "the shared agent (/agent shared)" : choice.name)).join(", ")}. Send /agent with the exact name.`);
+      await notice(`More than one of your agents matches that: ${matches.map((choice) => (choice.id === undefined ? "the shared agent (/agent shared)" : choice.name)).join(", ")}. Send /agent with the exact name, or choose in MindStone Console.`);
       return { kind: "handled" };
     }
     const chosen = matches[0]!;

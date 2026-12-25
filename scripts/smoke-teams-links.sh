@@ -31,6 +31,7 @@ set -euo pipefail
 #   TA10-TA17 (#772) an exact name over one it begins, a unique start, /agent inside other text, a blank name, rich
 #        text, a choice that is gone, an Admin's "shared" beside their own Shared, and a switch whose audit line fails
 #   TA18-TA19 (#772) a rich-text message of several paragraphs is ordinary; a gone choice with no agents to choose
+#   TA20-TA21 (#772) a switch audited but not saved (macOS only); a long /agent message parsed in linear time
 #   TL11 a live code inside other text: thrown away, never stored, never given to a model
 #   TL14 a live code typed another way (spaces, no separators, en dashes, entities, slashes, angle brackets, full-width
 #        forms, a zero-width space, digits for letters, after other four-letter words): thrown away

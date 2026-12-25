@@ -4,6 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { execFileSync } from "node:child_process";
 
 const { IDENTITY_HEADERS, signedHeaders } = await import(`${process.env.PROJECT_ROOT}/scripts/lib/sign-identity.mjs`);
 const gw = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/index.js`);
@@ -269,7 +270,7 @@ if (PHASE === "links") {
     same("TA4", [other, missing], [[T.TEAMS_AGENT_NONE_TEXT], [T.TEAMS_AGENT_NONE_TEXT]], "another person's agent and a missing one");
     same("TA4", (await linkOf("user-x")).agentId, "ua-x3", "the choice after the refusals");
     // TA5: a name that matches more than one of the person's agents switches neither and lists only theirs.
-    same("TA5", await dm("TA5", AAD.X, "/agent xavier"), ["More than one of your agents matches that: Xavier one, Xavier two, Xavier three. Send /agent with the exact name."], "an ambiguous name");
+    same("TA5", await dm("TA5", AAD.X, "/agent xavier"), ["More than one of your agents matches that: Xavier one, Xavier two, Xavier three. Send /agent with the exact name, or choose in MindStone Console."], "an ambiguous name");
     same("TA5", (await linkOf("user-x")).agentId, "ua-x3", "the choice after an ambiguous name");
     // TA6: in a group chat, never a switch: the 1:1 line when mentioned, nothing otherwise, nothing stored.
     same("TA6", await group("TA6", AAD.X, "/agent Xavier two", true), [T.TEAMS_AGENT_ONLY_DIRECT_TEXT], "/agent in a group chat, mentioned");
@@ -455,7 +456,7 @@ if (PHASE === "links") {
     same("TA16", (await linkOf("user-y", "admin")).linked, true, "user-y as an Admin");
     same("TA16", await dm("TA16", AAD.Y, "/agent Shared"), done("the shared agent"), "an Admin's /agent Shared beside their own Shared");
     same("TA16", (await linkOf("user-y", "admin")).agentId, null, "the Admin's choice after /agent Shared");
-    same("TA16", await dm("TA16", AAD.Y, "/agent sh"), ["More than one of your agents matches that: the shared agent (/agent shared), Shared, Shared two. Send /agent with the exact name."], "an Admin's ambiguous start of shared");
+    same("TA16", await dm("TA16", AAD.Y, "/agent sh"), ["More than one of your agents matches that: the shared agent (/agent shared), Shared, Shared two. Send /agent with the exact name, or choose in MindStone Console."], "an Admin's ambiguous start of shared");
     const asAdmin = audits().filter((line) => line.includes('"teams_agent_switched"')).at(-1) ?? "";
     same("TA16", [asAdmin.includes('"userId":"user-y"'), asAdmin.includes('"role":"admin"'), asAdmin.includes('"to":null')], [true, true, true], "the Admin's switch audit line");
     same("TA16", (await linkOf("user-y", "user")).linked, true, "user-y as a User again");
@@ -479,6 +480,29 @@ if (PHASE === "links") {
       const errorAfter = lastError();
       if (errorAfter !== errorBefore && String(errorAfter).includes("links file")) F("TA17", `the status blames the links file: ${errorAfter}`);
     }
+    // TA20: a switch audited but not saved (the links file can't be replaced): a second line says nothing switched.
+    // Only the links file is made unreplaceable (macOS's immutable flag): the reply queue shares its folder.
+    if (process.platform === "darwin") {
+      const links = join(DATA, "connectors", "teams", "links.json");
+      const auditLines = () => readFileSync(join(DATA, "admin", "audit.jsonl"), "utf8").split("\n").filter(Boolean);
+      const auditsBefore = auditLines().length;
+      execFileSync("chflags", ["uchg", links]);
+      let reply;
+      try {
+        reply = await dm("TA20", AAD.Y, "/agent al");
+      } finally {
+        execFileSync("chflags", ["nouchg", links]);
+      }
+      same("TA20", reply, [T.TEAMS_LINK_BROKEN_TEXT], "a switch whose choice can't be saved");
+      same("TA20", await choiceOfY(), "ua-y4", "the choice after a switch that wasn't saved");
+      const added = auditLines().slice(auditsBefore).map((line) => JSON.parse(line));
+      same("TA20", added.map((line) => line.action), ["teams_agent_switched", "teams_agent_switch_not_saved"], "the audit lines of a switch that wasn't saved");
+      same("TA20", Object.keys(added[1] ?? {}).sort(), ["action", "at", "reason", "source", "userId"], "what the not-saved line holds");
+      same("TA20", [added[1]?.userId, added[1]?.reason], ["user-y", "links_file"], "the not-saved line's account and reason");
+    } else {
+      // Linux has no unprivileged immutable flag: said, so a mutation run there doesn't read a survivor as a gap.
+      console.log("TA20 skipped: it needs macOS (chflags uchg)");
+    }
     // TA18: a rich-text message of several paragraphs that starts with /agent is ordinary text, as typed lines are.
     answered("TA18", await dm("TA18", AAD.Y, "<p>/agent</p><p>TA18-MARK tell me about the Alpha project</p><p>thanks</p>"), "a rich-text message of three paragraphs");
     same("TA18", await choiceOfY(), "ua-y4", "the choice after a three-paragraph message");
@@ -486,6 +510,14 @@ if (PHASE === "links") {
     same("TA18", await dm("TA18", AAD.Y, "<p>/agent</p><p>Yara one</p>"), done("Yara one"), "/agent and a name in two paragraphs");
     same("TA18", await choiceOfY(), "ua-y1", "the choice after two paragraphs");
     same("TA10", modelRecords().length, before + 2, "model calls for TA10 to TA18 (only TA12's and TA18's messages)");
+    // TA21: a long rich-text message that starts with /agent but isn't one (a name over two paragraphs, between two
+    // long runs of spaces) is answered quickly: the parse doesn't backtrack.
+    {
+      const started = Date.now();
+      answered("TA21", await dm("TA21", AAD.Y, `<p>/agent${"<i></i>".repeat(2000)}a${"<i></i>".repeat(2000)}</p><p>TA21-MARK</p>`), "a 28,000-character /agent message over two paragraphs");
+      const took = Date.now() - started;
+      if (took > 10_000) F("TA21", `the long /agent message took ${took} ms`);
+    }
     same("TA10", (await call("PUT", "/user/teams/link", as("user-y"), { agentId: null })).status, 200, "user-y back to the default");
   }
 

@@ -599,7 +599,7 @@ A switch is the same choice the Console's card shows, and a choice made on the c
 text that only mentions /agent is an ordinary message.
 - Another person's agent, or a name nobody has, gets "None of your agents goes by that name".
 - A name that matches more than one of the person's agents switches neither: the bot lists those agents and asks
-  for the exact name.
+  for the exact name (or a choice on the Console's card).
 - In a group chat or a channel, `/agent` never switches anything. When the bot is @mentioned it answers "Use /agent
   in a 1:1 chat with me"; otherwise it's ignored.
 - While Teams replies wait for approval, `/agent` switches nothing and answers "While your Admin reviews Teams

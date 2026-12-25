@@ -115,8 +115,10 @@ the reset is offered while replies are reviewed|packages/mindstone-gateway/src/u
 #772 an unlinked sender's /agent goes to the model|packages/mindstone-gateway/src/index.ts|    if (!agentLink) {\n      await notice(TEAMS_AGENT_LINK_FIRST_TEXT);\n      return { kind: "handled" };|    if (!agentLink) {\n      return undefined;
 #772 /agent works with Users' agents off|packages/mindstone-gateway/src/index.ts|  const agentCommand = multiUserEnabled(config) ?|  const agentCommand = true ?
 #772 an exact name doesn't win over one it begins|packages/mindstone-gateway/src/index.ts|    const matches = exact.length > 0 ? exact :|    const matches = [].length > 0 ? exact :
-#772 /agent inside other text is a command|packages/mindstone-gateway/src/teams-links.ts|  const match = /^\s*\/agent(?:|  const match = /\s*\/agent(?:
-#772 a blank name matches every agent|packages/mindstone-gateway/src/teams-links.ts|  const name = match[1]?.trim();|  const name = match[1];
+#772 /agent inside other text is a command|packages/mindstone-gateway/src/teams-links.ts|  if (!/^\/agent(?:\s{PIPE}$)/i.test(whole)) return undefined;|  if (!/\/agent(?:\s{PIPE}$)/i.test(whole)) return undefined;
+#772 the /agent parse backtracks on a long message|packages/mindstone-gateway/src/teams-links.ts|  if (!/^\/agent(?:\s{PIPE}$)/i.test(whole)) return undefined;|  if (!/^\s*\/agent(?:\s+([^\u000A]+?))?\s*$/i.test(whole)) return undefined;
+#772 a blank name matches every agent|packages/mindstone-gateway/src/teams-links.ts|  const name = whole.slice("/agent".length).trim();|  const name = plain.slice(plain.indexOf("/agent") + "/agent".length);
+#772 a switch not saved has no second audit line|packages/mindstone-gateway/src/index.ts|      linkStoreBroken(error);\n      notSaved("links_file");|      linkStoreBroken(error);
 #772 rich text hides /agent|packages/mindstone-gateway/src/teams-links.ts|  const plain = plainTextOf(text.replace(|  const plain = text.normalize("NFKC").replace(/\p{Cf}/gu, "") || (text.replace(
 #772 a choice that is gone is listed as fine|packages/mindstone-gateway/src/index.ts|    const stale = agentLink.agentId !== undefined &&|    const stale = agentLink.agentId !== undefined && owned.length < 0 &&
 #772 an Admin's shared loses to their own Shared|packages/mindstone-gateway/src/index.ts|    const keyword = agentLink.role === "admin" &&|    const keyword = false &&

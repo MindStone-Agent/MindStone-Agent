@@ -180,10 +180,13 @@ export function teamsAgentCommandIn(text: string): { name?: string } | undefined
   // Read as the person typed it, like a link code: a rich-text message's tags and entities don't hide the command.
   // Line breaks and the ends of block tags are line breaks first, so several paragraphs are several lines, as typed.
   const plain = plainTextOf(text.replace(/<br\s*\/?>|<\/(?:p|div|li|pre|blockquote|h[1-6])\s*>/gi, "\n"));
-  const match = /^\s*\/agent(?:\s+([^\n]+?))?\s*$/i.exec(plain);
-  if (!match) return undefined;
-  // A name of only spaces (or a space and an invisible character, taken out above) is no name: the list.
-  const name = match[1]?.trim();
+  // No pattern over the name: a lazy name between two runs of spaces backtracks, cubic in the message's length.
+  // A name of only spaces (or a space and an invisible character, taken out above) is no name: the list. A name over
+  // more than one line is ordinary text, as several paragraphs are.
+  const whole = plain.trim();
+  if (!/^\/agent(?:\s|$)/i.test(whole)) return undefined;
+  const name = whole.slice("/agent".length).trim();
+  if (name.includes("\n")) return undefined;
   return name ? { name } : {};
 }
 
