@@ -12,7 +12,8 @@ set -euo pipefail
 # Layout: every Documents KB is made as the upload route makes it (stageSharedDocumentsKnowledgebase, storeKbDocument,
 # then an ingest with links refused), so its index holds uploaded parts. The install's Documents kb.json then gets a
 # name of its own (as a host edit could give it): every Documents KB is otherwise named "Documents", and kb_search's
-# names couldn't show which folder they came from. The handbook, the extra KB and the persona's KB are host-placed
+# names couldn't show which folder they came from; User one's first agent's Documents gets a description of its own for
+# the same reason. The handbook, the extra KB and the persona's KB are host-placed
 # Markdown, as those are.
 #   K1 recall in a real User turn: User one's agent recalls its own Documents and never the install's Documents, another
 #      User's Documents, its owner's other agent's Documents, the install's other KB or another KB in its own folder;
@@ -21,14 +22,16 @@ set -euo pipefail
 #      kb "documents": it finds the agent's own document, never one of the others above, and its description names the
 #      agent's own Documents and none of the install's knowledge bases
 #   K3 no shared KB without a grant (none can be granted yet): the install's other KB is found by neither recall nor
-#      kb_search in a User turn, and kb_search naming it is refused with only "documents" listed
+#      kb_search in a User turn, and kb_search naming it is refused, listing the agent's own Documents and neither the
+#      install's other KB nor another KB in an agent's folder
 #   K6 the default agent is unchanged: the Admin's turn recalls and searches the install's Documents, the install's
 #      other KB and the persona's private KB, never an agent's own Documents, and kb_search lists the install's KB ids in
 #      order; the default store's recall documents are byte-equal to ones built from the folders read directly, with
 #      knowledgebases.dir set and with the data dir's own folder, called with or without the default store's paths, with
 #      a persona's KB list and its private KB; a workflow step's list still narrows them
 #   K7 a link in the agent's own Documents KB is never followed: with its index.json a link to an install KB's index,
-#      recall doesn't read it (control: the real file is found first)
+#      recall doesn't read it, and kb_search reads nothing of the install's in its place (control: the real file is
+#      found first)
 # Binds gateway port base+135 (serialize per smoke protocol); starts the model stub on a free port.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,19 +42,21 @@ UNIT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-user-agent-kb-units.XXXXX
 mkdir -p "${LOG_DIR}"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 135))"
+BASE="http://127.0.0.1:${GATEWAY_PORT}"
+
+# Set before anything can exit, so a refused start leaves no temp folders.
+cleanup() {
+  for pid in ${gateway_pid:-} ${stub_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; done
+  rm -rf "${TEMP_RUNTIME}" "${UNIT_DIR}"
+}
+trap cleanup EXIT
+
 # Refuse to start when something already listens on the gateway port, with a port base set or not: a gateway left
 # there would answer this smoke's turns, or this one would take another smoke's.
 if (exec 3<>"/dev/tcp/127.0.0.1/${GATEWAY_PORT}") 2>/dev/null; then
   echo "FAIL: port ${GATEWAY_PORT} is already in use; stop what listens there or set MINDSTONE_SMOKE_PORT_BASE to a free range" >&2
   exit 1
 fi
-BASE="http://127.0.0.1:${GATEWAY_PORT}"
-
-cleanup() {
-  for pid in ${gateway_pid:-} ${stub_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; done
-  rm -rf "${TEMP_RUNTIME}" "${UNIT_DIR}"
-}
-trap cleanup EXIT
 
 fail() { echo "FAIL $1: $2" >&2; [[ -f "${DATA:-/nonexistent}/gateway/gateway.log" ]] && tail -20 "${DATA}/gateway/gateway.log" >&2; exit 1; }
 
@@ -165,6 +170,10 @@ for (const [root, mark] of documents) {
 // The install Documents KB name only a host edit gives it (see the header).
 const installKbJson = join(D, "knowledgebases", "documents", "kb.json");
 writeFileSync(installKbJson, JSON.stringify({ ...JSON.parse(readFileSync(installKbJson, "utf8")), name: "Install documents" }, null, 2) + "\n");
+// A description only the Documents of User one (Atlas) has, also a host edit, so the kb_search description shows whose
+// Documents it names: every Documents KB the upload route makes is named "Documents" and has no description.
+const atlasKbJson = join(D, "agents", "ua-a1", "knowledgebases", "documents", "kb.json");
+writeFileSync(atlasKbJson, JSON.stringify({ ...JSON.parse(readFileSync(atlasKbJson, "utf8")), description: "Atlas uploads" }, null, 2) + "\n");
 // Host-placed Markdown KBs.
 const placed = [
   [join(D, "knowledgebases"), "handbook", "Handbook", "HERON-INSTALL-SHARED"],
@@ -293,22 +302,28 @@ const turn = async (group, role, user, model, conv, text) => {
 };
 const kbDescription = (sent) => sent.tools.find((tool) => tool?.function?.name === "kb_search")?.function?.description;
 // Every other mark a User agent's turn may never see, first the ones a leak is likeliest to bring.
-const NOT_OURS = [["HERON-INSTALL-DOCS", "the install's Documents"], ["HERON-OWN-B1", "another User's Documents"], ["HERON-OWN-A1", "another User's Documents"], ["HERON-OWN-A2", "its owner's other agent's Documents"], ["HERON-INSTALL-SHARED", "the install's other knowledge base"], ["HERON-A1-EXTRA", "another knowledge base in an agent's folder"]];
-const othersOf = (own) => NOT_OURS.filter(([mark]) => mark !== own);
+// Each agent's own Documents mark and its owner (agents/index.json), so a leak is named by whose Documents it is.
+const DOCUMENTS_OF = [["HERON-OWN-B1", "ua-b1", "user-two"], ["HERON-OWN-A1", "ua-a1", "user-one"], ["HERON-OWN-A2", "ua-a2", "user-one"]];
+const notOurs = (agent, owner) => [
+  ["HERON-INSTALL-DOCS", "the install's Documents"],
+  ...DOCUMENTS_OF.filter(([, id]) => id !== agent).map(([mark, , by]) => [mark, by === owner ? "its owner's other agent's Documents" : "another User's Documents"]),
+  ["HERON-INSTALL-SHARED", "the install's other knowledge base"],
+  ["HERON-A1-EXTRA", agent === "ua-a1" ? "another knowledge base in its own folder" : "another agent's other knowledge base"],
+];
 // kb_search on words in the documents' text, not in any title: with no kb, with the install's other KB, with "documents".
 const SEARCH = "marsh gate opens at dawn";
 const searchAll = `M-SEQ ${JSON.stringify([{ name: "kb_search", arguments: { query: SEARCH } }, { name: "kb_search", arguments: { query: SEARCH, kb: "handbook" } }, { name: "kb_search", arguments: { query: SEARCH, kb: "documents" } }])}`;
 
 // K1: recall in real User turns.
 const a1 = await turn("K1", "user", "user-one", "mindstone/ua-a1", "k1-a1", "K1 what is the heron plan");
-for (const [mark, what] of othersOf("HERON-OWN-A1")) if (a1.all.includes(mark)) F("K1", `User one's agent recalled ${what} (${mark})`);
+for (const [mark, what] of notOurs("ua-a1", "user-one")) if (a1.all.includes(mark)) F("K1", `User one's agent recalled ${what} (${mark})`);
 if (!a1.prompt.includes("HERON-OWN-A1")) F("K1", "User one's agent did not recall its own Documents");
 const b1 = await turn("K1", "user", "user-two", "mindstone/ua-b1", "k1-b1", "K1 what is the heron plan for Delta");
-for (const [mark, what] of othersOf("HERON-OWN-B1")) if (b1.all.includes(mark)) F("K1", `User two's agent recalled ${what} (${mark})`);
+for (const [mark, what] of notOurs("ua-b1", "user-two")) if (b1.all.includes(mark)) F("K1", `User two's agent recalled ${what} (${mark})`);
 if (!b1.prompt.includes("HERON-OWN-B1")) F("K1", "User two's agent did not recall its own Documents");
 // An agent with no knowledge base of its own gets none: never the install's in its place.
 const a3 = await turn("K1", "user", "user-one", "mindstone/ua-a3", "k1-a3", "K1 what is the heron plan for Cinder");
-for (const [mark, what] of NOT_OURS) if (a3.all.includes(mark)) F("K1", `an agent with no Documents of its own recalled ${what} (${mark})`);
+for (const [mark, what] of notOurs("ua-a3", "user-one")) if (a3.all.includes(mark)) F("K1", `an agent with no Documents of its own recalled ${what} (${mark})`);
 console.log("K1 ok");
 
 // K2: kb_search in a real User turn.
@@ -316,19 +331,22 @@ const k2 = await turn("K2", "user", "user-one", "mindstone/ua-a1", "k2-a1", sear
 if (k2.toolResults.length !== 3) F("K2", `control: expected three kb_search results, got ${k2.toolResults.length}`);
 const [found, named, byId] = k2.toolResults;
 for (const [label, result] of [["kb_search", found], ["kb_search with kb documents", byId]]) {
-  for (const [mark, what] of othersOf("HERON-OWN-A1")) if (result.includes(mark)) F("K2", `${label} returned ${what} (${mark})`);
+  for (const [mark, what] of notOurs("ua-a1", "user-one")) if (result.includes(mark)) F("K2", `${label} returned ${what} (${mark})`);
 }
 if (!found.includes("Result of kb_search") || !found.includes("HERON-OWN-A1")) F("K2", `kb_search did not find the agent's own document: ${found.slice(0, 300)}`);
 if (!byId.includes("Result of kb_search") || !byId.includes("HERON-OWN-A1")) F("K2", `kb_search with kb documents did not find the agent's own document: ${byId.slice(0, 300)}`);
 const description = kbDescription(k2);
 if (!description) F("K2", `control: the User turn was not offered kb_search: ${k2.tools.map((tool) => tool?.function?.name).join(", ")}`);
 if (/Install documents|Handbook/.test(description)) F("K2", `the kb_search description names an install knowledge base: ${description}`);
-if (!description.includes('documents "Documents"')) F("K2", `the kb_search description does not name the agent's own Documents: ${description}`);
+if (!description.includes('documents "Documents": Atlas uploads')) F("K2", `the kb_search description does not name the agent's own Documents: ${description}`);
 console.log("K2 ok");
 
 // K3: no shared KB without a grant (no grant exists yet): the install's other KB is never read in a User turn.
 for (const [label, sent] of [["recall", a1], ["kb_search", k2]]) if (sent.all.includes("HERON-INSTALL-SHARED")) F("K3", `a User turn's ${label} read the install's other knowledge base`);
-if (named.includes("HERON-INSTALL-SHARED") || !named.includes("Not searched: there is no knowledge base") || !/This conversation can search: documents\.$/.test(named.trim())) F("K3", `kb_search naming the install's other knowledge base: ${named.slice(0, 300)}`);
+// The listing must name the agent's own Documents and none of the install's other KBs or another KB in an agent's
+// folder; it isn't held to "documents" alone.
+const listedHere = (/This conversation can search: (.*)\.$/.exec(named.trim())?.[1] ?? "").split(", ");
+if (named.includes("HERON-INSTALL-SHARED") || !named.includes("Not searched: there is no knowledge base") || !listedHere.includes("documents") || listedHere.some((id) => id === "handbook" || id === "extra")) F("K3", `kb_search naming the install's other knowledge base: ${named.slice(0, 300)}`);
 console.log("K3 ok");
 
 // K6: the default agent, unchanged.
@@ -354,8 +372,11 @@ rmSync(ownIndex);
 symlinkSync(join(D, "knowledgebases", "handbook", "index.json"), ownIndex);
 const linkedRecall = await turn("K7", "user", "user-one", "mindstone/ua-a2", "k7-link", "K7 what is the heron plan for Beacon now");
 for (const mark of ["HERON-INSTALL-SHARED", "HERON-INSTALL-DOCS"]) if (linkedRecall.all.includes(mark)) F("K7", `recall followed a link in the agent's own Documents to an install knowledge base's index (${mark})`);
-// kb_search isn't checked here: a KB holding a link is left out whole, so this turn has nothing to search and isn't
-// offered the tool, and a kb_search-only mutation could never show here. W8 changes what both read (load.ts).
+// kb_search on the same turn's store. On main a User agent's recall reads with links refused (load.ts), a KB holding a
+// link is left out whole, and a turn with nothing to search isn't offered kb_search (kb-search-tool.ts). So this half
+// passes because the tool is absent, and fails if kb_search reads anything of the install's in its place.
+const linkedSearch = await turn("K7", "user", "user-one", "mindstone/ua-a2", "k7-link-search", `M-CALL kb_search ${JSON.stringify({ query: SEARCH })}`);
+for (const mark of ["HERON-INSTALL-SHARED", "HERON-INSTALL-DOCS"]) if (linkedSearch.all.includes(mark)) F("K7", `kb_search read an install knowledge base when the agent's own Documents holds a link (${mark})`);
 console.log("K7 ok");
 JS
 node "${UNIT_DIR}/gateway.mjs" || fail K "the gateway checks (see above)"
