@@ -110,6 +110,7 @@ import {
 } from "./user-agents.js";
 import { finishRemovalsAtStart, handleUserRequest, type UserApiDeps } from "./user-api.js";
 import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, testTurnPause } from "./store-work.js";
+import { confirmTeamsLinkCode, discardTeamsLinkCode, noteTeamsLinkConversation, resolveTeamsLink, teamsLinkCodeIn, type TeamsLink, type TeamsLinkRole } from "./teams-links.js";
 import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
 import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
 import { adminAgentsWriteDepsWithLock, withAdminWriteLock } from "./admin-write-lock.js";
@@ -12554,7 +12555,167 @@ function connectorSendPolicy(connectorId: string, channelConfig: Record<string, 
   return resolveConnectorSendPolicy({ connectorDefault: getConnector(connectorId)?.defaultSendPolicy, channelConfig });
 }
 
+/**
+ * What a Teams message is for #491, before anything is stored: a link code (answered here with a fixed line, never
+ * stored, never given to a model), a 1:1 message from a sender linked to a Console account (their own agent answers
+ * it, as a User turn), or neither (undefined: the connector's agent, as before). Group chats and channels always go
+ * to the connector's agent; only a code posted there is caught, and thrown away.
+ */
+type TeamsUserTurn =
+  | { kind: "handled" }
+  | { kind: "user"; userId: string; role: TeamsLinkRole; agentId: string; store: { ok: true; paths: AgentPaths; record?: UserAgentRecord }; sessionKey: string };
+
+export const TEAMS_LINKED_TEXT =
+  "Done: this Teams account is linked to your MindStone account. What you send me in this 1:1 chat now goes to the agent you choose for Teams in MindStone Console (Settings, Teams). Group chats and channels are unchanged.";
+export const TEAMS_LINK_INVALID_TEXT = "That code isn't valid or has expired. Get a new one in MindStone Console (Settings, Teams) and send it here within 10 minutes.";
+export const TEAMS_LINK_RATE_LIMITED_TEXT = "Too many link attempts from this Teams account. Wait 10 minutes, then send a new code.";
+export const TEAMS_LINK_GROUP_TEXT =
+  "Send a link code to me in a 1:1 chat, never here. Others can read this chat, so that code no longer works: get a new one in MindStone Console (Settings, Teams).";
+export const TEAMS_LINK_OFF_TEXT = "Linking a Teams account to a MindStone account isn't turned on for this install.";
+export const TEAMS_LINK_BROKEN_TEXT = "Teams linking isn't working on this install right now. Tell your MindStone Admin.";
+export const TEAMS_AGENT_UNAVAILABLE_TEXT =
+  "The agent you chose for Teams isn't available. Choose one in MindStone Console (Settings, Teams), then send your message again.";
+/** A Teams 1:1 chat's part of a User agent session key: never the same as a Console conversation's. */
+export function teamsConversationPart(chatId: string | undefined): string {
+  return `teams:${chatId ?? "none"}`;
+}
+
+/**
+ * The gateway's own line in a conversation: no turn ran and nothing is stored. A connector whose replies wait for
+ * approval sends nothing (a draft would be written to the approval queue); the Console shows a link's state itself.
+ */
+async function sendConnectorNotice(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined; replyText: string }): Promise<void> {
+  const { connectorId, ctx, message, running, channelConfig, replyText } = params;
+  if (connectorSendPolicy(connectorId, channelConfig) === "approval_required") {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a notice was not sent: replies wait for approval\n`);
+    return;
+  }
+  const connector = getConnector(connectorId);
+  const outbound = {
+    text: replyText,
+    chatId: message.chatId,
+    threadId: message.threadId,
+    inReplyToMessageId: message.messageId,
+    metadata: { ...(message.chatType ? { chatType: message.chatType } : {}) },
+  };
+  const drain = (queue: ConnectorDeliveryQueue) =>
+    connector ? queue.drain((entry) => sendConnectorOutbound(connectorId, connector, ctx, entry.message), { now: new Date().toISOString() }) : Promise.resolve();
+  const queue = enqueueConnectorReply(connectorId, outbound, running, drain);
+  if (!queue) return;
+  await drain(queue);
+}
+
+async function teamsUserTurn(params: {
+  connectorId: string;
+  ctx: ConnectorContext;
+  message: ConnectorInboundMessage;
+  running: RunningConnector;
+  channelConfig: Record<string, unknown> | undefined;
+  triggerText: string;
+  respond: boolean;
+}): Promise<TeamsUserTurn | undefined> {
+  const { connectorId, ctx, message, running, channelConfig } = params;
+  const config = loadGatewayConfig().config;
+  const dataDir = runtimePathsFromEnv().dataDir;
+  const direct = message.chatType === "direct";
+  const notice = (replyText: string) => sendConnectorNotice({ connectorId, ctx, message, running, channelConfig, replyText });
+  const linkStoreBroken = (error: unknown) => {
+    const detail = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the Teams links file can't be used: ${detail}\n`);
+    writeConnectorRuntimeStatus({ connectorId, state: "running", lastError: `the Teams links file can't be used: ${detail}`, inboundCount: running.inboundCount, deniedCount: running.deniedCount, updatedAt: new Date().toISOString() });
+  };
+
+  // A link code. Never stored, never logged, never given to a model, whatever the chat.
+  const code = teamsLinkCodeIn(params.triggerText) ?? teamsLinkCodeIn(message.text);
+  if (code) {
+    try {
+      if (!direct) {
+        // Others can read a group chat or a channel: a live code posted there is thrown away.
+        if (discardTeamsLinkCode(dataDir, code)) appendAdminAudit(dataDir, { action: "teams_link_code_discarded", connector: connectorId, chatType: message.chatType ?? "unknown" });
+        if (params.respond) await notice(TEAMS_LINK_GROUP_TEXT);
+        return { kind: "handled" };
+      }
+      if (!multiUserEnabled(config)) {
+        await notice(TEAMS_LINK_OFF_TEXT);
+        return { kind: "handled" };
+      }
+      const tenantId = typeof message.metadata?.teamsTenantId === "string" ? message.metadata.teamsTenantId : undefined;
+      if (!message.senderId || !tenantId) {
+        await notice(TEAMS_LINK_INVALID_TEXT);
+        return { kind: "handled" };
+      }
+      const confirmed = confirmTeamsLinkCode(dataDir, { canonicalCode: code, senderAadObjectId: message.senderId, tenantId });
+      if (confirmed.ok) {
+        appendAdminAudit(dataDir, { action: "teams_linked", userId: confirmed.userId, role: confirmed.role, source: "code", relinked: confirmed.relinked });
+        await notice(TEAMS_LINKED_TEXT);
+      } else {
+        appendAdminAudit(dataDir, { action: "teams_link_refused", reason: confirmed.reason });
+        await notice(confirmed.reason === "rate_limited" ? TEAMS_LINK_RATE_LIMITED_TEXT : TEAMS_LINK_INVALID_TEXT);
+      }
+    } catch (error) {
+      linkStoreBroken(error);
+      await notice(TEAMS_LINK_BROKEN_TEXT);
+    }
+    return { kind: "handled" };
+  }
+
+  // A linked sender's 1:1 message. Group chats and channels, and any sender with no link, are answered as before.
+  if (!direct || !message.senderId || !multiUserEnabled(config)) return undefined;
+  let link: TeamsLink | undefined;
+  try {
+    link = resolveTeamsLink(dataDir, message.senderId);
+  } catch (error) {
+    // Never answered as an unlinked sender's: that would send a User's words to the connector's agent.
+    linkStoreBroken(error);
+    if (params.respond) await notice(TEAMS_LINK_BROKEN_TEXT);
+    return { kind: "handled" };
+  }
+  if (!link) return undefined;
+  const caller = turnCallerOf({ userId: link.userId, userRole: link.role }, true);
+  // The agent chosen in the Console, else the User's first agent. An Admin's default is the connector's agent, and a
+  // User with no agent of their own keeps it too: answered as before linking.
+  const agentId = link.agentId ?? (link.role === "admin" ? undefined : ownedUserAgents(config, caller)[0]?.id);
+  if (!agentId) return undefined;
+  // One answer for an agent that is missing, removed, or no longer this User's.
+  const store = claimsUserAgent(agentId) ? turnAgentStore(agentId, config, caller) : undefined;
+  if (!store?.ok || !isUserAgentStore(store.paths) || !holdStoreFor(message, store.paths)) {
+    if (params.respond) await notice(TEAMS_AGENT_UNAVAILABLE_TEXT);
+    return { kind: "handled" };
+  }
+  // A User agent's model is fixed (#391, #417): an agent with none to run on is answered in words, nothing stored.
+  const modelRefusal = await userAgentModelRequestRefusal(config, store.record, agentId, undefined);
+  if (modelRefusal) {
+    if (params.respond) await notice(modelRefusal);
+    return { kind: "handled" };
+  }
+  try {
+    if (message.chatId) noteTeamsLinkConversation(dataDir, message.senderId, message.chatId);
+  } catch {
+    // only the reset route reads it
+  }
+  return { kind: "user", userId: link.userId, role: link.role, agentId, store, sessionKey: userAgentSessionKey(caller, agentId, teamsConversationPart(message.chatId)) };
+}
+
+/** A Teams User turn's model calls count against its User (#323): the route takes the user from here. */
+function inTeamsUserAttribution<T>(userTurn: { userId: string } | undefined, agentId: string, run: () => Promise<T>): Promise<T> {
+  return userTurn ? withUsageAttribution({ userId: userTurn.userId, audience: "agent_owner", agentId }, run) : run();
+}
+
 async function handleConnectorInbound(params: {
+  connectorId: string;
+  ctx: ConnectorContext;
+  message: ConnectorInboundMessage;
+  running: RunningConnector;
+}): Promise<void> {
+  try {
+    await handleConnectorInboundTurn(params);
+  } finally {
+    // A User agent's store held for this message (#491) is let go whatever happened.
+    releaseHolds(params.message);
+  }
+}
+
+async function handleConnectorInboundTurn(params: {
   connectorId: string;
   ctx: ConnectorContext;
   message: ConnectorInboundMessage;
@@ -12578,11 +12739,15 @@ async function handleConnectorInbound(params: {
   }
 
   const trigger = shouldTriggerConnectorReply(connectorTriggerPolicyFromChannelConfig(channelConfig), message);
-  const agentId = ctx.config?.routing?.defaultAgentId ?? "default";
+  // Teams (#491): a link code is answered here and goes no further; a linked sender's 1:1 message goes to their agent.
+  const teamsTurn = connectorId === "teams" ? await teamsUserTurn({ connectorId, ctx, message, running, channelConfig, triggerText: trigger.text, respond: trigger.respond }) : undefined;
+  if (teamsTurn?.kind === "handled") return;
+  const userTurn = teamsTurn?.kind === "user" ? teamsTurn : undefined;
+  const agentId = userTurn?.agentId ?? ctx.config?.routing?.defaultAgentId ?? "default";
   // The agent's store, resolved once (#391): the message, its context and the turn are all in it. A default agent id
   // with no store a connector may use (a "ua-" id) takes nothing: the message is not stored or answered.
   // A connector has no User: it owns no User agent (#391).
-  const store = turnAgentStore(agentId, ctx.config, INSTALL_CALLER);
+  const store = userTurn ? userTurn.store : turnAgentStore(agentId, ctx.config, INSTALL_CALLER);
   if (!store.ok) {
     console.warn(`[mindstone] connector ${connectorId}: a message was not stored or answered: routing.defaultAgentId names an agent a connector can't use`);
     return;
@@ -12590,7 +12755,7 @@ async function handleConnectorInbound(params: {
   // A removed agent (#675), read against the config as it is now: nothing is stored. A message that triggers a reply
   // gets the notice, posted as any reply is, to every sender the access policy admits (the connector's agent is the
   // Admin's choice for the channel); the runtime status says what to fix.
-  const connectorRemoved = removedAgentFor(loadGatewayConfig().config, agentId);
+  const connectorRemoved = userTurn ? undefined : removedAgentFor(loadGatewayConfig().config, agentId);
   if (connectorRemoved) {
     writeConnectorRuntimeStatus({
       connectorId,
@@ -12625,7 +12790,7 @@ async function handleConnectorInbound(params: {
   }
   // The config as it is now (as the route will read it), not as it was when the connector started.
   const connectorClassification = classificationPolicyFor(loadGatewayConfig().config);
-  const baseSessionKey = connectorSessionKey({ config: ctx.config, connectorId, agentId, message });
+  const baseSessionKey = userTurn ? userTurn.sessionKey : connectorSessionKey({ config: ctx.config, connectorId, agentId, message });
   // A conversation whose classification level was reset runs in a fresh session (§3.3). Only while
   // classification is on: off, the key is the connector's own, as before.
   const sessionKey = connectorClassification.enabled ? rotatedSessionKey(baseSessionKey, { paths: store.paths }) : baseSessionKey;
@@ -12633,11 +12798,12 @@ async function handleConnectorInbound(params: {
   // One decision for the transcript's ownerTurn and the run's audience: the
   // owner's DM, or the owner's turn in an ownerChannels channel. The session
   // key above collapses on DMs only, so a channel owner turn keeps its own.
-  const ownerTurn = isConnectorOwnerTurn({ config: ctx.config, connectorId, message });
+  // A linked sender's turn on their own agent is that agent's owner's (#491).
+  const ownerTurn = userTurn ? true : isConnectorOwnerTurn({ config: ctx.config, connectorId, message });
 
   // toolSenders keep tools on a non-owner turn (in toolChannels, when set);
   // the audience above is unchanged.
-  const toolsAllowed = isConnectorToolSender({ config: ctx.config, connectorId, message });
+  const toolsAllowed = userTurn ? false : isConnectorToolSender({ config: ctx.config, connectorId, message });
   // Earlier messages the connector fetched (Synapse contextMessages): their
   // own transcript event, kept out of recall, so channel history is never
   // stored as the sender's words; the prompt gets the same framed block. On
@@ -12711,11 +12877,12 @@ async function handleConnectorInbound(params: {
   const answerEveryTrigger = connectorImpl?.answerEveryTrigger === true;
   const deadlineMs = answerEveryTrigger ? connectorImpl?.answerDeadlineMs?.(channelConfig) : undefined;
   let runId: string | undefined;
-  const route = runConfiguredRoute({
+  const route = inTeamsUserAttribution(userTurn, agentId, () => runConfiguredRoute({
     sessionKey,
     agentId,
     agentPaths: store.paths,
-    audience: ownerTurn ? "owner" : "non_owner",
+    // A linked sender on their own agent runs as a User turn (#491), as in the Console.
+    audience: userTurn ? "agent_owner" : ownerTurn ? "owner" : "non_owner",
     // Read again below, when the reply is sent or held (#298).
     repliesHeldForApproval: connectorSendPolicy(connectorId, channelConfig) === "approval_required",
     toolsAllowed,
@@ -12725,11 +12892,15 @@ async function handleConnectorInbound(params: {
     ...(connectorClassification.enabled ? { rotationBase: baseSessionKey } : {}),
     // A connector that answers every trigger posts the turn's final text
     // only; every other connector keeps the last non-empty assistant text.
-    metadata: { connector: connectorId, ...(answerEveryTrigger ? { [PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY]: true } : {}) },
+    metadata: {
+      connector: connectorId,
+      ...(answerEveryTrigger ? { [PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY]: true } : {}),
+      ...(userTurn ? { [AGENT_OWNER_METADATA_KEY]: new AgentOwnerUser(userTurn.userId) } : {}),
+    },
     onRunStarted: (id) => {
       runId = id;
     },
-  }).then(
+  })).then(
     (routed) => ({ kind: "routed" as const, routed }),
     (error: unknown) => ({ kind: "threw" as const, error }),
   );
@@ -12777,7 +12948,7 @@ async function handleConnectorInbound(params: {
       // gets the setup line in the conversation, the owner's with where to finish setup, anyone else's without.
       recordFailure("an inbound message was not answered by a model: setup isn't finished (no model or routing configured)");
       // The Admin's line says where setup is, so it goes only to the owner in a direct message; a shared or owner channel is read by others.
-      const setupAudience: RouteAudience = ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId)) ? "owner" : "non_owner";
+      const setupAudience: RouteAudience = (userTurn ? userTurn.role === "admin" : ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId))) ? "owner" : "non_owner";
       replyText = setupIncompleteText(setupAudience);
       // recordSetupIncomplete logs the one line for this answer (#593), naming the connector, never the message id.
       recordSetupIncomplete({ sessionKey, agentId, audience: setupAudience, source, paths: store.paths, metadata: { source: "connector", connector: connectorId, messageId: message.messageId } });
@@ -12797,7 +12968,7 @@ async function handleConnectorInbound(params: {
       // only to the owner in a direct message; a shared or owner channel is read by others. The turn's log line and
       // transcript event are the route's, one each, so this adds neither.
       recordFailure("an inbound message was not answered by a model: the provider refused it because the account is out of quota");
-      const quotaAudience: RouteAudience = ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId)) ? "owner" : "non_owner";
+      const quotaAudience: RouteAudience = (userTurn ? userTurn.role === "admin" : ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId))) ? "owner" : "non_owner";
       const refusal = providerQuotaOf(routed.body);
       replyText = refusal ? providerQuotaText(quotaAudience, refusal) : PROVIDER_QUOTA_USER_TEXT;
     } else if (routed.status !== 200) {

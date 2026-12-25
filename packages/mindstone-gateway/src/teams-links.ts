@@ -223,6 +223,24 @@ export function confirmTeamsLinkCode(
   return { ok: true, userId: entry.userId, role: entry.role, relinked: relinked || (previous !== undefined && previous.userId !== entry.userId) };
 }
 
+/**
+ * Throw away a live code that was posted where others can read it (a group chat or a channel): it can't be used
+ * after that, and the User gets a new one. True when a code matched. Every hash is compared in constant time.
+ */
+export function discardTeamsLinkCode(dataDir: string, canonicalCode: string): boolean {
+  const file = readLinksFile(dataDir);
+  const wanted = Buffer.from(hashCode(canonicalCode), "hex");
+  let found: string | undefined;
+  for (const hash of Object.keys(file.codes)) {
+    const stored = Buffer.from(hash, "hex");
+    if (stored.length === wanted.length && timingSafeEqual(stored, wanted)) found = hash;
+  }
+  if (!found) return false;
+  delete file.codes[found];
+  writeLinksFile(dataDir, file);
+  return true;
+}
+
 /** The link for a Teams sender, from every source (#393 adds Entra sign-in as the second), or undefined. */
 export function resolveTeamsLink(dataDir: string, senderAadObjectId: string): TeamsLink | undefined {
   const sender = senderAadObjectId.trim().toLowerCase();
