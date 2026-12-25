@@ -50,6 +50,8 @@ import {
   type UserAgentRecord,
 } from "@mindstone-agent/core";
 import { decideAdminAccess } from "./admin-api.js";
+import { conversationIdOf, planAnswer, workingNoteAnswer, type AgentDataStore, type RouteAnswer, type WorkingNoteSettings } from "./agent-data-routes.js";
+import { identityRefusal } from "./identity-signature.js";
 import { callerOwns, claimsUserAgent, type TurnCaller } from "./user-agents.js";
 
 /** What the routes take from the gateway (index.ts), so this module never imports it. */
@@ -78,7 +80,47 @@ export type UserApiDeps = {
   /** The admin write lock (approvals are decided under it, as on the admin route). */
   withWriteLock: <T>(work: () => T | Promise<T>) => Promise<T>;
   indexMemoryNow: (config: MindStoneConfig | undefined, paths: AgentPaths) => void;
+  /** The one sink for an agent's data outside the turn (agentDataStore, #531): the turn's owner check, then the store. */
+  agentDataStore: (input: { surface: "owner"; agentId: string; config: MindStoneConfig | undefined; caller: TurnCaller }) => { ok: true; store: AgentDataStore } | { ok: false };
+  /** Whether the identity check verified a request signature on this request (#394): never the raw headers. */
+  signedRequest: (req: IncomingMessage) => boolean;
+  /** Holds a store for the rest of the request (holdStoreFor), so a removal waits; false when the agent is gone. */
+  holdStore: (req: IncomingMessage, paths: AgentPaths) => boolean;
+  /** The install's working-note settings, as the admin route shows them. */
+  workingNoteSettings: (config: MindStoneConfig | undefined) => WorkingNoteSettings;
 };
+
+/**
+ * The routes for an agent's own data (#531), each `/user/agents/<ua-id>/…` and each a body in agent-data-routes.ts that
+ * the admin mount shares. One row per route: what follows the agent id, and its body.
+ */
+type AgentDataRoute = (store: AgentDataStore, params: string[], context: { req: IncomingMessage; config: MindStoneConfig | undefined; deps: UserApiDeps }) => RouteAnswer;
+const AGENT_DATA_ROUTES: ReadonlyArray<{ path: RegExp; run: AgentDataRoute }> = [
+  // A conversation's plan: GET shows it, DELETE clears it (holding the store). The key is the turn's, from the caller.
+  { path: /^\/conversations\/([^/]+)\/plan$/, run: (store, [segment], { req, config, deps }) => {
+    const conversationId = conversationIdOf(segment!);
+    if (conversationId === undefined) return { status: 400, body: { ok: false, error: "a plan needs a conversation id (one line, at most 256 characters)", code: "conversation_invalid" } };
+    return planAnswer(store, { method: req.method, conversationId, config, hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody });
+  } },
+  // A conversation's working note: GET. The key is the turn's, from the caller; never a session key from the request.
+  { path: /^\/conversations\/([^/]+)\/working-note$/, run: (store, [segment], { req, config, deps }) => {
+    if (req.method !== "GET") return { status: 405, body: { ok: false, error: "This route takes GET.", code: "method_not_allowed" } };
+    const conversationId = conversationIdOf(segment!);
+    if (conversationId === undefined) return { status: 400, body: { ok: false, error: "a working note needs a conversation id (one line, at most 256 characters)", code: "conversation_invalid" } };
+    return workingNoteAnswer(store, store.sessionKeyFor(conversationId), deps.workingNoteSettings(config));
+  } },
+];
+
+/** The agent-data route a path names: its agent id segment, the row and its parameters. */
+function agentDataRouteOf(route: string): { agentId: string; run: AgentDataRoute; params: string[] } | undefined {
+  const head = /^\/user\/agents\/([^/]+)(\/.+)$/.exec(route);
+  if (!head) return undefined;
+  for (const row of AGENT_DATA_ROUTES) {
+    const match = row.path.exec(head[2]!);
+    if (match) return { agentId: head[1]!, run: row.run, params: match.slice(1) };
+  }
+  return undefined;
+}
 
 // --- Models Users may choose (the install's list, or routing.defaultModel alone when there is none) ---
 
@@ -236,6 +278,15 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
   // The role as the identity check recorded it (#394), as the gateway's other any-role routes (usage, a plan) read it.
   const gate = decideAdminAccess({ config, configPath, headers: req.headers, userRole: deps.userRoleOf(req), anyRole: true });
   if (!gate.allowed) return deps.sendJson(res, gate.status, { ok: false, error: gate.error });
+  const route = url.pathname;
+  const dataRoute = agentDataRouteOf(route);
+  // An agent's data (#531) is for a signed User identity only (#394): the service token with no signature (the install
+  // caller) gets the identity refusal before any agent is looked up. Headers sent unsigned, or a signature that doesn't
+  // verify, were already refused by the identity check before this route ran.
+  if (dataRoute && !deps.signedRequest(req)) {
+    const refusal = identityRefusal("identity_signature_required");
+    return deps.sendJson(res, refusal.status, { ok: false, error: refusal.error, code: refusal.code });
+  }
   const caller = deps.callerOf(req);
   if (!caller.ownerKey) return deps.sendJson(res, 400, { ok: false, error: "A User's agents need the user they belong to (x-mindstone-user-id) and their role (x-mindstone-user-role).", code: "user_required" });
   const ownerKey = caller.ownerKey;
@@ -295,7 +346,16 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
     }
     deps.sendJson(res, 200, { ok: true, removed: agentId });
   };
-  const route = url.pathname;
+
+  if (dataRoute) {
+    // The sink first, before any parameter is read: every agent this caller can't use gets the same 404 bytes.
+    const data = deps.agentDataStore({ surface: "owner", agentId: dataRoute.agentId, config, caller });
+    if (!data.ok) return notFound(dataRoute.agentId);
+    const answer = dataRoute.run(data.store, dataRoute.params, { req, config, deps });
+    if (answer.status === 404 && answer.body === deps.agentUnavailableBody) return notFound(dataRoute.agentId);
+    deps.sendJson(res, answer.status, answer.body);
+    return;
+  }
 
   if (route === "/user/agents" && req.method === "GET") {
     const details = await deps.modelDetails(config);
