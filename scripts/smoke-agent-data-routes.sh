@@ -418,7 +418,9 @@ await group("OFF", async () => {
 
 if (failed) { console.error(`${failed} group(s) failed`); process.exit(1); }
 JS
-node "${UNIT_DIR}/gateway.mjs"
+# SMOKE_CONTINUE=1: the guard below still runs after a failed group, so a run against the base commit names every one.
+groups_failed=0
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/gateway.mjs" || groups_failed=1; else node "${UNIT_DIR}/gateway.mjs"; fi
 
 # --- S: the guard, a source scan (last, so each behavior mutant is named by its own check first) ---
 cat >"${UNIT_DIR}/guard.mjs" <<'JS'
@@ -558,6 +560,7 @@ if (format < 0 || lookup < 0 || format > lookup) F("agentDataStore doesn't check
 console.log(`S ok (${routeCalls} sink-store calls in agent-data-routes.ts; ${allowed.size} allowlisted call sites elsewhere)`);
 JS
 node "${UNIT_DIR}/guard.mjs"
+[[ "${groups_failed}" -eq 0 ]] || fail groups "a group above failed"
 
 SMOKE_REACHED_END=1
 echo "Agent data routes smoke test passed."

@@ -3702,7 +3702,9 @@ const ROUTE_USER_AGENT_ID = /^ua-[a-z0-9]{1,61}$/;
  *
  * The answer is the only way to get an AgentDataStore (agent-data-routes.ts), which the route bodies take.
  */
-export function agentDataStore(input: { surface: "admin" | "owner"; agentId: string; config: MindStoneConfig | undefined; caller: TurnCaller }): { ok: true; store: AgentDataStore } | { ok: false } {
+export function agentDataStore(input:
+  | { surface: "admin"; agentId: string; config: MindStoneConfig | undefined; caller: TurnCaller; consoleUser: { userId: string | undefined; owner: boolean } }
+  | { surface: "owner"; agentId: string; config: MindStoneConfig | undefined; caller: TurnCaller }): { ok: true; store: AgentDataStore } | { ok: false } {
   const { caller } = input;
   if (input.surface === "owner" && !ROUTE_USER_AGENT_ID.test(input.agentId)) return { ok: false };
   const agentId = input.surface === "admin" ? DEFAULT_AGENT_ID : input.agentId;
@@ -3711,13 +3713,14 @@ export function agentDataStore(input: { surface: "admin" | "owner"; agentId: str
   const user = resolved.paths.store === "user";
   if (input.surface === "owner" && (!user || !resolved.record)) return { ok: false };
   if (input.surface === "admin" && user) return { ok: false };
+  const consoleUser = input.surface === "admin" ? input.consoleUser : undefined;
   const sessionKeyFor = user
     ? (conversationId: string) => userAgentSessionKey(caller, agentId, conversationId)
     : (conversationId: string) => {
-      // Today's Console key for this caller, as the chat turn builds it (requestAudience): the owner (role "admin", or no
-      // role at all) by their id, anyone else as `non-owner:<id>`.
-      if (!caller.userId) throw new Error("a conversation's key needs the caller's user id");
-      return consoleConversationSessionKey(caller.role === "user" ? `non-owner:${caller.userId}` : caller.userId, conversationId);
+      // Today's Console key for the forwarded user, as the chat turn builds it (requestAudience): the owner (role
+      // "admin", or no role header at all) by their id, anyone else as `non-owner:<id>`.
+      if (!consoleUser?.userId) throw new Error("a conversation's key needs the forwarded user id");
+      return consoleConversationSessionKey(consoleUser.owner ? consoleUser.userId : `non-owner:${consoleUser.userId}`, conversationId);
     };
   const store = Object.freeze({ paths: resolved.paths, agentId, store: user ? "user" : "default", ...(resolved.record ? { record: resolved.record } : {}), sessionKeyFor }) as unknown as AgentDataStore;
   return { ok: true, store };
@@ -5668,7 +5671,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       // The default store, through the one sink (#531): never a User agent's, whoever asks. Their plans are on
       // /user/agents/<ua-id>/conversations/<id>/plan.
-      const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)) });
+      const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
       if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
       const conversationId = conversationIdOf(planPath[1]!);
       if (!userId || conversationId === undefined) {
@@ -5891,7 +5894,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // with their citations, and how many owner messages wait for the next update.
     // The default store only, through the one sink (#531): a User agent's note is read on its owner's route, by
     // conversation (/user/agents/<ua-id>/conversations/<id>/working-note), so a key naming one finds nothing here.
-    const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)) });
+    const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
     if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
     const sessionKey = url.searchParams.get("sessionKey");
     if (!isWorkingNoteSessionKey(sessionKey)) {
