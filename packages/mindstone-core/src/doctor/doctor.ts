@@ -86,6 +86,8 @@ export type MindStoneDoctorEmbeddingProbe = {
 
 export type MindStoneDoctorOptions = {
   env?: NodeJS.ProcessEnv;
+  /** The owner lookup for the Teams certificate's key file and the data folder (#480); tests pass their own. */
+  fileOwner?: (path: string) => { uid: number };
   /** Running in a Docker container; defaults to whether /.dockerenv exists (#242). */
   inContainer?: boolean;
   providerDiscovery?: MindStoneDoctorProviderDiscovery;
@@ -1591,7 +1593,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     } else {
       const { certificate } = loaded;
       const problems = [...loaded.warnings];
-      const ownerProblem = clientKeyOwnerProblem(certificate.keyPath, paths.dataDir);
+      const ownerProblem = clientKeyOwnerProblem(certificate.keyPath, paths.dataDir, options.fileOwner);
       if (ownerProblem) problems.push(ownerProblem);
       check(
         checks,

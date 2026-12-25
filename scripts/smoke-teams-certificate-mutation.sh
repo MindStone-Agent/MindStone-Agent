@@ -70,7 +70,7 @@ the doctor passes a certificate beside a client secret (#480 review)|packages/mi
 the admin PATCH doesn't count the certificate as the secret's field (#480 review)|packages/mindstone-gateway/src/connectors/teams.ts|  tokenFile: ["tokenFile", "tokenEnv", "certificateFile", "certificateKeyFile"],|  tokenFile: ["tokenFile", "tokenEnv"],
 the admin PATCH doesn't count a secret as the certificate's field (#480 review)|packages/mindstone-gateway/src/connectors/teams.ts|  certificateFile: ["certificateFile", "certificateKeyFile", "tokenFile", "tokenEnv"],|  certificateFile: ["certificateFile"],
 the doctor's owner rule passes any owner (#480 review)|packages/mindstone-core/src/channels/client-certificate.ts|  if (keyUid === dataUid) return undefined;|  if (keyUid >= 0) return undefined;
-a chain file read for its first certificate only (#480 review)|packages/mindstone-core/src/channels/client-certificate.ts|  const certificate = certificates.find((candidate) => candidate.checkPrivateKey(privateKey));|  const certificate = certificates[0]!.checkPrivateKey(privateKey) ? certificates[0] : undefined;
+a chain file read for its first certificate only (#480 review)|packages/mindstone-core/src/channels/client-certificate.ts|  const certificate = certificates.find((candidate) => candidate.checkPrivateKey(privateKey));|  const certificate = certificates[0]?.checkPrivateKey(privateKey) ? certificates[0] : undefined;
 the key not registered for redaction (#480 review)|packages/mindstone-gateway/src/connectors/teams.ts|    ctx.registerSecret?.(loaded.certificate.keyPem);|    void loaded.certificate.keyPem;
 the assertion not registered for redaction (#480 review)|packages/mindstone-gateway/src/connectors/teams.ts|  ctx.registerSecret?.(assertion);|  void assertion;
 EOT

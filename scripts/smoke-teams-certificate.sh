@@ -23,7 +23,8 @@ set -euo pipefail
 #      invalid_client), with no key and no assertion in it; and the admin PATCH refuses a secret beside the host's
 #      certificate, half a certificate and no credential at all, while an unrelated change saves
 #   C7 a secret and a certificate together, and a certificate whose key is another's, fail VISIBLY at startup
-#   C8 the doctor: ready, a key file others can read, a secret beside the certificate, an expired certificate
+#   C8 the doctor: ready, a key file others can read, a key another user owns, a secret beside the certificate, an
+#      expired certificate
 #   C9 no key text and no assertion in logs, status, audit, Test answers or doctor output
 # Binds gateway port base+152 and stub port base+153.
 
@@ -409,6 +410,13 @@ const both = line();
 writeFileSync(configPath, original);
 assert.equal(both?.severity, "fail", `C8 a secret beside the certificate fails: ${JSON.stringify(both)}`);
 assert.ok(both?.detail?.includes("not both") && both.detail.includes("remove tokenFile and tokenEnv"), `C8 the doctor says what to remove: ${both?.detail}`);
+// The doctor checks the key's owner against the data folder's (a file another user owns can't be made without root,
+// so the owner lookup is the doctor's own option here).
+const keyPathSeen: string[] = [];
+const notMine = getMindStoneDoctorReport({ env: process.env, fileOwner: (path) => { keyPathSeen.push(path); return { uid: path.endsWith("teams.key") ? 0 : 1000 }; } }).checks.find((c) => c.id === "connector.teams.certificate");
+assert.equal(notMine?.severity, "warn", `C8 a key another user owns is a warning: ${JSON.stringify(notMine)}`);
+assert.ok(notMine?.detail?.includes("owned by uid 0, not uid 1000, which owns the data folder"), `C8 the owner warning names both: ${notMine?.detail}`);
+assert.ok(keyPathSeen.some((path) => path.endsWith("certs/teams.key")), "C8 the owner lookup was asked about the key file");
 const RealDate = Date;
 const later = new RealDate(RealDate.now() + 400 * 86_400_000);
 // The doctor reads "now" from the clock: a year on, the 90-day certificate has expired.
@@ -417,7 +425,7 @@ const expired = line();
 globalThis.Date = RealDate;
 assert.equal(expired?.severity, "fail", `C8 an expired certificate fails: ${JSON.stringify(expired)}`);
 assert.ok(expired?.detail?.includes("expired on"), "C8 the doctor says when it expired");
-console.log("ok C8 the doctor: ready, others can read the key, a secret beside the certificate, expired");
+console.log("ok C8 the doctor: ready, others can read the key, a key another user owns, a secret beside the certificate, expired");
 TS
 
 # --- C9: no key text and no assertion anywhere they could leak ---
