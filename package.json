@@ -268,6 +268,8 @@
     "smoke:user-agents-routes-mutation": "./scripts/smoke-user-agents-routes-mutation.sh",
     "smoke:agent-data-routes": "./scripts/smoke-agent-data-routes.sh",
     "smoke:agent-data-routes-mutation": "./scripts/smoke-agent-data-routes-mutation.sh",
+    "smoke:user-agent-kb": "./scripts/smoke-user-agent-kb.sh",
+    "smoke:user-agent-kb-mutation": "./scripts/smoke-user-agent-kb-mutation.sh",
     "smoke:teams-admin-mutation": "./scripts/smoke-teams-admin-mutation.sh",
     "smoke:teams-secret-refs": "./scripts/smoke-teams-secret-refs.sh",
     "smoke:email": "./scripts/smoke-email.sh",
