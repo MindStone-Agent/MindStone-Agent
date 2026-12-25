@@ -35,12 +35,10 @@ set -euo pipefail
 #      over-long id never reach a store
 #   OFF with Users' agents off, the data routes are the gateway's plain "not found", for a real id and an unknown one
 #   S  the guard (a source scan of packages/mindstone-gateway/src and its subfolders, test files included, run last),
-#      then its own rows on seeded copies of the source (GS). The scan counts references to the listed functions
-#      written as plain identifiers in the TypeScript and JavaScript sources, against an exact allowlist; it also
+#      then its own rows on seeded copies of the source (GS). The scan checks references to the listed functions against an exact allowlist; it also
 #      fails a call in agent-data-routes.ts without `store.paths` and a data route that doesn't call the sink first.
 #      It's a tripwire for the common way a new reader would be added, not a proof that every reader goes through the
-#      sink: isolation rests on the sink and the owner check. Anything not written as a plain listed identifier is
-#      outside what it sees. Its cast check counts `as AgentDataStore`, `as unknown as AgentDataStore` and `as any` in
+#      sink: isolation rests on the sink and the owner check. Its cast check counts `as AgentDataStore`, `as unknown as AgentDataStore` and `as any` in
 #      files that name the type; other ways of forging the type are outside what it sees
 #   Binds gateway port base+152 (serialize per smoke protocol).
 

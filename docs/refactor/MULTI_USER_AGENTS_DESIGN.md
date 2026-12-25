@@ -338,13 +338,12 @@ store for its owner only (an Admin reaches their own User agents here), with the
 user as the turn builds it, never taken from the request. Those routes take a signed User identity (the install
 caller gets `user_required`, as on every `/user` route), check the id's format before any lookup, and give everyone
 else the turn's 404, with the same status, body and headers. A source scan in CI (`smoke:agent-data-routes`, check
-S) covers the gateway's `src` folder and its subfolders, test files included. The scan counts references to the
-listed functions written as plain identifiers in the TypeScript and JavaScript sources. It's a tripwire for the
+S) covers the gateway's `src` folder and its subfolders, test files included. It's a tripwire for the
 common way a new reader would be added, not a proof that every reader goes through the sink: isolation rests on the
-sink and the owner check. Anything not written as a plain listed identifier is outside what it sees. Its cast check
+sink and the owner check. Its cast check
 counts `as AgentDataStore`, `as unknown as AgentDataStore` and `as any` in files that name the type; other ways of
 forging the type are outside what it sees. Timing is a residual too: an existing agent id answers a fraction of a
-millisecond slower than a missing one, because it touches the disk; agent ids are random, so that gives nothing
+millisecond slower than a missing one, because only an existing id goes on to the folder checks; agent ids are random, so that gives nothing
 usable. Rows 7, 8 and 18 (the learned list, weights, files out) follow in the next slices.
 
 ### 4.2 Target entities

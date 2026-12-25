@@ -7,10 +7,8 @@
  *   for this request, after the turn's owner check. No body resolves a store, names a session key from the request on
  *   the owner mount, or reads any path but the store's (`store.paths`).
  * - The guard in scripts/smoke-agent-data-routes.sh (check S) scans packages/mindstone-gateway/src and its
- *   subfolders, test files included. The scan counts references to the listed functions written as plain identifiers
- *   in the TypeScript and JavaScript sources. It's a tripwire for the common way a new reader would be added, not a
- *   proof that every reader goes through the sink: isolation rests on the sink and the owner check. Anything not
- *   written as a plain listed identifier is outside what it sees.
+ *   subfolders, test files included. It's a tripwire for the common way a new reader would be added, not a
+ *   proof that every reader goes through the sink: isolation rests on the sink and the owner check.
  * - An AgentDataStore is built only by the sink: its brand is a symbol this module declares and never exports. The
  *   guard's cast check counts `as AgentDataStore`, `as unknown as AgentDataStore` and `as any` in files that name the
  *   type (one, in the sink); other ways of forging the type are outside what it sees.
