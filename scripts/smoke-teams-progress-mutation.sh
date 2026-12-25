@@ -4,10 +4,8 @@
 # and fails this check. Every mutant must build (a mutant that doesn't compile is a failure of this check, never a
 # kill). The working tree is never changed: mutants are built in a temporary copy that links node_modules and vendor.
 # Binds the smoke's ports (base+164 and stub base+165), one mutant at a time. Takes a while.
-# Not mutants, on purpose:
-# - "stops on one ending but not another": one finally stops progress for every ending of the run (answered, failed,
-#   thrown, past its deadline), so no single edit can make one ending skip it; "progress never stops" stands for all of
-#   them, and P1 (answered), P2 (failed) and P5 (held for approval) each check their own ending.
+# One finally stops progress for every ending of the run; besides "progress never stops", one mutant per ending skips
+# the stop for that ending only: answered (P0, P1), failed (P2), held for approval (P5).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -64,6 +62,9 @@ the line under approval isn't audited|packages/mindstone-gateway/src/index.ts|  
 the line goes out without its audit line|packages/mindstone-gateway/src/index.ts|      if (!auditUnreviewedNotice(connectorId, "teams_still_working", chatId)) return;|      auditUnreviewedNotice(connectorId, "teams_still_working", chatId);
 typing skips the reply's conversation checks|packages/mindstone-gateway/src/connectors/teams.ts|    const reference = replyReference(target.chatId, settings);\n    const token = await botToken(ctx, settings);\n    const url = `${reference.serviceUrl|    const reference = readConversationCache().conversations[target.chatId] ?? replyReference(target.chatId, settings);\n    const token = await botToken(ctx, settings);\n    const url = `${reference.serviceUrl
 group chats get no typing|packages/mindstone-gateway/src/index.ts|  if (message.chatType !== "channel") {\n    const first = setTimeout(() => {|  if (message.chatType === "direct") {\n    const first = setTimeout(() => {
+the stop is skipped when replies are held|packages/mindstone-gateway/src/index.ts|    await stopProgress?.();|    if (connectorSendPolicy(connectorId, channelConfig) !== "approval_required") await stopProgress?.();
+the stop is skipped when the turn fails|packages/mindstone-gateway/src/index.ts|    await stopProgress?.();|    if (await route.then((ended) => ended.kind === "routed" && ended.routed.status === 200)) await stopProgress?.();
+the stop is skipped when the turn is answered|packages/mindstone-gateway/src/index.ts|    await stopProgress?.();|    if (await route.then((ended) => ended.kind !== "routed" {PIPE}{PIPE} ended.routed.status !== 200)) await stopProgress?.();
 EOT
 
 killed=0
