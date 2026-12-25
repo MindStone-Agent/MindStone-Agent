@@ -7,7 +7,7 @@ set -euo pipefail
 # change is a change of memory.embeddingProvider's model (m1, then m2, then m3), which the gateway reads per request.
 # Seeded, each embedded with m1 as ingest does: the install's Documents and an install KB (garage: sedans); User one's
 # agents Atlas (ua-a1: bread), Beacon (ua-a2: tomatoes, Ranked Recall off), Cinder (ua-a3: its index.json a link to
-# Delta's index), Ember (ua-a4: violins, also holding a folder source, a URL source, a source file that became a link and
+# its own index moved to the host), Ember (ua-a4: violins, also holding a folder source, a URL source, a source file that became a link and
 # a removed document in its index) and Flint (ua-a5: eight parts, for a removal mid-run); User two's agent Delta (ua-b1:
 # boats). Rows:
 #   U0 control with m1: each store's vectors say m1; the doctor counts 5 current, 1 can't be read; Atlas recalls its
@@ -197,10 +197,12 @@ await uploaded(store("ua-b1"), [{ title: "delta.md", content: "# Delta notes\n\n
 await uploaded(store("ua-a3"), [{ title: "cinder.md", content: "# Cinder notes\n\nThe candle glow fades. MARK-A3\n" }]);
 // Flint: eight parts, so a run over it takes a while when the embedder is slow for it.
 await uploaded(store("ua-a5"), Array.from({ length: 8 }, (_, n) => ({ title: `flint-${n}.md`, content: `# Flint part ${n}\n\nThe lantern part ${n}. MARK-A5\n` })));
-// Cinder: its index.json made a link to Delta's index, as a host could put it there (after it was embedded).
+// Cinder: its index.json moved to the host and linked back, as a host could put it there (after it was embedded). The
+// link's target is its own index, so every entry still names a file in its own sources folder: only the link rule
+// leaves it out.
 const cinderIndex = join(store("ua-a3"), "documents", "index.json");
-rmSync(cinderIndex);
-symlinkSync(join(store("ua-b1"), "documents", "index.json"), cinderIndex);
+renameSync(cinderIndex, join(D, "host-cinder-index.json"));
+symlinkSync(join(D, "host-cinder-index.json"), cinderIndex);
 // Ember: its own uploaded document, a second one removed after indexing, a folder source and a URL source its kb.json
 // names (a host edit, indexed outside the upload route with links allowed, as an Admin command-line ingest would), and
 // a source file that became a link to the host after it was indexed.
