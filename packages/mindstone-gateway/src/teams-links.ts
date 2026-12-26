@@ -286,9 +286,10 @@ export function confirmTeamsLinkCode(
   }
   const label = labelOf(input.senderLabel);
   const previous = file.links[sender];
-  // #786: a role signed after the code was issued wins over the code's own.
+  // #786: a role signed after the code was issued wins over the code's own, and so does one from the same second: issuing
+  // noted the code's own signature, so a note from that second is that one or a later arrival (the refresh's tie rule).
   const newest = newestRoleSignature.get(entry.userId);
-  const later = newest && (entry.roleSignedAt === undefined || newest.signedAt > entry.roleSignedAt) ? newest : undefined;
+  const later = newest && (entry.roleSignedAt === undefined || newest.signedAt >= entry.roleSignedAt) ? newest : undefined;
   const role = later?.role ?? entry.role;
   const roleSignedAt = later?.signedAt ?? entry.roleSignedAt;
   file.links[sender] = {

@@ -8951,20 +8951,20 @@ function agentPersonaProblem(config: MindStoneConfig | undefined): (personaId: s
 
 /** #786: the caller's own check, made again just before the decision is applied (under the admin write lock), failed. */
 class ApprovalCallerRefused extends Error {
-  constructor(readonly code: "not_allowed" | "paused") {
+  constructor(readonly code: "not_allowed" | "paused" | "unavailable") {
     super(code === "paused" ? "deciding approvals here is paused" : "the caller may no longer decide approvals");
     this.name = "ApprovalCallerRefused";
   }
 }
 
 /** #786: the caller's check again, true or why not. */
-type ApprovalCallerCheck = () => true | "not_allowed" | "paused";
+type ApprovalCallerCheck = () => true | "not_allowed" | "paused" | "unavailable";
 
 /** Throws ApprovalCallerRefused unless the check (when there is one) says true. */
 function checkApprovalCaller(check: ApprovalCallerCheck | undefined): void {
   if (!check) return;
   const verdict = check();
-  if (verdict !== true) throw new ApprovalCallerRefused(verdict === "paused" ? "paused" : "not_allowed");
+  if (verdict !== true) throw new ApprovalCallerRefused(verdict === "paused" || verdict === "unavailable" ? verdict : "not_allowed");
 }
 
 /** One decision on an install approval: what the Console's route and a Teams approval card both run (#786). */
@@ -13509,6 +13509,8 @@ async function answerTeamsCardAction(connectorId: string, ctx: ConnectorContext,
       // Demoted, or the list went stale, while the press waited for the admin write lock.
       if (outcome.code === "not_allowed") return { outcome: "refused", text: TEAMS_CARD_ADMIN_ONLY_TEXT, keepCard: true };
       if (outcome.code === "paused") return { outcome: "refused", text: TEAMS_CARD_PAUSED_TEXT, keepCard: true };
+      // The links file couldn't be read under the lock: as at the press's start.
+      if (outcome.code === "unavailable") return { outcome: "refused", text: TEAMS_CARD_UNAVAILABLE_TEXT, keepCard: true };
       if (outcome.code === "already_decided") {
         const now = new ApprovalStore().get(approval.id, (entry) => approvalVisibleTo(entry, undefined));
         return { outcome: "decided", text: `Already ${now?.status ?? "decided"} at ${teamsCardTime(now?.decidedAt)}.` };
@@ -13537,14 +13539,15 @@ async function answerTeamsCardAction(connectorId: string, ctx: ConnectorContext,
     return answer;
   };
   // #786: the same two checks again right before the decision is applied, which can wait behind the admin write lock.
-  const stillAllowed = (): true | "not_allowed" | "paused" => {
+  const stillAllowed = (): true | "not_allowed" | "paused" | "unavailable" => {
     try {
       const now = resolveTeamsLink(dataDir, action.senderId!);
       if (now?.userId !== userId || now.role !== "admin") return "not_allowed";
       const listed = teamsAdminListSays(dataDir, userId);
       return listed === "yes" ? true : listed === "stale" ? "paused" : "not_allowed";
     } catch {
-      return "not_allowed";
+      // teamsAdminListSays never throws ("stale" on a read error); this is the links file.
+      return "unavailable";
     }
   };
   const pending = decideAdminApproval({ id: approval.id, decision, userId, via: "teams", conversation: action.chatId, stillAllowed, configPath: loaded.path, paths: runtimePathsFromEnv(), config: loaded.config }).then(finish, (error: unknown): ConnectorCardAnswer => {
