@@ -47,7 +47,8 @@ set -euo pipefail
 #      with whitespace, an invisible character, a dash, a fullwidth or small form, split across two items, made by
 #      cleaning or in another case, renders inside one intact block (every `<`, and every character whose Unicode
 #      compatibility form holds `<`, shown as `‹`) and is stored as written; lookalikes and entities render as stored (a
-#      pin); the header holds no `<`; the fold changes exactly those characters, by a sweep of every code point
+#      pin); the header holds no `<`; the fold changes exactly those characters, by a sweep of every code point, and is
+#      computed with normalize, not a list of characters (the built function's source)
 #   WA the edits' audit lines (ids and counts only), and no text of an edit, refused or someone else's, in the audit log,
 #      the gateway's log or any file of the run
 #   WC an edit's items with data classification on: every item not kept as it is (a new item, an item kept by its id
@@ -932,6 +933,10 @@ await group("WF", async () => {
 // its output holds none, it keeps the length, and a second fold changes nothing.
 await group("WF", async () => {
   if (typeof core.workingNoteFrameText !== "function") F("WF", "WF9b there is no fold function (workingNoteFrameText)");
+  // The rule is computed with normalize, not a list: the built function's source calls it and names none of the three
+  // characters (a hand list of them gives the same output in this runtime, so the sweep below can't tell them apart).
+  const foldSource = String(core.workingNoteFrameText);
+  if (!foldSource.includes('normalize("NFKD")') || /[＜﹤≮]|\\u(?:ff1c|fe64|226e)/i.test(foldSource)) F("WF", "WF9b the fold isn't computed with normalize (a hand list of characters)");
   const wanted = [];
   const changed = [];
   for (let cp = 0; cp <= 0x10ffff; cp += 1) {
