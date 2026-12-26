@@ -1,6 +1,9 @@
 /**
  * Files sent to the bot in a Teams 1:1 chat (#785): fetched, read as text, and put in front of the message the way the
  * Console puts a chat attachment's text (packages/api/src/files/context.ts and prependContextText in the Console).
+ * Images pasted into a message in any chat (#785, slice b): fetched from the Bot API with the Bot Framework token and
+ * passed to the turn as a Console turn's images are (turn-images.ts). Both go through one download path,
+ * checkedDownload, below.
  *
  * Mirrors the rules of Microsoft's Teams SDK for TypeScript (microsoft/teams.ts at df4d0e0c, 2026-12-22:
  * packages/api/src/models/file/file-download-info.ts, packages/apps/src/files/files-accessor.ts, download.ts,
@@ -16,7 +19,7 @@
  * 1 MiB; text types only; strict UTF-8. The downloadUrl, and any redirect's address, is a credential: nothing here
  * puts one in an error, a log line or a returned value.
  */
-import { checkedAddresses, publicHostRefused, readCappedBody, requestPinned, UrlBodyTooLarge, UrlHostRefused, type ConnectorInboundFile } from "@mindstone-agent/core";
+import { checkedAddresses, publicHostRefused, readCappedBody, requestPinned, UrlBodyTooLarge, UrlHostRefused, type ConnectorInboundFile, type ConnectorInboundImage } from "@mindstone-agent/core";
 
 export const TEAMS_FILE_DOWNLOAD_INFO_CONTENT_TYPE = "application/vnd.microsoft.teams.file.download.info";
 /** The largest file read, in bytes. */
@@ -143,7 +146,6 @@ export async function fetchTeamsAttachment(
   const problem = teamsDownloadUrlProblem(file.downloadUrl);
   if (problem) return unavailable(`its address is ${problem}`);
   const start = new URL(file.downloadUrl);
-  const stubOrigins = stubFilesOrigins();
 
   let bearer: string | undefined;
   if (options.token) {
@@ -160,8 +162,43 @@ export async function fetchTeamsAttachment(
   // Only a pre-authorized address works without a token: SharePoint would refuse any other, so it isn't sent.
   if (!bearer && !preAuthorized(start)) return unavailable("no file token, and its address isn't pre-authorized");
 
-  // The download's time limit, with its redirects, starts after the token.
-  const signal = AbortSignal.timeout(options.timeoutMs ?? TEAMS_FILE_TIMEOUT_MS);
+  const read = await checkedDownload(start, {
+    ...(bearer ? { bearer } : {}),
+    maxBytes: TEAMS_FILE_MAX_BYTES,
+    timeoutMs: options.timeoutMs ?? TEAMS_FILE_TIMEOUT_MS,
+    acceptsType: (responseType) => NEUTRAL_RESPONSE_TYPES.has(responseType) || responseTypes.includes(responseType),
+    typeProblem: "a response type that doesn't match its extension",
+  });
+  if (!read.ok) return { ...read, name };
+  const body = read.body;
+  if (body.includes(0)) return unsupported("not text");
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(body);
+  } catch {
+    return unsupported("not UTF-8 text");
+  }
+  return { ok: true, name, text };
+}
+
+type CheckedDownload = { ok: true; body: Buffer } | { ok: false; reason: "unsupported" | "unavailable"; why: string };
+
+/**
+ * One download and its redirects, the one fetch path for a Teams file or image (#785): every hop https (a named stub
+ * origin aside), with no user name or password, its host through core's public-address check and connected to the
+ * checked address; at most TEAMS_FILE_MAX_REDIRECTS redirects; `bearer` sent only to `start`'s own host, never across a
+ * redirect to another; the body capped at `maxBytes`; a response type `acceptsType` refuses is `typeProblem`. The time
+ * limit covers the download and its redirects. A failure says what kind it was, never an address.
+ */
+async function checkedDownload(
+  start: URL,
+  options: { bearer?: string; maxBytes: number; timeoutMs: number; acceptsType: (responseType: string) => boolean; typeProblem: string },
+): Promise<CheckedDownload> {
+  const unsupported = (why: string): CheckedDownload => ({ ok: false, reason: "unsupported", why });
+  const unavailable = (why: string): CheckedDownload => ({ ok: false, reason: "unavailable", why });
+  const stubOrigins = stubFilesOrigins();
+  const bearer = options.bearer;
+  const signal = AbortSignal.timeout(options.timeoutMs);
   let url = start;
   for (let hop = 0; ; hop += 1) {
     const stubHop = stubOrigins.has(url.origin);
@@ -174,7 +211,7 @@ export async function fetchTeamsAttachment(
       if (error instanceof UrlHostRefused) return unavailable(hop ? "a redirect to this machine or a private or metadata address" : "an address on this machine or a private network");
       return unavailable(signal.aborted ? "the download timed out" : hop ? "a redirect to a host that couldn't be resolved or is private" : "a host that couldn't be resolved");
     }
-    // The token goes only to the downloadUrl's own host, never across a redirect to another.
+    // The token goes only to the start address's own host, never across a redirect to another.
     const headers: Record<string, string> = { Accept: "*/*", "Accept-Encoding": "gzip, br" };
     if (bearer && url.host === start.host) headers.Authorization = `Bearer ${bearer}`;
     let response: Awaited<ReturnType<typeof requestPinned>>;
@@ -201,31 +238,115 @@ export async function fetchTeamsAttachment(
       return unavailable(`the download answered HTTP ${status}`);
     }
     const length = Number(response.headers["content-length"]);
-    if (Number.isFinite(length) && length > TEAMS_FILE_MAX_BYTES) {
+    if (Number.isFinite(length) && length > options.maxBytes) {
       response.destroy();
       return unsupported("larger than the limit");
     }
     const responseType = String(response.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase();
-    if (!NEUTRAL_RESPONSE_TYPES.has(responseType) && !responseTypes.includes(responseType)) {
+    if (!options.acceptsType(responseType)) {
       response.destroy();
-      return unsupported("a response type that doesn't match its extension");
+      return unsupported(options.typeProblem);
     }
     let body: Buffer;
     try {
-      body = await readCappedBody(response, TEAMS_FILE_MAX_BYTES);
+      body = await readCappedBody(response, options.maxBytes);
     } catch (error) {
       if (error instanceof UrlBodyTooLarge) return unsupported("larger than the limit");
       return unavailable(signal.aborted ? "the download timed out" : "the download failed");
     }
-    if (body.includes(0)) return unsupported("not text");
-    let text: string;
-    try {
-      text = new TextDecoder("utf-8", { fatal: true }).decode(body);
-    } catch {
-      return unsupported("not UTF-8 text");
-    }
-    return { ok: true, name, text };
+    return { ok: true, body };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Images (#785, slice b)
+// ---------------------------------------------------------------------------
+
+/** The largest image read, in bytes: 4 images in base64 stay under the chat request cap (32 MiB). */
+export const TEAMS_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+
+/**
+ * The path of an inline image on the Bot API: it ends in `/v3/attachments/<id>/views/original`, the id letters, digits,
+ * `_`, `.` and `-` (inline-image.ts INLINE_IMAGE_PATH, microsoft/teams.ts df4d0e0c). The same text in a query or a
+ * fragment doesn't count: only the parsed path is matched.
+ */
+const INLINE_IMAGE_PATH = /\/v3\/attachments\/([\w.-]+)\/views\/original$/i;
+
+/** Whether `contentUrl` is an inline image's location (the SDK's inlineImageId): judged on its parsed path. */
+export function teamsInlineImageUrl(contentUrl: string): boolean {
+  try {
+    return INLINE_IMAGE_PATH.test(new URL(contentUrl).pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether `url` is under `serviceUrl` (the SDK's isUnderServiceUrl, download.ts): both parsed, the same origin, https
+ * (a named stub origin aside), and a path starting with the service URL's path plus `/`, compared case-sensitively
+ * with only percent escapes' hex digits normalized. Parsing first resolves dot segments, so they can't climb out.
+ */
+export function teamsUnderServiceUrl(url: string, serviceUrl: string | undefined): boolean {
+  if (!serviceUrl) return false;
+  let target: URL;
+  let base: URL;
+  try {
+    target = new URL(url);
+    base = new URL(serviceUrl);
+  } catch {
+    return false;
+  }
+  if ((base.protocol !== "https:" && !stubFilesOrigins().has(base.origin)) || target.origin !== base.origin) return false;
+  const normalizeEscapes = (path: string) => path.replace(/%[0-9a-f]{2}/gi, (escape) => escape.toUpperCase());
+  const basePath = `${base.pathname.replace(/\/+$/, "")}/`;
+  return normalizeEscapes(target.pathname).startsWith(normalizeEscapes(basePath));
+}
+
+/** The format of image bytes, from their leading magic bytes (inline-image.ts sniffImageFormat): the stronger signal. */
+export function teamsImageMimeType(bytes: Uint8Array): string | undefined {
+  const startsWith = (signature: number[], offset = 0) => bytes.length >= offset + signature.length && signature.every((b, i) => bytes[offset + i] === b);
+  if (startsWith([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "image/png";
+  if (startsWith([0xff, 0xd8, 0xff])) return "image/jpeg";
+  if (startsWith([0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) || startsWith([0x47, 0x49, 0x46, 0x38, 0x39, 0x61])) return "image/gif";
+  if (startsWith([0x52, 0x49, 0x46, 0x46]) && startsWith([0x57, 0x45, 0x42, 0x50], 8)) return "image/webp";
+  return undefined;
+}
+
+export type TeamsImageRead =
+  | { ok: true; mimeType: string; data: string }
+  | { ok: false; reason: "unsupported" | "unavailable"; why: string };
+
+/**
+ * Fetches one inline image from the Bot API with the Bot Framework token (download.ts openInlineImageStream): its
+ * contentUrl must be under the activity's serviceUrl, checked before the token is asked for, and the token goes only to
+ * that host. The format comes from the bytes. `data` is base64, as the turn's image path takes it.
+ */
+export async function fetchTeamsImage(
+  image: ConnectorInboundImage,
+  options: { token: () => Promise<string>; timeoutMs?: number; tokenTimeoutMs?: number },
+): Promise<TeamsImageRead> {
+  const unavailable = (why: string): TeamsImageRead => ({ ok: false, reason: "unavailable", why });
+  if (!teamsUnderServiceUrl(image.contentUrl, image.serviceUrl)) return unavailable("its address isn't under the activity's service URL");
+  const start = new URL(image.contentUrl);
+  let bearer: string;
+  try {
+    bearer = await untilAborted(options.token(), AbortSignal.timeout(options.tokenTimeoutMs ?? TEAMS_FILE_TOKEN_TIMEOUT_MS));
+  } catch {
+    return unavailable("no Bot Framework token");
+  }
+  if (!bearer) return unavailable("no Bot Framework token");
+  const read = await checkedDownload(start, {
+    bearer,
+    maxBytes: TEAMS_IMAGE_MAX_BYTES,
+    timeoutMs: options.timeoutMs ?? TEAMS_FILE_TIMEOUT_MS,
+    // The bytes decide the format; the response's own type is only a hint.
+    acceptsType: () => true,
+    typeProblem: "a response type that isn't read",
+  });
+  if (!read.ok) return read;
+  const mimeType = teamsImageMimeType(read.body);
+  if (!mimeType) return { ok: false, reason: "unsupported", why: "not a PNG, JPEG, GIF or WebP image" };
+  return { ok: true, mimeType, data: read.body.toString("base64") };
 }
 
 /**

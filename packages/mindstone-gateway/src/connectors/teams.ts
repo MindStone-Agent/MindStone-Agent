@@ -10,6 +10,7 @@ import {
   type ConnectorHttpRequest,
   type ConnectorHttpResponse,
   type ConnectorInboundFile,
+  type ConnectorInboundImage,
   type ConnectorInboundHandle,
   type ConnectorInboundMessage,
   type ConnectorOutboundMessage,
@@ -18,7 +19,7 @@ import {
   type MindStoneConnector,
 } from "@mindstone-agent/core";
 import { ConnectorConfigError, ConnectorHttpError } from "./start-retry.js";
-import { TEAMS_FILE_DOWNLOAD_INFO_CONTENT_TYPE } from "./teams-files.js";
+import { TEAMS_FILE_DOWNLOAD_INFO_CONTENT_TYPE, teamsInlineImageUrl } from "./teams-files.js";
 
 /**
  * Microsoft Teams connector (issue #32, design #20: docs/operations/TEAMS_CONNECTOR_DESIGN.md).
@@ -86,8 +87,25 @@ export type TeamsActivity = {
   channelData?: { tenant?: { id?: string } };
   text?: string;
   entities?: Array<{ type?: string; text?: string; mentioned?: { id?: string; name?: string } }>;
-  attachments?: Array<{ contentType?: unknown; name?: unknown; content?: unknown }>;
+  attachments?: Array<{ contentType?: unknown; name?: unknown; content?: unknown; contentUrl?: unknown }>;
 };
+
+/**
+ * The images pasted into a message (#785, slice b), in any chat, as Microsoft's Teams SDK finds inline images
+ * (files-accessor.ts inlineImageId at microsoft/teams.ts df4d0e0c): an `image/*` attachment whose contentUrl's path is
+ * an inline image's on the Bot API. Any other attachment (a card's image, the text/html copy of the body) is skipped.
+ * Each carries the activity's serviceUrl, which the fetch requires its contentUrl to be under.
+ */
+export function teamsActivityImages(activity: TeamsActivity): ConnectorInboundImage[] {
+  if (typeof activity.serviceUrl !== "string" || !activity.serviceUrl) return [];
+  const images: ConnectorInboundImage[] = [];
+  for (const attachment of Array.isArray(activity.attachments) ? activity.attachments : []) {
+    if (typeof attachment?.contentType !== "string" || !/^image\//i.test(attachment.contentType)) continue;
+    if (typeof attachment.contentUrl !== "string" || !teamsInlineImageUrl(attachment.contentUrl)) continue;
+    images.push({ contentUrl: attachment.contentUrl, serviceUrl: activity.serviceUrl });
+  }
+  return images;
+}
 
 /**
  * The files of a personal (1:1) message (#785), as Microsoft's Teams SDK reads them (files-accessor.ts at
@@ -146,9 +164,10 @@ export function teamsActivityToInbound(activity: TeamsActivity): ConnectorInboun
   if (typeof conversationId !== "string" || !conversationId) return undefined;
   const botId = activity.recipient?.id;
   if (botId && activity.from?.id === botId) return undefined; // never react to ourselves
-  // A 1:1 message may carry only files (#785): its text is then empty.
+  // A message may carry only files (#785, 1:1) or only images (#785, any chat): its text is then empty.
   const files = teamsActivityFiles(activity);
-  if (typeof activity.text !== "string" && files.length === 0) return undefined;
+  const images = teamsActivityImages(activity);
+  if (typeof activity.text !== "string" && files.length === 0 && images.length === 0) return undefined;
 
   let text = typeof activity.text === "string" ? activity.text : "";
   let mentioned = false;
@@ -158,7 +177,7 @@ export function teamsActivityToInbound(activity: TeamsActivity): ConnectorInboun
     if (typeof entity.text === "string" && entity.text) text = text.split(entity.text).join("");
   }
   text = text.replace(/&nbsp;/g, " ").trim();
-  if (!text && files.length === 0) return undefined;
+  if (!text && files.length === 0 && images.length === 0) return undefined;
 
   // Object ids are GUIDs; lower-cased so they match an allowlist entry pasted in either case (setup lower-cases too).
   const aad = typeof activity.from?.aadObjectId === "string" && activity.from.aadObjectId.trim() ? activity.from.aadObjectId.trim().toLowerCase() : undefined;
@@ -167,6 +186,7 @@ export function teamsActivityToInbound(activity: TeamsActivity): ConnectorInboun
     messageId: typeof activity.id === "string" ? activity.id : undefined,
     text,
     ...(files.length > 0 ? { files } : {}),
+    ...(images.length > 0 ? { images } : {}),
     senderId: aad,
     senderLabel: typeof activity.from?.name === "string" ? activity.from.name : undefined,
     chatId: conversationId,
@@ -968,6 +988,11 @@ export const TEAMS_CONNECTOR: MindStoneConnector = {
     await response.body?.cancel().catch(() => undefined);
     if (response.status === 401 || response.status === 403) botTokens.delete(botTokenKey(settings));
     if (!response.ok) throw new ConnectorHttpError(response.status, `Teams typing failed: HTTP ${response.status}`);
+  },
+
+  // #785: inline images are read with the Bot Framework token, sent only to the activity's serviceUrl (teams-files.ts).
+  async inboundImageToken(ctx): Promise<string> {
+    return botToken(ctx, teamsSettings(ctx));
   },
 
   async probe(ctx) {

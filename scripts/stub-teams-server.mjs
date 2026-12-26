@@ -21,6 +21,11 @@
 //   POST /_test/files {files: {id: {status?, body?, bodyBase64?, contentType?, length?: number|"omit", location?}}}
 //        -> what GET /sharepoint/<id> answers (#785): a file's bytes, a status, or a redirect (location)
 //   GET  /_test/file-requests -> the file requests received: {id, authorization (the header, or null), at}; never the query
+//   POST /_test/images {images: {id: {status?, body?, bodyBase64?, contentType?, length?, location?}}}
+//        -> what GET /teams/v3/attachments/<id>/views/original (the Bot API's inline image, bearer required) and
+//           GET /imgstore/<id> (a storage host it redirects to, no bearer) answer (#785, slice b)
+//   GET  /_test/image-requests -> those requests: {id, path ("bot" or "store"), host (the Host header), authorization}
+// STUB_TEAMS_TOKEN_MARK, when set, starts every issued bot token (#785: a leak row looks for it).
 //   POST /_test/fail-tokens {statuses} -> fail the next token requests, one status each (#486)
 //   POST /_test/hold-tokens {count} -> hold the next N token requests until released (#486
 //                                        review: a start caught mid-await on its token)
@@ -55,6 +60,8 @@ const sent = [];
 const typing = [];
 let files = {};
 const fileRequests = [];
+let images = {};
+const imageRequests = [];
 let failNextTyping = 0;
 let holdTypingMs = 0;
 
@@ -86,7 +93,7 @@ function answerToken(res, form) {
     tokenRefusals += 1;
     return json(res, 401, { error: "invalid_client", error_description: "stub: bad client credentials" });
   }
-  issuedToken = `stub-bot-token-${tokenRequests}-${Math.random().toString(36).slice(2)}`;
+  issuedToken = `${process.env.STUB_TEAMS_TOKEN_MARK ?? "stub-bot-token"}-${tokenRequests}-${Math.random().toString(36).slice(2)}`;
   return json(res, 200, { token_type: "Bearer", expires_in: 3600, access_token: issuedToken });
 }
 
@@ -146,6 +153,31 @@ const server = createServer(async (req, res) => {
       res.writeHead(spec.status ?? 200, headers);
       return res.end(body);
     }
+    // #785 slice b: the Bot API's inline image (bearer required, as the real one), and a storage host it redirects to.
+    const botImage = /^\/teams\/v3\/attachments\/([^/]+)\/views\/original$/.exec(url.pathname);
+    const storeImage = /^\/imgstore\/([^/]+)$/.exec(url.pathname);
+    if (req.method === "GET" && (botImage || storeImage)) {
+      const id = decodeURIComponent((botImage ?? storeImage)[1]);
+      const authorization = typeof req.headers.authorization === "string" ? req.headers.authorization : null;
+      imageRequests.push({ id, path: botImage ? "bot" : "store", host: req.headers.host ?? "", authorization, at: Date.now() });
+      if (botImage && (!issuedToken || authorization !== `Bearer ${issuedToken}`)) return json(res, 401, { error: "stub: bad bearer" });
+      const spec = Object.hasOwn(images, id) ? images[id] : undefined;
+      if (!spec) return json(res, 404, { error: "stub: no such image" });
+      if (spec.location) {
+        res.writeHead(spec.status ?? 302, { location: spec.location });
+        return res.end();
+      }
+      const body = spec.bodyBase64 !== undefined ? Buffer.from(spec.bodyBase64, "base64") : Buffer.from(spec.body ?? "", "utf8");
+      const headers = { ...(spec.contentType ? { "content-type": spec.contentType } : {}) };
+      if (spec.length !== "omit") headers["content-length"] = String(spec.length ?? body.length);
+      res.writeHead(spec.status ?? 200, headers);
+      return res.end(body);
+    }
+    if (req.method === "POST" && url.pathname === "/_test/images") {
+      images = JSON.parse((await readRaw(req)) || "{}").images ?? {};
+      return json(res, 200, { ok: true });
+    }
+    if (req.method === "GET" && url.pathname === "/_test/image-requests") return json(res, 200, { requests: imageRequests });
     if (req.method === "POST" && url.pathname === "/_test/files") {
       files = JSON.parse((await readRaw(req)) || "{}").files ?? {};
       return json(res, 200, { ok: true });

@@ -68,7 +68,7 @@ import { todoPromptFor, todoToolsForTurn } from "./todo-tool.js";
 import { skillDescribeForTurn, skillLoadToolsForTurn, skillsCatalogForTurn } from "./skill-tool.js";
 import { offToolsForOwner } from "./off-tools.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
-import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
+import { MAX_TURN_IMAGES, turnImagesFromContent, turnImagesMetadata, type TurnImage } from "./turn-images.js";
 import { compactionErrorText, PI_SESSION_MODEL_CALL_FAILED_PREFIX, PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
@@ -280,7 +280,7 @@ export {
   verifyBotFrameworkJwt,
   type TeamsActivity,
 } from "./connectors/teams.js";
-import { fetchTeamsAttachment, TEAMS_FILE_MAX_COUNT, teamsAttachedDocumentsBlock, teamsQuotedFileName } from "./connectors/teams-files.js";
+import { fetchTeamsAttachment, fetchTeamsImage, TEAMS_FILE_MAX_COUNT, teamsAttachedDocumentsBlock, teamsQuotedFileName } from "./connectors/teams-files.js";
 import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, TEAMS_FIELD_GROUPS, teamsChannelConfigProblems, teamsHostOnlyChanges, teamsSectionOn, teamsStillWorkingAfterMs, teamsTokenHost } from "./connectors/teams.js";
 import "./connectors/loopback.js";
 import "./connectors/telegram.js";
@@ -12630,9 +12630,13 @@ export const TEAMS_LINKED_TEXT =
   "Done: this Teams account is linked to your MindStone account. What you send me in this 1:1 chat now goes to the agent you choose for Teams in MindStone Console (Settings, Account, Microsoft Teams). Group chats and channels are unchanged.";
 /** #784: the one line a Teams turn still running past its threshold posts. Says nothing about when, or who replies. */
 export const TEAMS_STILL_WORKING_TEXT = "Still working on your message.";
-/** #785: a file sent with a Teams message that can't be read for what it is (its type, its size, too many): change it. */
+/**
+ * #785: a file or image sent with a Teams message that can't be read for what it is (its type, its size, too many
+ * files): change it. Each limit is its type's own: a message's fifth image and on isn't refused, it is noted as a
+ * Console turn's is (turn-images.ts).
+ */
 export const TEAMS_FILE_UNSUPPORTED_TEXT =
-  "I can't read that file, so I didn't send your message to the agent. I can read text files (.txt, .md, .csv, .json) up to 1 MB, up to 5 at a time.";
+  "I can't read that file, so I didn't send your message to the agent. I can read text files (.txt, .md, .csv, .json) up to 1 MB each, at most 5 per message, and images (PNG, JPEG, GIF, WebP) up to 5 MB each.";
 /**
  * #785: the turn's text when a Teams message has files but no text the model can see (only empty files, no message):
  * the Console's stand-in for an attachment-only turn (packages/api/src/files/context.ts ATTACHMENT_ONLY_TEXT, set by
@@ -12686,14 +12690,18 @@ export function unreviewedNoticeAllowed(id: string | undefined, text: string): b
 }
 
 /**
- * The files of a Teams 1:1 message, read for the turn (#785), in the Console's shape. One file that can't be read
- * refuses the turn: the sender gets the matching fixed line (naming the file, unless replies wait for approval, when
- * only the exact constant may go out) and nothing is stored or sent to a model. A log line says what kind of failure
- * it was, never a name or an address.
+ * The files of a Teams 1:1 message and the images of a Teams message in any chat, read for the turn (#785), in the
+ * Console's shape: the files' text as the attached-documents block, the images as a Console turn's images. One file or
+ * image that can't be downloaded or read refuses the turn: the sender gets the matching fixed line (naming a file,
+ * unless replies wait for approval, when only the exact constant may go out; an image has no name) and nothing is
+ * stored or sent to a model. Where the Console has its own answer, it is followed instead: an image past the first
+ * MAX_TURN_IMAGES isn't fetched and gets the Console's note. A log line says what kind of failure it was, never a name
+ * or an address.
  */
-async function readTeamsFiles(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined }): Promise<{ ok: true; block?: string } | { ok: false }> {
-  const { connectorId, message, channelConfig } = params;
+async function readTeamsFiles(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined }): Promise<{ ok: true; block?: string; images: TurnImage[] } | { ok: false }> {
+  const { connectorId, ctx, message, channelConfig } = params;
   const files = message.files ?? [];
+  const images = message.images ?? [];
   const refuse = async (constant: string, id: UnreviewedNoticeId, name: string | undefined, why: string): Promise<{ ok: false }> => {
     process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a file sent with a message wasn't read (${why}), so the message wasn't sent to the agent\n`);
     const reviewed = connectorSendPolicy(connectorId, channelConfig) === "approval_required";
@@ -12713,9 +12721,27 @@ async function readTeamsFiles(params: { connectorId: string; ctx: ConnectorConte
     }
     read.push({ name: result.name, text: result.text });
   }
+  const turnImages: TurnImage[] = [];
+  const connector = images.length > 0 ? getConnector(connectorId as Parameters<typeof getConnector>[0]) : undefined;
+  for (const image of images) {
+    // As a Console turn: past the first MAX_TURN_IMAGES, an image is noted, not read (and here, not fetched).
+    if (turnImages.filter((entry) => entry.ok).length >= MAX_TURN_IMAGES) {
+      turnImages.push({ ok: false, reason: `only the first ${MAX_TURN_IMAGES} images in a message are read` });
+      continue;
+    }
+    const imageToken = connector?.inboundImageToken;
+    if (!imageToken) return refuse(TEAMS_FILE_UNAVAILABLE_TEXT, "teams_file_unavailable", undefined, "an image, with no token to read it");
+    const result = await fetchTeamsImage(image, { token: () => imageToken.call(connector, ctx) });
+    if (!result.ok) {
+      return result.reason === "unsupported"
+        ? refuse(TEAMS_FILE_UNSUPPORTED_TEXT, "teams_file_unsupported", undefined, `an image: ${result.why}`)
+        : refuse(TEAMS_FILE_UNAVAILABLE_TEXT, "teams_file_unavailable", undefined, `an image: ${result.why}`);
+    }
+    turnImages.push({ ok: true, mimeType: result.mimeType, data: result.data });
+  }
   // Files with no text give no block (the Console leaves them out).
   const block = teamsAttachedDocumentsBlock(read);
-  return block === undefined ? { ok: true } : { ok: true, block };
+  return block === undefined ? { ok: true, images: turnImages } : { ok: true, block, images: turnImages };
 }
 
 /**
@@ -13078,15 +13104,24 @@ async function handleConnectorInboundTurn(params: {
 
   // #785: files sent with a Teams 1:1 message are read before the message is stored, and go in front of it as the
   // Console puts a chat attachment's text (`${block}\n${message}`): classified, stored and sent as the message is.
+  // Images pasted into a Teams message in any chat are read too, and go to the turn as a Console turn's images do.
   let userText = trigger.text || message.text;
+  let turnImages: TurnImage[] = [];
   // Only a 1:1 message has files: the connector reads none from a group chat or a channel (teamsActivityFiles).
-  if (connectorId === "teams" && message.files && message.files.length > 0) {
+  if (connectorId === "teams" && ((message.files && message.files.length > 0) || (message.images && message.images.length > 0))) {
     const files = await readTeamsFiles({ connectorId, ctx, message, running, channelConfig });
     if (!files.ok) return;
     if (files.block !== undefined) userText = `${files.block}\n${userText}`;
-    // Only empty files and no text: the Console's stand-in, so the turn is answered (the Console stores "" and sends
-    // the stand-in; here the stand-in is also the stored text).
-    else if (!userText) userText = TEAMS_ATTACHMENT_ONLY_TEXT;
+    // Only empty files, no image and no text: the Console's stand-in, so the turn is answered (the Console stores ""
+    // and sends the stand-in; here the stand-in is also the stored text).
+    else if (!userText && files.images.length === 0) userText = TEAMS_ATTACHMENT_ONLY_TEXT;
+    // As a Console turn with images is stored (formatVisionMessage, then transcriptTextFromOpenAiContent): the text
+    // when it isn't blank, then one IMAGE_ATTACHED_NOTE per image, joined with a line break. The images themselves go
+    // to the route beside the request (turnImagesMetadata), never into the transcript.
+    if (files.images.length > 0) {
+      userText = [...(userText.trim() ? [userText] : []), ...files.images.map(() => IMAGE_ATTACHED_NOTE)].join("\n");
+      turnImages = files.images;
+    }
   }
   const connectorUserLabel = labelEntry(connectorClassification.policy, { text: userText });
   appendTranscriptEntry({
@@ -13147,6 +13182,8 @@ async function handleConnectorInboundTurn(params: {
     // only; every other connector keeps the last non-empty assistant text.
     metadata: {
       connector: connectorId,
+      // #785: a Teams message's images, as a Console turn's are passed (#228): read, described or noted per the model.
+      ...(turnImages.length > 0 ? turnImagesMetadata({ images: turnImages, visionModel: loadedConfig.config?.routing?.visionModel }) : {}),
       ...(answerEveryTrigger ? { [PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY]: true } : {}),
       ...(userTurn ? { [AGENT_OWNER_METADATA_KEY]: new AgentOwnerUser(userTurn.userId) } : {}),
     },
