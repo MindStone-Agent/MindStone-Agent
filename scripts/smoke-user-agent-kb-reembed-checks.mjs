@@ -860,6 +860,79 @@ const nextChatEmbeds = async (row, what, fresh, model) => {
   console.log("J4 ok");
 }
 
+// J5, J6: the install's job, alone (Users' agents off), on its two-entry Documents KB after a change to `model`; `off`
+// runs once its first entry is in, and `on` puts it back. Its garage KB (one entry) may come first; that job ends, and
+// the next owner's chat takes Documents. No later entry is sent, Documents is unchanged, no audit line for it; then the
+// next owner's chats embed Documents with `model` (the stopped job left no pause).
+const installStopsMidJob = async (row, what, model, off, on) => {
+  const docs = /MARK-INSTALL-(DOCS|SLOW)/;
+  const installSent = async () => (await stubState()).requests.filter((request) => request.input.some((text) => /MARK-INSTALL/.test(text)));
+  const docsSent = async () => (await installSent()).filter((request) => request.input.some((text) => docs.test(text)));
+  config((c) => { c.memory.embeddingProvider = `ollama:${model}`; c.multiUser.enabled = false; });
+  try {
+    await stub("/_test/set", { slow: { text: "MARK-INSTALL", ms: 1500 } });
+    const before = JSON.stringify(tree(join(installDir, "documents")));
+    let changedAt;
+    let auditStart;
+    try {
+      for (let turn = 0; turn < 3 && changedAt === undefined; turn += 1) {
+        await stub("/_test/clear");
+        await ownerTurn(row, "anything new?");
+        if (!(await waitFor(async () => (await installSent()).length > 0, 10_000))) break;
+        const [first] = await installSent();
+        if (first.input.some((text) => docs.test(text))) {
+          auditStart = auditText().length;
+          off();
+          changedAt = Date.now();
+        } else {
+          await waitFor(() => modelOf(installDir, "garage") === model, 10_000);
+          await sleep(500);
+        }
+      }
+      if (changedAt === undefined) F(row, "control: the install's job never started on its Documents knowledge base");
+      const quiet = await stubQuiet(3000, 30_000);
+      await stub("/_test/set", { slow: null });
+      if (!quiet) F(row, "control: the stub embedder never went quiet after the change");
+      const sent = await docsSent();
+      if (sent.filter((request) => request.t < changedAt).length !== 1) F(row, "control: the install's Documents job had not sent exactly one entry before the change");
+      if (sent.length !== 1) F(row, `${what}, the install's job went on sending after its first batch: ${sent.length} of its Documents' 2 entries`);
+      if (JSON.stringify(tree(join(installDir, "documents"))) !== before) F(row, `${what}, the install's job wrote its Documents knowledge base after its first batch`);
+      const audited = auditText().slice(auditStart ?? 0).split("\n").filter((line) => line.includes("\"kb_reembedded\"") && line.includes("\"knowledgebase\":\"documents\""));
+      if (audited.length) F(row, `${what}, the install's stopped job wrote an audit line: ${audited[0].slice(0, 200)}`);
+    } finally {
+      on();
+    }
+    await stub("/_test/clear");
+    for (let turn = 0; turn < 3 && modelOf(installDir) !== model; turn += 1) {
+      await ownerTurn(row, "anything new?");
+      await waitFor(() => modelOf(installDir) === model, 8_000);
+    }
+    const fresh = (await docsSent()).filter((request) => request.model === model).length;
+    if (modelOf(installDir) !== model || fresh < 2) F(row, `the next owner's chats after the install's stopped job (${what.replace(/^with /, "")}, then on) did not embed its Documents again: ${fresh} of 2 entries sent, its vectors ${modelOf(installDir)}`);
+  } finally {
+    config((c) => { c.multiUser.enabled = true; });
+  }
+};
+
+// J5: the install's Auto Recall turned off mid-job.
+{
+  await installStopsMidJob("J5", "with the install's Auto Recall turned off", "m21",
+    () => config((c) => { c.memory.autoRecall = false; }),
+    () => config((c) => { c.memory.autoRecall = true; }));
+  console.log("J5 ok");
+}
+
+// J6: knowledge base recall turned off mid-job.
+{
+  const recall = (enabled) => config((c) => {
+    c.knowledgebases = { ...(c.knowledgebases ?? {}), recall: { ...(c.knowledgebases?.recall ?? {}) } };
+    if (enabled) delete c.knowledgebases.recall.enabled;
+    else c.knowledgebases.recall.enabled = false;
+  });
+  await installStopsMidJob("J6", "with knowledge base recall turned off", "m22", () => recall(false), () => recall(true));
+  console.log("J6 ok");
+}
+
 // U11: counts only, everywhere the Admin reads.
 {
   const leaks = [];

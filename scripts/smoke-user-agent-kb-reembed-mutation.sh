@@ -56,7 +56,8 @@ anchors_only || echo "unmutated copy: smoke passes"
 # scope's job queued or running doesn't stop one being queued); V28 to V30 and V33 the cap on jobs at once, the queue
 # behind it, one job per scope at a time; V31 and V34 a queued job's checks when it starts (the config, its store's
 # listing); V32 a job that fails frees its slot; V35 to V38 a running job's check before each batch (the embedder's whole
-# destination, Users' agents and its store's listing, the check itself, no pause after a stop).
+# destination, Users' agents and its store's listing, the check itself, no pause after a stop); V39 the install's job's
+# check before each batch (its Auto Recall and knowledge base recall).
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
 V1 a re-embed covers every User agent's own Documents (no User store skipped)|packages/mindstone-gateway/src/index.ts|    for (const target of stores) {|    for (const target of stores.slice(0, 0)) {|FAIL U2: User two's agent's Documents was not embedded again after its own chat
@@ -101,6 +102,7 @@ V35 a running job stops when the embedder's destination changes, not only its mo
 V36 a running store job stops when Users' agents are turned off or its store is no longer listed|packages/mindstone-gateway/src/index.ts|\n        {PIPE}{PIPE} (job.agentId !== undefined && !userAgentKnowledgebaseTargets(current, { paths, agentId: job.agentId }).targets.some((listed) => listed.storeKey === job.agentId))||FAIL J3: with Users' agents turned off, a job went on sending after its first batch
 V37 a running job checks before each batch|packages/mindstone-gateway/src/index.ts|          check();\n{ALSO}      job.check();\n|{ALSO}|FAIL J1: with the embedder changed, a job went on sending after its first batch
 V38 a stopped job sets no pause: its next chat embeds the store|packages/mindstone-gateway/src/index.ts|    if (stopped) return;\n||FAIL J2: the next chat after a stopped job (the address moved) did not embed Flint again
+V39 a running install job stops when its Auto Recall or knowledge base recall is turned off|packages/mindstone-gateway/src/index.ts|\n        {PIPE}{PIPE} (job.agentId === undefined && (!isAutoRecallEnabled(current) {PIPE}{PIPE} current?.knowledgebases?.recall?.enabled === false))||FAIL J5: with the install's Auto Recall turned off, the install's job went on sending after its first batch
 EOT
 # The files {NEWFILE} mutants make, from the list itself: each is removed before every mutant and at the end.
 NEW_FILES=()

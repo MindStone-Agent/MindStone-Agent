@@ -2588,9 +2588,10 @@ function decodedKnowledgebaseFolderName(segment: string): string | undefined {
  * checks (the config, the pause, its store's listing and folder checks) run when it starts, not when it was queued.
  * Before each batch (one entry a request) a job reads the config again and stops when the embedder's destination
  * (provider, model, address and key, as resolved) changes; a User store's job also stops when Users' agents are turned
- * off or its store is no longer listed. The entry already sent finishes, so at most one entry reaches the old
- * destination after a change. A stopped job records nothing for that knowledge base and sets no pause, so the next chat
- * queues it again. The queue is in memory: a restart loses it, and the next chat scans again. Each scope has its own pause after a
+ * off or its store is no longer listed, and the install's job when its Auto Recall or knowledge base recall is turned
+ * off. At most one entry in flight reaches the old destination after a change. A stopped job records nothing for that
+ * knowledge base and sets no pause, so the next chat queues it again. The queue is in memory: a restart loses it, and
+ * the next chat scans again. Each scope has its own pause after a
  * clean job; the install's also ends when its Auto Recall is turned on. Log and audit lines name a User agent's
  * knowledge base by its kind only, never the agent: the Admin reads them.
  */
@@ -2605,7 +2606,7 @@ let kbReembedJobsRunning = 0;
 /** Each scope's pause after a clean job, by its scope. */
 const kbReembedClean = new Map<string, { spec: string; fingerprint: string; at: number }>();
 class KbReembedStoreGone extends Error {}
-/** A job's check before a batch found the embedder's destination changed, or its store not listed (#767). */
+/** A job's check before a batch found the embedder's destination changed, its store not listed, or the install's recall off (#767). */
 class KbReembedStopped extends Error {}
 /** Admin resets so far (#166): a job that began before one doesn't set the pause again. */
 let kbReembedResets = 0;
@@ -2708,15 +2709,17 @@ function runKbReembedJob(job: KbReembedJob): Promise<void> {
     const spec = memoryEmbeddingSpec(embedder);
     const paths = runtimePathsFromEnv();
     // Before each batch, after any wait for turns, the config is read again: the job stops when the embedder's
-    // destination changed, or, for a User store's job, when its store is no longer listed (Users' agents turned off
-    // included). A batch already sent finishes; the stopped job records nothing, sets no pause, and the next chat
-    // queues its scope again.
+    // destination changed, for a User store's job when its store is no longer listed (Users' agents turned off
+    // included), and for the install's job when its Auto Recall or knowledge base recall is turned off. At most one
+    // entry in flight reaches the old destination after a change; the stopped job records nothing, sets no pause, and
+    // the next chat queues its scope again.
     let stopped = false;
     const check = () => {
       const current = loadGatewayConfig().config;
       if (
         JSON.stringify(resolveMemoryEmbeddingProviderConfig(current) ?? null) !== embedderAtStart
         || (job.agentId !== undefined && !userAgentKnowledgebaseTargets(current, { paths, agentId: job.agentId }).targets.some((listed) => listed.storeKey === job.agentId))
+        || (job.agentId === undefined && (!isAutoRecallEnabled(current) || current?.knowledgebases?.recall?.enabled === false))
       ) {
         stopped = true;
         throw new KbReembedStopped();

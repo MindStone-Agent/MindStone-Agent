@@ -76,7 +76,11 @@ set -euo pipefail
 #      then its key changes
 #   J3 Users' agents turned off; on again, Flint's next chat embeds it (the stopped job left no pause)
 #   J4 its store no longer listed, its agent still listed: knowledge base recall turned off (a removal is U4)
-#   U11 (run after J4) counts only: no User agent's id in the doctor, the retry's answers, the gateway log's knowledge
+#   J5, J6 the install's job (Users' agents off, so it runs alone) on its two-entry Documents knowledge base, after a
+#      change to m21 (J5) and m22 (J6): the install's Auto Recall (J5) or knowledge base recall (J6) turned off once
+#      its first entry is in; no later entry is sent, its Documents is unchanged, no audit line; turned on again, the
+#      next owner's chats embed it (the stopped job left no pause)
+#   U11 (run after J6) counts only: no User agent's id in the doctor, the retry's answers, the gateway log's knowledge
 #      base lines or the admin audit's knowledge base lines, a failed re-embed's lines included
 #   U12 the doctor reads at most 200 User stores a run and says how many more it didn't check
 # SMOKE_KEEP_GOING=1 records each failure and goes on (to show which rows fail on a tree without this change); the
