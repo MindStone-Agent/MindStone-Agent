@@ -266,6 +266,8 @@
     "smoke:user-agents-mutation": "./scripts/smoke-user-agents-mutation.sh",
     "smoke:user-agents-routes": "./scripts/smoke-user-agents-routes.sh",
     "smoke:user-agents-routes-mutation": "./scripts/smoke-user-agents-routes-mutation.sh",
+    "smoke:users-agents-switch": "./scripts/smoke-users-agents-switch.sh",
+    "smoke:users-agents-switch-mutation": "./scripts/smoke-users-agents-switch-mutation.sh",
     "smoke:agent-data-routes": "./scripts/smoke-agent-data-routes.sh",
     "smoke:agent-data-routes-mutation": "./scripts/smoke-agent-data-routes-mutation.sh",
     "smoke:user-agent-kb": "./scripts/smoke-user-agent-kb.sh",

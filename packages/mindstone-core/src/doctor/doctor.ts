@@ -438,6 +438,8 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     }
     // A smoke test's pause for User agent turns (gateway store-work.ts) must never be set on a real install.
     if (env.MINDSTONE_TEST_TURN_PAUSE_FILE) check(checks, "fail", "multiUser.testTurnPause", "MINDSTONE_TEST_TURN_PAUSE_FILE is set in the environment this doctor runs in: a test setting that pauses Users' agents' turns; unset it on the gateway host (the gateway says so in its log at start when it is set in its own environment)");
+    // The switch smoke's pause inside a turn-on's migration (#555, core multi-user/switch.ts): never on a real install.
+    if (env.MINDSTONE_TEST_USERS_AGENTS_PAUSE_FILE) check(checks, "fail", "multiUser.testSwitchPause", "MINDSTONE_TEST_USERS_AGENTS_PAUSE_FILE is set in the environment this doctor runs in: a test setting that pauses turning Users' agents on; unset it on the gateway host");
     // Who a request is for (#394): with Users' agents on, signed identity is enforced, and the user a request names is
     // the one the Console signed. That holds only with a usable Console public key; without one it can't be verified.
     if (on) {
