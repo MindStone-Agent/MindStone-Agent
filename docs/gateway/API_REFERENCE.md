@@ -211,7 +211,7 @@ The Admin's view, on the admin API (an Admin's credential and role):
 ```
 GET    /admin/teams/links            -> 200 { ok, links: [{ userId, role, source, linkedAt, agentId?, senderAadObjectId, senderLabel? }] }
 DELETE /admin/teams/links/<userId>   -> 200 { ok, removed }   audited as teams_link_revoked
-POST   /admin/teams/admins           -> 200 { ok, sequence } | 409 { ok, code: "behind", held, sent } | 400 { ok, code } | 403 { ok, code: "not_the_console" }   (#786)
+POST   /admin/teams/admins           -> 200 { ok, sequence } | 409 { ok, code: "behind", held, sent } | 400 { ok, code: "purpose" | "shape" | "skew" } | 403 { ok, code: "not_the_console" } | 503 { ok, code: "admin_list_unavailable" }; the signature layer's 401 and 403 identity_* refusals first   (#786)
 ```
 
 The Console sends the `DELETE` when it disables an account or before it deletes one. The next message from that Teams account is answered as an unlinked sender's. Both routes are served whether or not Users' agents are on.
