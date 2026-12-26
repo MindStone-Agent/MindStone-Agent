@@ -18,25 +18,45 @@ import {
   ExperientialStoreError,
   INSTALL_OWNER_KEY,
   LEARNED_LIST_MAX_LIMIT,
+  MEMORY_IMPORTANCE_BY_LEVEL,
+  WORKING_NOTE_CLASSES,
+  WORKING_NOTE_EXPIRY_MS,
+  WORKING_NOTE_ITEM_MAX_CHARS,
+  WORKING_NOTE_MAX_CHARS,
+  WORKING_NOTE_MAX_ITEMS,
   adminMayManageMemory,
   clearTodo,
   isHalfLifeDays,
   isLearnedMemoryFileId,
+  labelEntry,
   learnedMemoryOwnerKey,
+  levelRank,
   listLearnedMemories,
+  maxLevel,
   peekWorkingNote,
+  raiseConversationLevel,
   readExperientialFields,
   readLastRecalled,
+  readWorkingNote,
   recentWeightChanges,
+  renderWorkingNote,
   resolveWeightableMemories,
   restoreLearnedMemory,
+  rotatedSessionKey,
   setMemoryWeightSettings,
   todoSettings,
   undoLearnedMemory,
+  workingNoteItemId,
+  workingNoteLineUncut,
+  writeWorkingNote,
   type AgentPaths,
+  type LoadedClassificationPolicy,
   type MindStoneConfig,
   type UserAgentRecord,
   type WeightableMemory,
+  type WorkingNoteClass,
+  type WorkingNoteItem,
+  type WorkingNoteState,
 } from "@mindstone-agent/core";
 import { todoForConsole } from "./todo-tool.js";
 
@@ -105,13 +125,31 @@ export function planAnswer(store: AgentDataStore, input: { method: string | unde
 export type WorkingNoteSettings = { enabled: boolean; backgroundUpdates: boolean; implicitLearning: boolean; decisionModel: Record<string, unknown> };
 
 /**
+ * The session key a conversation's turns run under now, and so the key its working note is read and written under: the
+ * conversation's own key, or, with classification on, after #324's reset (§3.3) the rotated one (`<key>:reset-<n>`).
+ * The connector turn and a User agent's owner turn (index.ts) and every working-note route (the admin GET, and the
+ * owner's GET, PUT and DELETE, through the bodies below) take the key from this function, so a route never shows or
+ * edits a note the turn doesn't read. A turn whose key never rotates (a Console or REST turn on the default store:
+ * #324's reset is a connector conversation's only) runs under its own key, which is what this returns for it; any
+ * surface whose key can rotate takes its key from here. A rotations record that can't be read throws (the core never
+ * falls back to the old key).
+ */
+export function conversationTurnKey(baseSessionKey: string, classification: LoadedClassificationPolicy, paths: AgentPaths): string {
+  return classification.enabled ? rotatedSessionKey(baseSessionKey, { paths }) : baseSessionKey;
+}
+
+/**
  * The working note of one conversation (#317 phase 2, PR 2; #201): its items with their citations, and how many owner
  * messages wait for the next update. Read only: a corrupt file is reported, never moved. `sessionKey` is the admin
- * route's own query on the default store, or `store.sessionKeyFor(conversation)` on the owner mount.
+ * route's own query on the default store, or `store.sessionKeyFor(conversation)` on the owner mount; the note is read
+ * under the key the conversation's turns run under (conversationTurnKey), and `sessionKey` in the answer is that key.
  */
-export function workingNoteAnswer(store: AgentDataStore, sessionKey: string, settings: WorkingNoteSettings): RouteAnswer {
+export function workingNoteAnswer(store: AgentDataStore, baseSessionKey: string, settings: WorkingNoteSettings, classification: LoadedClassificationPolicy): RouteAnswer {
   let peek: ReturnType<typeof peekWorkingNote>;
+  let sessionKey: string;
   try {
+    // The turn's key (conversationTurnKey), so the note shown is the one the next turn reads.
+    sessionKey = conversationTurnKey(baseSessionKey, classification, store.paths);
     peek = peekWorkingNote(sessionKey, store.paths);
   } catch {
     return { status: 503, body: { ok: false, error: "the working note could not be read" } };
@@ -132,6 +170,165 @@ export function workingNoteAnswer(store: AgentDataStore, sessionKey: string, set
       pending: state.pending.length,
       ...(state.updatedAt ? { updatedAt: state.updatedAt } : {}),
     },
+  };
+}
+
+// --- The owner's clear and replace of a working note (#782): the owner mount only; the admin route stays read only ---
+
+/** A refusal of an edit: a fixed message that never quotes what was sent, and an audit event with no content. */
+const noteRefused = (status: number, error: string): RouteAnswer => refused(status, { error }, { reason: "invalid", target: "working_note" });
+const NOTE_UNREADABLE: RouteAnswer = { status: 503, body: { ok: false, error: "the working note could not be read" }, audit: { action: "refused", status: 503, reason: "unreadable", target: "working_note" } };
+/** An owner's item: as important as the agent's own saves, so the cap ages a background item out before it. */
+const OWNER_ITEM_IMPORTANCE = MEMORY_IMPORTANCE_BY_LEVEL[MEMORY_IMPORTANCE_BY_LEVEL.length - 1]!;
+/** The note's own frame: a line that opens or closes it could end the block the turn's prompt places it in. */
+const FRAME_MARKER = /<\/?working-note/i;
+const ITEM_KEYS = new Set(["id", "class", "text"]);
+/**
+ * An edit whose new text is above what memory keeps (`classification.memory.maxLevel`), as the chat's refusal of a message
+ * puts it (core classification/ledger.ts, classificationNoticeText): fixed, naming no level and no threshold, never the text.
+ */
+export const WORKING_NOTE_CLASSIFIED_REFUSAL = "Not saved. An item holds data above what memory keeps, so it can't go in the working note. Edit the item to take it out.";
+/**
+ * An edit while classification is on but its settings don't validate: every edit is refused, as every chat message is
+ * then, so it names the settings, never the content. The chat's own text for that case (core classification/ledger.ts,
+ * classificationNoticeText, `invalid_config`) is a fixed line about sending messages; this is the same line for an edit.
+ */
+export const WORKING_NOTE_CLASSIFICATION_INVALID_REFUSAL = "Not saved. Data classification is turned on but its settings are invalid, so the working note can't be edited until an admin fixes the classification settings (`mindstone doctor` shows what is wrong and how to fix it).";
+const REPLACE_SHAPE = 'send { "items": [{ "id" (optional, an item to keep), "class" ("rule", "decision", "task" or "fact"), "text" (one line) }] }';
+
+/** The note's key for an edit: the turn's (conversationTurnKey); undefined when the rotations record can't be read. */
+function editKeyFor(store: AgentDataStore, conversationId: string, classification: LoadedClassificationPolicy): string | undefined {
+  try {
+    return conversationTurnKey(store.sessionKeyFor(conversationId), classification, store.paths);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The note for a write: read as the turn reads it (a file that doesn't parse is set aside); undefined when it can't be read. */
+function noteForWrite(store: AgentDataStore, sessionKey: string): WorkingNoteState | undefined {
+  try {
+    return readWorkingNote(sessionKey, store.paths);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Clear a conversation's working note (#782): every item and the unread owner messages (`pending`), so the next update
+ * doesn't rebuild what was just cleared and an update already running adds nothing (it drops additions whose message is
+ * no longer waiting). The taken-back list stays, so a taken-back message is never read again. Holds the store while it
+ * writes. Nothing to clear (no note, or no item and nothing waiting): 200 `cleared: false`, nothing written.
+ */
+export function workingNoteClearAnswer(store: AgentDataStore, input: { conversationId: string; classification: LoadedClassificationPolicy; hold: () => boolean; unavailable: unknown; now?: Date }): RouteAnswer {
+  if (!input.hold()) return { status: 404, body: input.unavailable };
+  // The turn's key (conversationTurnKey), so the clear empties the note the next turn reads.
+  const noteKey = editKeyFor(store, input.conversationId, input.classification);
+  if (noteKey === undefined) return NOTE_UNREADABLE;
+  const note = noteForWrite(store, noteKey);
+  if (!note) return NOTE_UNREADABLE;
+  if (note.items.length === 0 && note.pending.length === 0) return { status: 200, body: { ok: true, cleared: false } };
+  const now = input.now ?? new Date();
+  writeWorkingNote({ version: 1, sessionKey: noteKey, items: [], pending: [], ...(note.retracted?.length ? { retracted: note.retracted } : {}), updatedAt: now.toISOString() }, store.paths);
+  return {
+    status: 200,
+    body: { ok: true, cleared: true, removed: note.items.length },
+    audit: { action: "working_note_cleared", conversationId: input.conversationId, removed: note.items.length, pendingDropped: note.pending.length },
+  };
+}
+
+/**
+ * Replace a conversation's working note with the owner's own items (#782). `body.items` is the whole new note: an item
+ * sent with the id of a live item of the same class and text is kept as it is (its citations, times and expiry); every
+ * other item is the owner's (`origin: "owner_edit"`, no cited message, importance 0.8, its class's expiry from now). The
+ * note's limits are checked as sent and refused when over, never cut: at most WORKING_NOTE_MAX_ITEMS items, each one
+ * line of at most WORKING_NOTE_ITEM_MAX_CHARS once cleaned and masked, at most WORKING_NOTE_MAX_CHARS rendered, no two
+ * the same, none that opens or closes the note's frame. The unread owner messages and the taken-back list stay. Holds
+ * the store while it writes. A refusal says what was wrong, never what was sent.
+ */
+export function workingNoteReplaceAnswer(store: AgentDataStore, input: { conversationId: string; body: Record<string, unknown>; classification: LoadedClassificationPolicy; hold: () => boolean; unavailable: unknown; now?: Date }): RouteAnswer {
+  const { body } = input;
+  const sent = body.items;
+  if (Object.keys(body).some((key) => key !== "items") || !Array.isArray(sent)) return noteRefused(400, REPLACE_SHAPE);
+  if (sent.some((item) => !item || typeof item !== "object" || Array.isArray(item) || Object.keys(item).some((key) => !ITEM_KEYS.has(key))
+    || !(WORKING_NOTE_CLASSES as readonly unknown[]).includes((item as Record<string, unknown>).class)
+    || typeof (item as Record<string, unknown>).text !== "string"
+    || ((item as Record<string, unknown>).id !== undefined && (typeof (item as Record<string, unknown>).id !== "string" || ((item as Record<string, unknown>).id as string).length > 64)))) {
+    return noteRefused(400, REPLACE_SHAPE);
+  }
+  if (sent.length === 0) return noteRefused(422, "a working note needs at least one item; to clear it, send DELETE");
+  if (sent.length > WORKING_NOTE_MAX_ITEMS) return noteRefused(422, `a working note holds at most ${WORKING_NOTE_MAX_ITEMS} items`);
+  const wanted: Array<{ id?: string; class: WorkingNoteClass; text: string; sent: string }> = [];
+  for (const raw of sent as Array<{ id?: string; class: WorkingNoteClass; text: string }>) {
+    const text = raw.text.trim();
+    if (text.length > WORKING_NOTE_ITEM_MAX_CHARS) return noteRefused(422, `an item's text is at most ${WORKING_NOTE_ITEM_MAX_CHARS} characters`);
+    if (FRAME_MARKER.test(text)) return noteRefused(422, "an item's text can't contain the working note's own markers (<working-note> or </working-note>)");
+    const line = workingNoteLineUncut(text);
+    if (!line) return noteRefused(422, "an item's text is empty once cleaned (links, code fences and words like none are taken out)");
+    // Masking a secret can make a line longer: still refused when over, never cut.
+    if (line.length > WORKING_NOTE_ITEM_MAX_CHARS) return noteRefused(422, `an item's text is at most ${WORKING_NOTE_ITEM_MAX_CHARS} characters once secrets are masked`);
+    if (FRAME_MARKER.test(line)) return noteRefused(422, "an item's text can't contain the working note's own markers (<working-note> or </working-note>)");
+    if (wanted.some((item) => item.text === line)) return noteRefused(422, "two items have the same text");
+    wanted.push({ ...(raw.id !== undefined ? { id: raw.id } : {}), class: raw.class, text: line, sent: text });
+  }
+  const now = input.now ?? new Date();
+  const ownerItem = (item: { class: WorkingNoteClass; text: string }): WorkingNoteItem => ({
+    id: workingNoteItemId(),
+    class: item.class,
+    text: item.text,
+    source_entry_ids: [],
+    answer: { class: item.class, importance: OWNER_ITEM_IMPORTANCE },
+    models: { decision: "owner", writer: "owner" },
+    created: now.toISOString(),
+    expires: new Date(now.getTime() + WORKING_NOTE_EXPIRY_MS[item.class]).toISOString(),
+    origin: "owner_edit",
+  });
+  // The rendered size, before anything is read: a kept item has the same class and text, so the same line.
+  const draft = wanted.map(ownerItem);
+  if ((renderWorkingNote({ items: draft }, now) ?? "").length > WORKING_NOTE_MAX_CHARS) return noteRefused(422, `a working note is at most ${WORKING_NOTE_MAX_CHARS} characters as placed in the prompt`);
+  if (!input.hold()) return { status: 404, body: input.unavailable };
+  // The turn's key (conversationTurnKey), so the edit is of the note the next turn reads.
+  const noteKey = editKeyFor(store, input.conversationId, input.classification);
+  if (noteKey === undefined) return NOTE_UNREADABLE;
+  const note = noteForWrite(store, noteKey);
+  if (!note) return NOTE_UNREADABLE;
+  const live = new Map(note.items.filter((item) => Date.parse(item.expires) > now.getTime()).map((item) => [item.id, item]));
+  const keptIds = new Set<string>();
+  const items: WorkingNoteItem[] = wanted.map((item, i) => {
+    const same = item.id !== undefined ? live.get(item.id) : undefined;
+    if (same && same.class === item.class && same.text === item.text && !keptIds.has(same.id)) {
+      keptIds.add(same.id);
+      return same;
+    }
+    return draft[i]!;
+  });
+  // Classification on but its settings invalid: every edit is refused, a removal included, naming the settings.
+  if (input.classification.invalid) return refused(422, { error: WORKING_NOTE_CLASSIFICATION_INVALID_REFUSAL, code: "classification_refused" }, { reason: "classification", target: "working_note" });
+  // With classification on: every item that isn't kept as it is becomes the owner's own and cites no message, so no
+  // message's level backs it (a rewind of a message its text was copied from lowers that level, and no retraction
+  // closes an owner's item). Its text is labeled, as sent and as stored (masking takes a credential out of the stored
+  // line, so the sent text is labeled too). Above what memory keeps, the edit is refused; otherwise the conversation's
+  // level is raised to it before the write, so the next turn routes on it. The raise cites no message and no run, so no
+  // rewind and no refused turn's drop lowers it (durableOnly: a turn's run-tied raise at that level doesn't stand in
+  // for it), and a clear leaves it.
+  const { policy } = input.classification;
+  if (policy.enabled) {
+    const labels = wanted.filter((_, i) => items[i] === draft[i])
+      .flatMap((item) => [labelEntry(policy, { text: item.sent }), labelEntry(policy, { text: item.text })])
+      .filter((label) => label !== undefined);
+    const level = maxLevel(policy.order, labels.map((label) => label.level), policy.defaultLevel);
+    if (levelRank(policy.order, level) > levelRank(policy.order, policy.memoryMaxLevel)) {
+      return refused(422, { error: WORKING_NOTE_CLASSIFIED_REFUSAL, code: "classification_refused" }, { reason: "classification", target: "working_note" });
+    }
+    raiseConversationLevel(policy, { sessionKey: noteKey, level, reasons: [...new Set(labels.flatMap((label) => label.reasons ?? []))], durableOnly: true }, { paths: store.paths });
+  }
+  // The unread owner messages, the taken-back list and the dropped count stay as they are: only the items change.
+  writeWorkingNote({ ...note, items, updatedAt: now.toISOString() }, store.paths);
+  const addedIds = items.filter((item) => !keptIds.has(item.id)).map((item) => item.id);
+  return {
+    status: 200,
+    body: { ok: true, replaced: true, items, updatedAt: now.toISOString() },
+    audit: { action: "working_note_replaced", conversationId: input.conversationId, kept: keptIds.size, added: addedIds.length, removed: note.items.length - keptIds.size, itemIds: addedIds },
   };
 }
 

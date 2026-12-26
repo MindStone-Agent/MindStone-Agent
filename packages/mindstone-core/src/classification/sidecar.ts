@@ -142,17 +142,20 @@ export function sidecarLevel(
  * Records a turn's level against its conversation, when it is above `defaultLevel` (a conversation at
  * the default needs no file, unless it is a connector's: then the file is written with no raise, so a
  * reset can find the conversation even when its turns were refused). Oldest raises past the cap fold
- * into one that no rewind lowers.
+ * into one that no rewind lowers. `durableOnly` (the working note's edit, #782): only a raise with no
+ * message hash and no run id counts as already holding the level, since a turn's run-tied raise can
+ * still be dropped when that turn is refused (dropConversationRaise).
  */
 export function raiseConversationLevel(
   policy: ClassificationPolicy,
-  input: { sessionKey: string; level: string; reasons: readonly string[]; userTextHash?: string; runId?: string; surface?: string; rotationBase?: string },
+  input: { sessionKey: string; level: string; reasons: readonly string[]; userTextHash?: string; runId?: string; surface?: string; rotationBase?: string; durableOnly?: boolean },
   options: Options = {},
 ): void {
   let above = levelRank(policy.order, input.level) > levelRank(policy.order, policy.defaultLevel);
   const read: { sidecar?: ConversationSidecar; damaged: boolean } = above || input.rotationBase ? readConversationSidecar(input.sessionKey, options) : { damaged: false };
-  // A raise no rewind lowers (no message hash) at or above this level already holds it: nothing to add.
-  if (above && !input.userTextHash && read.sidecar?.raises.some((raise) => !raise.userTextHash && levelRank(policy.order, raise.level) >= levelRank(policy.order, input.level))) above = false;
+  // A raise no rewind lowers (no message hash) at or above this level already holds it: nothing to add. With
+  // durableOnly, a raise tied to a run doesn't count, since that run's drop could remove it.
+  if (above && !input.userTextHash && read.sidecar?.raises.some((raise) => !raise.userTextHash && (!input.durableOnly || !raise.runId) && levelRank(policy.order, raise.level) >= levelRank(policy.order, input.level))) above = false;
   if (!above && (!input.rotationBase || (read.sidecar?.rotationBase === input.rotationBase && !read.damaged))) return;
   const conversation = conversationHmac(input.sessionKey, options);
   const now = new Date().toISOString();
