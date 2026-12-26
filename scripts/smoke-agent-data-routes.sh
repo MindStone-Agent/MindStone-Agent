@@ -15,8 +15,10 @@ set -euo pipefail
 #   (scripts/lib/sign-identity.mjs), in the request scope. A request with no identity headers is the install caller.
 #   D0 the default store as today: the admin plan, working note and memory routes, for the Admin, a User and the
 #      install caller, with Users' agents on and off. Each answer is recorded (D0_OUT; in the memory answers, learned
-#      ids' random part and times are masked); with D0_BASE (a file a run against the base commit recorded), every
-#      answer and the default store's file list must be the same bytes
+#      ids' random part and times are masked); always, each admin memory answer must have exactly today's fields; with
+#      D0_BASE (a file a run against the base commit recorded), every answer and the default store's file list must be
+#      the same bytes. The byte comparison runs only with D0_BASE (the mutation check never sets it), and it masks
+#      every time and the random part of learned ids, so a changed time or id suffix is not seen: a residual
 #   I  the `/user` data routes (each route above, the memory ones included) take a signed User identity: the service token naming no user is the install caller and
 #      gets 400 user_required, the same bytes as every /user route; headers sent unsigned get 401
 #      identity_signature_required, a signature that doesn't verify 401 identity_signature_invalid and one in the chat
@@ -297,6 +299,33 @@ const MEMORY_PAIRS = [["GET", (id) => learnedOf(id)], ["POST", (id) => undoOf(id
 // A memory answer with the random part of learned ids and every time masked, for the base-vs-new comparison (D0).
 const masked = (text) => text.replace(/(\d{8}T\d{9}Z)-[0-9a-f]{8}/g, "$1-xxxxxxxx").replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z/g, "<time>");
 
+// The exact fields of each admin memory answer that succeeds (D0), by label: the answer's own, an item's, the weights' and a
+// change's. An error answer is `error` and `ok` only.
+const shapeKeys = (list) => [...new Set(list.flatMap((o) => (o && typeof o === "object" ? Object.keys(o) : [])))].sort().join(",");
+const shapeOf = (j) => {
+  if (!j || typeof j !== "object") return "not an object";
+  const items = j.items ?? [];
+  const parts = [`top=${shapeKeys([j])}`];
+  if (items.length) parts.push(`item=${shapeKeys(items)}`, `itemW=${shapeKeys(items.map((i) => i.weights))}`, `itemChg=${shapeKeys(items.flatMap((i) => i.recentWeightChanges ?? []))}`);
+  if (j.weights) parts.push(`w=${shapeKeys([j.weights])}`);
+  if (j.recentWeightChanges) parts.push(`chg=${shapeKeys(j.recentWeightChanges)}`);
+  return parts.join(";");
+};
+const LIST_ITEM = "item=conversationId,created,excerpt,id,importance,kind,lesson,memoryId,owner,recentWeightChanges,source,weights";
+const WEIGHTS_TOP = "top=class,memoryId,ok,recentWeightChanges,store,weights";
+const MEMORY_SHAPES = {
+  "admin learned": `top=decisionModel,items,ok;${LIST_ITEM};itemW=critical;itemChg=at,changes,source`,
+  "admin learned page": `top=decisionModel,items,next,ok;${LIST_ITEM};itemW=critical;itemChg=at,changes,source`,
+  "admin learned after": `top=decisionModel,items,ok;${LIST_ITEM};itemW=critical,half_life_days;itemChg=at,changes,source`,
+  "admin weights own": `${WEIGHTS_TOP};w=critical;chg=at,changes,source`,
+  "admin weights install": `${WEIGHTS_TOP};w=critical;chg=at,changes,source`,
+  "admin weights local doc": `${WEIGHTS_TOP};w=;chg=`,
+  "admin weights install file": `${WEIGHTS_TOP};w=;chg=`,
+  "admin settings own": "top=memoryId,ok,weights;w=critical,half_life_days",
+  "admin settings local doc": "top=memoryId,ok,weights;w=evergreen",
+  "admin undo own": "top=id,ok,undone",
+};
+
 // --- D0: the admin routes, recorded for the base-vs-new comparison, and their own answers checked ---
 await group("D0", async () => {
   const before = snapshot(DEFAULT_DIRS.concat(memoryOf("default")));
@@ -310,6 +339,12 @@ await group("D0", async () => {
   const recordMem = async (label, method, target, headers, body) => {
     const r = await raw(method, target, headers, body === undefined ? {} : { body });
     rows.push({ label, status: r.status, body: masked(r.text) });
+    // Always on, with no base build: the exact fields of the answer, so a field added to (or dropped from) an admin
+    // memory answer fails here, not only against D0_BASE.
+    const want = r.status >= 400 ? "top=error,ok" : MEMORY_SHAPES[label.replace(/^(on|off) /, "")];
+    const got = shapeOf(r.json);
+    if (want === undefined) F("D0", `no expected fields for the admin memory answer "${label}": ${got}`);
+    else if (got !== want) F("D0", `the fields of the admin memory answer "${label}" changed: ${got} (wanted ${want})`);
     return r;
   };
   for (const multiUser of [true, false]) {
@@ -542,12 +577,20 @@ await group("M", async () => {
   if (crossWeights.status !== 404 || crossWeights.json?.error !== NO_WEIGHABLE || crossUndo.status !== 404 || crossUndo.text.includes("MARK")) F("M", `User one naming ua-b1's memory on ua-a1: ${crossWeights.status} ${crossWeights.text} / ${crossUndo.status} ${crossUndo.text}`);
   // The install's local document and its memory folder's file are never a User agent's: the same 404 as an unknown memory.
   const unknown = await raw("GET", weightsOf("ua-a1", "memory:none.md"), ONE);
-  for (const [label, memoryId] of [["local document", "local-install-doc"], ["memory folder's file", installFileId]]) {
+  for (const [label, memoryId] of [["local document", "local-install-doc"], ["local document as a chunk id", "local-install-doc#0"], ["memory folder's file", installFileId]]) {
     const read = await raw("GET", weightsOf("ua-a1", memoryId), ONE);
     if (read.status !== 404 || read.text !== unknown.text) F("M", `the install's ${label} through ua-a1: ${read.status} ${read.text} (an unknown memory: ${unknown.status} ${unknown.text})`);
     const unknownSet = await raw("POST", settingsOf("ua-a1"), ONE, { body: { memoryId: "memory:none.md", evergreen: true } });
     const set = await raw("POST", settingsOf("ua-a1"), ONE, { body: { memoryId, evergreen: true } });
     if (set.status !== 404 || set.text !== unknownSet.text) F("M", `the install's ${label}'s settings through ua-a1: ${set.status} ${set.text} (an unknown memory: ${unknownSet.status} ${unknownSet.text})`);
+  }
+  // The default store's learned ids are never found through a User agent either: the install's own learned memory and an
+  // Admin's. Weights, settings and undo each get the same 404 as an unknown id, and nothing is changed or read.
+  for (const mark of ["default-install", "default-admin"]) {
+    const w = await raw("GET", weightsOf("ua-a1", MEM[mark].memoryId), ONE);
+    const s = await raw("POST", settingsOf("ua-a1"), ONE, { body: { memoryId: MEM[mark].memoryId, critical: false } });
+    const u = await raw("POST", undoOf("ua-a1", MEM[mark].id), ONE);
+    if (w.status !== 404 || w.text !== unknown.text || s.status !== 404 || s.json?.error !== NO_WEIGHABLE || u.status !== 404 || u.text.includes("MARK")) F("M", `User one naming the default store's ${mark} on ua-a1: ${w.status} ${w.text} / ${s.status} ${s.text} / ${u.status} ${u.text}`);
   }
   if (snapshot(MEMORY_DIRS) !== before) F("M", "a request for an install memory through ua-a1 changed a store");
   // Settings on the owner's own memory: only that store changes.
@@ -577,6 +620,11 @@ await group("M", async () => {
   if (JSON.stringify(marks(after)) !== JSON.stringify(["LEARNED-MARK-ua-a1"])) F("M", `ua-a1's list after the undo: ${JSON.stringify(marks(after))}`);
   const again = await raw("POST", undoOf("ua-a1", target.id), ONE);
   if (again.status !== 409) F("M", `undoing it again: ${again.status} ${again.text}`);
+  // The owner's writes are audited with the agent's id and the owner key (design §4.4: ids and the owner key only).
+  const ownerAudit = auditLines().filter((line) => line.agentId === "ua-a1" && ["memory_learned_undone", "memory_settings_changed"].includes(line.action));
+  const ownerKeyOne = core.consoleUserOwnerKey("user-one");
+  if (!ownerAudit.some((line) => line.action === "memory_settings_changed" && line.memoryId === MEM["ua-a1"].memoryId && line.ownerKey === ownerKeyOne)
+    || !ownerAudit.some((line) => line.action === "memory_learned_undone" && line.id === target.id && line.ownerKey === ownerKeyOne)) F("M", `the owner's memory writes weren't audited with the agent's id: ${JSON.stringify(ownerAudit)}`);
   const methods = [["DELETE", learnedOf("ua-a1")], ["GET", undoOf("ua-a1", target.id)], ["POST", weightsOf("ua-a1", "x")], ["GET", settingsOf("ua-a1")]];
   for (const [method, route] of methods) {
     const r = await raw(method, route, ONE);

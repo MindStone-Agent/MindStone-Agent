@@ -152,6 +152,11 @@ function weightChangeView(entry: { ts: string; source: string; changes: Record<s
  * Who may see or manage a memory of this store (#188). The default store: a shared memory, one of the install's, or a
  * chat-derived memory of the viewer's own conversations (adminMayManageMemory). A User agent's store is its owner's
  * (design §4.4): once the sink let the caller in, every memory in it is theirs.
+ *
+ * The User-store branch states that rule; it changes no answer today. Every session key that isn't a Console key,
+ * `user:` keys included, reads as install-owned (memoryOwnerKeyOfSession), and adminMayManageMemory accepts every
+ * install-owned memory, so a User store would give the same answer without the branch. If a session key's owner is
+ * ever read from `user:` keys, this branch is what keeps a User store the owner's, and a check for it is due then.
  */
 function mayManage(store: AgentDataStore, memory: WeightableMemory, viewerKey: string | undefined): boolean {
   if (store.store === "user") return true;
