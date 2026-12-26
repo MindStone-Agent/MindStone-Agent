@@ -66,7 +66,7 @@ a scheme in a name isn't broken|packages/mindstone-gateway/src/connectors/teams-
 a long name isn't cut|packages/mindstone-gateway/src/connectors/teams-files.ts|  if (characters.length > 100) cleaned = |  if (characters.length > 999) cleaned = 
 the block isn't the Console's|packages/mindstone-gateway/src/connectors/teams-files.ts|}# "${file.name}"|}# ${file.name}
 more than 5 files are read|packages/mindstone-gateway/src/index.ts|  if (files.length > TEAMS_FILE_MAX_COUNT) return refuse(|  if (files.length > 99) return refuse(
-a refused file still sends the message|packages/mindstone-gateway/src/index.ts|    return { ok: false };\n  };|    return { ok: true, images: [] } as never;\n  };
+a refused file still sends the message|packages/mindstone-gateway/src/index.ts|    return { ok: false };\n  };|    return JSON.parse('{"ok":true,"images":[]}');\n  };
 the block and the message aren't joined the Console's way|packages/mindstone-gateway/src/index.ts|(files.block !== undefined) userText = `${files.block}|(files.block !== undefined) userText = `${files.block} 
 the name goes out while replies are reviewed|packages/mindstone-gateway/src/index.ts|    const replyText = reviewed {PIPE}{PIPE} name === undefined ? constant :|    const replyText = name === undefined ? constant :
 the refusal never names the file|packages/mindstone-gateway/src/index.ts|    const replyText = reviewed {PIPE}{PIPE} name === undefined ? constant : `${constant} ("${teamsQuotedFileName(name)}")`;|    const replyText = constant; void teamsQuotedFileName;
