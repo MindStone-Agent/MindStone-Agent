@@ -117,13 +117,14 @@ const AGENT_DATA_ROUTES: ReadonlyArray<{ name: string; path: RegExp; run: AgentD
     if (req.method !== "GET" && req.method !== "PUT" && req.method !== "DELETE") return { status: 405, body: { ok: false, error: "This route takes GET, PUT or DELETE.", code: "method_not_allowed" } };
     const conversationId = conversationIdOf(segment!);
     if (conversationId === undefined) return { status: 400, body: { ok: false, error: "a working note needs a conversation id (one line, at most 256 characters)", code: "conversation_invalid" } };
-    if (req.method === "DELETE") return workingNoteClearAnswer(store, { conversationId, hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody });
+    // Each body takes the note's key from conversationTurnKey (the turn's key), given the classification policy.
+    if (req.method === "DELETE") return workingNoteClearAnswer(store, { conversationId, classification: deps.classification(config), hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody });
     if (req.method === "PUT") {
       const body = await deps.readBody(req, res);
       if (!body) return { status: 0, body: undefined, sent: true };
       return workingNoteReplaceAnswer(store, { conversationId, body, classification: deps.classification(config), hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody });
     }
-    return workingNoteAnswer(store, store.sessionKeyFor(conversationId), deps.workingNoteSettings(config));
+    return workingNoteAnswer(store, store.sessionKeyFor(conversationId), deps.workingNoteSettings(config), deps.classification(config));
   } },
   // What was learned in this agent's store, newest first (?limit=, ?before=): every memory in it is the owner's.
   { name: "memory-learned", path: /^\/memory\/learned$/, run: (store, _params, { req, url, config, deps }) => {

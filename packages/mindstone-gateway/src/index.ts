@@ -110,7 +110,7 @@ import {
 } from "./user-agents.js";
 import { finishRemovalsAtStart, handleUserRequest, type UserApiDeps } from "./user-api.js";
 import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, testTurnPause } from "./store-work.js";
-import { conversationIdOf, learnedListAnswer, learnedUndoAnswer, memorySettingsAnswer, memoryWeightsAnswer, planAnswer, workingNoteAnswer, type AgentDataStore, type LoadedConfig, type WorkingNoteSettings } from "./agent-data-routes.js";
+import { conversationIdOf, conversationTurnKey, learnedListAnswer, learnedUndoAnswer, memorySettingsAnswer, memoryWeightsAnswer, planAnswer, workingNoteAnswer, type AgentDataStore, type LoadedConfig, type WorkingNoteSettings } from "./agent-data-routes.js";
 import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
 import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
 import { adminAgentsWriteDepsWithLock, withAdminWriteLock } from "./admin-write-lock.js";
@@ -125,7 +125,6 @@ import {
   lowerConversationLevelForRewind,
   noticeSurfaceOf,
   recordTurnClassification,
-  rotatedSessionKey,
   withConversationClassificationLock,
   classificationModelCheck,
   ClassificationModelCheckError,
@@ -5840,8 +5839,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sendJson(res, 400, { ok: false, error: "sessionKey is a conversation's session key (one line, at most 512 characters)" });
       return;
     }
-    // Read only: a corrupt file is reported, never moved (the turn and maintainer paths set it aside).
-    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config));
+    // Read only: a corrupt file is reported, never moved (the turn and maintainer paths set it aside). The note is read
+    // under the key the conversation's turns run under (conversationTurnKey): after a connector conversation's reset,
+    // the rotated one.
+    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config), classificationPolicyFor(gateConfig.config));
     sendJson(res, answer.status, answer.body);
     return;
   }
@@ -12526,8 +12527,9 @@ async function handleConnectorInbound(params: {
   const connectorClassification = classificationPolicyFor(loadGatewayConfig().config);
   const baseSessionKey = connectorSessionKey({ config: ctx.config, connectorId, agentId, message });
   // A conversation whose classification level was reset runs in a fresh session (§3.3). Only while
-  // classification is on: off, the key is the connector's own, as before.
-  const sessionKey = connectorClassification.enabled ? rotatedSessionKey(baseSessionKey, { paths: store.paths }) : baseSessionKey;
+  // classification is on: off, the key is the connector's own, as before. The key comes from conversationTurnKey, the
+  // one the working-note routes take, so the note they show and edit is the one this turn reads and writes.
+  const sessionKey = conversationTurnKey(baseSessionKey, connectorClassification, store.paths);
   const source = connectorTranscriptSource({ connectorId, message });
   // One decision for the transcript's ownerTurn and the run's audience: the
   // owner's DM, or the owner's turn in an ownerChannels channel. The session

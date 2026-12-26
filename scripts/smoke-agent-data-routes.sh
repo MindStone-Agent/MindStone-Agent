@@ -44,9 +44,12 @@ set -euo pipefail
 #      the second; both work with the note switched off
 #   WA the edits' audit lines (ids and counts only), and no text of an edit, refused or someone else's, in the audit log,
 #      the gateway's log or any file of the run
-#   WC an edit's new text with data classification on: a new item, or an item kept by its id with new text, above what
-#      memory keeps is refused with the fixed classification refusal (nothing written, no level raised, an audit line
-#      with no text); a text within it raises the conversation's level, with no message hash; a clear leaves that level
+#   WC an edit's items with data classification on: every item not kept as it is (a new item, an item kept by its id
+#      with new text, a stored item's text sent with another class) is labeled; above what memory keeps the edit is
+#      refused with the fixed classification refusal (nothing written, no level raised, an audit line with no text); a
+#      text within it raises the conversation's level, with no message hash, even when a message already holds that
+#      level, so a rewind of that message doesn't lower it; a clear leaves that level; with invalid settings every edit
+#      gets the fixed invalid-settings refusal and a clear still works
 #   RC the turn's prompt after an edit, an update already asking the models when the owner clears or replaces the note
 #      (in process, its decision held), a taken-back message (it closes a model's item, never the owner's), and only the
 #      owner's route writes owner_edit: an item with no sources that isn't the owner's is dropped on read, an update
@@ -65,6 +68,12 @@ set -euo pipefail
 #   T  the agent id in the path: `..`, `%2e%2e`, double-encoded and encoded-slash traversal, a non-ua- id and an
 #      over-long id never reach a store
 #   OFF with Users' agents off, the data routes are the gateway's plain "not found", for a real id and an unknown one
+#   RS #324's reset and the note's key (in process, last, as RS1 and RS2 write the default store): an owner-edit raise
+#      isn't reset; after a connector conversation's reset the admin route shows the note under the turn's rotated key;
+#      on a User agent's conversation rotated as a reset rotates one, the owner's GET, PUT and DELETE reach the note
+#      under the key the turn takes (conversationTurnKey), and the old key's note is unchanged
+#   RK a source check: every rotatedSessionKey call in the gateway's src is conversationTurnKey's, and the connector
+#      turn's key is conversationTurnKey's
 #   S  the guard (a source scan of packages/mindstone-gateway/src and its subfolders, test files included, run last),
 #      then its own rows on seeded copies of the source (GS). The scan checks references to the listed functions against an exact allowlist; it also
 #      fails a call in agent-data-routes.ts without `store.paths` and a data route that doesn't call the sink first.
@@ -892,6 +901,35 @@ await group("WC", () => withClassification(async () => {
   const after = core.readConversationSidecar(clsKey("c-cls4"), { paths: clsPaths }).sidecar;
   if (JSON.stringify(after) !== JSON.stringify(sidecar)) F("WC", `a clear changed the conversation's level: ${JSON.stringify(after)}`);
 }));
+// WC6: an edit at the level the conversation already holds from a message still adds its own raise, so taking that
+// message back doesn't lower the level below the note's text. (Before WC5, which rests on the same raise.)
+await group("WC", () => withClassification(async () => {
+  const policy = core.classificationPolicyFor({ classification: { enabled: true } }).policy;
+  const hash = "d".repeat(64);
+  core.raiseConversationLevel(policy, { sessionKey: clsKey("c-cls6"), level: "confidential", reasons: ["payment_card"], userTextHash: hash, runId: "r6" }, { paths: clsPaths });
+  const r = await clsPut("c-cls6", [{ class: "fact", text: "CLS-SAME pay with 4111 1111 1111 1111" }]);
+  core.lowerConversationLevelForRewind({ sessionKey: clsKey("c-cls6"), takenBack: [hash], kept: [] }, { paths: clsPaths });
+  const level = core.sidecarLevel(policy, core.readConversationSidecar(clsKey("c-cls6"), { paths: clsPaths }))?.level;
+  if (r.status !== 200 || level !== "confidential") F("WC", `an edit at the conversation's own level added no raise of its own: ${r.status} ${level}`);
+}));
+// WC7: with classification on but its settings invalid, every edit is refused with the fixed invalid-settings refusal,
+// one that only removes an item included; it names the settings, never the content. The note is unchanged, and a clear
+// still works.
+const INVALID_REFUSAL = JSON.stringify({ ok: false, error: "Not saved. Data classification is turned on but its settings are invalid, so the working note can't be edited until an admin fixes the classification settings (`mindstone doctor` shows what is wrong and how to fix it).", code: "classification_refused" });
+await group("WC", async () => {
+  const item = (id, text) => ({ id, class: "fact", text, source_entry_ids: ["m7"], answer: { class: "fact", importance: 0.5 }, models: { decision: "stub/d", writer: "stub/w" }, created: "2026-12-20T00:00:00.000Z", expires: "2099-01-01T00:00:00.000Z" });
+  const kept = item("wn-cls00007", "CLS-INVALID the venue is Room 4");
+  core.writeWorkingNote({ version: 1, sessionKey: clsKey("c-cls-invalid"), items: [kept, item("wn-cls00008", "CLS-INVALID the time is noon")], pending: [] }, clsPaths);
+  const before = readFileSync(core.workingNoteFile(clsKey("c-cls-invalid"), clsPaths));
+  editConfig((c) => { c.classification = { enabled: true, defaultLevel: "no-such-level" }; });
+  try {
+    const r = await clsPut("c-cls-invalid", [{ id: kept.id, class: kept.class, text: kept.text }]);
+    if (r.status !== 422 || JSON.stringify(r.json) !== INVALID_REFUSAL) F("WC", `an edit with invalid classification settings wasn't refused for the settings: ${r.status} ${r.text.slice(0, 300)}`);
+    if (!readFileSync(core.workingNoteFile(clsKey("c-cls-invalid"), clsPaths)).equals(before)) F("WC", "a refused edit with invalid classification settings changed the note");
+    const cleared = await raw("DELETE", note("ua-a1", "c-cls-invalid"), ONE);
+    if (cleared.status !== 200 || cleared.json?.cleared !== true) F("WC", `control: a clear with invalid classification settings: ${cleared.status} ${cleared.text}`);
+  } finally { editConfig((c) => { delete c.classification; }); }
+});
 
 // --- RC: what the turn, the maintainer and a taken-back message see around an edit (#782) ---
 await group("RC", async () => {
@@ -1009,11 +1047,11 @@ await group("RC", async () => {
   const heldIndex = JSON.parse(readFileSync(heldIndexPath, "utf8"));
   writeFileSync(heldIndexPath, JSON.stringify({ ...heldIndex, agents: heldIndex.agents.map((entry) => (entry.id === "ua-held1" ? { ...entry, removed: true, removedAt: "2026-12-20T00:00:00Z" } : entry)) }, null, 2));
   const heldRequest = {};
-  const heldClear = workingNoteClearAnswer(heldStore, { conversationId: "c-held", hold: () => holdStoreFor(heldRequest, heldPaths), unavailable: { held: "unavailable" } });
+  const heldClear = workingNoteClearAnswer(heldStore, { conversationId: "c-held", classification: core.classificationPolicyFor({}), hold: () => holdStoreFor(heldRequest, heldPaths), unavailable: { held: "unavailable" } });
   releaseHolds(heldRequest);
   if (heldClear.status !== 404 || JSON.stringify(heldClear.body) !== JSON.stringify({ held: "unavailable" }) || !readFileSync(core.workingNoteFile(heldKey, heldPaths)).equals(heldBefore)) F("RC", `a clear wrote into a store whose agent was removed after the owner check: ${heldClear.status} ${JSON.stringify(heldClear.body)}`);
   // Control: the same clear with the hold granted clears that note, so the refusal above is the hold's.
-  const heldControl = workingNoteClearAnswer(heldStore, { conversationId: "c-held", hold: () => true, unavailable: { held: "unavailable" } });
+  const heldControl = workingNoteClearAnswer(heldStore, { conversationId: "c-held", classification: core.classificationPolicyFor({}), hold: () => true, unavailable: { held: "unavailable" } });
   if (heldControl.status !== 200 || heldControl.body?.cleared !== true) F("RC", `control: the clear with the hold granted: ${heldControl.status} ${JSON.stringify(heldControl.body)}`);
   // RP3: an item that cites a message is never the owner's edit. A hand-edited file that marks a cited item owner_edit
   // doesn't make it outlive the message it cites: once that message is taken back, it is not in the note.
@@ -1026,6 +1064,24 @@ await group("RC", async () => {
   if (forgedLeft.some((it) => it.id === "wn-forg0001")) F("RC", `a cited item marked owner_edit outlived its taken-back message: ${JSON.stringify(forgedLeft)}`);
   if (!forgedLeft.some((it) => it.id === "wn-ctrl0001")) F("RC", `control: the cited item whose message stays was dropped: ${JSON.stringify(forgedLeft)}`);
 });
+
+// WC5: an item sent with a stored item's id and text but not kept as it is (its class changed) becomes the owner's and
+// cites no message, so it is labeled: after the message it was copied from is taken back, the level still holds it.
+// (After RC, whose own row is the one that names a taken-back message closing an owner's item.)
+await group("WC", () => withClassification(async () => {
+  const policy = core.classificationPolicyFor({ classification: { enabled: true } }).policy;
+  const hash = "c".repeat(64);
+  const cited = { id: "wn-cls00005", class: "fact", text: "CLS-COPY pay with 4111 1111 1111 1111", source_entry_ids: ["m5"], answer: { class: "fact", importance: 0.5 }, models: { decision: "stub/d", writer: "stub/w" }, created: "2026-12-20T00:00:00.000Z", expires: "2099-01-01T00:00:00.000Z" };
+  core.raiseConversationLevel(policy, { sessionKey: clsKey("c-cls5"), level: "confidential", reasons: ["payment_card"], userTextHash: hash, runId: "r5" }, { paths: clsPaths });
+  core.writeWorkingNote({ version: 1, sessionKey: clsKey("c-cls5"), items: [cited], pending: [] }, clsPaths);
+  const r = await clsPut("c-cls5", [{ id: cited.id, class: "task", text: cited.text }]);
+  if (r.status !== 200 || r.json?.items?.[0]?.origin !== "owner_edit") F("WC", `control: the class change: ${r.status} ${r.text.slice(0, 300)}`);
+  core.retractWorkingNoteSources(clsKey("c-cls5"), { retracted: ["m5"] }, clsPaths);
+  core.lowerConversationLevelForRewind({ sessionKey: clsKey("c-cls5"), takenBack: [hash], kept: [] }, { paths: clsPaths });
+  const level = core.sidecarLevel(policy, core.readConversationSidecar(clsKey("c-cls5"), { paths: clsPaths }))?.level;
+  const placed = core.renderWorkingNote(core.readWorkingNote(clsKey("c-cls5"), clsPaths)) ?? "";
+  if (!placed.includes("CLS-COPY") || level !== "confidential") F("WC", `an owner's copy of a cited item outlived its message's level: ${level} ${placed.includes("CLS-COPY")}`);
+}));
 
 // --- X: one answer for every agent the caller can't use ---
 await group("X", async () => {
@@ -1088,6 +1144,83 @@ await group("OFF", async () => {
   } finally {
     editConfig((c) => { c.multiUser.enabled = true; });
   }
+});
+
+// --- RS: #324's reset and the working note's key. The note is read and written under the key the conversation's turns
+// run under (conversationTurnKey): its own key, or with classification on after a reset the rotated one. Last, because
+// RS1 and RS2 write into the default store, which earlier groups compare. ---
+const GW_DIST = process.env.PROJECT_ROOT + "/packages/mindstone-gateway/dist";
+const textsOf = (r) => (r.json?.items ?? []).map((it) => it.text).join(" | ");
+const cited = (id, text) => ({ id, class: "fact", text, source_entry_ids: ["m1"], answer: { class: "fact", importance: 0.5 }, models: { decision: "stub/d", writer: "stub/w" }, created: "2026-12-20T00:00:00.000Z", expires: "2099-01-01T00:00:00.000Z" });
+// RS1: an owner-edit raise is never reset. #324's reset reads the default store's sidecars and needs a connector
+// surface, and an owner's edit on a User agent's conversation sets neither, so the reset answers 404 and the level
+// stays with the note at the raised level. For contrast, a connector's reset moves its turns to a new session key,
+// whose note is empty.
+await group("RS", () => withClassification(async () => {
+  const { resetClassificationSession } = await import(GW_DIST + "/classification-gate.js");
+  const policy = core.classificationPolicyFor({ classification: { enabled: true } }).policy;
+  const r = await clsPut("c-cls-reset", [{ class: "fact", text: "CLS-RESET pay with 4111 1111 1111 1111" }]);
+  const sidecar = core.readConversationSidecar(clsKey("c-cls-reset"), { paths: clsPaths }).sidecar;
+  if (r.status !== 200 || !sidecar || sidecar.surface !== undefined || sidecar.rotationBase !== undefined) F("RS", `control: the edit's raise: ${r.status} ${JSON.stringify(sidecar)}`);
+  const reset = resetClassificationSession(policy, sidecar.conversation);
+  const placed = core.renderWorkingNote(core.readWorkingNote(clsKey("c-cls-reset"), clsPaths)) ?? "";
+  const level = core.sidecarLevel(policy, core.readConversationSidecar(clsKey("c-cls-reset"), { paths: clsPaths }))?.level;
+  if (reset.ok || reset.status !== 404 || !placed.includes("CLS-RESET") || level !== "confidential") F("RS", `an owner-edited conversation's level was reset: ${JSON.stringify(reset)} ${level}`);
+  const dpaths = core.defaultAgentPaths();
+  const base = "agent:default:connector:smoke:direct:rs1";
+  core.writeWorkingNote({ version: 1, sessionKey: base, pending: [], items: [{ id: "wn-rs100001", class: "fact", text: "CLS-RESET-DEFAULT a note item", source_entry_ids: [], origin: "owner_edit", answer: { class: "fact", importance: 0.8 }, models: { decision: "owner", writer: "owner" }, created: "2026-12-20T00:00:00.000Z", expires: "2099-01-01T00:00:00.000Z" }] }, dpaths);
+  core.raiseConversationLevel(policy, { sessionKey: base, level: "confidential", reasons: ["payment_card"], surface: "connector:smoke", rotationBase: base }, { paths: dpaths });
+  const connectorReset = resetClassificationSession(policy, core.readConversationSidecar(base, { paths: dpaths }).sidecar.conversation);
+  const nextKey = core.rotatedSessionKey(base, { paths: dpaths });
+  if (!connectorReset.ok || nextKey === base || core.renderWorkingNote(core.readWorkingNote(nextKey, dpaths)) !== undefined) F("RS", `a connector's reset kept its note for the next turn: ${JSON.stringify(connectorReset)} ${nextKey}`);
+}));
+// RS2: after #324's reset of a default-store connector conversation, its turn reads and writes the note under the
+// rotated key (`<base>:reset-<n>`). The admin route, asked by the conversation's own key, shows that note, not the one
+// the reset left behind.
+await group("RS", () => withClassification(async () => {
+  const { resetClassificationSession } = await import(GW_DIST + "/classification-gate.js");
+  const policy = core.classificationPolicyFor({ classification: { enabled: true } }).policy;
+  const dpaths = core.defaultAgentPaths();
+  const base = "agent:default:connector:smoke:direct:rs2";
+  core.writeWorkingNote({ version: 1, sessionKey: base, pending: [], items: [cited("wn-rs200001", "RS2-OLD the venue is Room 4")] }, dpaths);
+  core.raiseConversationLevel(policy, { sessionKey: base, level: "confidential", reasons: ["payment_card"], surface: "connector:smoke", rotationBase: base }, { paths: dpaths });
+  const reset = resetClassificationSession(policy, core.readConversationSidecar(base, { paths: dpaths }).sidecar.conversation);
+  const turnKey = core.rotatedSessionKey(base, { paths: dpaths });
+  if (!reset.ok || turnKey !== `${base}:reset-1`) F("RS", `control: the reset: ${JSON.stringify(reset)} ${turnKey}`);
+  core.writeWorkingNote({ version: 1, sessionKey: turnKey, pending: [], items: [cited("wn-rs200002", "RS2-NEW the venue is Room 5")] }, dpaths);
+  const got = await raw("GET", `/admin/memory/working-note?sessionKey=${encodeURIComponent(base)}`, ADMIN);
+  if (got.status !== 200 || textsOf(got) !== "RS2-NEW the venue is Room 5") F("RS", `after a connector conversation's reset, the admin route showed a note its turn doesn't read: ${got.status} ${textsOf(got)}`);
+}));
+// RS3: the owner's routes follow the turn's key wherever it rotates. A User agent's conversation rotated as a reset
+// rotates one (no reset reaches a User agent's conversation today): the GET shows the note under the rotated key, a PUT
+// writes there and leaves the old key's note as it was, the key the turn takes (conversationTurnKey) reads the edit,
+// and a DELETE clears that note.
+await group("RS", () => withClassification(async () => {
+  const { conversationTurnKey } = await import(GW_DIST + "/agent-data-routes.js");
+  const base = clsKey("c-rot3");
+  core.writeWorkingNote({ version: 1, sessionKey: base, pending: [], items: [cited("wn-rs300001", "RS3-OLD the venue is Room 4")] }, clsPaths);
+  const rotated = core.rotateConnectorSession(base, { paths: clsPaths }).sessionKey;
+  core.writeWorkingNote({ version: 1, sessionKey: rotated, pending: [], items: [cited("wn-rs300002", "RS3-NEW the venue is Room 5")] }, clsPaths);
+  const oldBytes = readFileSync(core.workingNoteFile(base, clsPaths));
+  const got = await raw("GET", note("ua-a1", "c-rot3"), ONE);
+  if (got.status !== 200 || textsOf(got) !== "RS3-NEW the venue is Room 5") F("RS", `after a rotation, the owner's GET showed a note the turn doesn't read: ${got.status} ${textsOf(got)}`);
+  const put = await clsPut("c-rot3", [{ class: "fact", text: "RS3-EDIT the venue is Room 6" }]);
+  const turnKey = conversationTurnKey(base, core.classificationPolicyFor({ classification: { enabled: true } }), clsPaths);
+  const placed = core.renderWorkingNote(core.readWorkingNote(turnKey, clsPaths)) ?? "";
+  if (put.status !== 200 || turnKey !== rotated || !placed.includes("RS3-EDIT") || !readFileSync(core.workingNoteFile(base, clsPaths)).equals(oldBytes)) F("RS", `after a rotation, the owner's PUT didn't edit the note the turn reads: ${put.status} ${turnKey} ${placed.includes("RS3-EDIT")}`);
+  const del = await raw("DELETE", note("ua-a1", "c-rot3"), ONE);
+  if (del.status !== 200 || del.json?.cleared !== true || core.renderWorkingNote(core.readWorkingNote(rotated, clsPaths)) !== undefined || !readFileSync(core.workingNoteFile(base, clsPaths)).equals(oldBytes)) F("RS", `after a rotation, the owner's DELETE didn't clear the note the turn reads: ${del.status} ${del.text.slice(0, 200)}`);
+}));
+// RK: the turn and the routes take the note's key from one function. A source check: every call of the core's
+// rotatedSessionKey in the gateway's src is conversationTurnKey's own (agent-data-routes.ts), and the connector turn's
+// key is conversationTurnKey's. A turn that read its key another way, with no such call, is outside what it sees.
+await group("RK", async () => {
+  const src = join(process.env.PROJECT_ROOT, "packages/mindstone-gateway/src");
+  const calls = {};
+  const walk = (dir) => { for (const name of readdirSync(dir).sort()) { const path = join(dir, name); if (lstatSync(path).isDirectory()) walk(path); else if (/\.(ts|mts|cts|js|mjs|cjs)$/.test(name)) { const n = (readFileSync(path, "utf8").match(/\brotatedSessionKey\s*\(/g) ?? []).length; if (n) calls[relative(src, path)] = n; } } };
+  walk(src);
+  if (JSON.stringify(calls) !== JSON.stringify({ "agent-data-routes.ts": 1 })) F("RK", `the turn's key is rotated outside conversationTurnKey: ${JSON.stringify(calls)}`);
+  if (!readFileSync(join(src, "index.ts"), "utf8").includes("  const sessionKey = conversationTurnKey(baseSessionKey, connectorClassification, store.paths);\n")) F("RK", "the connector turn's key isn't conversationTurnKey's");
 });
 
 if (failed) { console.error(`${failed} group(s) failed`); process.exit(1); }
@@ -1323,7 +1456,7 @@ const SEEDS = [
   ["a test file", { "agent-note.test.ts": `import { peekWorkingNote } ${CORE}\nexport function noteFor(key: string) { return peekWorkingNote(key); }\n` }, "agent-note.test.ts noteFor peekWorkingNote: 1 use(s)"],
   ["a namespace property (control)", { "seed-namespace.ts": `import * as core ${CORE}\nexport function seed(key: string) { return core.peekWorkingNote(key); }\n` }, "seed-namespace.ts seed peekWorkingNote: 1 use(s)"],
   ["readTodoState inside planAnswer, no store", { "agent-data-routes.ts": ["  const sessionKey = store.sessionKeyFor(input.conversationId);\n", "  const sessionKey = store.sessionKeyFor(input.conversationId);\n  void readTodoState(sessionKey);\n"] }, "agent-data-routes.ts calls readTodoState without the sink's store"],
-  ["peekTodoState in the admin working note route", { "index.ts": ["    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config));\n", "    void peekTodoState(sessionKey, paths);\n    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config));\n"] }, "index.ts handleAdminRequest peekTodoState: 1 use(s)"],
+  ["peekTodoState in the admin working note route", { "index.ts": ["    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config),", "    void peekTodoState(sessionKey, paths);\n    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config),"] }, "index.ts handleAdminRequest peekTodoState: 1 use(s)"],
   ["listLearnedMemories in the admin learned route", { "index.ts": ["    const answer = learnedListAnswer(data.store,", "    void listLearnedMemories({ config: gateConfig.config, paths });\n    const answer = learnedListAnswer(data.store,"] }, "index.ts handleAdminRequest listLearnedMemories: 1 use(s)"],
   ["resolveWeightableMemories inside memoryWeightsAnswer, no store", { "agent-data-routes.ts": ["  const id = input.id;\n", "  const id = input.id;\n  void resolveWeightableMemories([id], { config: input.config });\n"] }, "agent-data-routes.ts calls resolveWeightableMemories without the sink's store"],
   ["restoreLearnedMemory of an undo from no store", { "agent-data-routes.ts": ["      restoreLearnedMemory(undo);\n", "      restoreLearnedMemory(undo);\n      restoreLearnedMemory({ file: \"a\", undoneFile: \"b\" });\n"] }, "agent-data-routes.ts calls restoreLearnedMemory without the sink's store"],

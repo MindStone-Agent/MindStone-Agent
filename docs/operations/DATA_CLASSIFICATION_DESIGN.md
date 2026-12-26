@@ -610,12 +610,18 @@ cites, and the note records those levels when it is written. In the code today t
 an item an update adds cites owner messages, which the conversation's level already counts. An
 owner's edit (#782, `origin: "owner_edit"`) cites no message, so its level is set when it is
 written: with classification on, `workingNoteReplaceAnswer`
-(`packages/mindstone-gateway/src/agent-data-routes.ts`) labels each new or changed text with
-`labelEntry`, as sent and as stored. Above `memory.maxLevel` the edit is refused (`422
-classification_refused`, nothing written); otherwise the conversation's stored level (§3.3) is
+(`packages/mindstone-gateway/src/agent-data-routes.ts`) labels the text of each item that isn't
+kept as it is (a new item, a changed text, or a stored item's text sent with another class or after
+it expired: each is written as the owner's own) with `labelEntry`, as sent and as stored. Above
+`memory.maxLevel` the edit is refused (`422 classification_refused`, nothing written, though a note
+file that doesn't parse is still set aside, as on every edit); with the settings invalid every edit
+is refused with a fixed line naming the settings; otherwise the conversation's stored level (§3.3) is
 raised to it with `raiseConversationLevel` before the note is written. The raise carries no
-message hash, so no rewind lowers it, and clearing the note leaves it. An owner's item saved while
-classification was off is labeled only once its text changes. Counting the note itself as required
+message hash, so no rewind lowers it, even when a message already holds that level, and clearing
+the note leaves it. An owner's item saved while classification was off is labeled only once it is
+sent again in a form that isn't kept as it is. The note's routes read and write it under the key
+the conversation's turns run under (`conversationTurnKey`), so after #324's reset of a connector
+conversation they reach the fresh session's note. Counting the note itself as required
 content of every turn is still step 9b.
 
 **Routing has to fit the context window.** A long `pi-session` conversation routed to a local

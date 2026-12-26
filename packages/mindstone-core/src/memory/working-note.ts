@@ -597,7 +597,7 @@ function live(item: WorkingNoteItem, nowMs: number): boolean {
 
 const CLASS_ORDER: Record<WorkingNoteClass, number> = { rule: 0, decision: 1, task: 2, fact: 3 };
 
-export const WORKING_NOTE_BLOCK_HEADER = "The gateway's running note of this conversation's live state (standing rules, decisions, open tasks, facts), written in the background from the owner's own messages in this conversation. The owner's newest message wins over it.";
+export const WORKING_NOTE_BLOCK_HEADER = "The gateway's running note of this conversation's live state (standing rules, decisions, open tasks, facts), kept from the owner's own messages and edits in this conversation. The owner's newest message wins over it.";
 
 function renderItems(items: readonly WorkingNoteItem[]): string {
   const sorted = [...items].sort((a, b) => CLASS_ORDER[a.class] - CLASS_ORDER[b.class] || a.created.localeCompare(b.created) || a.id.localeCompare(b.id));
