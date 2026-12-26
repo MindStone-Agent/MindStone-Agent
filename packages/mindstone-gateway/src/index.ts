@@ -111,7 +111,7 @@ import {
 import { finishRemovalsAtStart, handleUserRequest, type UserApiDeps } from "./user-api.js";
 import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, testTurnPause } from "./store-work.js";
 import { confirmTeamsLinkCode, discardTeamsLinkCodes, teamsLinkCodesWithin, listTeamsLinks, noteTeamsLinkConversation, removeTeamsLinksOfUser, resolveTeamsLink, teamsConversationPart, teamsDefaultAgentId, teamsLinkCodeIn, TeamsLinksError, type TeamsLink, type TeamsLinkRole } from "./teams-links.js";
-import { conversationIdOf, planAnswer, workingNoteAnswer, type AgentDataStore, type WorkingNoteSettings } from "./agent-data-routes.js";
+import { conversationIdOf, learnedListAnswer, learnedUndoAnswer, memorySettingsAnswer, memoryWeightsAnswer, planAnswer, workingNoteAnswer, type AgentDataStore, type LoadedConfig, type WorkingNoteSettings } from "./agent-data-routes.js";
 import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
 import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
 import { adminAgentsWriteDepsWithLock, withAdminWriteLock } from "./admin-write-lock.js";
@@ -327,11 +327,6 @@ import {
   KB_REEMBED_LIMITS,
   indexSqliteMemoryTurn,
   indexSqliteMemorySources,
-  listLearnedMemories,
-  undoLearnedMemory,
-  restoreLearnedMemory,
-  isLearnedMemoryFileId,
-  LEARNED_LIST_MAX_LIMIT,
   addWorkingNotePending,
   isWorkingNoteSessionKey,
   readWorkingNote,
@@ -341,22 +336,12 @@ import {
   workingNoteSettings,
   memoryLearningSettings,
   experientialWeightingSettings,
-  resolveWeightableMemories,
   mayWeighMemory,
   consoleUserOwnerKey,
   consoleSessionKeyPart,
   weightingCallerKey,
-  adminMayManageMemory,
-  learnedMemoryOwnerKey,
-  INSTALL_OWNER_KEY,
   memoryOwnerKeyOfSession,
-  readExperientialFields,
-  recentWeightChanges,
   recordLastRecalled,
-  readLastRecalled,
-  setMemoryWeightSettings,
-  isHalfLifeDays,
-  ExperientialStoreError,
   implicitLearningOn,
   workingNoteFile,
   DECISION_NOT_CALIBRATED,
@@ -371,6 +356,7 @@ import {
   decideGatewayAuth,
   discoverFileMemoryDocuments,
   createKnowledgebaseRecallProvider,
+  knowledgebasesForTurn,
   recallScopeForMemoryScope,
   scopeFromRequest,
   scopedSessionKey,
@@ -1408,6 +1394,9 @@ export function userApiDeps(): UserApiDeps {
     },
     holdStore: (req, paths) => holdStoreFor(req, paths),
     workingNoteSettings: workingNoteSettingsView,
+    loadConfigUnderLock: adminConfigUnderLock,
+    unindexMemoryFiles,
+    decisionModelStatus,
   };
 }
 
@@ -2404,17 +2393,6 @@ const experientialWeighting = new ExperientialWeightingQueue({
   liveConfig: () => loadGatewayConfig().config,
   inStore: inLiveStore,
 });
-
-/** How many of a memory's latest weight changes the admin read routes show. */
-const WEIGHT_CHANGES_SHOWN = 10;
-/** One answer for a memory that doesn't exist and one the asking admin may not weight, so neither says the other exists. */
-const NO_WEIGHABLE_MEMORY = "no memory you can weight has that id (it may not exist, it may not be weighable, or it may come from someone else's conversations)";
-
-/** A weight-log entry as the admin routes show it: source, changes (deltas or values), time, reason. Never text. */
-function weightChangeView(entry: { ts: string; source: string; changes: Record<string, unknown>; reason?: string }): Record<string, unknown> {
-  // No turn id: it names a turn of a conversation; the log file keeps it.
-  return { at: entry.ts, source: entry.source, changes: entry.changes, ...(entry.reason ? { reason: entry.reason } : {}) };
-}
 
 /**
  * Records each memory auto-recall injected into a completed turn, its rank, similarity and score (#188 follow-up), on a
@@ -4098,6 +4076,15 @@ async function runConfiguredRouteUncounted(input: {
           decision: decisionForAnsweringPersona(workflowOutcome?.decision, input.route?.personaId),
           privateAllowed: privateKnowledgebasesAllowed(input.audience),
         }));
+    // The knowledge bases this turn reads (#530), decided once from its store: recall, kb_search and the step ids below
+    // read only this. A User agent's turn reads its own Documents and what its grants name, never the persona lists.
+    const turnKnowledgebases = knowledgebasesForTurn({
+      config: input.config,
+      paths: agentPaths,
+      audience: input.audience,
+      components: turnComponents,
+      ...(capabilities ? { grants: capabilities.knowledgebases } : {}),
+    });
     // Delegation (#177): this turn's delegate tool, unless this run is itself a child (depth 1).
     const delegateChild = isDelegateChildRun(input.metadata);
     // No delegation from a User agent's turn (#391, design §5.3: delegation among a User's own agents is later work),
@@ -4184,7 +4171,7 @@ async function runConfiguredRouteUncounted(input: {
         paths: agentPaths,
         audience: input.audience,
         ...((input.recallScope ?? input.scope) ? { scope: input.recallScope ?? input.scope } : {}),
-        components: turnComponents,
+        knowledgebases: turnKnowledgebases,
         ...(classified ? { classified } : {}),
       }),
       // web_search and web_fetch (#342 item 2): the owner's by default, gated by the classification ceiling.
@@ -4297,15 +4284,7 @@ async function runConfiguredRouteUncounted(input: {
             // The install's own documents are the Admin's: never a User agent's (#391).
             localDocuments: capabilities ? undefined : input.config?.memory?.localDocuments,
             fileMemory: fileMemoryDocuments,
-            knowledgebases: createKnowledgebaseRecallProvider({
-              config: input.config,
-              // A User agent's turn reads only its own Documents knowledge base (#530).
-              ...(capabilities ? { paths: agentPaths } : {}),
-              only: turnComponents.globalKnowledgebases,
-              step: turnComponents.stepKnowledgebases,
-              private: turnComponents.privateKnowledgebases,
-              embedder,
-            }),
+            knowledgebases: createKnowledgebaseRecallProvider(turnKnowledgebases, { paths: agentPaths, embedder }),
           }))(sharedQueryEmbedder(createMemoryEmbeddingProvider(input.config))),
           config: input.config?.memory?.recall,
           scope: input.recallScope ?? input.scope,
@@ -4690,7 +4669,7 @@ async function runConfiguredRouteUncounted(input: {
           route.skills,
           privateKnowledgebasesAllowed(input.audience)
             ? unknownKnowledgebaseIds(turnComponents.stepKnowledgebases, [
-                knowledgebasesDirFromConfig(input.config),
+                turnKnowledgebases.installDir,
                 // The persona's own folder, even when its private KBs weren't
                 // searched (a link): an id that exists isn't a typo.
                 personaResult.persona ? personaKnowledgebasesDir(personaResult.persona.dir) : undefined,
@@ -5830,79 +5809,35 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   if (req.method === "GET" && url.pathname === "/admin/memory/learned") {
     // "What I learned" (#317 phase 2): memories learned from the owner's chats and still in memory,
     // newest first. ?limit= (1 to 100, default 20) and ?before=<the previous page's last id>.
+    // The default store only, through the one sink (#531): a User agent's memories are on its owner's
+    // /user/agents/<ua-id>/memory/learned.
+    const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
+    if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
     if (gateConfig.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
     }
-    const limitParam = url.searchParams.get("limit");
-    const before = url.searchParams.get("before") ?? undefined;
-    const limit = limitParam === null ? undefined : Number(limitParam);
-    if ((limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > LEARNED_LIST_MAX_LIMIT)) || (before !== undefined && !isLearnedMemoryFileId(before))) {
-      sendJson(res, 400, { ok: false, error: `limit is a whole number from 1 to ${LEARNED_LIST_MAX_LIMIT}; before is a learned memory id` });
-      return;
-    }
-    // The owner rule (#188): a learned memory comes from one person's conversations, so each admin lists only their own.
-    // The install's own (the install owner's sessions, or no session recorded) are every admin's; a Console user's
-    // own conversations are theirs alone.
-    const viewerKey = userId ? consoleUserOwnerKey(userId) : undefined;
-    const ownerOf = new Map<string, "you" | "install">();
-    const page = listLearnedMemories({
-      config: gateConfig.config,
-      paths,
-      limit,
-      before,
-      include: ({ sessionKey, id }) => {
-        const owner = learnedMemoryOwnerKey(sessionKey);
-        if (owner === INSTALL_OWNER_KEY) ownerOf.set(id, "install");
-        else if (viewerKey !== undefined && owner === viewerKey) ownerOf.set(id, "you");
-        else return false;
-        return true;
-      },
-    });
-    // Experiential weighting, read-only (#188): each item's ranker fields (from its front matter) and its latest weight changes.
-    const changes = recentWeightChanges(page.items.map((item) => item.memoryId), { limit: WEIGHT_CHANGES_SHOWN, paths });
-    const lastRecalled = readLastRecalled(page.items.map((item) => item.memoryId), { paths });
-    const items = page.items.map((item) => ({
-      ...item,
-      owner: ownerOf.get(item.id) ?? "install",
-      weights: { ...item.weights, ...(lastRecalled.has(item.memoryId) ? { lastRecalled: lastRecalled.get(item.memoryId) } : {}) },
-      recentWeightChanges: (changes.get(item.memoryId) ?? []).map(weightChangeView),
-    }));
-    sendJson(res, 200, { ok: true, items, ...(page.next ? { next: page.next } : {}), decisionModel: decisionModelStatus(gateConfig.config) });
+    const answer = learnedListAnswer(data.store, { config: gateConfig.config, viewerKey: userId ? consoleUserOwnerKey(userId) : undefined, limit: url.searchParams.get("limit"), before: url.searchParams.get("before"), decisionModel: decisionModelStatus(gateConfig.config) });
+    sendJson(res, answer.status, answer.body);
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/memory/weights") {
     // One memory's experiential weighting (#188), read-only: the fields SCRI ranking reads and its latest weight changes.
     // ?id=<memory or chunk id>. Only a memory the asking admin may weight: a shared memory file or local document, or a
     // chat-derived memory from their own conversations. Anything else is the same 404 as no such memory.
+    // The default store only, through the one sink (#531).
+    const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
+    if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
     if (gateConfig.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
     }
-    const id = url.searchParams.get("id") ?? "";
     if (!userId) {
       sendJson(res, 400, { ok: false, error: "reading a memory's weights needs x-mindstone-user-id" });
       return;
     }
-    if (!id || id.length > 1024 || /[\u0000-\u001f]/.test(id)) {
-      sendJson(res, 400, { ok: false, error: "id is a memory's or chunk's id" });
-      return;
-    }
-    const memory = resolveWeightableMemories([id], { config: gateConfig.config, paths }).get(id);
-    if (!memory || !adminMayManageMemory(memory, consoleUserOwnerKey(userId))) {
-      sendJson(res, 404, { ok: false, error: NO_WEIGHABLE_MEMORY });
-      return;
-    }
-    const last = readLastRecalled([memory.memoryId], { paths }).get(memory.memoryId);
-    const fields = { ...readExperientialFields(memory, { paths }), ...(last ? { lastRecalled: last } : {}) };
-    sendJson(res, 200, {
-      ok: true,
-      memoryId: memory.memoryId,
-      class: memory.class,
-      store: memory.store,
-      weights: fields,
-      recentWeightChanges: (recentWeightChanges([memory.memoryId], { limit: WEIGHT_CHANGES_SHOWN, paths }).get(memory.memoryId) ?? []).map(weightChangeView),
-    });
+    const answer = memoryWeightsAnswer(data.store, { config: gateConfig.config, viewerKey: consoleUserOwnerKey(userId), id: url.searchParams.get("id") ?? "" });
+    sendJson(res, answer.status, answer.body);
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/memory/working-note") {
@@ -8229,92 +8164,27 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   const learnedUndo = /^\/admin\/memory\/learned\/([^/]+)\/undo$/.exec(url.pathname);
   if (req.method === "POST" && learnedUndo) {
     // Undo a learned memory (#317 phase 2): out of memory and out of recall at once, the file kept
-    // under learned/.undone/. Removing is free: no advanced permission. Only a learned memory's id,
-    // which names its file exactly (no path in it), is accepted.
-    let id = "";
-    try {
-      id = decodeURIComponent(learnedUndo[1]!);
-    } catch {
-      // Not a valid id: refused below.
-    }
-    if (!isLearnedMemoryFileId(id)) {
-      refuse(400, { error: "not a learned memory id" }, { reason: "invalid", target: "memory_learned", id: learnedUndo[1]!.slice(0, 80) });
-      return;
-    }
-    await withAdminWriteLock(() => {
-      const loaded = readGatewayConfigFile(configPath);
-      if (loaded.error) {
-        sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
-        return;
-      }
-      // The owner rule (#188): the install's learned memories are every admin's; a Console user's are theirs alone.
-      const undoViewer = consoleUserOwnerKey(userId);
-      const undo = undoLearnedMemory({ config: loaded.config, paths, id, include: ({ sessionKey }) => { const owner = learnedMemoryOwnerKey(sessionKey); return owner === INSTALL_OWNER_KEY || owner === undoViewer; } });
-      if (!undo.ok) {
-        refuse(undo.status, { error: undo.error }, { reason: undo.status === 404 ? "not_found" : "already_undone", target: "memory_learned", id });
-        return;
-      }
-      try {
-        unindexMemoryFiles(loaded.config, [undo.file], defaultAgentPaths(paths));
-      } catch (error) {
-        // Still recallable: the undo is taken back whole, so the list and recall agree.
-        restoreLearnedMemory(undo);
-        console.warn(`[mindstone] undoing a learned memory failed at the index: ${error instanceof Error ? error.message : String(error)}`);
-        refuse(503, { error: "the memory index couldn't be updated; nothing was undone, try again" }, { reason: "index_failed", target: "memory_learned", id });
-        return;
-      }
-      appendAdminAudit(paths.dataDir, { userId, action: "memory_learned_undone", id, kind: undo.kind });
-      sendJson(res, 200, { ok: true, id, undone: true });
-    });
+    // under learned/.undone/. Removing is free: no advanced permission. The default store only, through
+    // the one sink (#531): a User agent's are undone on its owner's /user/agents/<ua-id>/memory/learned/<id>/undo.
+    const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
+    if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
+    const answer = await learnedUndoAnswer(data.store, { segment: learnedUndo[1]!, viewerKey: consoleUserOwnerKey(userId), withLock: withAdminWriteLock, loadConfig: () => adminConfigUnderLock(configPath), hold: () => true, unavailable: AGENT_UNAVAILABLE_BODY, unindexMemoryFiles });
+    if (answer.audit) appendAdminAudit(paths.dataDir, { userId, ...answer.audit });
+    sendJson(res, answer.status, answer.body);
     return;
   }
 
   if (req.method === "POST" && url.pathname === "/admin/memory/settings") {
     // The owner's weighting settings on one of their memories (#188): critical, evergreen, halfLifeDays (null clears it).
     // The same owner rule and the same 404 as GET /admin/memory/weights. Free (no advanced permission): it is the owner
-    // editing their own memory, as they could in its file. A memory file's front matter is rewritten (body untouched);
-    // a transcript chunk's or local document's settings go to the weights sidecar. Every change is in the weight log.
+    // editing their own memory, as they could in its file. The default store only, through the one sink (#531).
+    const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
+    if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
     const body = await readAdminBody(req, res);
     if (!body) return;
-    const allowed = new Set(["memoryId", "chunkId", "critical", "evergreen", "halfLifeDays"]);
-    const id = typeof body.memoryId === "string" ? body.memoryId.trim() : typeof body.chunkId === "string" ? body.chunkId.trim() : "";
-    const settingKeys = ["critical", "evergreen", "halfLifeDays"].filter((key) => key in body);
-    if (Object.keys(body).some((key) => !allowed.has(key)) || ("memoryId" in body) === ("chunkId" in body) || !id || id.length > 1024 || /[\u0000-\u001f]/.test(id)
-      || settingKeys.length === 0
-      || ("critical" in body && typeof body.critical !== "boolean") || ("evergreen" in body && typeof body.evergreen !== "boolean") || ("halfLifeDays" in body && !isHalfLifeDays(body.halfLifeDays))) {
-      refuse(400, { error: 'send { "memoryId" (or "chunkId"), and any of "critical" (true or false), "evergreen" (true or false), "halfLifeDays" (a whole number from 1 to 3650, or null to clear) }' }, { reason: "invalid", target: "memory_settings" });
-      return;
-    }
-    await withAdminWriteLock(() => {
-      const loaded = readGatewayConfigFile(configPath);
-      if (loaded.error) {
-        sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
-        return;
-      }
-      const memory = resolveWeightableMemories([id], { config: loaded.config, paths }).get(id);
-      if (!memory || !adminMayManageMemory(memory, consoleUserOwnerKey(userId))) {
-        refuse(404, { error: NO_WEIGHABLE_MEMORY }, { reason: "not_found", target: "memory_settings" });
-        return;
-      }
-      let result: ReturnType<typeof setMemoryWeightSettings>;
-      try {
-        result = setMemoryWeightSettings({
-          memory,
-          paths,
-          ...("critical" in body ? { critical: body.critical as boolean } : {}),
-          ...("evergreen" in body ? { evergreen: body.evergreen as boolean } : {}),
-          ...("halfLifeDays" in body ? { halfLifeDays: body.halfLifeDays as number | null } : {}),
-        });
-      } catch (error) {
-        if (error instanceof ExperientialStoreError) {
-          refuse(409, { error: error.message }, { reason: "store", target: "memory_settings" });
-          return;
-        }
-        throw error;
-      }
-      appendAdminAudit(paths.dataDir, { userId, action: "memory_settings_changed", memoryId: memory.memoryId, settings: settingKeys });
-      sendJson(res, 200, { ok: true, memoryId: memory.memoryId, weights: result.fields });
-    });
+    const answer = await memorySettingsAnswer(data.store, { body, viewerKey: consoleUserOwnerKey(userId), withLock: withAdminWriteLock, loadConfig: () => adminConfigUnderLock(configPath), hold: () => true, unavailable: AGENT_UNAVAILABLE_BODY });
+    if (answer.audit) appendAdminAudit(paths.dataDir, { userId, ...answer.audit });
+    sendJson(res, answer.status, answer.body);
     return;
   }
 
@@ -8970,6 +8840,13 @@ function normalizeConfirmation(value: unknown): string | undefined {
   return typeof value === "string" ? value.trim().replace(/\s+/g, " ").toLowerCase() : undefined;
 }
 const CONFIG_UNREADABLE = "the config file doesn't load; run mindstone doctor on the gateway host";
+
+/** The config read again under the write lock, for the memory write bodies (agent-data-routes.ts): 503 when it doesn't load. */
+function adminConfigUnderLock(configPath: string): LoadedConfig {
+  const loaded = readGatewayConfigFile(configPath);
+  if (loaded.error) return { ok: false, answer: { status: 503, body: { ok: false, error: CONFIG_UNREADABLE } } };
+  return { ok: true, config: loaded.config };
+}
 /** Said on a save when the host's config already holds an agent, persona or workflow id that isn't one folder name. */
 const STORED_ID_NOTE = "an agent, persona or workflow id already in the gateway host's config isn't one folder name; it is left as it is and not used to build a file path. Fix it in the config file on the gateway host (mindstone doctor: config.ids)";
 
