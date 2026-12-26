@@ -15,7 +15,8 @@ set -euo pipefail
 #      unsigned Admin (no Console key, switch off), a metadata.agentId that isn't `default`, a configured agent or an
 #      exact ua- id is refused like an unlisted model, with no model call and no usage row (a signed Admin's
 #      metadata.agentId is dropped: default agent, no row under the id); no
-#      metadata.agentId, and `default`, are answered with one model call; a User's title naming zq-7x9q is answered as today
+#      metadata.agentId (plain and streamed), and `default`, are answered with one model call; a User's title naming
+#      zq-7x9q is answered as today
 #   R6 generic config writes can't touch multiUser: PATCH /admin/config/multiUser (any case) is a 404, and a multiUser
 #      key carried in every editable section is refused; the config file is unchanged
 #   R7 permission: without the advanced-settings permission 403 advanced; a signed role USER refused by the admin gate
@@ -356,7 +357,8 @@ await group("R0", async () => {
 });
 
 await group("RM", async () => {
-  // A mock install (ruling 1): its listed model mindstone/mock is answered, and mindstone/Mock is refused, with no side effects.
+  // A mock install (#555, only an exact listed id is answered): its listed model mindstone/mock is answered, and
+  // mindstone/Mock is refused, with no side effects.
   const kept = readFileSync(CONFIG, "utf8");
   const c = JSON.parse(kept);
   c.routing = { ...c.routing, mode: "mock", defaultModel: "mindstone/mock" };
@@ -396,8 +398,8 @@ await group("R3m", async () => {
 await group("R3t", async () => {
   // Title and summary requests (#555): from the service token, a metadata.agentId that isn't exactly `default`, a
   // configured agent id or an exact ua- id is refused like an unlisted model, before any model call, with no usage row
-  // (a signed Admin's metadata.agentId is dropped; an unsigned Admin's is checked, below). Controls: no metadata.agentId,
-  // and `default`, are answered with one model call each.
+  // (a signed Admin's metadata.agentId is dropped; an unsigned Admin's is checked, below). Controls: no metadata.agentId
+  // (plain and streamed), and `default`, are answered with one model call each.
   const usageRows = () => {
     const path = join(D, "usage", "usage.sqlite");
     if (!existsSync(path)) return 0;
@@ -441,14 +443,15 @@ await group("R3t", async () => {
         if (stubCalls() !== callsBefore) F("R3t", `${label}: the model was called ${stubCalls() - callsBefore} time(s)`);
         if (usageRows() !== rowsBefore) F("R3t", `${label}: ${usageRows() - rowsBefore} usage row(s) written`);
       }
-      // Controls: no metadata.agentId, and `default`, are answered with one model call each.
-      for (const [name, extra] of [["no metadata.agentId", {}], ["metadata.agentId default", { metadata: { agentId: "default" } }]]) {
+      // Controls: no metadata.agentId (plain and streamed), and `default`, are answered with one model call each.
+      for (const [name, extra] of [["no metadata.agentId", {}], ["metadata.agentId default", { metadata: { agentId: "default" } }], ["no metadata.agentId, stream", { stream: true }]]) {
         const label = `${model}, ${who}, ${name}`;
         const callsBefore = stubCalls();
         const rowsBefore = usageRows();
         const r = await send(make(extra));
         await sleep(500);
         if (r.status !== 200 || REFUSED.test(r.text)) F("R3t", `${label}: control was not answered: ${r.status} ${r.text.slice(0, 200)}`);
+        if (extra.stream === true && (!r.type.includes("text/event-stream") || !r.text.includes("STUB-REPLY-OK"))) F("R3t", `${label}: the streamed control's answer: ${r.type} ${r.text.slice(0, 200)}`);
         if (stubCalls() - callsBefore !== 1) F("R3t", `${label}: control made ${stubCalls() - callsBefore} model call(s), not 1`);
         controlRows += usageRows() - rowsBefore;
       }

@@ -54,7 +54,7 @@ anchors_only || echo "unmutated copy: smoke passes"
 #   spellings answer alike (A2 and N11 mutate the filtered lookups).
 # - allowNetwork for a User agent turn: it also needs the sandbox and the egress proxy, which this smoke doesn't run, so
 #   opening it changes nothing here (persona and skill proposals: X4b, X4).
-# Retired with #555 (exact identity, the PM's ruling 2): N8, "a model not written exactly falls back to default", and
+# Retired with #555 (exact identity; Users keep the default agent's answer): N8, "a model not written exactly falls back to default", and
 # N8b and N8c, which weakened the fold (looksLikeUserAgentModel) that #555 removed. A
 # User's model that spells a User agent another way now gets the default agent like any unknown id (#137), so the line
 # it mutated is gone; the service token's and an Admin's refusal of such a model is M19 in

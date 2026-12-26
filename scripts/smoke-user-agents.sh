@@ -168,7 +168,8 @@ if (gw.agentIdFromModel(on, "mindstone/UA-a1", undefined, "non_owner") !== "defa
   if (offId === "default" || store(offId, off, ONE).ok) F("UA2", `with Users' agents off a ua- model ran as ${offId}`);
   if (gw.agentIdFromModel({ ...off, agents: { ...(off.agents ?? {}), "ua-a1": { id: "ua-a1" } } }, "mindstone/ua-a1", undefined, "owner") !== "ua-a1") F("UA2", "with Users' agents off a configured ua- agent stopped working");
 }
-// A model that looks like a User agent but isn't written exactly: for a User, the default agent (#555, ruling 2).
+// A model that looks like a User agent but isn't written exactly: for a User, the default agent (#555, Users keep the
+// default agent's answer).
 for (const model of ["MindStone/ua-a1", "mindstone/ua-a1 ", " mindstone/ua-a1", "ua-a1", "UA-a1", "mindstone/ ua-a1", "mindstone//ua-a1", "\u200bmindstone/ua-a1", "\uff4dindstone/ua-a1", "mindstone/\uff55\uff41-a1", "mindstone/ua\u0000-a1"]) {
   const id = gw.agentIdFromModel(on, model, undefined, "non_owner");
   if (id !== "default") F("UA2", `a model written ${JSON.stringify(model)} ran as ${id}, not the default agent`);
@@ -634,7 +635,8 @@ for (const [label, body, headers] of oaiCases) {
   const s = await post("/v1/responses", { ...body, input: "REFUSED-PROBE" }, headers);
   if (s.status !== 404 || s.text !== unknownResp.text) F("GU2", `responses, ${label}: ${s.status} ${s.text.slice(0, 200)}`);
 }
-// Exact identity (#555, the PM's ruling 2): a User's model that names Atlas another way than exactly is not an agent.
+// Exact identity (#555, Users keep the default agent's answer): a User's model that names Atlas another way than
+// exactly is not an agent.
 // It gets the default agent's answer, the same as any unknown id (#137), so nothing tells a User which ids exist; it
 // never reaches Atlas's store or any User agent's.
 const lookalikeCases = [

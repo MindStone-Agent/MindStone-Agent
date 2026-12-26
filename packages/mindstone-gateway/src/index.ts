@@ -2155,11 +2155,13 @@ const MODEL_NOT_LISTED_TEXT = "That model isn't in your model list. Choose one f
 
 /**
  * Rule A (#555), for the service token and Admins: whether a turn names an id that isn't exactly one this caller may
- * use. A metadata.agentId (the service token's, or an unsigned Admin's; a signed request's is dropped before this) must be `default`, a configured agent id, or start with
- * "ua-" exactly (that goes on to the owner check and its own refusal). A `mindstone/...` model must be exactly an id
- * of the caller's own model list (openAiModels: its agents, the default-model entries, its own User agents), or
- * `mindstone/default`, or an exact `mindstone/ua-...` (the owner check, or the off answer). Other models (a provider's
- * own ids) keep today's routing. Title and summary requests are not asked about their model, only their metadata.agentId.
+ * use. One check runs. When a metadata.agentId is sent (the service token's, or an unsigned Admin's; a signed
+ * request's is dropped before this), only that id is checked: it must be `default`, a configured agent id, or start
+ * with "ua-" exactly (that goes on to the owner check and its own refusal), and the model isn't checked (#779).
+ * Otherwise the model is checked: a `mindstone/...` model must be exactly an id of the caller's own model list
+ * (openAiModels: its agents, the default-model entries, its own User agents), or `mindstone/default`, or an exact
+ * `mindstone/ua-...` (the owner check, or the off answer). Other models (a provider's own ids) keep today's routing.
+ * On chat completions, consoleTurnCaller passes "mindstone/default" for a title or summary request's model.
  */
 function namesUnlistedId(config: MindStoneConfig | undefined, model: string, metadataAgentId: unknown, caller: TurnCaller): boolean {
   if (typeof metadataAgentId === "string" && metadataAgentId) {
