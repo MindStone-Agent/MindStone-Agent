@@ -12,7 +12,7 @@ import {
   selectMemoryRecallProvider,
   sharedQueryEmbedder,
 } from "../memory/index.js";
-import { createKnowledgebaseRecallProvider, knowledgebasesDirFromConfig, unknownKnowledgebaseIds } from "../knowledgebase/index.js";
+import { createKnowledgebaseRecallProvider, knowledgebasesForTurn, unknownKnowledgebaseIds } from "../knowledgebase/index.js";
 import { providerDiagnosticsFromChatResult, type MindStoneModelInfo, type MindStoneModelProvider } from "../provider/index.js";
 import { handoffSessionKey, readCurrentHandoff } from "../lifecycle/index.js";
 import {
@@ -672,6 +672,8 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
     decision: decisionForAnsweringPersona(workflowOutcome?.decision, input.route?.personaId),
     privateAllowed: privateKnowledgebasesAllowed(ownerContext ? "owner" : "tenant"),
   });
+  // The knowledge bases this turn reads (#530): decided once, for the default store this turn runs in.
+  const turnKnowledgebases = knowledgebasesForTurn({ config: input.config, paths, audience: ownerContext ? "owner" : "tenant", components: turnComponents });
 
   // Walked once and shared: the recall provider and the invariant tier both read
   // the same files, and the tier must not depend on the vector store being up.
@@ -725,13 +727,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
             sqlite: input.config?.memory?.vectorStore === "sqlite-vec" ? createSqliteMemoryRecallProvider({ config: input.config, embeddingProvider: embedder }) : undefined,
             localDocuments: input.config?.memory?.localDocuments,
             fileMemory: fileMemoryDocuments,
-            knowledgebases: createKnowledgebaseRecallProvider({
-              config: input.config,
-              only: turnComponents.globalKnowledgebases,
-              step: turnComponents.stepKnowledgebases,
-              private: turnComponents.privateKnowledgebases,
-              embedder,
-            }),
+            knowledgebases: createKnowledgebaseRecallProvider(turnKnowledgebases, { paths, embedder }),
           }))(sharedQueryEmbedder(createMemoryEmbeddingProvider(input.config))),
           config: input.config?.memory?.recall,
           scope: input.recallScope ?? input.scope,
@@ -996,7 +992,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
               turnComponents,
               route.skills,
               unknownKnowledgebaseIds(turnComponents.stepKnowledgebases, [
-                knowledgebasesDirFromConfig(input.config),
+                turnKnowledgebases.installDir,
                 personaResolution.persona ? personaKnowledgebasesDir(personaResolution.persona.dir) : undefined,
               ]),
             ),
