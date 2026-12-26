@@ -117,6 +117,7 @@ the saving and proposing lines are not added to the prompt|packages/mindstone-ga
 #408 security review L2: the transcript's record of a failed cleanup not read|packages/mindstone-gateway/src/agent-saves.ts|LEDGER_CLEANUP_FAILED.has(ledgerKey(sessionKey, paths)) {PIPE}{PIPE} entries.some(|LEDGER_CLEANUP_FAILED.has(ledgerKey(sessionKey, paths)) {PIPE}{PIPE} false && entries.some(
 #408 security review L3: every call past the cap searches the conversation|packages/mindstone-gateway/src/agent-saves.ts|      if (over <= AGENT_SAVE_MAX_PER_TURN) {|      if (over <= Infinity) {
 #408 security review L3: calls past twice the cap not recorded|packages/mindstone-gateway/src/agent-saves.ts|      else if (over === AGENT_SAVE_MAX_PER_TURN + 1) record(|      else if (false) record(
+#797 RE1 the render shows an item's text as written (the shared check removed)|packages/mindstone-core/src/memory/working-note.ts|`- [${item.class}] ${workingNoteFrameText(item.text)}`|`- [${item.class}] ${item.text}`
 EOT
 
 killed=0
@@ -154,8 +155,8 @@ PY
     echo "SURVIVED: ${name}"
   else
     killed=$((killed + 1))
-    # Which checks failed (units U*, gateway G*), and the first failure.
-    echo "killed: ${name} [$(grep -oE '^FAIL [UG][0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
+    # Which checks failed (units U*, gateway G*, the frame rows AS*), and the first failure.
+    echo "killed: ${name} [$(grep -oE '^FAIL ([UG][0-9]+|AS[0-9]+)' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
   fi
 done <<<"${MUTANTS}"
 if anchors_only; then anchors_finish agent-saves "exactly once"; fi

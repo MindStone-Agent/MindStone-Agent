@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Mutation check for an agent's own data outside the turn (#531, slices 1 and 2; the working note's edits, #782): each guarantee is turned off in a copy of
+# Mutation check for an agent's own data outside the turn (#531, slices 1 and 2; the working note's edits, #782; its frame
+# markers in the turn's prompt, #797): each guarantee is turned off in a copy of
 # the tree, the copy is built, and scripts/smoke-agent-data-routes.sh must fail on the check named for that mutant (its
 # first FAIL line must contain the mutant's expected text). A mutant that leaves the smoke green, or that fails some
 # other check first, fails this check. Every mutant must build, and every built file it touches must pass
@@ -71,6 +72,8 @@ run_smoke() {
 # - a clear never lowers the conversation's classification level (WC): the clear makes no classification call to drop.
 # - the conversation id's checks (one line, at most 256 characters): the same checks as the admin plan route; the id
 #   only names a file through a hash (core tools/todo.ts, memory/working-note.ts).
+# - a cap measure that skips the frame fold (#797): the fold keeps every text's length, so the mutant is equivalent and
+#   can't be killed. RE1 removes the fold from the one render both cap measures and the prompt use.
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
 O5 the working note checks the owner|packages/mindstone-gateway/src/user-api.ts|    const data = deps.agentDataStore({ surface: "owner", agentId: dataRoute.agentId, config, caller });|    const data = deps.agentDataStore({ surface: "owner", agentId: dataRoute.agentId, config, caller: dataRoute.name === "working-note" ? { ...caller, ownerKey: readUserAgentIndex(paths.dataDir).agents.find((agent) => agent.id === dataRoute.agentId)?.ownerKey } : caller });|FAIL W: User two reading ua-a1's working note (c1) reached it
@@ -114,6 +117,11 @@ R3 a replace keeps the queue|packages/mindstone-gateway/src/agent-data-routes.ts
 R4 a taken-back message never closes an owner's item|packages/mindstone-core/src/memory/working-note.ts|  const closed = items.filter((item) => item.origin !== "owner_edit" && item.source_entry_ids.every(|  const closed = items.filter((item) => item.source_entry_ids.every(|FAIL RC: an owner's item was closed by a taken-back message
 R5 an owner's item survives a read|packages/mindstone-core/src/memory/working-note.ts|(item.origin === "owner_edit" ? item.source_entry_ids.length === 0 : item.source_entry_ids.length > 0)|item.source_entry_ids.length > 0|FAIL W: User one's replaced working note, read back
 K1 an edit carrying the note's own markers is refused|packages/mindstone-gateway/src/agent-data-routes.ts|const FRAME_MARKER = /<\/?working-note/i;|const FRAME_MARKER = /(?!)/;|FAIL WE: the note's opening marker
+RE1 the render shows an item's text as written (the shared check removed)|packages/mindstone-core/src/memory/working-note.ts|`- [${item.class}] ${workingNoteFrameText(item.text)}`|`- [${item.class}] ${item.text}`|FAIL WF: WF1 an owner's item spelled < /working-note >
+RE2 only ASCII < is folded|packages/mindstone-core/src/memory/working-note.ts|(c === "<" {PIPE}{PIPE} c.normalize("NFKD").includes("<") ? "‹" : c)|(c === "<" ? "‹" : c)|FAIL WF: WF3 an owner's item in fullwidth
+RE3 only the first < of an item is folded|packages/mindstone-core/src/memory/working-note.ts|/[^\x00-\x3b\x3d-\x7f]/gu|/[^\x00-\x3b\x3d-\x7f]/u|FAIL WF: WF5 an item whose second < makes the marker
+HD1 the header can carry <|packages/mindstone-core/src/memory/working-note.ts|The owner's newest message wins over it.";|The owner's newest message wins over it. <";|FAIL WF: WF9a the header
+K2 the owner's check after cleaning|packages/mindstone-gateway/src/agent-data-routes.ts|    if (FRAME_MARKER.test(line)) return|    if (false) return|FAIL WE: a marker that cleaning would make
 E5 the edits work with the note switched off|packages/mindstone-gateway/src/user-api.ts|    if (req.method === "DELETE") return workingNoteClearAnswer(|    if (req.method !== "GET" && config?.memory?.workingNote?.enabled === false) return { status: 409, body: { ok: false, error: "the working note is off" } };\n    if (req.method === "DELETE") return workingNoteClearAnswer(|FAIL WE: with the note switched off
 V1 an owner's item is as important as an agent's save|packages/mindstone-gateway/src/agent-data-routes.ts|const OWNER_ITEM_IMPORTANCE = MEMORY_IMPORTANCE_BY_LEVEL[MEMORY_IMPORTANCE_BY_LEVEL.length - 1]!;|const OWNER_ITEM_IMPORTANCE = MEMORY_IMPORTANCE_BY_LEVEL[1]!;|FAIL WE: an owner's new item has the wrong shape
 OE1 the maintainer can set owner_edit|packages/mindstone-core/src/memory/working-note.ts|      ...(addition.origin === "agent_save" ? { origin: addition.origin } : {}),|      ...(addition.origin ? { origin: addition.origin } : {}),|FAIL RC: a maintainer reply claiming owner_edit left an item in the note:

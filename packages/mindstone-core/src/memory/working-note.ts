@@ -599,9 +599,23 @@ const CLASS_ORDER: Record<WorkingNoteClass, number> = { rule: 0, decision: 1, ta
 
 export const WORKING_NOTE_BLOCK_HEADER = "The gateway's running note of this conversation's live state (standing rules, decisions, open tasks, facts), kept from the owner's own messages and edits in this conversation. The owner's newest message wins over it.";
 
+/**
+ * An item's text as the note's block shows it (#797): `<`, and every character whose Unicode compatibility form (NFKD)
+ * holds `<` (fullwidth `＜`, small `﹤`, `≮`), is shown as `‹`, so no item can close the block or open another,
+ * whichever path wrote it. The rule is computed with `normalize`, not a list. One UTF-16 unit stays one unit, so the
+ * length, and every cap measured on the rendered note, is unchanged. The stored text is never changed.
+ */
+export function workingNoteFrameText(text: string): string {
+  return text.replace(/[^\x00-\x3b\x3d-\x7f]/gu, (c) => (c === "<" || c.normalize("NFKD").includes("<") ? "‹" : c));
+}
+
+/**
+ * The block: its two marker lines, the header and one line per item. The header and the class words hold no `<`, and
+ * each item's text goes through workingNoteFrameText, so the two marker lines are the block's only `<` characters.
+ */
 function renderItems(items: readonly WorkingNoteItem[]): string {
   const sorted = [...items].sort((a, b) => CLASS_ORDER[a.class] - CLASS_ORDER[b.class] || a.created.localeCompare(b.created) || a.id.localeCompare(b.id));
-  return ["<working-note>", WORKING_NOTE_BLOCK_HEADER, ...sorted.map((item) => `- [${item.class}] ${item.text}`), "</working-note>"].join("\n");
+  return ["<working-note>", WORKING_NOTE_BLOCK_HEADER, ...sorted.map((item) => `- [${item.class}] ${workingNoteFrameText(item.text)}`), "</working-note>"].join("\n");
 }
 
 /**
