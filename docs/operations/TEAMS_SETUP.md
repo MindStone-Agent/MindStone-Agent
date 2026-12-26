@@ -607,10 +607,30 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
   ([Channel and group conversations](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/conversations/channel-and-group-conversations)).
   By default the gateway also replies there only to a mention. Posting without one gets silence; that
   is expected, not a fault.
-- **Replies are plain text with basic markdown.** The connector sends no Adaptive Cards and no buttons.
-  When a turn puts something up for approval, the owner's reply ends with "(Waiting for your approval:
-  open Approvals in the MindStone Console.)", and the approval is done in the Console. Approvals and
-  proposals as Teams cards are coming ([#786](https://github.com/MindStone-Agent/MindStone-Agent/issues/786) and [#787](https://github.com/MindStone-Agent/MindStone-Agent/issues/787), under #429, connector parity).
+- **Replies are plain text with basic markdown.** When a turn puts something up for approval, the owner's reply
+  ends with "(Waiting for your approval: open Approvals in the MindStone Console.)".
+- **Approval cards** (#786). When the owner's own turn asks to let the sandbox reach a domain, to run a connector
+  action (a calendar change, for one) or to rename the agent, the reply also carries a card with Approve and Reject:
+  - **Who gets one:** only a sender whose Teams is linked to a MindStone Admin ("Linking Teams to MindStone
+    accounts", below; linking needs Users' agents on), in the turn's own reply. An owner whose Teams isn't linked gets one line saying they can link it to decide here. No card goes out
+    while replies wait for approval (`sendPolicy: approval_required`): those are decided in the Console. Persona,
+    skill and memory proposals come as cards with
+    [#787](https://github.com/MindStone-Agent/MindStone-Agent/issues/787); a held reply isn't decided in Teams.
+  - **Who can use it:** only the person it was posted to, while their Teams is still linked to an Admin, checked at
+    each press. Anyone else, in a group chat or channel too, is told so and nothing changes; they can still decide
+    it on the Console's Approvals page.
+  - **The same decision as the Console's.** A press runs the Console's own approve or reject: the same checks
+    (approving a sandbox domain needs the advanced-settings permission, turned on in the Console for up to an hour),
+    the same change, and the same audit line, which adds `via: "teams"` and the conversation. The approval records
+    where it was decided (`decidedVia: "teams"`).
+  - **For 24 hours.** After that the card says it has expired, and the approval stays on the Console's Approvals
+    page. A card whose approval was already decided, in the Console or by an earlier press, says so and changes
+    nothing.
+  - **What it shows:** what the Console's Approvals list shows (the request, the domain for a network request, the
+    agent), never the agent's reasoning or a secret. After a decision, the card in the chat changes to "Approved" or
+    "Rejected" and when, for everyone. A press is answered within about 10 seconds; a decision that takes longer
+    says it is still being decided, and the Approvals page shows the outcome.
+  - **Older Teams clients** that can't answer a card's button in place get the outcome as a reply line.
 - **A long reply shows progress** (#784). While a turn the bot answers is running, Teams shows the bot
   typing: the connector sends a typing indicator after the first second and again every 4 seconds
   (Teams drops one after a few seconds), and stops when the turn ends, whether the reply is sent, held
