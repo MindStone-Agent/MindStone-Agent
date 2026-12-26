@@ -59,6 +59,13 @@ set -euo pipefail
 #   L3  a stale list: no card (the Console line), and a press answers TEAMS_CARD_PAUSED_TEXT as a message, audited
 #   L6  an equal and an older sequence: 409 behind with both numbers; doctor names it; after
 #       `mindstone channels teams-admins reset` (audited) the next push, sequence 1, is taken
+#   L12 a clock stepped back (core, in process): a list received 60 s "ahead" is stale, 4 s ahead counts (the 5 s
+#       slack), 10 s behind counts; doctor's status agrees. A card issued 60 s ahead (cards.json) answers expired
+#   L13 an older signature never changes a role: user (now), then admin signed 20 s back, leaves it user; admin now
+#       raises it; the same through GET /user/teams/link
+#   L14 a live code follows a demotion: issued as an Admin, the account demoted, redeemed: the link is a User's, no card
+#   L11 re-checked under the admin write lock: a press waiting on the lock, its Admin taken off the list meanwhile, is
+#       refused (not_allowed, audited), nothing applied; with them still listed, the same press decides
 # Binds gateway port base+172 and stub port base+173; the model stub takes a free port.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -149,15 +156,15 @@ c["gateway"]["admin"] = {"tokenEnv": "TC_ADMIN_TOKEN"}
 c["session"] = {"mode": "per_surface"}
 c["sandbox"] = {**c.get("sandbox", {}), "enabled": True}
 c["workspace"] = {"root": root + "/work"}
-A, B, O, L, E = "0a0a0a0a-0000-4000-8000-00000000000a", "0b0b0b0b-0000-4000-8000-00000000000b", "0c0c0c0c-0000-4000-8000-00000000000c", "0d0d0d0d-0000-4000-8000-00000000000d", "0e0e0e0e-0000-4000-8000-00000000000e"
-# E: a linked Admin who is allowed but not an owner (C2g).
-allowed = [B, O, L, E] if os.environ["TC_ALLOW"] == "restricted" else [A, B, O, L, E]
+A, B, O, L, E, G = "0a0a0a0a-0000-4000-8000-00000000000a", "0b0b0b0b-0000-4000-8000-00000000000b", "0c0c0c0c-0000-4000-8000-00000000000c", "0d0d0d0d-0000-4000-8000-00000000000d", "0e0e0e0e-0000-4000-8000-00000000000e", "0f0f0f0f-0000-4000-8000-00000000000f"
+# E: a linked Admin who is allowed but not an owner (C2g). G: an owner who links with a code issued before a demotion (L14).
+allowed = [B, O, L, E, G] if os.environ["TC_ALLOW"] == "restricted" else [A, B, O, L, E, G]
 c["channels"] = {"teams": {
   "enabled": True, "appIdEnv": "TEAMS_SMOKE_APP_ID", "tokenEnv": "TEAMS_SMOKE_APP_PASSWORD", "tenantIdEnv": "TEAMS_SMOKE_TENANT_ID",
   "tokenUrl": stub + "/tenant/oauth2/v2.0/token", "openIdMetadataUrl": stub + "/v1/.well-known/openidconfiguration",
   "allowedServiceUrls": [stub + "/teams/"],
   "allowedSenders": allowed,
-  "ownerSenders": [A, B, O, L],
+  "ownerSenders": [A, B, O, L, G],
   "ownerChannels": ["19:cards-owner-channel@thread.tacv2"],
   "queueDrainMs": 250}}
 if os.environ["TC_SEND_POLICY"]:

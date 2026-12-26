@@ -37,6 +37,12 @@ anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "
 if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
 anchors_only || echo "unmutated copy: smoke passes"
 
+# Not a mutant, on purpose (#786): "the role isn't refreshed from the Console" (user-api's own refreshTeamsLinkRole on
+# GET /user/teams/link). Every request that reaches that route is signed in request scope: the route answers 404 without
+# Users' agents (multiUser), and with them the gateway enforces the Console's identity (consoleIdentityEnforced). Since
+# #786 the gateway refreshes the role from every such request before any route runs (refreshTeamsLinkRoleFromRequest),
+# so removing the route's own call changes nothing a request can see. The global refresh is pinned by the approval
+# cards suite (rows L9, L10 and L13).
 # name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
@@ -74,7 +80,6 @@ link codes handled with Users' agents off|packages/mindstone-gateway/src/index.t
 a User's replies held in the install's approval queue|packages/mindstone-gateway/src/index.ts|  if (connectorSendPolicy(connectorId, channelConfig) === "approval_required") return undefined;|  void connectorSendPolicy;
 the Teams name isn't kept|packages/mindstone-gateway/src/index.ts|tenantId, senderLabel: message.senderLabel });|tenantId });
 the audit doesn't name the sender|packages/mindstone-gateway/src/index.ts|relinked: confirmed.relinked, sender: message.senderId,|relinked: confirmed.relinked,
-the role isn't refreshed from the Console|packages/mindstone-gateway/src/user-api.ts|        // The role the Console signed now: the default agent follows a promote or a demote.\n        refreshTeamsLinkRole(paths.dataDir, userId, role);|        // The role the Console signed now: the default agent follows a promote or a demote.\n        void refreshTeamsLinkRole;
 a gone agent shows as available|packages/mindstone-gateway/src/user-api.ts|          agentAvailable: !link?.agentId {PIPE}{PIPE} owned.some((agent) => agent.id === link.agentId),|          agentAvailable: true,
 the unlink refused with Users' agents off|packages/mindstone-gateway/src/user-api.ts|  const unlinkWhileOff = url.pathname === "/user/teams/link" && req.method === "DELETE";|  const unlinkWhileOff = url.pathname === "/never";
 an agent with no model to run on is asked anyway|packages/mindstone-gateway/src/index.ts|  const modelRefusal = await userAgentModelRequestRefusal(config, store.record, agentId, undefined);|  const modelRefusal = (await userAgentModelRequestRefusal(config, store.record, agentId, undefined)) && undefined;
