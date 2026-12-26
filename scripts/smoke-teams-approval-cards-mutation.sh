@@ -13,6 +13,14 @@
 #   identity_signature_scope before the route runs, so no request can reach the route's own check with one. L8 holds
 #   that answer; the route's check is a second guard behind it. (refreshTeamsLinkRoleFromRequest's scope check is
 #   reachable, on GET /v1/models and the chat routes, and is a mutant below, killed by L10.)
+# - refreshTeamsLinkRole's stored-time check (`entry.roleSignedAt > newest.signedAt`): every accepted request signature
+#   is noted first (noteTeamsRoleSignature), so in one process an older one never reaches it as the newest; after a
+#   restart the notes are gone, but every stored roleSignedAt is from before the start, and the restart rule refuses
+#   any signature from before the start. It only matters for a clock stepped back across a restart. L13 and L15 hold
+#   the behavior through the note ("same-role signatures aren't noted", "the newest note ignores order").
+# - the reject path's re-check (checkApprovalCaller just before rejectProposedAction in decideAdminApproval): nothing
+#   awaits between the press's own checks and that call, so no row can change the link or the list in between; the
+#   approve path's re-check, under the lock, is a mutant ("the lock re-check is skipped", L11).
 # - the smoke-only overrides (MINDSTONE_TEAMS_CARD_TTL_MS, MINDSTONE_TEAMS_CARD_BUDGET_MS) being honored only with
 #   MINDSTONE_TEAMS_ALLOW_STUB=1: the smoke needs the flag to run the stub, so it can't see a mutant that drops it.
 set -euo pipefail
@@ -110,11 +118,17 @@ the receiver accepts any user id|packages/mindstone-gateway/src/index.ts|    if 
 a receipt ahead of the clock counts|packages/mindstone-core/src/channels/teams-admin-list.ts|  return age >= -TEAMS_ADMIN_LIST_CLOCK_SLACK_MS && age <= teamsAdminListTtlMs();|  return age <= teamsAdminListTtlMs();
 no slack for a clock step|packages/mindstone-core/src/channels/teams-admin-list.ts|export const TEAMS_ADMIN_LIST_CLOCK_SLACK_MS = 5_000;|export const TEAMS_ADMIN_LIST_CLOCK_SLACK_MS = 0;
 a card issued ahead counts|packages/mindstone-gateway/src/index.ts|  if (!(cardAge >= -TEAMS_CARD_CLOCK_SLACK_MS && cardAge <= teamsCardTtlMs())) return answered(|  if (!(cardAge <= teamsCardTtlMs())) return answered(
-an older signature changes the role|packages/mindstone-gateway/src/teams-links.ts|    if (signedAt !== undefined && entry.roleSignedAt !== undefined && entry.roleSignedAt > signedAt) return;|    void 0;
 user-api refreshes without the time|packages/mindstone-gateway/src/user-api.ts|        refreshTeamsLinkRole(paths.dataDir, userId, role, signedAt);\n        const link = teamsLinkOfUser|        refreshTeamsLinkRole(paths.dataDir, userId, role);\n        const link = teamsLinkOfUser
 codes aren't refreshed|packages/mindstone-gateway/src/teams-links.ts|  for (const code of Object.values(file.codes)) if (code.userId === userId) refresh(code);|  void file.codes;
-the lock re-check is skipped|packages/mindstone-gateway/src/index.ts|    if (input.stillAllowed && !input.stillAllowed()) throw new ApprovalCallerRefused();\n    const current = readGatewayConfigFile(configPath).config;|    const current = readGatewayConfigFile(configPath).config;
+the lock re-check is skipped|packages/mindstone-gateway/src/index.ts|    checkApprovalCaller(input.stillAllowed);\n    const current = readGatewayConfigFile(configPath).config;|    const current = readGatewayConfigFile(configPath).config;
 the press passes no re-check|packages/mindstone-gateway/src/index.ts|conversation: action.chatId, stillAllowed, configPath:|conversation: action.chatId, configPath:
+same-role signatures aren't noted|packages/mindstone-gateway/src/teams-links.ts|  const newest = signedAt !== undefined ? noteTeamsRoleSignature(userId, role, signedAt) : { role, signedAt: undefined };|  const newest = { role, signedAt };
+the newest note ignores order|packages/mindstone-gateway/src/teams-links.ts|  if (newest && newest.signedAt > signedAt) return newest;|  if (newest && newest.signedAt > signedAt && Number.isNaN(0)) return newest;
+the code takes the request's role|packages/mindstone-gateway/src/teams-links.ts|  const role = newest?.role ?? account.role;|  const role = account.role;
+confirm ignores a later signature|packages/mindstone-gateway/src/teams-links.ts|  const role = later?.role ?? entry.role;|  const role = entry.role;
+user-api issues without the time|packages/mindstone-gateway/src/user-api.ts|const issued = issueTeamsLinkCode(paths.dataDir, { userId, role, signedAt });|const issued = issueTeamsLinkCode(paths.dataDir, { userId, role });
+paused answers admin-only|packages/mindstone-gateway/src/index.ts|      return listed === "yes" ? true : listed === "stale" ? "paused" : "not_allowed";|      return listed === "yes" ? true : "not_allowed";
+the paused refusal isn't answered as paused|packages/mindstone-gateway/src/index.ts|      if (outcome.code === "paused") return { outcome: "refused", text: TEAMS_CARD_PAUSED_TEXT, keepCard: true };|      void 0;
 EOT
 
 killed=0

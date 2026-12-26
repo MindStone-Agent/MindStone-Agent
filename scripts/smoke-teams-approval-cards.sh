@@ -66,6 +66,15 @@ set -euo pipefail
 #   L14 a live code follows a demotion: issued as an Admin, the account demoted, redeemed: the link is a User's, no card
 #   L11 re-checked under the admin write lock: a press waiting on the lock, its Admin taken off the list meanwhile, is
 #       refused (not_allowed, audited), nothing applied; with them still listed, the same press decides
+#   L15 out of order, same role: admin signed now (no change), then user signed 10 s earlier: stays admin; mirrored
+#   L16 a late link-code request: user signed now, then a code asked as admin signed 10 s earlier: the code makes a
+#       User's link, no card (L14 is the other order: a code issued as admin, then a demotion)
+#   L18 a demotion that couldn't be written to the codes (the links file's folder read-only for that request): the
+#       code is still an Admin's, and redeeming it takes the later signed role: a User's link
+#   L19 a late link-code request, redeemed after a restart (the newest-signature memory is gone): the code itself
+#       holds the newest signed role, a User's
+#   L17 paused while waiting (list phase): a press waiting on the lock while its list goes stale answers
+#       TEAMS_CARD_PAUSED_TEXT as a message, audited "paused", nothing applied
 # Binds gateway port base+172 and stub port base+173; the model stub takes a free port.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -156,15 +165,18 @@ c["gateway"]["admin"] = {"tokenEnv": "TC_ADMIN_TOKEN"}
 c["session"] = {"mode": "per_surface"}
 c["sandbox"] = {**c.get("sandbox", {}), "enabled": True}
 c["workspace"] = {"root": root + "/work"}
-A, B, O, L, E, G = "0a0a0a0a-0000-4000-8000-00000000000a", "0b0b0b0b-0000-4000-8000-00000000000b", "0c0c0c0c-0000-4000-8000-00000000000c", "0d0d0d0d-0000-4000-8000-00000000000d", "0e0e0e0e-0000-4000-8000-00000000000e", "0f0f0f0f-0000-4000-8000-00000000000f"
-# E: a linked Admin who is allowed but not an owner (C2g). G: an owner who links with a code issued before a demotion (L14).
-allowed = [B, O, L, E, G] if os.environ["TC_ALLOW"] == "restricted" else [A, B, O, L, E, G]
+A, B, O, L, E, G, H = "0a0a0a0a-0000-4000-8000-00000000000a", "0b0b0b0b-0000-4000-8000-00000000000b", "0c0c0c0c-0000-4000-8000-00000000000c", "0d0d0d0d-0000-4000-8000-00000000000d", "0e0e0e0e-0000-4000-8000-00000000000e", "0f0f0f0f-0000-4000-8000-00000000000f", "01010101-0000-4000-8000-000000000001"
+I, J = "02020202-0000-4000-8000-000000000002", "03030303-0000-4000-8000-000000000003"
+# E: a linked Admin who is allowed but not an owner (C2g). G: an owner who links with a code issued before a demotion
+# (L14). H: an owner who links with a code from a late, older-signed link-code request (L16). I and J: owners who link
+# with codes whose account was demoted while the links file couldn't be written (L18), or across a restart (L19).
+allowed = [B, O, L, E, G, H, I, J] if os.environ["TC_ALLOW"] == "restricted" else [A, B, O, L, E, G, H, I, J]
 c["channels"] = {"teams": {
   "enabled": True, "appIdEnv": "TEAMS_SMOKE_APP_ID", "tokenEnv": "TEAMS_SMOKE_APP_PASSWORD", "tenantIdEnv": "TEAMS_SMOKE_TENANT_ID",
   "tokenUrl": stub + "/tenant/oauth2/v2.0/token", "openIdMetadataUrl": stub + "/v1/.well-known/openidconfiguration",
   "allowedServiceUrls": [stub + "/teams/"],
   "allowedSenders": allowed,
-  "ownerSenders": [A, B, O, L, G],
+  "ownerSenders": [A, B, O, L, G, H, I, J],
   "ownerChannels": ["19:cards-owner-channel@thread.tacv2"],
   "queueDrainMs": 250}}
 if os.environ["TC_SEND_POLICY"]:

@@ -3,7 +3,7 @@
 // `cp-teams` and `cp-compare` (CP), `restricted` (C3s, C2h), `short` (C9, C11), `leak` (C12). What a later phase needs
 // is kept in UNIT_DIR/state.json. Exits 1 at the first failed row, naming it.
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
 const { IDENTITY_HEADERS, signedHeaders } = await import(`${process.env.PROJECT_ROOT}/scripts/lib/sign-identity.mjs`);
@@ -23,6 +23,9 @@ const AAD = {
   L: "0d0d0d0d-0000-4000-8000-00000000000d", // linked to user-l, a User with no agent of their own; in ownerSenders
   E: "0e0e0e0e-0000-4000-8000-00000000000e", // linked to user-e, an Admin; allowed, but not in ownerSenders
   G: "0f0f0f0f-0000-4000-8000-00000000000f", // links to user-x with a code issued before user-x's demotion (L14)
+  H: "01010101-0000-4000-8000-000000000001", // links to user-y with a code from a late, older-signed request (L16)
+  I: "02020202-0000-4000-8000-000000000002", // links to user-w with a code whose demotion couldn't be written (L18)
+  J: "03030303-0000-4000-8000-000000000003", // links to user-v with a late request's code, after a restart (L19)
 };
 const CHANNEL = "19:cards-owner-channel@thread.tacv2"; // in ownerChannels
 const GROUP = "19:cards-group@thread.v2";
@@ -83,7 +86,7 @@ const LIST_PATH = "/admin/teams/admins";
 const LIST_PURPOSE = "mindstone.teams.admins.v1";
 // user-l is on the list on purpose: their link says user, so the link's role alone must keep them from a card.
 // user-x likewise (L14): their link's role, from a code issued before a demotion, must be what keeps them from a card.
-const LIST_ADMINS = ["user-a", "user-b", "user-e", "user-l", "user-x"];
+const LIST_ADMINS = ["user-a", "user-b", "user-e", "user-l", "user-x", "user-y", "user-w", "user-v"];
 /**
  * One push, signed with the smoke's Console key exactly as the Console signs (request scope: the method, this target,
  * the body's hash and a nonce, at the real time). `sequence` defaults to the next one; `user`, `scope`, `issuedAt` and
@@ -117,6 +120,7 @@ async function ensureList(row) {
   const pushed = await pushList();
   if (pushed.status !== 200) F(row, `the Console's Admin list wasn't taken: ${pushed.status} ${pushed.text}`);
 }
+const linkRole = (aad) => JSON.parse(readFileSync(join(DATA, "connectors", "teams", "links.json"), "utf8")).links[aad]?.role;
 const adminsFile = () => join(DATA, "connectors", "teams", "admins.json");
 const adminsText = () => (existsSync(adminsFile()) ? readFileSync(adminsFile(), "utf8") : "");
 
@@ -296,6 +300,32 @@ async function ask(row, aad, domain, { conv, type = "personal", trigger = "Q-NET
   const action = pendingEgress(domain);
   if (!action) F(row, `no pending approval for ${domain}: the turn raised none (${turn.reply.body.text})`);
   return { ...turn, action };
+}
+/**
+ * A card asked for and pressed (Approve) while the admin write lock is held, as in C11: a provider-key removal waits on
+ * Pi's auth.json lock, which this holds. `meanwhile` runs while the press waits; then the lock is let go.
+ */
+async function pressBehindAdminLock(row, domain, meanwhile) {
+  const piLock = join(RUNTIME, "pi-agent", "auth.json.lock");
+  const c = await ask(row, AAD.A, domain);
+  if (!c.card) F(row, "no card");
+  await ensureList(row);
+  mkdirSync(piLock);
+  try {
+    const removal = call("DELETE", "/admin/auth/openai", as("user-a", "admin"));
+    await sleep(500);
+    const before = await snapshot();
+    const pressing = post(pressActivity({ conv: dmOf(AAD.A), aad: AAD.A, cardId: c.card.id, choice: "approve" }));
+    await sleep(700);
+    same(row, approval(c.action.id).status, "pending", "the approval while the press waits (the row's control)");
+    await meanwhile();
+    rmdirSync(piLock);
+    const res = await pressing;
+    await removal;
+    return { c, res, before };
+  } finally {
+    if (existsSync(piLock)) rmdirSync(piLock);
+  }
 }
 /** The time a card shows: minutes, UTC (as the gateway's teamsCardTime). */
 const cardTime = (at) => `${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC`;
@@ -612,7 +642,6 @@ if (PHASE === "main") {
     same("L10", role(), "admin", "user-a's link role after a chat-signed request with role user");
   }
 
-  const linkRole = (aad) => JSON.parse(readFileSync(join(DATA, "connectors", "teams", "links.json"), "utf8")).links[aad]?.role;
 
   // L12: a clock stepped back. In process, through core: a list received at T, read at T-60 s (the clock went back a
   // minute) is stale; at T-4 s it counts (the 5 s slack); at T+10 s it counts; past its life it's stale.
@@ -673,28 +702,7 @@ if (PHASE === "main") {
   // L11: checked again under the admin write lock. The lock is held as in C11 (a provider-key removal waiting on Pi's
   // auth.json lock); the press waits behind it; the Admin is taken off the list meanwhile; the lock is let go.
   {
-    const piLock = join(RUNTIME, "pi-agent", "auth.json.lock");
-    const pressBehindTheLock = async (domain, delist) => {
-      const c = await ask("L11", AAD.A, domain);
-      if (!c.card) F("L11", "no card");
-      await ensureList("L11");
-      mkdirSync(piLock);
-      try {
-        const removal = call("DELETE", "/admin/auth/openai", as("user-a", "admin"));
-        await sleep(500);
-        const before = await snapshot();
-        const pressing = post(pressActivity({ conv: dmOf(AAD.A), aad: AAD.A, cardId: c.card.id, choice: "approve" }));
-        await sleep(700);
-        same("L11", approval(c.action.id).status, "pending", "the approval while the press waits (the row's control)");
-        if (delist) same("L11", (await pushList({ admins: LIST_ADMINS.filter((id) => id !== "user-a") })).status, 200, "the list without user-a, while the press waits");
-        rmdirSync(piLock);
-        const res = await pressing;
-        await removal;
-        return { c, res, before };
-      } finally {
-        if (existsSync(piLock)) rmdirSync(piLock);
-      }
-    };
+    const pressBehindTheLock = (domain, delist) => pressBehindAdminLock("L11", domain, delist ? async () => same("L11", (await pushList({ admins: LIST_ADMINS.filter((id) => id !== "user-a") })).status, 200, "the list without user-a, while the press waits") : async () => {});
     const { c, res, before } = await pressBehindTheLock("l11-delisted.example.org", true);
     messageAnswer("L11", res, TEXT.ADMIN_ONLY, "a press whose Admin left the list while it waited");
     await sleep(400);
@@ -706,6 +714,69 @@ if (PHASE === "main") {
     decidedText("L11", control.res.body?.value?.body?.[0]?.text, "Approved", "the same press with user-a still listed");
     same("L11", approval(control.c.action.id).status, "approved", "the control's approval");
     same("L11", (await consoleDecide(c.action.id, "reject")).status, 200, "rejecting the refused one in the Console");
+  }
+
+  // L15: out of order, same role. The newest signature seen for an account decides, even when an older one is the first
+  // to carry a different role. The link's stored roleSignedAt is first made older than the 10 s offset, so only the
+  // newest signature seen (not the stored time) can keep the older request out.
+  {
+    const storedAt = () => JSON.parse(readFileSync(join(DATA, "connectors", "teams", "links.json"), "utf8")).links[AAD.A]?.roleSignedAt;
+    same("L15", linkRole(AAD.A), "admin", "user-a's link role before (the row's control)");
+    const wait = (storedAt() ?? 0) + 13 - Date.now() / 1000;
+    if (wait > 0) await sleep(wait * 1000);
+    await call("GET", "/admin/approvals", as("user-a", "admin"));
+    const stored = storedAt();
+    const older = Math.floor(Date.now() / 1000) - 10;
+    if (!(stored === undefined || stored < older)) F("L15", `the link's stored roleSignedAt (${stored}) isn't older than the older request (${older}): the row can't tell`);
+    const res = await call("GET", "/admin/approvals", as("user-a", "user"), undefined, { ts: older });
+    if (/identity_/.test(res.text)) F("L15", `the 10 s old signature was refused: ${res.text.slice(0, 200)}`);
+    same("L15", linkRole(AAD.A), "admin", "after admin signed now, then user signed 10 s earlier");
+    // Mirrored: user now, then admin 10 s earlier: stays user.
+    await call("GET", "/admin/approvals", as("user-a", "user"));
+    same("L15", linkRole(AAD.A), "user", "after user signed now");
+    await call("GET", "/admin/approvals", as("user-a", "admin"), undefined, { ts: Math.floor(Date.now() / 1000) - 10 });
+    same("L15", linkRole(AAD.A), "user", "after admin signed 10 s earlier");
+    await call("GET", "/admin/approvals", as("user-a", "admin"));
+    same("L15", linkRole(AAD.A), "admin", "restored: admin signed now");
+  }
+
+  // L16: a late link-code request. user-y is a User now (a request signed now); a link-code request as an Admin, signed
+  // 10 s earlier, arrives after: the code takes the newest signed role, so the link is a User's and there is no card.
+  // (The other order, a code issued as an Admin and then a demotion before it is redeemed, is L14.)
+  {
+    await call("GET", "/admin/approvals", as("user-y", "user"));
+    const issued = await call("POST", "/user/teams/link-code", as("user-y", "admin"), undefined, { ts: Math.floor(Date.now() / 1000) - 10 });
+    if (issued.status !== 200 || !issued.json?.code) F("L16", `a code for user-y from the older request: ${issued.status} ${issued.text}`);
+    same("L16", (await dm("L16", AAD.H, issued.json.code)).map((entry) => entry.body.text), [TEXT.LINKED], "redeeming the code");
+    same("L16", linkRole(AAD.H), "user", "the new link's role");
+    const domain = "l16-late-code.example.org";
+    const { reply, cardEntry, action } = await ask("L16", AAD.H, domain);
+    if (cardEntry) F("L16", `a card for a link made with a code from an older request: ${JSON.stringify(cardEntry.body)}`);
+    same("L16", reply.body.text, `NETWORK-ASKED ${domain} is needed to install the packages.\n\n(Waiting for your approval: open Approvals in the MindStone Console.)`, "the reply");
+    same("L16", (await consoleDecide(action.id, "reject")).status, 200, "rejecting it in the Console");
+  }
+
+  // L18: a demotion that couldn't reach the codes (the links file's folder is read-only for that one request, so the
+  // refresh can't write): the code is still an Admin's, and redeeming it takes the role signed after it was issued.
+  {
+    const teamsDir = join(DATA, "connectors", "teams");
+    const issued = await call("POST", "/user/teams/link-code", as("user-w", "admin"));
+    if (issued.status !== 200 || !issued.json?.code) F("L18", `a code for user-w: ${issued.status} ${issued.text}`);
+    await sleep(1_200); // the demotion is signed in a later second than the code
+    chmodSync(teamsDir, 0o500);
+    try {
+      await call("GET", "/admin/approvals", as("user-w", "user"));
+    } finally {
+      chmodSync(teamsDir, 0o700);
+    }
+    const codes = Object.values(JSON.parse(readFileSync(join(teamsDir, "links.json"), "utf8")).codes).filter((entry) => entry.userId === "user-w");
+    same("L18", codes.map((entry) => entry.role), ["admin"], "user-w's code after the demotion that couldn't be written (the row's control)");
+    same("L18", (await dm("L18", AAD.I, issued.json.code)).map((entry) => entry.body.text), [TEXT.LINKED], "redeeming the code");
+    same("L18", linkRole(AAD.I), "user", "the new link's role (the later signed one)");
+    const domain = "l18-unwritten.example.org";
+    const { cardEntry, action } = await ask("L18", AAD.I, domain);
+    if (cardEntry) F("L18", `a card for a link that took the code's stale role: ${JSON.stringify(cardEntry.body)}`);
+    same("L18", (await consoleDecide(action.id, "reject")).status, 200, "rejecting it in the Console");
   }
 
   // C9b: decided in the Console first.
@@ -942,8 +1013,27 @@ if (PHASE === "main") {
     }
     same("C3s", replies.map((entry) => [entry.conversationId, entry.body.text]), [[dmOf(AAD.B), TEXT.UNKNOWN]], "an allowed sender's Action.Submit reply line (the row's control)");
   }
+  // L19, first half: a late link-code request (user-v a User now; the code asked as an Admin, signed 10 s earlier).
+  // Redeemed in the next phase, after a restart, when the newest-signature memory is gone: only the code's own role
+  // can be right then.
+  {
+    // The gateway refuses a signature from before its own start (plus 2 s): it started a few seconds before this
+    // script, so wait until a 10 s old signature is after it.
+    await sleep(Math.max(0, 12_000 - process.uptime() * 1000));
+    await call("GET", "/admin/approvals", as("user-v", "user"));
+    const issued = await call("POST", "/user/teams/link-code", as("user-v", "admin"), undefined, { ts: Math.floor(Date.now() / 1000) - 10 });
+    if (issued.status !== 200 || !issued.json?.code) F("L19", `a code for user-v: ${issued.status} ${issued.text}`);
+    state.l19 = { code: issued.json.code };
+    saveState();
+  }
   console.log("restricted ok");
 } else if (PHASE === "held") {
+  // L19, second half: after the restart, the code from the late request makes a User's link (the confirmation is the
+  // reviewed one: replies are held in this phase).
+  {
+    same("L19", (await dm("L19", AAD.J, state.l19.code)).map((entry) => entry.body.text), [T.TEAMS_LINKED_REVIEWED_TEXT], "redeeming the code after a restart");
+    same("L19", linkRole(AAD.J), "user", "the new link's role after a restart");
+  }
   // C2h: replies held for approval: no card made or sent; the reply is held as before.
   {
     const cardsBefore = JSON.stringify(cards());
@@ -1140,6 +1230,20 @@ if (PHASE === "main") {
     const after = await ask("L6", AAD.A, "l6-after-reset.example.org");
     if (!after.card) F("L6", "no card on the list taken after the reset");
     for (const action of [pending.action, after.action]) same("L6", (await consoleDecide(action.id, "reject")).status, 200, "rejecting them in the Console");
+  }
+  // L17: paused while waiting. A press waits on the admin write lock while its list goes stale (6 s here): the answer is
+  // that deciding is paused, as a message, audited "paused", nothing applied.
+  {
+    same("L17", (await pushList()).status, 200, "a fresh list before the press");
+    const { c, res, before } = await pressBehindAdminLock("L17", "l17-paused.example.org", async () => {
+      await sleep(Math.max(0, state.listAt + TTL + 1_000 - Date.now()));
+      same("L17", core.teamsAdminListSays(DATA, "user-a"), "stale", "the list while the press waits (the row's control)");
+    });
+    messageAnswer("L17", res, T.TEAMS_CARD_PAUSED_TEXT, "a press whose list went stale while it waited");
+    await sleep(400);
+    same("L17", [approval(c.action.id).status, allowList().includes("l17-paused.example.org"), decidedEvents(c.action.id).length, (await editList()).length - before.edits], ["pending", false, 0, 0], "what the refused decision changed");
+    same("L17", audits().slice(before.audit).filter((line) => line.via === "teams").map(({ at: _at, ts: _ts, ...line }) => line), [{ userId: "user-a", action: "refused", status: 403, reason: "paused", approvalId: c.action.id, decision: "approve", via: "teams", conversation: dmOf(AAD.A) }], "the refusal's audit line");
+    same("L17", (await consoleDecide(c.action.id, "reject")).status, 200, "rejecting it in the Console");
   }
   console.log("list ok");
 } else if (PHASE === "leak") {
