@@ -180,7 +180,10 @@ const noteRefused = (status: number, error: string): RouteAnswer => refused(stat
 const NOTE_UNREADABLE: RouteAnswer = { status: 503, body: { ok: false, error: "the working note could not be read" }, audit: { action: "refused", status: 503, reason: "unreadable", target: "working_note" } };
 /** An owner's item: as important as the agent's own saves, so the cap ages a background item out before it. */
 const OWNER_ITEM_IMPORTANCE = MEMORY_IMPORTANCE_BY_LEVEL[MEMORY_IMPORTANCE_BY_LEVEL.length - 1]!;
-/** The note's own frame: a line that opens or closes it could end the block the turn's prompt places it in. */
+/**
+ * The note's own markers, as their exact text in any case: defense in depth behind the render (#797), which shows every
+ * item's `<` as `‹` for every writer, so no item can close the block the turn's prompt places the note in.
+ */
 const FRAME_MARKER = /<\/?working-note/i;
 const ITEM_KEYS = new Set(["id", "class", "text"]);
 /**
@@ -243,7 +246,7 @@ export function workingNoteClearAnswer(store: AgentDataStore, input: { conversat
  * other item is the owner's (`origin: "owner_edit"`, no cited message, importance 0.8, its class's expiry from now). The
  * note's limits are checked as sent and refused when over, never cut: at most WORKING_NOTE_MAX_ITEMS items, each one
  * line of at most WORKING_NOTE_ITEM_MAX_CHARS once cleaned and masked, at most WORKING_NOTE_MAX_CHARS rendered, no two
- * the same, none that opens or closes the note's frame. The unread owner messages and the taken-back list stay. Holds
+ * the same, none holding the note's exact markers. The unread owner messages and the taken-back list stay. Holds
  * the store while it writes. A refusal says what was wrong, never what was sent.
  */
 export function workingNoteReplaceAnswer(store: AgentDataStore, input: { conversationId: string; body: Record<string, unknown>; classification: LoadedClassificationPolicy; hold: () => boolean; unavailable: unknown; now?: Date }): RouteAnswer {
