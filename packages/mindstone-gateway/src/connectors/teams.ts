@@ -9,6 +9,8 @@ import {
   type ConnectorContext,
   type ConnectorHttpRequest,
   type ConnectorHttpResponse,
+  type ConnectorCardAction,
+  type ConnectorCardAnswer,
   type ConnectorInboundFile,
   type ConnectorInboundImage,
   type ConnectorInboundHandle,
@@ -20,6 +22,7 @@ import {
 } from "@mindstone-agent/core";
 import { ConnectorConfigError, ConnectorHttpError } from "./start-retry.js";
 import { TEAMS_FILE_DOWNLOAD_INFO_CONTENT_TYPE, teamsInlineImageUrl } from "./teams-files.js";
+import { noteTeamsCardActivity, TEAMS_CARD_VERB, teamsAnswerCardJson, teamsApprovalCardJson } from "./teams-cards.js";
 
 /**
  * Microsoft Teams connector (issue #32, design #20: docs/operations/TEAMS_CONNECTOR_DESIGN.md).
@@ -88,7 +91,71 @@ export type TeamsActivity = {
   text?: string;
   entities?: Array<{ type?: string; text?: string; mentioned?: { id?: string; name?: string } }>;
   attachments?: Array<{ contentType?: unknown; name?: unknown; content?: unknown; contentUrl?: unknown }>;
+  /** An invoke's name (#786: `adaptiveCard/action`). */
+  name?: string;
+  /** An invoke's value, or an Action.Submit message's data (#786). */
+  value?: unknown;
 };
+
+/** The content type of an Adaptive Card attachment and of an invoke's card answer (#786). */
+const ADAPTIVE_CARD_CONTENT_TYPE = "application/vnd.microsoft.card.adaptive";
+const CARD_ID = /^[0-9a-f]{32}$/;
+
+/**
+ * A press of an approval card's button (#786), or undefined for any other activity: an `adaptiveCard/action` invoke
+ * whose action's verb is TEAMS_CARD_VERB (Action.Execute), or a message with no text whose `value` is the button's
+ * data (Action.Submit, the fallback of older clients). The data must be exactly a card id (32 hex) and approve or
+ * reject. Never our own activity.
+ */
+export function teamsCardActionOf(activity: TeamsActivity): ConnectorCardAction | undefined {
+  const conversationId = activity.conversation?.id;
+  if (typeof conversationId !== "string" || !conversationId) return undefined;
+  const botId = activity.recipient?.id;
+  if (botId && activity.from?.id === botId) return undefined;
+  let data: unknown;
+  let form: ConnectorCardAction["form"];
+  if (activity.type === "invoke" && activity.name === "adaptiveCard/action") {
+    const action = typeof activity.value === "object" && activity.value !== null ? (activity.value as { action?: { verb?: unknown; data?: unknown } }).action : undefined;
+    if (!action || action.verb !== TEAMS_CARD_VERB) return undefined;
+    data = action.data;
+    form = "execute";
+  } else if (activity.type === "message" && !(typeof activity.text === "string" && activity.text.trim()) && typeof activity.value === "object" && activity.value !== null) {
+    data = activity.value;
+    form = "submit";
+  } else {
+    return undefined;
+  }
+  const record = typeof data === "object" && data !== null ? (data as { c?: unknown; d?: unknown }) : {};
+  if (typeof record.c !== "string" || !CARD_ID.test(record.c) || (record.d !== "approve" && record.d !== "reject")) return undefined;
+  const aad = typeof activity.from?.aadObjectId === "string" && activity.from.aadObjectId.trim() ? activity.from.aadObjectId.trim().toLowerCase() : undefined;
+  const tenantId = teamsActivityTenant(activity);
+  return {
+    cardId: record.c,
+    choice: record.d,
+    form,
+    ...(aad ? { senderId: aad } : {}),
+    ...(typeof activity.from?.name === "string" ? { senderLabel: activity.from.name } : {}),
+    chatId: conversationId,
+    chatType: chatTypeOf(activity.conversation?.conversationType),
+    ...(typeof activity.id === "string" ? { messageId: activity.id } : {}),
+    metadata: {
+      ...(tenantId ? { teamsTenantId: tenantId } : {}),
+      ...(activity.conversation?.conversationType ? { teamsConversationType: activity.conversation.conversationType } : {}),
+    },
+  };
+}
+
+/** The handler for card actions (#786), set by the host before inbound starts (answerCardAction). */
+let cardActionHandler: ((ctx: ConnectorContext, action: ConnectorCardAction) => Promise<ConnectorCardAnswer>) | undefined;
+/** What a card action gets while no host handler is set: nothing changes. */
+const TEAMS_CARD_UNAVAILABLE_TEXT = "I can't act on this card right now. Decide it on the Console's Approvals page.";
+/** A button press Teams delivered again (the same activity): it was already received, and nothing changes. */
+const TEAMS_CARD_REDELIVERED_TEXT = "This button press was already received.";
+
+/** An invoke's answer: the card shown in place of the one that was pressed (Microsoft's `adaptiveCard/action` response). */
+function cardInvokeAnswer(answer: ConnectorCardAnswer): ConnectorHttpResponse {
+  return { status: 200, body: { statusCode: 200, type: ADAPTIVE_CARD_CONTENT_TYPE, value: teamsAnswerCardJson(answer) } };
+}
 
 /**
  * The images pasted into a message (#785, slice b), in any chat, as Microsoft's Teams SDK finds inline images
@@ -916,6 +983,27 @@ export const TEAMS_CONNECTOR: MindStoneConnector = {
       if (teamsActivityTenant(activity) !== settings.tenantId) return refuse(403, "activity tenant is not the configured tenant");
       if (!isAllowedTeamsServiceUrl(activity.serviceUrl, settings.allowedServiceUrls)) return refuse(403, "activity serviceUrl is not allowlisted");
 
+      // #786: a press of an approval card's button, verified above exactly as a message is. The host checks the rest
+      // (the allowed senders, the card, its holder, the approval) and its answer goes back within this request for
+      // Action.Execute; the Action.Submit fallback can't take a card back, so the host replies to it.
+      const cardAction = teamsCardActionOf(activity);
+      if (cardAction) {
+        const cardSeenKey = typeof activity.id === "string" ? `${cardAction.chatId}\n${activity.id}` : undefined;
+        if (cardSeenKey && seen.has(cardSeenKey)) return cardAction.form === "execute" ? cardInvokeAnswer({ outcome: "refused", text: TEAMS_CARD_REDELIVERED_TEXT }) : { status: 200 };
+        rememberConversation(cardAction.chatId, {
+          serviceUrl: activity.serviceUrl,
+          tenantId: settings.tenantId,
+          botId: typeof activity.recipient?.id === "string" ? activity.recipient.id : undefined,
+          conversationType: activity.conversation?.conversationType,
+        });
+        if (cardSeenKey) {
+          seen.add(cardSeenKey);
+          if (seen.size > SEEN_ACTIVITY_LIMIT) seen.delete(seen.values().next().value as string);
+        }
+        const answer = cardActionHandler ? await cardActionHandler(ctx, cardAction).catch((): ConnectorCardAnswer => ({ outcome: "refused", text: TEAMS_CARD_UNAVAILABLE_TEXT })) : { outcome: "refused" as const, text: TEAMS_CARD_UNAVAILABLE_TEXT };
+        return cardAction.form === "execute" ? cardInvokeAnswer(answer) : { status: 200 };
+      }
+
       const inbound = teamsActivityToInbound(activity);
       const conversationId = activity.conversation?.id;
       if (!inbound || typeof conversationId !== "string") return { status: 200 };
@@ -971,11 +1059,61 @@ export const TEAMS_CONNECTOR: MindStoneConnector = {
         conversation: { id: message.chatId },
         ...(reference.botId ? { from: { id: reference.botId } } : {}),
         ...(message.inReplyToMessageId ? { replyToId: message.inReplyToMessageId } : {}),
+        // #786: an approval card goes with the reply as an Adaptive Card attachment.
+        ...(message.card ? { attachments: [{ contentType: ADAPTIVE_CARD_CONTENT_TYPE, content: teamsApprovalCardJson(message.card) }] } : {}),
+      }),
+    });
+    // #786: the activity holding a card is the one its outcome edits: its id comes from the send's answer.
+    let sentId: string | undefined;
+    if (message.card && response.ok) {
+      try {
+        const answer = (await response.json()) as { id?: unknown };
+        if (typeof answer?.id === "string" && answer.id) sentId = answer.id;
+      } catch {
+        // no id: the outcome can't be shown on the card, only in its answer
+      }
+    } else {
+      await response.body?.cancel().catch(() => undefined);
+    }
+    if (response.status === 401 || response.status === 403) botTokens.delete(botTokenKey(settings));
+    if (!response.ok) throw new ConnectorHttpError(response.status, `Teams send failed: HTTP ${response.status}`);
+    if (message.card && sentId) {
+      try {
+        noteTeamsCardActivity(connectorDataDir("teams"), message.card.cardId, sentId);
+      } catch (error) {
+        process.stderr.write(`[mindstone-gateway] connector teams: an approval card's activity couldn't be noted (${error instanceof Error ? error.name : "error"}); its outcome won't be shown on the card\n`);
+      }
+    }
+  },
+
+  // #786: the host's handler for card actions.
+  answerCardAction(handler): void {
+    cardActionHandler = handler;
+  },
+
+  // #786: a card's outcome for everyone in its chat: the card's activity edited to the outcome's text. The same checks
+  // as a reply; direct, never queued.
+  async editCard(ctx, target, answer): Promise<void> {
+    const settings = teamsSettings(ctx);
+    const reference = replyReference(target.chatId, settings);
+    const token = await botToken(ctx, settings);
+    const url = `${reference.serviceUrl.replace(/\/+$/, "")}/v3/conversations/${encodeURIComponent(target.chatId)}/activities/${encodeURIComponent(target.activityId)}`;
+    const response = await fetch(url, {
+      method: "PUT",
+      redirect: "error",
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        type: "message",
+        id: target.activityId,
+        conversation: { id: target.chatId },
+        ...(reference.botId ? { from: { id: reference.botId } } : {}),
+        attachments: [{ contentType: ADAPTIVE_CARD_CONTENT_TYPE, content: teamsAnswerCardJson(answer) }],
       }),
     });
     await response.body?.cancel().catch(() => undefined);
     if (response.status === 401 || response.status === 403) botTokens.delete(botTokenKey(settings));
-    if (!response.ok) throw new ConnectorHttpError(response.status, `Teams send failed: HTTP ${response.status}`);
+    if (!response.ok) throw new ConnectorHttpError(response.status, `Teams card edit failed: HTTP ${response.status}`);
   },
 
   // #784: a typing indicator while a turn runs. The same checks as a reply; sent directly by the caller, never queued.

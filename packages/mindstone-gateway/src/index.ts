@@ -7168,84 +7168,51 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sendJson(res, 400, { ok: false, error: "note must be a string of at most 2000 characters" });
       return;
     }
-    const store = new ApprovalStore();
-    const onDecision = (action: ProposedAction, decided: "approved" | "rejected", detail: string) => {
-      appendTranscriptEntry({
-        sessionKey: action.sessionKey ?? resolveDefaultSessionKey(gateConfig.config, action.agentId ?? "default"),
-        agentId: action.agentId ?? "default",
-        role: "event",
-        text: `approval ${decided}: ${action.kind} ${action.id} — ${detail} (from the Console)`,
-        metadata: { event: "approval_decided", approvalId: action.id, kind: action.kind, decision: decided, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}) },
-        // Approvals are the Admin's (#391): the note goes to the default store until a User agent's proposals have one (#531).
-      }, { paths: defaultAgentPaths(paths) });
-      // A name change (#543) is audited by ids only, never a name: the agent, and on approve the agent's own update line.
-      const renamed = action.kind === "agent_rename" && action.rename ? action.rename.agentId : undefined;
-      appendAdminAudit(paths.dataDir, { userId, action: `approval_${decided}`, approvalId: action.id, kind: action.kind, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}), ...(renamed ? { agentId: renamed } : {}) });
-      if (renamed && decided === "approved") appendAdminAudit(paths.dataDir, { userId, target: "agents", action: "agent_updated", agentId: renamed, fields: ["name"], approvalId: action.id });
-    };
-    // Installing a skill changes what the agent is told on every turn, so it
-    // needs the advanced-settings permission, as installing from the Skills page does (#104).
-    if (decision === "approve" && store.get(approvalMatch[1]!, (entry) => approvalVisibleTo(entry, undefined))?.kind === "skill_install" && !readAdminPermissions(paths.dataDir).advancedSettings) {
-      refuse(403, { error: "installing a skill needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", approvalId: approvalMatch[1], decision });
-      return;
-    }
-    // Letting the sandbox reach a domain opens it to the internet there, so it needs the
-    // advanced-settings permission too, as editing sandbox.egress.allow in the config does (#220).
-    if (decision === "approve" && store.get(approvalMatch[1]!, (entry) => approvalVisibleTo(entry, undefined))?.kind === "sandbox_egress" && !readAdminPermissions(paths.dataDir).advancedSettings) {
-      refuse(403, { error: "letting the sandbox reach a domain needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", approvalId: approvalMatch[1], decision });
-      return;
-    }
-    try {
-      if (decision === "approve") {
-        const approved = await approveAdminCard({ store, id: approvalMatch[1]!, decidedBy: `console:${userId}`, force: body.force === true, onDecision, configPath, paths });
-        const { result } = approved;
-        // An approved memory file is searchable now, not at the next turn (#317).
-        if (result.kind === "memory_write" && result.outcome === "approved") indexMemoryNow(approved.config, defaultAgentPaths());
-        // An approved domain reaches the egress proxy now, not at the sync's next tick (#220).
-        if (result.kind === "sandbox_egress" && result.outcome === "approved") {
-          try {
-            activeEgressSync?.syncNow();
-          } catch (error) {
-            console.warn(`[mindstone] the sandbox egress allow-list could not be written: ${error instanceof Error ? error.message : String(error)}`);
-          }
-        }
-        if (result.kind === "persona_kb_create" && result.outcome === "approved") {
-          // Approving a proposed private KB writes and ingests it (#125). Text
-          // sources only, so nothing is fetched. A failed ingest leaves the KB
-          // written, and says so, even when the ingest throws (#125 review):
-          // the approval has happened by then.
-          const ingested = !approved.ingestKey
-            ? { ok: false as const, error: "other ingests are running; ingest it from the persona editor when they finish" }
-            : await (async () => {
-                try {
-                  return await ingestApprovedPrivateKnowledgebase(result.kbRoot, result.kbId, {
-                    now: new Date().toISOString(),
-                    embedder: createMemoryEmbeddingProvider(approved.config, process.env, { timeoutMs: KB_EMBED_LIMITS.requestTimeoutMs }),
-                  });
-                } catch (error) {
-                  return { ok: false as const, error: error instanceof Error ? error.message : String(error) };
-                } finally {
-                  PRIVATE_KB_INGESTS.delete(approved.ingestKey!);
-                }
-              })();
-          const { kbRoot: _root, ...shown } = result;
-          sendJson(res, 200, { ok: true, result: { ...shown, ingested: ingested.ok
-            ? { entryCount: ingested.entryCount, vectors: ingested.vectors.state === "ready" ? { state: "ready" } : { state: ingested.vectors.state, reason: ingested.vectors.reason } }
-            : { error: publicKbText(ingested.error, result.kbRoot) } } });
-        } else {
-          sendJson(res, 200, { ok: true, result: result.kind === "memory_write" ? { outcome: result.outcome, kind: result.kind } : result });
-        }
+    // The decision is decideAdminApproval's, the one Teams' approval cards also call (#786): the same checks, the same
+    // apply and the same audit.
+    const outcome = await decideAdminApproval({
+      id: approvalMatch[1]!,
+      decision,
+      userId,
+      force: body.force === true,
+      note: typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined,
+      configPath,
+      paths,
+      config: gateConfig.config,
+    });
+    if (!outcome.ok) {
+      refuse(outcome.status, { error: outcome.error, code: outcome.code }, { reason: outcome.reason, approvalId: approvalMatch[1], decision });
+    } else if (outcome.decision === "approve") {
+      const { approved } = outcome;
+      const { result } = approved;
+      if (result.kind === "persona_kb_create" && result.outcome === "approved") {
+        // Approving a proposed private KB writes and ingests it (#125). Text
+        // sources only, so nothing is fetched. A failed ingest leaves the KB
+        // written, and says so, even when the ingest throws (#125 review):
+        // the approval has happened by then.
+        const ingested = !approved.ingestKey
+          ? { ok: false as const, error: "other ingests are running; ingest it from the persona editor when they finish" }
+          : await (async () => {
+              try {
+                return await ingestApprovedPrivateKnowledgebase(result.kbRoot, result.kbId, {
+                  now: new Date().toISOString(),
+                  embedder: createMemoryEmbeddingProvider(approved.config, process.env, { timeoutMs: KB_EMBED_LIMITS.requestTimeoutMs }),
+                });
+              } catch (error) {
+                return { ok: false as const, error: error instanceof Error ? error.message : String(error) };
+              } finally {
+                PRIVATE_KB_INGESTS.delete(approved.ingestKey!);
+              }
+            })();
+        const { kbRoot: _root, ...shown } = result;
+        sendJson(res, 200, { ok: true, result: { ...shown, ingested: ingested.ok
+          ? { entryCount: ingested.entryCount, vectors: ingested.vectors.state === "ready" ? { state: "ready" } : { state: ingested.vectors.state, reason: ingested.vectors.reason } }
+          : { error: publicKbText(ingested.error, result.kbRoot) } } });
       } else {
-        const rejected = rejectProposedAction(store, approvalMatch[1]!, {
-          decidedBy: `console:${userId}`,
-          note: typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined,
-          onDecision,
-        });
-        sendJson(res, 200, { ok: true, action: approvalSummary(rejected) });
+        sendJson(res, 200, { ok: true, result: result.kind === "memory_write" ? { outcome: result.outcome, kind: result.kind } : result });
       }
-    } catch (error) {
-      if (!(error instanceof ApprovalActionError)) throw error;
-      refuse(error.status, { error: error.publicMessage, code: error.code }, { reason: error.code, approvalId: approvalMatch[1], decision });
+    } else {
+      sendJson(res, 200, { ok: true, action: approvalSummary(outcome.rejected) });
     }
     return;
   }
@@ -8947,6 +8914,89 @@ function agentPersonaProblem(config: MindStoneConfig | undefined): (personaId: s
   };
 }
 
+/** One decision on an install approval: what the Console's route and a Teams approval card both run (#786). */
+export type AdminApprovalDecision =
+  | { ok: true; decision: "approve"; approved: Awaited<ReturnType<typeof approveAdminCard>> }
+  | { ok: true; decision: "reject"; rejected: ProposedAction }
+  | { ok: false; status: number; error: string; code: string; reason: string };
+
+/**
+ * Approve or reject one install approval (#84), the one code path for the Console's route
+ * (`POST /admin/approvals/<id>/approve|reject`) and a Teams approval card (#786), so both make the same checks, apply
+ * the same way and write the same audit: the advanced-settings permission for a skill or a sandbox domain, the decision
+ * under the admin write lock (approveAdminCard), then the transcript event and the `approval_<decided>` audit line,
+ * with `via: "teams"` and the conversation added for a card. A refusal says why, for the caller to answer and audit.
+ */
+export async function decideAdminApproval(input: {
+  id: string;
+  decision: "approve" | "reject";
+  userId: string;
+  via?: "teams";
+  /** The Teams conversation a card was used in (#786): audited with `via`. */
+  conversation?: string;
+  force?: boolean;
+  note?: string;
+  configPath: string;
+  paths: MindStoneRuntimePaths;
+  config: MindStoneConfig | undefined;
+}): Promise<AdminApprovalDecision> {
+  const { id, decision, userId, via, configPath, paths } = input;
+  const store = new ApprovalStore();
+  const viaAudit = via ? { via, ...(input.conversation ? { conversation: input.conversation } : {}) } : {};
+  const onDecision = (action: ProposedAction, decided: "approved" | "rejected", detail: string) => {
+    appendTranscriptEntry({
+      sessionKey: action.sessionKey ?? resolveDefaultSessionKey(input.config, action.agentId ?? "default"),
+      agentId: action.agentId ?? "default",
+      role: "event",
+      text: `approval ${decided}: ${action.kind} ${action.id} \u2014 ${detail} (from ${via === "teams" ? "Teams" : "the Console"})`,
+      metadata: { event: "approval_decided", approvalId: action.id, kind: action.kind, decision: decided, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}) },
+      // Approvals are the Admin's (#391): the note goes to the default store until a User agent's proposals have one (#531).
+    }, { paths: defaultAgentPaths(paths) });
+    // A name change (#543) is audited by ids only, never a name: the agent, and on approve the agent's own update line.
+    const renamed = action.kind === "agent_rename" && action.rename ? action.rename.agentId : undefined;
+    appendAdminAudit(paths.dataDir, { userId, action: `approval_${decided}`, approvalId: action.id, kind: action.kind, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}), ...(renamed ? { agentId: renamed } : {}), ...viaAudit });
+    if (renamed && decided === "approved") appendAdminAudit(paths.dataDir, { userId, target: "agents", action: "agent_updated", agentId: renamed, fields: ["name"], approvalId: action.id, ...viaAudit });
+  };
+  const kind = store.get(id, (entry) => approvalVisibleTo(entry, undefined))?.kind;
+  // Installing a skill changes what the agent is told on every turn, so it
+  // needs the advanced-settings permission, as installing from the Skills page does (#104).
+  if (decision === "approve" && kind === "skill_install" && !readAdminPermissions(paths.dataDir).advancedSettings) {
+    return { ok: false, status: 403, error: "installing a skill needs the advanced-settings permission", code: "advanced", reason: "advanced" };
+  }
+  // Letting the sandbox reach a domain opens it to the internet there, so it needs the
+  // advanced-settings permission too, as editing sandbox.egress.allow in the config does (#220).
+  if (decision === "approve" && kind === "sandbox_egress" && !readAdminPermissions(paths.dataDir).advancedSettings) {
+    return { ok: false, status: 403, error: "letting the sandbox reach a domain needs the advanced-settings permission", code: "advanced", reason: "advanced" };
+  }
+  try {
+    if (decision === "approve") {
+      const approved = await approveAdminCard({ store, id, decidedBy: `console:${userId}`, ...(via ? { decidedVia: via } : {}), force: input.force === true, onDecision, configPath, paths });
+      const { result } = approved;
+      // An approved memory file is searchable now, not at the next turn (#317).
+      if (result.kind === "memory_write" && result.outcome === "approved") indexMemoryNow(approved.config, defaultAgentPaths());
+      // An approved domain reaches the egress proxy now, not at the sync's next tick (#220).
+      if (result.kind === "sandbox_egress" && result.outcome === "approved") {
+        try {
+          activeEgressSync?.syncNow();
+        } catch (error) {
+          console.warn(`[mindstone] the sandbox egress allow-list could not be written: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      return { ok: true, decision, approved };
+    }
+    const rejected = rejectProposedAction(store, id, {
+      decidedBy: `console:${userId}`,
+      ...(via ? { decidedVia: via } : {}),
+      note: input.note,
+      onDecision,
+    });
+    return { ok: true, decision, rejected };
+  } catch (error) {
+    if (!(error instanceof ApprovalActionError)) throw error;
+    return { ok: false, status: error.status, error: error.publicMessage, code: error.code, reason: error.code };
+  }
+}
+
 /**
  * Approve one card for the Console (`POST /admin/approvals/<id>/approve`, #84), under the admin write lock, like every
  * config-adjacent write. The Agents page's writes take the same lock, so an approved name change (#543) and a rename on
@@ -8959,6 +9009,8 @@ export async function approveAdminCard(input: {
   store: ApprovalStore;
   id: string;
   decidedBy: string;
+  /** #786: recorded on the action when the decision was made in Teams. */
+  decidedVia?: "teams";
   force: boolean;
   onDecision: (action: ProposedAction, decided: "approved" | "rejected", detail: string) => void;
   configPath: string;
@@ -8969,6 +9021,7 @@ export async function approveAdminCard(input: {
     const current = readGatewayConfigFile(configPath).config;
     const result = approveProposedAction(store, checkApprovable(store, input.id), {
       decidedBy: input.decidedBy,
+      ...(input.decidedVia ? { decidedVia: input.decidedVia } : {}),
       memoryDir: paths.memoryDir,
       skillsDir: skillsDirFromConfig(current, paths),
       force: input.force,
