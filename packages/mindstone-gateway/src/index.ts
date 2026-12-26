@@ -13386,7 +13386,7 @@ function teamsApprovalCardFor(params: { connectorId: string; message: ConnectorI
     // Outside a 1:1 chat others see the card: a connector action shows what it does, not its data (#786 review).
     const facts = message.chatType === "direct" || action.kind !== "connector_mutation" || !action.mutation
       ? [{ title: "Request", value: action.summary }]
-      : [{ title: "Request", value: `${action.mutation.operation} a ${action.mutation.resource} via ${action.mutation.connectorId}` }];
+      : [{ title: "Request", value: `${action.mutation.operation} ${/^[aeiou]/i.test(action.mutation.resource) ? "an" : "a"} ${action.mutation.resource} via ${action.mutation.connectorId}` }];
     if (action.egress) facts.push({ title: "Domain", value: action.egress.domain });
     if (action.agentId) facts.push({ title: "Agent", value: action.agentId });
     // One card per reply; the turn's other approvals, of any kind, are counted in the reply so none is hidden.

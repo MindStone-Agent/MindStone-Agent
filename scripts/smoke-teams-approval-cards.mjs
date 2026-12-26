@@ -591,7 +591,7 @@ if (PHASE === "main") {
     same("C16", raised.map((action) => [action.kind, action.mutation?.data?.note]), [["connector_mutation", "CALMARK-c16"]], "the approval the turn raised (the row's control)");
     if (!turn.card) F("C16", "no card in the owner channel");
     const facts = turn.card.content.body.find((block) => block.type === "FactSet")?.facts;
-    same("C16", [turn.card.content.body[0]?.text, facts], ["A connector action", [{ title: "Request", value: "create a event via calendar" }, { title: "Agent", value: "default" }]], "the shared card's title and facts");
+    same("C16", [turn.card.content.body[0]?.text, facts], ["A connector action", [{ title: "Request", value: "create an event via calendar" }, { title: "Agent", value: "default" }]], "the shared card's title and facts");
     if (JSON.stringify(turn.card.content).includes("CALMARK") || JSON.stringify(turn.card.content).includes("c16 sync")) F("C16", "the action's data is on a shared card");
     same("C16", (await consoleDecide(raised[0].id, "reject")).status, 200, "rejecting it in the Console");
   }
