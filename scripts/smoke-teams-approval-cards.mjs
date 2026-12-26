@@ -585,6 +585,21 @@ if (PHASE === "main") {
     same("L9", (await consoleDecide(demoted.action.id, "reject")).status, 200, "rejecting it in the Console");
   }
 
+  // L10: a chat signature never refreshes a link's role. One is accepted on GET /v1/models and can be replayed in its
+  // window, so a captured one from before a demotion must not set the role back.
+  {
+    const role = () => JSON.parse(readFileSync(join(DATA, "connectors", "teams", "links.json"), "utf8")).links[AAD.A]?.role;
+    same("L10", role(), "admin", "user-a's link role before (the row's control)");
+    const headers = { authorization: `Bearer ${process.env.TC_GATEWAY_TOKEN}`, "x-mindstone-user-id": "user-a", "x-mindstone-user-role": "user" };
+    const identity = Object.fromEntries(Object.entries(headers).filter(([name]) => IDENTITY_HEADERS.includes(name)));
+    const res = await fetch(`${BASE}/v1/models`, { headers: { ...headers, ...signedHeaders({ privateKey, headers: identity, scope: "chat", model: "mindstone/default" }) } });
+    const text = await res.text();
+    // The path ran: the identity check took the chat signature (the refresh runs right after it, before any route), and
+    // the route answered (this smoke keeps the OpenAI-compatible routes off, so a 404 "disabled").
+    same("L10", [res.status, /identity_/.test(text), /disabled/.test(text)], [404, false, true], `a chat-signed GET /v1/models as user-a with role user (${text.slice(0, 200)})`);
+    same("L10", role(), "admin", "user-a's link role after a chat-signed request with role user");
+  }
+
   // C9b: decided in the Console first.
   {
     const decided = await consoleDecide(c3.action.id, "approve");

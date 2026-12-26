@@ -11,8 +11,8 @@
 # - "a chat signature is taken" on POST /admin/teams/admins (the route's `identity.scope !== "request"`): the gateway's
 #   signature layer takes a chat signature only on the chat routes (identity-signature.ts routeScopes) and answers 403
 #   identity_signature_scope before the route runs, so no request can reach the route's own check with one. L8 holds
-#   that answer; the route's check is a second guard behind it. The same holds for refreshTeamsLinkRoleFromRequest's
-#   scope check.
+#   that answer; the route's check is a second guard behind it. (refreshTeamsLinkRoleFromRequest's scope check is
+#   reachable, on GET /v1/models and the chat routes, and is a mutant below, killed by L10.)
 # - the smoke-only overrides (MINDSTONE_TEAMS_CARD_TTL_MS, MINDSTONE_TEAMS_CARD_BUDGET_MS) being honored only with
 #   MINDSTONE_TEAMS_ALLOW_STUB=1: the smoke needs the flag to run the stub, so it can't see a mutant that drops it.
 set -euo pipefail
@@ -105,6 +105,7 @@ the skew isn't checked|packages/mindstone-core/src/channels/teams-admin-list.ts|
 the behind record isn't kept|packages/mindstone-core/src/channels/teams-admin-list.ts|    writeFile(dataDir, { ...file, behind: { held: file.lastSequence, sent: sequence, at: now.toISOString() } });|    void sequence;
 the reset doesn't reset|packages/mindstone-core/src/channels/teams-admin-list.ts|  writeFile(dataDir, { version: 1, lastSequence: 0 });|  writeFile(dataDir, { version: 1, lastSequence: previous });
 the refresh skips requests|packages/mindstone-gateway/src/index.ts|  refreshTeamsLinkRoleFromRequest(req);|  void refreshTeamsLinkRoleFromRequest;
+the refresh takes chat signatures|packages/mindstone-gateway/src/index.ts|  if (identity.state !== "signed" {PIPE}{PIPE} identity.scope !== "request") return;|  if (identity.state !== "signed") return;
 the receiver accepts any user id|packages/mindstone-gateway/src/index.ts|    if (identity.state !== "signed" {PIPE}{PIPE} identity.scope !== "request" {PIPE}{PIPE} identity.headers["x-mindstone-user-id"] !== TEAMS_ADMIN_LIST_SENDER) {|    if (identity.state !== "signed" {PIPE}{PIPE} identity.scope !== "request") {
 EOT
 
