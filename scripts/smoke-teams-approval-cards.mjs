@@ -76,6 +76,47 @@ async function call(method, path, headers, body) {
 }
 const consoleDecide = (id, decision) => call("POST", `/admin/approvals/${id}/${decision}`, as("user-a", "admin"), {});
 
+// --- The Console's signed Admin list (#786 S1): POST /admin/teams/admins, as the Console sends it ---
+const LIST_PATH = "/admin/teams/admins";
+const LIST_PURPOSE = "mindstone.teams.admins.v1";
+// user-l is on the list on purpose: their link says user, so the link's role alone must keep them from a card.
+const LIST_ADMINS = ["user-a", "user-b", "user-e", "user-l"];
+/**
+ * One push, signed with the smoke's Console key exactly as the Console signs (request scope: the method, this target,
+ * the body's hash and a nonce, at the real time). `sequence` defaults to the next one; `user`, `scope`, `issuedAt` and
+ * `purpose` let a row send what the Console never would.
+ */
+async function pushList({ admins = LIST_ADMINS, sequence, issuedAt = new Date().toISOString(), purpose = LIST_PURPOSE, user = "mindstone-console", role = "admin", scope = "request" } = {}) {
+  const seq = sequence ?? (state.seq ?? 0) + 1;
+  const text = JSON.stringify({ purpose, sequence: seq, issuedAt, admins });
+  const headers = { authorization: `Bearer ${process.env.TC_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-admin-token": process.env.TC_ADMIN_TOKEN, "x-mindstone-user-id": user, "x-mindstone-user-role": role };
+  const identity = Object.fromEntries(Object.entries(headers).filter(([name]) => IDENTITY_HEADERS.includes(name)));
+  const signature = scope === "request"
+    ? signedHeaders({ privateKey, headers: identity, scope, method: "POST", target: LIST_PATH, body: text })
+    : signedHeaders({ privateKey, headers: identity, scope, model: "mindstone/default" });
+  const res = await fetch(BASE + LIST_PATH, { method: "POST", headers: { ...headers, ...signature }, body: text });
+  const out = await res.text();
+  let json;
+  try {
+    json = JSON.parse(out);
+  } catch {}
+  if (res.status === 200) {
+    state.seq = seq;
+    state.listAt = Date.now();
+    saveState();
+  }
+  return { status: res.status, json, text: out, sequence: seq };
+}
+/** Off for the rows that need no list, or a stale one; on, a card row first pushes a list when the last is a minute old. */
+let autoList = PHASE !== "list";
+async function ensureList(row) {
+  if (!autoList || Date.now() - (state.listAt ?? 0) < 60_000) return;
+  const pushed = await pushList();
+  if (pushed.status !== 200) F(row, `the Console's Admin list wasn't taken: ${pushed.status} ${pushed.text}`);
+}
+const adminsFile = () => join(DATA, "connectors", "teams", "admins.json");
+const adminsText = () => (existsSync(adminsFile()) ? readFileSync(adminsFile(), "utf8") : "");
+
 // --- The Teams side ---
 const sentList = async () => (await (await fetch(`${STUB}/_test/sent`)).json()).sent;
 const editList = async () => (await (await fetch(`${STUB}/_test/edits`)).json()).edits;
@@ -102,6 +143,7 @@ const dmOf = (aad) => `a:dm-${aad.slice(0, 8)}`;
 const mention = { entities: [{ type: "mention", text: "<at>MindStone</at>", mentioned: { id: BOT_ID, name: "MindStone" } }] };
 /** Sends a message and returns the replies that came back (full stub records). */
 async function say(row, conv, type, aad, text, { reply = true } = {}) {
+  await ensureList(row);
   const before = (await sentList()).length;
   const act = activity(conv, type, aad, { text: type === "personal" ? text : `<at>MindStone</at> ${text}`, ...(type === "personal" ? {} : mention) });
   const { status } = await post(act);
@@ -127,6 +169,7 @@ function pressActivity({ conv, type = "personal", aad, cardId, choice, form = "e
 }
 /** Presses and returns {status, body, text}: text is the answer card's text for an invoke. */
 async function press(row, options, jwt = {}) {
+  await ensureList(row);
   const act = options.activity ?? pressActivity(options);
   const answer = await post(act, jwt);
   const text = answer.body?.value?.body?.[0]?.text;
@@ -263,11 +306,24 @@ function decidedText(row, text, word, what) {
 
 if (PHASE === "main") {
   setAdvanced(false);
+  // No list until L1 is done: a link code is a message too, and a message row pushes one.
+  autoList = false;
   // --- Links: A and B to Admins, L to a User with no agent of their own (O stays unlinked) ---
   await link("setup", AAD.A, "user-a", "admin");
   await link("setup", AAD.B, "user-b", "admin");
   await link("setup", AAD.L, "user-l", "user");
   await link("setup", AAD.E, "user-e", "admin");
+
+  // L1: no list at all (none was ever pushed): the linked Admin's turn gets no card; the reply is the Console line.
+  {
+    if (existsSync(adminsFile())) F("L1", "an Admin list file before any push (the row's control)");
+    const domain = "l1-nolist.example.org";
+    const { reply, cardEntry, action } = await ask("L1", AAD.A, domain);
+    if (cardEntry) F("L1", `a card with no Admin list: ${JSON.stringify(cardEntry.body)}`);
+    same("L1", reply.body.text, `NETWORK-ASKED ${domain} is needed to install the packages.\n\n(Waiting for your approval: open Approvals in the MindStone Console.)`, "the reply with no list");
+    same("L1", (await consoleDecide(action.id, "reject")).status, 200, "rejecting it in the Console");
+    autoList = true;
+  }
 
   // C1: the linked Admin's own turn asks for a domain: one card.
   const d1 = "c1-pkgs.example.org";
@@ -497,6 +553,36 @@ if (PHASE === "main") {
       await unchanged("C8", before, label);
     }
     same("C8", approval(c3.action.id).status, "pending", "the card's approval after the forged data");
+  }
+
+  // L2: a list without the linked Admin, their link still admin: after one push, no card and a refused press.
+  {
+    const c = await ask("L2", AAD.A, "l2-delisted.example.org");
+    if (!c.card) F("L2", "no card with the Admin on the list (the row's control)");
+    const pushed = await pushList({ admins: LIST_ADMINS.filter((id) => id !== "user-a") });
+    same("L2", pushed.status, 200, `the list without user-a: ${pushed.text}`);
+    same("L2", JSON.parse(readFileSync(join(DATA, "connectors", "teams", "links.json"), "utf8")).links[AAD.A]?.role, "admin", "user-a's link role (still admin)");
+    const before = await snapshot();
+    const res = await press("L2", { conv: dmOf(AAD.A), aad: AAD.A, cardId: c.card.id, choice: "reject" });
+    answeredWith("L2", res, TEXT.ADMIN_ONLY, "a press by an Admin the list no longer holds");
+    await unchanged("L2", before, "a press by an Admin the list no longer holds", { refusal: { reason: "the Console's Admin list doesn't hold the sender", conversation: dmOf(AAD.A), sender: AAD.A } });
+    const turn = await ask("L2", AAD.A, "l2-delisted-post.example.org");
+    if (turn.cardEntry) F("L2", `a card for an Admin the list no longer holds: ${JSON.stringify(turn.cardEntry.body)}`);
+    same("L2", (await pushList()).status, 200, "the list with user-a again");
+    for (const action of [c.action, turn.action]) same("L2", (await consoleDecide(action.id, "reject")).status, 200, "rejecting them in the Console");
+  }
+
+  // L9: any signed request refreshes the caller's link role, not only the link's own routes.
+  {
+    const role = () => JSON.parse(readFileSync(join(DATA, "connectors", "teams", "links.json"), "utf8")).links[AAD.A]?.role;
+    same("L9", role(), "admin", "user-a's link role before (the row's control)");
+    await call("GET", "/admin/approvals", as("user-a", "user"));
+    same("L9", role(), "user", "user-a's link role after a signed request with role user");
+    const demoted = await ask("L9", AAD.A, "l9-refresh.example.org");
+    if (demoted.cardEntry) F("L9", `a card after the role went to user: ${JSON.stringify(demoted.cardEntry.body)}`);
+    await call("GET", "/admin/approvals", as("user-a", "admin"));
+    same("L9", role(), "admin", "user-a's link role after a signed request with role admin");
+    same("L9", (await consoleDecide(demoted.action.id, "reject")).status, 200, "rejecting it in the Console");
   }
 
   // C9b: decided in the Console first.
@@ -836,6 +922,103 @@ if (PHASE === "main") {
     }
   }
   console.log("short ok");
+} else if (PHASE === "list") {
+  // The Console's Admin list with a 6 s life (MINDSTONE_TEAMS_ADMIN_LIST_TTL_MS). No list is pushed unless a row does.
+  const TTL = Number(process.env.MINDSTONE_TEAMS_ADMIN_LIST_TTL_MS);
+  if (TTL !== 6000) F("setup", `the list phase needs MINDSTONE_TEAMS_ADMIN_LIST_TTL_MS=6000, not ${process.env.MINDSTONE_TEAMS_ADMIN_LIST_TTL_MS}`);
+  const core = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`);
+  const doctorLine = () => core.getMindStoneDoctorReport({ env: process.env }).checks.find((check) => check.id === "connector.teams.adminList");
+  const listAudits = (from) => audits().slice(from).map(({ at: _at, ts: _ts, ...line }) => line);
+  /** A refused push: its status and code, nothing held changed, and one audit line naming the list. */
+  async function refusedPush(row, what, push, status, code, extra = {}) {
+    const held = adminsText();
+    const auditFrom = audits().length;
+    const res = await pushList(push);
+    same(row, [res.status, res.json?.code], [status, code], `${what}: the answer (${res.text})`);
+    if (code === "behind") {
+      // The held sequence and list are kept; only the behind record (what doctor names) is written.
+      const { behind, ...kept } = JSON.parse(adminsText());
+      const { behind: _was, ...heldBefore } = JSON.parse(held);
+      same(row, [kept, behind?.held, behind?.sent], [heldBefore, extra.held, extra.sent], `${what}: admins.json (the list kept, the behind record written)`);
+    } else {
+      same(row, adminsText(), held, `${what}: admins.json`);
+    }
+    if (code) same(row, listAudits(auditFrom), [{ action: "refused", target: "teams_admin_list", reason: code, ...extra }], `${what}: the audit line`);
+    return res;
+  }
+  const first = await pushList();
+  same("setup", first.status, 200, `a list to start the phase: ${first.text}`);
+
+  // L7: another purpose.
+  await refusedPush("L7", "a list with another purpose", { purpose: "mindstone.teams.admins.v2" }, 400, "purpose");
+  // L8: signed as a person, and a chat signature.
+  await refusedPush("L8", "a list signed as a person", { user: "user-a" }, 403, "not_the_console");
+  {
+    // A chat signature never reaches the route: the gateway takes one only on the chat routes.
+    const held = adminsText();
+    const auditFrom = audits().length;
+    const res = await pushList({ scope: "chat" });
+    same("L8", [res.status, res.json?.code], [403, "identity_signature_scope"], `a list with a chat signature (${res.text})`);
+    same("L8", adminsText(), held, "admins.json after a chat signature");
+    if (listAudits(auditFrom).some((line) => line.target === "teams_admin_list")) F("L8", "a chat-signed list reached the list's route");
+  }
+  // L5: issuedAt +20 s taken; +40 s and -40 s refused. The signature is at the real time.
+  {
+    const ahead = await pushList({ issuedAt: new Date(Date.now() + 20_000).toISOString() });
+    same("L5", ahead.status, 200, `a list issued 20 s ahead: ${ahead.text}`);
+    for (const offset of [40_000, -40_000]) await refusedPush("L5", `a list issued ${offset / 1000} s off`, { issuedAt: new Date(Date.now() + offset).toISOString() }, 400, "skew");
+  }
+  // L4: valid from its receipt: issued 25 s ago (within the skew, past the 6 s life if it counted from then), received
+  // now, so a card is posted at once.
+  let pending;
+  {
+    const old = await pushList({ issuedAt: new Date(Date.now() - 25_000).toISOString() });
+    same("L4", old.status, 200, `a list issued 25 s ago: ${old.text}`);
+    pending = await ask("L4", AAD.A, "l4-receipt.example.org");
+    if (Date.now() - state.listAt > TTL) F("L4", "the turn took past the list's life: the row can't tell");
+    if (!pending.card) F("L4", "no card on a list received now (its life counted from its issue time?)");
+  }
+  // L3: stale (past its life): no card, the Console line; a press is paused, as a message, audited.
+  {
+    await sleep(Math.max(0, state.listAt + TTL + 1_000 - Date.now()));
+    const domain = "l3-stale.example.org";
+    const { reply, cardEntry, action } = await ask("L3", AAD.A, domain);
+    if (cardEntry) F("L3", `a card on a stale list: ${JSON.stringify(cardEntry.body)}`);
+    same("L3", reply.body.text, `NETWORK-ASKED ${domain} is needed to install the packages.\n\n(Waiting for your approval: open Approvals in the MindStone Console.)`, "the reply on a stale list");
+    const before = await snapshot();
+    const res = await press("L3", { conv: dmOf(AAD.A), aad: AAD.A, cardId: pending.card.id, choice: "reject" });
+    messageAnswer("L3", res, T.TEAMS_CARD_PAUSED_TEXT, "a press on a stale list");
+    await unchanged("L3", before, "a press on a stale list", { refusal: { reason: "no fresh Admin list from the Console", conversation: dmOf(AAD.A), sender: AAD.A } });
+    same("L3", (await consoleDecide(action.id, "reject")).status, 200, "rejecting it in the Console");
+  }
+  // L6: an equal and an older sequence are behind; doctor names it; the host's reset lets the next list in.
+  {
+    const held = state.seq;
+    await refusedPush("L6", "the same sequence again", { sequence: held }, 409, "behind", { held, sent: held });
+    const older = await refusedPush("L6", "an older sequence", { sequence: held - 1 }, 409, "behind", { held, sent: held - 1 });
+    same("L6", [older.json?.held, older.json?.sent], [held, held - 1], "the numbers in the answer");
+    const line = doctorLine();
+    same("L6", [line?.severity, line?.title], ["fail", "Teams admin list refused: the Console's sequence is behind the gateway's"], `doctor's line: ${JSON.stringify(line)}`);
+    if (!String(line.detail).includes(`holds sequence ${held}; the Console sent ${held - 1}`)) F("L6", `doctor's detail doesn't name both numbers: ${line.detail}`);
+    const { execFileSync } = await import("node:child_process");
+    const auditFrom = audits().length;
+    let out;
+    try {
+      out = execFileSync(process.execPath, [`${process.env.PROJECT_ROOT}/packages/mindstone-cli/dist/index.js`, "channels", "teams-admins", "reset"], { env: { ...process.env, USER: "smoke-host" }, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    } catch (error) {
+      F("L6", `the reset failed: ${String(error.stderr ?? error.message).slice(0, 300)}`);
+    }
+    if (!out.includes(`it held sequence ${held}`)) F("L6", `the reset's output: ${out}`);
+    same("L6", listAudits(auditFrom).map(({ userId, via, action, previousSequence }) => ({ userId, via, action, previousSequence })), [{ userId: "smoke-host", via: "cli", action: "teams_admin_list_reset", previousSequence: held }], "the reset's audit line");
+    if (doctorLine()?.title === "Teams admin list refused: the Console's sequence is behind the gateway's") F("L6", "doctor still names the behind list after the reset");
+    const next = await pushList({ sequence: 1 });
+    same("L6", [next.status, next.json?.sequence], [200, 1], `sequence 1 after the reset: ${next.text}`);
+    if (doctorLine()) F("L6", `doctor still has a line with a fresh list: ${JSON.stringify(doctorLine())}`);
+    const after = await ask("L6", AAD.A, "l6-after-reset.example.org");
+    if (!after.card) F("L6", "no card on the list taken after the reset");
+    for (const action of [pending.action, after.action]) same("L6", (await consoleDecide(action.id, "reject")).status, 200, "rejecting them in the Console");
+  }
+  console.log("list ok");
 } else if (PHASE === "leak") {
   // C12: every card id (and the forged ones) against every file under the runtime and the logs.
   const sent = await sentList();

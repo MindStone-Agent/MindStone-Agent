@@ -47,6 +47,18 @@ set -euo pipefail
 #       lock frees
 #   C12 no card id in any log, audit line, transcript or reply text, anywhere under the runtime but cards.json and the
 #       delivery queue; the model's reason never on a card or an edit; every edit is of a card's own activity
+# The Console's signed Admin list (#786 S1; POST /admin/teams/admins, pushed by this smoke as mindstone-console with the
+# smoke's Console key, request scope; the main phases push one when the last is a minute old):
+#   L1  no list at all: no card (the Console line as before)
+#   L2  a list without the linked Admin (their link still admin): no card, and a press is refused, after one push
+#   L9  any signed request with a new role refreshes the link (role user: no card; admin again: a card)
+#   L7  another purpose: 400 purpose, nothing changed
+#   L8  a list signed as a person, or with a chat signature: refused, nothing changed
+#   L5  issuedAt +20 s taken, +40 s and -40 s refused (400 skew), the signature at the real time
+#   L4  validity from receipt: a list issued 25 s ago, received now, is fresh for the TTL from now
+#   L3  a stale list: no card (the Console line), and a press answers TEAMS_CARD_PAUSED_TEXT as a message, audited
+#   L6  an equal and an older sequence: 409 behind with both numbers; doctor names it; after
+#       `mindstone channels teams-admins reset` (audited) the next push, sequence 1, is taken
 # Binds gateway port base+172 and stub port base+173; the model stub takes a free port.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -224,6 +236,14 @@ start_gateway short
 phase short
 stop_gateway
 unset MINDSTONE_TEAMS_CARD_TTL_MS MINDSTONE_TEAMS_CARD_BUDGET_MS
+
+# L3 to L8: the Console's Admin list, with a 6 s life (MINDSTONE_TEAMS_ADMIN_LIST_TTL_MS, honored only with the stub
+# flag; the in-process doctor reads it too).
+export MINDSTONE_TEAMS_ADMIN_LIST_TTL_MS=6000
+start_gateway list
+phase list
+stop_gateway
+unset MINDSTONE_TEAMS_ADMIN_LIST_TTL_MS
 
 # C12: every card id, against everything the gateway wrote.
 phase leak

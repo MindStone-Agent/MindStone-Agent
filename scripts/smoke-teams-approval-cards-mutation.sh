@@ -8,6 +8,11 @@
 # makes no link of its own, and nothing in the copy points back at this tree. Binds the smoke's ports (base+172 and
 # stub base+173), one mutant at a time. Takes a while (each mutant is a full build and up to a full smoke).
 # Not mutants, on purpose:
+# - "a chat signature is taken" on POST /admin/teams/admins (the route's `identity.scope !== "request"`): the gateway's
+#   signature layer takes a chat signature only on the chat routes (identity-signature.ts routeScopes) and answers 403
+#   identity_signature_scope before the route runs, so no request can reach the route's own check with one. L8 holds
+#   that answer; the route's check is a second guard behind it. The same holds for refreshTeamsLinkRoleFromRequest's
+#   scope check.
 # - the smoke-only overrides (MINDSTONE_TEAMS_CARD_TTL_MS, MINDSTONE_TEAMS_CARD_BUDGET_MS) being honored only with
 #   MINDSTONE_TEAMS_ALLOW_STUB=1: the smoke needs the flag to run the stub, so it can't see a mutant that drops it.
 set -euo pipefail
@@ -88,6 +93,19 @@ a used card is used again (the usedAt check removed)|packages/mindstone-gateway/
 a card refusal isn't audited|packages/mindstone-gateway/src/index.ts|    appendAdminAudit(dataDir, { action: "refused", reason: why, via: "teams", conversation: action.chatId, ...(action.senderId ? { sender: action.senderId } : {}) });|    void why;
 the card id in a refusal's audit line|packages/mindstone-gateway/src/index.ts|    appendAdminAudit(dataDir, { action: "refused", reason: why, via: "teams", conversation: action.chatId, ...(action.senderId ? { sender: action.senderId } : {}) });|    appendAdminAudit(dataDir, { action: "refused", reason: why, via: "teams", conversation: action.chatId, cardId: action.cardId, ...(action.senderId ? { sender: action.senderId } : {}) });
 a sender who isn't allowed gets a reply line|packages/mindstone-gateway/src/index.ts|    return refused(TEAMS_CARD_NOT_YOURS_TEXT, "a sender who isn't allowed");|    return answered(refused(TEAMS_CARD_NOT_YOURS_TEXT, "a sender who isn't allowed"));
+either check is enough at post (the Admin list not needed)|packages/mindstone-gateway/src/index.ts|  if (teamsAdminListSays(dataDir, link.userId) !== "yes") return {};|  if (Number.isNaN(0)) return {};
+either check is enough at press (the Admin list not needed)|packages/mindstone-gateway/src/index.ts|  if (listed !== "yes") return answered(refused(TEAMS_CARD_ADMIN_ONLY_TEXT, "the Console's Admin list doesn't hold the sender"));|  if (Number.isNaN(0)) return answered(refused(TEAMS_CARD_ADMIN_ONLY_TEXT, "the Console's Admin list doesn't hold the sender"));
+a press on a stale list decides|packages/mindstone-gateway/src/index.ts|  if (listed === "stale") return answered(|  if (Number.isNaN(0)) return answered(
+the paused answer replaces the card|packages/mindstone-gateway/src/index.ts|refused(TEAMS_CARD_PAUSED_TEXT, "no fresh Admin list from the Console", true)|refused(TEAMS_CARD_PAUSED_TEXT, "no fresh Admin list from the Console")
+the sequence isn't checked|packages/mindstone-core/src/channels/teams-admin-list.ts|  if (sequence <= file.lastSequence) {|  if (Number.isNaN(0)) {
+the purpose isn't checked|packages/mindstone-core/src/channels/teams-admin-list.ts|  if (!record {PIPE}{PIPE} record.purpose !== TEAMS_ADMIN_LIST_PURPOSE) return { ok: false, reason: "purpose" };|  if (!record) return { ok: false, reason: "purpose" };
+the list never goes stale|packages/mindstone-core/src/channels/teams-admin-list.ts|  if (!list {PIPE}{PIPE} !(now.getTime() - Date.parse(list.receivedAt) <= teamsAdminListTtlMs())) return "stale";|  if (!list) return "stale";
+validity from issuedAt|packages/mindstone-core/src/channels/teams-admin-list.ts|  if (!list {PIPE}{PIPE} !(now.getTime() - Date.parse(list.receivedAt) <= teamsAdminListTtlMs())) return "stale";|  if (!list {PIPE}{PIPE} !(now.getTime() - Date.parse(list.issuedAt) <= teamsAdminListTtlMs())) return "stale";
+the skew isn't checked|packages/mindstone-core/src/channels/teams-admin-list.ts|  if (Math.abs(Date.parse(issuedAt) - now.getTime()) > TEAMS_ADMIN_LIST_SKEW_MS) return { ok: false, reason: "skew" };|  if (Number.isNaN(0)) return { ok: false, reason: "skew" };
+the behind record isn't kept|packages/mindstone-core/src/channels/teams-admin-list.ts|    writeFile(dataDir, { ...file, behind: { held: file.lastSequence, sent: sequence, at: now.toISOString() } });|    void sequence;
+the reset doesn't reset|packages/mindstone-core/src/channels/teams-admin-list.ts|  writeFile(dataDir, { version: 1, lastSequence: 0 });|  writeFile(dataDir, { version: 1, lastSequence: previous });
+the refresh skips requests|packages/mindstone-gateway/src/index.ts|  refreshTeamsLinkRoleFromRequest(req);|  void refreshTeamsLinkRoleFromRequest;
+the receiver accepts any user id|packages/mindstone-gateway/src/index.ts|    if (identity.state !== "signed" {PIPE}{PIPE} identity.scope !== "request" {PIPE}{PIPE} identity.headers["x-mindstone-user-id"] !== TEAMS_ADMIN_LIST_SENDER) {|    if (identity.state !== "signed" {PIPE}{PIPE} identity.scope !== "request") {
 EOT
 
 killed=0
@@ -131,7 +149,7 @@ PY
     [[ -z "${TEAMS_CARDS_MUTATION_KEEP_LOGS:-}" ]] || cp "${WORK}/smoke.log" "${TEAMS_CARDS_MUTATION_KEEP_LOGS}/$(echo "${name}" | tr -c 'A-Za-z0-9' '-').log"
     # Which row failed, and its line.
     # A smoke that died without naming a row is named by its phase line (FAIL <phase>: see above), or "no FAIL line".
-    rows="$({ grep -oE '^FAIL (C[0-9]+[a-z]*|CP|setup)' "${WORK}/smoke.log" || grep -oE '^FAIL [a-z-]+' "${WORK}/smoke.log" || echo "FAIL no-FAIL-line"; } | sort -u | cut -c6- | tr '\n' ' ')"
+    rows="$({ grep -oE '^FAIL (C[0-9]+[a-z]*|L[0-9]+|CP|setup)' "${WORK}/smoke.log" || grep -oE '^FAIL [a-z-]+' "${WORK}/smoke.log" || echo "FAIL no-FAIL-line"; } | sort -u | cut -c6- | tr '\n' ' ')"
     echo "killed: ${name} [${rows% }] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-200))"
     kills+=("${name} => ${rows% }")
   fi
