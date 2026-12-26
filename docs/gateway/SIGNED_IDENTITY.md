@@ -120,6 +120,12 @@ signed body field, `purpose`, and the route checks it: the Teams Admin list (`PO
 Because `request` binds the route and the body's hash, no other signed request can pass as one, and the header's
 format is unchanged.
 
+**The list's order (#786).** The gateway keeps a list only with a sequence above the one it holds. The Console takes the
+sequence from a MongoDB counter before it reads the list, and reads the list from the primary with majority read
+concern, never a secondary. So a list with a higher sequence never carries an older view than one with a lower sequence,
+and any Console server may send one right after a change (the send every 60 seconds is the cluster leader's). This
+assumes the Console's writes use majority write concern, MongoDB's default since 5.0.
+
 ## 5. Replay
 
 - **`chat`:** no nonce, by design (one signature per run). Inside the window, a replay with the same headers and model
