@@ -75,7 +75,7 @@ data: images are fetched as hosted ones|packages/mindstone-gateway/src/index.ts|
 blank text isn't left out|packages/mindstone-gateway/src/index.ts|    if (files.images.length > 0) {\n      userText = [...(userText.trim() ? [userText] : []), ...files.images|    if (files.images.length > 0) {\n      userText = [userText, ...files.images
 any attachment URL is an image's|packages/mindstone-gateway/src/connectors/teams.ts|    if (!teamsInlineImageUrl(attachment.contentUrl) && !TEAMS_DATA_IMAGE.test(attachment.contentUrl)) continue;|    void 0;
 a user name in the contentUrl is under the serviceUrl|packages/mindstone-gateway/src/connectors/teams-files.ts|  if (target.username {PIPE}{PIPE} target.password) return false;|  void 0;
-an unanswered message's images are fetched|packages/mindstone-gateway/src/index.ts|  if (!trigger.respond && connectorId === "teams" && message.images|  if (false && connectorId === "teams" && message.images
+an unanswered message's images are fetched|packages/mindstone-gateway/src/index.ts|  if (!trigger.respond && connectorId === "teams" && message.images|  if (Number.isNaN(0) && connectorId === "teams" && message.images
 past four, a data: image the reader can't use gets the count note|packages/mindstone-gateway/src/index.ts|      turnImages.push(read && read.ok && full ? countNote : read ?? countNote);|      turnImages.push(read && full ? countNote : read ?? countNote);
 an unanswered message's image notes aren't stored|packages/mindstone-gateway/src/index.ts|    userText = [...(userText.trim() ? [userText] : []), ...message.images.map(() => IMAGE_ATTACHED_NOTE)]|    userText = [...(userText.trim() ? [userText] : [])]
 EOT

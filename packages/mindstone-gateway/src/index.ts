@@ -12692,11 +12692,12 @@ export function unreviewedNoticeAllowed(id: string | undefined, text: string): b
 /**
  * The files of a Teams 1:1 message and the images of a Teams message in any chat, read for the turn (#785), in the
  * Console's shape: the files' text as the attached-documents block, the images as a Console turn's images. One file or
- * image that can't be downloaded or read refuses the turn: the sender gets the matching fixed line (naming a file,
- * unless replies wait for approval, when only the exact constant may go out; an image has no name) and nothing is
+ * downloaded image that can't be downloaded or read refuses the turn: the sender gets the matching fixed line (naming a
+ * file, unless replies wait for approval, when only the exact constant may go out; an image has no name) and nothing is
  * stored or sent to a model. Where the Console has its own answer, it is followed instead: an image past the first
- * MAX_TURN_IMAGES isn't fetched and gets the Console's note. A log line says what kind of failure it was, never a name
- * or an address.
+ * MAX_TURN_IMAGES isn't fetched and gets the Console's note, and an image sent in the message (a data: address) that
+ * the reader can't use gets the reader's note and the turn still runs. A log line says what kind of failure it was,
+ * never a name or an address.
  */
 async function readTeamsFiles(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined }): Promise<{ ok: true; block?: string; images: TurnImage[] } | { ok: false }> {
   const { connectorId, ctx, message, channelConfig } = params;
