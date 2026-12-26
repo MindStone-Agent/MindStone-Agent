@@ -565,7 +565,11 @@ whatever the install's Auto Recall says (a User agent's recall follows its own R
 Recall off is still embedded again. At most two jobs run at
 once (an internal limit, not a setting); the others wait in a first-in, first-out queue and are never dropped. A
 job's checks run when it starts, not when it was queued: the config, its scope's pause, and for a User store its
-listing and its folder checks. The queue is kept in memory: a gateway restart loses the jobs in it, and the next chat
+listing and its folder checks. Before each batch (one entry a request) a job reads the config again and stops when
+the embedder's destination changes: its provider, model, address and key as resolved, the same the memory re-embed
+compares. A User store's job also stops when Users' agents are turned off or its store is no longer listed. The entry
+already sent finishes, so at most one entry reaches the old destination after a change. A stopped job records nothing
+for that knowledge base and sets no pause, so a later chat queues it again. The queue is kept in memory: a gateway restart loses the jobs in it, and the next chat
 scans again. Each job embeds at most one knowledge base again, and each scope has its own pause after a job that finds
 nothing to do: 30 minutes, or until the embedder changes; the install's also ends when its Auto Recall is turned on,
 and an Admin's retry (the install's or the one for User agents) ends every scope's. The list comes from the agent index through `tryPathsForAgent`, and each

@@ -66,7 +66,17 @@ set -euo pipefail
 #      again with no Admin's retry (a job that found its store not listed leaves no pause)
 #   U23 after a change to m13, two User agents' own jobs fail (the admin audit can't be written when they end); an
 #      owner's chat after them still embeds two other stores again (a job that fails frees its slot)
-#   U11 (run after U23) counts only: no User agent's id in the doctor, the retry's answers, the gateway log's knowledge
+#   J1 to J4 (run after U23) a running job reads the config again before each batch (one entry a request): Flint's own
+#      job (each entry answered after 1.5 s) is changed under once its first entry is in. Each time no later entry
+#      reaches the old embedder, Flint's files are unchanged, no re-embed state or audit line is left, and Flint's next
+#      chat embeds it at the new destination
+#   J1 the model changes (m14 to m15); then the same for the install's job on its two-entry Documents knowledge base
+#      (Users' agents off, so it runs alone)
+#   J2 a registered enterprise endpoint, the same model: its address moves (the stub as 127.0.0.1, then localhost),
+#      then its key changes
+#   J3 Users' agents turned off; on again, Flint's next chat embeds it (the stopped job left no pause)
+#   J4 its store no longer listed, its agent still listed: knowledge base recall turned off (a removal is U4)
+#   U11 (run after J4) counts only: no User agent's id in the doctor, the retry's answers, the gateway log's knowledge
 #      base lines or the admin audit's knowledge base lines, a failed re-embed's lines included
 #   U12 the doctor reads at most 200 User stores a run and says how many more it didn't check
 # SMOKE_KEEP_GOING=1 records each failure and goes on (to show which rows fail on a tree without this change); the
@@ -117,7 +127,8 @@ CONFIG="${DATA}/config.json"
 export DATA CONFIG UNIT_DIR PROJECT_ROOT BASE
 
 # The stub embedder: one dimension a topic, so meaning matches with no shared words. Every text it is sent is kept,
-# with the model it was asked for and the times it came in (`t`) and was answered (`end`). `refuse` (a text) answers 400
+# with the model it was asked for, the Host and Authorization headers it came with (`host`, `key`), and the times it came
+# in (`t`) and was answered (`end`). `refuse` (a text) answers 400
 # for a request holding it (a list: any of them); `slow` ({ text, ms }, or a list of them) waits that long before answering a
 # request holding its text; `delay` (ms) waits that long before answering any request.
 cat >"${UNIT_DIR}/embedder.mjs" <<'JS'
@@ -149,7 +160,7 @@ createServer((req, res) => {
     if (req.method !== "POST" || req.url !== "/v1/embeddings") return json(404, {});
     const body = JSON.parse(raw);
     const input = Array.isArray(body.input) ? body.input : [body.input];
-    const request = { model: body.model, input, t: Date.now() };
+    const request = { model: body.model, input, t: Date.now(), host: req.headers.host, key: req.headers.authorization };
     state.requests.push(request);
     const send = (status, payload) => { request.end = Date.now(); json(status, payload); };
     if ([].concat(state.refuse ?? []).some((refused) => input.some((text) => text.includes(refused)))) return send(400, { error: { message: "refused" } });

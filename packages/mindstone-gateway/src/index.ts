@@ -2586,7 +2586,11 @@ function decodedKnowledgebaseFolderName(segment: string): string | undefined {
  * (userAgentKnowledgebaseTargets), as background work in that store (inLiveStore), and stops when its agent is removed.
  * At most KB_REEMBED_MAX_JOBS jobs run at once; the others wait in a first-in, first-out queue, never dropped. A job's
  * checks (the config, the pause, its store's listing and folder checks) run when it starts, not when it was queued.
- * The queue is in memory: a restart loses it, and the next chat scans again. Each scope has its own pause after a
+ * Before each batch (one entry a request) a job reads the config again and stops when the embedder's destination
+ * (provider, model, address and key, as resolved) changes; a User store's job also stops when Users' agents are turned
+ * off or its store is no longer listed. The entry already sent finishes, so at most one entry reaches the old
+ * destination after a change. A stopped job records nothing for that knowledge base and sets no pause, so the next chat
+ * queues it again. The queue is in memory: a restart loses it, and the next chat scans again. Each scope has its own pause after a
  * clean job; the install's also ends when its Auto Recall is turned on. Log and audit lines name a User agent's
  * knowledge base by its kind only, never the agent: the Admin reads them.
  */
@@ -2601,6 +2605,8 @@ let kbReembedJobsRunning = 0;
 /** Each scope's pause after a clean job, by its scope. */
 const kbReembedClean = new Map<string, { spec: string; fingerprint: string; at: number }>();
 class KbReembedStoreGone extends Error {}
+/** A job's check before a batch found the embedder's destination changed, or its store not listed (#767). */
+class KbReembedStopped extends Error {}
 /** Admin resets so far (#166): a job that began before one doesn't set the pause again. */
 let kbReembedResets = 0;
 
@@ -2615,19 +2621,24 @@ function userAgentKbReembedScope(agentId: string): string {
   return userAgentKbJobKey(agentId, SHARED_DOCUMENTS_KB.id);
 }
 
-/** One User agent's own Documents scanned, in its store: undefined when its agent is gone (#767). */
-function reembedUserAgentStore(target: UserAgentKnowledgebaseTarget, embedder: MemoryEmbeddingProvider, now: string) {
+/**
+ * One User agent's own Documents scanned, in its store: undefined when its agent is gone (#767). `job` is the job's own
+ * check before each batch (it throws to stop the job) and whether that check has stopped it: a stopped job records
+ * nothing for the knowledge base.
+ */
+function reembedUserAgentStore(target: UserAgentKnowledgebaseTarget, embedder: MemoryEmbeddingProvider, now: string, job: { check: () => void; stopped: () => boolean }) {
   return inLiveStore(target.paths, () => reembedStaleKnowledgebase({
     kbDirs: [{ dir: target.dir, store: target }],
     embedder,
     now,
     // Its own store's key only: an ingest of another store or of the install never holds it back (#767).
     claim: ({ kbId }) => (PRIVATE_KB_INGESTS.has(userAgentKbJobKey(target.storeKey, kbId)) ? undefined : () => undefined),
-    live: () => storeLive(target.paths),
+    live: () => storeLive(target.paths) && !job.stopped(),
     beforeBatch: async () => {
       await waitWhileTurnsRun(() => turnsInFlight.values());
       // A removal marked meanwhile: stop, so the removal doesn't wait out the run.
       if (!storeLive(target.paths)) throw new KbReembedStoreGone();
+      job.check();
     },
   }));
 }
@@ -2689,10 +2700,29 @@ function runKbReembedJob(job: KbReembedJob): Promise<void> {
     // setting below (the embedder and its key, Auto Recall, the knowledge base folders, the switch) comes from it.
     const config = loadGatewayConfig().config;
     if (config?.knowledgebases?.recall?.enabled === false) return;
+    // The embedder as resolved (its provider, model, address and key), the identity the memory re-embed compares. Taken
+    // before the embedder is built, so a change between the two stops the job at its first batch.
+    const embedderAtStart = JSON.stringify(resolveMemoryEmbeddingProviderConfig(config) ?? null);
     const embedder = createMemoryEmbeddingProvider(config, process.env, { timeoutMs: KB_EMBED_LIMITS.requestTimeoutMs });
     if (!embedder) return;
     const spec = memoryEmbeddingSpec(embedder);
     const paths = runtimePathsFromEnv();
+    // Before each batch, after any wait for turns, the config is read again: the job stops when the embedder's
+    // destination changed, or, for a User store's job, when its store is no longer listed (Users' agents turned off
+    // included). A batch already sent finishes; the stopped job records nothing, sets no pause, and the next chat
+    // queues its scope again.
+    let stopped = false;
+    const check = () => {
+      const current = loadGatewayConfig().config;
+      if (
+        JSON.stringify(resolveMemoryEmbeddingProviderConfig(current) ?? null) !== embedderAtStart
+        || (job.agentId !== undefined && !userAgentKnowledgebaseTargets(current, { paths, agentId: job.agentId }).targets.some((listed) => listed.storeKey === job.agentId))
+      ) {
+        stopped = true;
+        throw new KbReembedStopped();
+      }
+    };
+    const jobChecks = { check, stopped: () => stopped };
     // The install's Auto Recall is in the install's pause: a job while it was off looked at no install KB, so turning
     // it on ends the pause.
     const fingerprint = job.agentId === undefined ? JSON.stringify([isAutoRecallEnabled(config)]) : "";
@@ -2719,8 +2749,10 @@ function runKbReembedJob(job: KbReembedJob): Promise<void> {
         // always goes ahead, and writeKbVectors keeps the newer ingest's vectors
         // if they overlap (#156 review).
         claim: ({ personaId, kbId }) => (PRIVATE_KB_INGESTS.has(personaId ? `${personaId}/${kbId}` : sharedKbKey(kbId)) ? undefined : () => undefined),
+        live: () => !stopped,
         beforeBatch: async () => {
           await waitWhileTurnsRun(() => turnsInFlight.values());
+          check();
         },
       });
       done = result.reembedded;
@@ -2734,7 +2766,7 @@ function runKbReembedJob(job: KbReembedJob): Promise<void> {
     for (const target of stores) {
       let store: Awaited<ReturnType<typeof reembedUserAgentStore>>;
       try {
-        store = await reembedUserAgentStore(target, embedder, now);
+        store = await reembedUserAgentStore(target, embedder, now, jobChecks);
       } catch {
         unreadable += 1;
         continue;
@@ -2746,6 +2778,8 @@ function runKbReembedJob(job: KbReembedJob): Promise<void> {
         break;
       }
     }
+    // Stopped by its check before a batch: nothing recorded, no pause, no audit or log line (as the memory re-embed).
+    if (stopped) return;
     if (unreadable > 0) console.warn(`[mindstone] ${unreadable} User agent Documents knowledge base(s) couldn't be read this scan; tried again later`);
     if (done?.storeKey) {
       // A User agent's knowledge base: named by its kind only, in the log and the audit, never by its agent.

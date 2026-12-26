@@ -525,7 +525,7 @@ export async function reembedStaleKnowledgebase(options: {
   maxEntries?: number;
   timeoutMs?: number;
   claim?: (target: { personaId?: string; kbId: string; storeKey?: string }) => (() => void) | undefined;
-  /** Checked before anything is recorded for a KB: false (a User agent removed meanwhile) records nothing. */
+  /** Checked before anything is recorded for a KB: false (a User agent removed meanwhile, or the caller's job stopped) records nothing. */
   live?: () => boolean;
   /** Awaited before each entry is sent (#156 review): the caller holds the job while turns run. */
   beforeBatch?: () => Promise<void>;

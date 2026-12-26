@@ -17,6 +17,14 @@ const F = (row, what) => {
   failures.push(`${row}: ${what}`);
 };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Folder modes a row takes away, put back however the checks end: F exits inside a row's try, where its finally never
+// runs, and the smoke's clean-up can't remove a folder left at mode 000.
+const restoreModes = new Map();
+process.on("exit", () => {
+  for (const [path, mode] of restoreModes) {
+    try { chmodSync(path, mode); } catch { /* gone */ }
+  }
+});
 const waitFor = async (check, ms, step = 250) => {
   const until = Date.now() + ms;
   for (;;) {
@@ -508,6 +516,7 @@ const installAt = (model) => [modelOf(installDir), modelOf(installDir, "garage")
   const logStart = readFileSync(gatewayLog, "utf8").length;
   const auditStart = readFileSync(auditLog, "utf8").length;
   const atM4 = () => ["ua-a1", "ua-a4", "ua-b1"].filter((id) => modelOf(storeDir(id)) === "m4").length;
+  restoreModes.set(storeDir("ua-a2"), 0o755);
   chmodSync(storeDir("ua-a2"), 0o000);
   try {
     const { check, text } = await doctorCheck("U14");
@@ -572,6 +581,7 @@ const installAt = (model) => [modelOf(installDir), modelOf(installDir, "garage")
   const mode = lstatSync(sources).mode & 0o777;
   const before = (await doctorCheck("U22")).check;
   let after;
+  restoreModes.set(sources, mode);
   chmodSync(sources, 0o000);
   try {
     after = (await doctorCheck("U22")).check;
@@ -702,6 +712,152 @@ const queueJobs = async (row, model) => {
   const waiting = others.filter((id) => modelOf(storeDir(id)) !== "m13").map((id) => STORES[id].name);
   if (waiting.length) F("U23", `after two jobs failed, an owner's chat did not embed other stores again (a failed job's slot was not freed): ${waiting.join(", ")}`);
   console.log("U23 ok");
+}
+
+// J1 to J4: a running job reads the config again before each batch (one entry a request) and stops when the embedder's
+// destination changes, Users' agents are turned off, or its store is no longer listed. Flint's own job (eight entries,
+// each answered after 1.5 s) is changed under once its first entry is in; the entry in flight finishes, no later one is
+// sent, nothing is written or recorded, and Flint's next chat embeds it.
+const PI_AGENT = process.env.PI_CODING_AGENT_DIR ?? join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "pi-agent");
+const flintSent = async () => (await stubState()).requests.filter((request) => request.input.some((text) => text.includes("MARK-A5")));
+const auditText = () => readFileSync(join(D, "admin", "audit.jsonl"), "utf8");
+const flintState = join(storeDir("ua-a5"), "documents", "reembed.json");
+const editJson = (path, edit) => {
+  const value = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
+  edit(value);
+  writeFileSync(path, JSON.stringify(value, null, 2) + "\n");
+};
+/**
+ * Flint's own chat starts its job; once its first entry is in, `change` runs. `old` tells a request to the destination
+ * from before the change. Fails `row` when a later entry reached it, or the job wrote, recorded or audited anything.
+ */
+const stopsMidJob = async (row, what, change, old) => {
+  await stub("/_test/clear");
+  await stub("/_test/set", { slow: { text: "MARK-A5", ms: 1500 } });
+  const before = JSON.stringify(tree(storeDir("ua-a5")));
+  const auditStart = auditText().length;
+  await userTurn(row, "ua-a5", "anything new?");
+  if (!(await waitFor(async () => (await flintSent()).length > 0, 10_000))) F(row, "control: Flint's own job never reached the embedder");
+  change();
+  const changedAt = Date.now();
+  const quiet = await stubQuiet(3000, 30_000);
+  await stub("/_test/set", { slow: null });
+  if (!quiet) F(row, "control: the stub embedder never went quiet after the change");
+  const sent = await flintSent();
+  const beforeChange = sent.filter((request) => request.t < changedAt).length;
+  if (beforeChange !== 1) F(row, `control: ${beforeChange} of Flint's entries had been sent before the change, not one`);
+  const toOld = sent.filter(old).length;
+  if (toOld !== 1) F(row, `${what}, a job went on sending after its first batch: ${toOld} of Flint's 8 entries`);
+  if (JSON.stringify(tree(storeDir("ua-a5"))) !== before) F(row, `${what}, a job wrote Flint's store after its first batch`);
+  if (existsSync(flintState)) F(row, `${what}, a stopped job left a re-embed state: ${readFileSync(flintState, "utf8").slice(0, 200)}`);
+  const audited = auditText().slice(auditStart).split("\n").filter((line) => line.includes("\"kb_reembedded\""));
+  if (audited.length) F(row, `${what}, a stopped job wrote an audit line: ${audited[0].slice(0, 200)}`);
+};
+/** Flint's next chat: all 8 entries go where `fresh` says, and its vectors are the model's. */
+const nextChatEmbeds = async (row, what, fresh, model) => {
+  await stub("/_test/clear");
+  await userTurn(row, "ua-a5", "anything new?");
+  await waitFor(() => modelOf(storeDir("ua-a5")) === model, 20_000);
+  const sent = (await flintSent()).filter(fresh).length;
+  if (modelOf(storeDir("ua-a5")) !== model || sent < 8) F(row, `the next chat after a stopped job ${what} did not embed Flint again: ${sent} of its 8 entries sent, its vectors ${modelOf(storeDir("ua-a5"))}`);
+};
+
+// J1: the embedder's model changes after a job's first batch: Flint's own job, then the install's.
+{
+  config((c) => { c.memory.embeddingProvider = "ollama:m14"; });
+  await stopsMidJob("J1", "with the embedder changed", () => config((c) => { c.memory.embeddingProvider = "ollama:m15"; }), (request) => request.model === "m14");
+  await nextChatEmbeds("J1", "(the model changed)", (request) => request.model === "m15", "m15");
+  // The install's job, alone (Users' agents off): its Documents KB holds two entries. Its garage KB (one entry) may come
+  // first; that job ends, and the next owner's chat takes Documents.
+  config((c) => { c.multiUser.enabled = false; });
+  try {
+    const docs = /MARK-INSTALL-(DOCS|SLOW)/;
+    const installSent = async () => (await stubState()).requests.filter((request) => request.input.some((text) => /MARK-INSTALL/.test(text)));
+    await stub("/_test/set", { slow: { text: "MARK-INSTALL", ms: 1500 } });
+    const before = JSON.stringify(tree(join(installDir, "documents")));
+    let changedAt;
+    for (let turn = 0; turn < 3 && changedAt === undefined; turn += 1) {
+      await stub("/_test/clear");
+      await ownerTurn("J1", "anything new?");
+      if (!(await waitFor(async () => (await installSent()).length > 0, 10_000))) break;
+      const [first] = await installSent();
+      if (first.input.some((text) => docs.test(text))) {
+        config((c) => { c.memory.embeddingProvider = "ollama:m16"; });
+        changedAt = Date.now();
+      } else {
+        await waitFor(() => modelOf(installDir, "garage") === "m15", 10_000);
+        await sleep(500);
+      }
+    }
+    if (changedAt === undefined) F("J1", "control: the install's job never started on its Documents knowledge base");
+    const quiet = await stubQuiet(3000, 30_000);
+    await stub("/_test/set", { slow: null });
+    if (!quiet) F("J1", "control: the stub embedder never went quiet after the change");
+    const sent = (await installSent()).filter((request) => request.input.some((text) => docs.test(text)));
+    if (sent.filter((request) => request.t < changedAt).length !== 1) F("J1", "control: the install's Documents job had not sent exactly one entry before the change");
+    const toOld = sent.filter((request) => request.model === "m15").length;
+    if (toOld !== 1) F("J1", `with the embedder changed, the install's job went on sending after its first batch: ${toOld} of its Documents' 2 entries`);
+    if (JSON.stringify(tree(join(installDir, "documents"))) !== before) F("J1", "with the embedder changed, the install's job wrote its Documents knowledge base after its first batch");
+    await stub("/_test/clear");
+    for (let turn = 0; turn < 3 && modelOf(installDir) !== "m16"; turn += 1) {
+      await ownerTurn("J1", "anything new?");
+      await waitFor(() => modelOf(installDir) === "m16", 8_000);
+    }
+    const fresh = (await installSent()).filter((request) => request.model === "m16" && request.input.some((text) => docs.test(text))).length;
+    if (modelOf(installDir) !== "m16" || fresh < 2) F("J1", `the next owner's chats after the install's stopped job did not embed its Documents again: ${fresh} of 2 entries sent, its vectors ${modelOf(installDir)}`);
+  } finally {
+    config((c) => { c.multiUser.enabled = true; });
+  }
+  console.log("J1 ok");
+}
+
+// J2: the same model moved to another address, then to another key: a registered enterprise endpoint (its address and
+// key read from the isolated models.json and auth.json on each use), the stub under two names (127.0.0.1, localhost).
+{
+  const port = new URL(STUB).port;
+  editJson(join(PI_AGENT, "models.json"), (m) => { m.providers = { ...(m.providers ?? {}), "enterprise-openai": { baseUrl: `http://127.0.0.1:${port}/v1` } }; });
+  editJson(join(PI_AGENT, "auth.json"), (a) => { a["enterprise-openai"] = { type: "api_key", key: "synthetic-kb-endpoint-key-a" }; });
+  config((c) => { c.memory.embeddingProvider = "enterprise-openai:m17"; });
+  const moveTo = (host) => editJson(join(PI_AGENT, "models.json"), (m) => { m.providers["enterprise-openai"].baseUrl = `http://${host}:${port}/v1`; });
+  await stopsMidJob("J2", "with the endpoint's address moved", () => moveTo("localhost"), (request) => request.host === `127.0.0.1:${port}`);
+  await nextChatEmbeds("J2", "(the address moved)", (request) => request.host === `localhost:${port}`, "m17");
+  // Another key, at the same address, with a model Flint's vectors weren't made with.
+  config((c) => { c.memory.embeddingProvider = "enterprise-openai:m18"; });
+  const setKey = (key) => editJson(join(PI_AGENT, "auth.json"), (a) => { a["enterprise-openai"].key = key; });
+  await stopsMidJob("J2", "with the endpoint's key changed", () => setKey("synthetic-kb-endpoint-key-b"), (request) => request.key === "Bearer synthetic-kb-endpoint-key-a");
+  await nextChatEmbeds("J2", "(the key changed)", (request) => request.key === "Bearer synthetic-kb-endpoint-key-b", "m18");
+  console.log("J2 ok");
+}
+
+// J3: Users' agents turned off mid-job; on again, the next chat embeds the store (the stopped job left no pause).
+{
+  config((c) => { c.memory.embeddingProvider = "ollama:m19"; });
+  try {
+    await stopsMidJob("J3", "with Users' agents turned off", () => config((c) => { c.multiUser.enabled = false; }), (request) => request.model === "m19");
+  } finally {
+    config((c) => { c.multiUser.enabled = true; });
+  }
+  await nextChatEmbeds("J3", "(Users' agents off, then on)", (request) => request.model === "m19", "m19");
+  console.log("J3 ok");
+}
+
+// J4: the store no longer listed mid-job, its agent still listed: knowledge base recall turned off (a User store's
+// Documents is then not one of the targets). A removal is U4's: the job's removal check stops it.
+{
+  config((c) => { c.memory.embeddingProvider = "ollama:m20"; });
+  const recall = (enabled) => config((c) => {
+    c.knowledgebases = { ...(c.knowledgebases ?? {}), recall: { ...(c.knowledgebases?.recall ?? {}) } };
+    if (enabled) delete c.knowledgebases.recall.enabled;
+    else c.knowledgebases.recall.enabled = false;
+  });
+  try {
+    await stopsMidJob("J4", "with its store no longer listed", () => recall(false), (request) => request.model === "m20");
+  } finally {
+    recall(true);
+  }
+  if (!core.userAgentKnowledgebaseTargets(JSON.parse(readFileSync(process.env.CONFIG, "utf8")), { agentId: "ua-a5" }).targets.length) F("J4", "control: Flint's store is not listed with knowledge base recall on again");
+  await nextChatEmbeds("J4", "(its store not listed, then listed)", (request) => request.model === "m20", "m20");
+  console.log("J4 ok");
 }
 
 // U11: counts only, everywhere the Admin reads.
