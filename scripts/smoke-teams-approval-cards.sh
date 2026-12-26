@@ -6,36 +6,47 @@ set -euo pipefail
 # (scripts/stub-openai-tool-turns.mjs) whose owner turns ask for a sandbox domain (Q-NET-DOMAIN), a memory file only
 # (Q-MEMORY-ONLY) or three approvals at once (Q-THREE-APPROVALS). Users' agents are on and the Console's signed
 # identity is enforced; Teams links are made as a person makes them (a code from the Console, sent to the bot 1:1).
-#   C1  the linked Admin (in ownerSenders) asks for a domain: the reply carries one Adaptive Card 1.5, Approve and Reject
-#       as Action.Execute (verb mindstone.approval) with Action.Submit fallbacks, data {c, d}, and only the title, the
-#       Console's summary, the domain and the agent; cards.json holds it with the activity id the send returned
+#   C1  the linked Admin (in ownerSenders) asks for a domain: the reply text (no attachment), then the card as its own
+#       activity: one Adaptive Card 1.5, Approve and Reject as Action.Execute (verb mindstone.approval) with
+#       Action.Submit fallbacks, data {c, d}, and only the title, the Console's summary, the domain and the agent;
+#       cards.json holds it with the card activity's id
 #   C2  no card: an owner with no link (the link line added), a linked User (the same line), the linked Admin's
 #       memory-only turn (a kind with no card); the Console line is the same in each reply
+#   C2g a linked Admin who isn't an owner, in a group chat, raising a calendar change: no card
+#   C2p an approval the Console decided before its card was made (the turn held on a typing send): no card
 #   C3  a press that fails verification (no bearer, a bad signature, an expired token, a serviceurl claim that differs,
 #       a channel that isn't msteams, another tenant, a serviceUrl not allowlisted): refused, nothing changed
 #   C4  another allowed person pressing the holder's card in the same channel, and the holder pressing it from another
 #       conversation: TEAMS_CARD_NOT_YOURS_TEXT, nothing changed
+#   C15 an early refusal (not the holder) is audited: why, where and who pressed, never the card id
 #   C5  the holder demoted, then unlinked: TEAMS_CARD_ADMIN_ONLY_TEXT, nothing changed
-#   C6  Approve without the advanced-settings permission: TEAMS_CARD_ADVANCED_TEXT, nothing changed, the refusal
-#       audited with via "teams"
+#   C6  Approve without the advanced-settings permission: TEAMS_CARD_ADVANCED_TEXT as a message (the card kept),
+#       nothing changed, the refusal audited with via "teams"; C7 presses the same card again
 #   C7  Approve: applied (sandbox.egress.allow and the proxy's file), decidedBy console:<Admin>, decidedVia "teams",
 #       the audit line with via and the conversation, the transcript event "(from Teams)", the invoke's "Approved at"
-#       card, the card's activity edited with no summary; a Reject in the channel likewise; GET /admin/approvals/<id>
+#       card, the card's own activity edited with no summary (the reply's text never); a Reject in the channel
+#       likewise; GET /admin/approvals/<id>
 #   C8  the same activity again (the redelivered line), a used card ("Already approved at"), an unknown card id, data
 #       that isn't a card id or a choice (a plain 200): nothing changed
 #   C9b a card whose approval the Console decided first: "Already approved at", nothing changed
 #   C10 the Action.Submit fallback: the answer as a reply line, and the edit
 #   C13 a turn that raised three approvals: one card, the reply ends with teamsCardMoreText(2)
+#   C14 a used card (usedAt set, as a test fixture) with its approval pending: "Already used at", nothing changed
+#   C16 a calendar change's card in the owner channel: "create a event via calendar", never the data
+#   C17 in the 1:1 chat the summary is shown with markdown and "://" neutralized
 #   CP  parity: the same approve through the Console's route and through a card, on two copies of one runtime: the
 #       approvals file, the allow list, the new audit lines and the new transcript events are the same, but for the
 #       times, decidedVia, the audit's via and conversation, and "(from Teams)"
-#   C3s a holder no longer on allowedSenders: TEAMS_CARD_NOT_YOURS_TEXT, nothing changed
+#   C3s a holder no longer on allowedSenders: TEAMS_CARD_NOT_YOURS_TEXT, nothing changed, audited; by Action.Submit no
+#       reply line (an allowed sender's is the control)
 #   C2h replies held for approval (sendPolicy approval_required): no card made or sent, the reply held as before
+#   C18 Users' agents off: no card and no link line on an owner turn; a press reads no link
 #   C9  an expired card (MINDSTONE_TEAMS_CARD_TTL_MS): TEAMS_CARD_EXPIRED_TEXT, still pending
 #   C11 a decision past the budget (MINDSTONE_TEAMS_CARD_BUDGET_MS, the admin write lock held by a provider-key
-#       removal waiting on Pi's auth.json lock): TEAMS_CARD_STILL_DECIDING_TEXT, then decided once the lock frees
+#       removal waiting on Pi's auth.json lock): TEAMS_CARD_STILL_DECIDING_TEXT as a message, then decided once the
+#       lock frees
 #   C12 no card id in any log, audit line, transcript or reply text, anywhere under the runtime but cards.json and the
-#       delivery queue; the model's reason never on a card or an edit
+#       delivery queue; the model's reason never on a card or an edit; every edit is of a card's own activity
 # Binds gateway port base+172 and stub port base+173; the model stub takes a free port.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -93,7 +104,8 @@ export TC_IDENTITY_KEYS
 
 export STUB_OPENAI_RECORD="${LOG_DIR}/model-stub.jsonl"
 : >"${STUB_OPENAI_RECORD}"
-node scripts/stub-openai-tool-turns.mjs >"${UNIT_DIR}/model-stub.json" 2>"${LOG_DIR}/model-stub.log" &
+# Q-NET-SLOW (C2p) answers after 3 s.
+STUB_OPENAI_SLOW_MS=3000 node scripts/stub-openai-tool-turns.mjs >"${UNIT_DIR}/model-stub.json" 2>"${LOG_DIR}/model-stub.log" &
 model_pid=$!
 for _ in $(seq 1 50); do [[ -s "${UNIT_DIR}/model-stub.json" ]] && break; sleep 0.1; done
 MODEL_STUB_PORT="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).port)' "${UNIT_DIR}/model-stub.json")" || fail setup "the model stub did not start"
@@ -103,9 +115,10 @@ import { upsertIsolatedProvider } from "./packages/mindstone-core/dist/index.js"
 const r = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "stub", { name: "Tool turns stub", baseUrl: "http://127.0.0.1:" + process.env.MODEL_STUB_PORT + "/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] }, { replace: true });
 if (!r.wrote) { console.error("could not register the stub provider: " + r.error); process.exit(1); }' || fail setup "the stub provider was not registered"
 
-# $1: the send policy ("" or approval_required); $2: "restricted" leaves the Admin (A) off allowedSenders.
+# $1: the send policy ("" or approval_required); $2: "restricted" leaves the Admin (A) off allowedSenders; $3: "off"
+# turns Users' agents off.
 write_config() {
-  TC_SEND_POLICY="${1:-}" TC_ALLOW="${2:-all}" python3 - <<'PY'
+  TC_SEND_POLICY="${1:-}" TC_ALLOW="${2:-all}" TC_MULTI_USER="${3:-on}" python3 - <<'PY'
 import json, os
 p = os.environ["CONFIG"]
 root = os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]
@@ -117,15 +130,16 @@ c["agents"] = {**c.get("agents", {}), "default": {**c.get("agents", {}).get("def
 c["onboarding"] = {**c.get("onboarding", {}), "identity": {"mode": "defer"}}
 c["memory"] = {**c.get("memory", {}), "vectorStore": "sqlite-vec", "autoRecall": False}
 c["memory"].pop("embeddingProvider", None)
-c["multiUser"] = {"enabled": True}
+c["multiUser"] = {"enabled": os.environ["TC_MULTI_USER"] == "on"}
 c.setdefault("gateway", {})["auth"] = {"mode": "token", "tokenEnv": "TC_GATEWAY_TOKEN"}
 c["gateway"]["consoleIdentity"] = {"publicKeys": [json.loads(os.environ["TC_IDENTITY_KEYS"])["publicKey"]]}
 c["gateway"]["admin"] = {"tokenEnv": "TC_ADMIN_TOKEN"}
 c["session"] = {"mode": "per_surface"}
 c["sandbox"] = {**c.get("sandbox", {}), "enabled": True}
 c["workspace"] = {"root": root + "/work"}
-A, B, O, L = "0a0a0a0a-0000-4000-8000-00000000000a", "0b0b0b0b-0000-4000-8000-00000000000b", "0c0c0c0c-0000-4000-8000-00000000000c", "0d0d0d0d-0000-4000-8000-00000000000d"
-allowed = [B, O, L] if os.environ["TC_ALLOW"] == "restricted" else [A, B, O, L]
+A, B, O, L, E = "0a0a0a0a-0000-4000-8000-00000000000a", "0b0b0b0b-0000-4000-8000-00000000000b", "0c0c0c0c-0000-4000-8000-00000000000c", "0d0d0d0d-0000-4000-8000-00000000000d", "0e0e0e0e-0000-4000-8000-00000000000e"
+# E: a linked Admin who is allowed but not an owner (C2g).
+allowed = [B, O, L, E] if os.environ["TC_ALLOW"] == "restricted" else [A, B, O, L, E]
 c["channels"] = {"teams": {
   "enabled": True, "appIdEnv": "TEAMS_SMOKE_APP_ID", "tokenEnv": "TEAMS_SMOKE_APP_PASSWORD", "tenantIdEnv": "TEAMS_SMOKE_TENANT_ID",
   "tokenUrl": stub + "/tenant/oauth2/v2.0/token", "openIdMetadataUrl": stub + "/v1/.well-known/openidconfiguration",
@@ -185,10 +199,22 @@ stop_gateway
 phase cp-compare
 rm -rf "${UNIT_DIR}/cp-snapshot" "${UNIT_DIR}/cp-console-runtime"
 
-# C3s and C2h: the Admin off allowedSenders, and replies held for approval.
-write_config approval_required restricted
+# C3s: the Admin off allowedSenders.
+write_config "" restricted
 start_gateway restricted
 phase restricted
+stop_gateway
+
+# C2h: replies held for approval.
+write_config approval_required
+start_gateway held
+phase held
+stop_gateway
+
+# C18: Users' agents off: no Teams link is read, so no card and no link line.
+write_config "" all off
+start_gateway single
+phase single
 stop_gateway
 
 # C9 and C11: a short card life and a short decide budget (honored only with MINDSTONE_TEAMS_ALLOW_STUB=1).

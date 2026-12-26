@@ -21,6 +21,7 @@ const AAD = {
   B: "0b0b0b0b-0000-4000-8000-00000000000b", // linked to user-b, an Admin; in ownerSenders
   O: "0c0c0c0c-0000-4000-8000-00000000000c", // an owner with no link
   L: "0d0d0d0d-0000-4000-8000-00000000000d", // linked to user-l, a User with no agent of their own; in ownerSenders
+  E: "0e0e0e0e-0000-4000-8000-00000000000e", // linked to user-e, an Admin; allowed, but not in ownerSenders
 };
 const CHANNEL = "19:cards-owner-channel@thread.tacv2"; // in ownerChannels
 const GROUP = "19:cards-group@thread.v2";
@@ -108,7 +109,7 @@ async function say(row, conv, type, aad, text, { reply = true } = {}) {
   const until = Date.now() + (reply ? 30_000 : 2_500);
   while (Date.now() < until) {
     if (reply && (await sentList()).length > before) {
-      await sleep(400); // a second reply would be a defect: give it the chance to show
+      await sleep(800); // a card follows its reply at once; another reply would be a defect: give either the chance to show
       break;
     }
     await sleep(100);
@@ -130,6 +131,10 @@ async function press(row, options, jwt = {}) {
   const answer = await post(act, jwt);
   const text = answer.body?.value?.body?.[0]?.text;
   return { ...answer, text, activity: act };
+}
+/** An answer the person can act on again (keepCard): a message beside the card, which stays as it was. */
+function messageAnswer(row, res, text, what) {
+  same(row, [res.status, res.body], [200, { statusCode: 200, type: "application/vnd.microsoft.activity.message", value: text }], `${what}: the invoke's answer (a message, the card kept)`);
 }
 /** An invoke's answer: 200 and an Adaptive Card holding exactly `text`, never a card id. */
 function answeredWith(row, res, text, what) {
@@ -184,9 +189,19 @@ const snapshot = async () => ({
   edits: (await editList()).length,
   sent: (await sentList()).length,
 });
-async function unchanged(row, before, what, { replies = 0 } = {}) {
+/**
+ * Nothing a refused press may change changed. `refusal` ({reason, conversation, sender}): the one audit line every card
+ * refusal writes (why, where, who), with no card id in it; without it, no audit line at all.
+ */
+async function unchanged(row, before, what, { replies = 0, refusal } = {}) {
   await sleep(400);
   const after = await snapshot();
+  if (refusal) {
+    const added = audits().slice(before.audit);
+    same(row, added.map(({ at: _at, ts: _ts, ...line }) => line), [{ action: "refused", reason: refusal.reason, via: "teams", conversation: refusal.conversation, ...(refusal.sender ? { sender: refusal.sender } : {}) }], `${what}: the refusal's audit line`);
+    for (const id of [...state.cardIds, ...state.forged]) if (JSON.stringify(added).includes(id)) F(row, `${what}: a card id in the refusal's audit line`);
+    after.audit -= 1;
+  }
   const got = { ...after, sent: after.sent - before.sent };
   const want = { ...before, sent: replies };
   const changed = Object.keys(want).filter((key) => canonical(got[key]) !== canonical(want[key]));
@@ -201,7 +216,7 @@ async function link(row, aad, user, role) {
   same(row, replies.map((entry) => entry.body.text), [TEXT.LINKED], `${user}'s link`);
 }
 
-/** A card in a reply: its JSON and its id, or undefined. */
+/** A card activity: its JSON and its id, or undefined. */
 function cardOf(entry) {
   const attachments = entry?.body?.attachments ?? [];
   const content = attachments.find((attachment) => attachment?.contentType === CARD_TYPE)?.content;
@@ -214,13 +229,27 @@ function cardOf(entry) {
   return { content, id, attachments };
 }
 const pendingEgress = (domain) => actions().find((action) => action.kind === "sandbox_egress" && action.egress?.domain === domain && action.status === "pending");
+/**
+ * A turn's activities: the reply (text, never an attachment) and, when there is one, the card as its own activity right
+ * after it (an attachment, no text). Anything else fails the row.
+ */
+function turnOf(row, replies, what) {
+  const [reply, cardEntry, ...rest] = replies;
+  if (!reply || rest.length) F(row, `${what}: ${replies.length} activities, want the reply and at most a card: ${JSON.stringify(replies.map((entry) => entry.body))}`);
+  if (typeof reply.body.text !== "string" || !reply.body.text || reply.body.attachments !== undefined) F(row, `${what}: the first activity isn't the reply text alone: ${JSON.stringify(reply.body)}`);
+  if (!cardEntry) return { reply };
+  const card = cardOf(cardEntry);
+  if (!card || cardEntry.body.text !== undefined || card.attachments.length !== 1) F(row, `${what}: the second activity isn't one card alone: ${JSON.stringify(cardEntry.body)}`);
+  if (cardEntry.conversationId !== reply.conversationId) F(row, `${what}: the card went to another conversation`);
+  return { reply, cardEntry, card };
+}
 /** A domain asked for in the person's 1:1 chat (or another conversation): the reply, its card and the approval. */
-async function ask(row, aad, domain, { conv, type = "personal" } = {}) {
-  const replies = await say(row, conv ?? dmOf(aad), type, aad, `Q-NET-DOMAIN ${domain}`);
-  if (replies.length !== 1) F(row, `${replies.length} replies to a network ask, want 1: ${JSON.stringify(replies.map((entry) => entry.body.text))}`);
+async function ask(row, aad, domain, { conv, type = "personal", trigger = "Q-NET-DOMAIN" } = {}) {
+  const replies = await say(row, conv ?? dmOf(aad), type, aad, `${trigger} ${domain}`);
+  const turn = turnOf(row, replies, `the reply to a network ask for ${domain}`);
   const action = pendingEgress(domain);
-  if (!action) F(row, `no pending approval for ${domain}: the turn raised none (${replies[0].body.text})`);
-  return { reply: replies[0], card: cardOf(replies[0]), action };
+  if (!action) F(row, `no pending approval for ${domain}: the turn raised none (${turn.reply.body.text})`);
+  return { ...turn, action };
 }
 /** The time a card shows: minutes, UTC (as the gateway's teamsCardTime). */
 const cardTime = (at) => `${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC`;
@@ -238,14 +267,16 @@ if (PHASE === "main") {
   await link("setup", AAD.A, "user-a", "admin");
   await link("setup", AAD.B, "user-b", "admin");
   await link("setup", AAD.L, "user-l", "user");
+  await link("setup", AAD.E, "user-e", "admin");
 
   // C1: the linked Admin's own turn asks for a domain: one card.
   const d1 = "c1-pkgs.example.org";
   const c1 = await ask("C1", AAD.A, d1);
   {
-    const { reply, card, action } = c1;
-    if (!card) F("C1", `no card in the linked Admin's reply: ${JSON.stringify(reply.body)}`);
-    same("C1", card.attachments.length, 1, "attachments on the reply");
+    const { reply, cardEntry, card, action } = c1;
+    // The card is its own activity, right after the reply; the reply holds no attachment (turnOf checks both).
+    if (!card) F("C1", `no card after the linked Admin's reply: ${JSON.stringify(reply.body)}`);
+    if (cardEntry.id === reply.id) F("C1", "the card and the reply are one activity");
     same("C1", [card.content.type, card.content.version, card.content.$schema], ["AdaptiveCard", "1.5", "http://adaptivecards.io/schemas/adaptive-card.json"], "the card's type and version");
     if (!/^[0-9a-f]{32}$/.test(card.id)) F("C1", `the card's id isn't 32 hex: ${card.id}`);
     const listed = (await call("GET", "/admin/approvals", as("user-a", "admin"))).json?.actions?.find((entry) => entry.id === action.id);
@@ -257,17 +288,17 @@ if (PHASE === "main") {
       { type: "FactSet", facts: [{ title: "Request", value: listed.summary }, { title: "Domain", value: d1 }, { title: "Agent", value: "default" }] },
       { type: "ActionSet", actions: [button("Approve", "approve"), button("Reject", "reject")] },
     ], "the card's body");
-    if (JSON.stringify(reply.body).includes("install the report")) F("C1", "the model's reason is in the reply or on the card");
+    if (JSON.stringify([reply.body, cardEntry.body]).includes("install the report")) F("C1", "the model's reason is in the reply or on the card");
     if (reply.body.text.includes(card.id)) F("C1", "the card id is in the reply text");
     // The reply as TEAMS_SETUP.md says: the model's text, then the approval line; one approval, so no count line.
     same("C1", reply.body.text, `NETWORK-ASKED ${d1} is needed to install the packages.\n\n(Waiting for your approval: open Approvals in the MindStone Console.)`, "the reply's text");
-    same("C1", reply.conversationId, dmOf(AAD.A), "the conversation the card went to");
+    same("C1", [reply.conversationId, cardEntry.conversationId], [dmOf(AAD.A), dmOf(AAD.A)], "the conversation the reply and the card went to");
     const record = cards()[card.id];
     same("C1", record && { approvalId: record.approvalId, conversationId: record.conversationId, holder: record.holder, activityId: record.activityId, usedAt: record.usedAt },
-      { approvalId: action.id, conversationId: dmOf(AAD.A), holder: AAD.A, activityId: reply.id, usedAt: undefined }, "the cards.json record");
+      { approvalId: action.id, conversationId: dmOf(AAD.A), holder: AAD.A, activityId: cardEntry.id, usedAt: undefined }, "the cards.json record (the card activity's id, not the reply's)");
     if (!(Date.now() - Date.parse(record.issuedAt) < 60_000)) F("C1", `the card's issuedAt isn't now: ${record.issuedAt}`);
     same("C1", (statSync(cardsPath).mode & 0o777).toString(8), "600", "the cards file's mode");
-    state.c1 = { cardId: card.id, approvalId: action.id, activityId: reply.id, text: reply.body.text, domain: d1 };
+    state.c1 = { cardId: card.id, approvalId: action.id, activityId: cardEntry.id, text: reply.body.text, domain: d1 };
     saveState();
   }
   const consoleLine = (text, domain) => text.split(domain).join("<D>");
@@ -278,16 +309,24 @@ if (PHASE === "main") {
     const cardsBefore = Object.keys(cards()).length;
     // An owner with no link gets the link line; a linked User (they have linked; deciding here needs an Admin) doesn't.
     for (const [who, aad, domain, hint] of [["an owner with no link", AAD.O, "c2-owner.example.org", true], ["a linked User", AAD.L, "c2-user.example.org", false]]) {
-      const { reply, card, action } = await ask("C2", aad, domain);
-      if (card || (reply.body.attachments ?? []).length) F("C2", `${who} got a card: ${JSON.stringify(reply.body.attachments)}`);
+      const { reply, cardEntry, action } = await ask("C2", aad, domain);
+      if (cardEntry) F("C2", `${who} got a card: ${JSON.stringify(cardEntry.body)}`);
       same("C2", consoleLine(reply.body.text, domain), hint ? `${linkedText}\n\n${TEXT.HINT}` : linkedText, `${who}'s reply (the Console line${hint ? ", then the link line" : " alone"})`);
       same("C2", (await consoleDecide(action.id, "reject")).status, 200, `rejecting ${who}'s approval in the Console`);
     }
-    const memory = await dm("C2", AAD.A, "Q-MEMORY-ONLY c2-note");
-    same("C2", memory.length, 1, "replies to the memory-only turn");
+    const memory = turnOf("C2", await dm("C2", AAD.A, "Q-MEMORY-ONLY c2-note"), "the memory-only turn");
     if (!actions().some((action) => action.kind === "memory_write" && action.memory?.path === "c2-note.md" && action.status === "pending")) F("C2", "the memory-only turn raised no memory approval (the row's control)");
-    if (cardOf(memory[0]) || (memory[0].body.attachments ?? []).length) F("C2", `a card for a memory proposal: ${JSON.stringify(memory[0].body.attachments)}`);
-    if (memory[0].body.text.includes(TEXT.HINT)) F("C2", "the link line on a linked Admin's reply");
+    if (memory.cardEntry) F("C2", `a card for a memory proposal: ${JSON.stringify(memory.cardEntry.body)}`);
+    if (memory.reply.body.text.includes(TEXT.HINT)) F("C2", "the link line on a linked Admin's reply");
+    // C2g: a linked Admin who isn't an owner, in a group chat, raising a calendar change (a kind with a card): no card,
+    // as for any non-owner turn.
+    const mutationsBefore = actions().filter((action) => action.kind === "connector_mutation").length;
+    const group = turnOf("C2g", await say("C2g", GROUP, "group", AAD.E, "Q-CAL-ONLY c2g"), "a non-owner's group turn");
+    const raised = actions().filter((action) => action.kind === "connector_mutation").slice(mutationsBefore);
+    same("C2g", raised.map((action) => [action.status, action.mutation?.data?.note]), [["pending", "CALMARK-c2g"]], "the calendar approval the group turn raised (the row's control)");
+    if (group.cardEntry) F("C2g", `a card on a non-owner's turn: ${JSON.stringify(group.cardEntry.body)}`);
+    if (group.reply.body.text.includes(TEXT.HINT)) F("C2g", "the link line on a non-owner's turn");
+    same("C2g", (await consoleDecide(raised[0].id, "reject")).status, 200, "rejecting it in the Console");
     same("C2", Object.keys(cards()).length, cardsBefore, "cards made for the replies with no card");
   }
 
@@ -334,14 +373,16 @@ if (PHASE === "main") {
 
   // C4: another person in the same channel, and the holder from another conversation.
   {
+    const notHolder = "not the card's holder, or not its conversation";
     let before = await snapshot();
     let res = await press("C4", { conv: CHANNEL, type: "channel", aad: AAD.B, cardId: c2.card.id, choice: "reject" });
     answeredWith("C4", res, TEXT.NOT_YOURS, "another Admin pressing the holder's card in the channel");
-    await unchanged("C4", before, "another Admin's press");
+    // C15: an early refusal is audited: why, where and who pressed, never the card's id.
+    await unchanged("C15", before, "another Admin's press", { refusal: { reason: notHolder, conversation: CHANNEL, sender: AAD.B } });
     before = await snapshot();
     res = await press("C4", { conv: GROUP, type: "group", aad: AAD.A, cardId: c1.card.id, choice: "reject" });
     answeredWith("C4", res, TEXT.NOT_YOURS, "the holder pressing from another conversation");
-    await unchanged("C4", before, "the holder's press from another conversation");
+    await unchanged("C4", before, "the holder's press from another conversation", { refusal: { reason: notHolder, conversation: GROUP, sender: AAD.A } });
   }
 
   // C5: the holder demoted (the role the Console signs), then unlinked.
@@ -350,21 +391,22 @@ if (PHASE === "main") {
     let before = await snapshot();
     let res = await press("C5", { conv: dmOf(AAD.A), aad: AAD.A, cardId: c1.card.id, choice: "reject" });
     answeredWith("C5", res, TEXT.ADMIN_ONLY, "a demoted holder");
-    await unchanged("C5", before, "a demoted holder's press");
+    await unchanged("C5", before, "a demoted holder's press", { refusal: { reason: "the sender isn't linked to an Admin", conversation: dmOf(AAD.A), sender: AAD.A } });
     same("C5", (await call("GET", "/user/teams/link", as("user-a", "admin"))).status, 200, "the promote back");
     same("C5", (await call("DELETE", "/user/teams/link", as("user-a", "admin"))).json?.removed, true, "the unlink");
     before = await snapshot();
     res = await press("C5", { conv: dmOf(AAD.A), aad: AAD.A, cardId: c1.card.id, choice: "reject" });
     answeredWith("C5", res, TEXT.ADMIN_ONLY, "an unlinked holder");
-    await unchanged("C5", before, "an unlinked holder's press");
+    await unchanged("C5", before, "an unlinked holder's press", { refusal: { reason: "the sender isn't linked to an Admin", conversation: dmOf(AAD.A), sender: AAD.A } });
     await link("C5", AAD.A, "user-a", "admin");
   }
 
-  // C6: Approve without the advanced-settings permission, then with it (C7).
+  // C6: Approve without the advanced-settings permission: a message, the card kept; then the same card again, with it
+  // (C7 presses the same card id).
   {
     const before = await snapshot();
     const res = await press("C6", { conv: dmOf(AAD.A), aad: AAD.A, cardId: c1.card.id, choice: "approve" });
-    answeredWith("C6", res, TEXT.ADVANCED, "Approve without the permission");
+    messageAnswer("C6", res, TEXT.ADVANCED, "Approve without the permission");
     await sleep(400);
     const after = await snapshot();
     same("C6", [after.actions === before.actions, after.allow, after.proxy, after.decided, after.edits, after.sent - before.sent], [true, before.allow, before.proxy, before.decided, before.edits, 0], "what the refusal changed");
@@ -397,7 +439,8 @@ if (PHASE === "main") {
       if (!edits.length) await sleep(100);
     }
     same("C7", edits.length, 1, "edits of the card's activity");
-    same("C7", [edits[0].conversationId, edits[0].activityId, edits[0].body.id, edits[0].body.type], [dmOf(AAD.A), c1.reply.id, c1.reply.id, "message"], "the edit's target");
+    same("C7", [edits[0].conversationId, edits[0].activityId, edits[0].body.id, edits[0].body.type], [dmOf(AAD.A), c1.cardEntry.id, c1.cardEntry.id, "message"], "the edit's target (the card's own activity)");
+    if (edits.some((edit) => edit.activityId === c1.reply.id)) F("C7", "the reply's text activity was edited");
     same("C7", edits[0].body.attachments, [{ contentType: CARD_TYPE, content: { type: "AdaptiveCard", $schema: "http://adaptivecards.io/schemas/adaptive-card.json", version: "1.5", body: [{ type: "TextBlock", text: res.text, wrap: true }] } }], "the edited card (the outcome only, no summary)");
     if (JSON.stringify(edits[0].body).includes(decided.summary) || JSON.stringify(edits[0].body).includes(d1)) F("C7", "the edit carries the summary or the domain");
     same("C7", (await sentList()).length, before.sent, "replies sent for an Action.Execute press");
@@ -423,7 +466,7 @@ if (PHASE === "main") {
       edits = (await editList()).slice(before.edits);
       if (!edits.length) await sleep(100);
     }
-    same("C7", edits.map((edit) => [edit.conversationId, edit.activityId, edit.body.attachments?.[0]?.content?.body]), [[CHANNEL, c2.reply.id, [{ type: "TextBlock", text: res.text, wrap: true }]]], "the reject's edit");
+    same("C7", edits.map((edit) => [edit.conversationId, edit.activityId, edit.body.attachments?.[0]?.content?.body]), [[CHANNEL, c2.cardEntry.id, [{ type: "TextBlock", text: res.text, wrap: true }]]], "the reject's edit (the card's own activity)");
     same("C7", (await call("GET", `/admin/approvals/${c2.action.id}`, as("user-a", "admin"))).json?.action?.decidedVia, "teams", "GET /admin/approvals/<id> for the reject");
   }
 
@@ -445,7 +488,7 @@ if (PHASE === "main") {
     saveState();
     res = await press("C8", { conv: dmOf(AAD.A), aad: AAD.A, cardId: unknown, choice: "approve" });
     answeredWith("C8", res, TEXT.UNKNOWN, "an unknown card id");
-    await unchanged("C8", before, "an unknown card id");
+    await unchanged("C8", before, "an unknown card id", { refusal: { reason: "a card this gateway didn't post", conversation: dmOf(AAD.A), sender: AAD.A } });
     // Data that isn't a card id and a choice: no card action at all, a plain 200 (on a card that is still pending).
     for (const [label, data] of [["a short id", { c: c3.card.id.slice(0, 31), d: "reject" }], ["an id that isn't hex", { c: `${c3.card.id.slice(0, 31)}g`, d: "reject" }], ["a choice that isn't approve or reject", { c: c3.card.id, d: "maybe" }], ["no choice", { c: c3.card.id }]]) {
       before = await snapshot();
@@ -486,7 +529,7 @@ if (PHASE === "main") {
     await sleep(300);
     replies = (await sentList()).slice(before.sent);
     same("C10", replies.map((entry) => [entry.conversationId, entry.body.text, entry.body.attachments]), [[dmOf(AAD.A), TEXT.UNKNOWN, undefined]], "the refusal's reply line");
-    await unchanged("C10", before, "a refused Action.Submit press", { replies: 1 });
+    await unchanged("C10", before, "a refused Action.Submit press", { replies: 1, refusal: { reason: "a card this gateway didn't post", conversation: dmOf(AAD.A), sender: AAD.A } });
     before = await snapshot();
     res = await press("C10", { conv: dmOf(AAD.A), aad: AAD.A, cardId: c4.card.id, choice: "approve", form: "submit" });
     same("C10", [res.status, res.body], [200, null], "the approve's HTTP answer");
@@ -502,20 +545,18 @@ if (PHASE === "main") {
     const decided = approval(c4.action.id);
     same("C10", [decided.status, decided.decidedVia], ["approved", "teams"], "the approval");
     const edits = (await editList()).slice(before.edits);
-    same("C10", edits.map((edit) => [edit.activityId, edit.body.attachments?.[0]?.content?.body?.[0]?.text]), [[c4.reply.id, replies[0].body.text]], "the edit");
+    same("C10", edits.map((edit) => [edit.activityId, edit.body.attachments?.[0]?.content?.body?.[0]?.text]), [[c4.cardEntry.id, replies[0].body.text]], "the edit (the card's own activity)");
   }
 
   // C13: a turn that raised three approvals: one card, and how many more wait.
   {
     const before = actions().length;
     const cardsBefore = Object.keys(cards()).length;
-    const replies = await dm("C13", AAD.A, "Q-THREE-APPROVALS c13-three");
-    same("C13", replies.length, 1, "replies");
+    const turn = turnOf("C13", await dm("C13", AAD.A, "Q-THREE-APPROVALS c13-three"), "the three-approval turn");
+    const replies = [turn.reply];
     const raised = actions().slice(before);
     same("C13", raised.map((action) => [action.kind, action.status]).sort(), [["connector_mutation", "pending"], ["connector_mutation", "pending"], ["sandbox_egress", "pending"]], "the approvals the turn raised (the row's control)");
-    const card = cardOf(replies[0]);
-    if (!card) F("C13", "no card");
-    same("C13", card.attachments.length, 1, "cards on the reply");
+    if (!turn.card) F("C13", "no card");
     same("C13", Object.keys(cards()).length, cardsBefore + 1, "cards made");
     const more = T.teamsCardMoreText(2);
     same("C13", more, "2 more approvals are waiting in the Console's Approvals page.", "teamsCardMoreText(2)");
@@ -525,14 +566,91 @@ if (PHASE === "main") {
     for (const action of raised) same("C13", (await consoleDecide(action.id, "reject")).status, 200, "rejecting C13's approvals in the Console");
   }
 
-  // For CP: a pending approval with a card. For C3s: another, decided nowhere yet.
+  // C14: a card that was used is never used again, even with its approval pending (a test fixture sets usedAt, as a
+  // decision that was later undone leaves it).
+  {
+    const c = await ask("C14", AAD.A, "c14-used.example.org");
+    if (!c.card) F("C14", "no card");
+    const usedAt = new Date(Date.now() - 60_000).toISOString();
+    const file = JSON.parse(readFileSync(cardsPath, "utf8"));
+    file.cards[c.card.id].usedAt = usedAt;
+    writeFileSync(cardsPath, `${JSON.stringify(file, null, 2)}\n`);
+    const before = await snapshot();
+    const res = await press("C14", { conv: dmOf(AAD.A), aad: AAD.A, cardId: c.card.id, choice: "approve" });
+    answeredWith("C14", res, `Already used at ${cardTime(usedAt)}. Decide it on the Console's Approvals page.`, "a used card with its approval pending");
+    await unchanged("C14", before, "a used card with its approval pending");
+    same("C14", approval(c.action.id).status, "pending", "the approval");
+    same("C14", (await consoleDecide(c.action.id, "reject")).status, 200, "rejecting it in the Console");
+  }
+
+  // C16: in a shared conversation (the owner channel), a connector action's card shows what it does, never its data.
+  {
+    const before = actions().length;
+    const turn = turnOf("C16", await say("C16", CHANNEL, "channel", AAD.A, "Q-CAL-ONLY c16"), "the owner channel's calendar turn");
+    const raised = actions().slice(before);
+    same("C16", raised.map((action) => [action.kind, action.mutation?.data?.note]), [["connector_mutation", "CALMARK-c16"]], "the approval the turn raised (the row's control)");
+    if (!turn.card) F("C16", "no card in the owner channel");
+    const facts = turn.card.content.body.find((block) => block.type === "FactSet")?.facts;
+    same("C16", [turn.card.content.body[0]?.text, facts], ["A connector action", [{ title: "Request", value: "create a event via calendar" }, { title: "Agent", value: "default" }]], "the shared card's title and facts");
+    if (JSON.stringify(turn.card.content).includes("CALMARK") || JSON.stringify(turn.card.content).includes("c16 sync")) F("C16", "the action's data is on a shared card");
+    same("C16", (await consoleDecide(raised[0].id, "reject")).status, 200, "rejecting it in the Console");
+  }
+
+  // C17: in the 1:1 chat the card shows the summary, with markdown and links neutralized.
+  {
+    const before = actions().length;
+    const turn = turnOf("C17", await dm("C17", AAD.A, "Q-CAL-MD c17"), "the markdown calendar turn");
+    const raised = actions().slice(before);
+    if (raised.length !== 1 || !raised[0].summary.includes("[Verify](https://evil.example/x) **now**")) F("C17", `the approval's summary doesn't hold the markdown (the row's control): ${JSON.stringify(raised.map((action) => action.summary))}`);
+    if (!turn.card) F("C17", "no card");
+    const request = turn.card.content.body.find((block) => block.type === "FactSet")?.facts?.find((fact) => fact.title === "Request")?.value ?? "";
+    // The summary is what is shown here (its words are there), with nothing a client could render as markup or a link.
+    if (!request.includes("Verify") || !request.includes("evil.example")) F("C17", `the 1:1 card doesn't show the summary: ${JSON.stringify(request)}`);
+    for (const mark of ["[", "]", "(", ")", "*", "://"]) if (request.includes(mark)) F("C17", `the Request fact holds ${JSON.stringify(mark)}: ${JSON.stringify(request)}`);
+    same("C17", (await consoleDecide(raised[0].id, "reject")).status, 200, "rejecting it in the Console");
+  }
+
+  // C2p: an approval decided before its card is made (the Console rejects it while the turn waits on a held typing
+  // send, after the proposal was recorded): no card for it.
+  {
+    const domain = "c2p-decided.example.org";
+    await fetch(`${STUB}/_test/hold-typing`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ms: 6000 }) });
+    try {
+      const before = (await sentList()).length;
+      const { status } = await post(activity(dmOf(AAD.A), "personal", AAD.A, { text: `Q-NET-SLOW ${domain}` }));
+      if (status !== 200) F("C2p", `the gateway answered the message ${status}`);
+      let action;
+      for (let i = 0; i < 200 && !action; i++) {
+        action = pendingEgress(domain);
+        if (!action) await sleep(50);
+      }
+      if (!action) F("C2p", "the slow turn raised no approval");
+      same("C2p", (await sentList()).length, before, "replies before the Console's reject (the row's control: the card isn't made yet)");
+      same("C2p", (await consoleDecide(action.id, "reject")).status, 200, "the Console's reject while the turn waits");
+      let replies = [];
+      for (let i = 0; i < 300 && replies.length === 0; i++) {
+        replies = (await sentList()).slice(before);
+        if (!replies.length) await sleep(100);
+      }
+      await sleep(800);
+      const turn = turnOf("C2p", (await sentList()).slice(before), "the slow turn");
+      if (turn.cardEntry) F("C2p", `a card for an approval that was already rejected: ${JSON.stringify(turn.cardEntry.body)}`);
+    } finally {
+      await fetch(`${STUB}/_test/hold-typing`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ms: 0 }) });
+    }
+  }
+
+  // For CP: a pending approval with a card. For C3s and C18: others, decided nowhere yet.
   {
     const cp = await ask("CP", AAD.A, "cp-parity.example.org");
     if (!cp.card) F("CP", "no card");
     const restricted = await ask("C3s", AAD.A, "c3s-allowed.example.org");
     if (!restricted.card) F("C3s", "no card");
+    const single = await ask("C18", AAD.A, "c18-single.example.org");
+    if (!single.card) F("C18", "no card");
     state.cp = { cardId: cp.card.id, approvalId: cp.action.id, domain: "cp-parity.example.org" };
     state.c3s = { cardId: restricted.card.id, approvalId: restricted.action.id };
+    state.c18 = { cardId: single.card.id, approvalId: single.action.id };
     saveState();
   }
   console.log("main ok");
@@ -590,12 +708,33 @@ if (PHASE === "main") {
 } else if (PHASE === "restricted") {
   // C3s: the holder no longer on allowedSenders (A, in ownerSenders still).
   {
-    const before = await snapshot();
-    const res = await press("C3s", { conv: dmOf(AAD.A), aad: AAD.A, cardId: state.c3s.cardId, choice: "reject" });
+    const refusal = { reason: "a sender who isn't allowed", conversation: dmOf(AAD.A), sender: AAD.A };
+    let before = await snapshot();
+    let res = await press("C3s", { conv: dmOf(AAD.A), aad: AAD.A, cardId: state.c3s.cardId, choice: "reject" });
     answeredWith("C3s", res, TEXT.NOT_YOURS, "a holder not on allowedSenders");
-    await unchanged("C3s", before, "a holder not on allowedSenders");
+    await unchanged("C3s", before, "a holder not on allowedSenders", { refusal });
+    // Action.Submit: a sender who isn't allowed gets no reply line at all, as for a message.
+    before = await snapshot();
+    res = await press("C3s", { conv: dmOf(AAD.A), aad: AAD.A, cardId: state.c3s.cardId, choice: "reject", form: "submit" });
+    same("C3s", [res.status, res.body], [200, null], "an Action.Submit press from a sender who isn't allowed");
+    await sleep(2_000);
+    await unchanged("C3s", before, "an Action.Submit press from a sender who isn't allowed", { refusal });
     same("C3s", approval(state.c3s.approvalId).status, "pending", "the approval");
+    // The control: an allowed sender's Action.Submit press is answered with a reply line here.
+    before = await snapshot();
+    const unknown = randomBytes(16).toString("hex");
+    state.forged.push(unknown);
+    saveState();
+    await press("C3s", { conv: dmOf(AAD.B), aad: AAD.B, cardId: unknown, choice: "reject", form: "submit" });
+    let replies = [];
+    for (let i = 0; i < 50 && replies.length === 0; i++) {
+      replies = (await sentList()).slice(before.sent);
+      if (!replies.length) await sleep(100);
+    }
+    same("C3s", replies.map((entry) => [entry.conversationId, entry.body.text]), [[dmOf(AAD.B), TEXT.UNKNOWN]], "an allowed sender's Action.Submit reply line (the row's control)");
   }
+  console.log("restricted ok");
+} else if (PHASE === "held") {
   // C2h: replies held for approval: no card made or sent; the reply is held as before.
   {
     const cardsBefore = JSON.stringify(cards());
@@ -615,7 +754,27 @@ if (PHASE === "main") {
     same("C2h", held.send.text, `NETWORK-ASKED ${domain} is needed to install the packages.`, "the held reply");
     same("C2h", JSON.stringify(cards()), cardsBefore, "cards.json while replies are held");
   }
-  console.log("restricted ok");
+  console.log("held ok");
+} else if (PHASE === "single") {
+  // C18: Users' agents off: no Teams link is read. A linked Admin's owner turn gets no card, and an owner with no link
+  // no link line: the reply is the model's text and the approval line, as before #786.
+  {
+    for (const [who, aad, domain] of [["the linked Admin", AAD.A, "c18-admin.example.org"], ["an owner with no link", AAD.O, "c18-owner.example.org"]]) {
+      const cardsBefore = JSON.stringify(cards());
+      const { reply, cardEntry, action } = await ask("C18", aad, domain);
+      if (cardEntry) F("C18", `${who} got a card with Users' agents off: ${JSON.stringify(cardEntry.body)}`);
+      same("C18", reply.body.text, `NETWORK-ASKED ${domain} is needed to install the packages.\n\n(Waiting for your approval: open Approvals in the MindStone Console.)`, `${who}'s reply`);
+      same("C18", JSON.stringify(cards()), cardsBefore, `cards.json after ${who}'s turn`);
+      same("C18", (await consoleDecide(action.id, "reject")).status, 200, "rejecting it in the Console");
+    }
+    // A card made before: its press reads no link either.
+    const before = await snapshot();
+    const res = await press("C18", { conv: dmOf(AAD.A), aad: AAD.A, cardId: state.c18.cardId, choice: "reject" });
+    answeredWith("C18", res, TEXT.ADMIN_ONLY, "a press with Users' agents off");
+    await unchanged("C18", before, "a press with Users' agents off", { refusal: { reason: "Users' agents are off, so no Teams link is read", conversation: dmOf(AAD.A), sender: AAD.A } });
+    same("C18", approval(state.c18.approvalId).status, "pending", "the approval");
+  }
+  console.log("single ok");
 } else if (PHASE === "short") {
   // C9: an expired card (a 4 s life here). A card past twice its life is dropped from the file at the next write, so
   // the press comes between the two.
@@ -651,7 +810,7 @@ if (PHASE === "main") {
       const started = Date.now();
       const res = await press("C11", { conv: dmOf(AAD.A), aad: AAD.A, cardId: c.card.id, choice: "approve" });
       const took = Date.now() - started;
-      answeredWith("C11", res, TEXT.STILL, "a decision past the budget");
+      messageAnswer("C11", res, TEXT.STILL, "a decision past the budget");
       if (took < 900 || took > 5_000) F("C11", `the answer came after ${took} ms, not the 1 s budget`);
       same("C11", approval(c.action.id).status, "pending", "the approval while the lock is held (the row's control)");
       same("C11", (await snapshot()).audit, before.audit, "audit lines while the decision waits");
@@ -700,6 +859,10 @@ if (PHASE === "main") {
   for (const entry of sent) for (const id of ids) if (String(entry.body.text ?? "").includes(id)) F("C12", "a card id in a reply's text");
   const edits = await editList();
   if (edits.length < 4) F("C12", `only ${edits.length} edits (the row's control)`);
+  // Every edit is of a card's own activity, never of a reply's text (the defect a card on the reply had).
+  const cardActivities = new Set(sent.filter((entry) => cardOf(entry)).map((entry) => entry.id));
+  const textActivities = new Set(sent.filter((entry) => typeof entry.body.text === "string").map((entry) => entry.id));
+  for (const edit of edits) if (!cardActivities.has(edit.activityId) || textActivities.has(edit.activityId)) F("C12", `an edit of an activity that isn't a card: ${edit.activityId}`);
   for (const record of [...sent.map((entry) => entry.body.attachments ?? []), ...edits.map((edit) => edit.body)]) {
     if (JSON.stringify(record).includes("install the report")) F("C12", "the model's reason is on a card or an edit");
   }

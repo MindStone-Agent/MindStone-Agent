@@ -29,7 +29,10 @@
 //   Q-NETWORK-WILD asks for a wildcard (never proposed); Q-NETWORK-NPM asks for registry.npmjs.org
 //   Approval cards (#786): "Q-NET-DOMAIN <domain>" asks for that domain (the reason "install the report's packages");
 //   "Q-MEMORY-ONLY <name>" proposes only a memory file <name>.md; "Q-THREE-APPROVALS <name>" raises three approvals in
-//   one reply: one network block (<name>.example.org) and two calendar blocks (core reads one network block per reply)
+//   one reply: one network block (<name>.example.org) and two calendar blocks (core reads one network block per reply);
+//   "Q-NET-SLOW <domain>" asks for the domain after STUB_OPENAI_SLOW_MS (default 5000); "Q-CAL-ONLY <name>" proposes
+//   one calendar event whose data holds the marker CALMARK-<name>; "Q-CAL-MD <name>" one whose title is markdown with
+//   a link ("[Verify](https://evil.example/x) **now**")
 //   Memory tools (#120): "M-CALL <tool> <json arguments>" calls that tool with those arguments, then answers
 //   "M-CALL-DONE" (a turn without the tool gets Pi's tool error back, and answers the same)
 //   Tool-use eval (#342): "M-MULTI <json list of {name, arguments}>" calls all of those tools in one
@@ -145,6 +148,12 @@ function plan(messages) {
   }
   const netDomain = /Q-NET-DOMAIN ([a-z0-9.-]+)/.exec(userText);
   if (netDomain) return { content: `NETWORK-ASKED ${netDomain[1]} is needed to install the packages.\n\`\`\`mindstone-network-proposal\n${JSON.stringify({ domain: netDomain[1], reason: "install the report's packages" })}\n\`\`\`` };
+  const netSlow = /Q-NET-SLOW ([a-z0-9.-]+)/.exec(userText);
+  if (netSlow) return { content: `NETWORK-ASKED ${netSlow[1]} is needed to install the packages.\n\`\`\`mindstone-network-proposal\n${JSON.stringify({ domain: netSlow[1], reason: "install the report's packages" })}\n\`\`\``, delayMs: Number(process.env.STUB_OPENAI_SLOW_MS ?? 5000) };
+  const calOnly = /Q-CAL-ONLY ([a-z0-9-]+)/.exec(userText);
+  if (calOnly) return { content: `CALENDAR-ASKED ${calOnly[1]}\n\`\`\`mindstone-calendar-proposal\n${JSON.stringify({ operation: "create", resource: "event", data: { title: `${calOnly[1]} sync`, note: `CALMARK-${calOnly[1]}` } })}\n\`\`\`` };
+  const calMarkdown = /Q-CAL-MD ([a-z0-9-]+)/.exec(userText);
+  if (calMarkdown) return { content: `CALENDAR-ASKED ${calMarkdown[1]}\n\`\`\`mindstone-calendar-proposal\n${JSON.stringify({ operation: "create", resource: "event", data: { title: "[Verify](https://evil.example/x) **now**" } })}\n\`\`\`` };
   const memoryOnly = /Q-MEMORY-ONLY ([a-z0-9-]+)/.exec(userText);
   if (memoryOnly) return { content: `MEMORY-ASKED ${memoryOnly[1]}\n\`\`\`mindstone-memory-proposal\n${JSON.stringify({ path: `${memoryOnly[1]}.md`, content: "a note to keep" })}\n\`\`\`` };
   const three = /Q-THREE-APPROVALS ([a-z0-9-]+)/.exec(userText);
