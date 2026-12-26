@@ -3,6 +3,7 @@ export * from "./paths/agent.js";
 export * from "./paths/agent-folder.js";
 export * from "./paths/user-agent-index.js";
 export * from "./multi-user/switch.js";
+export * from "./paths/install-id.js";
 export * from "./identity/index.js";
 export * from "./config/index.js";
 export * from "./transcript/index.js";
