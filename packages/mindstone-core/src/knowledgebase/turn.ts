@@ -1,6 +1,9 @@
+import { join } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
-import type { MindStoneTurnComponents } from "../persona/components.js";
+import { isRealDirectory, isSafeComponentId, personaPrivateKnowledgebasesDir, type MindStoneTurnComponents } from "../persona/components.js";
+import { loadMindStonePersona, personasDirFromConfig } from "../persona/load.js";
 import { agentPathsOf, isUserAgentStore, type AgentPaths } from "../paths/agent.js";
+import { installIdMatches } from "../paths/install-id.js";
 import type { MindStoneRuntimePaths } from "../paths/runtime.js";
 import { knowledgebasesDirFromConfig } from "./load.js";
 import { knowledgebaseRecallSettings } from "./recall.js";
@@ -18,12 +21,19 @@ import { SHARED_DOCUMENTS_KB, documentsKbRoot } from "./shared.js";
  *   persona's list and a workflow step's narrowing, then the persona's private knowledge bases when the turn has
  *   them. Exactly what these turns read before this function existed; the grants below don't apply to it.
  * - A User agent's store: only with the audience `agent_owner`, which is the only audience such a turn has; any other
- *   audience gets no knowledge base at all. Its own Documents knowledge base (`documentsKbRoot`, the folder the
- *   upload routes write), read with links refused and with only the documents in its own folder: folder and URL
- *   sources its kb.json may name are left out, and so is a source file that is a link or resolves outside its own
- *   `sources` folder. Then the install knowledge bases its grant names, never the install's
- *   Documents knowledge base. The turn's persona lists and private knowledge bases are never read for it: what a
- *   User agent may have beyond its own Documents comes only through its grants.
+ *   audience gets no knowledge base at all. In this order:
+ *   1. Its own Documents knowledge base (`documentsKbRoot`, the folder the upload routes write), read with links
+ *      refused and with only the documents in its own folder: folder and URL sources its kb.json may name are left
+ *      out, and so is a source file that is a link or resolves outside its own `sources` folder.
+ *   2. The install knowledge bases its grant names, never the install's Documents knowledge base.
+ *   3. The persona knowledge base grant (#766), intersected here with the persona answering the turn: only the grant's
+ *      entries for that persona, and of those only the ones whose persona and knowledge base both still have the
+ *      install id recorded when they were granted. Their private knowledge bases are read from the persona's own
+ *      folder, which this function works out from the personas folder and the persona's id, with the same rules as
+ *      its own Documents (links refused, only its own source files). A persona the install can't load grants nothing.
+ *      An empty intersection adds no folder.
+ *   The turn's `privateKnowledgebases` and the persona's lists are never read for it: what a User agent may have
+ *   beyond its own Documents comes only through its grants.
  * - `knowledgebases.recall.enabled: false` leaves every store with none.
  */
 
@@ -33,17 +43,33 @@ declare const turnKnowledgebasesBrand: unique symbol;
 export type TurnKnowledgebaseAudience = "owner" | "tenant" | "non_owner" | "agent_owner";
 
 /**
+ * One entry of the persona knowledge base grant (#766, the policy's `knowledgebases.personaKnowledgebases`): this
+ * persona's private knowledge base `kb` may reach the User's agent while that persona answers its turn. Each id is
+ * stored with the install id it was granted under ("Grants follow the item", design 5.1); a persona or knowledge base
+ * removed and made again under the same id has a new one, so the entry grants nothing until it is granted again.
+ * The policy writer (#395's routes, #766 part 2) refuses an entry whose persona isn't available, and granting one needs
+ * the advanced-settings permission, while granting the persona itself doesn't; this decision only reads the entries.
+ */
+export type PersonaKnowledgebaseGrant = {
+  readonly persona: string;
+  readonly personaInstallId: string;
+  readonly kb: string;
+  readonly kbInstallId: string;
+};
+
+/**
  * What a User agent's store may read beyond the turn's own store (#395, #766). Production passes no ids yet.
  * - `documents`: its own Documents knowledge base (absent: yes).
  * - `available`: install knowledge base ids it may read (the policy's `knowledgebases.available`); the install's
  *   Documents id is never read through it.
- * - `personaKnowledgebases`: a persona's private knowledge bases it may read; empty until #766 defines its entries,
- *   so none is read.
+ * - `personaKnowledgebases`: persona private knowledge bases it may read (the policy's
+ *   `knowledgebases.personaKnowledgebases`), each read only while its persona answers the turn. Production passes an
+ *   empty list until #395 and #398 fill it, so none is read yet.
  */
 export type TurnKnowledgebaseGrants = {
   readonly documents?: boolean;
   readonly available?: readonly string[];
-  readonly personaKnowledgebases?: readonly [];
+  readonly personaKnowledgebases?: readonly PersonaKnowledgebaseGrant[];
 };
 
 /** One folder of knowledge bases a turn reads, and how. */
@@ -87,7 +113,7 @@ export type TurnKnowledgebasesInput = {
   /** The turn's agent store. Required: there is no "absent means the default store". */
   paths: AgentPaths;
   audience: TurnKnowledgebaseAudience;
-  components: Pick<MindStoneTurnComponents, "globalKnowledgebases" | "stepKnowledgebases" | "privateKnowledgebases">;
+  components: Pick<MindStoneTurnComponents, "personaId" | "loadFailed" | "globalKnowledgebases" | "stepKnowledgebases" | "privateKnowledgebases">;
   /** A User agent's grants; ignored for the default store. */
   grants?: TurnKnowledgebaseGrants;
 };
@@ -117,6 +143,45 @@ export function knowledgebasesMadeForStore(value: TurnKnowledgebases, paths: Min
 }
 
 const list = (ids: readonly string[] | undefined): readonly string[] | undefined => (ids ? Object.freeze([...ids]) : undefined);
+
+/**
+ * A User agent's persona folder (#766), as a list of none or one: the grant's entries intersected with the persona
+ * answering the turn. The folder is worked out here from the personas folder, never taken from the turn's components.
+ */
+function grantedPersonaFolder(
+  config: MindStoneConfig | undefined,
+  paths: AgentPaths,
+  components: TurnKnowledgebasesInput["components"],
+  grants: TurnKnowledgebaseGrants["personaKnowledgebases"],
+): TurnKnowledgebaseFolder[] {
+  const personaId = components.loadFailed ? undefined : components.personaId;
+  if (!isSafeComponentId(personaId)) return [];
+  const personasDir = personasDirFromConfig(config, paths);
+  // A persona the install can't load isn't one it offers: an entry naming it grants nothing.
+  if (!loadMindStonePersona(personasDir, personaId).ok) return [];
+  const personaDir = join(personasDir, personaId);
+  const kbRoot = personaPrivateKnowledgebasesDir({ id: personaId, dir: personaDir });
+  if (!kbRoot) return [];
+  const ids = [...new Set((Array.isArray(grants) ? grants : [])
+    .filter((entry) => entry?.persona === personaId)
+    .filter((entry) => installIdMatches(personaDir, entry.personaInstallId))
+    .filter((entry) => isSafeComponentId(entry.kb) && isRealDirectory(join(kbRoot, entry.kb)) && installIdMatches(join(kbRoot, entry.kb), entry.kbInstallId))
+    .map((entry) => entry.kb))];
+  if (ids.length === 0) return [];
+  return [{
+    kind: "persona_private",
+    dir: kbRoot,
+    only: ids,
+    step: list(components.stepKnowledgebases),
+    noLinks: true,
+    ownFilesOnly: true,
+    idPrefix: `pkb:${personaId}:`,
+    label: `Persona ${personaId} private knowledgebase`,
+    titleTag: "Persona KB",
+    searchCommand: "kb_search",
+    personaId,
+  }];
+}
 
 export function knowledgebasesForTurn(input: TurnKnowledgebasesInput): TurnKnowledgebases {
   const { config, paths, audience, components, grants } = input;
@@ -185,5 +250,6 @@ export function knowledgebasesForTurn(input: TurnKnowledgebasesInput): TurnKnowl
       searchCommand: "kb_search",
     });
   }
+  folders.push(...grantedPersonaFolder(config, paths, components, grants?.personaKnowledgebases));
   return made(paths, { store: "user", folders, settings });
 }

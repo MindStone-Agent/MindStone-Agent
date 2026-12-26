@@ -483,21 +483,24 @@ agent's transcripts. They are never indexed or learned from, and no Admin route 
 |---|---|---|
 | Memory, MEMORY.md, journals, learned, handoff | yes | Admin memory reaches Users' agents only per Q1 |
 | Recall index, transcripts, Pi sessions, weights | yes | none |
-| Documents | yes | Admin shared KBs only through `knowledgebases.available`; an enabled persona's KB lists are intersected with it (5.1) |
+| Documents | yes | Admin shared KBs only through `knowledgebases.available`; an enabled persona's KB lists are intersected with it (5.1); a persona's private KBs only through `knowledgebases.personaKnowledgebases`, while that persona answers |
 | Working note, plan, files out | yes | none |
 | Skills | private skills per User; each agent chooses which | Admin and shared skills through the policy |
 | Personas | enablement per agent | definitions through availability |
 | Sandbox workspace | yes (section 8) | none |
 
-**Persona private KBs are Admin content.** They reach configured Admin agents with their persona,
-and never a `ua-` agent, whether a User's or an Admin's own: there a persona brings only its text
-(5.1, amended 2026-12-12).
-The persona's availability control says what it brings.
+**Persona private KBs are Admin content.** They reach configured Admin agents with their persona.
+A `ua-` agent, whether a User's or an Admin's own, gets one only through the persona knowledge base
+grant (`knowledgebases.personaKnowledgebases`, 5.1, #766): each entry names one persona and one of its
+private KBs, and it is read only while that persona answers the agent's turn. Otherwise a persona
+brings only its text there (5.1). The persona's availability control says what it brings.
 
-**Not built yet:** an Admin-published persona's private knowledge base reaching a User's agent (#766,
-https://github.com/MindStone-Agent/MindStone-Agent/issues/766). Today no grant can name a persona's
-private knowledge base, so none reaches a `ua-` agent. #766 decides how one is granted, and applies
-#395's intersection with the User's knowledge base grants.
+**Status (#766, https://github.com/MindStone-Agent/MindStone-Agent/issues/766).** Part 1 ships the
+grant's contract (5.1) and the decision below. Production passes an empty grant until #395's policy
+fills it and #398 sets the answering persona on a User agent's turn, so no persona's private KB
+reaches a `ua-` agent yet. Part 2 wires the two and adds the real-turn checks. The write rules in
+5.1's `knowledgebases.personaKnowledgebases` row (the `422` for a persona that isn't available, and the
+advanced-settings permission) are #395's routes, wired in part 2.
 
 **One decision for a turn's knowledge bases (#530).** `knowledgebasesForTurn`
 (`packages/mindstone-core/src/knowledgebase/turn.ts`) decides which knowledge base folders a turn
@@ -514,10 +517,29 @@ outputs, and its readers refuse the first copy's. The rules:
   install's knowledge bases with the persona's list and a workflow step's narrowing, then the persona's
   private knowledge bases on the turns that may have them. Grants don't apply to it.
 - A `ua-` agent's store reads only on its owner's turn (`agent_owner`); any other audience reads no
-  knowledge base. It reads its own Documents knowledge base, the folder the upload routes write, with
-  links refused; then the install knowledge bases its `knowledgebases.available` grant names, never the
-  install's `documents`. Production grants name none until #395. The persona knowledge base grant is
-  empty until #766 defines it, and the turn's persona lists are not read for this store.
+  knowledge base. In this order: its own Documents knowledge base, the folder the upload routes write,
+  with links refused; then the install knowledge bases its `knowledgebases.available` grant names,
+  never the install's `documents`; then the persona knowledge base grant's KBs for the persona
+  answering the turn (below). Production grants name none until #395, and the turn's persona lists and
+  its `privateKnowledgebases` are not read for this store.
+- The persona knowledge base grant (#766). The decision intersects the grant's entries with the
+  persona answering the turn (none when no persona answers or it failed to load), by exact list: only
+  the KBs the entries name, never every KB of that persona. It works out the persona's folder itself,
+  from the personas folder and the persona's id, with the same folder check the default store uses (one
+  folder name, a real directory under exactly that name, a `knowledgebases` folder that is not a
+  link), and never takes a folder from the turn's components. A persona the install can't load grants
+  nothing. Each entry applies only when the persona and the KB both have the install id recorded when
+  it was granted (5.1, "Grants follow the item"), read without following links when the turn starts.
+  `kb_search` works out the turn's KBs again at call time and doesn't check the install ids again, so a
+  KB made again under the same id during a turn can be read until that turn ends. Such a KB is read with
+  the rules of the agent's own Documents: links refused, and only its own source files, never its
+  folder or URL sources. Only its indexed entries are read, so a KB's text reaches the agent as last
+  ingested (the published copy): a source added but not ingested isn't read, and a persona or KB made
+  again under the same id isn't read on a later turn until it is granted again. Its name and description
+  come from its `kb.json` as it is now, read on every turn, so an Admin's edit to them reaches the agent
+  at once. An empty intersection adds no folder.
+  A workflow step's list can only narrow within it. A delegated child's share is decided in #395's
+  delegation slice (P-3).
 - The rule for its own files: "a User agent's knowledge base reads only files in its own sources/
   (written by the upload route or by the host), never folder or URL sources." Links stay refused: a
   source file that is a link, or that resolves outside its own `sources/`, is left out. This holds for
@@ -640,7 +662,7 @@ permission (`admin/permissions.json`).
     },
     "skills":         { "available": [], "builder": true, "sharing": true },
     "personas":       { "available": [] },
-    "knowledgebases": { "documents": true, "available": [] }
+    "knowledgebases": { "documents": true, "available": [], "personaKnowledgebases": [] }
   },
   "admins": { "agents": { "create": true, "max": 10 }, "...": "the same keys as users, same defaults" },
   "overrides": {
@@ -671,6 +693,7 @@ permission (`admin/permissions.json`).
 | `personas.available` | list of persona ids, each stored with its install id | Personas a User may enable on their agents (#398 reads it). |
 | `knowledgebases.documents` | bool | The agent's own Documents KB, in recall and `kb_search`. |
 | `knowledgebases.available` | list of install KB ids, each stored with its install id | Admin KBs added to the agent's recall and `kb_search`. The install's own `documents` KB can never be listed: it holds the Admin's uploads (4.1 row 10). |
+| `knowledgebases.personaKnowledgebases` | list of `{ persona, kb }` pairs, each id stored with its install id | A persona's private KBs added to the agent's recall and `kb_search` (#766), each only while that persona answers the agent's turn (9.4). An entry names one persona and one of its private KBs, never every KB of the persona. Its own key, apart from `knowledgebases.available`: a private KB's id is the persona's, not the install's. An entry whose persona isn't in the same level's effective `personas.available` is refused when written (`422`). An entry whose persona or KB no longer has its recorded install id grants nothing until it is granted again. Granting one needs the advanced-settings permission, as Admin KBs do; granting the persona itself doesn't. Only the KB's own source files are read, and links are refused (4.3). |
 | `overrides.<userKey>` | object | One User's override of the role's values. Keyed by the User's key (`consoleSessionKeyPart` of the Console user id, 4.2); the routes name Users by Console user id, and the gateway computes the key and keeps the id in `userId`. When a write knows only the key (`PATCH /admin/user-agents` reads the owner from the agent's record), `userId` is the key decoded, for a key that isn't hashed; a hashed key's entry is listed by key until the per-User page names the id. A request body never names a key. An Admin's own `ua-` agents take overrides and per-agent entries the same way, under the Admin's key. |
 | `overrides.<userKey>.perAgent.<ua-id>` | narrowing keys | One agent's narrowing; the keys it may hold are listed under "How the levels compose". Kept apart from the role keys under `agents` (`create`, `max`), so the two never merge. The agent must be owned by that User. |
 | `overrides.<userKey>.perAgent.<ua-id>.rankedRecall` | `false` only | The Admin's per-agent Ranked Recall switch (#395 Q3). Kept here, not in the agent's record, so the Owner's switch can't undo it. Removing it (Ranked Recall back on) is free, and like the "off" it is Admin-only and audited. |
@@ -747,7 +770,8 @@ effective(A) = granted(A) + ownPrivateSkills(A)
   access comes from the policy.
 - **`overrides[U] ⊕ role(U)`:** the role's values, with what the User's override sets replacing
   them. Merge depth:
-  - an override replaces a scalar or a list whole (`skills.available`, `models.from`);
+  - an override replaces a scalar or a list whole (`skills.available`, `models.from`,
+    `knowledgebases.personaKnowledgebases`);
   - `tools.mcp` merges per tool: an override entry replaces the role's entry for that tool, and
     `false` denies it;
   - nested objects (`tools`, `skills`, `agents`, `knowledgebases`) merge per key down to those
@@ -755,7 +779,8 @@ effective(A) = granted(A) + ownPrivateSkills(A)
   - `perAgent` is never merged into the role object.
 - **`overrides[U].perAgent[A]`:** narrowing only. The keys it may hold: the `tools` booleans
   (`tools.delegate.ownAgents` included) and `tools.mcp` entries, `false` only; `skills.available`,
-  `personas.available` and `knowledgebases.available`, each intersected with the User level;
+  `personas.available`, `knowledgebases.available` and `knowledgebases.personaKnowledgebases`, each
+  intersected with the User level;
   `knowledgebases.documents`, `false` only; and `rankedRecall`, `false` only. A key not set leaves
   the User level as it is, so an empty `tools.mcp` narrows nothing. Any other key, or a value that
   would widen, is refused when written (`422`, `would_widen`); one edited in by hand is ignored,
@@ -806,9 +831,10 @@ policy key; version 1 has none.
 **Personas bring only their text (#395 Q1).** On a User's agent, a persona's own lists (its
 `skills`, its `knowledgebases` and its workflow steps' KB lists) are intersected with the User's
 skill and KB grants, and a persona that lists none brings none, never "every installed". Personas
-list no tools. So a persona adds its text and nothing the User's other grants don't already allow;
-its private knowledge bases, which no grant can name, don't reach a User's agent. That is why
-granting a persona needs no advanced settings. On a User's agent the answering persona can only be
+list no tools. So a persona adds its text and nothing the User's other grants don't already allow.
+Its private knowledge bases reach a User's agent only through their own grant
+(`knowledgebases.personaKnowledgebases`, #766), which needs the advanced-settings permission. That is
+why granting a persona needs no advanced settings. On a User's agent the answering persona can only be
 the one the agent has enabled (9.4) that the User's grants still allow (`personas.available`). A
 persona named by the request, a workflow step, a route rule or `personas.active` that isn't that one
 is not loaded: the enabled persona answers, or none does. Every list a persona or a workflow step
@@ -883,6 +909,8 @@ install identity, checked where grants are read, as MCP grants are bound to the 
   fresh id, replacing any `.mindstone-install.json` the source carried, and pack validation refuses
   an archive that contains that file name at any depth, so the name is reserved. The reader never
   accepts the value `builtin` from a file: that identity belongs only to skills that come from code.
+  The file is `{ "installId": "<id>" }`: 8 to 128 letters, digits, hyphens and underscores (a random
+  UUID fits). A reader refuses any other shape, a link, a file over 4 KiB and the value `builtin`.
 - The file is ordinary text to the rest of the product: it passes the code-running check (a regular
   `.json` file), and KB recall never indexes it (only markdown files are indexed, and dotfiles are
   skipped). No other rule should treat it as unexpected, or every granted item would be hidden.
@@ -1495,7 +1523,8 @@ goes to the Admin skill (proposal).
   list, so Q4 B can be added later without a migration.
 - A persona's skills and private KBs reach the agent only while it is enabled. On a User's agent,
   its skill and KB lists are also intersected with the User's grants (5.1), so it brings only its
-  text: its private KBs don't reach a User's agent.
+  text. Its private KBs reach a User's agent only where the persona knowledge base grant names them
+  (`knowledgebases.personaKnowledgebases`, 5.1, #766), and only while it is the persona answering.
 - **Where the toggles live (#417):** under the agent's name in the chat header, as well as on the
   agent's settings page. The header lists the personas available to that agent, choosing one at a
   time (Q4 A), and "Request a persona", which opens the request form (9.3). A switch saves through
@@ -1725,7 +1754,7 @@ labels and the model list. The model list is signed too, because it names a User
 | T7 | A User's MCP tool calls | Org MCP credentials; audit says `userId: "agent"` (`index.ts:1112-1114`) | Per-tool grants (#288). Audit names the Owner and agent. Files from MCP tools are stored under the agent (`index.ts:1120-1132`). |
 | T8 | Web tools for Users | `owner` only | Policy grant; the classification ceiling still applies (`web-tools.ts:475-497`). |
 | T9 | Shared skills as a prompt-injection route | n/a | Full text shown on approval; frozen copy; a skill is never a tool grant; availability limited by policy; #324 detectors scan it on share (proposal); the approval card says the text becomes instructions in other people's agents. |
-| T10 | Persona private KBs reaching Users | `owner` and `tenant` only | On a User's agent a persona's skill and KB lists are intersected with the User's grants, so its private KBs don't reach it (5.1, amended 2026-12-12). The availability control says what each persona brings (4.3). |
+| T10 | Persona private KBs reaching Users | `owner` and `tenant` only | On a User's agent a persona's skill and KB lists are intersected with the User's grants (5.1, amended 2026-12-12). Its private KBs reach it only through their own grant (`knowledgebases.personaKnowledgebases`, #766): one entry per KB, read only while that persona answers, bound to both install ids, with links and folder and URL sources left out (4.3). Granting one needs the advanced-settings permission. A granted KB is Admin-written text in another person's agent, a prompt-injection route like T9's, so it is framed as reference material, never as instructions. The availability control says what each persona brings (4.3). |
 | T11 | Group drift | n/a | 6.5, Q11. |
 | T12 | Network exposure | Loopback only | 7.7. |
 | T13 | An Admin reading User data through admin routes | Files by id, install memories, working note by session key (`index.ts:4532-4558`; `experiential-weights.ts:146`; `index.ts:4500-4530`) | 4.1 rows 6, 7, 16, 18. The gateway log tail (`/admin/logs`, `index.ts:4689-4705`) is masked for secrets, not verified for message text; issue 3 checks it. |

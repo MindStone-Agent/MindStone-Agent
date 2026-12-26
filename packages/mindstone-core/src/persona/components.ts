@@ -102,6 +102,17 @@ export function isRealDirectory(path: string): boolean {
 }
 
 /**
+ * A persona's private-KB folder, when a turn may read it: the persona's id is one folder name, its folder is a real
+ * directory on disk under exactly that name, and its `knowledgebases` folder is not a link. The one check for both
+ * resolveTurnComponents and knowledgebasesForTurn's persona knowledge base grant (#766), so the two can't drift.
+ */
+export function personaPrivateKnowledgebasesDir(persona: { id: string; dir: string }): string | undefined {
+  return isSafeComponentId(persona.id) && isRealDirectory(persona.dir) && isExactEntry(persona.dir)
+    ? readablePersonaKnowledgebasesDir(persona.dir)
+    : undefined;
+}
+
+/**
  * The components in play for one turn. Nothing changes when no persona
  * answers: every skill and every global KB, and a workflow step's lists are
  * only logged, as before. A persona that should answer but doesn't load
@@ -132,9 +143,7 @@ export function resolveTurnComponents(params: {
   if (!persona) return {};
   const skills = narrow(persona.skills.length ? unique(persona.skills) : undefined, decision?.skills);
   const globalKnowledgebases = persona.knowledgebases.length ? unique(persona.knowledgebases) : undefined;
-  const privateDir = params.privateAllowed && isSafeComponentId(persona.id) && isRealDirectory(persona.dir) && isExactEntry(persona.dir)
-    ? readablePersonaKnowledgebasesDir(persona.dir)
-    : undefined;
+  const privateDir = params.privateAllowed ? personaPrivateKnowledgebasesDir(persona) : undefined;
   return {
     personaId: persona.id,
     ...(skills ? { skills } : {}),

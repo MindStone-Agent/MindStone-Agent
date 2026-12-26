@@ -101,7 +101,9 @@ export type TurnCapabilities = {
   readonly delegate: false;
   /**
    * Its knowledge base grants (#530), read only by knowledgebasesForTurn: its own Documents, no install knowledge base
-   * (#395 sets `available` from the policy) and no persona's private knowledge base (#766 defines those).
+   * (#395 sets `available` from the policy) and no persona's private knowledge base. The persona knowledge base grant's
+   * entries are defined (#766, `PersonaKnowledgebaseGrant`); this stays the empty list, typed so, until #395's policy
+   * fills it and #398 sets the answering persona.
    */
   readonly knowledgebases: { readonly documents: true; readonly available: readonly []; readonly personaKnowledgebases: readonly [] };
 };
