@@ -616,9 +616,19 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
     while replies wait for approval (`sendPolicy: approval_required`): those are decided in the Console. Persona,
     skill and memory proposals come as cards with
     [#787](https://github.com/MindStone-Agent/MindStone-Agent/issues/787); a held reply isn't decided in Teams.
-  - **Who can use it:** only the person it was posted to, while their Teams link is still an Admin's: the role is the
-    one the Console last sent the gateway for that link, read at each press. Anyone else, in a group chat or channel too, is told so and nothing changes; they can still decide
-    it on the Console's Approvals page.
+  - **Who can use it:** only the person it was posted to, and only while the Console says they're an Admin, read at
+    each press. Two things must agree: their Teams link's role (which every signed Console request refreshes), and
+    the Console's own list of current Admins, which it signs and sends the gateway at start, every 60 seconds and after
+    each role change. A list is good for 3 minutes. While the gateway holds no fresh list (the Console stopped or can't
+    reach the gateway), no card is posted and a press says deciding is paused. Anyone else, in a group chat or
+    channel too, is told so and nothing changes; they can still decide it on the Console's Approvals page.
+  - **Role changes made outside the Console** (a direct database edit, a script) reach Teams with the Console's next
+    list, within about 3 minutes: the host operator is trusted that far. A role change, disable, ban or delete made
+    in the Console reaches it at once.
+  - **If the Console's database is restored from a backup, or a new Console is pointed at this gateway,** its lists
+    are refused as behind (`mindstone doctor` says "Teams admin list refused: the Console's sequence is behind the
+    gateway's") and cards stay paused. Run `mindstone channels teams-admins reset` on the gateway's host once; the
+    Console's next list is then taken. The reset is audited.
   - **The same decision as the Console's.** A press runs the Console's own approve or reject: the same checks
     (approving a sandbox domain needs the advanced-settings permission, turned on in the Console for up to an hour),
     the same change, and the same audit line, which adds `via: "teams"` and the conversation. The approval records
