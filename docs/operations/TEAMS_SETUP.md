@@ -573,10 +573,23 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
   be read, the bot says so with one line (naming the file, except while replies wait for approval, when the
   line is the fixed text alone) and the message isn't sent to the agent:
   - "I can't read that file, ..." for a type that isn't read (a PDF or an Office file, for one), a file over
-    1 MB, or more than 5 files: change the file.
+    1 MB, more than 5 files, or an image over 5 MB or that isn't a PNG, JPEG, GIF or WebP: change the file.
   - "I couldn't download that file, ..." when the download fails: send it again.
-  Files in group chats and channels aren't read: Microsoft doesn't deliver them to a bot there. A message with
-  only an image gets no reply: images are not read yet.
+  Files in group chats and channels aren't read: Microsoft doesn't deliver them to a bot there.
+- **Images pasted into a message reach the agent** (#785), in a 1:1 chat, a group chat or a channel (where the
+  message mentions the bot, as for any message there). A PNG, JPEG, GIF or WebP image up to 5 MB goes to the turn
+  as an image in a Console chat does: a model that reads images sees it; for a model that doesn't, the vision model
+  (the Console's Models page, "Vision model") describes it, or the agent is told it can't see it. Up to 4 images in a
+  message are read; the agent is told that any after the fourth weren't, as in the Console. The image isn't kept: the
+  conversation's history holds a note where it was. An image that can't be downloaded or read gets the same two lines
+  as a file. Microsoft's page ([Send and receive inline images](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/agents-inline-images))
+  lists receiving them in all three scopes and names no manifest setting for it. An image Teams sends as a `data:`
+  address instead of a hosted one isn't read (Microsoft's Teams SDK doesn't read those either).
+- **How an image is downloaded:** from the Bot Framework service the message came from, only when the image's
+  address is under the message's own service address (which must be on `allowedServiceUrls` and match the message's
+  signed token), with the bot's Bot Framework token, which goes to that host only and never across a redirect to
+  another. Redirects are followed and each host is checked as for a file. The address is never written to a log, the
+  audit log or the conversation.
 - **How a file is downloaded:** only from the address in the attachment, which must be https on a SharePoint
   host (`*.sharepoint.com`). Until a certificate is set up (#480), only a pre-authorized address (with a
   `tempauth` parameter) is fetched; Microsoft accepts those without a token until March 1, 2027. Redirects to

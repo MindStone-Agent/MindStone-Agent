@@ -262,7 +262,10 @@ typing indicator (not in a channel) and, past `stillWorkingAfterSeconds`, one "s
 directly, never through the queue (see TEAMS_SETUP.md, "Using it in Teams"). A text file sent in a 1:1 chat
 (#785) is downloaded from its SharePoint address (connectors/teams-files.ts: the address checked, redirects
 followed with every hop's host checked, 1 MiB, text types, strict UTF-8) and put in front of the message as the
-Console does; a file that can't be read refuses the turn with a fixed line.
+Console does; a file that can't be read refuses the turn with a fixed line. An image pasted into a Teams message in
+any chat goes to the turn as a Console chat image does (turn-images.ts: read by the model, described by the vision model,
+or noted), downloaded with the Bot Framework token only from under the message's own service address
+(connectors/teams-files.ts `fetchTeamsImage`, the same download path as files).
 
 ```jsonc
 // config.channels.teams
