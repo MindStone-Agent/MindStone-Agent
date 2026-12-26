@@ -137,7 +137,7 @@ for (const [cls, ms] of Object.entries({ rule: 30 * DAY, decision: 7 * DAY, task
   if (!it || Date.parse(it.expires) - Date.parse(it.created) !== ms || WORKING_NOTE_EXPIRY_MS[cls] !== ms) bad.push(`U2 ${cls} expiry: ${JSON.stringify(it)}`);
 }
 const shown = renderWorkingNote(st, t0);
-if (!shown || !shown.startsWith("<working-note>\n") || !shown.endsWith("\n</working-note>") || !/the owner's own messages/.test(shown) || !shown.includes("- [rule] R1 mention everyone") || shown.indexOf("[rule]") > shown.indexOf("[fact]")) bad.push("U2 the rendered block: " + shown);
+if (!shown || !shown.startsWith("<working-note>\n") || !shown.endsWith("\n</working-note>") || !/kept from the owner's own messages and edits/.test(shown) || !shown.includes("- [rule] R1 mention everyone") || shown.indexOf("[rule]") > shown.indexOf("[fact]")) bad.push("U2 the rendered block: " + shown);
 // Expiry: a fact is gone after a day, a decision after 7, the rule stays at 29 days.
 const after2d = renderWorkingNote(st, at(2 * DAY));
 if (after2d.includes("F1") || !after2d.includes("D1")) bad.push("U2 a fact after 2 days: " + after2d);

@@ -354,6 +354,20 @@ identity rules. In a User agent's store every memory is its owner's. Such a stor
 answers there as an unknown memory. The undo and the settings write hold the store. Check S also covers these readers.
 Row 18 (files out) follows in a later slice.
 
+**Built in #782.** The owner clears or replaces their own agent's working note: `DELETE` and `PUT` on
+`/user/agents/<ua-id>/conversations/<id>/working-note`, beside the first slice's `GET`, with bodies in
+`agent-data-routes.ts` that take the sink's store, the same identity rules and the same 404 for any agent the caller
+can't use. Each holds the store while it writes, so a removal waits for it. A clear empties the items and the waiting
+owner messages and keeps the taken-back list; a replace writes the owner's items (`origin: "owner_edit"`, citing no
+message), which no taken-back message closes. Only that route writes `owner_edit`: the core's update path carries
+`agent_save` only, and an item read from the file is kept with no sources only when it is `owner_edit`, and as
+`owner_edit` only with none. With data classification on, the text of each item an edit doesn't keep as it is is
+labeled; above what memory keeps it is refused, and otherwise it raises the conversation's level.
+The routes reach the note under the key the conversation's turns run under (`conversationTurnKey`). There is no admin clear or edit, and the default agent's
+route is unchanged. Two residuals: the last write wins until #796 adds a precondition on the note's `updatedAt`, and
+the refusal of the note's own markers is of their exact text in the owner's text only, with escaping on render for
+every writer left to #797. The design is in [MEMORY_STRATEGY.md](MEMORY_STRATEGY.md) ("The owner's edits").
+
 ### 4.2 Target entities
 
 The data model is User, then many agents, each with its own memory, personas, skills and sandbox.

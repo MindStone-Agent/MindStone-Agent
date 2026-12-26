@@ -604,9 +604,31 @@ memory never makes a turn slower or refused.
   left out of the list.
 
 **The #317 working note is required content.** #317 PR 2 adds a working note to every prompt.
-That PR isn't on main at the time of writing, so it has no code citation here. Because the note is
-in every prompt, it counts as *required*. Its level is the max level of the entries it cites, and
-the note records those levels when it is written.
+It is now on main (`packages/mindstone-core/src/memory/working-note.ts`). Because the note is
+in every prompt, it counts as *required*. The design: its level is the max level of the entries it
+cites, and the note records those levels when it is written. In the code today the note file records no level:
+an item an update adds cites owner messages, which the conversation's level already counts. An
+owner's edit (#782, `origin: "owner_edit"`) cites no message, so its level is set when it is
+written: with classification on, `workingNoteReplaceAnswer`
+(`packages/mindstone-gateway/src/agent-data-routes.ts`) labels the text of each item that isn't
+kept as it is (a new item, a changed text, or a stored item's text sent with another class or after
+it expired: each is written as the owner's own) with `labelEntry`, as sent and as stored. Above
+`memory.maxLevel` the edit is refused (`422 classification_refused`, nothing written, though a note
+file that doesn't parse is still set aside, as on every edit); with the settings invalid every edit
+is refused with a fixed line naming the settings; otherwise the conversation's stored level (§3.3) is
+raised to it with `raiseConversationLevel` before the note is written. The raise carries no
+message hash and no run id, so no rewind lowers it and no refused turn's drop
+(`dropConversationRaise`) removes it. The edit passes `durableOnly`, so it adds its own raise
+unless a raise with neither a message hash nor a run id already holds that level: a message's
+raise, or a turn's run-tied raise, at that level doesn't stand in for it. Every other caller's
+skip is unchanged. Clearing the note leaves the level. An owner's item saved while classification
+was off is labeled only once it is sent again in a form that isn't kept as it is. The note's
+routes, the connector turn and a User agent's owner turn take the note's key from one function,
+`conversationTurnKey`: with classification on, the conversation's key as rotated in the store's
+record, and with it off, its own key. So after #324's reset of a connector conversation, the admin read reaches the fresh
+session's note. No reset reaches a User agent's conversation today, so the owner's routes and
+turn use its own key. Counting the note itself as required content of every turn is still
+step 9b.
 
 **Routing has to fit the context window.** A long `pi-session` conversation routed to a local
 model with a small window could overflow it. `routeTo` takes an ordered list, and the first model
