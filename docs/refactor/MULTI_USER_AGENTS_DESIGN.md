@@ -525,22 +525,29 @@ what this defends against. The store check (`turnAgentStore`) runs when the turn
 rename of a store folder made on the host after it, between the turn's start and a `kb_search` call, is
 read as it then is.
 
-**The knowledge base re-embed covers each User agent's own Documents (#767).** After an embedder change, the
-gateway embeds a User agent's Documents knowledge base again from its index, as it does the install's. An owner's
-chat scans the install's and the personas' knowledge bases (while the install's Auto Recall is on), then every listed
-User agent's own Documents, store by store; a User agent's own chat scans its own store only. The User stores are
-scanned whatever the install's Auto Recall says (a User agent's recall follows its own Ranked Recall), and an agent
-with Ranked Recall off is still embedded again. The list comes from the agent index through `tryPathsForAgent`, and
-each folder from `knowledgebasesForTurn` as that agent's own turn reads it, with no grants. Each store is its own
+**The knowledge base re-embed covers each User agent's own Documents (#767).** After an embedder change, the gateway
+embeds a User agent's Documents knowledge base again from its index, as it does the install's. An owner's chat scans
+the install's and the personas' knowledge bases (while the install's Auto Recall is on), then every listed User
+agent's own Documents, store by store; a User agent's own chat scans its own store only. The User stores are scanned
+whatever the install's Auto Recall says (a User agent's recall follows its own Ranked Recall), and an agent with
+Ranked Recall off is still embedded again. The list comes from the agent index through `tryPathsForAgent`, and each
+folder from `knowledgebasesForTurn` as that agent's own turn reads it, with no grants. Each store is its own
 background job in that store (`inLiveStore`), with its own in-flight key (`userAgentKbJobKey`), stops when its agent
-is removed, and its folder is checked to be inside its agent's folder before it is read or written. Only the entries
-that agent's own turn may read are sent to the embedder: this matches #530's own-sources rule (no folder or URL
-source, no source file that is a link or resolves outside its `sources` folder, no part of a removed document). One
-knowledge base is embedded again per scan, as before. The doctor (`knowledgebases.userAgents.vectors`) counts them,
-and the Admin's retry for User agents (`POST /admin/user-agents/knowledgebases/reembed`) clears given-up ones; both
-give counts only, as do the gateway log and the admin audit for them, never an agent's id or name (4.4). Residual: a
-link put in a store on the host after the containment check and before the vectors file is moved into place is not
-seen; the host data folder is the trust boundary, as above. The smoke `smoke:user-agent-kb-reembed` covers this, and
+is removed. Before its folder is read or written it is checked that the agent's folder is still `<data>/agents/<id>`
+itself once links are resolved (not a link to another agent's folder or anywhere else), that the knowledge bases
+folder resolves inside it, and that the KB folder is a real folder there, not a link. A store that can't be read is
+skipped, and the scan goes on to the next store; the gateway log gets one line with how many were skipped, no path
+and no id. Only the entries that agent's own turn may read are sent to the embedder: this matches #530's own-sources
+rule (no folder or URL source, no source file that is a link or resolves outside its `sources` folder, no part of a
+removed document). One knowledge base is embedded again per scan, as before. The doctor
+(`knowledgebases.userAgents.vectors`) counts them, and the Admin's retry for User agents
+(`POST /admin/user-agents/knowledgebases/reembed`) clears given-up ones; both give counts only, as do the gateway log and
+the admin audit for them, never an agent's id or name (4.4). Residuals: a link or folder swap made on the host after
+that check and before the vectors file is moved into place is not seen; write access to the host data folder is the
+trust boundary, as above. A removal marked after a store's last entry was sent to the embedder still lets that one
+vectors file be written; the removal waits for the job, then deletes the folder. A User agent's turn can tell whether
+some re-embed job is running: a User turn that ends while one runs starts none, so its own store's re-embed comes
+later. It does not tell which store the job is for. The smoke `smoke:user-agent-kb-reembed` covers this, and
 `smoke:user-agent-kb-reembed-mutation` shows each of its checks can fail.
 
 ### 4.4 What an Admin can and cannot see

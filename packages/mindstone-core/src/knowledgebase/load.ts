@@ -769,7 +769,8 @@ export function userAgentKnowledgebaseVectorCounts(
     counts.checked += 1;
     counts[userAgentKnowledgebaseVectorState(store, embedder, spec)] += 1;
   }
-  // An agent the index lists with no own Documents folder at all (recall off for it, never: recall off lists none).
+  // `listed` counts every agent the index lists; one whose own turn reads no own Documents folder has no target, so it
+  // is in none of the categories and the categories can add up to less than `listed`.
   return counts;
 }
 
@@ -783,7 +784,16 @@ function userAgentKnowledgebaseVectorState(
 ): "current" | "waiting" | "gaveUp" | "tooLarge" | "unreadable" | "noDocuments" | "notEmbedded" {
   const kbId = store.only[0];
   if (kbId === undefined) return "noDocuments";
-  if (!existsSync(join(store.dir, kbId))) {
+  // Only a KB folder that isn't there (ENOENT) is "no Documents yet"; any other error (a folder that can't be listed,
+  // for one) is "can't be read".
+  let kbMissing = false;
+  try {
+    lstatSync(join(store.dir, kbId));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return "unreadable";
+    kbMissing = true;
+  }
+  if (kbMissing) {
     // Not made yet: fine, unless the folder that would hold it is a link out of the store.
     try {
       lstatSync(store.dir);
@@ -991,12 +1001,16 @@ function turnReadableEntries(kb: MindStoneKnowledgebase, entries: MindStoneKbInd
 
 /**
  * Whether a User agent's target is still inside its own store (#767), checked before its folder or a KB in it is read
- * or written: the knowledge bases folder resolves inside the agent's folder, and the KB folder (with `kbId`) is a real
- * folder, not a link, that resolves to itself there. A link swapped in after the store was resolved is refused here.
+ * or written. Refused unless all of these hold when it is called: the agent's folder resolves to
+ * `<real path of the data folder's agents folder>/<id>` itself (so a link swapped in for the agent's folder, to another
+ * agent's or anywhere else, is refused); the knowledge bases folder resolves inside it; and the KB folder (with `kbId`)
+ * is a real folder, not a link, that resolves to itself there. A change made on the host after this check is not seen
+ * (the host data folder is the trust boundary).
  */
 function userAgentStoreHolds(store: UserAgentKnowledgebaseTarget, kbId?: string): boolean {
   try {
     const root = realpathSync.native(store.agentRoot);
+    if (root !== join(realpathSync.native(join(store.paths.dataDir, "agents")), store.storeKey)) return false;
     const dir = realpathSync.native(store.dir);
     if (!dir.startsWith(root + sep)) return false;
     if (kbId === undefined) return true;

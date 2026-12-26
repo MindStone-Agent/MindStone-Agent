@@ -2658,7 +2658,8 @@ function queueKnowledgebaseReembed(config: MindStoneConfig | undefined, agentPat
     const spec = memoryEmbeddingSpec(embedder);
     const paths = runtimePathsFromEnv();
     const stores = userAgentKnowledgebaseTargets(config, { paths, ...(ownStore ? { agentId: ownStore.agentId } : {}) }).targets;
-    const fingerprint = JSON.stringify([multiUserEnabled(config), stores.map((target) => target.storeKey)]);
+    // The install's Auto Recall is in it too: a scan while it was off looked at no install KB, so turning it on ends the pause.
+    const fingerprint = JSON.stringify([multiUserEnabled(config), isAutoRecallEnabled(config), stores.map((target) => target.storeKey)]);
     if (ownStore) {
       const clean = userStoreReembedClean.get(ownStore.agentId);
       if (clean?.spec === spec && Date.now() - clean.at < KB_REEMBED_LIMITS.retryAfterMs) return;
@@ -2690,8 +2691,17 @@ function queueKnowledgebaseReembed(config: MindStoneConfig | undefined, agentPat
     let done: { kbId: string; personaId?: string; storeKey?: string; vectors: KbVectorsWriteResult; gaveUp?: true } | undefined = result.reembedded;
     let deferred = result.deferred;
     // Then User agents' own Documents, one store at a time, while nothing was done yet (one KB a scan).
+    // A store that can't be read is counted and skipped, never the end of the walk; its error names its path, with its
+    // agent's id, so only the count is logged.
+    let unreadable = 0;
     for (const target of done ? [] : stores) {
-      const store = await reembedUserAgentStore(target, embedder, now);
+      let store: Awaited<ReturnType<typeof reembedUserAgentStore>>;
+      try {
+        store = await reembedUserAgentStore(target, embedder, now);
+      } catch {
+        unreadable += 1;
+        continue;
+      }
       if (!store) continue;
       deferred += store.deferred;
       if (store.reembedded) {
@@ -2699,6 +2709,7 @@ function queueKnowledgebaseReembed(config: MindStoneConfig | undefined, agentPat
         break;
       }
     }
+    if (unreadable > 0) console.warn(`[mindstone] ${unreadable} User agent Documents knowledge base(s) couldn't be read this scan; tried again later`);
     if (done?.storeKey) {
       // A User agent's knowledge base: named by its kind only, in the log and the audit, never by its agent.
       appendAdminAudit(paths.dataDir, {

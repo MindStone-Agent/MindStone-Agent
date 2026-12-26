@@ -30,12 +30,21 @@ set -euo pipefail
 #   U8 unit (no gateway): the re-embed refuses a target userAgentKnowledgebaseTargets didn't make, a folder other than
 #      its target's, and a store whose knowledge bases folder was swapped for a link after it was resolved; the in-flight
 #      key is per store
-#   U9 after a change to m3, given-up User stores: the doctor counts them, the Admin's retry for User agents (counts
-#      only) clears them, a User's and an unsigned caller are refused
+#   U9 after a change to m3, the embedder refuses Atlas's text for one owner's chat (a counted failure, for U11); then
+#      given-up User stores: the doctor counts them, the Admin's retry for User agents (counts only) clears them, a
+#      User's and an unsigned caller are refused
 #   U10 Users' agents off: an owner's chat embeds no User store; turned on again, the next owner's chat embeds one
 #      without waiting out the pause
-#   U11 counts only: no User agent's id in the doctor, the retry's answers, the gateway log's knowledge base lines or the
-#      admin audit's knowledge base lines
+#   U13 (run after U10) after a change to m4, with Users' agents off and the install's Auto Recall off, an owner's
+#      chat; then Auto Recall on, and the owner's next chat embeds the install's stale knowledge bases again (the
+#      pause a scan with Auto Recall off left ends when it is turned on)
+#   U14 Beacon's knowledge bases folder can't be listed, between Atlas and Ember: owners' chats still embed Atlas, Ember
+#      and Delta again, the doctor counts Beacon's store as one that can't be read, and no gateway log or audit line
+#      names an agent's id or a path (the log gives only a count)
+#   U15 unit (no gateway): Beacon's own folder swapped for a link to Delta's after the stores were listed: Beacon's
+#      re-embed and reset change none of Delta's files and send nothing to the embedder
+#   U11 (run after U15) counts only: no User agent's id in the doctor, the retry's answers, the gateway log's knowledge
+#      base lines or the admin audit's knowledge base lines, a failed re-embed's lines included
 #   U12 the doctor reads at most 200 User stores a run and says how many more it didn't check
 # SMOKE_KEEP_GOING=1 records each failure and goes on (to show which rows fail on a tree without this change); the
 # exit is still 1 on any failure. Binds gateway port base+163 and the stub embedder's port base+164.

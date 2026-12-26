@@ -1,6 +1,6 @@
 // The checks of scripts/smoke-user-agent-kb-reembed.sh (#767), against the gateway it started. Run by that script only.
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
 const D = process.env.DATA;
@@ -38,13 +38,18 @@ const STORES = {
 const storeDir = (id) => join(D, "agents", id, "knowledgebases");
 const installDir = join(D, "knowledgebases");
 const kbFolders = () => [...Object.keys(STORES).map((id) => [id, storeDir(id)]), ["the install", installDir]];
-/** Every file under a folder, links not followed: its bytes' sha256, or the link's target. */
+/**
+ * Every file under a folder, links not followed: its bytes' sha256, or the link's target. A vectors file's temporary
+ * copy (`.vectors.json.<pid>.<time>.tmp`, there only while writeKbVectors moves it into place) is skipped: it can go
+ * between the listing and the read.
+ */
 const tree = (dir) => {
   const out = {};
   const walk = (at) => {
     let entries;
     try { entries = readdirSync(at, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
+      if (/^\.vectors\.json\..*\.tmp$/.test(entry.name)) continue;
       const path = join(at, entry.name);
       const stat = lstatSync(path);
       if (stat.isSymbolicLink()) out[relative(dir, path)] = `link:${readlinkSync(path)}`;
@@ -296,6 +301,18 @@ if (typeof core.userAgentKnowledgebaseTargets !== "function" || typeof core.user
 // U9: given up for m3; the doctor counts them, the Admin's retry clears them.
 {
   config((c) => { c.memory.embeddingProvider = "ollama:m3"; });
+  // A real failure first, for U11: the stub refuses Atlas's text for one owner chat (Atlas is the first store listed),
+  // with the install's Auto Recall off for that chat so the install's KBs are still stale for U10.
+  config((c) => { c.memory.autoRecall = false; });
+  await stub("/_test/set", { refuse: "MARK-A1" });
+  await ownerTurn("U9", "anything new?");
+  const failedOnce = await waitFor(() => {
+    try { return JSON.parse(readFileSync(join(storeDir("ua-a1"), "documents", "reembed.json"), "utf8")).failures === 1; } catch { return false; }
+  }, 10_000);
+  await sleep(500);
+  await stub("/_test/set", { refuse: null });
+  config((c) => { c.memory.autoRecall = true; });
+  if (!failedOnce) F("U9", "control: the embedder's refusal of Atlas's text left no counted failure");
   const gaveUp = { version: 1, spec: core.memoryEmbeddingSpec({ id: "ollama", model: "m3" }), failures: 5, gaveUp: true, reason: "the embedder failed; run `mindstone doctor` to check it", updatedAt: new Date().toISOString() };
   // As five counted failures leave it (the counting itself is smoke:kb-embeddings's).
   for (const id of ["ua-a1", "ua-a2"]) writeFileSync(join(storeDir(id), "documents", "reembed.json"), JSON.stringify(gaveUp));
@@ -340,6 +357,94 @@ if (typeof core.userAgentKnowledgebaseTargets !== "function" || typeof core.user
   console.log("U10 ok");
 }
 
+// U13: a scan with the install's Auto Recall off leaves no pause that outlasts turning it on.
+{
+  const installModels = () => `documents ${modelOf(installDir)}, garage ${modelOf(installDir, "garage")}`;
+  const atStart = installModels();
+  config((c) => { c.memory.embeddingProvider = "ollama:m4"; c.multiUser.enabled = false; c.memory.autoRecall = false; });
+  await ownerTurn("U13", "anything new?");
+  await sleep(3000);
+  if (installModels() !== atStart) F("U13", `control: an install KB was embedded again with the install's Auto Recall off (${atStart}, then ${installModels()})`);
+  config((c) => { c.memory.autoRecall = true; });
+  await ownerTurn("U13", "anything new?");
+  const either = () => modelOf(installDir) === "m4" || modelOf(installDir, "garage") === "m4";
+  await waitFor(either, 8_000);
+  if (!either()) F("U13", "Auto Recall turned on again, the owner's next chat waited out the pause instead of embedding the install's stale knowledge bases again");
+  // Both of the install's KBs embedded again, so U14's scans reach the User stores at once.
+  const both = () => modelOf(installDir) === "m4" && modelOf(installDir, "garage") === "m4";
+  for (let turn = 0; turn < 4 && !both(); turn += 1) {
+    await ownerTurn("U13", "anything new?");
+    await waitFor(both, 6_000);
+  }
+  if (!both()) F("U13", "control: the install's knowledge bases were not both embedded again with m4");
+  config((c) => { c.multiUser.enabled = true; });
+  console.log("U13 ok");
+}
+
+// U14: a User store whose knowledge bases folder can't be listed, between two that can: the scans go on past it, the
+// doctor counts it as one that can't be read, and no log or audit line names its agent or its path.
+{
+  const gatewayLog = join(D, "gateway", "gateway.log");
+  const auditLog = join(D, "admin", "audit.jsonl");
+  const logStart = readFileSync(gatewayLog, "utf8").length;
+  const auditStart = readFileSync(auditLog, "utf8").length;
+  const atM4 = () => ["ua-a1", "ua-a4", "ua-b1"].filter((id) => modelOf(storeDir(id)) === "m4").length;
+  chmodSync(storeDir("ua-a2"), 0o000);
+  try {
+    const { check, text } = await doctorCheck("U14");
+    if (count(check.title, "can't be read") !== 2 || count(check.title, "with no Documents yet") !== 0) F("U14", `the doctor does not count Beacon's store, whose folder can't be listed, as one that can't be read (with Cinder's: 2): ${check.title}`);
+    if (/ua-[a-z0-9]/.test(text) || text.includes(join(D, "agents"))) F("U14", "the doctor's answer names a User agent's id or a path");
+    for (let turn = 0; turn < 6 && atM4() < 3; turn += 1) {
+      const before = atM4();
+      await ownerTurn("U14", "anything new?");
+      await waitFor(() => atM4() > before, 6_000);
+    }
+    if (modelOf(storeDir("ua-a1")) !== "m4") F("U14", "control: Atlas, listed before the store that can't be read, was not embedded again");
+    if (modelOf(storeDir("ua-a4")) !== "m4" || modelOf(storeDir("ua-b1")) !== "m4") F("U14", `a store after one that can't be read (Ember and Delta, after Beacon) was not embedded again: Ember ${modelOf(storeDir("ua-a4"))}, Delta ${modelOf(storeDir("ua-b1"))}`);
+  } finally {
+    chmodSync(storeDir("ua-a2"), 0o755);
+  }
+  const lines = readFileSync(gatewayLog, "utf8").slice(logStart).split("\n");
+  const auditLines = readFileSync(auditLog, "utf8").slice(auditStart).split("\n");
+  const leaked = [...lines, ...auditLines].filter((line) => /ua-[a-z0-9]/.test(line) || line.includes(join(D, "agents")));
+  if (leaked.length) F("U14", `a gateway log or audit line names a User agent's id or a path: ${leaked[0].slice(0, 200)}`);
+  if (!lines.some((line) => /\d+ User agent Documents knowledge base\(s\) couldn't be read/.test(line))) F("U14", "control: no gateway log line counts the store that can't be read");
+  console.log("U14 ok");
+}
+
+// U15: unit (no gateway): a link swapped in for a User agent's own folder after the stores were listed. Beacon's
+// re-embed and its Admin reset read and write nothing of Delta's, whose folder the link names.
+{
+  await sleep(500);
+  const cfg = JSON.parse(readFileSync(process.env.CONFIG, "utf8"));
+  const seen = [];
+  const m9 = { id: "ollama", model: "m9", embedTexts: async (texts) => { seen.push(...texts); return texts.map(() => [1, 0, 0]); } };
+  const [beacon] = core.userAgentKnowledgebaseTargets(cfg, { agentId: "ua-a2" }).targets;
+  if (!beacon) F("U15", "control: no target for Beacon");
+  const deltaRoot = join(D, "agents", "ua-b1");
+  const deltaState = join(storeDir("ua-b1"), "documents", "reembed.json");
+  // A state for Delta's knowledge base that a re-embed would act on and a reset would clear.
+  writeFileSync(deltaState, JSON.stringify({ version: 1, spec: core.memoryEmbeddingSpec(m9), failures: 1, nextAttemptAt: new Date(Date.now() - 60_000).toISOString(), reason: "the embedder failed", updatedAt: new Date().toISOString() }));
+  const deltaBefore = JSON.stringify(tree(deltaRoot));
+  const beaconRoot = join(D, "agents", "ua-a2");
+  renameSync(beaconRoot, `${beaconRoot}.real`);
+  symlinkSync(deltaRoot, beaconRoot);
+  let result;
+  let reset;
+  try {
+    result = await core.reembedStaleKnowledgebase({ kbDirs: [{ dir: beacon.dir, store: beacon }], embedder: m9 });
+    reset = core.resetUserAgentKnowledgebaseReembed(beacon);
+  } finally {
+    rmSync(beaconRoot);
+    renameSync(`${beaconRoot}.real`, beaconRoot);
+  }
+  if (JSON.stringify(tree(deltaRoot)) !== deltaBefore) F("U15", "a link swapped in for a User agent's folder after the stores were listed let its re-embed or reset change another store's files");
+  if (seen.length) F("U15", `a link swapped in for a User agent's folder sent ${seen.some((text) => text.includes("MARK-B1")) ? "another store's" : "some"} text to the embedder`);
+  if (result?.reembedded || reset !== "none") F("U15", `a link swapped in for a User agent's folder was not refused: ${JSON.stringify({ result, reset })}`);
+  rmSync(deltaState);
+  console.log("U15 ok");
+}
+
 // U11: counts only, everywhere the Admin reads.
 {
   const leaks = [];
@@ -349,6 +454,8 @@ if (typeof core.userAgentKnowledgebaseTargets !== "function" || typeof core.user
   const audit = readFileSync(join(D, "admin", "audit.jsonl"), "utf8").split("\n").filter((line) => line.includes("\"kb_"));
   if (!audit.some((line) => line.includes("\"scope\":\"user_agent\""))) leaks.push("control: no audit line for a User store's re-embed");
   if (!log.some((line) => line.includes("a User agent's Documents knowledge base embedded again"))) leaks.push("control: no gateway log line for a User store's re-embed");
+  if (!log.some((line) => line.includes("a User agent's Documents knowledge base not embedded again"))) leaks.push("control: no gateway log line for a User store's failed re-embed");
+  if (!audit.some((line) => line.includes("\"scope\":\"user_agent\"") && line.includes("\"vectors\":\"missing\""))) leaks.push("control: no audit line for a User store's failed re-embed");
   for (const line of audit) if (/ua-[a-z0-9]/.test(line)) leaks.push(`an audit line: ${line.slice(0, 160)}`);
   if (leaks.length) F("U11", `a User agent's id where the Admin reads it: ${leaks.join("; ")}`);
   console.log("U11 ok");
