@@ -573,7 +573,7 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
   be read, the bot says so with one line (naming the file, except while replies wait for approval, when the
   line is the fixed text alone) and the message isn't sent to the agent:
   - "I can't read that file, ..." for a type that isn't read (a PDF or an Office file, for one), a file over
-    1 MB, more than 5 files, or an image over 5 MB or that isn't a PNG, JPEG, GIF or WebP: change the file.
+    1 MB, more than 5 files, or a downloaded image over 5 MB or that isn't a PNG, JPEG, GIF or WebP: change the file.
   - "I couldn't download that file, ..." when the download fails: send it again.
   Files in group chats and channels aren't read: Microsoft doesn't deliver them to a bot there.
 - **Images pasted into a message reach the agent** (#785), in a 1:1 chat, a group chat or a channel (where the
@@ -584,10 +584,11 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
   stored in the conversation's transcript, which holds a note where it was; a model that reads images keeps it in its
   Pi session file, as for an image in a Console chat (API_REFERENCE, "Images (#228)"). That holds for images other
   people paste in a group chat or channel the bot answers in, too. An image that can't be downloaded or read gets the same two lines
-  as a file. Microsoft's page ([Send and receive inline images](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/agents-inline-images))
+  as a file (one sent inside the message is the exception; see below). Microsoft's page ([Send and receive inline images](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/agents-inline-images))
   lists receiving them in all three scopes and names no manifest setting for it. Teams can also send an image inside
   the message (a `data:` address): it is read as an image in a Console chat is, with no download, and counts toward the
-  same 4. A message whose whole request is over 256 KB (a large image sent inside it, for one) gets no reply at all
+  same 4; one that isn't a base64 PNG, JPEG, GIF or WebP gets a note saying why it wasn't read, and the message still
+  goes to the agent, as in the Console. A message whose whole request is over 256 KB (a large image sent inside it, for one) gets no reply at all
   today: the gateway refuses the request before it can read it (#793).
 - **How an image is downloaded:** from the Bot Framework service the message came from, only when the image's
   address is under the message's own service address (which must be on `allowedServiceUrls` and match the message's

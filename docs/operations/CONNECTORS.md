@@ -265,7 +265,8 @@ followed with every hop's host checked, 1 MiB, text types, strict UTF-8) and put
 Console does; a file that can't be read refuses the turn with a fixed line. An image pasted into a Teams message in
 any chat goes to the turn as a Console chat image does (turn-images.ts: read by the model, described by the vision model,
 or noted), downloaded with the Bot Framework token only from under the message's own service address
-(connectors/teams-files.ts `fetchTeamsImage`, the same download path as files).
+(connectors/teams-files.ts `fetchTeamsImage`, the same download path as files); one sent inside the message (a `data:`
+address) is read by turn-images.ts's reader, never fetched, in the same 4-image count.
 
 ```jsonc
 // config.channels.teams

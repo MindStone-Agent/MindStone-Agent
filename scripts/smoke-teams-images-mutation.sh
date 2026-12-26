@@ -61,7 +61,7 @@ no token for images|packages/mindstone-gateway/src/connectors/teams.ts|    retur
 an attachment that isn't an image is taken|packages/mindstone-gateway/src/connectors/teams.ts|    if (typeof attachment?.contentType !== "string" {PIPE}{PIPE} !/^image\//i.test(attachment.contentType)) continue;|    void 0;
 images are read only in 1:1 chats|packages/mindstone-gateway/src/connectors/teams.ts|  if (typeof activity.serviceUrl !== "string" {PIPE}{PIPE} !activity.serviceUrl) return [];|  if (typeof activity.serviceUrl !== "string" {PIPE}{PIPE} activity.conversation?.conversationType !== "personal") return [];
 an image-only message is dropped|packages/mindstone-gateway/src/connectors/teams.ts|  if (!text && files.length === 0 && images.length === 0) return undefined;|  if (!text && files.length === 0) return undefined;
-the fifth image is fetched|packages/mindstone-gateway/src/index.ts|    if (turnImages.filter((entry) => entry.ok).length >= MAX_TURN_IMAGES) {|    if (false) {
+the fifth image is fetched|packages/mindstone-gateway/src/index.ts|    if (full) {\n      turnImages.push(countNote);|    if (false) {\n      turnImages.push(countNote);
 the images aren't passed to the model|packages/mindstone-gateway/src/index.ts|read, described or noted per the model.\n      ...(turnImages.length > 0 ? turnImagesMetadata({ images: turnImages, visionModel: loadedConfig.config?.routing?.visionModel }) : {}),|read, described or noted per the model.\n      ...({}),
 the vision model isn't passed|packages/mindstone-gateway/src/index.ts|read, described or noted per the model.\n      ...(turnImages.length > 0 ? turnImagesMetadata({ images: turnImages, visionModel: loadedConfig.config?.routing?.visionModel })|read, described or noted per the model.\n      ...(turnImages.length > 0 ? turnImagesMetadata({ images: turnImages, visionModel: undefined })
 the image note isn't stored|packages/mindstone-gateway/src/index.ts|, ...files.images.map(() => IMAGE_ATTACHED_NOTE)]|]
@@ -70,12 +70,14 @@ an image that isn't read is refused as unavailable|packages/mindstone-gateway/sr
 the image's address in the log line|packages/mindstone-gateway/src/index.ts|        : refuse(TEAMS_FILE_UNAVAILABLE_TEXT, "teams_file_unavailable", undefined, `an image: ${result.why}`);|        : refuse(TEAMS_FILE_UNAVAILABLE_TEXT, "teams_file_unavailable", undefined, `an image: ${result.why} ${image.contentUrl}`);
 the new wording isn't the constant|packages/mindstone-gateway/src/index.ts|and images (PNG, JPEG, GIF, WebP) up to 5 MB each.|and images up to 5 MB each.
 data: images are dropped|packages/mindstone-gateway/src/connectors/teams.ts|    if (!teamsInlineImageUrl(attachment.contentUrl) && !TEAMS_DATA_IMAGE.test(attachment.contentUrl)) continue;|    if (!teamsInlineImageUrl(attachment.contentUrl)) continue;
-data: images skip the shared count|packages/mindstone-gateway/src/index.ts|    if (turnImages.filter((entry) => entry.ok).length >= MAX_TURN_IMAGES) {|    if (!inMessage && turnImages.filter((entry) => entry.ok).length >= MAX_TURN_IMAGES) {
-data: images are fetched as hosted ones|packages/mindstone-gateway/src/index.ts|    if (inMessage) {\n      turnImages.push(|    if (false) {\n      turnImages.push(
+data: images skip the shared count|packages/mindstone-gateway/src/index.ts|      turnImages.push(read && read.ok && full ? countNote : read ?? countNote);|      turnImages.push(read ?? countNote);
+data: images are fetched as hosted ones|packages/mindstone-gateway/src/index.ts|    if (TEAMS_DATA_IMAGE.test(image.contentUrl)) {|    if (false) {
 blank text isn't left out|packages/mindstone-gateway/src/index.ts|    if (files.images.length > 0) {\n      userText = [...(userText.trim() ? [userText] : []), ...files.images|    if (files.images.length > 0) {\n      userText = [userText, ...files.images
 any attachment URL is an image's|packages/mindstone-gateway/src/connectors/teams.ts|    if (!teamsInlineImageUrl(attachment.contentUrl) && !TEAMS_DATA_IMAGE.test(attachment.contentUrl)) continue;|    void 0;
 a user name in the contentUrl is under the serviceUrl|packages/mindstone-gateway/src/connectors/teams-files.ts|  if (target.username {PIPE}{PIPE} target.password) return false;|  void 0;
 an unanswered message's images are fetched|packages/mindstone-gateway/src/index.ts|  if (!trigger.respond && connectorId === "teams" && message.images|  if (false && connectorId === "teams" && message.images
+past four, a data: image the reader can't use gets the count note|packages/mindstone-gateway/src/index.ts|      turnImages.push(read && read.ok && full ? countNote : read ?? countNote);|      turnImages.push(read && full ? countNote : read ?? countNote);
+an unanswered message's image notes aren't stored|packages/mindstone-gateway/src/index.ts|    userText = [...(userText.trim() ? [userText] : []), ...message.images.map(() => IMAGE_ATTACHED_NOTE)]|    userText = [...(userText.trim() ? [userText] : [])]
 EOT
 
 killed=0

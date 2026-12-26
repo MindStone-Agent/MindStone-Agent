@@ -99,7 +99,7 @@ export type TeamsActivity = {
  * serviceUrl, which the fetch requires a hosted image's contentUrl to be under.
  */
 /** An image sent in the message itself: a `data:` address (any form; turn-images.ts decides what is read). */
-const TEAMS_DATA_IMAGE = /^\s*data:/i;
+export const TEAMS_DATA_IMAGE = /^\s*data:/i;
 
 export function teamsActivityImages(activity: TeamsActivity): ConnectorInboundImage[] {
   if (typeof activity.serviceUrl !== "string" || !activity.serviceUrl) return [];

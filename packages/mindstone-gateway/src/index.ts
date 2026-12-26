@@ -281,7 +281,7 @@ export {
   type TeamsActivity,
 } from "./connectors/teams.js";
 import { fetchTeamsAttachment, fetchTeamsImage, TEAMS_FILE_MAX_COUNT, teamsAttachedDocumentsBlock, teamsQuotedFileName } from "./connectors/teams-files.js";
-import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, TEAMS_FIELD_GROUPS, teamsChannelConfigProblems, teamsHostOnlyChanges, teamsSectionOn, teamsStillWorkingAfterMs, teamsTokenHost } from "./connectors/teams.js";
+import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, TEAMS_FIELD_GROUPS, teamsChannelConfigProblems, teamsHostOnlyChanges, teamsSectionOn, teamsStillWorkingAfterMs, teamsTokenHost, TEAMS_DATA_IMAGE } from "./connectors/teams.js";
 import "./connectors/loopback.js";
 import "./connectors/telegram.js";
 import "./connectors/slack.js";
@@ -12723,18 +12723,21 @@ async function readTeamsFiles(params: { connectorId: string; ctx: ConnectorConte
   }
   const turnImages: TurnImage[] = [];
   const connector = images.length > 0 ? getConnector(connectorId as Parameters<typeof getConnector>[0]) : undefined;
+  const countNote: TurnImage = { ok: false, reason: `only the first ${MAX_TURN_IMAGES} images in a message are read` };
   for (const image of images) {
-    // As a Console turn: past the first MAX_TURN_IMAGES, an image is noted, not read (and here, not fetched).
-    const inMessage = /^\s*data:/i.test(image.contentUrl);
-    if (turnImages.filter((entry) => entry.ok).length >= MAX_TURN_IMAGES) {
-      turnImages.push({ ok: false, reason: `only the first ${MAX_TURN_IMAGES} images in a message are read` });
-      continue;
-    }
+    const full = turnImages.filter((entry) => entry.ok).length >= MAX_TURN_IMAGES;
     // An image sent in the message itself (a data: address): read exactly as a Console turn's image part is
     // (turn-images.ts readImagePart: PNG, JPEG, GIF or WebP by its stated type, base64; any other form gets that
-    // reader's note and the turn still runs), with no fetch and no token. It counts toward the same MAX_TURN_IMAGES.
-    if (inMessage) {
-      turnImages.push(...turnImagesFromContent([{ type: "image_url", image_url: { url: image.contentUrl } }]));
+    // reader's note and the turn still runs), with no fetch and no token. It counts toward the same MAX_TURN_IMAGES
+    // and, as in turnImagesFromContent, only one the reader could use gets the count note past it.
+    if (TEAMS_DATA_IMAGE.test(image.contentUrl)) {
+      const [read] = turnImagesFromContent([{ type: "image_url", image_url: { url: image.contentUrl } }]);
+      turnImages.push(read && read.ok && full ? countNote : read ?? countNote);
+      continue;
+    }
+    // A hosted image past the first MAX_TURN_IMAGES is noted, as a Console turn's, and never fetched.
+    if (full) {
+      turnImages.push(countNote);
       continue;
     }
     const imageToken = connector?.inboundImageToken;

@@ -144,8 +144,9 @@ const NOTE = gw.IMAGE_ATTACHED_NOTE;
 if (PHASE === "leak") {
   // FLi: the bot token and the images' path and query marker appear nowhere the gateway writes.
   const places = [join(LOG_DIR, "gateway.log"), process.env.SEER_BODIES, process.env.PLAIN_BODIES, ...walk(DATA)];
-  for (const [needle, what] of [[TOKEN_MARK, "the bot token"], [IMARK, "an image's path or query"]]) {
-    const found = places.filter((path) => path && existsSync(path) && readFileSync(path).includes(needle));
+  for (const [needle, what] of [[TOKEN_MARK, "the bot token"], [IMARK, "an image's path or query"], [PNG.slice(0, 40), "an image's data (hosted or data:)"]]) {
+    const searched = needle === PNG.slice(0, 40) ? places.filter((path) => path !== process.env.SEER_BODIES && path !== process.env.PLAIN_BODIES) : places;
+    const found = searched.filter((path) => path && existsSync(path) && readFileSync(path).includes(needle));
     same("FLi", found.map((path) => path.replace(DATA, "<data>").replace(LOG_DIR, "<logs>")), [], `files holding ${what}`);
   }
   console.log("leak ok");
@@ -280,11 +281,14 @@ if (PHASE === "main") {
   }
   // I4n: a group chat message that doesn't mention the bot: not answered, and its image is never fetched.
   {
+    const conv = "19:group-images@thread.v2";
     const requests = (await imageRequests()).length;
-    same("I4n", await post(activity("19:group-images@thread.v2", "groupChat", "I4N-MARK no mention", [image("g")])), 200, "the gateway's answer");
+    const sentBefore = (await sentList()).filter((entry) => entry.conversationId === conv).length;
+    same("I4n", await post(activity(conv, "groupChat", "I4N-MARK no mention", [image("g")])), 200, "the gateway's answer");
     await sleep(3_000);
     same("I4n", (await imageRequests()).length, requests, "requests for an unanswered message's image");
-    same("I4n", (await sentList()).filter((entry) => JSON.stringify(entry.body).includes("I4N-MARK")).length, 0, "replies");
+    same("I4n", (await sentList()).filter((entry) => entry.conversationId === conv).length, sentBefore, "replies");
+    same("I4n", storedUserTexts("I4N-MARK"), [`I4N-MARK no mention\n${NOTE}`], "the stored text (the image as a note)");
   }
   // I6: off the serviceUrl: refused, never fetched; not an inline image: skipped, the message answered.
   {
@@ -357,11 +361,13 @@ if (PHASE === "main") {
     await send("ID", activity(dm("id3"), "personal", "ID-MARK-3", [...four, dataImage("image/png")]));
     same("ID", lastUser(seer()).images.length, 4, "images the model got for four hosted images and a data: one");
     if (!lastUser(seer()).text.includes("not read: only the first 4 images in a message are read")) F("ID", "the fifth (data:) image isn't noted");
+    await send("ID", activity(dm("id3c"), "personal", "ID-MARK-3C", [...four, dataImage("image/svg+xml", Buffer.from("<svg/>").toString("base64"))]));
+    if (!lastUser(seer()).text.includes("not read: its type (image/svg+xml) is not one that is read")) F("ID", "a fifth data: image the reader can't use doesn't get the reader's own note");
     const fifth = (await botRequests("s3")).length;
     await send("ID", activity(dm("id4"), "personal", "ID-MARK-4", [dataImage("image/png"), ...four]));
     same("ID", lastUser(seer()).images.length, 4, "images the model got for a data: image and four hosted ones");
     same("ID", (await botRequests("s3")).length, fifth, "requests for the fifth image (hosted, after a data: one)");
-    same("ID", (await hostedRequests()) - hostedBefore, 7, "hosted image requests for the two messages (4, then 3)");
+    same("ID", (await hostedRequests()) - hostedBefore, 11, "hosted image requests for the three messages (4, 4, then 3)");
     // An activity over the route's 256 KiB: 413, no turn (and no reply: #793).
     const calls = seer().length;
     const big = activity(dm("id5"), "personal", "ID-MARK-5", [dataImage("image/png", "A".repeat(300 * 1024))]);
