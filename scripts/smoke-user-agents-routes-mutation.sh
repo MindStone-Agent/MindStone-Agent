@@ -91,7 +91,7 @@ run_smoke() {
 #   never given to another owner.
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
-U16 the routes with Users' agents off|packages/mindstone-gateway/src/user-api.ts|  if (!multiUserEnabled(config)) return deps.sendJson(res, 404, NOT_FOUND);|  if (false) return deps.sendJson(res, 404, NOT_FOUND);|FAIL GR2: with Users' agents off
+U16 the routes with Users' agents off|packages/mindstone-gateway/src/user-api.ts|  if (!multiUserEnabled(config) && !unlinkWhileOff) return deps.sendJson(res, 404, NOT_FOUND);|  if (false) return deps.sendJson(res, 404, NOT_FOUND);|FAIL GR2: with Users' agents off
 U17 the routes without the admin credential|packages/mindstone-gateway/src/user-api.ts|  if (!gate.allowed) return deps.sendJson(|  if (!gate.allowed && process.env.NEVER_MUT === "1") return deps.sendJson(|FAIL GR2: without the admin credential
 U17b a request with no user gets an owner|packages/mindstone-gateway/src/index.ts|    callerOf: (req) => turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)),|    callerOf: (req) => turnCallerOf({ ...forwardedUser(req), userId: forwardedUser(req).userId ?? "anyone" }, true),|FAIL UR6: raw headers with nothing recorded
 U1 the list not filtered by owner|packages/mindstone-gateway/src/user-api.ts|    .filter((agent) => callerOwns(caller, agent) && tryPathsForAgent(agent.id, { config }).ok)|    .filter((agent) => tryPathsForAgent(agent.id, { config }).ok)|FAIL GR1: User 1's list

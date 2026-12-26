@@ -42,9 +42,12 @@ set -euo pipefail
 #   X  one answer for an agent the caller can't use: for User one, User two and the Admin, the others' agents, an
 #      unknown id, a removed one and malformed ones get the same status, body and headers (compared byte for byte, with
 #      only Date left out) on GET, DELETE and PUT of the plan route, GET, POST and DELETE of the working note route,
-#      and every method of each memory route, and each audit line says agent_unavailable
+#      every method of each memory route, and POST and GET of the classification reset, and each audit line says
+#      agent_unavailable
 #   T  the agent id in the path: `..`, `%2e%2e`, double-encoded and encoded-slash traversal, a non-ua- id and an
 #      over-long id never reach a store
+#   R  the classification reset (#531 on #491) is a data route: the sink first (X holds its POST and GET), and with
+#      classification off, as here, the owner gets the gateway's plain "not found"
 #   OFF with Users' agents off, the data routes are the gateway's plain "not found", for a real id and an unknown one
 #   S  the guard (a source scan of packages/mindstone-gateway/src and its subfolders, test files included, run last),
 #      then its own rows on seeded copies of the source (GS). The scan checks references to the listed functions against an exact allowlist; it also
@@ -428,7 +431,7 @@ await group("D0", async () => {
 await group("I", async () => {
   const before = snapshot(STORE_DIRS);
   const audits = auditLines().length;
-  for (const [method, target] of [["GET", plan("ua-a1", "c1")], ["DELETE", plan("ua-a1", "c1")], ["GET", note("ua-a1", "c1")], ["GET", plan("ua-nope1", "c1")], ...MEMORY_PAIRS.map(([m, make]) => [m, make("ua-a1")]), ["GET", learnedOf("ua-nope1")]]) {
+  for (const [method, target] of [["GET", plan("ua-a1", "c1")], ["DELETE", plan("ua-a1", "c1")], ["GET", note("ua-a1", "c1")], ["GET", plan("ua-nope1", "c1")], ...MEMORY_PAIRS.map(([m, make]) => [m, make("ua-a1")]), ["GET", learnedOf("ua-nope1")], ["POST", "/user/agents/ua-a1/classification/reset"], ["POST", "/user/agents/ua-nope1/classification/reset"]]) {
     // The service token naming no user is the install caller, which owns nothing: the same 400 bytes as every /user route.
     const bare = await raw(method, target, ADMIN_TOKEN);
     const bareRoute = await raw("PATCH", "/user/agents/ua-a1", ADMIN_TOKEN);
@@ -456,7 +459,7 @@ await group("IB", async () => {
   const { recordForwardedIdentity } = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/dist/identity-signature.js");
   const before = snapshot(STORE_DIRS);
   const audits = auditLines().length;
-  for (const [method, target] of [["GET", plan("ua-a1", "c1")], ["DELETE", plan("ua-a1", "c1")], ["GET", note("ua-a1", "c1")], ...MEMORY_PAIRS.map(([m, make]) => [m, make("ua-a1")])]) {
+  for (const [method, target] of [["GET", plan("ua-a1", "c1")], ["DELETE", plan("ua-a1", "c1")], ["GET", note("ua-a1", "c1")], ...MEMORY_PAIRS.map(([m, make]) => [m, make("ua-a1")]), ["POST", "/user/agents/ua-a1/classification/reset"]]) {
     const req = { method, url: target, headers: { ...AUTH, ...ONE } };
     const headers = { "x-mindstone-user-id": "user-one", "x-mindstone-user-role": "user", "x-mindstone-conversation-id": null, "x-mindstone-history": null, "x-mindstone-parent-message-id": null };
     recordForwardedIdentity(req, { state: "unsigned", headers, signatureSent: false });
@@ -646,7 +649,7 @@ await group("X", async () => {
   const before = snapshot(STORE_DIRS);
   // For each caller: the others' real agents first, then an unknown id, a removed one and malformed ones.
   const callers = [["User one", ONE, ["ua-b1", "ua-c1"]], ["User two", TWO, ["ua-a1", "ua-c1"]], ["the Admin", ADMIN, ["ua-a1", "ua-b1"]]];
-  const pairs = [["GET", (id) => plan(id, "c1")], ["DELETE", (id) => plan(id, "c1")], ["GET", (id) => note(id, "c1")], ["PUT", (id) => plan(id, "c1")], ["POST", (id) => note(id, "c1")], ["DELETE", (id) => note(id, "c1")], ...MEMORY_PAIRS, ["DELETE", (id) => learnedOf(id)], ["GET", (id) => settingsOf(id)]];
+  const pairs = [["GET", (id) => plan(id, "c1")], ["DELETE", (id) => plan(id, "c1")], ["GET", (id) => note(id, "c1")], ["PUT", (id) => plan(id, "c1")], ["POST", (id) => note(id, "c1")], ["DELETE", (id) => note(id, "c1")], ...MEMORY_PAIRS, ["DELETE", (id) => learnedOf(id)], ["GET", (id) => settingsOf(id)], ["POST", (id) => `/user/agents/${id}/classification/reset`], ["GET", (id) => `/user/agents/${id}/classification/reset`]];
   for (const [who, headers, others] of callers) {
     const ids = [...others, "ua-nope1", "ua-zzzzzzzzzzzz", "ua-gone1", "UA-B1", "ua_b1", "ua-b1x", "default"];
     for (const [method, make] of pairs) {
@@ -664,6 +667,16 @@ await group("X", async () => {
     }
   }
   if (snapshot(STORE_DIRS) !== before) F("X", "a refused request changed a store");
+});
+
+// --- R: the classification reset (#531 on #491) on the owner mount: through the sink like every data route, and
+// with classification off (as here) the gateway's plain "not found" for the owner, as the Admin's reset is ---
+await group("R", async () => {
+  const plain = await raw("GET", "/user/no-such-route", ONE);
+  for (const [who, headers, id] of [["User one", ONE, "ua-a1"], ["User two", TWO, "ua-b1"], ["the Admin", ADMIN, "ua-c1"]]) {
+    const own = await raw("POST", `/user/agents/${id}/classification/reset`, headers);
+    if (own.status !== 404 || own.text !== plain.text) F("R", `${who} resetting their own agent with classification off: ${own.status} ${own.text}`);
+  }
 });
 
 // --- T: the agent id segment ---
@@ -935,6 +948,7 @@ const SEEDS = [
   ["a test file", { "agent-note.test.ts": `import { peekWorkingNote } ${CORE}\nexport function noteFor(key: string) { return peekWorkingNote(key); }\n` }, "agent-note.test.ts noteFor peekWorkingNote: 1 use(s)"],
   ["a namespace property (control)", { "seed-namespace.ts": `import * as core ${CORE}\nexport function seed(key: string) { return core.peekWorkingNote(key); }\n` }, "seed-namespace.ts seed peekWorkingNote: 1 use(s)"],
   ["readTodoState inside planAnswer, no store", { "agent-data-routes.ts": ["  const sessionKey = store.sessionKeyFor(input.conversationId);\n", "  const sessionKey = store.sessionKeyFor(input.conversationId);\n  void readTodoState(sessionKey);\n"] }, "agent-data-routes.ts calls readTodoState without the sink's store"],
+  ["rotateConnectorSession in the reset body, without the sink's store", { "agent-data-routes.ts": ["  const rotated = await input.withLock(() => rotateConnectorSession(store.sessionKeyFor(input.conversationId), { paths: store.paths }));\n", "  const rotated = await input.withLock(() => rotateConnectorSession(store.sessionKeyFor(input.conversationId)));\n"] }, "agent-data-routes.ts calls rotateConnectorSession without the sink's store"],
   ["peekTodoState in the admin working note route", { "index.ts": ["    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config));\n", "    void peekTodoState(sessionKey, paths);\n    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config));\n"] }, "index.ts handleAdminRequest peekTodoState: 1 use(s)"],
   ["listLearnedMemories in the admin learned route", { "index.ts": ["    const answer = learnedListAnswer(data.store,", "    void listLearnedMemories({ config: gateConfig.config, paths });\n    const answer = learnedListAnswer(data.store,"] }, "index.ts handleAdminRequest listLearnedMemories: 1 use(s)"],
   ["resolveWeightableMemories inside memoryWeightsAnswer, no store", { "agent-data-routes.ts": ["  const id = input.id;\n", "  const id = input.id;\n  void resolveWeightableMemories([id], { config: input.config });\n"] }, "agent-data-routes.ts calls resolveWeightableMemories without the sink's store"],

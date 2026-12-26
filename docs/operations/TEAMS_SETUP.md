@@ -560,12 +560,85 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
   open Approvals in the MindStone Console.)", and the approval is done in the Console. Approvals and
   proposals as Teams cards are coming ([#429](https://github.com/MindStone-Agent/MindStone-Agent/issues/429), connector parity).
 - **It only replies.** It never starts a conversation, so a person has to message the bot first.
+- **With Users' agents on, a person's 1:1 chat can go to their own agent** once they link their Teams
+  account: see [Linking Teams to MindStone accounts](#linking-teams-to-mindstone-accounts-users-agents).
 - **While the endpoint is down** (the proxy stopped, DNS wrong, the gateway restarting or not
   running), messages sent to the bot never reach MindStone, and it has no way to fetch them later: it
   answers only what arrives at `/api/messages`. Don't count on Microsoft delivering them again; ask
   people to send them again once the endpoint is back. A reply that is already queued when the
   gateway restarts is still sent, because the connector remembers where each conversation's replies
   go.
+
+## Linking Teams to MindStone accounts (Users' agents)
+
+With Users' agents on (`multiUser.enabled`), each person can link their Teams account to their MindStone
+account. Their messages to the bot in a **1:1 chat** then go to their own agent, as their own turn, the
+same as a chat in the Console. **Group chats and channels are unchanged:** they always go to the agent the
+connector uses (`routing.defaultAgentId`), linked or not. With Users' agents off, none of this applies:
+nothing is taken for a code, and every message is answered as before.
+
+**How a person links:**
+
+1. In MindStone Console, open **Settings, Account, Microsoft Teams** and choose **Get a link code**. The
+   code is four groups of four letters and digits joined by dashes, as shown, and it works once, for 10
+   minutes.
+2. In Teams, open a **1:1 chat** with the bot and send the code as the whole message, with its dashes
+   (upper or lower case; a pasted code with formatting, or another dash such as an en dash, works too).
+   The bot answers that the account is linked. That message never reaches a model and is never stored in
+   a conversation.
+3. Back in the Console, the card shows the Teams name that linked. Choose which of their agents answers in
+   Teams. With no choice made, a User's first agent (the oldest one they made) answers. An Admin's default
+   is the connector's agent, as before linking, and their own agents are offered after it.
+
+**What stays the same:**
+
+- **`allowedSenders` still applies first.** A Teams account the connector refuses gets no answer, and a
+  code it sends is ignored.
+- **A code anywhere but alone in a 1:1 chat, as shown, stops working.** In a group chat or a channel others
+  can read it, and inside other text it would be stored with that text. A code typed another way (with
+  spaces, slashes or no dashes, or with digits for its letters) is never confirmed either. In each case the
+  bot throws the code away, doesn't store the message or pass it to a model, and (in a 1:1 chat, or when
+  @mentioned) says why. Get a new code and send it alone in a 1:1 chat, as shown. Text that only looks like
+  a code (letters in groups that aren't a live code) is an ordinary message.
+- **One Teams account per MindStone account.** Linking again from another Teams account moves the link.
+  The audit log records which Teams account linked and which one it replaced.
+
+**Limits:** a person can ask for 5 codes in 10 minutes, and a Teams account can send 5 codes in 10
+minutes. Past either, they wait.
+
+**Replies that wait for approval:** with `sendPolicy: "approval_required"` on the Teams channel, replies
+are held in the install's approval queue, which the Admin reads. A person's own agent's replies never go
+there, so on such an install a linked person's 1:1 messages are answered by the connector's agent (the
+shared agent), as before linking. People are told: their Console card says "Your Admin reviews Teams
+replies before they're sent, so your Teams messages go to the shared agent, not your own", and so does the
+bot's link confirmation. MindStone's own fixed notices, such as link confirmations, are sent without
+review. Nothing an agent writes is. The gateway keeps an exact list of the notices that may skip review
+(today, only that confirmation), sends nothing else that way, and audits each one it sends
+(`connector_notice_unreviewed`, with the notice's id and the conversation, never its text). The Console's
+Teams settings and status panel say the same next to the send policy.
+
+**Unlinking and revoking:** a person can unlink in **Settings, Account, Microsoft Teams**. On the
+**Users** page an Admin sees which accounts are linked, and since when, and can revoke one there. The
+admin API's list (`GET /admin/teams/links`) also gives the Teams account and the agent chosen; never a
+message. The Console revokes an account's link when it is disabled (Disable, and Stop running work, which
+tries again) and before it is deleted (by an Admin, by its owner, or with the Console's `delete-user`
+script). A link revoked while Users' agents were off stays revoked. After an unlink or a revoke, the next
+message from that Teams account is answered as before linking. An account enabled again links again with
+a new code.
+
+**When the chosen agent can't be used** (it was removed, or isn't that person's any more), the bot answers
+"The agent you chose for Teams isn't available" and nothing is stored; the Console card says so too. They
+choose another in the Console. An agent whose model the install doesn't have is answered in words, the
+same as in the Console, with nothing stored.
+
+**Where it's kept:** `<dataDir>/connectors/teams/links.json` (mode 600) holds each link (with the Teams
+name that linked) and, for a code not yet used, only its SHA-256 hash and its expiry. If the file can't be
+read, a linked person's message gets "Teams linking isn't working on this install right now" and is not
+sent to any agent; the connector's status says why.
+
+**Resetting a Teams conversation's classification level:** with data classification on, a person can reset
+their own Teams conversation's level on one of their agents (the **Reset the classification level** button on their Teams card, which calls
+`POST /user/agents/<id>/classification/reset`). The conversation continues in a new session, as an Admin's reset does for the connector's agent.
 
 ## Settings that stay on the gateway host
 

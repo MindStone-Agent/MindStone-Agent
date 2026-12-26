@@ -1,7 +1,7 @@
 /**
  * An agent's own data outside the turn (#531; MULTI_USER_AGENTS_DESIGN.md §4.1, §4.4): the route bodies, each written
- * once and mounted twice, on the admin routes (the default store) and under `/user/agents/<ua-id>/…` (the caller's own
- * User agent).
+ * once and mounted on the admin routes (the default store), under `/user/agents/<ua-id>/…` (the caller's own User
+ * agent), or both. The classification reset (#491) is mounted under `/user/agents` only.
  *
  * - Every body here takes an AgentDataStore: the store the gateway's one sink (agentDataStore, in index.ts) resolved
  *   for this request, after the turn's owner check. No body resolves a store, names a session key from the request on
@@ -30,6 +30,7 @@ import {
   recentWeightChanges,
   resolveWeightableMemories,
   restoreLearnedMemory,
+  rotateConnectorSession,
   setMemoryWeightSettings,
   todoSettings,
   undoLearnedMemory,
@@ -99,6 +100,22 @@ export function planAnswer(store: AgentDataStore, input: { method: string | unde
     return { status: 200, body: { ok: true, cleared: true } };
   }
   return { status: 405, body: { ok: false, error: "GET or DELETE" } };
+}
+
+/**
+ * A conversation's classification level reset (#531 on #491): the conversation moves to a fresh session in this store,
+ * as the Admin's reset does for the connector's agent, so its earlier messages aren't sent to the model as chat history.
+ * The key is the turn's, from the caller (`store.sessionKeyFor`), never one from the request. `hold` keeps the store from
+ * being removed while the session moves (false: the store is gone, and the answer is `unavailable`); `withLock` is the
+ * admin write lock the Admin's reset takes.
+ */
+export async function classificationResetAnswer(
+  store: AgentDataStore,
+  input: { conversationId: string; hold: () => boolean; unavailable: unknown; withLock: <T>(work: () => T | Promise<T>) => Promise<T> },
+): Promise<RouteAnswer> {
+  if (!input.hold()) return { status: 404, body: input.unavailable };
+  const rotated = await input.withLock(() => rotateConnectorSession(store.sessionKeyFor(input.conversationId), { paths: store.paths }));
+  return { status: 200, body: { ok: true, agentId: store.agentId, generation: rotated.generation } };
 }
 
 /** What the working note answer says about the install's settings (the admin route's fields, unchanged). */
