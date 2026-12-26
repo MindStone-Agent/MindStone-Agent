@@ -69,6 +69,13 @@ an image-only message gets the attachment-only text|packages/mindstone-gateway/s
 an image that isn't read is refused as unavailable|packages/mindstone-gateway/src/index.ts|        ? refuse(TEAMS_FILE_UNSUPPORTED_TEXT, "teams_file_unsupported", undefined, `an image: ${result.why}`)|        ? refuse(TEAMS_FILE_UNAVAILABLE_TEXT, "teams_file_unavailable", undefined, `an image: ${result.why}`)
 the image's address in the log line|packages/mindstone-gateway/src/index.ts|        : refuse(TEAMS_FILE_UNAVAILABLE_TEXT, "teams_file_unavailable", undefined, `an image: ${result.why}`);|        : refuse(TEAMS_FILE_UNAVAILABLE_TEXT, "teams_file_unavailable", undefined, `an image: ${result.why} ${image.contentUrl}`);
 the new wording isn't the constant|packages/mindstone-gateway/src/index.ts|and images (PNG, JPEG, GIF, WebP) up to 5 MB each.|and images up to 5 MB each.
+data: images are dropped|packages/mindstone-gateway/src/connectors/teams.ts|    if (!teamsInlineImageUrl(attachment.contentUrl) && !TEAMS_DATA_IMAGE.test(attachment.contentUrl)) continue;|    if (!teamsInlineImageUrl(attachment.contentUrl)) continue;
+data: images skip the shared count|packages/mindstone-gateway/src/index.ts|    if (turnImages.filter((entry) => entry.ok).length >= MAX_TURN_IMAGES) {|    if (!inMessage && turnImages.filter((entry) => entry.ok).length >= MAX_TURN_IMAGES) {
+data: images are fetched as hosted ones|packages/mindstone-gateway/src/index.ts|    if (inMessage) {\n      turnImages.push(|    if (false) {\n      turnImages.push(
+blank text isn't left out|packages/mindstone-gateway/src/index.ts|    if (files.images.length > 0) {\n      userText = [...(userText.trim() ? [userText] : []), ...files.images|    if (files.images.length > 0) {\n      userText = [userText, ...files.images
+any attachment URL is an image's|packages/mindstone-gateway/src/connectors/teams.ts|    if (!teamsInlineImageUrl(attachment.contentUrl) && !TEAMS_DATA_IMAGE.test(attachment.contentUrl)) continue;|    void 0;
+a user name in the contentUrl is under the serviceUrl|packages/mindstone-gateway/src/connectors/teams-files.ts|  if (target.username {PIPE}{PIPE} target.password) return false;|  void 0;
+an unanswered message's images are fetched|packages/mindstone-gateway/src/index.ts|  if (!trigger.respond && connectorId === "teams" && message.images|  if (false && connectorId === "teams" && message.images
 EOT
 
 killed=0

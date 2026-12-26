@@ -10,12 +10,15 @@ set -euo pipefail
 #   I1  a 1:1 image reaches a model that reads images, fetched with the bot token; an image-only message too; the
 #       stored text holds the image note, never the data
 #   I4  a group chat message that mentions the bot, I5 a channel message: their images are read
+#   I4n a group chat message that doesn't mention the bot: not answered, its image never fetched
 #   I6  an image off the serviceUrl (another origin, a path outside it, dot segments): refused, never fetched; an
 #       attachment that isn't an inline image: skipped
 #   I7  a redirect to a storage host: followed, without the token
 #   I8  over 5 MiB, bytes that aren't an image, a failed download: refused, no model call, nothing stored
 #   I9  5 images: 4 read, the fifth noted as a Console turn's, never fetched
 #   I10 an image and a document in one 1:1 message: the block, the text, the image
+#   ID  an image sent in the message (a data: address): read as a Console turn's image part, never fetched; svg gets
+#       the reader's note; data: and hosted images share the 4-image count; an activity over 256 KiB: 413, no turn
 #   I12 an activity whose serviceUrl isn't allowlisted, with an image: refused, nothing fetched
 #   FLi the bot token (a marker) only in requests to the serviceUrl's host; it and the images' path and query markers
 #       nowhere the gateway writes

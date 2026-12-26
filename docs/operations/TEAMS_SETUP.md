@@ -580,11 +580,15 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
   message mentions the bot, as for any message there). A PNG, JPEG, GIF or WebP image up to 5 MB goes to the turn
   as an image in a Console chat does: a model that reads images sees it; for a model that doesn't, the vision model
   (the Console's Models page, "Vision model") describes it, or the agent is told it can't see it. Up to 4 images in a
-  message are read; the agent is told that any after the fourth weren't, as in the Console. The image isn't kept: the
-  conversation's history holds a note where it was. An image that can't be downloaded or read gets the same two lines
+  message are read; the agent is told that any after the fourth weren't, as in the Console. The image itself isn't
+  stored in the conversation's transcript, which holds a note where it was; a model that reads images keeps it in its
+  Pi session file, as for an image in a Console chat (API_REFERENCE, "Images (#228)"). That holds for images other
+  people paste in a group chat or channel the bot answers in, too. An image that can't be downloaded or read gets the same two lines
   as a file. Microsoft's page ([Send and receive inline images](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/agents-inline-images))
-  lists receiving them in all three scopes and names no manifest setting for it. An image Teams sends as a `data:`
-  address instead of a hosted one isn't read (Microsoft's Teams SDK doesn't read those either).
+  lists receiving them in all three scopes and names no manifest setting for it. Teams can also send an image inside
+  the message (a `data:` address): it is read as an image in a Console chat is, with no download, and counts toward the
+  same 4. A message whose whole request is over 256 KB (a large image sent inside it, for one) gets no reply at all
+  today: the gateway refuses the request before it can read it (#793).
 - **How an image is downloaded:** from the Bot Framework service the message came from, only when the image's
   address is under the message's own service address (which must be on `allowedServiceUrls` and match the message's
   signed token), with the bot's Bot Framework token, which goes to that host only and never across a redirect to

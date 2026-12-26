@@ -12725,8 +12725,16 @@ async function readTeamsFiles(params: { connectorId: string; ctx: ConnectorConte
   const connector = images.length > 0 ? getConnector(connectorId as Parameters<typeof getConnector>[0]) : undefined;
   for (const image of images) {
     // As a Console turn: past the first MAX_TURN_IMAGES, an image is noted, not read (and here, not fetched).
+    const inMessage = /^\s*data:/i.test(image.contentUrl);
     if (turnImages.filter((entry) => entry.ok).length >= MAX_TURN_IMAGES) {
       turnImages.push({ ok: false, reason: `only the first ${MAX_TURN_IMAGES} images in a message are read` });
+      continue;
+    }
+    // An image sent in the message itself (a data: address): read exactly as a Console turn's image part is
+    // (turn-images.ts readImagePart: PNG, JPEG, GIF or WebP by its stated type, base64; any other form gets that
+    // reader's note and the turn still runs), with no fetch and no token. It counts toward the same MAX_TURN_IMAGES.
+    if (inMessage) {
+      turnImages.push(...turnImagesFromContent([{ type: "image_url", image_url: { url: image.contentUrl } }]));
       continue;
     }
     const imageToken = connector?.inboundImageToken;
@@ -13108,7 +13116,11 @@ async function handleConnectorInboundTurn(params: {
   let userText = trigger.text || message.text;
   let turnImages: TurnImage[] = [];
   // Only a 1:1 message has files: the connector reads none from a group chat or a channel (teamsActivityFiles).
-  if (connectorId === "teams" && ((message.files && message.files.length > 0) || (message.images && message.images.length > 0))) {
+  // Read only for a message the bot answers: one it doesn't (a group message with no mention, where a trigger policy
+  // stores it as context) fetches nothing and refuses nothing; its images are kept as notes only.
+  if (!trigger.respond && connectorId === "teams" && message.images && message.images.length > 0) {
+    userText = [...(userText.trim() ? [userText] : []), ...message.images.map(() => IMAGE_ATTACHED_NOTE)].join("\n");
+  } else if (connectorId === "teams" && ((message.files && message.files.length > 0) || (message.images && message.images.length > 0))) {
     const files = await readTeamsFiles({ connectorId, ctx, message, running, channelConfig });
     if (!files.ok) return;
     if (files.block !== undefined) userText = `${files.block}\n${userText}`;

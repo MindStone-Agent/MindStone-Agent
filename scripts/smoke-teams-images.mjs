@@ -66,6 +66,8 @@ if (PHASE === "units") {
     ["http://smba.trafficmanager.net/amer/v3/attachments/a/views/original", svc, false],
     ["http://smba.trafficmanager.net/amer/v3/attachments/a/views/original", "http://smba.trafficmanager.net/amer/", false],
     ["https://smba.trafficmanager.net/amer/v3/attachments/a/views/original", undefined, false],
+    ["https://evil@smba.trafficmanager.net/amer/v3/attachments/a/views/original", svc, false],
+    ["https://u:p@smba.trafficmanager.net/amer/v3/attachments/a/views/original", svc, false],
   ]) same("IU", files.teamsUnderServiceUrl(url, base), want, `under the serviceUrl: ${url} under ${base}`);
   // IU: the format from the bytes.
   for (const [bytes, want] of [
@@ -254,9 +256,16 @@ if (PHASE === "main") {
     const requests = await botRequests("p1");
     same("I1", requests.map((r) => [r.path, (r.authorization ?? "").startsWith(`Bearer ${TOKEN_MARK}-`)]), [["bot", true]], "the Bot API request and its token");
     same("I1", storedUserTexts("I1-MARK"), [`I1-MARK what is this\n${NOTE}`], "the stored text");
-    if (holding(PNG.slice(0, 40)).length) F("I1", "an image's data is stored");
-    // An image-only message: answered; its stored text is the note alone.
+    // An image's data is kept only where Pi keeps a turn's images (its session files), as for a Console turn; the
+    // whole runtime is searched, so a copy anywhere else fails here.
+    const runtime = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
+    const where = walk(runtime).filter((path) => readFileSync(path).includes(PNG.slice(0, 40))).map((path) => path.slice(runtime.length + 1).split("/")[0]);
+    same("I1", [...new Set(where)], ["pi-sessions"], "where an image's data is kept");
+    // An image-only message: answered; its stored text is the note alone (blank text left out, as a Console turn).
+    const notesOnly = () => storedUserTexts("[An image was attached here").filter((text) => text === NOTE).length;
+    const notesBefore = notesOnly();
     const only = await send("I1", activity(dm("i1b"), "personal", undefined, [image("p1b")]));
+    same("I1", notesOnly(), notesBefore + 1, "stored texts that are the note alone, after an image-only message");
     answered("I1", only, "SEER-SAW");
     same("I1", lastUser(seer()).images.length, 1, "images the model got for an image-only message");
     // An image is something the model sees: no attachment-only stand-in, as a Console turn with an image has none.
@@ -268,6 +277,14 @@ if (PHASE === "main") {
     answered(row, replies, "SEER-SAW");
     same(row, lastUser(seer()).images.length, 1, "images the model got");
     same(row, (await botRequests(id)).length, 1, "Bot API requests");
+  }
+  // I4n: a group chat message that doesn't mention the bot: not answered, and its image is never fetched.
+  {
+    const requests = (await imageRequests()).length;
+    same("I4n", await post(activity("19:group-images@thread.v2", "groupChat", "I4N-MARK no mention", [image("g")])), 200, "the gateway's answer");
+    await sleep(3_000);
+    same("I4n", (await imageRequests()).length, requests, "requests for an unanswered message's image");
+    same("I4n", (await sentList()).filter((entry) => JSON.stringify(entry.body).includes("I4N-MARK")).length, 0, "replies");
   }
   // I6: off the serviceUrl: refused, never fetched; not an inline image: skipped, the message answered.
   {
@@ -316,13 +333,52 @@ if (PHASE === "main") {
     if (!(at("Attached document(s):") >= 0 && at("I10-BODY") > at("Attached document(s):") && at("I10-MARK") > at("I10-BODY"))) F("I10", `the block and the text: ${user.text.slice(0, 300)}`);
     same("I10", storedUserTexts("I10-MARK").map((text) => text.endsWith(`I10-MARK\n${NOTE}`)), [true], "the stored text ends with the message and the note");
   }
+  // ID: an image sent in the message itself (a data: address): read as a Console turn's image part is, never fetched.
+  {
+    const dataImage = (type, data = PNG) => ({ contentType: "image/png", contentUrl: `data:${type};base64,${data}` });
+    const requests = (await imageRequests()).length;
+    const replies = await send("ID", activity(dm("id1"), "personal", "ID-MARK-1", [dataImage("image/png")]));
+    same("ID", (await imageRequests()).length, requests, "image requests for a data: image");
+    answered("ID", replies, "SEER-SAW");
+    const user = lastUser(seer());
+    same("ID", user.images.length, 1, "images the model got for a data: image");
+    if (!user.images[0].startsWith(`data:image/png;base64,${PNG.slice(0, 20)}`)) F("ID", `the data: image the model got: ${user.images[0].slice(0, 60)}`);
+    same("ID", storedUserTexts("ID-MARK-1"), [`ID-MARK-1\n${NOTE}`], "the stored text");
+    // Another type: the reader's note, and the turn still runs, as for a Console turn.
+    const svg = await send("ID", activity(dm("id2"), "personal", "ID-MARK-2", [dataImage("image/svg+xml", Buffer.from("<svg/>").toString("base64"))]));
+    answered("ID", svg, "SEER-SAW");
+    same("ID", lastUser(seer()).images.length, 0, "images the model got for an svg data: image");
+    if (!lastUser(seer()).text.includes("not read: its type (image/svg+xml) is not one that is read")) F("ID", `the svg note: ${lastUser(seer()).text.slice(-300)}`);
+    // The shared count: four hosted images, then a data: image (the fifth, noted); a data: image first, then four
+    // hosted ones (the fourth hosted one is the fifth image: noted, never fetched).
+    const four = ["s0", "s1", "s2", "s3"].map((id) => image(id));
+    const hostedRequests = async () => (await imageRequests()).filter((r) => r.id.startsWith(`${IMARK}-s`)).length;
+    const hostedBefore = await hostedRequests();
+    await send("ID", activity(dm("id3"), "personal", "ID-MARK-3", [...four, dataImage("image/png")]));
+    same("ID", lastUser(seer()).images.length, 4, "images the model got for four hosted images and a data: one");
+    if (!lastUser(seer()).text.includes("not read: only the first 4 images in a message are read")) F("ID", "the fifth (data:) image isn't noted");
+    const fifth = (await botRequests("s3")).length;
+    await send("ID", activity(dm("id4"), "personal", "ID-MARK-4", [dataImage("image/png"), ...four]));
+    same("ID", lastUser(seer()).images.length, 4, "images the model got for a data: image and four hosted ones");
+    same("ID", (await botRequests("s3")).length, fifth, "requests for the fifth image (hosted, after a data: one)");
+    same("ID", (await hostedRequests()) - hostedBefore, 7, "hosted image requests for the two messages (4, then 3)");
+    // An activity over the route's 256 KiB: 413, no turn (and no reply: #793).
+    const calls = seer().length;
+    const big = activity(dm("id5"), "personal", "ID-MARK-5", [dataImage("image/png", "A".repeat(300 * 1024))]);
+    same("ID", await post(big), 413, "the gateway's answer to an activity over 256 KiB");
+    await sleep(1_000);
+    same("ID", seer().length, calls, "model calls for it");
+  }
   // I12: an activity whose serviceUrl isn't allowlisted, with an image under it: refused, nothing fetched.
   {
     const requests = (await imageRequests()).length;
+    const stats = async () => (await (await fetch(`${STUB}/_test/stats`)).json()).tokenRequests;
+    const tokensBefore = await stats();
     const act = activity(dm("i12"), "personal", "I12-MARK", [{ contentType: "image/png", contentUrl: imageUrl("s1st", OTHER) }], { serviceUrl: `${OTHER}/teams/` });
     same("I12", await post(act), 403, "the gateway's answer to an activity whose serviceUrl isn't allowlisted");
     await sleep(2_000);
-    same("I12", (await imageRequests()).length, requests, "image requests for it");
+    same("I12", (await imageRequests()).length, requests, "requests to the stub's Bot API for it (any path)");
+    same("I12", await stats(), tokensBefore, "token requests for it");
   }
   // FLi: the bot token went only to the serviceUrl's host, and never with a file download.
   {

@@ -246,6 +246,9 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === "GET" && url.pathname === "/_test/sent") return json(res, 200, { sent });
     if (req.method === "GET" && url.pathname === "/_test/stats") return json(res, 200, { tokenRequests, tokenRefusals, jwksFetches, heldTokens: heldTokenRequests.length });
+    // #785 slice b: any other GET is recorded with the image requests, so a row can see a fetch to a path the stub
+    // doesn't serve.
+    if (req.method === "GET") imageRequests.push({ id: url.pathname, path: "other", host: req.headers.host ?? "", authorization: typeof req.headers.authorization === "string" ? req.headers.authorization : null, at: Date.now() });
     return json(res, 404, { error: "not found" });
   } catch (error) {
     return json(res, 500, { error: String(error) });

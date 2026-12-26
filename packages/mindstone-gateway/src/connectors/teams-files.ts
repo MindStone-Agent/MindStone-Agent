@@ -297,6 +297,8 @@ export function teamsUnderServiceUrl(url: string, serviceUrl: string | undefined
     return false;
   }
   if ((base.protocol !== "https:" && !stubFilesOrigins().has(base.origin)) || target.origin !== base.origin) return false;
+  // An origin leaves out a user name and password, so they are refused here, before a token is asked for.
+  if (target.username || target.password) return false;
   const normalizeEscapes = (path: string) => path.replace(/%[0-9a-f]{2}/gi, (escape) => escape.toUpperCase());
   const basePath = `${base.pathname.replace(/\/+$/, "")}/`;
   return normalizeEscapes(target.pathname).startsWith(normalizeEscapes(basePath));

@@ -93,15 +93,21 @@ export type TeamsActivity = {
 /**
  * The images pasted into a message (#785, slice b), in any chat, as Microsoft's Teams SDK finds inline images
  * (files-accessor.ts inlineImageId at microsoft/teams.ts df4d0e0c): an `image/*` attachment whose contentUrl's path is
- * an inline image's on the Bot API. Any other attachment (a card's image, the text/html copy of the body) is skipped.
- * Each carries the activity's serviceUrl, which the fetch requires its contentUrl to be under.
+ * an inline image's on the Bot API. Teams can also send an image in the message itself, as a `data:` address
+ * ("Send and receive inline images"): that one is taken too, and read as a Console turn's image part is, never fetched.
+ * Any other attachment (a card's image, the text/html copy of the body) is skipped. Each carries the activity's
+ * serviceUrl, which the fetch requires a hosted image's contentUrl to be under.
  */
+/** An image sent in the message itself: a `data:` address (any form; turn-images.ts decides what is read). */
+const TEAMS_DATA_IMAGE = /^\s*data:/i;
+
 export function teamsActivityImages(activity: TeamsActivity): ConnectorInboundImage[] {
   if (typeof activity.serviceUrl !== "string" || !activity.serviceUrl) return [];
   const images: ConnectorInboundImage[] = [];
   for (const attachment of Array.isArray(activity.attachments) ? activity.attachments : []) {
     if (typeof attachment?.contentType !== "string" || !/^image\//i.test(attachment.contentType)) continue;
-    if (typeof attachment.contentUrl !== "string" || !teamsInlineImageUrl(attachment.contentUrl)) continue;
+    if (typeof attachment.contentUrl !== "string") continue;
+    if (!teamsInlineImageUrl(attachment.contentUrl) && !TEAMS_DATA_IMAGE.test(attachment.contentUrl)) continue;
     images.push({ contentUrl: attachment.contentUrl, serviceUrl: activity.serviceUrl });
   }
   return images;
