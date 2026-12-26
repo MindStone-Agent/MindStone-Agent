@@ -617,12 +617,18 @@ it expired: each is written as the owner's own) with `labelEntry`, as sent and a
 file that doesn't parse is still set aside, as on every edit); with the settings invalid every edit
 is refused with a fixed line naming the settings; otherwise the conversation's stored level (§3.3) is
 raised to it with `raiseConversationLevel` before the note is written. The raise carries no
-message hash, so no rewind lowers it, even when a message already holds that level, and clearing
-the note leaves it. An owner's item saved while classification was off is labeled only once it is
-sent again in a form that isn't kept as it is. The note's routes read and write it under the key
-the conversation's turns run under (`conversationTurnKey`), so after #324's reset of a connector
-conversation they reach the fresh session's note. Counting the note itself as required
-content of every turn is still step 9b.
+message hash and no run id, so no rewind lowers it and no refused turn's drop
+(`dropConversationRaise`) removes it. The edit passes `durableOnly`, so it adds its own raise
+unless a raise with neither a message hash nor a run id already holds that level: a message's
+raise, or a turn's run-tied raise, at that level doesn't stand in for it. Every other caller's
+skip is unchanged. Clearing the note leaves the level. An owner's item saved while classification
+was off is labeled only once it is sent again in a form that isn't kept as it is. The note's
+routes, the connector turn and a User agent's owner turn take the note's key from one function,
+`conversationTurnKey`: with classification on, the conversation's key as rotated in the store's
+record, and with it off, its own key. So after #324's reset of a connector conversation, the admin read reaches the fresh
+session's note. No reset reaches a User agent's conversation today, so the owner's routes and
+turn use its own key. Counting the note itself as required content of every turn is still
+step 9b.
 
 **Routing has to fit the context window.** A long `pi-session` conversation routed to a local
 model with a small window could overflow it. `routeTo` takes an ordered list, and the first model

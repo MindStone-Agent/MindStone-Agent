@@ -45,11 +45,12 @@ set -euo pipefail
 #   WA the edits' audit lines (ids and counts only), and no text of an edit, refused or someone else's, in the audit log,
 #      the gateway's log or any file of the run
 #   WC an edit's items with data classification on: every item not kept as it is (a new item, an item kept by its id
-#      with new text, a stored item's text sent with another class) is labeled; above what memory keeps the edit is
-#      refused with the fixed classification refusal (nothing written, no level raised, an audit line with no text); a
-#      text within it raises the conversation's level, with no message hash, even when a message already holds that
-#      level, so a rewind of that message doesn't lower it; a clear leaves that level; with invalid settings every edit
-#      gets the fixed invalid-settings refusal and a clear still works
+#      with new text, a stored item's text sent with another class or after it expired) is labeled; above what memory
+#      keeps the edit is refused with the fixed classification refusal (nothing written, no level raised, an audit line
+#      with no text); a text within it raises the conversation's level, with no message hash and no run, even when a
+#      message or a turn's run-tied raise already holds that level, so a rewind of that message or the drop of that
+#      turn's raise doesn't lower it, while a chat turn's raise beside a run-tied one still adds none; a clear leaves
+#      that level; with invalid settings every edit gets the fixed invalid-settings refusal and a clear still works
 #   RC the turn's prompt after an edit, an update already asking the models when the owner clears or replaces the note
 #      (in process, its decision held), a taken-back message (it closes a model's item, never the owner's), and only the
 #      owner's route writes owner_edit: an item with no sources that isn't the owner's is dropped on read, an update
@@ -71,9 +72,11 @@ set -euo pipefail
 #   RS #324's reset and the note's key (in process, last, as RS1 and RS2 write the default store): an owner-edit raise
 #      isn't reset; after a connector conversation's reset the admin route shows the note under the turn's rotated key;
 #      on a User agent's conversation rotated as a reset rotates one, the owner's GET, PUT and DELETE reach the note
-#      under the key the turn takes (conversationTurnKey), and the old key's note is unchanged
+#      under the rotated key, the owner's next turn (a real turn over HTTP, for that row only on `pi-session` with a
+#      local model stub) is given the edit and neither older note, and the old key's note is unchanged; with
+#      classification off, the admin route reads the conversation's own key even after a rotation
 #   RK a source check: every rotatedSessionKey call in the gateway's src is conversationTurnKey's, and the connector
-#      turn's key is conversationTurnKey's
+#      turn's key and a User agent's owner turn's key are conversationTurnKey's
 #   S  the guard (a source scan of packages/mindstone-gateway/src and its subfolders, test files included, run last),
 #      then its own rows on seeded copies of the source (GS). The scan checks references to the listed functions against an exact allowlist; it also
 #      fails a call in agent-data-routes.ts without `store.paths` and a data route that doesn't call the sink first.
@@ -1082,6 +1085,51 @@ await group("WC", () => withClassification(async () => {
   const placed = core.renderWorkingNote(core.readWorkingNote(clsKey("c-cls5"), clsPaths)) ?? "";
   if (!placed.includes("CLS-COPY") || level !== "confidential") F("WC", `an owner's copy of a cited item outlived its message's level: ${level} ${placed.includes("CLS-COPY")}`);
 }));
+// WC8: an item sent with a stored item's id, class and text after that item expired isn't kept: it becomes the owner's
+// and cites no message, so it is labeled, and taking back the message it was copied from leaves the level.
+await group("WC", () => withClassification(async () => {
+  const policy = core.classificationPolicyFor({ classification: { enabled: true } }).policy;
+  const hash = "e".repeat(64);
+  const expired = { id: "wn-cls00009", class: "fact", text: "CLS-EXPIRED pay with 4111 1111 1111 1111", source_entry_ids: ["m9"], answer: { class: "fact", importance: 0.5 }, models: { decision: "stub/d", writer: "stub/w" }, created: "2026-12-01T00:00:00.000Z", expires: "2026-12-02T00:00:00.000Z" };
+  core.raiseConversationLevel(policy, { sessionKey: clsKey("c-cls9"), level: "confidential", reasons: ["payment_card"], userTextHash: hash, runId: "r9" }, { paths: clsPaths });
+  core.writeWorkingNote({ version: 1, sessionKey: clsKey("c-cls9"), items: [expired], pending: [] }, clsPaths);
+  const r = await clsPut("c-cls9", [{ id: expired.id, class: expired.class, text: expired.text }]);
+  if (r.status !== 200 || r.json?.items?.[0]?.origin !== "owner_edit") F("WC", `control: the expired item sent again: ${r.status} ${r.text.slice(0, 300)}`);
+  core.lowerConversationLevelForRewind({ sessionKey: clsKey("c-cls9"), takenBack: [hash], kept: [] }, { paths: clsPaths });
+  const level = core.sidecarLevel(policy, core.readConversationSidecar(clsKey("c-cls9"), { paths: clsPaths }))?.level;
+  if (level !== "confidential") F("WC", `an expired item sent again wasn't labeled: ${level}`);
+}));
+// A chat turn's own raise (core recordTurnClassification, as the turn calls it): a turn whose newest user message has
+// no text raises with no message hash, marked with its run, so its drop (the turn refused by the last check) removes it.
+const turnRaise = (conversation, token) => core.recordTurnClassification({
+  paths: clsPaths,
+  classified: { loaded: core.classificationPolicyFor({ classification: { enabled: true } }), outcome: { outcome: "allow", level: "confidential", reasons: ["payment_card"], model: "stub/chat" }, ledger: { added: { level: "confidential", reasons: ["payment_card"] }, labels: [] }, actor: { audience: "agent_owner", agentId: "ua-a1" } },
+  entries: [],
+  sessionKey: clsKey(conversation),
+  raiseToken: token,
+  surface: "openai",
+});
+const raiseShapes = (conversation) => clsRaises(conversation).map((raise) => `${raise.level}/${raise.userTextHash ? "hash" : "-"}/${raise.runId ?? "-"}`);
+// WC9: an edit at the level a turn's run-tied raise already holds still adds its own raise, so when that turn's raise
+// is dropped, the level still holds the note's text.
+await group("WC", () => withClassification(async () => {
+  const policy = core.classificationPolicyFor({ classification: { enabled: true } }).policy;
+  turnRaise("c-cls10", "run-10");
+  if (JSON.stringify(raiseShapes("c-cls10")) !== JSON.stringify(["confidential/-/run-10"])) F("WC", `control: the turn's run-tied raise: ${JSON.stringify(raiseShapes("c-cls10"))}`);
+  const r = await clsPut("c-cls10", [{ class: "fact", text: "CLS-RUN pay with 4111 1111 1111 1111" }]);
+  const dropped = core.dropConversationRaise({ sessionKey: clsKey("c-cls10"), runId: "run-10" }, { paths: clsPaths });
+  const placed = core.renderWorkingNote(core.readWorkingNote(clsKey("c-cls10"), clsPaths)) ?? "";
+  if (r.status !== 200 || dropped !== 1 || !placed.includes("CLS-RUN")) F("WC", `control: the edit and the turn's drop: ${r.status} ${dropped} ${placed.includes("CLS-RUN")}`);
+  const level = core.sidecarLevel(policy, core.readConversationSidecar(clsKey("c-cls10"), { paths: clsPaths }))?.level;
+  if (level !== "confidential") F("WC", `after a turn's run-tied raise was dropped, the level didn't hold the edit's text: ${level ?? "default"} ${JSON.stringify(raiseShapes("c-cls10"))}`);
+}));
+// WC10 (WC9's control): a chat turn's raise beside a run-tied raise at its level adds none, as before; only the
+// edit's raise leaves run-tied raises out.
+await group("WC", () => withClassification(async () => {
+  turnRaise("c-cls11", "run-11a");
+  turnRaise("c-cls11", "run-11b");
+  if (JSON.stringify(raiseShapes("c-cls11")) !== JSON.stringify(["confidential/-/run-11a"])) F("WC", `a chat turn's raise beside a run-tied raise at its level added another: ${JSON.stringify(raiseShapes("c-cls11"))}`);
+}));
 
 // --- X: one answer for every agent the caller can't use ---
 await group("X", async () => {
@@ -1191,12 +1239,66 @@ await group("RS", () => withClassification(async () => {
   const got = await raw("GET", `/admin/memory/working-note?sessionKey=${encodeURIComponent(base)}`, ADMIN);
   if (got.status !== 200 || textsOf(got) !== "RS2-NEW the venue is Room 5") F("RS", `after a connector conversation's reset, the admin route showed a note its turn doesn't read: ${got.status} ${textsOf(got)}`);
 }));
+// The owner's own turn on ua-a1 over HTTP (RS3): for that row only, the install runs `pi-session` on a local model stub
+// started here (no model is called, nothing leaves the machine), with chat completions on. The turn is signed in the
+// chat scope, as the Console signs it. Returns the turn's answer and the prompts the stub was sent.
+const { createServer: createStubServer } = await import("node:http");
+const ownerTurn = async (conversation, text) => {
+  const prompts = [];
+  const textOf = (c) => (typeof c === "string" ? c : Array.isArray(c) ? c.map((p) => (typeof p === "string" ? p : p?.text ?? "")).join("") : "");
+  const stub = createStubServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method === "GET" && req.url?.startsWith("/v1/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ object: "list", data: [{ id: "chat", object: "model" }] }));
+      }
+      if (!(req.method === "POST" && req.url?.startsWith("/v1/chat/completions"))) { res.writeHead(404); return res.end("{}"); }
+      let parsed = {};
+      try { parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"); } catch {}
+      const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+      prompts.push(messages.map((m) => `${m?.role}: ${textOf(m?.content)}`).join("\n"));
+      const created = Math.floor(Date.now() / 1000);
+      const content = "STUB-REPLY-OK";
+      if (parsed.stream) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const head = { id: "c1", object: "chat.completion.chunk", created, model: parsed.model };
+        res.write(`data: ${JSON.stringify({ ...head, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ ...head, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ ...head, choices: [], usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 } })}\n\n`);
+        res.write("data: [DONE]\n\n");
+        return res.end();
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: "c1", object: "chat.completion", created, model: parsed.model, choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }], usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 } }));
+    });
+  });
+  await new Promise((resolve) => stub.listen(0, "127.0.0.1", resolve));
+  const agentDir = join(process.env.UNIT_DIR, "turn-pi-agent");
+  const registered = core.upsertIsolatedProvider(agentDir, "stub", { name: "Ollama stub", baseUrl: `http://127.0.0.1:${stub.address().port}/v1`, api: "openai-completions", apiKey: "stub-key", models: [{ id: "chat", contextWindow: 32000 }] }, { replace: true });
+  if (!registered.wrote) F("RS", `control: the turn's model stub wasn't registered: ${registered.error}`);
+  let before;
+  editConfig((c) => {
+    before = { routing: c.routing, http: c.gateway.http };
+    c.routing = { mode: "pi-session", defaultAgentId: "default", defaultModel: "stub/chat", pi: { agentDir, noSkills: true, noContextFiles: true } };
+    c.gateway.http = { chatCompletions: { enabled: true }, responses: { enabled: false } };
+  });
+  try {
+    const identity = { "x-mindstone-user-role": "user", "x-mindstone-user-id": "user-one", "x-mindstone-conversation-id": conversation };
+    const body = { model: "mindstone/ua-a1", messages: [{ role: "user", content: text }] };
+    const answer = await raw("POST", "/v1/chat/completions", signedHeaders({ privateKey, headers: identity, scope: "chat", model: body.model }), { body, sign: false });
+    return { answer, prompts };
+  } finally {
+    editConfig((c) => { c.routing = before.routing; c.gateway.http = before.http; });
+    await new Promise((resolve) => stub.close(resolve));
+  }
+};
 // RS3: the owner's routes follow the turn's key wherever it rotates. A User agent's conversation rotated as a reset
 // rotates one (no reset reaches a User agent's conversation today): the GET shows the note under the rotated key, a PUT
-// writes there and leaves the old key's note as it was, the key the turn takes (conversationTurnKey) reads the edit,
-// and a DELETE clears that note.
+// writes there and leaves the old key's note as it was, the owner's next turn (a real turn over HTTP, whose key the
+// gateway builds) is given the edit and neither older note, and a DELETE clears that note.
 await group("RS", () => withClassification(async () => {
-  const { conversationTurnKey } = await import(GW_DIST + "/agent-data-routes.js");
   const base = clsKey("c-rot3");
   core.writeWorkingNote({ version: 1, sessionKey: base, pending: [], items: [cited("wn-rs300001", "RS3-OLD the venue is Room 4")] }, clsPaths);
   const rotated = core.rotateConnectorSession(base, { paths: clsPaths }).sessionKey;
@@ -1205,15 +1307,30 @@ await group("RS", () => withClassification(async () => {
   const got = await raw("GET", note("ua-a1", "c-rot3"), ONE);
   if (got.status !== 200 || textsOf(got) !== "RS3-NEW the venue is Room 5") F("RS", `after a rotation, the owner's GET showed a note the turn doesn't read: ${got.status} ${textsOf(got)}`);
   const put = await clsPut("c-rot3", [{ class: "fact", text: "RS3-EDIT the venue is Room 6" }]);
-  const turnKey = conversationTurnKey(base, core.classificationPolicyFor({ classification: { enabled: true } }), clsPaths);
-  const placed = core.renderWorkingNote(core.readWorkingNote(turnKey, clsPaths)) ?? "";
-  if (put.status !== 200 || turnKey !== rotated || !placed.includes("RS3-EDIT") || !readFileSync(core.workingNoteFile(base, clsPaths)).equals(oldBytes)) F("RS", `after a rotation, the owner's PUT didn't edit the note the turn reads: ${put.status} ${turnKey} ${placed.includes("RS3-EDIT")}`);
+  const placed = core.renderWorkingNote(core.readWorkingNote(rotated, clsPaths)) ?? "";
+  if (put.status !== 200 || !placed.includes("RS3-EDIT") || !readFileSync(core.workingNoteFile(base, clsPaths)).equals(oldBytes)) F("RS", `after a rotation, the owner's PUT didn't edit the rotated key's note: ${put.status} ${placed.includes("RS3-EDIT")}`);
+  const turn = await ownerTurn("c-rot3", "RS3-TURN where do we meet");
+  if (turn.answer.status !== 200 || turn.prompts.length === 0) F("RS", `control: the owner's turn after a rotation: ${turn.answer.status} ${turn.answer.text.slice(0, 300)} (${turn.prompts.length} model calls)`);
+  const prompt = turn.prompts.find((p) => p.includes("RS3-TURN where do we meet")) ?? "";
+  if (!prompt.includes("RS3-EDIT the venue is Room 6") || prompt.includes("RS3-OLD") || prompt.includes("RS3-NEW")) F("RS", `after a rotation, the owner's next turn wasn't given the owner's edit: ${["RS3-EDIT", "RS3-OLD", "RS3-NEW"].filter((mark) => prompt.includes(mark)).join() || "no note"}`);
   const del = await raw("DELETE", note("ua-a1", "c-rot3"), ONE);
   if (del.status !== 200 || del.json?.cleared !== true || core.renderWorkingNote(core.readWorkingNote(rotated, clsPaths)) !== undefined || !readFileSync(core.workingNoteFile(base, clsPaths)).equals(oldBytes)) F("RS", `after a rotation, the owner's DELETE didn't clear the note the turn reads: ${del.status} ${del.text.slice(0, 200)}`);
 }));
-// RK: the turn and the routes take the note's key from one function. A source check: every call of the core's
+// RS4: with classification off, the note's key is the conversation's own, even when a reset rotated it while
+// classification was on (the connector turn then runs under its own key too).
+await group("RS", async () => {
+  const dpaths = core.defaultAgentPaths();
+  const base = "agent:default:connector:smoke:direct:rs4";
+  core.writeWorkingNote({ version: 1, sessionKey: base, pending: [], items: [cited("wn-rs400001", "RS4-BASE the venue is Room 4")] }, dpaths);
+  const rotated = core.rotateConnectorSession(base, { paths: dpaths }).sessionKey;
+  core.writeWorkingNote({ version: 1, sessionKey: rotated, pending: [], items: [cited("wn-rs400002", "RS4-ROTATED the venue is Room 5")] }, dpaths);
+  const got = await raw("GET", `/admin/memory/working-note?sessionKey=${encodeURIComponent(base)}`, ADMIN);
+  if (got.status !== 200 || textsOf(got) !== "RS4-BASE the venue is Room 4") F("RS", `with classification off, the admin route didn't read the conversation's own key: ${got.status} ${textsOf(got)}`);
+});
+// RK: the turns and the routes take the note's key from one function. A source check: every call of the core's
 // rotatedSessionKey in the gateway's src is conversationTurnKey's own (agent-data-routes.ts), and the connector turn's
-// key is conversationTurnKey's. A turn that read its key another way, with no such call, is outside what it sees.
+// key and a User agent's owner turn's key are conversationTurnKey's. A turn that read its key another way, with no such
+// call, is outside what it sees.
 await group("RK", async () => {
   const src = join(process.env.PROJECT_ROOT, "packages/mindstone-gateway/src");
   const calls = {};
@@ -1221,6 +1338,7 @@ await group("RK", async () => {
   walk(src);
   if (JSON.stringify(calls) !== JSON.stringify({ "agent-data-routes.ts": 1 })) F("RK", `the turn's key is rotated outside conversationTurnKey: ${JSON.stringify(calls)}`);
   if (!readFileSync(join(src, "index.ts"), "utf8").includes("  const sessionKey = conversationTurnKey(baseSessionKey, connectorClassification, store.paths);\n")) F("RK", "the connector turn's key isn't conversationTurnKey's");
+  if (!readFileSync(join(src, "index.ts"), "utf8").includes("        sessionKey: conversationTurnKey(userAgentSessionKey(caller, agentId, forwarded.conversationId), classificationPolicyFor(config), owned.paths),\n")) F("RK", "a User agent's turn key isn't conversationTurnKey's");
 });
 
 if (failed) { console.error(`${failed} group(s) failed`); process.exit(1); }

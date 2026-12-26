@@ -2861,7 +2861,8 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
         model,
         agentId,
         senderId: caller.userId,
-        sessionKey: userAgentSessionKey(caller, agentId, forwarded.conversationId),
+        // The key the turn runs under comes from conversationTurnKey, as the working-note routes take it (#782).
+        sessionKey: conversationTurnKey(userAgentSessionKey(caller, agentId, forwarded.conversationId), classificationPolicyFor(config), owned.paths),
       };
     }
   }

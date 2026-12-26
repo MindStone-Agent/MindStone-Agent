@@ -127,11 +127,12 @@ export type WorkingNoteSettings = { enabled: boolean; backgroundUpdates: boolean
 /**
  * The session key a conversation's turns run under now, and so the key its working note is read and written under: the
  * conversation's own key, or, with classification on, after #324's reset (§3.3) the rotated one (`<key>:reset-<n>`).
- * The connector turn (index.ts) and every working-note route (the admin GET, and the owner's GET, PUT and DELETE, through
- * the bodies below) take the key from this function, so a route never shows or edits a note the turn doesn't read. A
- * turn whose key never rotates (a Console or REST turn: #324's reset is a connector conversation's only) runs under its
- * own key, which is what this returns for it; any surface whose key can rotate takes its key from here. A rotations
- * record that can't be read throws (the core never falls back to the old key).
+ * The connector turn and a User agent's owner turn (index.ts) and every working-note route (the admin GET, and the
+ * owner's GET, PUT and DELETE, through the bodies below) take the key from this function, so a route never shows or
+ * edits a note the turn doesn't read. A turn whose key never rotates (a Console or REST turn on the default store:
+ * #324's reset is a connector conversation's only) runs under its own key, which is what this returns for it; any
+ * surface whose key can rotate takes its key from here. A rotations record that can't be read throws (the core never
+ * falls back to the old key).
  */
 export function conversationTurnKey(baseSessionKey: string, classification: LoadedClassificationPolicy, paths: AgentPaths): string {
   return classification.enabled ? rotatedSessionKey(baseSessionKey, { paths }) : baseSessionKey;
@@ -307,8 +308,9 @@ export function workingNoteReplaceAnswer(store: AgentDataStore, input: { convers
   // message's level backs it (a rewind of a message its text was copied from lowers that level, and no retraction
   // closes an owner's item). Its text is labeled, as sent and as stored (masking takes a credential out of the stored
   // line, so the sent text is labeled too). Above what memory keeps, the edit is refused; otherwise the conversation's
-  // level is raised to it before the write, so the next turn routes on it. The raise cites no message, so no rewind
-  // lowers it, and a clear leaves it.
+  // level is raised to it before the write, so the next turn routes on it. The raise cites no message and no run, so no
+  // rewind and no refused turn's drop lowers it (durableOnly: a turn's run-tied raise at that level doesn't stand in
+  // for it), and a clear leaves it.
   const { policy } = input.classification;
   if (policy.enabled) {
     const labels = wanted.filter((_, i) => items[i] === draft[i])
@@ -318,7 +320,7 @@ export function workingNoteReplaceAnswer(store: AgentDataStore, input: { convers
     if (levelRank(policy.order, level) > levelRank(policy.order, policy.memoryMaxLevel)) {
       return refused(422, { error: WORKING_NOTE_CLASSIFIED_REFUSAL, code: "classification_refused" }, { reason: "classification", target: "working_note" });
     }
-    raiseConversationLevel(policy, { sessionKey: noteKey, level, reasons: [...new Set(labels.flatMap((label) => label.reasons ?? []))] }, { paths: store.paths });
+    raiseConversationLevel(policy, { sessionKey: noteKey, level, reasons: [...new Set(labels.flatMap((label) => label.reasons ?? []))], durableOnly: true }, { paths: store.paths });
   }
   // The unread owner messages, the taken-back list and the dropped count stay as they are: only the items change.
   writeWorkingNote({ ...note, items, updatedAt: now.toISOString() }, store.paths);
