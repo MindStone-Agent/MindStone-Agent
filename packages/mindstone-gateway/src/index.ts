@@ -114,6 +114,8 @@ import { conversationIdOf, learnedListAnswer, learnedUndoAnswer, memorySettingsA
 import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
 import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
 import { adminAgentsWriteDepsWithLock, withAdminWriteLock } from "./admin-write-lock.js";
+import { handleUsersAgentsRequest } from "./users-agents-api.js";
+import { USERS_AGENTS_OFF_CODE, USERS_AGENTS_OFF_TEXT, readMultiUserMigrationMarker } from "@mindstone-agent/core";
 import { AGENT_RENAME_PROPOSAL_INSTRUCTIONS, renameTargetOf } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
@@ -2131,25 +2133,45 @@ async function proposalRepairAnswer(config: MindStoneConfig | undefined, modelId
 export function agentIdFromModel(config: MindStoneConfig | undefined, model: string, metadataAgentId: unknown, audience: RouteAudience = "owner"): string {
   if (typeof metadataAgentId === "string" && metadataAgentId) return metadataAgentId;
   const m = /^mindstone\/([A-Za-z0-9_.-]+)$/.exec(model);
-  // Users' agents on (#391): a "ua-" id names that User agent, never "default"; its owner is checked where its store is
-  // resolved (turnAgentStore), and anyone else is refused. A model that spells one another way than `mindstone/<id>`
-  // (another case, full-width forms, spaces, zero-width or control characters, more than one slash, no "mindstone/") is
-  // refused too: never the default agent. Other strings that are not a ua- id keep the fallback to "default".
-  if (m && multiUserEnabled(config) && claimsUserAgent(m[1])) return m[1];
-  if (multiUserEnabled(config) && looksLikeUserAgentModel(model)) return NOT_A_USER_AGENT_ID;
+  // Exact identity (#555): only a `mindstone/<id>` written exactly names an agent. Users' agents on (#391): an exact
+  // "ua-" id names that User agent, never "default"; its owner is checked where its store is resolved (turnAgentStore).
+  // Any other spelling is not an agent: for a User it falls back to "default" like an unknown id (#137); from the
+  // service token or an Admin, consoleTurnCaller refuses a `mindstone/` model that isn't exactly in the caller's list
+  // (namesUnlistedId), and a model written without exactly that prefix is a provider's model id.
+  if (m && multiUserEnabled(config) && m[1].startsWith("ua-")) return m[1];
   if (m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]) && mayAddressAgent(config, m[1], audience)) return m[1];
+  // Users' agents off (#555): an exact User agent model is refused (consoleTurnCaller answers that they are off), never
+  // answered by the default agent. A configured agent whose id takes the prefix keeps working while off.
+  if (m && !multiUserEnabled(config) && m[1].startsWith("ua-") && !(config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]))) return NOT_A_USER_AGENT_ID;
   return "default";
 }
 
-/** A refused stand-in for a model that looks like a User agent but isn't written exactly (#391): never a valid id. */
+/** A refused stand-in for an exact User agent model while Users' agents are off (#555): never a valid id. */
 const NOT_A_USER_AGENT_ID = "ua-";
 
-/** A model id that spells a User agent's, folded as below, with or without "mindstone/" (the hyphen only). */
-function looksLikeUserAgentModel(model: string): boolean {
-  // Folded the way session keys are (#391): whatever its case, full-width forms, spaces, or zero-width and control
-  // characters, a spelling of a ua- id is answered as an agent this request can't use.
-  const folded = model.normalize("NFKC").replace(/[\s\p{Cc}\p{Cf}]/gu, "").toLowerCase();
-  return /^(mindstone\/+)?ua-/.test(folded);
+/** The answer to a model or metadata.agentId the caller's own model list doesn't hold (#555, Rule A). */
+const MODEL_NOT_LISTED_CODE = "model_not_found";
+const MODEL_NOT_LISTED_TEXT = "That model isn't in your model list. Choose one from the list.";
+
+/**
+ * Rule A (#555), for the service token and Admins: whether a turn names an id that isn't exactly one this caller may
+ * use. One check runs. When a metadata.agentId is sent (the service token's, or an unsigned Admin's; a signed
+ * request's is dropped before this), only that id is checked: it must be `default`, a configured agent id, or start
+ * with "ua-" exactly (that goes on to the owner check and its own refusal), and the model isn't checked (#779).
+ * Otherwise the model is checked: a `mindstone/...` model must be exactly an id of the caller's own model list
+ * (openAiModels: its agents, the default-model entries, its own User agents), or `mindstone/default`, or an exact
+ * `mindstone/ua-...` (the owner check, or the off answer). Other models (a provider's own ids) keep today's routing.
+ * On chat completions, consoleTurnCaller passes "mindstone/default" for a title or summary request's model.
+ */
+function namesUnlistedId(config: MindStoneConfig | undefined, model: string, metadataAgentId: unknown, caller: TurnCaller): boolean {
+  if (typeof metadataAgentId === "string" && metadataAgentId) {
+    const id = metadataAgentId;
+    return !(id === "default" || id.startsWith("ua-") || Boolean(config?.agents && Object.prototype.hasOwnProperty.call(config.agents, id)));
+  }
+  if (!model.startsWith("mindstone/")) return false;
+  if (model === "mindstone/default" || /^mindstone\/ua-[A-Za-z0-9_.-]+$/.test(model)) return false;
+  const listed = (openAiModels(config, "owner", caller) as { data: Array<{ id: string }> }).data.map((entry) => entry.id);
+  return !listed.includes(model);
 }
 
 // mayAddressAgent (#137) is core's (config/removed-agents.ts): the Agents page records with it whether Users could use
@@ -2183,8 +2205,17 @@ function removedAgentFor(config: MindStoneConfig | undefined, namedId: string | 
  * never the user, sender, session or message.
  */
 const AGENT_REMOVED_LOG_SURFACES: ReadonlySet<string> = new Set(["openai-chat-completions", "openai-responses", "gateway-rpc", "gateway-rest", "gateway-app-engine", "connector", "delegate"]);
-function logAgentRemoved(surface: string, agentId: string, connectorId?: string, hold?: "reply not sent: approval_required"): void {
+function logAgentRemoved(surface: string, agentId: string, connectorId?: string, hold?: "reply not sent: approval_required", code?: string): void {
   const listed = AGENT_REMOVED_LOG_SURFACES.has(surface) ? surface : "unlisted";
+  // Users' agents off (#555): the same answer, its own line (no id: the model named one only by its spelling).
+  if (code === MODEL_NOT_LISTED_CODE) {
+    console.warn(`[mindstone] model_not_found: a ${listed} turn named an id that isn't in its caller's model list and was refused; nothing was stored.`);
+    return;
+  }
+  if (code === USERS_AGENTS_OFF_CODE) {
+    console.warn(`[mindstone] multi_user_off: a ${listed} turn named a User agent while Users' agents are off and was refused; nothing was stored.`);
+    return;
+  }
   const connector = listed === "connector" && connectorId && getConnector(connectorId as Parameters<typeof getConnector>[0]) ? ` ${connectorId}` : "";
   console.warn(`[mindstone] agent_removed: a ${listed}${connector} turn${hold ? ` (${hold})` : ""} named a removed agent (${shownInMessage(agentId, 64)}) and was refused; nothing was stored.`);
 }
@@ -2800,7 +2831,7 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
       senderId: string;
       sessionKey: string;
       /** The request names an agent the Admin removed (#675): the entry point refuses it before anything is stored or asked. */
-      removed?: { id: string; code: string; text: string };
+      removed?: { id: string; code: string; text: string; status?: number };
     } {
   const forwarded = forwardedUser(req);
   const roleHeaderSent = roleHeaderSentOf(req);
@@ -2835,13 +2866,25 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   // metadata.agentId, else the model's `mindstone/<id>`), never the resolved one, which is already `default`. Not for
   // the gateway's own title and summary requests. A User is told only about an agent Users could use when it was
   // removed; for any other, the request goes on as for an id the User can't use.
-  let removed: { id: string; code: string; text: string } | undefined;
+  let removed: { id: string; code: string; text: string; status?: number } | undefined;
   if (!isTitleRequest(config, input.model) && !isSummaryRequest(config, input.model)) {
     const namedAgentId = typeof metadata.agentId === "string" && metadata.agentId ? metadata.agentId : /^mindstone\/([A-Za-z0-9_.-]+)$/.exec(model)?.[1];
     const removedEntry = removedAgentFor(config, namedAgentId);
     if (removedEntry && (audience === "owner" || removedEntry.usersCouldAsk === true)) removed = { id: removedEntry.id, ...removedAgentRefusal(removedEntry) };
   }
+  // Users' agents off (#555): a turn naming a User agent's model gets "Users' agents are off on this install", with
+  // nothing stored and no model asked (the removed agent's answer), never the default agent.
+  if (agentId === NOT_A_USER_AGENT_ID && !multiUserEnabled(config)) removed = { id: agentId, code: USERS_AGENTS_OFF_CODE, text: USERS_AGENTS_OFF_TEXT, status: 404 };
   const caller = turnCallerOf(forwarded, roleHeaderSent);
+  // Rule A (#555): from the install's service token or an Admin (the owner audience), a model or metadata.agentId that
+  // isn't exactly an id of this caller's model list is refused, with nothing stored and no model asked (the removed
+  // agent's answer). Users keep the default agent's answer for an unknown or a hidden id (#137, #675), so nothing tells
+  // them which hidden ids exist.
+  // The gateway's own title and summary requests exist on chat completions only, where they run no agent turn, so their
+  // model is no id to check; their metadata.agentId still names the usage row's agent, so it gets the same check
+  // ("mindstone/default" has no model branch). On /v1/responses these two ids are ordinary models and get the model check.
+  const titleOrSummary = channel === "openai-chat-completions" && (isTitleRequest(config, input.model) || isSummaryRequest(config, input.model));
+  if (audience === "owner" && !removed && namesUnlistedId(config, titleOrSummary ? "mindstone/default" : model, metadata.agentId, caller)) removed = { id: model, code: MODEL_NOT_LISTED_CODE, text: MODEL_NOT_LISTED_TEXT, status: 404 };
   // A User agent (#391), with Users' agents on: its owner's own turn runs as "agent_owner" in a session of its own,
   // `user:<user>:<agent>:<conversation>`, whatever the request's metadata says. Anyone else's request for it goes on to
   // the entry point's store check, which refuses it before anything is stored.
@@ -5713,6 +5756,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     await handleShellToolsRequest(req, res, { configPath, dataDir: paths.dataDir, userId });
     return;
   }
+  if (url.pathname === "/admin/users-agents") return handleUsersAgentsRequest(req, res, { configPath, dataDir: paths.dataDir, userId }, usersAgentsDeps(paths.dataDir));
   // The Agents page's routes (#534): every agent the config defines, and what the form offers. Admins only (the gate
   // above); Users' own agents are never here (design §4.4).
   if (url.pathname === "/admin/agents" || url.pathname.startsWith("/admin/agents/")) {
@@ -5736,6 +5780,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       supervisor: supervisor ?? null,
       ...(evidence ? { supervisorConfirmed: evidence.ok, supervisorDetail: evidence.detail } : {}),
       startedAt: GATEWAY_STARTED_AT,
+      bootId: GATEWAY_BOOT_ID,
+      // Users' agents as this process reads them (#555), for a caller waiting for a restart after switching them.
+      multiUser: { enabled: multiUserEnabled(gateConfig.config), migrationVersion: (() => { const marker = readMultiUserMigrationMarker(paths.dataDir); return marker.state === "ok" ? marker.marker.version : null; })() },
       recentStarts: recentGatewayStarts(paths).length,
       // Signed forwarded identity (#394): whether this request's signature verified, and with which key.
       identity: identityStatusOf(req),
@@ -5972,6 +6019,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals });
     sendJson(res, 200, {
       ok: true,
+      // The process that made this report (#555): a caller after a restart keeps only a report from the new one.
+      bootId: GATEWAY_BOOT_ID,
       report: {
         ...report,
         checks: report.checks.map((entry) => ({
@@ -6486,7 +6535,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     recordRestart(paths, recent);
     restartRequested = true;
     appendAdminAudit(paths.dataDir, { userId, action: "restart_requested", supervisor });
-    sendJson(res, 202, { ok: true, restarting: true, supervisor, startedAt: GATEWAY_STARTED_AT });
+    sendJson(res, 202, { ok: true, restarting: true, supervisor, startedAt: GATEWAY_STARTED_AT, bootId: GATEWAY_BOOT_ID });
     res.once("finish", () => {
       if (supervisor === "managed") spawnRestartHelper(managedRestartPlan(paths) as ManagedRestartPlan, paths);
       // The gateway's own shutdown (main.ts): stop listening, stop the
@@ -8821,6 +8870,9 @@ const STORED_ID_NOTE = "an agent, persona or workflow id already in the gateway 
  */
 const HOST_ONLY_CONFIG_PATH = new RegExp([
   /^gateway\.(auth|admin|consoleIdentity)(\.|$)/,
+  // Users' agents (#555): switched only through PUT /admin/users-agents, never by a generic config write, and never
+  // carried inside another section (nothing else has a multiUser key).
+  /^(.+\.)?multiUser(\.|$)/,
   /^routing\.pi\.(agentDir|additionalExtensionPaths|additionalSkillPaths|additionalPromptTemplatePaths|additionalThemePaths)(\.|$)/,
   /^routing\.mock\.captureFile(\.|$)/,
   /^workspace\.root(\.|$)/,
@@ -9439,6 +9491,12 @@ function parseProviderRegistration(
 /** A JSON object body, or an error response (then undefined). */
 /** When this gateway process started, so the Console can see a restart happen (#90). */
 const GATEWAY_STARTED_AT = new Date().toISOString();
+/**
+ * This process's boot id (#555): random, made once at start, so a caller waiting for a restart can tell the new
+ * process from the old one (startedAt has millisecond resolution and a clock can step back). Returned by
+ * GET /admin/status, PUT /admin/users-agents, POST /admin/restart and GET /admin/doctor; never on /health.
+ */
+const GATEWAY_BOOT_ID = randomUUID();
 
 const SUPERVISORS = ["launchd", "managed", "systemd", "docker"] as const;
 type Supervisor = (typeof SUPERVISORS)[number];
@@ -10785,6 +10843,22 @@ function auditFinishedUpdateRun(dataDir: string, status: Record<string, unknown>
   }
 }
 
+/** The switch route's deps (#555): the admin write lock, the audit log, and the key id this request verified with. */
+function usersAgentsDeps(dataDir: string): Parameters<typeof handleUsersAgentsRequest>[3] {
+  return {
+    sendJson,
+    readBody: readAdminBody,
+    readConfig: readGatewayConfigFile,
+    configEtagOf: (configPath) => configEtag(readConfigText(configPath)),
+    ifMatchSatisfied,
+    advancedSettings: () => readAdminPermissions(dataDir).advancedSettings,
+    audit: (event) => appendAdminAudit(dataDir, event),
+    adminLock: withAdminWriteLock,
+    bootId: GATEWAY_BOOT_ID,
+    verifiedKid: (req) => { const identity = forwardedIdentityOf(req); return identity.state === "signed" && identity.scope === "request" ? identity.kid : undefined; },
+  };
+}
+
 function appendAdminAudit(dataDir: string, event: Record<string, unknown>): void {
   mkdirSync(`${dataDir}/admin`, { recursive: true });
   // Caller-chosen strings (user id, path) are capped so one entry stays small.
@@ -11305,8 +11379,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // A removed agent (#675): a 410 `agent_removed` for every caller (this route's rule, as for #561 and #638), with
     // nothing stored and no model asked.
     if (caller.removed) {
-      logAgentRemoved("openai-responses", caller.removed.id);
-      sendJson(res, AGENT_REMOVED_STATUS, openAiError(caller.removed.text, "invalid_request_error", caller.removed.code), AGENT_REMOVED_HEADERS);
+      logAgentRemoved("openai-responses", caller.removed.id, undefined, undefined, caller.removed.code);
+      sendJson(res, caller.removed.status ?? AGENT_REMOVED_STATUS, openAiError(caller.removed.text, "invalid_request_error", caller.removed.code), AGENT_REMOVED_HEADERS);
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
@@ -11496,7 +11570,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // text as the assistant's reply, streamed when asked, since the Console shows any non-2xx answer as a provider
     // failure; any other caller gets a 410 `agent_removed`.
     if (caller.removed) {
-      logAgentRemoved("openai-chat-completions", caller.removed.id);
+      logAgentRemoved("openai-chat-completions", caller.removed.id, undefined, undefined, caller.removed.code);
       if (roleHeaderSentOf(req)) {
         const noticeId = `chatcmpl-notice-${Date.now().toString(36)}`;
         const noticeModel = typeof input.model === "string" ? input.model : "mindstone/default";
@@ -11514,7 +11588,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         });
         return;
       }
-      sendJson(res, AGENT_REMOVED_STATUS, openAiError(caller.removed.text, "invalid_request_error", caller.removed.code), AGENT_REMOVED_HEADERS);
+      sendJson(res, caller.removed.status ?? AGENT_REMOVED_STATUS, openAiError(caller.removed.text, "invalid_request_error", caller.removed.code), AGENT_REMOVED_HEADERS);
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
