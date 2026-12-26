@@ -272,6 +272,8 @@
     "smoke:agent-data-routes-mutation": "./scripts/smoke-agent-data-routes-mutation.sh",
     "smoke:user-agent-kb": "./scripts/smoke-user-agent-kb.sh",
     "smoke:user-agent-kb-mutation": "./scripts/smoke-user-agent-kb-mutation.sh",
+    "smoke:user-agent-kb-reembed": "./scripts/smoke-user-agent-kb-reembed.sh",
+    "smoke:user-agent-kb-reembed-mutation": "./scripts/smoke-user-agent-kb-reembed-mutation.sh",
     "smoke:teams-admin-mutation": "./scripts/smoke-teams-admin-mutation.sh",
     "smoke:teams-secret-refs": "./scripts/smoke-teams-secret-refs.sh",
     "smoke:email": "./scripts/smoke-email.sh",

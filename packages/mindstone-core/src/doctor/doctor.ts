@@ -23,7 +23,8 @@ import { resolveDefaultSessionKey } from "../routing/session.js";
 import { SETUP_INCOMPLETE_FIX, isSetupIncomplete } from "../routing/setup-incomplete.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personaFolderCaseMismatch, personaFolderNameForMessage, personasDirFromConfig } from "../persona/index.js";
 import { buildMindStoneSkillsPrompt, checkSkillFilesMirrorRoot, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig, skillsLoadOnDemand } from "../skills/index.js";
-import { discoverMindStoneKnowledgebases, knowledgebasesDirFromConfig } from "../knowledgebase/index.js";
+import { KB_REEMBED_LIMITS, USER_AGENT_KB_DOCTOR_LIMIT, discoverMindStoneKnowledgebases, knowledgebasesDirFromConfig, userAgentKnowledgebaseVectorCounts } from "../knowledgebase/index.js";
+import { memoryEmbeddingSpec, resolveMemoryEmbeddingProviderConfig } from "../memory/embedding.js";
 import { harnessVersion, verifyPack } from "../packs/lifecycle.js";
 import { installedPackDir, listInstalledPackIds, listStaleStaging, packPathsFromConfig, readPackLock, readReceipt, readTrustStore } from "../packs/store.js";
 import { satisfiesRange } from "../packs/semver.js";
@@ -454,6 +455,30 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     else if (!on) check(checks, "pass", "multiUser.migration", "Users' agents are off; no migration is needed");
     else if (marker.state === "absent") check(checks, "warn", "multiUser.migration", "Users' agents are on, but the multi-user migration hasn't run on this install", multiUserMigrationMarkerPath(paths.dataDir));
     else check(checks, "pass", "multiUser.migration", `The multi-user migration marker is version ${marker.marker.version}`, Object.keys(marker.marker.steps).join(", ") || undefined);
+  }
+  // User agents' own Documents knowledge bases after an embedder change (#767): counts only, never an agent's id or
+  // name (the Admin sees counts of Users' agents, never whose). The same list and reads as the gateway's re-embed.
+  {
+    const embedderConfig = resolveMemoryEmbeddingProviderConfig(config, env);
+    if (!multiUserEnabled(config)) {
+      check(checks, "pass", "knowledgebases.userAgents.vectors", "Users' agents are off; their Documents knowledge bases aren't checked");
+    } else if (config?.knowledgebases?.recall?.enabled === false) {
+      check(checks, "pass", "knowledgebases.userAgents.vectors", "Knowledge base recall is off (knowledgebases.recall.enabled); User agents' Documents knowledge bases aren't embedded again");
+    } else if (!embedderConfig) {
+      check(checks, "pass", "knowledgebases.userAgents.vectors", "No embedding model is configured; User agents' Documents knowledge bases use word match, so nothing needs embedding again");
+    } else {
+      const counts = userAgentKnowledgebaseVectorCounts(config, embedderConfig, { paths });
+      const behind = counts.waiting + counts.gaveUp + counts.tooLarge + counts.unreadable;
+      check(
+        checks,
+        behind > 0 ? "warn" : "pass",
+        "knowledgebases.userAgents.vectors",
+        `User agents' Documents knowledge bases: ${counts.listed} agent(s) listed; ${counts.current} current for ${memoryEmbeddingSpec(embedderConfig)}; ${counts.waiting} waiting to be embedded again; ${counts.gaveUp} given up after ${KB_REEMBED_LIMITS.maxFailures} failures; ${counts.tooLarge} too large to embed again (over ${KB_REEMBED_LIMITS.maxEntries} entries); ${counts.unreadable} can't be read; ${counts.noDocuments} with no Documents yet; ${counts.notEmbedded} not embedded for their current index${counts.notChecked > 0 ? `; ${counts.notChecked} more not checked (at most ${USER_AGENT_KB_DOCTOR_LIMIT} a run)` : ""}`,
+        behind > 0
+          ? "The gateway embeds a waiting one again after its agent's next chat, or the Admin's next chat. One given up is tried again after the Admin's retry for User agents' knowledge bases (POST /admin/user-agents/knowledgebases/reembed); one too large, or not embedded for its index, after its documents are indexed again; one that can't be read keeps word match until its files are fixed on the gateway host"
+          : undefined,
+      );
+    }
   }
   const agentId = configuredAgentId(config);
   const agentConfig = config?.agents?.[agentId];

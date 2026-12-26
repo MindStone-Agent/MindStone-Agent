@@ -698,7 +698,10 @@ const READERS = [
   "readKbReembedState",
   "knowledgebaseReembedState",
   "reembedStaleKnowledgebase",
-  "resetKnowledgebaseReembed"
+  "resetKnowledgebaseReembed",
+  "userAgentKnowledgebaseTargets",
+  "userAgentKnowledgebaseVectorCounts",
+  "resetUserAgentKnowledgebaseReembed"
 ];
 // file | function | references | why
 const ALLOWED = `
@@ -721,11 +724,11 @@ packages/mindstone-core/src/knowledgebase/load.ts|knowledgebasesDirFromConfig|1|
 packages/mindstone-core/src/knowledgebase/load.ts|discoverKnowledgebaseRecall|2|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
 packages/mindstone-core/src/knowledgebase/load.ts|discoverKnowledgebaseRecallDocuments|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
 packages/mindstone-core/src/knowledgebase/load.ts|discoverMindStoneKnowledgebases|4|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
-packages/mindstone-core/src/knowledgebase/load.ts|loadMindStoneKnowledgebase|11|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
+packages/mindstone-core/src/knowledgebase/load.ts|loadMindStoneKnowledgebase|12|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
 packages/mindstone-core/src/knowledgebase/load.ts|searchMindStoneKnowledgebase|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
 packages/mindstone-core/src/knowledgebase/load.ts|readMindStoneKbIndex|3|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
 packages/mindstone-core/src/knowledgebase/load.ts|mindStoneKbStatus|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
-packages/mindstone-core/src/knowledgebase/load.ts|readKbVectors|6|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
+packages/mindstone-core/src/knowledgebase/load.ts|readKbVectors|7|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
 packages/mindstone-core/src/knowledgebase/load.ts|loadableKnowledgebaseIds|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
 packages/mindstone-core/src/knowledgebase/load.ts|unknownKnowledgebaseIds|1|the KB library itself: definitions, ingest, status, search, recall within the folders it is given
 packages/mindstone-core/src/knowledgebase/recall.ts|discoverKnowledgebaseRecall|2|the recall provider, on the turn's knowledge bases
@@ -733,7 +736,7 @@ packages/mindstone-core/src/knowledgebase/recall.ts|createKnowledgebaseRecallPro
 packages/mindstone-core/src/knowledgebase/shared.ts|knowledgebasesDirFromConfig|2|the Documents folder helpers for the upload routes
 packages/mindstone-core/src/knowledgebase/shared.ts|documentsKbRoot|1|the Documents folder helpers for the upload routes
 packages/mindstone-core/src/knowledgebase/shared.ts|locateSharedDocumentsKnowledgebase|1|the Documents folder helpers for the upload routes
-packages/mindstone-core/src/knowledgebase/turn.ts|knowledgebasesForTurn|1|the turn's one decision itself
+packages/mindstone-core/src/knowledgebase/turn.ts|knowledgebasesForTurn|2|the turn's one decision itself, and the re-embed's User agent targets made from it
 packages/mindstone-core/src/knowledgebase/turn.ts|knowledgebasesDirFromConfig|3|the turn's one decision itself
 packages/mindstone-core/src/knowledgebase/turn.ts|documentsKbRoot|2|the turn's one decision itself
 packages/mindstone-core/src/knowledgebase/turn.ts|personaPrivateKnowledgebasesDir|2|the turn's one decision itself: a User agent's granted persona folder, worked out here
@@ -772,18 +775,25 @@ packages/mindstone-core/src/knowledgebase/load.ts|loadFolderSourceDocuments|2|th
 packages/mindstone-core/src/knowledgebase/load.ts|loadUrlSourceDocument|2|the KB library itself: ingest of a URL source
 packages/mindstone-core/src/knowledgebase/load.ts|ingestMindStoneKnowledgebase|2|the KB library itself: ingest
 packages/mindstone-core/src/knowledgebase/load.ts|ingestApprovedPrivateKnowledgebase|1|the KB library itself: definition
-packages/mindstone-core/src/knowledgebase/load.ts|readKbReembedState|3|the KB library itself: status and re-embed
+packages/mindstone-core/src/knowledgebase/load.ts|readKbReembedState|4|the KB library itself: status and re-embed
 packages/mindstone-core/src/knowledgebase/load.ts|knowledgebaseReembedState|1|the KB library itself: definition
 packages/mindstone-core/src/knowledgebase/load.ts|reembedStaleKnowledgebase|1|the KB library itself: definition
-packages/mindstone-core/src/knowledgebase/load.ts|resetKnowledgebaseReembed|1|the KB library itself: definition
+packages/mindstone-core/src/knowledgebase/load.ts|resetKnowledgebaseReembed|2|the KB library itself: definition, and the Admin's retry for User agents' Documents through it
 packages/mindstone-core/src/knowledgebase/sources.ts|loadFolderSourceDocuments|1|the source readers' definitions
 packages/mindstone-core/src/knowledgebase/sources.ts|loadUrlSourceDocument|1|the source readers' definitions
 packages/mindstone-core/src/knowledgebase/vectors.ts|readKbReembedState|1|the re-embed state reader's definition
 packages/mindstone-gateway/src/index.ts|ingestMindStoneKnowledgebase|3|the Admin persona KB ingest route and the Documents upload index
 packages/mindstone-gateway/src/index.ts|ingestApprovedPrivateKnowledgebase|2|an approved persona proposal's private KB (Admin approval)
 packages/mindstone-gateway/src/index.ts|knowledgebaseReembedState|2|the Admin KB lists
-packages/mindstone-gateway/src/index.ts|reembedStaleKnowledgebase|2|the re-embed queue (background)
+packages/mindstone-gateway/src/index.ts|reembedStaleKnowledgebase|3|the re-embed queue (background), and a User agent's own Documents through its target
 packages/mindstone-gateway/src/index.ts|resetKnowledgebaseReembed|3|the Admin KB reset routes (install and persona KBs)
+packages/mindstone-core/src/knowledgebase/load.ts|userAgentKnowledgebaseTargets|4|the KB library itself: the re-embed and the doctor's counts take only its targets
+packages/mindstone-core/src/knowledgebase/turn.ts|userAgentKnowledgebaseTargets|1|the re-embed's User agent targets' definition, from the turn's one decision
+packages/mindstone-gateway/src/index.ts|userAgentKnowledgebaseTargets|5|the re-embed queue (background: an owner's chat lists the stores, and each store's job its own as it starts and again before each batch) and the Admin's retry for User agents' Documents
+packages/mindstone-core/src/doctor/doctor.ts|userAgentKnowledgebaseVectorCounts|2|doctor on the host: counts of User agents' Documents knowledge bases
+packages/mindstone-core/src/knowledgebase/load.ts|userAgentKnowledgebaseVectorCounts|1|the KB library itself: definition
+packages/mindstone-core/src/knowledgebase/load.ts|resetUserAgentKnowledgebaseReembed|1|the KB library itself: definition
+packages/mindstone-gateway/src/index.ts|resetUserAgentKnowledgebaseReembed|2|the Admin's retry for User agents' Documents
 `.trim().split("\n").map((line) => line.split("|"));
 const want = new Map(ALLOWED.map(([file, name, count]) => [`${file} ${name}`, Number(count)]));
 const sources = new Map();

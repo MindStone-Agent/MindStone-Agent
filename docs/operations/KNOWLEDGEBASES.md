@@ -171,7 +171,7 @@ alike.
   that moment waits for the next chat. The re-embed sends one entry a request
   and starts none while a chat turn is running (a turn running more than 10
   minutes, which may never end, stops holding it), so a turn's own question
-  waits behind one entry at most, even with an embedder that answers one
+  waits behind at most two entries, one per running job, even with an embedder that answers one
   request at a time (and behind one request of memory's re-embed, 4 chunks,
   when memory is being embedded again too). On a gateway that is always answering, the re-embed waits
   for a gap; `kb ingest` works meanwhile. A failed attempt keeps the old

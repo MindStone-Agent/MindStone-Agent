@@ -2,9 +2,9 @@ import { join } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
 import { isRealDirectory, isSafeComponentId, personaPrivateKnowledgebasesDir, type MindStoneTurnComponents } from "../persona/components.js";
 import { loadMindStonePersona, personasDirFromConfig } from "../persona/load.js";
-import { agentPathsOf, isUserAgentStore, type AgentPaths } from "../paths/agent.js";
+import { agentPathsOf, agentStoreKey, installPathsOf, isUserAgentStore, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, type AgentPaths } from "../paths/agent.js";
 import { installIdMatches } from "../paths/install-id.js";
-import type { MindStoneRuntimePaths } from "../paths/runtime.js";
+import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import { knowledgebasesDirFromConfig } from "./load.js";
 import { knowledgebaseRecallSettings } from "./recall.js";
 import { SHARED_DOCUMENTS_KB, documentsKbRoot } from "./shared.js";
@@ -143,6 +143,71 @@ export function knowledgebasesMadeForStore(value: TurnKnowledgebases, paths: Min
 }
 
 const list = (ids: readonly string[] | undefined): readonly string[] | undefined => (ids ? Object.freeze([...ids]) : undefined);
+
+/**
+ * One User agent's own Documents knowledge base folder, for the background re-embed and the doctor (#767). Made only
+ * by userAgentKnowledgebaseTargets: the re-embed refuses any other object. `dir`, `only`, `noLinks` and `ownFilesOnly`
+ * are what that agent's own turn reads (knowledgebasesForTurn's own_documents folder), and `agentRoot` is the store it
+ * was made for.
+ */
+export type UserAgentKnowledgebaseTarget = {
+  readonly storeKey: string;
+  readonly agentRoot: string;
+  readonly dir: string;
+  readonly only: readonly string[];
+  readonly noLinks: boolean;
+  readonly ownFilesOnly: boolean;
+  readonly paths: AgentPaths;
+};
+
+const targetsMadeHere = new WeakSet<object>();
+
+/** Whether userAgentKnowledgebaseTargets made this object. */
+export function madeByUserAgentKnowledgebaseTargets(value: unknown): value is UserAgentKnowledgebaseTarget {
+  return typeof value === "object" && value !== null && targetsMadeHere.has(value);
+}
+
+/**
+ * Every listed User agent's own Documents knowledge base folder (#767), from the agent index and tryPathsForAgent (no
+ * second walk of the agents folder), each folder decided by knowledgebasesForTurn as that agent's own turn reads it,
+ * with no grants: a granted install KB or a persona's KB is never one of them. None while Users' agents are off. A
+ * store tryPathsForAgent refuses is left out and counted in `refused`. With `agentId`, that agent's store only.
+ * Ranked Recall is not read: an agent with it off is listed too.
+ */
+export function userAgentKnowledgebaseTargets(
+  config: MindStoneConfig | undefined,
+  options: { paths?: MindStoneRuntimePaths; agentId?: string } = {},
+): { targets: UserAgentKnowledgebaseTarget[]; listed: number; refused: number } {
+  if (!multiUserEnabled(config)) return { targets: [], listed: 0, refused: 0 };
+  const install = installPathsOf(options.paths ?? runtimePathsFromEnv());
+  const agents = readUserAgentIndex(install.dataDir).agents.filter((agent) => options.agentId === undefined || agent.id === options.agentId);
+  const targets: UserAgentKnowledgebaseTarget[] = [];
+  let refused = 0;
+  for (const agent of agents) {
+    const resolved = tryPathsForAgent(agent.id, { config, paths: install });
+    if (!resolved.ok || resolved.paths.store !== "user") {
+      refused += 1;
+      continue;
+    }
+    const store = resolved.paths;
+    const turn = knowledgebasesForTurn({ config, paths: store, audience: "agent_owner", components: {}, grants: { available: [], personaKnowledgebases: [] } });
+    for (const folder of turn.folders) {
+      if (folder.kind !== "own_documents") continue;
+      const target = Object.freeze({
+        storeKey: agentStoreKey(store),
+        agentRoot: store.agentRoot,
+        dir: folder.dir,
+        only: Object.freeze([...(folder.only ?? [])]),
+        noLinks: folder.noLinks,
+        ownFilesOnly: folder.ownFilesOnly,
+        paths: store,
+      });
+      targetsMadeHere.add(target);
+      targets.push(target);
+    }
+  }
+  return { targets, listed: agents.length, refused };
+}
 
 /**
  * A User agent's persona folder (#766), as a list of none or one: the grant's entries intersected with the persona
