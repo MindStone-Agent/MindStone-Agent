@@ -99,7 +99,7 @@ The setting is set on the gateway host only (an admin config write that adds, ch
 
 A signed value the gateway would change before acting on it is refused as `identity_signature_invalid`: any value with leading or trailing whitespace (Unicode spaces included), and a user id or role that NFKC normalisation would change or that holds whitespace, control or format characters. So a signed id with a trailing no-break space, or in full-width form, never authenticates as the plain id. A signed request that names a user and sends no role header is refused the same way. The refusal text is the same whatever the install's state.
 
-Refusals use the service-token check's shape with a code: `{ "ok": false, "error": "...", "code": "identity_signature_..." }`. A `request`-scope body over 12 MiB is refused with 413 before it is verified. The gateway logs one line per refusal reason at most once a minute (the code, method, path, key id and a short hash of the claimed user id; never a signature, key or header value), and at start says whether identity is enforced.
+Refusals use the service-token check's shape with a code: `{ "ok": false, "error": "...", "code": "identity_signature_..." }`. A `request`-scope body over 12 MiB is refused with 413 `request_too_large` before it is verified. The gateway logs one line per refusal reason, that 413 included, at most once a minute (the code, method, path, key id and a short hash of the claimed user id; never a signature, key or raw header value), and at start says whether identity is enforced.
 
 **On a signed chat turn** (`POST /v1/chat/completions`, `POST /v1/responses`), the body's `model` must be the signed model (the built-in title and summary requests are the exception), and the body's `metadata.agentId` and `metadata.sessionKey` are ignored for every role.
 
@@ -183,6 +183,41 @@ UserAgentView { id, kind: "owned", owner: "you", name, purpose,
 - **The index** (`<dataDir>/agents/index.json`) is written in version 2, whole, to a new file renamed over it (mode 0600). An entry marked `removed: true` is a removal that hasn't finished: never listed, used or counted, its id still taken. A version 1 file's agents are carried forward with their version 1 meaning (`model: null`: they run on `routing.defaultModel`; Ranked Recall on), and an entry the reader leaves out is kept as it is. A file in a version this build doesn't write, or that isn't JSON, is refused, never replaced.
 - **Approvals:** the queue lists this agent's memory proposals that are its owner's (pending, or every one with `?all=1`), with their text. Approving writes the file into the agent's own `memory/` folder, never through a link (a link on the way, or in the file's place, is `422 unsafe_path` and the proposal stays pending), notes the decision in the agent's own conversation, and indexes it in the agent's own store. A proposal of another agent, another owner or the install, or of another kind, is `404 approval_unavailable`; core's `approvalVisibleTo` also never shows the install's proposals to a User agent's owner key (`console:…`).
 - **Audit:** `user_agent_created`, `user_agent_updated` (with the changed field names), `user_agent_removed`, `user_approval_approved`/`_rejected` and `refused` (with a reason) go to the admin audit log with ids and the owner key only, never a name, a purpose or a memory.
+
+#### An agent's own data: `/user/agents/<ua-id>/…` (#531)
+
+A User agent's data outside the turn, for its owner. Each route is the same code as its admin route, which reads only the default store; here it reads only the named agent's own store (`<dataDir>/agents/<id>/`). The first slice covers a conversation's plan and working note, the second the memory routes; the files and Documents routes follow.
+
+```
+GET    /user/agents/<id>/conversations/<conversation>/plan           -> 200 { ok, items: [{ text, status }], counts, updatedAt? }
+DELETE /user/agents/<id>/conversations/<conversation>/plan           -> 200 { ok, cleared: true }
+GET    /user/agents/<id>/conversations/<conversation>/working-note   -> 200 { ok, sessionKey, exists, enabled, backgroundUpdates,
+                                                                              implicitLearning, decisionModel, items, pending, updatedAt? }
+```
+
+- **Who:** a signed User identity, in the `request` scope, as on every `/user` route. The service token naming no user is the install caller, which owns no User agent (`400 user_required`); headers sent unsigned get `401 identity_signature_required`, a signature that doesn't verify `401 identity_signature_invalid` and one in another scope `403 identity_signature_scope`, from the identity check. Should an identity that names a user without a valid signature ever get past the identity check, the routes refuse it again before any lookup: `400 user_required` when no owner key results (no user named, or no role header sent; a blank role header still counts as sent), and otherwise `401 identity_signature_required` when the request carries no verified `request`-scope signature. Each of these is answered before any agent is looked up.
+- **The owner check first.** Every route resolves the agent through the gateway's one sink (`agentDataStore`): the id's format first (`ua-` and lower-case letters and digits, at most 64 characters), then the turn's owner check. Another user's agent (an Admin's included), an unknown id, a removed one and a malformed one get the same status, body and headers as a turn's refusal, `404 { "ok": false, "error": "there is no agent with that id that this request can use", "code": "agent_unavailable" }`, before any parameter is read, and the audit log records `refused` with reason `agent_unavailable`. An Admin reaches their own User agents' data here, never through the admin routes.
+- **The conversation is the caller's own.** The session key is built from the signed user, the agent and the conversation id, exactly as the agent's turn builds it (`user:<user part>:<agent id>:<conversation part>`); a session key in the request is never used. A conversation id is one line of at most 256 characters (`400 conversation_invalid` otherwise).
+- **The answers** are the admin routes': no plan (or `tools.todo.enabled` false) is `404 { ok: false, error: "no plan for that conversation" }`, and clearing with nothing to clear is the same 404; a conversation with no working note is `200` with `exists: false`. Clearing holds the agent's store, so a removal waits for it. A method a route doesn't take is `405`.
+- **The admin routes** (`GET`/`DELETE /admin/conversations/<id>/plan`, `GET /admin/memory/working-note`) answer exactly as before and read the default store only, whoever asks: a session key naming a User agent's conversation answers as an unknown key does.
+
+The second slice adds the memory group: what was learned in the agent's store, undoing one, and a memory's weights and settings. Each is the same code as its admin route.
+
+```
+GET    /user/agents/<id>/memory/learned?limit=&before=        -> 200 { ok, items: [{ id, kind, lesson, importance, excerpt, created,
+                                                                     conversationId, source, memoryId, owner: "you", weights,
+                                                                     recentWeightChanges }], next?, decisionModel }
+POST   /user/agents/<id>/memory/learned/<learned id>/undo      -> 200 { ok, id, undone: true }
+GET    /user/agents/<id>/memory/weights?id=<memory or chunk id> -> 200 { ok, memoryId, class, store, weights, recentWeightChanges }
+POST   /user/agents/<id>/memory/settings                       -> 200 { ok, memoryId, weights }
+         { "memoryId" (or "chunkId"), "critical"?, "evergreen"?, "halfLifeDays"? }
+```
+
+- **Who and the owner check:** as for the plan and working note above: a signed User identity, the id's format, then the turn's owner check, before the query or the request body is read; every agent the caller can't use gets the same `404 agent_unavailable` bytes.
+- **The store is the owner's.** Every memory in a User agent's store is its owner's, so each listed item is `owner: "you"`, and the weights and settings take any weighable memory of that store. A memory, chunk or learned id is looked up in that store only, so another store's id gets the same `404` as an unknown one.
+- **The install's own memory is not a User agent's.** A User agent's store never resolves the install's `memory.localDocuments`, and the install's `memory.files` folders are not its folders, so their ids get the same `404` as an unknown memory here (they stay the default store's, on the admin routes).
+- **The answers** are the admin routes': the same `400`s for a bad `limit`, `before`, learned id or settings body, the same `404` wording for no weighable memory, `409` for an undo already done and for a front matter field held as a block, and `503` (nothing undone) when the recall index can't be updated. The undo and the settings write run under the write lock and hold the agent's store, so a removal waits for them; the undo takes the memory out of that store's recall index only. Both are audited with the agent's id (`memory_learned_undone`, `memory_settings_changed`; refusals as `refused`). A method a route doesn't take is `405`.
+- **The admin memory routes** (`GET /admin/memory/learned`, `GET /admin/memory/weights`, `POST /admin/memory/settings`, `POST /admin/memory/learned/<id>/undo`) answer exactly as before and read the default store only, whoever asks.
 
 `npm run smoke:unified-session` verifies REST, HTTP RPC, WebSocket RPC, OpenAI chat completions, and OpenResponses omitted-session traffic append to one canonical transcript while preserving source metadata.
 

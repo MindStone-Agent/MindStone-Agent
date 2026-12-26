@@ -55,7 +55,7 @@ MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}/unit-runtime" node --input-type=mod
 import fs from "node:fs";
 import path from "node:path";
 import * as core from "./packages/mindstone-core/dist/index.js";
-import { KB_SEARCH_DEFAULT_LIMIT, KB_SEARCH_HIT_MAX_CHARS, KB_SEARCH_MAX_LIMIT, KB_SEARCH_MAX_OUTPUT_CHARS, kbSearchToolsForTurn } from "./packages/mindstone-gateway/dist/kb-search-tool.js";
+import { KB_SEARCH_DEFAULT_LIMIT, KB_SEARCH_HIT_MAX_CHARS, KB_SEARCH_MAX_LIMIT, KB_SEARCH_MAX_OUTPUT_CHARS, frameKbResult, kbSearchToolsForTurn } from "./packages/mindstone-gateway/dist/kb-search-tool.js";
 import { TOOL_WHEN_TO_USE, toolsStatement } from "./packages/mindstone-gateway/dist/pi-tools-statement-extension.js";
 import { changedPaths, isAdvancedChange, mergeConfigPatch } from "./packages/mindstone-gateway/dist/admin-api.js";
 const bad = [];
@@ -100,7 +100,9 @@ for (const [dir, id] of [[alphaDir, "alpha-notes"], [betaDir, "beta-notes"]]) {
 const base = { routing: { mode: "pi-session" }, knowledgebases: { dir: KB_ROOT } };
 const alpha = { privateKnowledgebases: { personaId: "alpha", dir: alphaDir } };
 const beta = { privateKnowledgebases: { personaId: "beta", dir: betaDir } };
-const tools = (config = base, extra = {}) => kbSearchToolsForTurn({ config, audience: "owner", components: {}, embedder: () => undefined, ...extra });
+// The turn's knowledge bases, as the gateway's turn decides them for an owner's turn in the default store.
+const turnKbs = (config, components = {}) => core.knowledgebasesForTurn({ config, paths: core.defaultAgentPaths(), audience: "owner", components });
+const tools = (config = base, { components = {}, ...extra } = {}) => kbSearchToolsForTurn({ config, paths: core.defaultAgentPaths(), audience: "owner", knowledgebases: turnKbs(config, components), embedder: () => undefined, ...extra });
 const names = (config, extra) => tools(config, extra).map((t) => t.name);
 const search = async (params, config = base, extra = {}) => {
   const [tool] = tools(config, extra);
@@ -174,7 +176,7 @@ r = await search({ query: "quokka fact", limit: 2 });
 if (r.details.shown !== 2) bad.push("K3 limit 2: " + JSON.stringify(r.details));
 
 // K4. Framing.
-const raw = core.discoverKnowledgebaseRecall({ config: base }).documents.find((d) => d.metadata?.kbId === "handbook");
+const raw = core.discoverKnowledgebaseRecall(turnKbs(base), { paths: core.defaultAgentPaths() }).documents.find((d) => d.metadata?.kbId === "handbook");
 if (!raw?.text.includes("mindstone kb search")) bad.push("K4 control: recall's text no longer points at the command-line search, so its removal is untested");
 const first = await search({ query: "Kestrelhall weekend hours" });
 const second = await search({ query: "Kestrelhall weekend hours" });
@@ -186,7 +188,7 @@ if (!markerOf(first.text) || markerOf(first.text) === markerOf(second.text)) bad
 if (first.text.includes("mindstone kb search")) bad.push("K4 the command-line pointer reached the model: " + first.text);
 
 // K5. Masking.
-const vaultRaw = core.discoverKnowledgebaseRecall({ config: base }).documents.find((d) => d.metadata?.kbId === "vault")?.text ?? "";
+const vaultRaw = core.discoverKnowledgebaseRecall(turnKbs(base), { paths: core.defaultAgentPaths() }).documents.find((d) => d.metadata?.kbId === "vault")?.text ?? "";
 if (!vaultRaw.includes(TOKEN) || !vaultRaw.includes(CARD)) bad.push("K5 control: the vault's recall text should hold the token and the card: " + vaultRaw);
 r = await search({ query: "Vaultcard deploy token" });
 if (!r.text.includes("Vaultcard")) bad.push("K5 control: the vault is not found: " + r.text);
@@ -202,6 +204,18 @@ if (!r.text.includes("Vaultcard") || r.text.includes(CARD) || r.text.includes(TO
 // K5, across the cut: the token and the card sit where a hit's 2,000-character cut falls (the padding moves them
 // two characters a step), and no piece of either is shown: they are masked before the cut.
 {
+  // The pieces of the token or the card in a framed result, read with the frame's random marker taken out: the marker is
+  // hex and can hold "4111" and two more digits, which would match the card's pattern in the intro and on both marker lines.
+  const shownPieces = (framed) => {
+    const marker = /^----- ([0-9a-f]+) begin$/m.exec(framed)?.[1];
+    const body = marker ? framed.split(marker).join("") : framed;
+    return [...body.matchAll(/ghp_[A-Za-z0-9]+|4111(?:[ ]?\d){2,}/g)].map((m) => m[0]);
+  };
+  // Control: a marker holding 411185 is not a piece, and a card piece in a frame with that marker still is.
+  const lookalike = frameKbResult("cut", "frobnitz plain words.", undefined, "0a411185bc9d7e6f");
+  if (![...lookalike.matchAll(/4111(?:[ ]?\d){2,}/g)].length) bad.push("K5 control: the lookalike marker should match the card pattern before it is taken out");
+  if (shownPieces(lookalike).length) bad.push(`K5 control: a marker holding 411185 was read as a piece: ${shownPieces(lookalike).join(", ")}`);
+  if (shownPieces(frameKbResult("cut", "frobnitz card 4111 11", undefined, "0a411185bc9d7e6f")).join() !== "4111 11") bad.push("K5 control: a card piece in a framed result was not found");
   const edgeRoot = path.join(process.env.KB_ROOT, "..", "kbs-edge");
   let cutSeen = 0, cutThroughSecret = 0;
   for (let extra = 0; extra < 60; extra += 2) {
@@ -216,12 +230,12 @@ if (!r.text.includes("Vaultcard") || r.text.includes(CARD) || r.text.includes(TO
     const ingested = await core.ingestMindStoneKnowledgebase(G, "cut", {});
     if (!ingested.ok) { bad.push("K5 control: the edge KB didn't ingest: " + ingested.error); break; }
     const config = { routing: { mode: "pi-session" }, knowledgebases: { dir: G }, classification: { enabled: true } };
-    const [tool] = kbSearchToolsForTurn({ config, audience: "owner", components: {}, classified, embedder: () => undefined });
+    const [tool] = kbSearchToolsForTurn({ config, paths: core.defaultAgentPaths(), audience: "owner", knowledgebases: turnKbs(config), classified, embedder: () => undefined });
     const text = (await tool.execute("c", { query: "frobnitz" })).content[0].text;
     if (text.includes("(cut: this result had")) cutSeen += 1;
     // The cut falls inside the secret line: the line's start is shown and its end ("end.") is not.
     if (text.includes("frobnitz card") && !text.includes(" end.")) cutThroughSecret += 1;
-    const pieces = [...text.matchAll(/ghp_[A-Za-z0-9]+|4111(?:[ ]?\d){2,}/g)].map((m) => m[0]);
+    const pieces = shownPieces(text);
     if (pieces.length) bad.push(`K5 a piece of a secret or card was shown across the cut (padding ${extra}): ${pieces.join(", ")}`);
   }
   if (cutSeen === 0 || cutThroughSecret === 0) bad.push(`K5 control: the cut never fell inside the secret line (cut ${cutSeen}, through it ${cutThroughSecret}): the check proves nothing`);
