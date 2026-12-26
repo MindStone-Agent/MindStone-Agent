@@ -40,6 +40,11 @@ export type TeamsLink = {
   userId: string;
   /** The account's role, as of its last signed Console request about the link: an Admin's default Teams agent is the install's. */
   role: TeamsLinkRole;
+  /**
+   * The time, in seconds, of the request signature the role was last set from (#786). A request signed before it never
+   * changes the role, so one signed before a demotion and delivered after it can't set the role back.
+   */
+  roleSignedAt?: number;
   /** The tenant the linking message came from. */
   tenantId: string;
   /** How it was linked: a one-time code (#491); "entra" is #393's follow-up. */
@@ -53,7 +58,7 @@ export type TeamsLink = {
   senderLabel?: string;
 };
 
-type CodeEntry = { userId: string; role: TeamsLinkRole; expiresAt: number };
+type CodeEntry = { userId: string; role: TeamsLinkRole; expiresAt: number; /** As on a link (#786). */ roleSignedAt?: number };
 type LinksFile = { version: 1; links: Record<string, TeamsLink>; codes: Record<string, CodeEntry> };
 
 export class TeamsLinksError extends Error {
@@ -221,7 +226,7 @@ export type IssuedTeamsLinkCode = { ok: true; code: string; expiresAt: string } 
  * A new code for this account, replacing any it had (one live code per account). The code is returned once, to the
  * caller that will show it to the signed-in User; only its hash is kept.
  */
-export function issueTeamsLinkCode(dataDir: string, account: { userId: string; role: TeamsLinkRole }, now = Date.now()): IssuedTeamsLinkCode {
+export function issueTeamsLinkCode(dataDir: string, account: { userId: string; role: TeamsLinkRole; signedAt?: number }, now = Date.now()): IssuedTeamsLinkCode {
   if (!issueLimiter.hit(account.userId, now)) return { ok: false, reason: "rate_limited" };
   const bytes = randomBytes(CODE_CHARS);
   let canonical = "";
@@ -231,7 +236,7 @@ export function issueTeamsLinkCode(dataDir: string, account: { userId: string; r
     if (entry.userId === account.userId || entry.expiresAt <= now) delete file.codes[hash];
   }
   const expiresAt = now + TEAMS_LINK_CODE_TTL_MS;
-  file.codes[hashCode(canonical)] = { userId: account.userId, role: account.role, expiresAt };
+  file.codes[hashCode(canonical)] = { userId: account.userId, role: account.role, expiresAt, ...(account.signedAt !== undefined ? { roleSignedAt: account.signedAt } : {}) };
   writeLinksFile(dataDir, file);
   return { ok: true, code: showCode(canonical), expiresAt: new Date(expiresAt).toISOString() };
 }
@@ -280,6 +285,7 @@ export function confirmTeamsLinkCode(
   file.links[sender] = {
     userId: entry.userId,
     role: entry.role,
+    ...(entry.roleSignedAt !== undefined ? { roleSignedAt: entry.roleSignedAt } : {}),
     tenantId: input.tenantId,
     source: "code",
     linkedAt: new Date(now).toISOString(),
@@ -298,16 +304,28 @@ function labelOf(value: unknown): string | undefined {
   return label || undefined;
 }
 
-/** Keep the account's role current (its signed Console requests say what it is now). */
-export function refreshTeamsLinkRole(dataDir: string, userId: string, role: TeamsLinkRole): void {
+/**
+ * Keep the account's role current (its signed Console requests say what it is now), on its links and on its live link
+ * codes, so a code issued while the account was an Admin can't make an Admin's link after a demotion (#786).
+ * `signedAt` is the request signature's time in seconds: a link or code whose role came from a later signature is left
+ * as it is, so a request signed before a change and delivered after it never undoes the change. Signatures are in whole
+ * seconds, so one from the same second still applies (a promotion right after a demotion isn't lost); the Console's
+ * Admin list covers that second. Without it (an unsigned request, only when the Console's identity isn't enforced) the
+ * role is set as sent.
+ */
+export function refreshTeamsLinkRole(dataDir: string, userId: string, role: TeamsLinkRole, signedAt?: number): void {
   const file = readLinksFile(dataDir);
   let changed = false;
-  for (const link of Object.values(file.links)) {
-    if (link.userId === userId && link.role !== role) {
-      link.role = role;
-      changed = true;
-    }
-  }
+  const refresh = (entry: { role: TeamsLinkRole; roleSignedAt?: number }) => {
+    if (entry.role === role) return;
+    if (signedAt !== undefined && entry.roleSignedAt !== undefined && entry.roleSignedAt > signedAt) return;
+    entry.role = role;
+    if (signedAt !== undefined) entry.roleSignedAt = signedAt;
+    else delete entry.roleSignedAt;
+    changed = true;
+  };
+  for (const link of Object.values(file.links)) if (link.userId === userId) refresh(link);
+  for (const code of Object.values(file.codes)) if (code.userId === userId) refresh(code);
   if (changed) writeLinksFile(dataDir, file);
 }
 

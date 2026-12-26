@@ -24,6 +24,8 @@ export const TEAMS_ADMIN_LIST_SENDER = "mindstone-console";
 export const TEAMS_ADMIN_LIST_SKEW_MS = 30_000;
 /** How long a list counts, from when the gateway received it. */
 export const TEAMS_ADMIN_LIST_TTL_MS = 3 * 60_000;
+/** How far a list's receipt time may be ahead of the gateway's clock and still count (the clock stepped back): never more. */
+export const TEAMS_ADMIN_LIST_CLOCK_SLACK_MS = 5_000;
 /** The most ids a list may hold. */
 const TEAMS_ADMIN_LIST_MAX = 10_000;
 
@@ -72,6 +74,16 @@ function readFile(dataDir: string): AdminListFile {
     throw new TeamsAdminListError("the Teams admin list file isn't as expected");
   }
   return file as AdminListFile;
+}
+
+/**
+ * Whether a held list counts now: received within the TTL, and not ahead of the clock by more than the slack. A clock
+ * stepped back (an NTP step, a resumed VM) would otherwise keep a list "fresh" for the step plus the TTL.
+ */
+function listIsFresh(list: AdminListFile["list"], now: Date): boolean {
+  if (!list) return false;
+  const age = now.getTime() - Date.parse(list.receivedAt);
+  return age >= -TEAMS_ADMIN_LIST_CLOCK_SLACK_MS && age <= teamsAdminListTtlMs();
 }
 
 function writeFile(dataDir: string, file: AdminListFile): void {
@@ -129,7 +141,7 @@ export function teamsAdminListSays(dataDir: string, userId: string, now: Date = 
     return "stale";
   }
   const list = file.list;
-  if (!list || !(now.getTime() - Date.parse(list.receivedAt) <= teamsAdminListTtlMs())) return "stale";
+  if (!list || !listIsFresh(list, now)) return "stale";
   return list.admins.includes(userId) ? "yes" : "no";
 }
 
@@ -137,7 +149,7 @@ export function teamsAdminListSays(dataDir: string, userId: string, now: Date = 
 export function teamsAdminListStatus(dataDir: string, now: Date = new Date()): { lastSequence: number; behind?: { held: number; sent: number; at: string }; fresh: boolean } | { error: string } {
   try {
     const file = readFile(dataDir);
-    const fresh = Boolean(file.list && now.getTime() - Date.parse(file.list.receivedAt) <= teamsAdminListTtlMs());
+    const fresh = listIsFresh(file.list, now);
     return { lastSequence: file.lastSequence, ...(file.behind ? { behind: file.behind } : {}), fresh };
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };
