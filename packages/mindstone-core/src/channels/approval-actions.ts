@@ -148,7 +148,13 @@ function componentParentOrRefuse(store: ApprovalStore, action: ProposedAction): 
   return parent;
 }
 
+/** #786: an action's decidedVia, from a decision's options (absent for the Console and the CLI). */
+function viaOf(options: { decidedVia?: "teams" }): { decidedVia?: "teams" } {
+  return options.decidedVia ? { decidedVia: options.decidedVia } : {};
+}
+
 /** `store.decide`, with its refusal (decided meanwhile) as an ApprovalActionError. */
+
 function decideOrRefuse(store: ApprovalStore, id: string, decision: Parameters<ApprovalStore["decide"]>[1]): ProposedAction {
   try {
     return store.decide(id, decision);
@@ -244,6 +250,8 @@ export function approveProposedAction(
   check: ApprovalCheck,
   options: {
     decidedBy: string;
+    /** #786: where it was decided, when not the Console or the CLI; recorded on the action as decidedVia. */
+    decidedVia?: "teams";
     memoryDir: string;
     force?: boolean;
     now?: () => string;
@@ -289,7 +297,7 @@ export function approveProposedAction(
     // Its persona was rejected (a reject that missed it): it goes the same way (#125 review).
     if (parent.status === "rejected" && !repair) {
       const at = now();
-      decideOrRefuse(store, action.id, { status: "rejected", decidedBy: options.decidedBy, note: "its persona was rejected", now: at });
+      decideOrRefuse(store, action.id, { status: "rejected", decidedBy: options.decidedBy, ...viaOf(options), note: "its persona was rejected", now: at });
       options.onDecision?.(action, "rejected", "its persona was rejected");
       throw new ApprovalActionError(`its persona (approval ${action.parentApprovalId}) was rejected, so this card is rejected too`, "persona_rejected", 409);
     }
@@ -347,7 +355,7 @@ export function approveProposedAction(
   const approveThenEnqueue = (target: NonNullable<typeof queueTarget>) => {
     const decided = decideOrRefuse(store, action.id, {
       status: "approved",
-      decidedBy: options.decidedBy,
+      decidedBy: options.decidedBy, ...viaOf(options),
       now: now(),
       queueState: "queuing",
       queuingBy: { pid: process.pid, host: hostname() },
@@ -437,7 +445,7 @@ export function approveProposedAction(
         throw new ApprovalActionError(`memory proposal path ${JSON.stringify(summaryText(action.memory.path))} can't be written there (a link, or not a file)`, "unsafe_path", 422);
       }
       try {
-        decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, now: now() });
+        decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, ...viaOf(options), now: now() });
       } catch (error) {
         closeSync(fd);
         // A file this approve made is taken away again; one it was to overwrite is left as it was.
@@ -453,7 +461,7 @@ export function approveProposedAction(
       options.onDecision?.(action, "approved", `memory file written: ${safePath}`);
       return { outcome: "approved", kind: "memory_write", memoryFile: target };
     }
-    decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, now: now() });
+    decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, ...viaOf(options), now: now() });
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, content);
     options.onDecision?.(action, "approved", `memory file written: ${safePath}`);
@@ -507,7 +515,7 @@ export function approveProposedAction(
       now: now(),
     });
     if (!composed.ok) throw new ApprovalActionError(`proposed skill is not valid: ${composed.error}`, "invalid_skill", 422);
-    const decided = decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, now: now() });
+    const decided = decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, ...viaOf(options), now: now() });
     try {
       // Installed directly: drafts/ is the admin's, and an approval never touches it.
       writeInstalledMindStoneSkill(options.skillsDir, composed.artifact, composed.skillMarkdown);
@@ -536,7 +544,7 @@ export function approveProposedAction(
     if (options.referencedWorkflowIds?.has(workflow.id) || options.referencedWorkflowIds?.has(workflow.id.toLowerCase())) {
       throw new ApprovalActionError(`the config or a persona already names a workflow "${workflow.id}", so creating it would take effect with no switch; reject this card and ask for another id`, "workflow_referenced", 409);
     }
-    const decided = decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, now: now() });
+    const decided = decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, ...viaOf(options), now: now() });
     try {
       writeWorkflowDefinition({ workflowsDir: options.workflowsDir, id: workflow.id, workflow: checked.workflow, mode: "create" });
     } catch (error) {
@@ -557,7 +565,7 @@ export function approveProposedAction(
   }
   if (action.kind === "persona_kb_create" && action.knowledgebase && parentPersonaDir) {
     const kb = action.knowledgebase;
-    const decided = decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, now: now() });
+    const decided = decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, ...viaOf(options), now: now() });
     let kbRoot: string;
     try {
       writePrivateKnowledgebase(parentPersonaDir, kb);
@@ -601,7 +609,7 @@ export function approveProposedAction(
       throw new ApprovalActionError(`${error instanceof Error ? error.message : String(error)}; the proposal is still pending`, "config_unwritable", 409);
     }
     try {
-      decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, now: now() });
+      decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, ...viaOf(options), now: now() });
     } catch (error) {
       // Taken out again only if this card didn't end up approved anyway: another approve of the same
       // card (the CLI and the Console at once) that recorded its decision relies on the domain.
@@ -631,7 +639,7 @@ export function approveProposedAction(
     // its name and a refused one leaves the file as it was.
     const written = options.renameAgent(action);
     try {
-      decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, now: now() });
+      decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, ...viaOf(options), now: now() });
     } catch (error) {
       // Put back only if this card didn't end up approved anyway (another approve of it recorded its decision).
       if (store.get(action.id)?.status !== "approved") written.undo();
@@ -707,7 +715,7 @@ export function approveProposedAction(
           if (listed[key].length) writeFileSync(join(dir, `${key}.json`), `${JSON.stringify(listed[key], null, 2)}\n`, { flag: "wx" });
         }
       }
-      decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, now: now() });
+      decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, ...viaOf(options), now: now() });
     } catch (error) {
       rmSync(dir, { recursive: true, force: true });
       throw error;
@@ -728,7 +736,7 @@ export function approveProposedAction(
 export function rejectProposedAction(
   store: ApprovalStore,
   id: string,
-  options: { decidedBy: string; note?: string; now?: () => string; onDecision?: ApprovalDecisionHook; ownerKey?: string },
+  options: { decidedBy: string; decidedVia?: "teams"; note?: string; now?: () => string; onDecision?: ApprovalDecisionHook; ownerKey?: string },
 ): ProposedAction {
   let action = store.get(id, (entry) => approvalVisibleTo(entry, options.ownerKey));
   if (!action) throw new ApprovalActionError(`no proposed action matches id "${id}"`, "not_found", 404);
@@ -763,13 +771,13 @@ export function rejectProposedAction(
     throw new ApprovalActionError(`a send for ${action.id} is already queued, so rejecting it wouldn't stop it; check the ${rejectQueue} queue`, "already_queued", 409);
   }
   const at = (options.now ?? (() => new Date().toISOString()))();
-  const decided = decideOrRefuse(store, action.id, { status: "rejected", decidedBy: options.decidedBy, note: options.note, now: at });
+  const decided = decideOrRefuse(store, action.id, { status: "rejected", decidedBy: options.decidedBy, ...viaOf(options), note: options.note, now: at });
   options.onDecision?.(action, "rejected", options.note ?? "no note");
   // Rejecting a persona rejects its components that are still waiting (#125).
   if (action.kind === "persona_create") {
     for (const child of store.pending().filter((entry) => entry.parentApprovalId === action.id)) {
       try {
-        const rejected = decideOrRefuse(store, child.id, { status: "rejected", decidedBy: options.decidedBy, note: "its persona was rejected", now: at });
+        const rejected = decideOrRefuse(store, child.id, { status: "rejected", decidedBy: options.decidedBy, ...viaOf(options), note: "its persona was rejected", now: at });
         options.onDecision?.(rejected, "rejected", "its persona was rejected");
       } catch {
         // Decided meanwhile: nothing to do.

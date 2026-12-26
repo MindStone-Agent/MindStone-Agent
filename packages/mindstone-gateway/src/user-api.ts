@@ -51,7 +51,7 @@ import {
 } from "@mindstone-agent/core";
 import { decideAdminAccess } from "./admin-api.js";
 import { classificationResetAnswer, conversationIdOf, learnedListAnswer, learnedUndoAnswer, memorySettingsAnswer, memoryWeightsAnswer, planAnswer, workingNoteAnswer, type AgentDataStore, type LoadedConfig, type RouteAnswer, type WorkingNoteSettings } from "./agent-data-routes.js";
-import { identityRefusal } from "./identity-signature.js";
+import { forwardedIdentityOf, identityRefusal } from "./identity-signature.js";
 import { callerOwns, claimsUserAgent, type TurnCaller } from "./user-agents.js";
 import { issueTeamsLinkCode, refreshTeamsLinkRole, removeTeamsLinksOfUser, setTeamsLinkAgent, teamsConversationPart, teamsDefaultAgentId, teamsLinkOfUser, TeamsLinksError, type TeamsLinkRole } from "./teams-links.js";
 
@@ -513,10 +513,13 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
   if (route === "/user/teams/link-code" || route === "/user/teams/link") {
     const userId = caller.userId!; // an owner key is made from a user id
     const role: TeamsLinkRole = caller.role === "admin" ? "admin" : "user";
+    // #786: the request signature's time, so an older request never changes a newer role (teams-links.ts).
+    const identity = forwardedIdentityOf(req);
+    const signedAt = identity.state === "signed" && identity.scope === "request" ? identity.ts : undefined;
     try {
       if (route === "/user/teams/link-code") {
         if (req.method !== "POST") return refuse(405, { error: "This route takes POST.", code: "method_not_allowed" });
-        const issued = issueTeamsLinkCode(paths.dataDir, { userId, role });
+        const issued = issueTeamsLinkCode(paths.dataDir, { userId, role, signedAt });
         if (!issued.ok) return refuse(429, { error: TEAMS_CODE_RATE_LIMITED_TEXT, code: "rate_limited" });
         audit({ action: "teams_link_code_issued" });
         // Shown once, to this caller: never kept on the way.
@@ -526,7 +529,7 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
       }
       if (req.method === "GET") {
         // The role the Console signed now: the default agent follows a promote or a demote.
-        refreshTeamsLinkRole(paths.dataDir, userId, role);
+        refreshTeamsLinkRole(paths.dataDir, userId, role, signedAt);
         const link = teamsLinkOfUser(paths.dataDir, userId);
         const owned = ownedAgents(config, caller, paths.dataDir).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
         deps.sendJson(res, 200, {
@@ -564,7 +567,7 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
           if (!owned?.ok || !owned.record) return notFound(agentId);
         }
         if (!setTeamsLinkAgent(paths.dataDir, userId, agentId ?? undefined)) return refuse(404, { error: TEAMS_NOT_LINKED_TEXT, code: "not_linked" });
-        refreshTeamsLinkRole(paths.dataDir, userId, role);
+        refreshTeamsLinkRole(paths.dataDir, userId, role, signedAt);
         audit({ action: "teams_link_agent_set", agentId: agentId ?? null });
         deps.sendJson(res, 200, { ok: true, agentId: agentId ?? null });
         return;

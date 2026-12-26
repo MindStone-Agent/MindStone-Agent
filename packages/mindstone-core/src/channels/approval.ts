@@ -208,6 +208,11 @@ export type ProposedAction = {
   status: ProposedActionStatus;
   decidedAt?: string;
   decidedBy?: string;
+  /**
+   * Where the decision was made, when not the Console or the CLI (#786): "teams" for a Teams approval card. decidedBy
+   * is the person either way (`console:<userId>`).
+   */
+  decidedVia?: "teams";
   decisionNote?: string;
   /**
    * For an approved send or mutation: "queuing" from the decision until its
@@ -317,6 +322,7 @@ export class ApprovalStore {
     decision: {
       status: "approved" | "rejected";
       decidedBy?: string;
+      decidedVia?: "teams";
       note?: string;
       now?: string;
       queueState?: "queuing";
@@ -330,6 +336,7 @@ export class ApprovalStore {
     target.status = decision.status;
     target.decidedAt = decision.now;
     target.decidedBy = decision.decidedBy;
+    if (decision.decidedVia) target.decidedVia = decision.decidedVia;
     target.decisionNote = decision.note;
     if (decision.status === "approved" && decision.queueState) {
       target.queueState = decision.queueState;
@@ -362,6 +369,7 @@ export class ApprovalStore {
     target.status = "pending";
     delete target.decidedAt;
     delete target.decidedBy;
+    delete target.decidedVia;
     delete target.decisionNote;
     delete target.queueState;
     delete target.queuingBy;

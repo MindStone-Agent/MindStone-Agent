@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { stdin as input, stdout as output } from "node:process";
@@ -73,6 +73,7 @@ import {
   resolveMemoryEmbeddingProviderConfig,
   KB_EMBED_LIMITS,
   resolveConfigPath,
+  resetTeamsAdminList,
   resolveConfiguredSessionKey,
   resolveDefaultSessionKey,
   resolveMindStoneChatModel,
@@ -158,6 +159,7 @@ function usage(): string {
     "  mindstone persona     List/activate/deactivate persona overlays (list | status | activate <id> | deactivate)",
     "  mindstone packs       Signed pack lifecycle (list | inspect | install <path.mspack> | remove <id> | verify | status | build | keygen | trust-add) — local-first, no network",
     "  mindstone channels [--json]",
+    "  mindstone channels teams-admins reset   (#786: let the Console's next Admin list in after its database was restored or replaced)",
     "                         Show channel/surface catalog without starting listeners",
     "  mindstone approvals   Proposed-action approvals (list [--all] | show <id> | approve <id> [--yes] | reject <id> [--note TEXT])",
     "  mindstone calendar upcoming [--days N] [--summarize] [--json]",
@@ -2231,6 +2233,21 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "channels") {
+    // #786: the host operator's reset of the held Admin list sequence (a Console restored from a backup, or a new
+    // Console against this gateway, sends lower sequences and every list is refused as behind). Audited.
+    if (process.argv[3] === "teams-admins") {
+      if (process.argv[4] !== "reset" || process.argv.length > 5) {
+        console.error("Usage: mindstone channels teams-admins reset");
+        process.exitCode = 2;
+        return;
+      }
+      const paths = runtimePathsFromEnv();
+      const { previousSequence } = resetTeamsAdminList(paths.dataDir);
+      mkdirSync(join(paths.dataDir, "admin"), { recursive: true });
+      appendFileSync(join(paths.dataDir, "admin", "audit.jsonl"), `${JSON.stringify({ at: new Date().toISOString(), userId: process.env.USER ?? "cli", via: "cli", action: "teams_admin_list_reset", previousSequence })}\n`, { mode: 0o600 });
+      console.log(`Teams admin list reset (it held sequence ${previousSequence}). The Console's next list is taken; Teams approval cards stay paused until it arrives.`);
+      return;
+    }
     printChannels(hasOption(process.argv, "--json"));
     return;
   }
