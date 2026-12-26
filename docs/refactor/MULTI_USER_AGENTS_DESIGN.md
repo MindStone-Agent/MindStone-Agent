@@ -344,7 +344,15 @@ sink and the owner check. Its cast check
 counts `as AgentDataStore`, `as unknown as AgentDataStore` and `as any` in files that name the type; other ways of
 forging the type are outside what it sees. Timing is a residual too: an existing agent id answers a fraction of a
 millisecond slower than a missing one, because only an existing id goes on to the folder checks; agent ids are random, so that gives nothing
-usable. Rows 7, 8 and 18 (the learned list, weights, files out) follow in the next slices.
+usable.
+
+**Built in #531's second slice.** Rows 7 and 8: the learned list, undo, a memory's weights and its settings have one
+body each in `agent-data-routes.ts`, mounted on the admin routes (the default store only, with the same answers as
+before) and under `/user/agents/<ua-id>/memory/…` for the agent's owner, through the same sink and with the same
+identity rules. In a User agent's store every memory is its owner's. Such a store never resolves the install's
+`memory.localDocuments` (`resolveWeightableMemories`), as #552 did for its memory tools, so an install document's id
+answers there as an unknown memory. The undo and the settings write hold the store. Check S also covers these readers.
+Row 18 (files out) follows in a later slice.
 
 ### 4.2 Target entities
 

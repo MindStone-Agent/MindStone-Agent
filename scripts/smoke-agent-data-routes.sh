@@ -1,18 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# An agent's own data outside the turn (#531, slice 1): the one sink (agentDataStore), the conversation plan and the
-# working note on the admin routes (the default store) and on `/user/agents/<ua-id>/…` (the caller's own User agent).
+# An agent's own data outside the turn (#531, slices 1 and 2): the one sink (agentDataStore), the conversation plan, the
+# working note and the memory group (what was learned and its undo, a memory's weights and its settings) on the admin
+# routes (the default store) and on `/user/agents/<ua-id>/…` (the caller's own User agent).
 # Non-live: no model is called, and nothing leaves the machine.
 #   Who: User one owns ua-a1, User two owns ua-b1, the Admin owns ua-c1; ua-gone1 (User one's) is marked removed. Each
 #   store, the default one included, holds a plan and a working note for conversation c1 under its own session key,
-#   each with its own mark; ua-a1 also holds one under a key of User two's (c9), which no route may reach.
+#   each with its own mark; ua-a1 also holds one under a key of User two's (c9), which no route may reach. Each store
+#   also holds learned memories with their own marks, each with a weight-log line; the default store's are the install's,
+#   the Admin's, another Admin's and a User's (with an Admin agent). The install configures a local document and its own
+#   memory folder (memory.files.memoryDir), which are the default store's only.
 #   Signed identity (#394): every request that names a user is signed with a test Console key pair this run makes
 #   (scripts/lib/sign-identity.mjs), in the request scope. A request with no identity headers is the install caller.
-#   D0 the default store as today: the admin plan and working note routes, for the Admin, a User and the install
-#      caller, with Users' agents on and off. Each answer is recorded (D0_OUT); with D0_BASE (a file a run against the
-#      base commit recorded), every answer and the default store's file list must be the same bytes
-#   I  the `/user` data routes take a signed User identity: the service token naming no user is the install caller and
+#   D0 the default store as today: the admin plan, working note and memory routes, for the Admin, a User and the
+#      install caller, with Users' agents on and off. Each answer is recorded (D0_OUT; in the memory answers, learned
+#      ids' random part and times are masked); always, each admin memory answer must have exactly today's fields; with
+#      D0_BASE (a file a run against the base commit recorded), every answer and the default store's file list must be
+#      the same bytes. The byte comparison runs only with D0_BASE (the mutation check never sets it), and it masks
+#      every time and the random part of learned ids, so a changed time or id suffix is not seen: a residual
+#   I  the `/user` data routes (each route above, the memory ones included) take a signed User identity: the service token naming no user is the install caller and
 #      gets 400 user_required, the same bytes as every /user route; headers sent unsigned get 401
 #      identity_signature_required, a signature that doesn't verify 401 identity_signature_invalid and one in the chat
 #      scope 403, each from the identity check before any agent is looked up (no audit line, nothing changed), for a
@@ -27,10 +34,15 @@ set -euo pipefail
 #   W  the working note: each owner reads their own agent's note; a `sessionKey` query on the owner route is ignored;
 #      the other User and the Admin get the 404; the admin route reads the default store only, so a key naming a User
 #      agent's conversation answers as an unknown key does
+#   M  the memory group: each owner lists their own agent's learned memories (every one theirs), reads and sets a
+#      memory's weights, and undoes one (the file kept under that store's learned/.undone/, out of that store's index);
+#      the other User and the Admin reach none of it, with nothing changed; no store but the owner's changes; the
+#      install's local document and its memory folder's files are never a User agent's (the same 404 as an unknown
+#      memory); the admin memory routes never show a User agent's memory
 #   X  one answer for an agent the caller can't use: for User one, User two and the Admin, the others' agents, an
 #      unknown id, a removed one and malformed ones get the same status, body and headers (compared byte for byte, with
-#      only Date left out) on GET, DELETE and PUT of the plan route and GET, POST and DELETE of the working note
-#      route, and each audit line says agent_unavailable
+#      only Date left out) on GET, DELETE and PUT of the plan route, GET, POST and DELETE of the working note route,
+#      and every method of each memory route, and each audit line says agent_unavailable
 #   T  the agent id in the path: `..`, `%2e%2e`, double-encoded and encoded-slash traversal, a non-ua- id and an
 #      over-long id never reach a store
 #   OFF with Users' agents off, the data routes are the gateway's plain "not found", for a real id and an unknown one
@@ -93,6 +105,9 @@ c["multiUser"] = {"enabled": True}
 c.setdefault("gateway", {})["auth"] = {"mode": "token", "tokenEnv": "AD_GATEWAY_TOKEN"}
 c["gateway"]["admin"] = {"tokenEnv": "AD_ADMIN_TOKEN"}
 c["gateway"]["consoleIdentity"] = {"publicKeys": [json.loads(os.environ["AD_IDENTITY_KEYS"])["publicKey"]]}
+# The install's own memory: a local document and its own memory folder (the default store's, never a User agent's).
+c.setdefault("memory", {})["localDocuments"] = [{"id": "local-install-doc", "kind": "doc", "text": "LOCAL-DOC-MARK install"}]
+c["memory"].setdefault("files", {})["memoryDir"] = "install-memory"
 json.dump(c, open(p, "w"), indent=2)
 PY
 
@@ -131,6 +146,39 @@ plant(defaultPaths, gateway.consoleConversationSessionKey("admin-one", "c1"), "d
 plant(defaultPaths, gateway.consoleConversationSessionKey("admin-one", "c-del"), "default-admin-del");
 plant(defaultPaths, gateway.consoleConversationSessionKey("non-owner:user-one", "c1"), "default-user-one");
 plant(defaultPaths, gateway.consoleConversationSessionKey("non-owner:user-one", "c-del"), "default-user-one-del");
+
+// The memory group (#531 slice 2): learned memories with their own marks, each with a weight-log line, per store.
+const fullConfig = JSON.parse(readFileSync(process.env.CONFIG, "utf8"));
+let tick = 0;
+const memories = {};
+const learn = (store, paths, sessionKey, mark) => {
+  const written = core.writeLearnedMemory({ config: fullConfig, paths, decision: { keep: "fact", importance: 0.6, source_message_ids: ["u1"], used_memory_ids: [], helped: null }, text: `LEARNED-MARK-${mark}`, sessionKey, conversationId: "c1", turnIds: ["u1", "a1"], decisionModel: "stub/decider", writerModel: "stub/decider", now: new Date(Date.UTC(2026, 11, 20, 0, 0, ++tick)) });
+  const item = core.listLearnedMemories({ config: fullConfig, paths, limit: 100 }).items.find((entry) => entry.id === written.id);
+  if (!item) { console.error(`FAIL setup: the learned memory ${mark} isn't listed in its store`); process.exit(1); }
+  const memory = core.resolveWeightableMemories([item.memoryId], { config: fullConfig, paths }).get(item.memoryId);
+  if (!memory) { console.error(`FAIL setup: the learned memory ${mark} isn't weighable in its store`); process.exit(1); }
+  core.setMemoryWeightSettings({ memory, paths, critical: true, now: new Date(Date.UTC(2026, 11, 20, 1, 0, tick)) });
+  memories[mark] = { store, id: written.id, memoryId: item.memoryId, file: written.file };
+};
+const userPaths = (id) => core.pathsForAgent(id, { config });
+for (const id of ["ua-a1", "ua-b1", "ua-c1"]) learn(id, userPaths(id), userKey(owners[id], id, "c1"), id);
+learn("ua-a1", userPaths("ua-a1"), userKey("user-one", "ua-a1", "c2"), "ua-a1-undo");
+learn("default", defaultPaths, "agent:default:main", "default-install");
+learn("default", defaultPaths, gateway.consoleConversationSessionKey("admin-one", "c1"), "default-admin");
+learn("default", defaultPaths, gateway.consoleConversationSessionKey("admin-one", "c2"), "default-admin-undo");
+learn("default", defaultPaths, gateway.consoleConversationSessionKey("admin-two", "c1"), "default-admin-two");
+learn("default", defaultPaths, gateway.consoleConversationSessionKey("non-owner:user-one", "c1"), "default-user-one");
+// A file in the install's own memory folder: a shared memory of the default store.
+writeFileSync(join(D, "install-memory", "install-file.md"), "# Install file\n\nINSTALL-FILE-MARK\n");
+const installFile = core.discoverFileMemoryDocuments({ config: fullConfig, paths: defaultPaths }).find((doc) => doc.text.includes("INSTALL-FILE-MARK"));
+if (!installFile) { console.error("FAIL setup: the install's memory file isn't discovered"); process.exit(1); }
+// Each store's recall index holds its own memories, so an undo has a source to take out.
+for (const paths of [defaultPaths, ...["ua-a1", "ua-b1", "ua-c1"].map(userPaths)]) core.indexSqliteMemorySources({ config: fullConfig, paths });
+for (const [mark, entry] of Object.entries(memories)) {
+  const paths = entry.store === "default" ? defaultPaths : userPaths(entry.store);
+  if (!core.lookupSqliteMemorySource(entry.memoryId, paths)) { console.error(`FAIL setup: ${mark} isn't in its store's index`); process.exit(1); }
+}
+writeFileSync(join(process.env.UNIT_DIR, "memories.json"), JSON.stringify({ memories, installFileId: installFile.id }));
 console.log("fixtures ok");
 process.exit(0);
 JS
@@ -179,17 +227,19 @@ const TWO = as("user-two");
 const ADMIN = as("admin-one", "admin");
 const identityOf = (headers) => Object.fromEntries(Object.entries(headers).filter(([name]) => IDENTITY_HEADERS.includes(name.toLowerCase())));
 /** The headers as sent: signed in the request scope when they name a user, as the Console signs them. */
-const signFor = (method, target, headers) => (Object.keys(identityOf(headers)).length === 0 ? headers : { ...headers, ...signedHeaders({ privateKey, headers: identityOf(headers), scope: "request", method, target, body: null }) });
+const signFor = (method, target, headers, body = null) => (Object.keys(identityOf(headers)).length === 0 ? headers : { ...headers, ...signedHeaders({ privateKey, headers: identityOf(headers), scope: "request", method, target, body }) });
 /**
  * One request over a raw socket (connection: close), so the answer's bytes are read as sent: the status line and every
- * header in order, and the body. `sign: false` sends the headers unsigned; `signature` sends that header as it is.
+ * header in order, and the body. `sign: false` sends the headers unsigned; `signature` sends that header as it is;
+ * `body` (an object) is sent as JSON, and signed with the request.
  */
 const raw = (method, target, headers = {}, options = {}) => new Promise((resolve, reject) => {
   const url = new URL(process.env.BASE);
-  const sent = options.sign === false ? headers : signFor(method, target, headers);
-  const all = { host: url.host, connection: "close", ...AUTH, ...sent, ...(options.signature ? { "x-mindstone-identity-signature": options.signature } : {}) };
+  const payload = options.body === undefined ? null : JSON.stringify(options.body);
+  const sent = options.sign === false ? headers : signFor(method, target, headers, payload);
+  const all = { host: url.host, connection: "close", ...AUTH, ...sent, ...(options.signature ? { "x-mindstone-identity-signature": options.signature } : {}), ...(payload === null ? {} : { "content-type": "application/json", "content-length": String(Buffer.byteLength(payload)) }) };
   const head = `${method} ${target} HTTP/1.1\r\n${Object.entries(all).map(([k, v]) => `${k}: ${v}`).join("\r\n")}\r\n\r\n`;
-  const socket = connect(Number(url.port), url.hostname, () => socket.write(head));
+  const socket = connect(Number(url.port), url.hostname, () => socket.write(payload === null ? head : head + payload));
   const chunks = [];
   socket.on("data", (c) => chunks.push(c));
   socket.on("error", reject);
@@ -210,10 +260,14 @@ const raw = (method, target, headers = {}, options = {}) => new Promise((resolve
   });
 });
 const editConfig = (change) => { const c = JSON.parse(readFileSync(process.env.CONFIG, "utf8")); change(c); writeFileSync(process.env.CONFIG, JSON.stringify(c, null, 2)); };
-const walk = (dir, out = []) => { if (!existsSync(dir)) return out; for (const name of readdirSync(dir)) { const p = join(dir, name); const s = lstatSync(p, { throwIfNoEntry: false }); if (!s) continue; if (s.isDirectory()) walk(p, out); else out.push(p); } return out; };
+const walk = (dir, out = []) => { if (!existsSync(dir)) return out; if (lstatSync(dir).isFile()) { out.push(dir); return out; } for (const name of readdirSync(dir)) { const p = join(dir, name); const s = lstatSync(p, { throwIfNoEntry: false }); if (!s) continue; if (s.isDirectory()) walk(p, out); else out.push(p); } return out; };
 /** Every file of the stores (todos, working notes) with its hash. */
 const snapshot = (dirs) => JSON.stringify(Object.fromEntries(dirs.flatMap((dir) => walk(dir)).sort().map((f) => [relative(D, f), createHash("sha256").update(readFileSync(f)).digest("hex")])));
-const STORE_DIRS = ["todos", "working-notes", "agents/ua-a1/todos", "agents/ua-a1/working-notes", "agents/ua-b1/todos", "agents/ua-b1/working-notes", "agents/ua-c1/todos", "agents/ua-c1/working-notes"].map((d) => join(D, d));
+// Each store's memory: its memory folder (learned memories, their undone copies), its weights sidecar and weight log.
+const MEMORY_OF = { default: ["install-memory", "memory-weights", "logs/memory-weights.jsonl"], ...Object.fromEntries(["ua-a1", "ua-b1", "ua-c1"].map((id) => [id, [`agents/${id}/memory`, `agents/${id}/memory-weights`, `agents/${id}/logs/memory-weights.jsonl`]])) };
+const MEMORY_DIRS = Object.values(MEMORY_OF).flat().map((d) => join(D, d));
+const memoryOf = (store) => MEMORY_OF[store].map((d) => join(D, d));
+const STORE_DIRS = ["todos", "working-notes", "agents/ua-a1/todos", "agents/ua-a1/working-notes", "agents/ua-b1/todos", "agents/ua-b1/working-notes", "agents/ua-c1/todos", "agents/ua-c1/working-notes"].map((d) => join(D, d)).concat(MEMORY_DIRS);
 const DEFAULT_DIRS = ["todos", "working-notes"].map((d) => join(D, d));
 const auditLines = () => (existsSync(join(D, "admin", "audit.jsonl")) ? readFileSync(join(D, "admin", "audit.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
 const UNAVAILABLE = JSON.stringify({ ok: false, error: "there is no agent with that id that this request can use", code: "agent_unavailable" });
@@ -227,14 +281,70 @@ const unavailable = (r) => r.status === 404 && JSON.stringify(r.json) === UNAVAI
 const reachedPlan = (r) => r.status === 200 || r.text.includes("MARK") || r.json?.error === "no plan for that conversation" || r.json?.cleared === true;
 // Whether a request reached an agent's working note: any 200 (a note, or one that doesn't exist yet) (W).
 const reachedNote = (r) => r.status === 200 || r.text.includes("MARK");
+// The memory group's fixtures (memories.json): each learned memory's store, id, memory id and file, by its mark.
+const { memories: MEM, installFileId } = JSON.parse(readFileSync(join(process.env.UNIT_DIR, "memories.json"), "utf8"));
+const memRoute = (id, rest) => `/user/agents/${id}/memory${rest}`;
+const learnedOf = (id) => memRoute(id, "/learned");
+const weightsOf = (id, memoryId) => memRoute(id, `/weights?id=${encodeURIComponent(memoryId)}`);
+const settingsOf = (id) => memRoute(id, "/settings");
+const undoOf = (id, learnedId) => memRoute(id, `/learned/${learnedId}/undo`);
+const marks = (r) => [...new Set(r.text.match(/LEARNED-MARK-[a-z0-9-]+/g) ?? [])].sort();
+const NO_WEIGHABLE = "no memory you can weight has that id (it may not exist, it may not be weighable, or it may come from someone else's conversations)";
+// Whether a request reached a store's memory: a 200, a mark, or an answer that only comes once the owner check passed (M).
+const AFTER_OWNER = [NO_WEIGHABLE, "no such learned memory", "that learned memory was already undone", "not a learned memory id"];
+const reachedMemory = (r) => r.status === 200 || r.text.includes("MARK") || AFTER_OWNER.includes(r.json?.error) || /^(limit is|send \{)/.test(r.json?.error ?? "");
+// The memory routes, each method (I, IB, X, OFF): a valid learned id, so only the store check can refuse it.
+const SOME_LEARNED = MEM["ua-a1"].id;
+const MEMORY_PAIRS = [["GET", (id) => learnedOf(id)], ["POST", (id) => undoOf(id, SOME_LEARNED)], ["GET", (id) => weightsOf(id, MEM["ua-a1"].memoryId)], ["POST", (id) => settingsOf(id)]];
+// A memory answer with the random part of learned ids and every time masked, for the base-vs-new comparison (D0).
+const masked = (text) => text.replace(/(\d{8}T\d{9}Z)-[0-9a-f]{8}/g, "$1-xxxxxxxx").replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z/g, "<time>");
+
+// The exact fields of each admin memory answer that succeeds (D0), by label: the answer's own, an item's, the weights' and a
+// change's. An error answer is `error` and `ok` only.
+const shapeKeys = (list) => [...new Set(list.flatMap((o) => (o && typeof o === "object" ? Object.keys(o) : [])))].sort().join(",");
+const shapeOf = (j) => {
+  if (!j || typeof j !== "object") return "not an object";
+  const items = j.items ?? [];
+  const parts = [`top=${shapeKeys([j])}`];
+  if (items.length) parts.push(`item=${shapeKeys(items)}`, `itemW=${shapeKeys(items.map((i) => i.weights))}`, `itemChg=${shapeKeys(items.flatMap((i) => i.recentWeightChanges ?? []))}`);
+  if (j.weights) parts.push(`w=${shapeKeys([j.weights])}`);
+  if (j.recentWeightChanges) parts.push(`chg=${shapeKeys(j.recentWeightChanges)}`);
+  return parts.join(";");
+};
+const LIST_ITEM = "item=conversationId,created,excerpt,id,importance,kind,lesson,memoryId,owner,recentWeightChanges,source,weights";
+const WEIGHTS_TOP = "top=class,memoryId,ok,recentWeightChanges,store,weights";
+const MEMORY_SHAPES = {
+  "admin learned": `top=decisionModel,items,ok;${LIST_ITEM};itemW=critical;itemChg=at,changes,source`,
+  "admin learned page": `top=decisionModel,items,next,ok;${LIST_ITEM};itemW=critical;itemChg=at,changes,source`,
+  "admin learned after": `top=decisionModel,items,ok;${LIST_ITEM};itemW=critical,half_life_days;itemChg=at,changes,source`,
+  "admin weights own": `${WEIGHTS_TOP};w=critical;chg=at,changes,source`,
+  "admin weights install": `${WEIGHTS_TOP};w=critical;chg=at,changes,source`,
+  "admin weights local doc": `${WEIGHTS_TOP};w=;chg=`,
+  "admin weights install file": `${WEIGHTS_TOP};w=;chg=`,
+  "admin settings own": "top=memoryId,ok,weights;w=critical,half_life_days",
+  "admin settings local doc": "top=memoryId,ok,weights;w=evergreen",
+  "admin undo own": "top=id,ok,undone",
+};
 
 // --- D0: the admin routes, recorded for the base-vs-new comparison, and their own answers checked ---
 await group("D0", async () => {
-  const before = snapshot(DEFAULT_DIRS);
+  const before = snapshot(DEFAULT_DIRS.concat(memoryOf("default")));
   const rows = [];
   const record = async (label, method, target, headers) => {
     const r = await raw(method, target, headers);
     rows.push({ label, status: r.status, body: r.text });
+    return r;
+  };
+  // The memory routes' answers, with learned ids' random part and times masked (each run writes its own).
+  const recordMem = async (label, method, target, headers, body) => {
+    const r = await raw(method, target, headers, body === undefined ? {} : { body });
+    rows.push({ label, status: r.status, body: masked(r.text) });
+    // Always on, with no base build: the exact fields of the answer, so a field added to (or dropped from) an admin
+    // memory answer fails here, not only against D0_BASE.
+    const want = r.status >= 400 ? "top=error,ok" : MEMORY_SHAPES[label.replace(/^(on|off) /, "")];
+    const got = shapeOf(r.json);
+    if (want === undefined) F("D0", `no expected fields for the admin memory answer "${label}": ${got}`);
+    else if (got !== want) F("D0", `the fields of the admin memory answer "${label}" changed: ${got} (wanted ${want})`);
     return r;
   };
   for (const multiUser of [true, false]) {
@@ -251,6 +361,28 @@ await group("D0", async () => {
     await record(`${on} admin note unknown`, "GET", "/admin/memory/working-note?sessionKey=agent%3Adefault%3Aconsole%3Anone", ADMIN);
     await record(`${on} admin note bad key`, "GET", "/admin/memory/working-note", ADMIN);
     await record(`${on} user on admin note`, "GET", "/admin/memory/working-note?sessionKey=x", ONE);
+    // The memory routes (slice 2): the Admin sees the install's learned memories and their own, nobody else's.
+    const learned = await recordMem(`${on} admin learned`, "GET", "/admin/memory/learned", ADMIN);
+    const owners = Object.fromEntries((learned.json?.items ?? []).map((item) => [marks({ text: item.excerpt ?? "" })[0], item.owner]));
+    if (learned.status !== 200 || JSON.stringify(owners) !== JSON.stringify({ "LEARNED-MARK-default-admin-undo": "you", "LEARNED-MARK-default-admin": "you", "LEARNED-MARK-default-install": "install" })) F("D0", `the Admin's learned list on the admin route (${on}): ${learned.status} ${JSON.stringify(owners)} ${learned.text.slice(0, 300)}`);
+    await recordMem(`${on} admin learned page`, "GET", "/admin/memory/learned?limit=1", ADMIN);
+    await recordMem(`${on} admin learned bad limit`, "GET", "/admin/memory/learned?limit=0", ADMIN);
+    await recordMem(`${on} admin learned bad before`, "GET", "/admin/memory/learned?before=..%2Fx", ADMIN);
+    await recordMem(`${on} admin learned no user`, "GET", "/admin/memory/learned", ADMIN_TOKEN);
+    await recordMem(`${on} user on admin learned`, "GET", "/admin/memory/learned", ONE);
+    const own = await recordMem(`${on} admin weights own`, "GET", `/admin/memory/weights?id=${encodeURIComponent(MEM["default-admin"].memoryId)}`, ADMIN);
+    if (own.status !== 200 || own.json?.weights?.critical !== true || own.json?.recentWeightChanges?.length !== 1) F("D0", `the Admin's own memory's weights on the admin route (${on}): ${own.status} ${own.text.slice(0, 300)}`);
+    await recordMem(`${on} admin weights install`, "GET", `/admin/memory/weights?id=${encodeURIComponent(MEM["default-install"].memoryId)}`, ADMIN);
+    const other = await recordMem(`${on} admin weights other admin`, "GET", `/admin/memory/weights?id=${encodeURIComponent(MEM["default-admin-two"].memoryId)}`, ADMIN);
+    if (other.status !== 404 || other.json?.error !== NO_WEIGHABLE) F("D0", `another Admin's memory's weights on the admin route (${on}): ${other.status} ${other.text}`);
+    const local = await recordMem(`${on} admin weights local doc`, "GET", "/admin/memory/weights?id=local-install-doc", ADMIN);
+    if (local.status !== 200 || local.json?.class !== "shared") F("D0", `the install's local document on the admin route (${on}): ${local.status} ${local.text}`);
+    const file = await recordMem(`${on} admin weights install file`, "GET", `/admin/memory/weights?id=${encodeURIComponent(installFileId)}`, ADMIN);
+    if (file.status !== 200 || file.json?.class !== "shared") F("D0", `the install's memory file on the admin route (${on}): ${file.status} ${file.text}`);
+    await recordMem(`${on} admin weights unknown`, "GET", "/admin/memory/weights?id=memory%3Anone.md", ADMIN);
+    await recordMem(`${on} admin weights no id`, "GET", "/admin/memory/weights", ADMIN);
+    await recordMem(`${on} admin weights no user`, "GET", "/admin/memory/weights?id=local-install-doc", ADMIN_TOKEN);
+    await recordMem(`${on} user on admin weights`, "GET", "/admin/memory/weights?id=local-install-doc", ONE);
   }
   editConfig((c) => { c.multiUser.enabled = true; });
   // Clearing on the admin route: the default store only, as today.
@@ -259,8 +391,28 @@ await group("D0", async () => {
     const again = await record(`clear ${label} again`, "DELETE", "/admin/conversations/c-del/plan", headers);
     if (cleared.status !== 200 || again.status !== 404) F("D0", `clearing the ${label}'s plan (${mark}) on the admin route: ${cleared.status} then ${again.status}`);
   }
-  const after = snapshot(DEFAULT_DIRS);
-  rows.push({ label: "default store files after", files: Object.keys(JSON.parse(after)) });
+  // The memory writes on the admin route: the default store only, as today.
+  const memBefore = snapshot(memoryOf("default"));
+  const set = await recordMem("admin settings own", "POST", "/admin/memory/settings", ADMIN, { memoryId: MEM["default-admin"].memoryId, halfLifeDays: 30 });
+  if (set.status !== 200 || set.json?.weights?.half_life_days !== 30) F("D0", `the Admin's settings on their own memory on the admin route: ${set.status} ${set.text}`);
+  await recordMem("admin settings local doc", "POST", "/admin/memory/settings", ADMIN, { memoryId: "local-install-doc", evergreen: true });
+  const setOther = await recordMem("admin settings other admin", "POST", "/admin/memory/settings", ADMIN, { memoryId: MEM["default-admin-two"].memoryId, critical: false });
+  if (setOther.status !== 404) F("D0", `the Admin's settings on another Admin's memory: ${setOther.status} ${setOther.text}`);
+  await recordMem("admin settings bad", "POST", "/admin/memory/settings", ADMIN, { memoryId: MEM["default-admin"].memoryId });
+  await recordMem("admin settings no user", "POST", "/admin/memory/settings", ADMIN_TOKEN, { memoryId: MEM["default-admin"].memoryId, critical: false });
+  await recordMem("user on admin settings", "POST", "/admin/memory/settings", ONE, { memoryId: MEM["default-admin"].memoryId, critical: false });
+  const undone = await recordMem("admin undo own", "POST", `/admin/memory/learned/${MEM["default-admin-undo"].id}/undo`, ADMIN);
+  if (undone.status !== 200 || undone.json?.undone !== true) F("D0", `the Admin undoing their own learned memory on the admin route: ${undone.status} ${undone.text}`);
+  const again = await recordMem("admin undo again", "POST", `/admin/memory/learned/${MEM["default-admin-undo"].id}/undo`, ADMIN);
+  if (again.status !== 409) F("D0", `undoing it again: ${again.status} ${again.text}`);
+  await recordMem("admin undo other admin", "POST", `/admin/memory/learned/${MEM["default-admin-two"].id}/undo`, ADMIN);
+  await recordMem("admin undo bad id", "POST", "/admin/memory/learned/..%2Fx/undo", ADMIN);
+  await recordMem("admin undo unknown", "POST", "/admin/memory/learned/20261201T100000000Z-00000000/undo", ADMIN);
+  await recordMem("user on admin undo", "POST", `/admin/memory/learned/${MEM["default-install"].id}/undo`, ONE);
+  await recordMem("admin learned after", "GET", "/admin/memory/learned", ADMIN);
+  if (snapshot(memoryOf("default")) === memBefore) F("D0", "control: the admin memory writes changed nothing in the default store");
+  const after = snapshot(DEFAULT_DIRS.concat(memoryOf("default")));
+  rows.push({ label: "default store files after", files: Object.keys(JSON.parse(after)).map(masked) });
   if (before === after) F("D0", "control: the admin clears changed nothing in the default store");
   writeFileSync(process.env.D0_OUT, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
   if (process.env.D0_BASE) {
@@ -276,7 +428,7 @@ await group("D0", async () => {
 await group("I", async () => {
   const before = snapshot(STORE_DIRS);
   const audits = auditLines().length;
-  for (const [method, target] of [["GET", plan("ua-a1", "c1")], ["DELETE", plan("ua-a1", "c1")], ["GET", note("ua-a1", "c1")], ["GET", plan("ua-nope1", "c1")]]) {
+  for (const [method, target] of [["GET", plan("ua-a1", "c1")], ["DELETE", plan("ua-a1", "c1")], ["GET", note("ua-a1", "c1")], ["GET", plan("ua-nope1", "c1")], ...MEMORY_PAIRS.map(([m, make]) => [m, make("ua-a1")]), ["GET", learnedOf("ua-nope1")]]) {
     // The service token naming no user is the install caller, which owns nothing: the same 400 bytes as every /user route.
     const bare = await raw(method, target, ADMIN_TOKEN);
     const bareRoute = await raw("PATCH", "/user/agents/ua-a1", ADMIN_TOKEN);
@@ -304,7 +456,7 @@ await group("IB", async () => {
   const { recordForwardedIdentity } = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/dist/identity-signature.js");
   const before = snapshot(STORE_DIRS);
   const audits = auditLines().length;
-  for (const [method, target] of [["GET", plan("ua-a1", "c1")], ["DELETE", plan("ua-a1", "c1")], ["GET", note("ua-a1", "c1")]]) {
+  for (const [method, target] of [["GET", plan("ua-a1", "c1")], ["DELETE", plan("ua-a1", "c1")], ["GET", note("ua-a1", "c1")], ...MEMORY_PAIRS.map(([m, make]) => [m, make("ua-a1")])]) {
     const req = { method, url: target, headers: { ...AUTH, ...ONE } };
     const headers = { "x-mindstone-user-id": "user-one", "x-mindstone-user-role": "user", "x-mindstone-conversation-id": null, "x-mindstone-history": null, "x-mindstone-parent-message-id": null };
     recordForwardedIdentity(req, { state: "unsigned", headers, signatureSent: false });
@@ -396,12 +548,105 @@ await group("W", async () => {
   if (named.status !== 200 || named.json?.exists !== false || named.text.includes("MARK") || without(named) !== without(unknown)) F("W", `the admin route reached a User agent's note: ${named.status} ${JSON.stringify(named.json) ?? named.text}`);
 });
 
+// --- M: the memory group (slice 2) ---
+await group("M", async () => {
+  const own = [["User one", ONE, "ua-a1"], ["User two", TWO, "ua-b1"], ["the Admin", ADMIN, "ua-c1"]];
+  for (const [who, headers, id] of own) {
+    const list = await raw("GET", learnedOf(id), headers);
+    const expected = id === "ua-a1" ? ["LEARNED-MARK-ua-a1", "LEARNED-MARK-ua-a1-undo"] : [`LEARNED-MARK-${id}`];
+    if (list.status !== 200 || JSON.stringify(marks(list)) !== JSON.stringify(expected) || (list.json?.items ?? []).some((item) => item.owner !== "you")) F("M", `${who} listing their own agent's learned memories: ${list.status} ${JSON.stringify(marks(list))} ${list.text.slice(0, 300)}`);
+    const weights = await raw("GET", weightsOf(id, MEM[id].memoryId), headers);
+    if (weights.status !== 200 || weights.json?.memoryId !== MEM[id].memoryId || weights.json?.weights?.critical !== true || weights.json?.recentWeightChanges?.length !== 1) F("M", `${who} reading their own agent's memory weights: ${weights.status} ${weights.text.slice(0, 300)}`);
+  }
+  // Someone else's agent: no list, no weights, no settings, no undo, and nothing changed anywhere.
+  const before = snapshot(MEMORY_DIRS);
+  for (const [who, headers, id] of [["User two", TWO, "ua-a1"], ["the Admin", ADMIN, "ua-a1"], ["User one", ONE, "ua-b1"], ["User one", ONE, "ua-c1"]]) {
+    const list = await raw("GET", learnedOf(id), headers);
+    if (reachedMemory(list)) F("M", `${who} listing ${id}'s learned memories reached them: ${list.status} ${list.text.slice(0, 200)}`);
+    const weights = await raw("GET", weightsOf(id, MEM[id].memoryId), headers);
+    if (reachedMemory(weights)) F("M", `${who} reading ${id}'s memory weights reached them: ${weights.status} ${weights.text.slice(0, 200)}`);
+    const set = await raw("POST", settingsOf(id), headers, { body: { memoryId: MEM[id].memoryId, critical: false } });
+    if (reachedMemory(set)) F("M", `${who} setting ${id}'s memory weights reached them: ${set.status} ${set.text.slice(0, 200)}`);
+    const undo = await raw("POST", undoOf(id, MEM[id].id), headers);
+    if (reachedMemory(undo)) F("M", `${who} undoing ${id}'s learned memory reached it: ${undo.status} ${undo.text.slice(0, 200)}`);
+  }
+  if (snapshot(MEMORY_DIRS) !== before) F("M", "a memory request on someone else's agent changed a store");
+  // Ids from another store are never found in the caller's own: User one naming ua-b1's memory on ua-a1.
+  const crossWeights = await raw("GET", weightsOf("ua-a1", MEM["ua-b1"].memoryId), ONE);
+  const crossUndo = await raw("POST", undoOf("ua-a1", MEM["ua-b1"].id), ONE);
+  if (crossWeights.status !== 404 || crossWeights.json?.error !== NO_WEIGHABLE || crossUndo.status !== 404 || crossUndo.text.includes("MARK")) F("M", `User one naming ua-b1's memory on ua-a1: ${crossWeights.status} ${crossWeights.text} / ${crossUndo.status} ${crossUndo.text}`);
+  // The install's local document and its memory folder's file are never a User agent's: the same 404 as an unknown memory.
+  const unknown = await raw("GET", weightsOf("ua-a1", "memory:none.md"), ONE);
+  for (const [label, memoryId] of [["local document", "local-install-doc"], ["local document as a chunk id", "local-install-doc#0"], ["memory folder's file", installFileId]]) {
+    const read = await raw("GET", weightsOf("ua-a1", memoryId), ONE);
+    if (read.status !== 404 || read.text !== unknown.text) F("M", `the install's ${label} through ua-a1: ${read.status} ${read.text} (an unknown memory: ${unknown.status} ${unknown.text})`);
+    const unknownSet = await raw("POST", settingsOf("ua-a1"), ONE, { body: { memoryId: "memory:none.md", evergreen: true } });
+    const set = await raw("POST", settingsOf("ua-a1"), ONE, { body: { memoryId, evergreen: true } });
+    if (set.status !== 404 || set.text !== unknownSet.text) F("M", `the install's ${label}'s settings through ua-a1: ${set.status} ${set.text} (an unknown memory: ${unknownSet.status} ${unknownSet.text})`);
+  }
+  // The default store's learned ids are never found through a User agent either: the install's own learned memory and an
+  // Admin's. Weights, settings and undo each get the same 404 as an unknown id.
+  for (const mark of ["default-install", "default-admin"]) {
+    const w = await raw("GET", weightsOf("ua-a1", MEM[mark].memoryId), ONE);
+    const s = await raw("POST", settingsOf("ua-a1"), ONE, { body: { memoryId: MEM[mark].memoryId, critical: false } });
+    const u = await raw("POST", undoOf("ua-a1", MEM[mark].id), ONE);
+    if (w.status !== 404 || w.text !== unknown.text || s.status !== 404 || s.json?.error !== NO_WEIGHABLE || u.status !== 404 || u.text.includes("MARK")) F("M", `User one naming the default store's ${mark} on ua-a1: ${w.status} ${w.text} / ${s.status} ${s.text} / ${u.status} ${u.text}`);
+  }
+  if (snapshot(MEMORY_DIRS) !== before) F("M", "a request for an install memory through ua-a1 changed a store");
+  // Settings on the owner's own memory: only that store changes.
+  const set = await raw("POST", settingsOf("ua-a1"), ONE, { body: { memoryId: MEM["ua-a1"].memoryId, evergreen: true } });
+  if (set.status !== 200 || set.json?.weights?.evergreen !== true) F("M", `User one setting their own agent's memory weights: ${set.status} ${set.text}`);
+  const changedBy = (was) => { const now = JSON.parse(snapshot(MEMORY_DIRS)); const old = JSON.parse(was); return [...new Set([...Object.keys(old), ...Object.keys(now)])].filter((f) => old[f] !== now[f]); };
+  const setChanged = changedBy(before);
+  if (setChanged.length === 0 || setChanged.some((f) => !f.startsWith("agents/ua-a1/"))) F("M", `User one's settings changed ${JSON.stringify(setChanged)}, not only ua-a1's files`);
+  const reread = await raw("GET", weightsOf("ua-a1", MEM["ua-a1"].memoryId), ONE);
+  if (reread.json?.weights?.evergreen !== true || reread.json?.recentWeightChanges?.length !== 2) F("M", `ua-a1's weights after the settings: ${reread.text.slice(0, 300)}`);
+  // Undo on the owner's own agent: the file kept under its store's learned/.undone/, out of its store's index only.
+  const beforeUndo = snapshot(MEMORY_DIRS);
+  const paths = core.pathsForAgent("ua-a1", { config: { multiUser: { enabled: true } } });
+  const target = MEM["ua-a1-undo"];
+  const undo = await raw("POST", undoOf("ua-a1", target.id), ONE);
+  if (undo.status !== 200 || JSON.stringify(undo.json) !== JSON.stringify({ ok: true, id: target.id, undone: true })) F("M", `User one undoing their own agent's learned memory: ${undo.status} ${undo.text}`);
+  const undoChanged = changedBy(beforeUndo);
+  const undoneCopy = undoChanged.find((f) => f.startsWith("agents/ua-a1/memory/learned/.undone/"));
+  if (existsSync(target.file) || !undoneCopy || undoChanged.some((f) => !f.startsWith("agents/ua-a1/memory/learned/"))) F("M", `the undo moved ${JSON.stringify(undoChanged)}, not only ua-a1's file into its .undone folder`);
+  if (core.lookupSqliteMemorySource(target.memoryId, paths)) F("M", "the undone memory is still in ua-a1's index");
+  for (const [mark, entry] of Object.entries(MEM)) {
+    if (mark === "ua-a1-undo" || mark === "default-admin-undo") continue;
+    const storePaths = entry.store === "default" ? core.defaultAgentPaths() : core.pathsForAgent(entry.store, { config: { multiUser: { enabled: true } } });
+    if (!core.lookupSqliteMemorySource(entry.memoryId, storePaths)) F("M", `the undo took ${mark} out of its store's index`);
+  }
+  const after = await raw("GET", learnedOf("ua-a1"), ONE);
+  if (JSON.stringify(marks(after)) !== JSON.stringify(["LEARNED-MARK-ua-a1"])) F("M", `ua-a1's list after the undo: ${JSON.stringify(marks(after))}`);
+  const again = await raw("POST", undoOf("ua-a1", target.id), ONE);
+  if (again.status !== 409) F("M", `undoing it again: ${again.status} ${again.text}`);
+  // The owner's writes are audited with the agent's id and the owner key (design §4.4: ids and the owner key only).
+  const ownerAudit = auditLines().filter((line) => line.agentId === "ua-a1" && ["memory_learned_undone", "memory_settings_changed"].includes(line.action));
+  const ownerKeyOne = core.consoleUserOwnerKey("user-one");
+  if (!ownerAudit.some((line) => line.action === "memory_settings_changed" && line.memoryId === MEM["ua-a1"].memoryId && line.ownerKey === ownerKeyOne)
+    || !ownerAudit.some((line) => line.action === "memory_learned_undone" && line.id === target.id && line.ownerKey === ownerKeyOne)) F("M", `the owner's memory writes weren't audited with the agent's id: ${JSON.stringify(ownerAudit)}`);
+  const methods = [["DELETE", learnedOf("ua-a1")], ["GET", undoOf("ua-a1", target.id)], ["POST", weightsOf("ua-a1", "x")], ["GET", settingsOf("ua-a1")]];
+  for (const [method, route] of methods) {
+    const r = await raw(method, route, ONE);
+    if (r.status !== 405) F("M", `${method} ${route} on the owner's memory route: ${r.status} ${r.text}`);
+  }
+  // The admin memory routes never show a User agent's memory, whoever asks.
+  const adminList = await raw("GET", "/admin/memory/learned?limit=100", ADMIN);
+  if (adminList.status !== 200 || adminList.text.includes("LEARNED-MARK-ua-")) F("M", `the admin learned list showed a User agent's memory: ${adminList.status} ${adminList.text.slice(0, 300)}`);
+  for (const id of ["ua-a1", "ua-c1"]) {
+    const r = await raw("GET", `/admin/memory/weights?id=${encodeURIComponent(MEM[id].memoryId)}`, ADMIN);
+    if (r.status !== 404 || r.json?.error !== NO_WEIGHABLE) F("M", `the admin weights route found ${id}'s memory: ${r.status} ${r.text}`);
+    const u = await raw("POST", `/admin/memory/learned/${MEM[id].id}/undo`, ADMIN);
+    if (u.status !== 404 || u.text.includes("MARK")) F("M", `the admin undo route found ${id}'s memory: ${u.status} ${u.text}`);
+  }
+});
+
 // --- X: one answer for every agent the caller can't use ---
 await group("X", async () => {
   const before = snapshot(STORE_DIRS);
   // For each caller: the others' real agents first, then an unknown id, a removed one and malformed ones.
   const callers = [["User one", ONE, ["ua-b1", "ua-c1"]], ["User two", TWO, ["ua-a1", "ua-c1"]], ["the Admin", ADMIN, ["ua-a1", "ua-b1"]]];
-  const pairs = [["GET", (id) => plan(id, "c1")], ["DELETE", (id) => plan(id, "c1")], ["GET", (id) => note(id, "c1")], ["PUT", (id) => plan(id, "c1")], ["POST", (id) => note(id, "c1")], ["DELETE", (id) => note(id, "c1")]];
+  const pairs = [["GET", (id) => plan(id, "c1")], ["DELETE", (id) => plan(id, "c1")], ["GET", (id) => note(id, "c1")], ["PUT", (id) => plan(id, "c1")], ["POST", (id) => note(id, "c1")], ["DELETE", (id) => note(id, "c1")], ...MEMORY_PAIRS, ["DELETE", (id) => learnedOf(id)], ["GET", (id) => settingsOf(id)]];
   for (const [who, headers, others] of callers) {
     const ids = [...others, "ua-nope1", "ua-zzzzzzzzzzzz", "ua-gone1", "UA-B1", "ua_b1", "ua-b1x", "default"];
     for (const [method, make] of pairs) {
@@ -448,7 +693,7 @@ await group("OFF", async () => {
   try {
     const plain = await raw("GET", "/user/agents", ONE);
     if (plain.status !== 404) F("OFF", `control: /user/agents with Users' agents off: ${plain.status}`);
-    for (const [method, target] of [["GET", plan("ua-a1", "c1")], ["DELETE", plan("ua-a1", "c1")], ["GET", note("ua-a1", "c1")], ["GET", plan("ua-nope1", "c1")]]) {
+    for (const [method, target] of [["GET", plan("ua-a1", "c1")], ["DELETE", plan("ua-a1", "c1")], ["GET", note("ua-a1", "c1")], ["GET", plan("ua-nope1", "c1")], ...MEMORY_PAIRS.map(([m, make]) => [m, make("ua-a1")]), ["GET", learnedOf("ua-nope1")]]) {
       const r = await raw(method, target, ONE);
       if (r.status !== 404 || r.text !== plain.text || r.compared !== plain.compared) F("OFF", `${method} ${target} with Users' agents off: ${r.status} ${JSON.stringify(r.json) ?? r.text}`);
     }
@@ -492,17 +737,9 @@ index.ts appendEvent defaultAgentPaths 3 | the same
 index.ts executeGatewayRpc defaultAgentPaths 1 | RPC chat.sessions: the install caller, default store (X2)
 index.ts executeGatewayRpc listTranscriptSessions 1 | the same
 index.ts executeGatewayRpc readTranscriptEntries 1 | RPC chat.history: the install caller, through turnAgentStore (X3)
-index.ts handleAdminRequest defaultAgentPaths 5 | admin learned undo, files out, approvals note, KB: default store (the memory and files slices)
-index.ts handleAdminRequest listLearnedMemories 1 | admin learned list, default store (the memory slice)
-index.ts handleAdminRequest readExperientialFields 1 | admin weights, default store (the memory slice)
-index.ts handleAdminRequest readLastRecalled 2 | admin learned list and weights, default store (the memory slice)
+index.ts handleAdminRequest defaultAgentPaths 4 | admin files out, approvals note, KB: default store (the files slice)
 index.ts handleAdminRequest readStoredFile 1 | admin files out, default store (the files slice)
-index.ts handleAdminRequest recentWeightChanges 2 | admin learned list and weights, default store (the memory slice)
-index.ts handleAdminRequest resolveWeightableMemories 2 | admin weights read and write, default store (the memory slice)
-index.ts handleAdminRequest restoreLearnedMemory 1 | admin learned undo's put-back, default store (the memory slice)
-index.ts handleAdminRequest setMemoryWeightSettings 1 | admin weight settings, default store (the memory slice)
-index.ts handleAdminRequest undoLearnedMemory 1 | admin learned undo, default store (the memory slice)
-index.ts handleAdminRequest unindexMemoryFiles 1 | the same
+index.ts handleAdminRequest unindexMemoryFiles (reference) 1 | handed to the shared undo body, which calls it with the sink's store.paths (agent-data-routes.ts)
 index.ts handleRequest defaultAgentPaths 1 | REST chat.sessions: the install caller, default store (X1)
 index.ts handleRequest listTranscriptSessions 1 | the same
 index.ts handleRequest readTranscriptEntries 2 | REST chat history: the install caller, through turnAgentStore (X3)
@@ -530,7 +767,9 @@ index.ts sendKbDocumentList locateKbTarget 1 | the admin Documents list, default
 index.ts storeFile removeStoredFile 1 | the turn's MCP file store, in the turn's own store
 index.ts storeKbTargetDocument defaultAgentPaths 1 | the admin Documents upload, default store (the files and Documents slice)
 index.ts storeKbTargetDocument locateKbTarget 1 | the same
+index.ts userApiDeps unindexMemoryFiles (reference) 1 | handed to the /user mount for the shared undo body, which calls it with the sink's store.paths
 index.ts workingNotePromptFor readWorkingNote 1 | the turn's prompt, in the turn's own store
+user-api.ts run unindexMemoryFiles (reference) 1 | the owner mount's undo row hands it to the shared body, which calls it with the sink's store.paths
 todo-tool.ts execute writeTodoItems 1 | the turn's todo tool, in the turn's own store
 todo-tool.ts todoForConsole peekTodoState 1 | the plan bodies' reader (agent-data-routes.ts passes it store.paths)
 todo-tool.ts todoPromptFor peekTodoState 1 | the turn's prompt, in the turn's own store
@@ -603,12 +842,24 @@ export function scan(dir) {
     const name = ts.isIdentifier(call.expression) ? call.expression.text : ts.isPropertyAccessExpression(call.expression) ? call.expression.name.text : undefined;
     if (["tryPathsForAgent", "pathsForAgent", "turnAgentStore", "agentDataStore", "agentStore", "runtimePathsFromEnv", "agentPathsOf"].includes(name)) return `agent-data-routes.ts resolves a store itself (${name}, line ${line(routes, call)})`;
   }
+  // The store as an argument: the sink's paths themselves, or an options object whose `paths` is the sink's.
+  const storeArg = (arg) => STORE_ARG.has(arg.getText(routes)) || (ts.isObjectLiteralExpression(arg) && arg.properties.some((prop) => ts.isPropertyAssignment(prop) && prop.name.getText(routes) === "paths" && prop.initializer.getText(routes) === "store.paths"));
+  // restoreLearnedMemory takes back an undo: its argument is the answer of an undoLearnedMemory call with the sink's
+  // store in the same function, never anything else.
+  const undoOfStore = (call) => {
+    const [arg] = call.arguments;
+    if (call.arguments.length !== 1 || !arg || !ts.isIdentifier(arg)) return false;
+    let fn = call.parent;
+    while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
+    const decls = fn ? each(fn, (n) => ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === arg.text) : [];
+    return decls.length === 1 && decls[0].initializer !== undefined && ts.isCallExpression(decls[0].initializer) && decls[0].initializer.expression.getText(routes) === "undoLearnedMemory" && decls[0].initializer.arguments.some(storeArg);
+  };
   let routeCalls = 0;
   for (const use of usesIn(routes)) {
     if (use.kind !== "call") return `agent-data-routes.ts references ${use.helper} without calling it (line ${line(routes, use.node)})`;
     const call = use.node.parent && ts.isCallExpression(use.node.parent) ? use.node.parent : use.node.parent.parent;
     routeCalls += 1;
-    if (!call.arguments.some((arg) => STORE_ARG.has(arg.getText(routes)))) return `agent-data-routes.ts calls ${use.helper} without the sink's store (line ${line(routes, call)}: ${call.getText(routes).slice(0, 120)})`;
+    if (use.helper === "restoreLearnedMemory" ? !undoOfStore(call) : !call.arguments.some(storeArg)) return `agent-data-routes.ts calls ${use.helper} without the sink's store (line ${line(routes, call)}: ${call.getText(routes).slice(0, 120)})`;
   }
   if (routeCalls === 0) return "control: no helper call found in agent-data-routes.ts";
 
@@ -638,6 +889,11 @@ export function scan(dir) {
   if (firstCall(index, planStatements[0]) !== "decideAdminAccess" || planStatements[1].getText(index).split("\n")[0] !== "if (!planGate.allowed) {" || firstCall(index, planStatements[2]) !== "agentDataStore") return `index.ts: the admin plan route's first statements call ${planStatements.slice(0, 3).map((st) => firstCall(index, st)).join(", ")}: the admin gate, then the sink`;
   const noteBlock = each(index, (n) => ts.isIfStatement(n) && n.expression.getText(index).includes(`"/admin/memory/working-note"`));
   if (noteBlock.length !== 1 || firstCall(index, noteBlock[0].thenStatement.statements[0]) !== "agentDataStore") return "index.ts: the admin working note route doesn't call the sink first";
+  // The admin memory routes (slice 2): the sink is each one's first statement, before its body or query is read.
+  for (const [label, test] of [["learned list", (t) => t.includes(`"/admin/memory/learned"`)], ["weights", (t) => t.includes(`"/admin/memory/weights"`)], ["settings", (t) => t.includes(`"/admin/memory/settings"`)], ["undo", (t) => t === `req.method === "POST" && learnedUndo`]]) {
+    const blocks = each(index, (n) => ts.isIfStatement(n) && test(n.expression.getText(index)));
+    if (blocks.length !== 1 || !ts.isBlock(blocks[0].thenStatement) || firstCall(index, blocks[0].thenStatement.statements[0]) !== "agentDataStore") return `index.ts: the admin memory ${label} route doesn't call the sink first`;
+  }
 
   // 4. Only the sink builds an AgentDataStore. Counted: `as AgentDataStore` (so `as unknown as AgentDataStore` too)
   // anywhere, and `as any` in a file that names the type. One, in agentDataStore.
@@ -680,6 +936,10 @@ const SEEDS = [
   ["a namespace property (control)", { "seed-namespace.ts": `import * as core ${CORE}\nexport function seed(key: string) { return core.peekWorkingNote(key); }\n` }, "seed-namespace.ts seed peekWorkingNote: 1 use(s)"],
   ["readTodoState inside planAnswer, no store", { "agent-data-routes.ts": ["  const sessionKey = store.sessionKeyFor(input.conversationId);\n", "  const sessionKey = store.sessionKeyFor(input.conversationId);\n  void readTodoState(sessionKey);\n"] }, "agent-data-routes.ts calls readTodoState without the sink's store"],
   ["peekTodoState in the admin working note route", { "index.ts": ["    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config));\n", "    void peekTodoState(sessionKey, paths);\n    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config));\n"] }, "index.ts handleAdminRequest peekTodoState: 1 use(s)"],
+  ["listLearnedMemories in the admin learned route", { "index.ts": ["    const answer = learnedListAnswer(data.store,", "    void listLearnedMemories({ config: gateConfig.config, paths });\n    const answer = learnedListAnswer(data.store,"] }, "index.ts handleAdminRequest listLearnedMemories: 1 use(s)"],
+  ["resolveWeightableMemories inside memoryWeightsAnswer, no store", { "agent-data-routes.ts": ["  const id = input.id;\n", "  const id = input.id;\n  void resolveWeightableMemories([id], { config: input.config });\n"] }, "agent-data-routes.ts calls resolveWeightableMemories without the sink's store"],
+  ["restoreLearnedMemory of an undo from no store", { "agent-data-routes.ts": ["      restoreLearnedMemory(undo);\n", "      restoreLearnedMemory(undo);\n      restoreLearnedMemory({ file: \"a\", undoneFile: \"b\" });\n"] }, "agent-data-routes.ts calls restoreLearnedMemory without the sink's store"],
+  ["the admin weights route reading its query before the sink", { "index.ts": ["    // The default store only, through the one sink (#531).\n    const data = agentDataStore(", "    // The default store only, through the one sink (#531).\n    void url.searchParams.get(\"id\");\n    const data = agentDataStore("] }, "index.ts: the admin memory weights route doesn't call the sink first"],
   ["a store forged with as any", { "seed-forge-any.ts": `import type { AgentDataStore } from "./agent-data-routes.js";\nexport function seed(fields: object): AgentDataStore { return fields as any; }\n` }, "an AgentDataStore is built outside the sink"],
   ["a store forged with as unknown as", { "seed-forge-unknown.ts": `import type { AgentDataStore } from "./agent-data-routes.js";\nexport function seed(fields: object) { return fields as unknown as AgentDataStore; }\n` }, "an AgentDataStore is built outside the sink"],
 ];
