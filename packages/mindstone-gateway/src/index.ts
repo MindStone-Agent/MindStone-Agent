@@ -13267,6 +13267,13 @@ async function handleConnectorInboundTurn(params: {
 
 /** #786: the approval kinds a Teams card is posted for (#787 adds persona, skill and memory on this path). */
 const TEAMS_CARD_KINDS: ReadonlySet<string> = new Set(["sandbox_egress", "connector_mutation", "agent_rename"]);
+/**
+ * #786: added to a reply whose turn raised more approvals than its one card (any kind): how many more wait in the
+ * Console, so a card never hides the rest. Fixed text with the count.
+ */
+export function teamsCardMoreText(count: number): string {
+  return count === 1 ? "1 more approval is waiting in the Console's Approvals page." : `${count} more approvals are waiting in the Console's Approvals page.`;
+}
 /** #786: added to an owner's reply that raised one of those, when their Teams isn't linked to a MindStone Admin. */
 export const TEAMS_CARD_LINK_HINT_TEXT = "To decide approvals here in Teams, link Teams to your MindStone account with a code from the Console.";
 export const TEAMS_CARD_NOT_YOURS_TEXT = "Only the person this approval was sent to can decide it here. Anyone else can decide it on the Console's Approvals page.";
@@ -13319,7 +13326,9 @@ function teamsApprovalCardFor(params: { connectorId: string; message: ConnectorI
     const facts = [{ title: "Request", value: action.summary }];
     if (action.egress) facts.push({ title: "Domain", value: action.egress.domain });
     if (action.agentId) facts.push({ title: "Agent", value: action.agentId });
-    return { card: { cardId, title: TEAMS_CARD_TITLES[action.kind] ?? "An approval", facts } };
+    // One card per reply; the turn's other approvals, of any kind, are counted in the reply so none is hidden.
+    const others = listed.filter((entry) => typeof entry === "object" && entry !== null && (entry as { id?: unknown }).id !== action.id).length;
+    return { card: { cardId, title: TEAMS_CARD_TITLES[action.kind] ?? "An approval", facts }, ...(others > 0 ? { hint: teamsCardMoreText(others) } : {}) };
   } catch (error) {
     process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an approval card couldn't be made (${error instanceof Error ? error.name : "error"}); the reply goes without it\n`);
     return {};

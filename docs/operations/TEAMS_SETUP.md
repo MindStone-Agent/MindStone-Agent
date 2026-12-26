@@ -631,6 +631,8 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
     "Rejected" and when, for everyone. A press is answered within about 10 seconds; a decision that takes longer
     says it is still being decided, and the Approvals page shows the outcome.
   - **Older Teams clients** that can't answer a card's button in place get the outcome as a reply line.
+  - **One card per reply.** A turn that raised more than one approval gets a card for the first one it can card, and
+    the reply says how many more are waiting on the Console's Approvals page.
 - **A long reply shows progress** (#784). While a turn the bot answers is running, Teams shows the bot
   typing: the connector sends a typing indicator after the first second and again every 4 seconds
   (Teams drops one after a few seconds), and stops when the turn ends, whether the reply is sent, held
