@@ -18,6 +18,12 @@ import {
   ExperientialStoreError,
   INSTALL_OWNER_KEY,
   LEARNED_LIST_MAX_LIMIT,
+  MEMORY_IMPORTANCE_BY_LEVEL,
+  WORKING_NOTE_CLASSES,
+  WORKING_NOTE_EXPIRY_MS,
+  WORKING_NOTE_ITEM_MAX_CHARS,
+  WORKING_NOTE_MAX_CHARS,
+  WORKING_NOTE_MAX_ITEMS,
   adminMayManageMemory,
   clearTodo,
   isHalfLifeDays,
@@ -27,16 +33,24 @@ import {
   peekWorkingNote,
   readExperientialFields,
   readLastRecalled,
+  readWorkingNote,
   recentWeightChanges,
+  renderWorkingNote,
   resolveWeightableMemories,
   restoreLearnedMemory,
   setMemoryWeightSettings,
   todoSettings,
   undoLearnedMemory,
+  workingNoteItemId,
+  workingNoteLineUncut,
+  writeWorkingNote,
   type AgentPaths,
   type MindStoneConfig,
   type UserAgentRecord,
   type WeightableMemory,
+  type WorkingNoteClass,
+  type WorkingNoteItem,
+  type WorkingNoteState,
 } from "@mindstone-agent/core";
 import { todoForConsole } from "./todo-tool.js";
 
@@ -132,6 +146,121 @@ export function workingNoteAnswer(store: AgentDataStore, sessionKey: string, set
       pending: state.pending.length,
       ...(state.updatedAt ? { updatedAt: state.updatedAt } : {}),
     },
+  };
+}
+
+// --- The owner's clear and replace of a working note (#782): the owner mount only; the admin route stays read only ---
+
+/** A refusal of an edit: a fixed message that never quotes what was sent, and an audit event with no content. */
+const noteRefused = (status: number, error: string): RouteAnswer => refused(status, { error }, { reason: "invalid", target: "working_note" });
+const NOTE_UNREADABLE: RouteAnswer = { status: 503, body: { ok: false, error: "the working note could not be read" }, audit: { action: "refused", status: 503, reason: "unreadable", target: "working_note" } };
+/** An owner's item: as important as the agent's own saves, so the cap ages a background item out before it. */
+const OWNER_ITEM_IMPORTANCE = MEMORY_IMPORTANCE_BY_LEVEL[MEMORY_IMPORTANCE_BY_LEVEL.length - 1]!;
+/** The note's own frame: a line that opens or closes it could end the block the turn's prompt places it in. */
+const FRAME_MARKER = /<\/?working-note/i;
+const ITEM_KEYS = new Set(["id", "class", "text"]);
+const REPLACE_SHAPE = 'send { "items": [{ "id" (optional, an item to keep), "class" ("rule", "decision", "task" or "fact"), "text" (one line) }] }';
+
+/** The note for a write: read as the turn reads it (a file that doesn't parse is set aside); undefined when it can't be read. */
+function noteForWrite(store: AgentDataStore, sessionKey: string): WorkingNoteState | undefined {
+  try {
+    return readWorkingNote(sessionKey, store.paths);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Clear a conversation's working note (#782): every item and the unread owner messages (`pending`), so the next update
+ * doesn't rebuild what was just cleared and an update already running adds nothing (it drops additions whose message is
+ * no longer waiting). The taken-back list stays, so a taken-back message is never read again. Holds the store while it
+ * writes. Nothing to clear (no note, or no item and nothing waiting): 200 `cleared: false`, nothing written.
+ */
+export function workingNoteClearAnswer(store: AgentDataStore, input: { conversationId: string; hold: () => boolean; unavailable: unknown; now?: Date }): RouteAnswer {
+  if (!input.hold()) return { status: 404, body: input.unavailable };
+  const noteKey = store.sessionKeyFor(input.conversationId);
+  const note = noteForWrite(store, noteKey);
+  if (!note) return NOTE_UNREADABLE;
+  if (note.items.length === 0 && note.pending.length === 0) return { status: 200, body: { ok: true, cleared: false } };
+  const now = input.now ?? new Date();
+  writeWorkingNote({ version: 1, sessionKey: noteKey, items: [], pending: [], ...(note.retracted?.length ? { retracted: note.retracted } : {}), updatedAt: now.toISOString() }, store.paths);
+  return {
+    status: 200,
+    body: { ok: true, cleared: true, removed: note.items.length },
+    audit: { action: "working_note_cleared", conversationId: input.conversationId, removed: note.items.length, pendingDropped: note.pending.length },
+  };
+}
+
+/**
+ * Replace a conversation's working note with the owner's own items (#782). `body.items` is the whole new note: an item
+ * sent with the id of a live item of the same class and text is kept as it is (its citations, times and expiry); every
+ * other item is the owner's (`origin: "owner_edit"`, no cited message, importance 0.8, its class's expiry from now). The
+ * note's limits are checked as sent and refused when over, never cut: at most WORKING_NOTE_MAX_ITEMS items, each one
+ * line of at most WORKING_NOTE_ITEM_MAX_CHARS once cleaned and masked, at most WORKING_NOTE_MAX_CHARS rendered, no two
+ * the same, none that opens or closes the note's frame. The unread owner messages and the taken-back list stay. Holds
+ * the store while it writes. A refusal says what was wrong, never what was sent.
+ */
+export function workingNoteReplaceAnswer(store: AgentDataStore, input: { conversationId: string; body: Record<string, unknown>; hold: () => boolean; unavailable: unknown; now?: Date }): RouteAnswer {
+  const { body } = input;
+  const sent = body.items;
+  if (Object.keys(body).some((key) => key !== "items") || !Array.isArray(sent)) return noteRefused(400, REPLACE_SHAPE);
+  if (sent.some((item) => !item || typeof item !== "object" || Array.isArray(item) || Object.keys(item).some((key) => !ITEM_KEYS.has(key))
+    || !(WORKING_NOTE_CLASSES as readonly unknown[]).includes((item as Record<string, unknown>).class)
+    || typeof (item as Record<string, unknown>).text !== "string"
+    || ((item as Record<string, unknown>).id !== undefined && (typeof (item as Record<string, unknown>).id !== "string" || ((item as Record<string, unknown>).id as string).length > 64)))) {
+    return noteRefused(400, REPLACE_SHAPE);
+  }
+  if (sent.length === 0) return noteRefused(422, "a working note needs at least one item; to clear it, send DELETE");
+  if (sent.length > WORKING_NOTE_MAX_ITEMS) return noteRefused(422, `a working note holds at most ${WORKING_NOTE_MAX_ITEMS} items`);
+  const wanted: Array<{ id?: string; class: WorkingNoteClass; text: string }> = [];
+  for (const raw of sent as Array<{ id?: string; class: WorkingNoteClass; text: string }>) {
+    const text = raw.text.trim();
+    if (text.length > WORKING_NOTE_ITEM_MAX_CHARS) return noteRefused(422, `an item's text is at most ${WORKING_NOTE_ITEM_MAX_CHARS} characters`);
+    if (FRAME_MARKER.test(text)) return noteRefused(422, "an item's text can't contain the working note's own markers (<working-note> or </working-note>)");
+    const line = workingNoteLineUncut(text);
+    if (!line) return noteRefused(422, "an item's text is empty once cleaned (links, code fences and words like none are taken out)");
+    // Masking a secret can make a line longer: still refused when over, never cut.
+    if (line.length > WORKING_NOTE_ITEM_MAX_CHARS) return noteRefused(422, `an item's text is at most ${WORKING_NOTE_ITEM_MAX_CHARS} characters once secrets are masked`);
+    if (FRAME_MARKER.test(line)) return noteRefused(422, "an item's text can't contain the working note's own markers (<working-note> or </working-note>)");
+    if (wanted.some((item) => item.text === line)) return noteRefused(422, "two items have the same text");
+    wanted.push({ ...(raw.id !== undefined ? { id: raw.id } : {}), class: raw.class, text: line });
+  }
+  const now = input.now ?? new Date();
+  const ownerItem = (item: { class: WorkingNoteClass; text: string }): WorkingNoteItem => ({
+    id: workingNoteItemId(),
+    class: item.class,
+    text: item.text,
+    source_entry_ids: [],
+    answer: { class: item.class, importance: OWNER_ITEM_IMPORTANCE },
+    models: { decision: "owner", writer: "owner" },
+    created: now.toISOString(),
+    expires: new Date(now.getTime() + WORKING_NOTE_EXPIRY_MS[item.class]).toISOString(),
+    origin: "owner_edit",
+  });
+  // The rendered size, before anything is read: a kept item has the same class and text, so the same line.
+  const draft = wanted.map(ownerItem);
+  if ((renderWorkingNote({ items: draft }, now) ?? "").length > WORKING_NOTE_MAX_CHARS) return noteRefused(422, `a working note is at most ${WORKING_NOTE_MAX_CHARS} characters as placed in the prompt`);
+  if (!input.hold()) return { status: 404, body: input.unavailable };
+  const noteKey = store.sessionKeyFor(input.conversationId);
+  const note = noteForWrite(store, noteKey);
+  if (!note) return NOTE_UNREADABLE;
+  const live = new Map(note.items.filter((item) => Date.parse(item.expires) > now.getTime()).map((item) => [item.id, item]));
+  const keptIds = new Set<string>();
+  const items: WorkingNoteItem[] = wanted.map((item, i) => {
+    const same = item.id !== undefined ? live.get(item.id) : undefined;
+    if (same && same.class === item.class && same.text === item.text && !keptIds.has(same.id)) {
+      keptIds.add(same.id);
+      return same;
+    }
+    return draft[i]!;
+  });
+  // The unread owner messages, the taken-back list and the dropped count stay as they are: only the items change.
+  writeWorkingNote({ ...note, items, updatedAt: now.toISOString() }, store.paths);
+  const addedIds = items.filter((item) => !keptIds.has(item.id)).map((item) => item.id);
+  return {
+    status: 200,
+    body: { ok: true, replaced: true, items, updatedAt: now.toISOString() },
+    audit: { action: "working_note_replaced", conversationId: input.conversationId, kept: keptIds.size, added: addedIds.length, removed: note.items.length - keptIds.size, itemIds: addedIds },
   };
 }
 

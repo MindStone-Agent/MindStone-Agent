@@ -91,15 +91,19 @@ export type WorkingNoteItem = {
   class: WorkingNoteClass;
   /** One line, at most WORKING_NOTE_ITEM_MAX_CHARS, written from the cited owner messages, masked. */
   text: string;
-  /** The owner's messages it came from (transcript entry ids). Never empty. */
+  /** The owner's messages it came from (transcript entry ids). Never empty, except for an `owner_edit` item, which cites none. */
   source_entry_ids: string[];
   /** The decision's answer behind it. */
   answer: { class: WorkingNoteClass; importance: number };
   models: { decision: string; writer: string };
   created: string;
   expires: string;
-  /** `agent_save` (#342 PR B): the agent added it with `working_note_add`, the owner's verbatim words. Absent: the background maintainer. */
-  origin?: "agent_save";
+  /**
+   * `agent_save` (#342 PR B): the agent added it with `working_note_add`, the owner's verbatim words. `owner_edit` (#782):
+   * the owner wrote it on their agent's working-note route; it cites no message, and only that route writes it (no
+   * update path, the maintainer's or the agent's, can). Absent: the background maintainer.
+   */
+  origin?: "agent_save" | "owner_edit";
 };
 
 export type WorkingNoteState = {
@@ -141,7 +145,8 @@ function isItem(value: unknown): value is WorkingNoteItem {
   return typeof item.id === "string"
     && (WORKING_NOTE_CLASSES as readonly string[]).includes(item.class as string)
     && typeof item.text === "string"
-    && Array.isArray(item.source_entry_ids) && item.source_entry_ids.length > 0 && item.source_entry_ids.every((id) => typeof id === "string")
+    // An item cites at least one owner message; only the owner's own edit (#782) cites none.
+    && Array.isArray(item.source_entry_ids) && (item.source_entry_ids.length > 0 || item.origin === "owner_edit") && item.source_entry_ids.every((id) => typeof id === "string")
     && typeof item.created === "string"
     && typeof item.expires === "string"
     && Boolean(item.answer) && typeof item.answer === "object"
@@ -287,7 +292,8 @@ export function retractWorkingNoteSources(
   const pending = pendingMoved.filter((id) => !dropped.has(id));
   const removedPending = state.pending.filter((id) => dropped.has(id)).length;
   const items = state.items.map((item) => ({ ...item, source_entry_ids: swap(item.source_entry_ids) }));
-  const closed = items.filter((item) => item.source_entry_ids.every((id) => dropped.has(id))).map((item) => ({ item_id: item.id, why: "replaced" as const }));
+  // The owner's own edit (#782) cites no message, so no message taken back closes it.
+  const closed = items.filter((item) => item.origin !== "owner_edit" && item.source_entry_ids.every((id) => dropped.has(id))).map((item) => ({ item_id: item.id, why: "replaced" as const }));
   const retractedNew = [...new Set([...change.retracted, ...(change.moved?.from ?? [])])].filter((id) => !(state.retracted ?? []).includes(id));
   if (!removedPending && !closed.length && !movedSources && !retractedNew.length) return { state, removedPending, movedSources, closed };
   const closedIds = new Set(closed.map((c) => c.item_id));
@@ -546,11 +552,20 @@ export function workingNoteWriterPrompt(messages: WorkingNoteMessage[]): string 
   ].join("\n");
 }
 
-/** A writer's answer as an item's text: PR 1's cleaning and masking, then one line of at most WORKING_NOTE_ITEM_MAX_CHARS. */
-export function cleanWorkingNoteLine(text: string): string | undefined {
+/**
+ * A text as an item's line, cleaned and masked as cleanWorkingNoteLine does but never cut: undefined when nothing is
+ * left. The owner's edit (#782) refuses a line over WORKING_NOTE_ITEM_MAX_CHARS rather than store it shortened.
+ */
+export function workingNoteLineUncut(text: string): string | undefined {
   const cleaned = cleanLearnedMemoryText(text);
   if (!cleaned) return undefined;
   const line = redactSecrets(cleaned.replace(/[\r\n\u2028\u2029]+/g, " ").replace(/[\u0000-\u001f\u007f]/g, "").trim());
+  return line || undefined;
+}
+
+/** A writer's answer as an item's text: PR 1's cleaning and masking, then one line of at most WORKING_NOTE_ITEM_MAX_CHARS. */
+export function cleanWorkingNoteLine(text: string): string | undefined {
+  const line = workingNoteLineUncut(text);
   if (!line) return undefined;
   if (line.length <= WORKING_NOTE_ITEM_MAX_CHARS) return line;
   return `${line.slice(0, WORKING_NOTE_ITEM_MAX_CHARS - 3).trimEnd()}...`;
@@ -634,7 +649,9 @@ export function applyWorkingNoteUpdate(state: WorkingNoteState, update: { additi
       models: { ...addition.models },
       created: now.toISOString(),
       expires: new Date(nowMs + WORKING_NOTE_EXPIRY_MS[addition.class]).toISOString(),
-      ...(addition.origin ? { origin: addition.origin } : {}),
+      // Only `agent_save` is carried: no update (the maintainer's from model output, or the agent's) can write
+      // `owner_edit`, whatever its addition says; only the owner's route writes that origin (#782).
+      ...(addition.origin === "agent_save" ? { origin: addition.origin } : {}),
     };
     items.push(item);
     report.added.push({ item_id: item.id, class: item.class, importance: addition.importance, source_entry_ids: item.source_entry_ids });
