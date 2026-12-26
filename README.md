@@ -924,6 +924,8 @@ chat.send
 chat.abort
 ```
 
+`POST /chat/send` and RPC `chat.send` take an `agentId` (default `default`), as sent: it must be `default` or exactly a configured agent's id (an id starting `ua-` goes to the User agent check). Any other id, a padded one included, is refused with `404` and `code: "model_not_found"` before anything is stored (#779); before, it ran a turn in the default store.
+
 `POST /v1/chat/completions` stores only the new turn: the trailing user messages. Clients such as LibreChat resend the whole conversation every turn and the gateway already has it. A request must end with a user message. Each Console conversation gets its own session, and all of them are indexed into memory (recall isn't per user yet: #71). Client system prompts are ignored for the Console's `user` role and kept once for an admin; see `docs/gateway/API_REFERENCE.md`.
 
 Gateway authentication supports `none`, `token`, and `password`. `/health` remains unauthenticated for liveness checks; other endpoints enforce the configured auth mode.
@@ -949,7 +951,7 @@ Leave the session key blank to use the canonical default:
 agent:default:main
 ```
 
-WebChat is a native MindStone Gateway surface. It uses the same configured routing, identity context, memory recall, and append-only transcript path as CLI/TUI/Gateway calls.
+WebChat is a native MindStone Gateway surface. It uses the same configured routing, identity context, memory recall, and append-only transcript path as CLI/TUI/Gateway calls. Its Agent field sends what you typed, with spaces at either end trimmed, to `/chat/send`, so an id that isn't `default` or a configured agent's is refused there (#779).
 
 ## Sessions and transcripts
 
@@ -1053,6 +1055,8 @@ Routing modes:
 - `mock` — deterministic local responses for testing.
 - `pi-session` — session-backed Pi `AgentSession` / `SessionManager` execution with isolated Pi auth/config.
 - `pi` — lower-level Pi provider compatibility path.
+
+The mock route's one model is `mindstone/mock`: a mock install refuses any other provider model id an owner names, as the Pi routes do for a model they don't have (#779).
 
 Example mock routing:
 
