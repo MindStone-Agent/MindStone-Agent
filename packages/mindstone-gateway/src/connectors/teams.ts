@@ -148,12 +148,16 @@ export function teamsCardActionOf(activity: TeamsActivity): ConnectorCardAction 
 /** The handler for card actions (#786), set by the host before inbound starts (answerCardAction). */
 let cardActionHandler: ((ctx: ConnectorContext, action: ConnectorCardAction) => Promise<ConnectorCardAnswer>) | undefined;
 /** What a card action gets while no host handler is set: nothing changes. */
-const TEAMS_CARD_UNAVAILABLE_TEXT = "I can't act on this card right now. Decide it on the Console's Approvals page.";
+const TEAMS_CARD_NO_HANDLER_TEXT = "I can't act on this card right now. Decide it on the Console's Approvals page.";
 /** A button press Teams delivered again (the same activity): it was already received, and nothing changes. */
 const TEAMS_CARD_REDELIVERED_TEXT = "This button press was already received.";
 
-/** An invoke's answer: the card shown in place of the one that was pressed (Microsoft's `adaptiveCard/action` response). */
+/**
+ * An invoke's answer (Microsoft's `adaptiveCard/action` response): a card shown in place of the one that was pressed,
+ * or, when the card should stay as it was (`keepCard`: the person can act and press again), a message beside it.
+ */
 function cardInvokeAnswer(answer: ConnectorCardAnswer): ConnectorHttpResponse {
+  if (answer.keepCard) return { status: 200, body: { statusCode: 200, type: "application/vnd.microsoft.activity.message", value: answer.text } };
   return { status: 200, body: { statusCode: 200, type: ADAPTIVE_CARD_CONTENT_TYPE, value: teamsAnswerCardJson(answer) } };
 }
 
@@ -1000,7 +1004,7 @@ export const TEAMS_CONNECTOR: MindStoneConnector = {
           seen.add(cardSeenKey);
           if (seen.size > SEEN_ACTIVITY_LIMIT) seen.delete(seen.values().next().value as string);
         }
-        const answer = cardActionHandler ? await cardActionHandler(ctx, cardAction).catch((): ConnectorCardAnswer => ({ outcome: "refused", text: TEAMS_CARD_UNAVAILABLE_TEXT })) : { outcome: "refused" as const, text: TEAMS_CARD_UNAVAILABLE_TEXT };
+        const answer = cardActionHandler ? await cardActionHandler(ctx, cardAction).catch((): ConnectorCardAnswer => ({ outcome: "refused", text: TEAMS_CARD_NO_HANDLER_TEXT, keepCard: true })) : { outcome: "refused" as const, text: TEAMS_CARD_NO_HANDLER_TEXT, keepCard: true };
         return cardAction.form === "execute" ? cardInvokeAnswer(answer) : { status: 200 };
       }
 
@@ -1059,29 +1063,44 @@ export const TEAMS_CONNECTOR: MindStoneConnector = {
         conversation: { id: message.chatId },
         ...(reference.botId ? { from: { id: reference.botId } } : {}),
         ...(message.inReplyToMessageId ? { replyToId: message.inReplyToMessageId } : {}),
-        // #786: an approval card goes with the reply as an Adaptive Card attachment.
-        ...(message.card ? { attachments: [{ contentType: ADAPTIVE_CARD_CONTENT_TYPE, content: teamsApprovalCardJson(message.card) }] } : {}),
       }),
     });
-    // #786: the activity holding a card is the one its outcome edits: its id comes from the send's answer.
-    let sentId: string | undefined;
-    if (message.card && response.ok) {
-      try {
-        const answer = (await response.json()) as { id?: unknown };
-        if (typeof answer?.id === "string" && answer.id) sentId = answer.id;
-      } catch {
-        // no id: the outcome can't be shown on the card, only in its answer
-      }
-    } else {
-      await response.body?.cancel().catch(() => undefined);
-    }
+    await response.body?.cancel().catch(() => undefined);
     if (response.status === 401 || response.status === 403) botTokens.delete(botTokenKey(settings));
     if (!response.ok) throw new ConnectorHttpError(response.status, `Teams send failed: HTTP ${response.status}`);
-    if (message.card && sentId) {
+    // #786: an approval card goes as its own activity, right after the reply, so the outcome's edit replaces the card
+    // and never the reply's text. Never while replies wait for approval (a policy changed after the card was made). A
+    // card that can't be sent is logged and dropped: the reply has gone, and the approval stays on the Console's page.
+    if (message.card && (ctx.channelConfig as Record<string, unknown> | undefined)?.sendPolicy !== "approval_required") {
       try {
-        noteTeamsCardActivity(connectorDataDir("teams"), message.card.cardId, sentId);
+        const cardResponse = await fetch(url, {
+          method: "POST",
+          redirect: "error",
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            type: "message",
+            conversation: { id: message.chatId },
+            ...(reference.botId ? { from: { id: reference.botId } } : {}),
+            ...(message.inReplyToMessageId ? { replyToId: message.inReplyToMessageId } : {}),
+            attachments: [{ contentType: ADAPTIVE_CARD_CONTENT_TYPE, content: teamsApprovalCardJson(message.card) }],
+          }),
+        });
+        let sentId: string | undefined;
+        if (cardResponse.ok) {
+          try {
+            const answer = (await cardResponse.json()) as { id?: unknown };
+            if (typeof answer?.id === "string" && answer.id) sentId = answer.id;
+          } catch {
+            // no id: the outcome can't be shown on the card, only in its answer
+          }
+        } else {
+          await cardResponse.body?.cancel().catch(() => undefined);
+          process.stderr.write(`[mindstone-gateway] connector teams: an approval card wasn't sent (HTTP ${cardResponse.status}); the approval stays on the Console's Approvals page\n`);
+        }
+        if (sentId) noteTeamsCardActivity(connectorDataDir("teams"), message.card.cardId, sentId);
       } catch (error) {
-        process.stderr.write(`[mindstone-gateway] connector teams: an approval card's activity couldn't be noted (${error instanceof Error ? error.name : "error"}); its outcome won't be shown on the card\n`);
+        process.stderr.write(`[mindstone-gateway] connector teams: an approval card wasn't sent or noted (${error instanceof Error ? error.name : "error"}); the approval stays on the Console's Approvals page\n`);
       }
     }
   },

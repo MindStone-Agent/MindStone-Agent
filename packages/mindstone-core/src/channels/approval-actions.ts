@@ -148,11 +148,12 @@ function componentParentOrRefuse(store: ApprovalStore, action: ProposedAction): 
   return parent;
 }
 
-/** `store.decide`, with its refusal (decided meanwhile) as an ApprovalActionError. */
 /** #786: an action's decidedVia, from a decision's options (absent for the Console and the CLI). */
 function viaOf(options: { decidedVia?: "teams" }): { decidedVia?: "teams" } {
   return options.decidedVia ? { decidedVia: options.decidedVia } : {};
 }
+
+/** `store.decide`, with its refusal (decided meanwhile) as an ApprovalActionError. */
 
 function decideOrRefuse(store: ApprovalStore, id: string, decision: Parameters<ApprovalStore["decide"]>[1]): ProposedAction {
   try {

@@ -616,8 +616,8 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
     while replies wait for approval (`sendPolicy: approval_required`): those are decided in the Console. Persona,
     skill and memory proposals come as cards with
     [#787](https://github.com/MindStone-Agent/MindStone-Agent/issues/787); a held reply isn't decided in Teams.
-  - **Who can use it:** only the person it was posted to, while their Teams is still linked to an Admin, checked at
-    each press. Anyone else, in a group chat or channel too, is told so and nothing changes; they can still decide
+  - **Who can use it:** only the person it was posted to, while their Teams link is still an Admin's: the role is the
+    one the Console last sent the gateway for that link, read at each press. Anyone else, in a group chat or channel too, is told so and nothing changes; they can still decide
     it on the Console's Approvals page.
   - **The same decision as the Console's.** A press runs the Console's own approve or reject: the same checks
     (approving a sandbox domain needs the advanced-settings permission, turned on in the Console for up to an hour),

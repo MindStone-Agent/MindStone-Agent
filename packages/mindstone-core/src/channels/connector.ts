@@ -158,6 +158,11 @@ export type ConnectorCardAction = {
 export type ConnectorCardAnswer = {
   outcome: "approved" | "rejected" | "refused" | "expired" | "decided" | "pending";
   text: string;
+  /**
+   * The card stays as it was, buttons and all (Teams: the answer is a message, not a card in its place): for an answer
+   * the person can act on and press again (a permission to turn on, a failure to retry, a decision still running).
+   */
+  keepCard?: boolean;
 };
 
 export type ConnectorContext = {

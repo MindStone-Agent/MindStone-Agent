@@ -13313,6 +13313,8 @@ function teamsApprovalCardFor(params: { connectorId: string; message: ConnectorI
   const listed = Array.isArray(params.proposalIds) ? params.proposalIds : [];
   const first = listed.find((entry): entry is { id: string; kind: string } => typeof entry === "object" && entry !== null && typeof (entry as { id?: unknown }).id === "string" && TEAMS_CARD_KINDS.has(String((entry as { kind?: unknown }).kind)));
   if (!first || !message.senderId || !message.chatId) return {};
+  // Links are read only with Users' agents on, as for a message (teamsUserTurn); off, there is no card and no link line.
+  if (!multiUserEnabled(loadGatewayConfig().config)) return {};
   const dataDir = runtimePathsFromEnv().dataDir;
   let link: TeamsLink | undefined;
   try {
@@ -13327,7 +13329,10 @@ function teamsApprovalCardFor(params: { connectorId: string; message: ConnectorI
   if (!action || action.status !== "pending" || action.ownerKey !== undefined) return {};
   try {
     const cardId = createTeamsCard(connectorDataDir("teams"), { approvalId: action.id, conversationId: message.chatId, holder: message.senderId });
-    const facts = [{ title: "Request", value: action.summary }];
+    // Outside a 1:1 chat others see the card: a connector action shows what it does, not its data (#786 review).
+    const facts = message.chatType === "direct" || action.kind !== "connector_mutation" || !action.mutation
+      ? [{ title: "Request", value: action.summary }]
+      : [{ title: "Request", value: `${action.mutation.operation} a ${action.mutation.resource} via ${action.mutation.connectorId}` }];
     if (action.egress) facts.push({ title: "Domain", value: action.egress.domain });
     if (action.agentId) facts.push({ title: "Agent", value: action.agentId });
     // One card per reply; the turn's other approvals, of any kind, are counted in the reply so none is hidden.
@@ -13347,9 +13352,12 @@ function teamsApprovalCardFor(params: { connectorId: string; message: ConnectorI
  * id. An Action.Submit press gets its answer as a reply; an Action.Execute press within its request.
  */
 async function answerTeamsCardAction(connectorId: string, ctx: ConnectorContext, action: ConnectorCardAction, running: RunningConnector | undefined): Promise<ConnectorCardAnswer> {
-  const refused = (text: string, why: string): ConnectorCardAnswer => {
+  const dataDir = runtimePathsFromEnv().dataDir;
+  const refused = (text: string, why: string, keepCard = false): ConnectorCardAnswer => {
     process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an approval card's button wasn't acted on (${why})\n`);
-    return { outcome: "refused", text };
+    // Audited as every refusal is: why, where and who pressed; never the card's id.
+    appendAdminAudit(dataDir, { action: "refused", reason: why, via: "teams", conversation: action.chatId, ...(action.senderId ? { sender: action.senderId } : {}) });
+    return { outcome: "refused", text, ...(keepCard ? { keepCard: true } : {}) };
   };
   const message: ConnectorInboundMessage = {
     text: "",
@@ -13361,21 +13369,23 @@ async function answerTeamsCardAction(connectorId: string, ctx: ConnectorContext,
     ...(action.metadata ? { metadata: action.metadata } : {}),
   };
   const answered = async (answer: ConnectorCardAnswer): Promise<ConnectorCardAnswer> => {
-    // Action.Submit can't take a card back: its answer is a reply in the chat.
-    if (action.form === "submit" && running) await sendConnectorNotice({ connectorId, ctx, message, running, channelConfig: ctx.channelConfig, replyText: answer.text }).catch(() => undefined);
+    // Action.Submit can't take a card back: its answer is a reply in the chat, sent without holding up this request.
+    if (action.form === "submit" && running) void sendConnectorNotice({ connectorId, ctx, message, running, channelConfig: ctx.channelConfig, replyText: answer.text }).catch(() => undefined);
     return answer;
   };
   const access = evaluateConnectorAccess(connectorAccessPolicyFromChannelConfig(ctx.channelConfig), message);
   if (!access.allowed) {
     if (running) running.deniedCount += 1;
-    return answered(refused(TEAMS_CARD_NOT_YOURS_TEXT, "a sender who isn't allowed"));
+    // A sender who isn't allowed is never answered in the chat, as for a message.
+    return refused(TEAMS_CARD_NOT_YOURS_TEXT, "a sender who isn't allowed");
   }
+  if (!multiUserEnabled(loadGatewayConfig().config)) return answered(refused(TEAMS_CARD_ADMIN_ONLY_TEXT, "Users' agents are off, so no Teams link is read"));
   const teamsDir = connectorDataDir("teams");
   let card: ReturnType<typeof readTeamsCard>;
   try {
     card = readTeamsCard(teamsDir, action.cardId);
   } catch {
-    return answered(refused(TEAMS_CARD_UNAVAILABLE_TEXT, "the cards file can't be used"));
+    return answered(refused(TEAMS_CARD_UNAVAILABLE_TEXT, "the cards file can't be used", true));
   }
   if (!card) return answered(refused(TEAMS_CARD_UNKNOWN_TEXT, "a card this gateway didn't post"));
   if (card.conversationId !== action.chatId || !action.senderId || card.holder !== action.senderId) {
@@ -13386,13 +13396,15 @@ async function answerTeamsCardAction(connectorId: string, ctx: ConnectorContext,
   if (approval.status !== "pending") {
     return answered({ outcome: "decided", text: `Already ${approval.status} at ${teamsCardTime(approval.decidedAt)}.` });
   }
-  if (Date.now() - Date.parse(card.issuedAt) > teamsCardTtlMs()) return answered({ outcome: "expired", text: TEAMS_CARD_EXPIRED_TEXT });
-  const dataDir = runtimePathsFromEnv().dataDir;
+  // Used once: a card that decided is never used again, even if its approval went back to pending.
+  if (card.usedAt) return answered({ outcome: "decided", text: `Already used at ${teamsCardTime(card.usedAt)}. Decide it on the Console's Approvals page.` });
+  // An issue time that can't be read is expired, never forever.
+  if (!(Date.now() - Date.parse(card.issuedAt) <= teamsCardTtlMs())) return answered({ outcome: "expired", text: TEAMS_CARD_EXPIRED_TEXT });
   let link: TeamsLink | undefined;
   try {
     link = resolveTeamsLink(dataDir, action.senderId);
   } catch {
-    return answered(refused(TEAMS_CARD_UNAVAILABLE_TEXT, "the Teams links file can't be used"));
+    return answered(refused(TEAMS_CARD_UNAVAILABLE_TEXT, "the Teams links file can't be used", true));
   }
   if (!link || link.role !== "admin") return answered(refused(TEAMS_CARD_ADMIN_ONLY_TEXT, "the sender isn't linked to an Admin"));
   const loaded = loadGatewayConfig();
@@ -13404,12 +13416,12 @@ async function answerTeamsCardAction(connectorId: string, ctx: ConnectorContext,
     if (!outcome.ok) {
       // Audited as the Console's route audits a refusal, with where it was.
       appendAdminAudit(dataDir, { userId, action: "refused", status: outcome.status, reason: outcome.reason, approvalId: approval.id, decision, via: "teams", conversation: action.chatId });
-      if (outcome.code === "advanced") return { outcome: "refused", text: TEAMS_CARD_ADVANCED_TEXT };
+      if (outcome.code === "advanced") return { outcome: "refused", text: TEAMS_CARD_ADVANCED_TEXT, keepCard: true };
       if (outcome.code === "already_decided") {
         const now = new ApprovalStore().get(approval.id, (entry) => approvalVisibleTo(entry, undefined));
         return { outcome: "decided", text: `Already ${now?.status ?? "decided"} at ${teamsCardTime(now?.decidedAt)}.` };
       }
-      return { outcome: "refused", text: TEAMS_CARD_FAILED_TEXT };
+      return { outcome: "refused", text: TEAMS_CARD_FAILED_TEXT, keepCard: true };
     }
     try {
       markTeamsCardUsed(teamsDir, cardId);
@@ -13434,7 +13446,7 @@ async function answerTeamsCardAction(connectorId: string, ctx: ConnectorContext,
   };
   const pending = decideAdminApproval({ id: approval.id, decision, userId, via: "teams", conversation: action.chatId, configPath: loaded.path, paths: runtimePathsFromEnv(), config: loaded.config }).then(finish, (error: unknown): ConnectorCardAnswer => {
     process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an approval card's decision failed (${error instanceof Error ? error.name : "error"})\n`);
-    return { outcome: "refused", text: TEAMS_CARD_FAILED_TEXT };
+    return { outcome: "refused", text: TEAMS_CARD_FAILED_TEXT, keepCard: true };
   });
   let budgetTimer: ReturnType<typeof setTimeout> | undefined;
   const budget = new Promise<undefined>((resolve) => {
@@ -13442,7 +13454,7 @@ async function answerTeamsCardAction(connectorId: string, ctx: ConnectorContext,
     budgetTimer.unref?.();
   });
   const settled = await Promise.race([pending, budget]).finally(() => clearTimeout(budgetTimer));
-  return answered(settled ?? { outcome: "pending", text: TEAMS_CARD_STILL_DECIDING_TEXT });
+  return answered(settled ?? { outcome: "pending", text: TEAMS_CARD_STILL_DECIDING_TEXT, keepCard: true });
 }
 
 /** The decide budget: a smoke may shorten it, only with the stub flag and MINDSTONE_TEAMS_CARD_BUDGET_MS. */
