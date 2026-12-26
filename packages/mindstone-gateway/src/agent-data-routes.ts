@@ -28,9 +28,13 @@ import {
   clearTodo,
   isHalfLifeDays,
   isLearnedMemoryFileId,
+  labelEntry,
   learnedMemoryOwnerKey,
+  levelRank,
   listLearnedMemories,
+  maxLevel,
   peekWorkingNote,
+  raiseConversationLevel,
   readExperientialFields,
   readLastRecalled,
   readWorkingNote,
@@ -45,6 +49,7 @@ import {
   workingNoteLineUncut,
   writeWorkingNote,
   type AgentPaths,
+  type LoadedClassificationPolicy,
   type MindStoneConfig,
   type UserAgentRecord,
   type WeightableMemory,
@@ -159,6 +164,11 @@ const OWNER_ITEM_IMPORTANCE = MEMORY_IMPORTANCE_BY_LEVEL[MEMORY_IMPORTANCE_BY_LE
 /** The note's own frame: a line that opens or closes it could end the block the turn's prompt places it in. */
 const FRAME_MARKER = /<\/?working-note/i;
 const ITEM_KEYS = new Set(["id", "class", "text"]);
+/**
+ * An edit whose new text is above what memory keeps (`classification.memory.maxLevel`), as the chat's refusal of a message
+ * puts it (core classification/ledger.ts, classificationNoticeText): fixed, naming no level and no threshold, never the text.
+ */
+export const WORKING_NOTE_CLASSIFIED_REFUSAL = "Not saved. An item holds data above what memory keeps, so it can't go in the working note. Edit the item to take it out.";
 const REPLACE_SHAPE = 'send { "items": [{ "id" (optional, an item to keep), "class" ("rule", "decision", "task" or "fact"), "text" (one line) }] }';
 
 /** The note for a write: read as the turn reads it (a file that doesn't parse is set aside); undefined when it can't be read. */
@@ -200,7 +210,7 @@ export function workingNoteClearAnswer(store: AgentDataStore, input: { conversat
  * the same, none that opens or closes the note's frame. The unread owner messages and the taken-back list stay. Holds
  * the store while it writes. A refusal says what was wrong, never what was sent.
  */
-export function workingNoteReplaceAnswer(store: AgentDataStore, input: { conversationId: string; body: Record<string, unknown>; hold: () => boolean; unavailable: unknown; now?: Date }): RouteAnswer {
+export function workingNoteReplaceAnswer(store: AgentDataStore, input: { conversationId: string; body: Record<string, unknown>; classification: LoadedClassificationPolicy; hold: () => boolean; unavailable: unknown; now?: Date }): RouteAnswer {
   const { body } = input;
   const sent = body.items;
   if (Object.keys(body).some((key) => key !== "items") || !Array.isArray(sent)) return noteRefused(400, REPLACE_SHAPE);
@@ -212,7 +222,7 @@ export function workingNoteReplaceAnswer(store: AgentDataStore, input: { convers
   }
   if (sent.length === 0) return noteRefused(422, "a working note needs at least one item; to clear it, send DELETE");
   if (sent.length > WORKING_NOTE_MAX_ITEMS) return noteRefused(422, `a working note holds at most ${WORKING_NOTE_MAX_ITEMS} items`);
-  const wanted: Array<{ id?: string; class: WorkingNoteClass; text: string }> = [];
+  const wanted: Array<{ id?: string; class: WorkingNoteClass; text: string; sent: string }> = [];
   for (const raw of sent as Array<{ id?: string; class: WorkingNoteClass; text: string }>) {
     const text = raw.text.trim();
     if (text.length > WORKING_NOTE_ITEM_MAX_CHARS) return noteRefused(422, `an item's text is at most ${WORKING_NOTE_ITEM_MAX_CHARS} characters`);
@@ -223,7 +233,7 @@ export function workingNoteReplaceAnswer(store: AgentDataStore, input: { convers
     if (line.length > WORKING_NOTE_ITEM_MAX_CHARS) return noteRefused(422, `an item's text is at most ${WORKING_NOTE_ITEM_MAX_CHARS} characters once secrets are masked`);
     if (FRAME_MARKER.test(line)) return noteRefused(422, "an item's text can't contain the working note's own markers (<working-note> or </working-note>)");
     if (wanted.some((item) => item.text === line)) return noteRefused(422, "two items have the same text");
-    wanted.push({ ...(raw.id !== undefined ? { id: raw.id } : {}), class: raw.class, text: line });
+    wanted.push({ ...(raw.id !== undefined ? { id: raw.id } : {}), class: raw.class, text: line, sent: text });
   }
   const now = input.now ?? new Date();
   const ownerItem = (item: { class: WorkingNoteClass; text: string }): WorkingNoteItem => ({
@@ -244,6 +254,22 @@ export function workingNoteReplaceAnswer(store: AgentDataStore, input: { convers
   const noteKey = store.sessionKeyFor(input.conversationId);
   const note = noteForWrite(store, noteKey);
   if (!note) return NOTE_UNREADABLE;
+  // With classification on: every item whose text isn't the stored text of the item with its id is labeled, as sent and
+  // as stored (masking takes a credential out of the stored line, so the sent text is labeled too). Above what memory
+  // keeps, the edit is refused; otherwise the conversation's level is raised to it before the write, so the next turn
+  // routes on it. The raise cites no message, so no rewind lowers it, and a clear leaves it.
+  const { policy } = input.classification;
+  if (policy.enabled) {
+    const stored = new Map(note.items.map((item) => [item.id, item.text]));
+    const labels = wanted.filter((item) => item.id === undefined || stored.get(item.id) !== item.text)
+      .flatMap((item) => [labelEntry(policy, { text: item.sent }), labelEntry(policy, { text: item.text })])
+      .filter((label) => label !== undefined);
+    const level = maxLevel(policy.order, labels.map((label) => label.level), policy.defaultLevel);
+    if (levelRank(policy.order, level) > levelRank(policy.order, policy.memoryMaxLevel)) {
+      return refused(422, { error: WORKING_NOTE_CLASSIFIED_REFUSAL, code: "classification_refused" }, { reason: "classification", target: "working_note" });
+    }
+    raiseConversationLevel(policy, { sessionKey: noteKey, level, reasons: [...new Set(labels.flatMap((label) => label.reasons ?? []))] }, { paths: store.paths });
+  }
   const live = new Map(note.items.filter((item) => Date.parse(item.expires) > now.getTime()).map((item) => [item.id, item]));
   const keptIds = new Set<string>();
   const items: WorkingNoteItem[] = wanted.map((item, i) => {

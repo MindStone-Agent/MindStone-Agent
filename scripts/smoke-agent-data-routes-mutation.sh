@@ -60,13 +60,15 @@ run_smoke() {
 # - the sink's admin surface refusing a User agent's store: the admin routes pass the default id, which never resolves
 #   to one, so the refusal can't be reached from a route; D0 and the admin rows of P and W check those routes read the
 #   default store only.
-# - the hold on the store by the plan DELETE, the undo, the settings write and the working note's clear and replace
-#   (#782): a removal only waits for it; the race is the removal's (store-work.ts), and holdStoreFor's own check is
-#   covered by the user agents routes suite (GR6).
+# - the hold on the store by the plan DELETE, the undo, the settings write and the working note's replace (#782): a
+#   removal only waits for it; the race is the removal's (store-work.ts), and holdStoreFor's own check is covered by the
+#   user agents routes suite (GR6). The working note's clear is H2, in process (RC), with the agent marked removed after
+#   the owner check: over HTTP no removal can land there, since the clear runs from the sink to its write without a wait.
 # - the memory bodies' own checks (the learned id, the limit and before, the settings body, the owner rule in the default
 #   store): the admin routes' checks, unchanged, and mutated in smoke-experiential-weighting-mutation.sh.
-# - the 404 after a refused hold: reached only when the agent is marked removed between the sink and the clear (or the
-#   working note's write).
+# - the 404 after a refused hold: reached only when the agent is marked removed between the sink and the write (H2
+#   covers the working note's clear in process).
+# - a clear never lowers the conversation's classification level (WC): the clear makes no classification call to drop.
 # - the conversation id's checks (one line, at most 256 characters): the same checks as the admin plan route; the id
 #   only names a file through a hash (core tools/todo.ts, memory/working-note.ts).
 MUTANTS=""
@@ -110,12 +112,18 @@ R1 a clear empties the queue|packages/mindstone-gateway/src/agent-data-routes.ts
 R2 a replace keeps the taken-back list|packages/mindstone-gateway/src/agent-data-routes.ts|  writeWorkingNote({ ...note, items, updatedAt|  writeWorkingNote({ ...note, retracted: undefined, items, updatedAt|FAIL WE: a replace lost the taken-back list
 R3 a replace keeps the queue|packages/mindstone-gateway/src/agent-data-routes.ts|  writeWorkingNote({ ...note, items, updatedAt|  writeWorkingNote({ ...note, pending: [], items, updatedAt|FAIL WE: a replace lost the queue
 R4 a taken-back message never closes an owner's item|packages/mindstone-core/src/memory/working-note.ts|  const closed = items.filter((item) => item.origin !== "owner_edit" && item.source_entry_ids.every(|  const closed = items.filter((item) => item.source_entry_ids.every(|FAIL RC: an owner's item was closed by a taken-back message
-R5 an owner's item survives a read|packages/mindstone-core/src/memory/working-note.ts|(item.source_entry_ids.length > 0 {PIPE}{PIPE} item.origin === "owner_edit")|item.source_entry_ids.length > 0|FAIL W: User one's replaced working note, read back
+R5 an owner's item survives a read|packages/mindstone-core/src/memory/working-note.ts|(item.origin === "owner_edit" ? item.source_entry_ids.length === 0 : item.source_entry_ids.length > 0)|item.source_entry_ids.length > 0|FAIL W: User one's replaced working note, read back
 K1 an edit carrying the note's own markers is refused|packages/mindstone-gateway/src/agent-data-routes.ts|const FRAME_MARKER = /<\/?working-note/i;|const FRAME_MARKER = /(?!)/;|FAIL WE: the note's opening marker
 E5 the edits work with the note switched off|packages/mindstone-gateway/src/user-api.ts|    if (req.method === "DELETE") return workingNoteClearAnswer(|    if (req.method !== "GET" && config?.memory?.workingNote?.enabled === false) return { status: 409, body: { ok: false, error: "the working note is off" } };\n    if (req.method === "DELETE") return workingNoteClearAnswer(|FAIL WE: with the note switched off
 V1 an owner's item is as important as an agent's save|packages/mindstone-gateway/src/agent-data-routes.ts|const OWNER_ITEM_IMPORTANCE = MEMORY_IMPORTANCE_BY_LEVEL[MEMORY_IMPORTANCE_BY_LEVEL.length - 1]!;|const OWNER_ITEM_IMPORTANCE = MEMORY_IMPORTANCE_BY_LEVEL[1]!;|FAIL WE: an owner's new item has the wrong shape
 OE1 the maintainer can set owner_edit|packages/mindstone-core/src/memory/working-note.ts|      ...(addition.origin === "agent_save" ? { origin: addition.origin } : {}),|      ...(addition.origin ? { origin: addition.origin } : {}),|FAIL RC: a maintainer reply claiming owner_edit left an item in the note:
-OE2 isItem accepts empty sources for any origin|packages/mindstone-core/src/memory/working-note.ts|(item.source_entry_ids.length > 0 {PIPE}{PIPE} item.origin === "owner_edit")|(item.source_entry_ids.length >= 0 {PIPE}{PIPE} item.origin === "owner_edit")|FAIL RC: an item with no sources that isn't the owner's was kept on read
+OE2 isItem accepts empty sources for any origin|packages/mindstone-core/src/memory/working-note.ts|(item.origin === "owner_edit" ? item.source_entry_ids.length === 0 : item.source_entry_ids.length > 0)|(item.origin === "owner_edit" ? item.source_entry_ids.length === 0 : item.source_entry_ids.length >= 0)|FAIL RC: an item with no sources that isn't the owner's was kept on read
+OE3 a cited item is never the owner's edit|packages/mindstone-core/src/memory/working-note.ts|(item.origin === "owner_edit" ? item.source_entry_ids.length === 0 : item.source_entry_ids.length > 0)|(item.source_entry_ids.length > 0 {PIPE}{PIPE} item.origin === "owner_edit")|FAIL RC: a cited item marked owner_edit outlived its taken-back message
+OE4 an update never keeps owner_edit on a cited addition|packages/mindstone-core/src/memory/working-note.ts|      ...(addition.origin === "agent_save" ? { origin: addition.origin } : {}),|      ...(addition.origin === "agent_save" {PIPE}{PIPE} (addition.origin && addition.source_entry_ids.length > 0) ? { origin: addition.origin } : {}),|FAIL RC: an update's cited addition claiming owner_edit wasn't kept
+H2 the clear holds the agent's store|packages/mindstone-gateway/src/agent-data-routes.ts|unavailable: unknown; now?: Date }): RouteAnswer {\n  if (!input.hold()) return|unavailable: unknown; now?: Date }): RouteAnswer {\n  if (false) return|FAIL RC: a clear wrote into a store whose agent was removed after the owner check
+CL1 an edit's new text passes data classification|packages/mindstone-gateway/src/agent-data-routes.ts|  const { policy } = input.classification;\n  if (policy.enabled) {|  const { policy } = input.classification;\n  if (policy.enabled && process.env.NEVER_MUT === "1") {|FAIL WC: credential text in a new item wasn't refused
+CL2 an item kept by its id with new text is labeled|packages/mindstone-gateway/src/agent-data-routes.ts|item.id === undefined {PIPE}{PIPE} stored.get(item.id) !== item.text)|item.id === undefined {PIPE}{PIPE} !stored.has(item.id))|FAIL WC: an item kept by its id with new text above what memory keeps wasn't refused
+CL3 an edit raises the conversation's level|packages/mindstone-gateway/src/agent-data-routes.ts|    raiseConversationLevel(policy, { sessionKey: noteKey,|    if (process.env.NEVER_MUT === "1") raiseConversationLevel(policy, { sessionKey: noteKey,|FAIL WC: an edit's card number didn't raise the conversation's level
 EOT
 
 # The unmutated build, for each file a mutant edits: a mutant is in the build when its built file differs from this.

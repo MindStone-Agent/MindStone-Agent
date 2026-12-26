@@ -604,9 +604,19 @@ memory never makes a turn slower or refused.
   left out of the list.
 
 **The #317 working note is required content.** #317 PR 2 adds a working note to every prompt.
-That PR isn't on main at the time of writing, so it has no code citation here. Because the note is
-in every prompt, it counts as *required*. Its level is the max level of the entries it cites, and
-the note records those levels when it is written.
+It is now on main (`packages/mindstone-core/src/memory/working-note.ts`). Because the note is
+in every prompt, it counts as *required*. The design: its level is the max level of the entries it
+cites, and the note records those levels when it is written. In the code today the note file records no level:
+an item an update adds cites owner messages, which the conversation's level already counts. An
+owner's edit (#782, `origin: "owner_edit"`) cites no message, so its level is set when it is
+written: with classification on, `workingNoteReplaceAnswer`
+(`packages/mindstone-gateway/src/agent-data-routes.ts`) labels each new or changed text with
+`labelEntry`, as sent and as stored. Above `memory.maxLevel` the edit is refused (`422
+classification_refused`, nothing written); otherwise the conversation's stored level (§3.3) is
+raised to it with `raiseConversationLevel` before the note is written. The raise carries no
+message hash, so no rewind lowers it, and clearing the note leaves it. An owner's item saved while
+classification was off is labeled only once its text changes. Counting the note itself as required
+content of every turn is still step 9b.
 
 **Routing has to fit the context window.** A long `pi-session` conversation routed to a local
 model with a small window could overflow it. `routeTo` takes an ordered list, and the first model

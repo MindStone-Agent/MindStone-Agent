@@ -44,10 +44,15 @@ set -euo pipefail
 #      the second; both work with the note switched off
 #   WA the edits' audit lines (ids and counts only), and no text of an edit, refused or someone else's, in the audit log,
 #      the gateway's log or any file of the run
+#   WC an edit's new text with data classification on: a new item, or an item kept by its id with new text, above what
+#      memory keeps is refused with the fixed classification refusal (nothing written, no level raised, an audit line
+#      with no text); a text within it raises the conversation's level, with no message hash; a clear leaves that level
 #   RC the turn's prompt after an edit, an update already asking the models when the owner clears or replaces the note
 #      (in process, its decision held), a taken-back message (it closes a model's item, never the owner's), and only the
-#      owner's route writes owner_edit: an item with no sources that isn't the owner's is dropped on read, and an update
-#      whose addition or writer reply claims owner_edit leaves no such item
+#      owner's route writes owner_edit: an item with no sources that isn't the owner's is dropped on read, an update
+#      whose addition or writer reply claims owner_edit leaves no such item (a cited addition stays a cited item and is
+#      closed by its taken-back message), and a cited item marked owner_edit in the file doesn't outlive its message; a
+#      clear in process for an agent marked removed after the owner check writes nothing (the clear's hold)
 #   M  the memory group: each owner lists their own agent's learned memories (every one theirs), reads and sets a
 #      memory's weights, and undoes one (the file kept under that store's learned/.undone/, out of that store's index);
 #      the other User and the Admin reach none of it, with nothing changed; no store but the owner's changes; the
@@ -837,6 +842,57 @@ await group("WA", async () => {
   if (lines.length !== 3) F("WA", `three edits wrote ${lines.length} audit lines: ${JSON.stringify(lines)}`);
 });
 
+// --- WC: an edit's new text and data classification (#782): labeled, refused above what memory keeps, else raising the
+// conversation's level; a clear never lowers it. Classification is switched on for these rows only. ---
+const CLASSIFIED_REFUSAL = JSON.stringify({ ok: false, error: "Not saved. An item holds data above what memory keeps, so it can't go in the working note. Edit the item to take it out.", code: "classification_refused" });
+const CLS_KEY = "sk-proj-WCKEY00001111222233334444";
+const withClassification = async (run) => {
+  editConfig((c) => { c.classification = { enabled: true }; });
+  try { await run(); } finally { editConfig((c) => { delete c.classification; }); }
+};
+const clsPaths = pathsOf("ua-a1");
+const clsKey = (conversation) => userKey("user-one", "ua-a1", conversation);
+const clsRaises = (conversation) => core.readConversationSidecar(clsKey(conversation), { paths: clsPaths }).sidecar?.raises ?? [];
+const clsPut = (conversation, items) => raw("PUT", note("ua-a1", conversation), ONE, { body: { items } });
+// WC1: a new item's credential is above what memory keeps (credential is restricted, memory keeps up to confidential).
+await group("WC", () => withClassification(async () => {
+  const audits = auditLines().length;
+  const r = await clsPut("c-cls1", [{ class: "fact", text: `CLS-MARK the key is ${CLS_KEY}` }]);
+  if (r.status !== 422 || JSON.stringify(r.json) !== CLASSIFIED_REFUSAL) F("WC", `credential text in a new item wasn't refused as a chat message is: ${r.status} ${r.text.slice(0, 300)}`);
+  if (r.text.includes("CLS-MARK") || r.text.includes("sk-proj-")) F("WC", `the refusal quoted the sent text: ${r.text.slice(0, 300)}`);
+  if (existsSync(core.workingNoteFile(clsKey("c-cls1"), clsPaths)) || clsRaises("c-cls1").length) F("WC", "a refused edit wrote the note or raised the conversation's level");
+  const line = auditLines().slice(audits).map(({ at: _at, ...rest }) => rest);
+  if (JSON.stringify(line) !== JSON.stringify([{ userId: "user-one", ownerKey: core.consoleUserOwnerKey("user-one"), action: "refused", status: 422, reason: "classification", target: "working_note", agentId: "ua-a1" }])) F("WC", `the classification refusal's audit line: ${JSON.stringify(line)}`);
+}));
+// WC2: an item kept by its id with new text is labeled like a new one.
+await group("WC", () => withClassification(async () => {
+  const keptItem = { id: "wn-cls00001", class: "fact", text: "CLS-KEEP the venue is Room 4", source_entry_ids: ["e1"], answer: { class: "fact", importance: 0.5 }, models: { decision: "stub/d", writer: "stub/w" }, created: "2026-12-20T00:00:00.000Z", expires: "2099-01-01T00:00:00.000Z" };
+  core.writeWorkingNote({ version: 1, sessionKey: clsKey("c-cls2"), items: [keptItem], pending: [] }, clsPaths);
+  const same = await clsPut("c-cls2", [{ id: keptItem.id, class: keptItem.class, text: keptItem.text }]);
+  if (same.status !== 200 || JSON.stringify(same.json?.items?.[0]) !== JSON.stringify(keptItem)) F("WC", `control: the item kept as it is: ${same.status} ${same.text.slice(0, 300)}`);
+  const before = readFileSync(core.workingNoteFile(clsKey("c-cls2"), clsPaths));
+  const r = await clsPut("c-cls2", [{ id: keptItem.id, class: keptItem.class, text: `CLS-KEEP the key is ${CLS_KEY}` }]);
+  if (r.status !== 422 || JSON.stringify(r.json) !== CLASSIFIED_REFUSAL) F("WC", `an item kept by its id with new text above what memory keeps wasn't refused: ${r.status} ${r.text.slice(0, 300)}`);
+  if (!readFileSync(core.workingNoteFile(clsKey("c-cls2"), clsPaths)).equals(before) || clsRaises("c-cls2").length) F("WC", "a refused edit of a kept item changed the note or the conversation's level");
+}));
+// WC3: a card number (confidential, the most memory keeps) is stored and raises the conversation's level, with no
+// message hash, so no rewind lowers it.
+await group("WC", () => withClassification(async () => {
+  const r = await clsPut("c-cls3", [{ class: "fact", text: "CLS-CARD the card on file is 4111 1111 1111 1111" }]);
+  const raises = clsRaises("c-cls3");
+  if (r.status !== 200 || raises.length !== 1 || raises[0].level !== "confidential" || JSON.stringify(raises[0].reasons) !== JSON.stringify(["payment_card"]) || "userTextHash" in raises[0]) F("WC", `an edit's card number didn't raise the conversation's level: ${r.status} ${JSON.stringify(raises)}`);
+}));
+// WC4: a clear of a note whose edit raised the conversation's level leaves that level as it was.
+await group("WC", () => withClassification(async () => {
+  const r = await clsPut("c-cls4", [{ class: "fact", text: "CLS-CARD the card on file is 4111 1111 1111 1111" }]);
+  const sidecar = core.readConversationSidecar(clsKey("c-cls4"), { paths: clsPaths }).sidecar;
+  if (r.status !== 200 || sidecar?.raises?.[0]?.level !== "confidential") F("WC", `control: the edit that raises the level before the clear: ${r.status} ${JSON.stringify(sidecar)}`);
+  const cleared = await raw("DELETE", note("ua-a1", "c-cls4"), ONE);
+  if (cleared.status !== 200 || cleared.json?.cleared !== true) F("WC", `control: the clear: ${cleared.status} ${cleared.text}`);
+  const after = core.readConversationSidecar(clsKey("c-cls4"), { paths: clsPaths }).sidecar;
+  if (JSON.stringify(after) !== JSON.stringify(sidecar)) F("WC", `a clear changed the conversation's level: ${JSON.stringify(after)}`);
+}));
+
 // --- RC: what the turn, the maintainer and a taken-back message see around an edit (#782) ---
 await group("RC", async () => {
   const paths = pathsOf("ua-a1");
@@ -930,6 +986,45 @@ await group("RC", async () => {
   // The same through a real update: the writer's reply claims the owner's edit; the item it gives cites its message and is no owner's.
   const reply = await race("c-claim2", { items: [], pending: ["m1"] }, undefined, () => '{"origin":"owner_edit","source_entry_ids":[],"text":"CLAIM-MARK the writer says so"}');
   if (reply.state.items.length !== 1 || reply.state.items.some((it) => it.origin !== undefined || it.source_entry_ids.join() !== "m1")) F("RC", `a maintainer reply claiming owner_edit left an item in the note (a real update): ${JSON.stringify(reply.state)}`);
+  // RP4: an update's addition that cites a message and claims owner_edit is a cited item with no origin, and its taken-back
+  // message closes it.
+  const citedClaim = core.applyWorkingNoteUpdate(core.readWorkingNote(keyOf("c-claim3"), paths), { additions: [{ class: "fact", text: "CITED-CLAIM-MARK the venue is Room 4", source_entry_ids: ["m7"], importance: 0.9, models: { decision: "stub/d", writer: "stub/w" }, origin: "owner_edit" }], close: [], readEntryIds: [] });
+  core.writeWorkingNote(citedClaim.state, paths);
+  const citedRead = peek("c-claim3").items;
+  if (citedRead.length !== 1 || citedRead[0].origin !== undefined || citedRead[0].source_entry_ids.join() !== "m7") F("RC", `an update's cited addition claiming owner_edit wasn't kept as a cited item with no origin: ${JSON.stringify(citedRead)}`);
+  const citedBack = core.retractWorkingNoteSources(keyOf("c-claim3"), { retracted: ["m7"] }, paths);
+  if (citedBack.closed.length !== 1 || peek("c-claim3").items.length !== 0) F("RC", `an update's cited addition claiming owner_edit outlived its taken-back message: ${JSON.stringify({ closed: citedBack.closed, left: peek("c-claim3").items })}`);
+  // RH1: the clear holds the agent's store. A store resolved for an agent whose removal then lands (marked removed between
+  // the owner check and the clear, the point a removal waits on): the clear answers the 404 and writes nothing.
+  const { workingNoteClearAnswer } = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/dist/agent-data-routes.js");
+  const { holdStoreFor, releaseHolds } = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/dist/store-work.js");
+  const madeHeld = core.createUserAgent(D, { ownerKey: core.consoleUserOwnerKey("user-one"), name: "Agent ua-held1", description: "", model: "stub/chat", rankedRecall: true, maxPerOwner: 5, configAgentIds: ["default"], newId: () => "ua-held1" });
+  if (!madeHeld.ok) F("RC", `control: the held agent wasn't made: ${JSON.stringify(madeHeld)}`);
+  const heldPaths = pathsOf("ua-held1");
+  const heldKey = userKey("user-one", "ua-held1", "c-held");
+  const heldStore = { paths: heldPaths, agentId: "ua-held1", store: "user", sessionKeyFor: (conversation) => userKey("user-one", "ua-held1", conversation) };
+  core.writeWorkingNote({ version: 1, sessionKey: heldKey, items: [{ ...model, id: "wn-held0001", text: "HELD-MARK the venue is Room 4" }], pending: ["p1"] }, heldPaths);
+  const heldBefore = readFileSync(core.workingNoteFile(heldKey, heldPaths));
+  const heldIndexPath = join(D, "agents", "index.json");
+  const heldIndex = JSON.parse(readFileSync(heldIndexPath, "utf8"));
+  writeFileSync(heldIndexPath, JSON.stringify({ ...heldIndex, agents: heldIndex.agents.map((entry) => (entry.id === "ua-held1" ? { ...entry, removed: true, removedAt: "2026-12-20T00:00:00Z" } : entry)) }, null, 2));
+  const heldRequest = {};
+  const heldClear = workingNoteClearAnswer(heldStore, { conversationId: "c-held", hold: () => holdStoreFor(heldRequest, heldPaths), unavailable: { held: "unavailable" } });
+  releaseHolds(heldRequest);
+  if (heldClear.status !== 404 || JSON.stringify(heldClear.body) !== JSON.stringify({ held: "unavailable" }) || !readFileSync(core.workingNoteFile(heldKey, heldPaths)).equals(heldBefore)) F("RC", `a clear wrote into a store whose agent was removed after the owner check: ${heldClear.status} ${JSON.stringify(heldClear.body)}`);
+  // Control: the same clear with the hold granted clears that note, so the refusal above is the hold's.
+  const heldControl = workingNoteClearAnswer(heldStore, { conversationId: "c-held", hold: () => true, unavailable: { held: "unavailable" } });
+  if (heldControl.status !== 200 || heldControl.body?.cleared !== true) F("RC", `control: the clear with the hold granted: ${heldControl.status} ${JSON.stringify(heldControl.body)}`);
+  // RP3: an item that cites a message is never the owner's edit. A hand-edited file that marks a cited item owner_edit
+  // doesn't make it outlive the message it cites: once that message is taken back, it is not in the note.
+  core.writeWorkingNote({ version: 1, sessionKey: keyOf("c-forged"), pending: [], items: [
+    { ...model, id: "wn-forg0001", text: "FORGED-MARK a cited item marked as the owner's", source_entry_ids: ["t9"], origin: "owner_edit" },
+    { ...model, id: "wn-ctrl0001", text: "FORGED-CONTROL a cited item", source_entry_ids: ["t8"] },
+  ] }, paths);
+  core.retractWorkingNoteSources(keyOf("c-forged"), { retracted: ["t9"] }, paths);
+  const forgedLeft = [...peek("c-forged").items, ...(((await raw("GET", note("ua-a1", "c-forged"), ONE)).json?.items) ?? [])];
+  if (forgedLeft.some((it) => it.id === "wn-forg0001")) F("RC", `a cited item marked owner_edit outlived its taken-back message: ${JSON.stringify(forgedLeft)}`);
+  if (!forgedLeft.some((it) => it.id === "wn-ctrl0001")) F("RC", `control: the cited item whose message stays was dropped: ${JSON.stringify(forgedLeft)}`);
 });
 
 // --- X: one answer for every agent the caller can't use ---

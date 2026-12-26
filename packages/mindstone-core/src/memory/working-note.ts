@@ -145,8 +145,9 @@ function isItem(value: unknown): value is WorkingNoteItem {
   return typeof item.id === "string"
     && (WORKING_NOTE_CLASSES as readonly string[]).includes(item.class as string)
     && typeof item.text === "string"
-    // An item cites at least one owner message; only the owner's own edit (#782) cites none.
-    && Array.isArray(item.source_entry_ids) && (item.source_entry_ids.length > 0 || item.origin === "owner_edit") && item.source_entry_ids.every((id) => typeof id === "string")
+    // An item cites at least one owner message; only the owner's own edit (#782) cites none, and an item that cites one
+    // is never the owner's edit, so the retraction a cited item gets can't be skipped by its origin.
+    && Array.isArray(item.source_entry_ids) && (item.origin === "owner_edit" ? item.source_entry_ids.length === 0 : item.source_entry_ids.length > 0) && item.source_entry_ids.every((id) => typeof id === "string")
     && typeof item.created === "string"
     && typeof item.expires === "string"
     && Boolean(item.answer) && typeof item.answer === "object"

@@ -44,6 +44,7 @@ import {
   modelAllowlist,
   userAgentNameKey,
   type AgentPaths,
+  type LoadedClassificationPolicy,
   type MindStoneConfig,
   type ModelAllowlist,
   type ProposedAction,
@@ -86,6 +87,8 @@ export type UserApiDeps = {
   signedRequest: (req: IncomingMessage) => boolean;
   /** Holds a store for the rest of the request (holdStoreFor), so a removal waits; false when the agent is gone. */
   holdStore: (req: IncomingMessage, paths: AgentPaths) => boolean;
+  /** The loaded classification policy for a config, as the turn resolves it (classificationPolicyFor): one per loaded config. */
+  classification: (config: MindStoneConfig | undefined) => LoadedClassificationPolicy;
   /** The install's working-note settings, as the admin route shows them. */
   workingNoteSettings: (config: MindStoneConfig | undefined) => WorkingNoteSettings;
   /** The config read again under the write lock (the memory writes), as the admin routes read it. */
@@ -118,7 +121,7 @@ const AGENT_DATA_ROUTES: ReadonlyArray<{ name: string; path: RegExp; run: AgentD
     if (req.method === "PUT") {
       const body = await deps.readBody(req, res);
       if (!body) return { status: 0, body: undefined, sent: true };
-      return workingNoteReplaceAnswer(store, { conversationId, body, hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody });
+      return workingNoteReplaceAnswer(store, { conversationId, body, classification: deps.classification(config), hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody });
     }
     return workingNoteAnswer(store, store.sessionKeyFor(conversationId), deps.workingNoteSettings(config));
   } },

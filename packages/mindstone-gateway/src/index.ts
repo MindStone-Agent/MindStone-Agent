@@ -1390,6 +1390,7 @@ export function userApiDeps(): UserApiDeps {
       return identity.state === "signed" && identity.scope === "request";
     },
     holdStore: (req, paths) => holdStoreFor(req, paths),
+    classification: classificationPolicyFor,
     workingNoteSettings: workingNoteSettingsView,
     loadConfigUnderLock: adminConfigUnderLock,
     unindexMemoryFiles,
