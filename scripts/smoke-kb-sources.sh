@@ -243,8 +243,8 @@ test "${FETCHES}" -eq 2
 # the label reaches a REAL mock-routed chat turn's recall injection.
 MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" MINDSTONE_AGENT_DATA_DIR="${RUNTIME_DATA}" npx tsx <<'TS'
 import assert from "node:assert/strict";
-import { discoverKnowledgebaseRecallDocuments } from "@mindstone-agent/core";
-const docs = discoverKnowledgebaseRecallDocuments();
+import { defaultAgentPaths, discoverKnowledgebaseRecallDocuments, knowledgebasesForTurn } from "@mindstone-agent/core";
+const docs = discoverKnowledgebaseRecallDocuments(knowledgebasesForTurn({ config: undefined, paths: defaultAgentPaths(), audience: "owner", components: {} }), { paths: defaultAgentPaths() });
 const urlDoc = docs.find((doc) => doc.metadata?.sourcePath === "url:guide")!;
 assert.ok(urlDoc, "url source must produce a recall document");
 assert.equal(urlDoc.kind, "kb");

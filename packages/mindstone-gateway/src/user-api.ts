@@ -50,7 +50,7 @@ import {
   type UserAgentRecord,
 } from "@mindstone-agent/core";
 import { decideAdminAccess } from "./admin-api.js";
-import { classificationResetAnswer, conversationIdOf, planAnswer, workingNoteAnswer, type AgentDataStore, type RouteAnswer, type WorkingNoteSettings } from "./agent-data-routes.js";
+import { classificationResetAnswer, conversationIdOf, learnedListAnswer, learnedUndoAnswer, memorySettingsAnswer, memoryWeightsAnswer, planAnswer, workingNoteAnswer, type AgentDataStore, type LoadedConfig, type RouteAnswer, type WorkingNoteSettings } from "./agent-data-routes.js";
 import { identityRefusal } from "./identity-signature.js";
 import { callerOwns, claimsUserAgent, type TurnCaller } from "./user-agents.js";
 import { issueTeamsLinkCode, refreshTeamsLinkRole, removeTeamsLinksOfUser, setTeamsLinkAgent, teamsConversationPart, teamsDefaultAgentId, teamsLinkOfUser, TeamsLinksError, type TeamsLinkRole } from "./teams-links.js";
@@ -93,6 +93,12 @@ export type UserApiDeps = {
   holdStore: (req: IncomingMessage, paths: AgentPaths) => boolean;
   /** The install's working-note settings, as the admin route shows them. */
   workingNoteSettings: (config: MindStoneConfig | undefined) => WorkingNoteSettings;
+  /** The config read again under the write lock (the memory writes), as the admin routes read it. */
+  loadConfigUnderLock: (configPath: string) => LoadedConfig;
+  /** Takes undone learned files out of a store's recall index (throws when it can't), as the admin undo does. */
+  unindexMemoryFiles: (config: MindStoneConfig | undefined, files: string[], paths: AgentPaths) => void;
+  /** The decision model's status, as the admin learned list shows it. */
+  decisionModelStatus: (config: MindStoneConfig | undefined) => Record<string, unknown>;
 };
 
 /** The Teams conversation whose classification level a person can reset, for the link state (#531 on #491). */
@@ -119,7 +125,7 @@ export const TEAMS_NO_CONVERSATION_TEXT = "This agent has no Teams conversation 
 type AgentDataRoute = (
   store: AgentDataStore,
   params: string[],
-  context: { req: IncomingMessage; config: MindStoneConfig | undefined; deps: UserApiDeps; caller: TurnCaller; dataDir: string; audit: (event: Record<string, unknown>) => void; refused: (status: number, body: { error: string; code: string }) => RouteAnswer },
+  context: { req: IncomingMessage; res: ServerResponse; url: URL; config: MindStoneConfig | undefined; configPath: string; deps: UserApiDeps; caller: TurnCaller; dataDir: string; audit: (event: Record<string, unknown>) => void; refused: (status: number, body: { error: string; code: string }) => RouteAnswer },
 ) => RouteAnswer | Promise<RouteAnswer>;
 const AGENT_DATA_ROUTES: ReadonlyArray<{ name: string; path: RegExp; run: AgentDataRoute }> = [
   // A conversation's plan: GET shows it, DELETE clears it (holding the store). The key is the turn's, from the caller.
@@ -152,6 +158,28 @@ const AGENT_DATA_ROUTES: ReadonlyArray<{ name: string; path: RegExp; run: AgentD
     const answer = await classificationResetAnswer(store, { conversationId: teamsConversationPart(conversation), hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody, withLock: deps.withWriteLock });
     if (answer.status === 200) audit({ action: "user_classification_session_reset", agentId: store.agentId, generation: (answer.body as { generation: number }).generation });
     return answer;
+  } },
+  // What was learned in this agent's store, newest first (?limit=, ?before=): every memory in it is the owner's.
+  { name: "memory-learned", path: /^\/memory\/learned$/, run: (store, _params, { req, url, config, deps }) => {
+    if (req.method !== "GET") return { status: 405, body: { ok: false, error: "This route takes GET.", code: "method_not_allowed" } };
+    return learnedListAnswer(store, { config, viewerKey: undefined, limit: url.searchParams.get("limit"), before: url.searchParams.get("before"), decisionModel: deps.decisionModelStatus(config) });
+  } },
+  // Undo one learned memory of this agent's store: under the write lock, holding the store.
+  { name: "memory-learned-undo", path: /^\/memory\/learned\/([^/]+)\/undo$/, run: (store, [segment], { req, configPath, deps }) => {
+    if (req.method !== "POST") return { status: 405, body: { ok: false, error: "This route takes POST.", code: "method_not_allowed" } };
+    return learnedUndoAnswer(store, { segment: segment!, viewerKey: undefined, withLock: deps.withWriteLock, loadConfig: () => deps.loadConfigUnderLock(configPath), hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody, unindexMemoryFiles: deps.unindexMemoryFiles });
+  } },
+  // One memory's weights in this agent's store (?id=): the install's local documents are never this store's.
+  { name: "memory-weights", path: /^\/memory\/weights$/, run: (store, _params, { req, url, config }) => {
+    if (req.method !== "GET") return { status: 405, body: { ok: false, error: "This route takes GET.", code: "method_not_allowed" } };
+    return memoryWeightsAnswer(store, { config, viewerKey: undefined, id: url.searchParams.get("id") ?? "" });
+  } },
+  // A memory's weighting settings in this agent's store: under the write lock, holding the store.
+  { name: "memory-settings", path: /^\/memory\/settings$/, run: async (store, _params, { req, res, configPath, deps }) => {
+    if (req.method !== "POST") return { status: 405, body: { ok: false, error: "This route takes POST.", code: "method_not_allowed" } };
+    const body = await deps.readBody(req, res);
+    if (!body) return { status: 0, body: undefined, sent: true };
+    return memorySettingsAnswer(store, { body, viewerKey: undefined, withLock: deps.withWriteLock, loadConfig: () => deps.loadConfigUnderLock(configPath), hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody });
   } },
 ];
 
@@ -404,8 +432,11 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
       audit({ action: "refused", status, reason: body.code, method: req.method, agentId: dataRoute.agentId });
       return { status, body: { ok: false, ...body } };
     };
-    const answer = await dataRoute.run(data.store, dataRoute.params, { req, config, deps, caller, dataDir: paths.dataDir, audit, refused });
+    const answer = await dataRoute.run(data.store, dataRoute.params, { req, res, url, config, configPath, deps, caller, dataDir: paths.dataDir, audit, refused });
+    if (answer.sent) return;
     if (answer.status === 404 && answer.body === deps.agentUnavailableBody) return notFound(dataRoute.agentId);
+    // Ids and the owner key only (design §4.4), with the agent the event was in.
+    if (answer.audit) audit({ ...answer.audit, agentId: dataRoute.agentId });
     deps.sendJson(res, answer.status, answer.body);
     return;
   }
