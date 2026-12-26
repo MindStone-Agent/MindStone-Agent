@@ -25,10 +25,10 @@ import { isAgentModelAlias, multiUserEnabled, type MindStoneConfig, type MindSto
  *   body are identical apart from the response's id, its timestamp and the echoed request model. That is a rule about
  *   bytes, not time: the refusal comes before any agent's folder, store or provider is opened, but there is no
  *   constant-time guarantee.
- * - `/chat/send` and RPC `chat.send` take an agent id, not a model (agentIdRefused): an absent or blank id is
- *   `default`; any other id is taken as sent, not trimmed, and is answered only when it is `default`, exactly a
- *   configured agent id, or claims the "ua-" prefix (exactly, or in another case while Users' agents are on), which goes
- *   on to the store check and keeps its own refusal.
+ * - `/chat/send` and RPC `chat.send` take an agent id, not a model (agentIdRefused): an absent id is `default` (and a
+ *   blank one on `/chat/send`); any other id is taken as sent, not trimmed, and is answered only when it is `default`,
+ *   exactly a configured agent id, or claims the "ua-" prefix (exactly, or in another case while Users' agents are on),
+ *   which goes on to the store check and keeps its own refusal. The refusal is AGENT_NOT_CONFIGURED_TEXT.
  */
 
 /** The answer to an id the caller's own model list doesn't hold (#555, Rule A): the service token and Admins. */
@@ -38,6 +38,9 @@ export const MODEL_NOT_LISTED_TEXT = "That model isn't in your model list. Choos
 /** A User's answer for any id they can't use (#779): one constant, the same for every such id. */
 export const USER_AGENT_NOT_AVAILABLE_TEXT = "That agent isn't available to you.";
 export const USER_AGENT_NOT_AVAILABLE = Object.freeze({ code: MODEL_NOT_LISTED_CODE, text: USER_AGENT_NOT_AVAILABLE_TEXT, status: 404 });
+
+/** The answer `/chat/send` and RPC `chat.send` give an agent id they refuse (#779): it names the field those routes take. */
+export const AGENT_NOT_CONFIGURED_TEXT = "That agent isn't configured on this gateway.";
 
 /** The status and code of a turn refused for naming a model the gateway doesn't have (#638). */
 export const UNKNOWN_MODEL_STATUS = 404;
@@ -118,17 +121,25 @@ export async function unknownModelRefusal(input: {
 }
 
 /**
- * `/chat/send` and RPC `chat.send` (#779): the agent id a request names, taken as sent. An absent or blank id is
- * `default`; the routes don't trim it.
+ * `/chat/send` (#779): the agent id a request names, taken as sent. An absent or blank id is `default`, as before; the
+ * route doesn't trim it.
  */
 export function requestedAgentId(value: unknown): string {
   return typeof value === "string" && value.trim() ? value : "default";
 }
 
 /**
+ * RPC `chat.send` (#779): the agent id taken as sent. An absent id (or one that isn't a string) is `default`; a blank
+ * string is an id like any other, so agentIdRefused refuses it (before, it ran as the agent id "").
+ */
+export function requestedRpcAgentId(value: unknown): string {
+  return typeof value === "string" ? value : "default";
+}
+
+/**
  * Whether `/chat/send` or RPC `chat.send` refuses this agent id: anything but `default`, exactly a configured agent
  * id, or an id that claims the "ua-" prefix (exactly; or in another case while Users' agents are on, where the store
- * check refuses it). Refused with the list's answer (MODEL_NOT_LISTED_*), status 404.
+ * check refuses it). Refused with code MODEL_NOT_LISTED_CODE and AGENT_NOT_CONFIGURED_TEXT, status 404.
  */
 export function agentIdRefused(config: MindStoneConfig | undefined, agentId: string): boolean {
   if (agentId === "default" || configuredAgentId(config, agentId)) return false;

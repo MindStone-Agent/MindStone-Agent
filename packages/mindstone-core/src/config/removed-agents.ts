@@ -74,10 +74,12 @@ export type RemovedAgentLookup = { state: "none" } | { state: "removed"; entry: 
  */
 export function removedAgentNamed(config: MindStoneConfig | undefined, namedId: string | undefined, dataDir: string): RemovedAgentLookup {
   if (!namedId || namedId === "default") return { state: "none" };
-  if (config?.agents && Object.prototype.hasOwnProperty.call(config.agents, namedId)) return { state: "none" };
+  // Read for every named id, a configured one too (#779): a User's hidden id and an unknown one then make the same
+  // reads before the one answer. A configured id still wins.
   const record = readRemovedAgentsRecord(dataDir);
   if (!record.ok) return { state: "unreadable", error: record.error };
   const entry = record.entries.find((candidate) => candidate.id === namedId);
+  if (config?.agents && Object.prototype.hasOwnProperty.call(config.agents, namedId)) return { state: "none" };
   return entry ? { state: "removed", entry } : { state: "none" };
 }
 

@@ -22,12 +22,11 @@
 #   M14 chat completions' refusal has another error type
 #   M15 the Responses refusal has another error type
 #   M16 the Console (a role header sent) gets the 404, not the refusal as the assistant's reply
+#   M17 the Console's backstop (a registry that changed between the two lookups) doesn't answer as a reply
+#   M18 the backstop stores the refusal as a reply, not an event
+#   M19 the backstop's refused turn counts as asked: identity formation isn't given back and the path is moved on
+#   (M17-M19 are killed by K5, which calls the backstop directly: no request in this smoke reaches it since #779)
 #   MC1 the Console's exemption put back (#779): its request goes on to the route and is stored as a refusal
-#   Retired with #779 (equivalent over HTTP): M17 (the Console's refused turn isn't answered as a reply), M18 (the
-#   Console's refusal stored as a reply) and M19 (the Console's refused turn counted as asked). They mutate the route's
-#   block for the Console's unknown model, which since #779 is a backstop for a model registry that changes between
-#   the entry point's lookup and the route's: the entry point refuses the Console's request before anything is stored
-#   or claimed, so no request in this smoke reaches that block. MC1 shows the entry point's refusal holds.
 #   M20 the owner-and-not-an-alias guard is gone: with no routing.defaultModel the alias is refused for everyone
 #   M21 the session route's lookup ignores letter case
 #   M22 the pi route's lookup ignores letter case
@@ -89,7 +88,7 @@ if ! anchors_only && [[ "${SKIP_UNMUTATED:-}" != "1" ]]; then
   grep -q '^Unknown model smoke test passed' <<<"${out}" || { echo "the smoke did not report a pass" >&2; exit 1; }
 fi
 
-ALL_IDS="M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 M15 M16 MC1 M20 M21 M22"
+ALL_IDS="M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 M15 M16 M17 M18 M19 MC1 M20 M21 M22"
 SELECTED="${MUTANT_ONLY:-${ALL_IDS}}"
 for id in ${SELECTED}; do [[ " ${ALL_IDS} " == *" ${id} "* ]] || { echo "ERROR: no mutant ${id}" >&2; exit 1; }; done
 TOTAL="$(wc -w <<<"${SELECTED}" | tr -d ' ')"
@@ -151,6 +150,12 @@ selected M15 && mutate "${GATEWAY_INDEX}" 'openAiError(responsesUnknownModel, "i
 run_mutant M15 'U3\['
 selected M16 && mutate "${GATEWAY_INDEX}" $'      if (roleHeaderSent) {\n        const unknownNoticeId' $'      if (Math.random() < 0) {\n        const unknownNoticeId'
 run_mutant M16 'K1\['
+selected M17 && mutate "${GATEWAY_INDEX}" '  if (!(routed.routed && roleHeaderSent && unknownModelRefused(routed.body))) return routed;' '  if (!(routed.routed && roleHeaderSent && unknownModelRefused(routed.body)) || Math.random() >= 0) return routed;'
+run_mutant M17 'K5\['
+selected M18 && mutate "${GATEWAY_INDEX}" $'    role: "event",\n    text: typeof refusalText' $'    role: "assistant",\n    text: typeof refusalText'
+run_mutant M18 'K5\['
+selected M19 && mutate "${GATEWAY_INDEX}" '  return classificationRefused(body) || setupIncompleteAnswered(body) || unknownModelAnswered(body);' '  return classificationRefused(body) || setupIncompleteAnswered(body);'
+run_mutant M19 'K5\['
 selected MC1 && mutate "${GATEWAY_INDEX}" $'    if (chatUnknownModel) {\n      if (roleHeaderSent) {' $'    if (chatUnknownModel && !roleHeaderSent) {\n      if (roleHeaderSent) {'
 run_mutant MC1 'K3\['
 selected M20 && mutate "${TURN_ID_RULE}" $'  if (input.audience !== "owner" || isAgentModelAlias(requested, input.config)) return undefined;\n' ''

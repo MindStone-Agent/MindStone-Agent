@@ -924,7 +924,7 @@ chat.send
 chat.abort
 ```
 
-`POST /chat/send` and RPC `chat.send` take an `agentId` (default `default`), as sent: it must be `default` or exactly a configured agent's id (an id starting `ua-` goes to the User agent check). Any other id, a padded one included, is refused with `404` and `code: "model_not_found"` before anything is stored (#779); before, it ran a turn in the default store.
+`POST /chat/send` and RPC `chat.send` take an `agentId` (default `default`), as sent: it must be `default` or exactly a configured agent's id (an id starting `ua-`, or with Users' agents on starting with that prefix in any case, goes to the User agent check, `404 agent_unavailable`). Any other id, a padded one included, is refused with `404`, `code: "model_not_found"` and "That agent isn't configured on this gateway." before anything is stored (#779); before, it ran a turn in the default store. A blank `agentId` is `default` on `/chat/send` and refused on `chat.send`.
 
 `POST /v1/chat/completions` stores only the new turn: the trailing user messages. Clients such as LibreChat resend the whole conversation every turn and the gateway already has it. A request must end with a user message. Each Console conversation gets its own session, and all of them are indexed into memory (recall isn't per user yet: #71). Client system prompts are ignored for the Console's `user` role and kept once for an admin; see `docs/gateway/API_REFERENCE.md`.
 

@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, relative as relativePath, resolve 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import { MockMindStoneProvider } from "./mock-provider.js";
-import { MODEL_NOT_LISTED_CODE, MODEL_NOT_LISTED_TEXT, UNKNOWN_MODEL_CODE, UNKNOWN_MODEL_STATUS, USER_AGENT_NOT_AVAILABLE, agentIdRefused, namesUnlistedId, requestedAgentId, unknownModelRefusal as turnUnknownModelRefusal, userNamesUnlistedId } from "./turn-id-rule.js";
+import { AGENT_NOT_CONFIGURED_TEXT, MODEL_NOT_LISTED_CODE, MODEL_NOT_LISTED_TEXT, UNKNOWN_MODEL_CODE, UNKNOWN_MODEL_STATUS, USER_AGENT_NOT_AVAILABLE, agentIdRefused, namesUnlistedId, requestedAgentId, requestedRpcAgentId, unknownModelRefusal as turnUnknownModelRefusal, userNamesUnlistedId } from "./turn-id-rule.js";
 import {
   consoleIdentityKeys,
   forwardedIdentityCheck,
@@ -3709,8 +3709,33 @@ function unknownModelAnswered(body: unknown): boolean {
  * A turn that asked no model and wrote nothing into the session: classification refused it, setup isn't finished, or
  * it named a model the gateway doesn't have.
  */
-function turnNotAsked(body: unknown): boolean {
+export function turnNotAsked(body: unknown): boolean {
   return classificationRefused(body) || setupIncompleteAnswered(body) || unknownModelAnswered(body);
+}
+
+/**
+ * The backstop for the Console's unknown model (#638, #779). The entry point refuses such a request before anything is
+ * stored; this answers one the route refused anyway, when the model registry changed, or couldn't be read, between the
+ * entry point's lookup and the route's. The refusal is the assistant's reply in the chat, and what the turn stores is an
+ * event that holds it, not a reply; nothing is added to the session (the route refused it before any model was asked),
+ * and the conversation's path isn't moved on (turnNotAsked). Any other answer is returned as it is.
+ */
+export function consoleUnknownModelBackstop<R extends { routed: boolean; status: number; body: unknown }>(
+  routed: R,
+  roleHeaderSent: boolean,
+  turn: { sessionKey: string; agentId: string; source: ReturnType<typeof gatewayTranscriptSource>; model: string; paths: AgentPaths },
+): R | { routed: true; status: number; body: { ok: true; unknownModel: true; entry: TranscriptEntry } } {
+  if (!(routed.routed && roleHeaderSent && unknownModelRefused(routed.body))) return routed;
+  const refusalText = (routed.body as { error?: unknown }).error;
+  const entry = appendTranscriptEntry({
+    sessionKey: turn.sessionKey,
+    agentId: turn.agentId,
+    role: "event",
+    text: typeof refusalText === "string" ? refusalText : "The model isn't available.",
+    source: turn.source,
+    metadata: { event: UNKNOWN_MODEL_CODE, source: "openai-chat-completions", model: turn.model },
+  }, { paths: turn.paths });
+  return { routed: true, status: 200, body: { ok: true, unknownModel: true, entry } };
 }
 
 /**
@@ -5205,8 +5230,8 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
 
   if (method === "chat.send") {
     const loadedConfig = loadGatewayConfig();
-    // The agent id as sent (#779): absent or blank is `default`; any other id is not trimmed (the turn id rule below).
-    const agentId = requestedAgentId(params.agentId);
+    // The agent id as sent (#779): absent is `default`; a blank string and any other id are not trimmed (the turn id rule below).
+    const agentId = requestedRpcAgentId(params.agentId);
     const source = gatewayTranscriptSource({ substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: params.sessionKey, agentId, substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     if (refusesUserSession(loadedConfig.config, params.sessionKey, sessionKey)) return sessionRefused();
@@ -5230,7 +5255,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     // The turn id rule (#779, turn-id-rule.ts): the same rule as /chat/send, the same body over HTTP and the WebSocket.
     if (agentIdRefused(loadedConfig.config, agentId)) { // rpc chat.send id rule
       logAgentRemoved("gateway-rpc", agentId, undefined, undefined, MODEL_NOT_LISTED_CODE);
-      return { status: 404, body: rpcError(id, MODEL_NOT_LISTED_CODE, MODEL_NOT_LISTED_TEXT) };
+      return { status: 404, body: rpcError(id, MODEL_NOT_LISTED_CODE, AGENT_NOT_CONFIGURED_TEXT) };
     }
     const userLabel = labelEntry(classificationPolicyFor(loadedConfig.config).policy, { text: message });
     const userEntry = appendTranscriptEntry({
@@ -11362,7 +11387,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // refused before anything is stored, with no model asked.
     if (agentIdRefused(loadedConfig.config, agentId)) { // rest chat/send id rule
       logAgentRemoved("gateway-rest", agentId, undefined, undefined, MODEL_NOT_LISTED_CODE);
-      sendJson(res, 404, { ok: false, code: MODEL_NOT_LISTED_CODE, error: MODEL_NOT_LISTED_TEXT });
+      sendJson(res, 404, { ok: false, code: MODEL_NOT_LISTED_CODE, error: AGENT_NOT_CONFIGURED_TEXT });
       return;
     }
     const userEntry = appendTranscriptEntry({
@@ -12311,23 +12336,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       const refusal = routed.body as { entry?: TranscriptEntry };
       routed = { routed: true, status: 200, body: { ok: true, providerQuota: true, entry: refusal.entry } };
     }
-    if (routed.routed && roleHeaderSent && unknownModelRefused(routed.body)) {
-      // A model the owner named that the gateway doesn't have (#638), asked by the Console: the same rule as the setup
-      // line and the quota refusal above. The entry point refuses such a request before anything is stored (#779); this
-      // is the backstop for a model registry that changes between that lookup and the route's. The refusal is the assistant's reply in the chat, and what the turn stores is
-      // an event that holds it, never a reply; nothing is added to the session (the route refused it before any model
-      // was asked), and the conversation's path isn't moved on (turnNotAsked).
-      const refusalText = (routed.body as { error?: unknown }).error;
-      const entry = appendTranscriptEntry({
-        sessionKey,
-        agentId,
-        role: "event",
-        text: typeof refusalText === "string" ? refusalText : "The model isn't available.",
-        source,
-        metadata: { event: UNKNOWN_MODEL_CODE, source: "openai-chat-completions", model },
-      }, { paths: store.paths });
-      routed = { routed: true, status: 200, body: { ok: true, unknownModel: true, entry } };
-    }
+    // A model the owner named that the gateway doesn't have (#638), asked by the Console: the backstop (#779).
+    routed = consoleUnknownModelBackstop(routed, roleHeaderSent, { sessionKey, agentId, source, model, paths: store.paths });
     stopHeld();
     res.off("close", onClientClose);
     // A turn data classification refused asked no model: the first-activation prompt is kept for the next one.

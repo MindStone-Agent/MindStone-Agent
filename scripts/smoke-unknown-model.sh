@@ -30,6 +30,9 @@
 #       finished and the agent's IDENTITY.md gone, a refused first turn (k4a) leaves nothing under identity-formation/
 #       and no new console/paths file, and the next conversation (k4b, a configured model) has one
 #       identity_formation_prompted event
+#   K5  the Console's backstop for a model registry that changes, or can't be read, between the entry point's lookup
+#       and the route's, called directly: the message as the reply, stored as an event (not a reply), the turn counts
+#       as not asked; a caller that forwards no role gets the route's answer as it is
 # Binds gateway port base+133; the stubs pick free ports. Synthetic keys only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -321,6 +324,30 @@ try {
   check("K4", k4Problems.length === 0, k4Problems.join("; "));
 } finally {
   writeConfig();
+}
+
+// K5 (#779): the Console's backstop, for a model registry that changes, or can't be read, between the entry point's
+// lookup and the route's. No request here reaches it (the entry point refuses first, K3), so it is called directly with
+// the route's refusal: the reply is the message, stored as an event and not a reply, the turn counts as not asked,
+// and a caller that forwards no role gets the route's answer as it is.
+{
+  const gw = await import(`${process.cwd()}/packages/mindstone-gateway/dist/index.js`);
+  const core = await import(`${process.cwd()}/packages/mindstone-core/dist/index.js`);
+  const k5Paths = core.pathsForAgent("default");
+  const k5Key = `agent:default:${MODE}-k5`;
+  const k5Text = `The model ${UNKNOWN} isn't available: no model provider on this gateway has it. K5-${MODE}-MARKER`;
+  const k5Routed = { routed: true, status: 404, body: { ok: false, error: k5Text, code: "model_not_found" } };
+  const k5Turn = { sessionKey: k5Key, agentId: "default", source: { substrate: "openai", channel: "openai-chat-completions", chatType: "internal" }, model: UNKNOWN, paths: k5Paths };
+  const k5Problems = [];
+  const k5Api = gw.consoleUnknownModelBackstop(k5Routed, false, k5Turn);
+  if (k5Api !== k5Routed) k5Problems.push(`a caller that forwards no role got ${JSON.stringify(k5Api).slice(0, 200)}`);
+  if (core.readTranscriptEntries(k5Key, { paths: k5Paths }).length) k5Problems.push("a caller that forwards no role stored an entry");
+  const k5 = gw.consoleUnknownModelBackstop(k5Routed, true, k5Turn);
+  if (!(k5.status === 200 && k5.body?.ok === true && k5.body?.unknownModel === true && k5.body?.entry?.text === k5Text)) k5Problems.push(`the Console's reply: ${JSON.stringify(k5).slice(0, 200)}`);
+  const k5Entries = core.readTranscriptEntries(k5Key, { paths: k5Paths });
+  if (!(k5Entries.length === 1 && k5Entries[0].role === "event" && k5Entries[0].metadata?.event === "model_not_found" && k5Entries[0].text === k5Text)) k5Problems.push(`stored: ${JSON.stringify(k5Entries.map((entry) => [entry.role, entry.metadata?.event]))}`);
+  if (gw.turnNotAsked(k5.body) !== true) k5Problems.push("the refused turn counts as asked (identity formation kept, the path moved on)");
+  check("K5", k5Problems.length === 0, k5Problems.join("; "));
 }
 
 process.exit(failures.length ? 1 : 0);

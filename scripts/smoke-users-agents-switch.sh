@@ -13,13 +13,15 @@ set -euo pipefail
 #   RU (#779) a User's unknown, hidden, removed-while-Admins-only and misspelled ids get "That agent isn't available to
 #      you." on chat, a stream and responses (RU1, RU2), the same status, headers and body apart from the id, the
 #      timestamp and the echoed request model (RU1i), with no model call and nothing written, and one id-free log line
-#      each (RU4); RU2t title and summary on responses; RUc controls; RU3 the same on a mock install
+#      each (RU4); RU4b a hidden id's turn reads the same files as an unknown id's (a trace of the gateway's file calls);
+#      RU2t title and summary on responses; RUc controls; RU3 the same on a mock install
 #   RS (#779) the ticket's spellings of a listed id (another case of the prefix, a leading space, a zero-width space,
 #      full-width forms, a bare id) from the service token, an Admin (signed and unsigned) and a User, on Pi (RS2, RS3;
 #      RS4 regression rows) and a mock install (RS1): refused, no model call, nothing written; RS5 a provider with no
-#      model lookup knows no id
+#      model lookup knows no id; RS5b a lookup that fails is left to the turn (a regression row)
 #   RR (#779) /chat/send and RPC chat.send (and one over the WebSocket), on mock and Pi: an agent id that isn't
-#      default, a configured agent or a ua- id is refused as sent (RR1, RR2), nothing written; RR3 controls
+#      default, a configured agent or a ua- id is refused as sent with "That agent isn't configured on this gateway."
+#      (RR1, RR2), and so is chat.send's blank string (RR2b), nothing written; RR3 controls (/chat/send's blank is default)
 #   R3m off (Rule A): from the service token and an Admin, an id that isn't exactly in the caller's model list (another
 #      case, full-width, an invisible U+034F, a Cyrillic lookalike, junk, a misspelled default) is refused on chat, a
 #      stream and responses, on the model and on metadata.agentId: no model call and nothing written (no transcript,
@@ -185,10 +187,35 @@ os.makedirs(os.environ["DATA"] + "/admin", exist_ok=True)
 json.dump({"advancedSettings": True, "grantedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}, open(os.environ["DATA"] + "/admin/permissions.json", "w"))
 PY
 
+# RU4b (#779): a trace of the gateway's own sync file calls, written only while "${UNIT_DIR}/fstrace.on" exists, so a
+# row can count the files one turn reads.
+cat >"${UNIT_DIR}/fstrace.mjs" <<'JS'
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const base = process.env.MINDSTONE_SMOKE_FSTRACE;
+if (base) {
+  const { existsSync, appendFileSync } = fs;
+  let on = false;
+  let checked = 0;
+  const active = () => { const now = Date.now(); if (now - checked > 20) { checked = now; on = existsSync(`${base}.on`); } return on; };
+  for (const name of ["readFileSync", "statSync", "lstatSync", "existsSync", "openSync", "readdirSync", "accessSync", "realpathSync"]) {
+    const original = fs[name];
+    const traced = function (path, ...rest) {
+      if ((typeof path === "string" || path instanceof URL) && active()) appendFileSync(`${base}.log`, `${name} ${String(path)}\n`);
+      return original.call(this, path, ...rest);
+    };
+    Object.assign(traced, original);
+    fs[name] = traced;
+  }
+  syncBuiltinESMExports();
+}
+JS
+export MINDSTONE_SMOKE_FSTRACE_BASE="${UNIT_DIR}/fstrace"
+
 # The gateway under a stub supervisor (as smoke-admin-api's): it exits 75 on POST /admin/restart and the loop starts
 # it again, so R8 sees a real new process.
 mkdir -p "${DATA}/gateway"
-( while [[ ! -e "${SUP_STOP}" && -d "${TEMP_RUNTIME}" ]]; do INVOCATION_ID=stub-invocation MINDSTONE_AGENT_SUPERVISOR=systemd ./scripts/start-gateway.sh >>"${UNIT_DIR}/gateway.log" 2>&1 || true; done ) &
+( while [[ ! -e "${SUP_STOP}" && -d "${TEMP_RUNTIME}" ]]; do NODE_OPTIONS="--import=${UNIT_DIR}/fstrace.mjs" MINDSTONE_SMOKE_FSTRACE="${UNIT_DIR}/fstrace" INVOCATION_ID=stub-invocation MINDSTONE_AGENT_SUPERVISOR=systemd ./scripts/start-gateway.sh >>"${UNIT_DIR}/gateway.log" 2>&1 || true; done ) &
 sup_pid=$!
 for _ in $(seq 1 60); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -s "${BASE}/health" >/dev/null || fail R0 "the gateway did not start"
@@ -436,7 +463,7 @@ await group("RM", async () => {
     // The answered turn's background work (the recall index) settles first, so the refused turn's check sees only itself.
     for (let i = 0, last = ""; i < 20; i += 1) { await sleep(500); const now = JSON.stringify([...manifest()]); if (now === last) break; last = now; }
     const bad = await noSideEffects("RM", "mindstone/Mock", () => installChat({ model: "mindstone/Mock", messages: [{ role: "user", content: "hello" }] }));
-    if (!REFUSED.test(bad.text)) F("RM", `mindstone/Mock was not refused: ${bad.status} ${bad.text.slice(0, 200)}`);
+    if (!/isn't in your model list/.test(bad.text)) F("RM", `mindstone/Mock was not refused by the model list (exact, #555): ${bad.status} ${bad.text.slice(0, 200)}`);
     // The gateway's own title and summary ids have a branch on chat completions only; on /v1/responses they are ordinary
     // unlisted models, refused from the service token and an Admin with no model call and nothing written.
     for (const model of ["mindstone/title", "mindstone/summary"]) {
@@ -544,6 +571,30 @@ await group("RU", async () => {
       await refusedBatch("RU", ["mindstone/title", "mindstone/summary"].map((model) => [`RU2t responses ${model}, User${where}`, userTurns(model)[2][1], userRefused]));
     };
     await runRU("");
+    // RU4b (#779): a User's hidden id makes the same file reads as an unknown id before the one answer (the removed-agents
+    // record included), counted from the gateway's own trace. Each is sent twice; an unknown id's two turns must match too.
+    {
+      const TRACE = process.env.MINDSTONE_SMOKE_FSTRACE_BASE;
+      const runtime = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
+      const readsOf = async (model) => {
+        rmSync(`${TRACE}.log`, { force: true });
+        writeFileSync(`${TRACE}.on`, "");
+        await sleep(100);
+        const r = await userTurns(model)[0][1]();
+        await sleep(100);
+        rmSync(`${TRACE}.on`, { force: true });
+        await sleep(100);
+        if (!userRefused(r)) FR("RU", `RU4b ${model}: not the User's refusal: ${r.status} ${r.text.slice(0, 200)}`);
+        const lines = existsSync(`${TRACE}.log`) ? readFileSync(`${TRACE}.log`, "utf8").split("\n").filter(Boolean) : [];
+        return lines.filter((line) => line.includes(runtime) && !line.endsWith(".log")).map((line) => line.split(runtime).join("<runtime>")).sort();
+      };
+      const unknownA = await readsOf("mindstone/zq7x9q");
+      const unknownB = await readsOf("mindstone/zq7x9q");
+      const hidden = await readsOf("mindstone/helper");
+      if (!unknownA.some((line) => line.endsWith("config.json"))) F("RU", `control: the trace saw no config read: ${JSON.stringify(unknownA)}`);
+      if (JSON.stringify(unknownA) !== JSON.stringify(unknownB)) F("RU", `control: two turns for the same unknown id read different files: ${JSON.stringify(unknownA)} vs ${JSON.stringify(unknownB)}`);
+      if (JSON.stringify(hidden) !== JSON.stringify(unknownA)) FR("RU", `RU4b a hidden id's turn read other files than an unknown id's: hidden ${hidden.length} ${JSON.stringify(hidden)}, unknown ${unknownA.length} ${JSON.stringify(unknownA)}`);
+    }
     // RUc: the User's listed agents (default, aria) and chat completions' title and summary are answered.
     for (const [label, send] of [
       ["RUc mindstone/default", () => call("POST", "/v1/chat/completions", userHeaders, { model: "mindstone/default", messages: [{ role: "user", content: "hello" }] })],
@@ -578,6 +629,7 @@ await group("RS", async () => {
     await withoutKeyAsync(() => refusedBatch("RS", xs.flatMap((x) => batchFor("RS2", "unsigned Admin", ["chat", "stream"], x, sname, spell))));
     await refusedBatch("RS", batchFor("RS3", "User", undefined, "default", sname, spell));
     await refusedBatch("RS", [...xs.flatMap((x) => batchFor("RS4", "service token", undefined, x, sname, spell)), ...xs.flatMap((x) => batchFor("RS4", "signed Admin", ["responses"], x, sname, spell))]);
+    await withoutKeyAsync(() => refusedBatch("RS", xs.flatMap((x) => batchFor("RS4", "unsigned Admin", ["responses"], x, sname, spell))));
   }
   const kept = readFileSync(CONFIG, "utf8");
   editConfig((c) => { c.routing = { ...c.routing, mode: "mock", defaultModel: "mindstone/mock" }; });
@@ -592,6 +644,9 @@ await group("RS", async () => {
   const rule = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/turn-id-rule.js`);
   const rs5 = await rule.unknownModelRefusal({ config: cfg(), metadata: { model: "stub/x" }, audience: "owner", provider: { id: "stand-in", listModels: () => [] }, routeModelId: () => "stub/x" });
   if (typeof rs5 !== "string" || !rs5.includes("isn't available")) FR("RS", `RS5 a provider with no model lookup ran stub/x: ${rs5}`);
+  // RS5b: a lookup that fails leaves the turn to report it (no refusal here; a regression row, #638's).
+  const rs5b = await rule.unknownModelRefusal({ config: cfg(), metadata: { model: "stub/x" }, audience: "owner", provider: { id: "stand-in", listModels: () => [], knowsModel: async () => { throw new Error("the registry can't be read"); } }, routeModelId: () => "stub/x" });
+  if (rs5b !== undefined) FR("RS", `RS5b a model lookup that fails refused the turn instead of leaving it to report the failure: ${rs5b}`);
 });
 
 // RR (#779): /chat/send and RPC chat.send take an agent id: one that isn't `default`, a configured agent or a "ua-" id
@@ -608,8 +663,10 @@ await group("RR", async () => {
     ws.addEventListener("error", () => { clearTimeout(timer); rejectSend(new Error("the WebSocket failed to open")); });
   });
   const ids = ["zq-7x9q", "HELPER", " helper", "\u200bhelper", "\uff48elper", "defualt", "UA-abc123"];
-  const restRefused = (r) => r.status === 404 && r.json?.code === "model_not_found" && r.json?.ok === false;
-  const rpcRefused = (r) => r.status === 404 && r.json?.ok === false && r.json?.error?.code === "model_not_found";
+  // The answer says which field is wrong: "That agent isn't configured on this gateway." (code model_not_found).
+  const NOT_CONFIGURED = "That agent isn't configured on this gateway.";
+  const restRefused = (r) => r.status === 404 && r.json?.code === "model_not_found" && r.json?.ok === false && r.json?.error === NOT_CONFIGURED;
+  const rpcRefused = (r) => r.status === 404 && r.json?.ok === false && r.json?.error?.code === "model_not_found" && r.json?.error?.message === NOT_CONFIGURED;
   const kept = readFileSync(CONFIG, "utf8");
   try {
     for (const where of [" (mock)", " (Pi)"]) {
@@ -618,6 +675,9 @@ await group("RR", async () => {
       await refusedBatch("RR", ids.map((id) => [`RR1 /chat/send agentId ${JSON.stringify(id)}${where}`, () => restSend(id), restRefused]));
       await refusedBatch("RR", ids.map((id) => [`RR2 chat.send agentId ${JSON.stringify(id)}${where}`, () => rpcSend(id), rpcRefused]));
       await refusedBatch("RR", [[`RR2 chat.send over the WebSocket agentId "zq-7x9q"${where}`, () => wsSend("zq-7x9q"), (r) => r.json?.ok === false && r.json?.error?.code === "model_not_found"]]);
+      // RR2b: chat.send takes a blank string as sent, so it is refused like any id that isn't configured (before, it ran
+      // under the agent id "").
+      await refusedBatch("RR", ["", "   "].map((id) => [`RR2b chat.send agentId ${JSON.stringify(id)}${where}`, () => rpcSend(id), rpcRefused]));
       // RR3, controls: no agentId, default and helper are answered; an exact ua- id keeps the store check's 404
       // (Users' agents are off here); a removed agent keeps its 410.
       for (const id of [undefined, "default", "helper"]) {
@@ -625,6 +685,11 @@ await group("RR", async () => {
           const r = await send(id);
           if (r.status !== 200 || !answeredText(r)) FR("RR", `RR3 ${route} agentId ${JSON.stringify(id)}${where}: control was not answered: ${r.status} ${r.text.slice(0, 200)}`);
         }
+      }
+      // RR3: /chat/send keeps a blank agentId as `default`, as before.
+      for (const id of ["", "   "]) {
+        const r = await restSend(id);
+        if (r.status !== 200 || !answeredText(r) || r.json?.userEntry?.agentId !== "default") FR("RR", `RR3 /chat/send agentId ${JSON.stringify(id)}${where}: control was not answered as default: ${r.status} ${r.text.slice(0, 200)}`);
       }
       await settleWrites();
       await refusedBatch("RR", [
