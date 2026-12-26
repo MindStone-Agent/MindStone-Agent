@@ -620,9 +620,10 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
     read at each press and again just before the decision is applied. That is who the Console's Approvals page lets
     decide: an Admin holding `access:admin` and `manage:configs` (an account in a tenant needs `manage:configs` granted
     to it directly). Two things must agree: their Teams link's role (which each Console request signed in request
-    scope refreshes; one signed before the link's last role change never changes it), and the Console's own list of
+    scope refreshes; one signed before the newest one seen for that account never changes it), and the Console's own list of
     the people who may decide, which it signs and sends the gateway at start, every 60 seconds and after each change.
-    A list or card dated ahead of the gateway's clock, as after the clock is set back, doesn't count. A list is good for 3 minutes. While the gateway holds no fresh list (the Console stopped or can't
+    A list or card dated more than 5 seconds ahead of the gateway's clock, as after the clock is set back, doesn't
+    count. A list is good for 3 minutes. While the gateway holds no fresh list (the Console stopped or can't
     reach the gateway), no card is posted and a press says deciding is paused. Anyone else, in a group chat or
     channel too, is told so and nothing changes; they can still decide it on the Console's Approvals page.
   - **Role changes made outside the Console** (a direct database edit, or a capability taken from the Admin role)

@@ -8951,10 +8951,20 @@ function agentPersonaProblem(config: MindStoneConfig | undefined): (personaId: s
 
 /** #786: the caller's own check, made again just before the decision is applied (under the admin write lock), failed. */
 class ApprovalCallerRefused extends Error {
-  constructor() {
-    super("the caller may no longer decide approvals");
+  constructor(readonly code: "not_allowed" | "paused") {
+    super(code === "paused" ? "deciding approvals here is paused" : "the caller may no longer decide approvals");
     this.name = "ApprovalCallerRefused";
   }
+}
+
+/** #786: the caller's check again, true or why not. */
+type ApprovalCallerCheck = () => true | "not_allowed" | "paused";
+
+/** Throws ApprovalCallerRefused unless the check (when there is one) says true. */
+function checkApprovalCaller(check: ApprovalCallerCheck | undefined): void {
+  if (!check) return;
+  const verdict = check();
+  if (verdict !== true) throw new ApprovalCallerRefused(verdict === "paused" ? "paused" : "not_allowed");
 }
 
 /** One decision on an install approval: what the Console's route and a Teams approval card both run (#786). */
@@ -8981,9 +8991,9 @@ export async function decideAdminApproval(input: {
   note?: string;
   /**
    * #786: whether the caller may still decide, checked again right before the decision is applied: under the admin
-   * write lock for an approve (which can wait for it), just before a reject. False refuses, with code "not_allowed".
+   * write lock for an approve (which can wait for it), just before a reject. Anything but true refuses, with its code.
    */
-  stillAllowed?: () => boolean;
+  stillAllowed?: ApprovalCallerCheck;
   configPath: string;
   paths: MindStoneRuntimePaths;
   config: MindStoneConfig | undefined;
@@ -9032,7 +9042,7 @@ export async function decideAdminApproval(input: {
       }
       return { ok: true, decision, approved };
     }
-    if (input.stillAllowed && !input.stillAllowed()) throw new ApprovalCallerRefused();
+    checkApprovalCaller(input.stillAllowed);
     const rejected = rejectProposedAction(store, id, {
       decidedBy: `console:${userId}`,
       ...(via ? { decidedVia: via } : {}),
@@ -9041,7 +9051,7 @@ export async function decideAdminApproval(input: {
     });
     return { ok: true, decision, rejected };
   } catch (error) {
-    if (error instanceof ApprovalCallerRefused) return { ok: false, status: 403, error: error.message, code: "not_allowed", reason: "not_allowed" };
+    if (error instanceof ApprovalCallerRefused) return { ok: false, status: 403, error: error.message, code: error.code, reason: error.code };
     if (!(error instanceof ApprovalActionError)) throw error;
     return { ok: false, status: error.status, error: error.publicMessage, code: error.code, reason: error.code };
   }
@@ -9061,8 +9071,8 @@ export async function approveAdminCard(input: {
   decidedBy: string;
   /** #786: recorded on the action when the decision was made in Teams. */
   decidedVia?: "teams";
-  /** #786: checked first under the lock; false throws ApprovalCallerRefused and nothing is decided. */
-  stillAllowed?: () => boolean;
+  /** #786: checked first under the lock; anything but true throws ApprovalCallerRefused and nothing is decided. */
+  stillAllowed?: ApprovalCallerCheck;
   force: boolean;
   onDecision: (action: ProposedAction, decided: "approved" | "rejected", detail: string) => void;
   configPath: string;
@@ -9070,7 +9080,7 @@ export async function approveAdminCard(input: {
 }): Promise<{ result: ReturnType<typeof approveProposedAction>; ingestKey: string | undefined; config: MindStoneConfig | undefined; busy?: boolean }> {
   const { store, configPath, paths } = input;
   return withAdminWriteLock(async () => {
-    if (input.stillAllowed && !input.stillAllowed()) throw new ApprovalCallerRefused();
+    checkApprovalCaller(input.stillAllowed);
     const current = readGatewayConfigFile(configPath).config;
     const result = approveProposedAction(store, checkApprovable(store, input.id), {
       decidedBy: input.decidedBy,
@@ -13498,6 +13508,7 @@ async function answerTeamsCardAction(connectorId: string, ctx: ConnectorContext,
       if (outcome.code === "advanced") return { outcome: "refused", text: TEAMS_CARD_ADVANCED_TEXT, keepCard: true };
       // Demoted, or the list went stale, while the press waited for the admin write lock.
       if (outcome.code === "not_allowed") return { outcome: "refused", text: TEAMS_CARD_ADMIN_ONLY_TEXT, keepCard: true };
+      if (outcome.code === "paused") return { outcome: "refused", text: TEAMS_CARD_PAUSED_TEXT, keepCard: true };
       if (outcome.code === "already_decided") {
         const now = new ApprovalStore().get(approval.id, (entry) => approvalVisibleTo(entry, undefined));
         return { outcome: "decided", text: `Already ${now?.status ?? "decided"} at ${teamsCardTime(now?.decidedAt)}.` };
@@ -13526,12 +13537,14 @@ async function answerTeamsCardAction(connectorId: string, ctx: ConnectorContext,
     return answer;
   };
   // #786: the same two checks again right before the decision is applied, which can wait behind the admin write lock.
-  const stillAllowed = (): boolean => {
+  const stillAllowed = (): true | "not_allowed" | "paused" => {
     try {
       const now = resolveTeamsLink(dataDir, action.senderId!);
-      return now?.userId === userId && now.role === "admin" && teamsAdminListSays(dataDir, userId) === "yes";
+      if (now?.userId !== userId || now.role !== "admin") return "not_allowed";
+      const listed = teamsAdminListSays(dataDir, userId);
+      return listed === "yes" ? true : listed === "stale" ? "paused" : "not_allowed";
     } catch {
-      return false;
+      return "not_allowed";
     }
   };
   const pending = decideAdminApproval({ id: approval.id, decision, userId, via: "teams", conversation: action.chatId, stillAllowed, configPath: loaded.path, paths: runtimePathsFromEnv(), config: loaded.config }).then(finish, (error: unknown): ConnectorCardAnswer => {

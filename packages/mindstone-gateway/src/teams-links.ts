@@ -227,6 +227,10 @@ export type IssuedTeamsLinkCode = { ok: true; code: string; expiresAt: string } 
  * caller that will show it to the signed-in User; only its hash is kept.
  */
 export function issueTeamsLinkCode(dataDir: string, account: { userId: string; role: TeamsLinkRole; signedAt?: number }, now = Date.now()): IssuedTeamsLinkCode {
+  // #786: the code takes the newest signed role of the account, never an older request's.
+  const newest = account.signedAt !== undefined ? noteTeamsRoleSignature(account.userId, account.role, account.signedAt) : undefined;
+  const role = newest?.role ?? account.role;
+  const signedAt = newest?.signedAt;
   if (!issueLimiter.hit(account.userId, now)) return { ok: false, reason: "rate_limited" };
   const bytes = randomBytes(CODE_CHARS);
   let canonical = "";
@@ -236,7 +240,7 @@ export function issueTeamsLinkCode(dataDir: string, account: { userId: string; r
     if (entry.userId === account.userId || entry.expiresAt <= now) delete file.codes[hash];
   }
   const expiresAt = now + TEAMS_LINK_CODE_TTL_MS;
-  file.codes[hashCode(canonical)] = { userId: account.userId, role: account.role, expiresAt, ...(account.signedAt !== undefined ? { roleSignedAt: account.signedAt } : {}) };
+  file.codes[hashCode(canonical)] = { userId: account.userId, role, expiresAt, ...(signedAt !== undefined ? { roleSignedAt: signedAt } : {}) };
   writeLinksFile(dataDir, file);
   return { ok: true, code: showCode(canonical), expiresAt: new Date(expiresAt).toISOString() };
 }
@@ -282,10 +286,15 @@ export function confirmTeamsLinkCode(
   }
   const label = labelOf(input.senderLabel);
   const previous = file.links[sender];
+  // #786: a role signed after the code was issued wins over the code's own.
+  const newest = newestRoleSignature.get(entry.userId);
+  const later = newest && (entry.roleSignedAt === undefined || newest.signedAt > entry.roleSignedAt) ? newest : undefined;
+  const role = later?.role ?? entry.role;
+  const roleSignedAt = later?.signedAt ?? entry.roleSignedAt;
   file.links[sender] = {
     userId: entry.userId,
-    role: entry.role,
-    ...(entry.roleSignedAt !== undefined ? { roleSignedAt: entry.roleSignedAt } : {}),
+    role,
+    ...(roleSignedAt !== undefined ? { roleSignedAt } : {}),
     tenantId: input.tenantId,
     source: "code",
     linkedAt: new Date(now).toISOString(),
@@ -294,7 +303,7 @@ export function confirmTeamsLinkCode(
     ...(label ? { senderLabel: label } : {}),
   };
   writeLinksFile(dataDir, file);
-  return { ok: true, userId: entry.userId, role: entry.role, relinked: replacedSenders.length > 0 || (previous !== undefined && previous.userId !== entry.userId), replacedSenders };
+  return { ok: true, userId: entry.userId, role, relinked: replacedSenders.length > 0 || (previous !== undefined && previous.userId !== entry.userId), replacedSenders };
 }
 
 /** A Teams display name as kept: one line, no control or format characters, at most 100 characters. */
@@ -305,23 +314,58 @@ function labelOf(value: unknown): string | undefined {
 }
 
 /**
+ * #786: the newest request signature seen for each account in this process, and the role it said. A request signed
+ * before it never sets a role, whether or not the role it carries differs from the one stored, and whether or not the
+ * account has a link or a code yet (so a late link-code request can't make an Admin's code after a demotion). Kept in
+ * memory only: the gateway refuses every signature from before its own start (identity-signature.ts, the restart
+ * rule), so an older one can't arrive after a restart. Survives a link's removal. Entries older than the widest
+ * request-signature window are dropped when the map is full.
+ */
+const newestRoleSignature = new Map<string, { signedAt: number; role: TeamsLinkRole }>();
+const NEWEST_ROLE_SIGNATURE_MAX = 50_000;
+/** Seconds after which no request signature can still be accepted (its 30 s window, with room). */
+const NEWEST_ROLE_SIGNATURE_KEEP_SECONDS = 120;
+
+/**
+ * Notes a request-scope signature's role for an account and answers the newest one known: this one, or a later one
+ * already seen. A signature from the same second as the newest replaces it.
+ */
+export function noteTeamsRoleSignature(userId: string, role: TeamsLinkRole, signedAt: number): { signedAt: number; role: TeamsLinkRole } {
+  const newest = newestRoleSignature.get(userId);
+  if (newest && newest.signedAt > signedAt) return newest;
+  if (!newest && newestRoleSignature.size >= NEWEST_ROLE_SIGNATURE_MAX) {
+    for (const [id, entry] of newestRoleSignature) if (entry.signedAt < signedAt - NEWEST_ROLE_SIGNATURE_KEEP_SECONDS) newestRoleSignature.delete(id);
+  }
+  const noted = { signedAt, role };
+  newestRoleSignature.set(userId, noted);
+  return noted;
+}
+
+/** For tests in-process: forget the newest signatures. */
+export function resetTeamsRoleSignatures(): void {
+  newestRoleSignature.clear();
+}
+
+/**
  * Keep the account's role current (its signed Console requests say what it is now), on its links and on its live link
  * codes, so a code issued while the account was an Admin can't make an Admin's link after a demotion (#786).
- * `signedAt` is the request signature's time in seconds: a link or code whose role came from a later signature is left
- * as it is, so a request signed before a change and delivered after it never undoes the change. Signatures are in whole
- * seconds, so one from the same second still applies (a promotion right after a demotion isn't lost); the Console's
- * Admin list covers that second. Without it (an unsigned request, only when the Console's identity isn't enforced) the
- * role is set as sent.
+ * `signedAt` is the request signature's time in seconds. The role set is the newest signed one for the account
+ * (noteTeamsRoleSignature): a request signed before another already seen never changes the role, even when it is the
+ * first to differ from the stored one, so a request signed before a change and delivered after it never undoes the
+ * change. Signatures are in whole seconds, so one from the same second still applies (a promotion right after a
+ * demotion isn't lost); the Console's Admin list covers that second. A stored role from a later signature (from before
+ * a restart) is kept too. Without `signedAt` (an unsigned request, only when the Console's identity isn't enforced,
+ * which no route that calls this answers) the role is set as sent and the stored signature time is kept.
  */
 export function refreshTeamsLinkRole(dataDir: string, userId: string, role: TeamsLinkRole, signedAt?: number): void {
+  const newest = signedAt !== undefined ? noteTeamsRoleSignature(userId, role, signedAt) : { role, signedAt: undefined };
   const file = readLinksFile(dataDir);
   let changed = false;
   const refresh = (entry: { role: TeamsLinkRole; roleSignedAt?: number }) => {
-    if (entry.role === role) return;
-    if (signedAt !== undefined && entry.roleSignedAt !== undefined && entry.roleSignedAt > signedAt) return;
-    entry.role = role;
-    if (signedAt !== undefined) entry.roleSignedAt = signedAt;
-    else delete entry.roleSignedAt;
+    if (entry.role === newest.role) return;
+    if (newest.signedAt !== undefined && entry.roleSignedAt !== undefined && entry.roleSignedAt > newest.signedAt) return;
+    entry.role = newest.role;
+    if (newest.signedAt !== undefined) entry.roleSignedAt = newest.signedAt;
     changed = true;
   };
   for (const link of Object.values(file.links)) if (link.userId === userId) refresh(link);
