@@ -344,7 +344,15 @@ sink and the owner check. Its cast check
 counts `as AgentDataStore`, `as unknown as AgentDataStore` and `as any` in files that name the type; other ways of
 forging the type are outside what it sees. Timing is a residual too: an existing agent id answers a fraction of a
 millisecond slower than a missing one, because only an existing id goes on to the folder checks; agent ids are random, so that gives nothing
-usable. Rows 7, 8 and 18 (the learned list, weights, files out) follow in the next slices.
+usable.
+
+**Built in #531's second slice.** Rows 7 and 8: the learned list, undo, a memory's weights and its settings have one
+body each in `agent-data-routes.ts`, mounted on the admin routes (the default store only, with the same answers as
+before) and under `/user/agents/<ua-id>/memory/…` for the agent's owner, through the same sink and with the same
+identity rules. In a User agent's store every memory is its owner's. Such a store never resolves the install's
+`memory.localDocuments` (`resolveWeightableMemories`), as #552 did for its memory tools, so an install document's id
+answers there as an unknown memory. The undo and the settings write hold the store. Check S also covers these readers.
+Row 18 (files out) follows in a later slice.
 
 ### 4.2 Target entities
 
@@ -490,6 +498,40 @@ The persona's availability control says what it brings.
 https://github.com/MindStone-Agent/MindStone-Agent/issues/766). Today no grant can name a persona's
 private knowledge base, so none reaches a `ua-` agent. #766 decides how one is granted, and applies
 #395's intersection with the User's knowledge base grants.
+
+**One decision for a turn's knowledge bases (#530).** `knowledgebasesForTurn`
+(`packages/mindstone-core/src/knowledgebase/turn.ts`) decides which knowledge base folders a turn
+reads, from the turn's agent store, its audience, its components and the agent's grants. KB recall,
+`kb_search` and the core chat turn read only its output, and `kb_search` names a knowledge base from
+the folder its documents were read from. The readers refuse any object `knowledgebasesForTurn` didn't
+make (each output is recorded when it is made and frozen through its lists), so a copy or a spread with
+more folders reads nothing. Each output also records the agent store it was made for, and every reader
+takes the turn's own store and refuses an output made for another store when it reads it. The default
+agent and every configured agent share the default store. A second copy of the core module loaded in one process records its own
+outputs, and its readers refuse the first copy's. The rules:
+
+- The default store (the default agent and every configured agent) reads what it read before: the
+  install's knowledge bases with the persona's list and a workflow step's narrowing, then the persona's
+  private knowledge bases on the turns that may have them. Grants don't apply to it.
+- A `ua-` agent's store reads only on its owner's turn (`agent_owner`); any other audience reads no
+  knowledge base. It reads its own Documents knowledge base, the folder the upload routes write, with
+  links refused; then the install knowledge bases its `knowledgebases.available` grant names, never the
+  install's `documents`. Production grants name none until #395. The persona knowledge base grant is
+  empty until #766 defines it, and the turn's persona lists are not read for this store.
+- The rule for its own files: "a User agent's knowledge base reads only files in its own sources/
+  (written by the upload route or by the host), never folder or URL sources." Links stay refused: a
+  source file that is a link, or that resolves outside its own `sources/`, is left out. This holds for
+  recall and `kb_search`.
+
+A source check in `npm run smoke:user-agent-kb`, R1, is a tripwire for the common way a new reader
+would be added, not a proof that every reader goes through the sink: isolation rests on
+`knowledgebasesForTurn` and its runtime brand.
+
+**Residual.** Host write access to the data folder is the trust boundary: anyone who holds it can
+already rewrite an agent's store, so a link or rename made there after a turn's store check is outside
+what this defends against. The store check (`turnAgentStore`) runs when the turn starts; a link or a
+rename of a store folder made on the host after it, between the turn's start and a `kb_search` call, is
+read as it then is.
 
 ### 4.4 What an Admin can and cannot see
 

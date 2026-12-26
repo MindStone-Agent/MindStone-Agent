@@ -190,7 +190,8 @@ console.log("UA3 ok");
 
 // UA4: what a User agent turn may use.
 const caps = ua.capabilitiesForTurn(on, userPaths, { rankedRecall: true });
-if (!caps || caps.web !== false || caps.delegate !== false || caps.rankedRecall !== true || Object.keys(caps).length !== 3) F("UA4", `capabilities: ${JSON.stringify(caps)}`);
+// Its knowledge base grants (#530): its own Documents, no install knowledge base and no persona's private one.
+if (!caps || caps.web !== false || caps.delegate !== false || caps.rankedRecall !== true || JSON.stringify(caps.knowledgebases) !== JSON.stringify({ documents: true, available: [], personaKnowledgebases: [] }) || Object.keys(caps).length !== 4) F("UA4", `capabilities: ${JSON.stringify(caps)}`);
 const comps = ua.userAgentTurnComponents();
 if (!Array.isArray(comps.skills) || comps.skills.length || !Array.isArray(comps.globalKnowledgebases) || comps.globalKnowledgebases.length || !Array.isArray(comps.stepKnowledgebases) || comps.stepKnowledgebases.length) F("UA4", `a User agent turn components are not empty lists: ${JSON.stringify(comps)}`);
 // Each turn gets its own lists: what one turn adds to them never reaches the next.
@@ -282,16 +283,22 @@ for (const [root, id, mark] of [[installKbs, "documents", "INSTALL-DOCS-MARK"], 
   if (!done.ok) F("UA6", `control: ${id} did not ingest: ${done.error}`);
 }
 const kbConfig = { ...on, knowledgebases: { dir: installKbs } };
-const userKb = JSON.stringify(core.discoverKnowledgebaseRecall({ config: kbConfig, paths: userPaths }).documents);
+// The turn's knowledge bases (knowledgebasesForTurn), as the gateway's turn decides them for each store.
+const userKbs = (config) => core.knowledgebasesForTurn({ config, paths: userPaths, audience: "agent_owner", components: {}, grants: { documents: true, available: [], personaKnowledgebases: [] } });
+const userKb = JSON.stringify(core.discoverKnowledgebaseRecall(userKbs(kbConfig), { paths: userPaths }).documents);
 if (!userKb.includes("OWN-DOCS-MARK")) F("UA6", "a User agent does not read its own Documents");
 if (userKb.includes("INSTALL-DOCS-MARK") || userKb.includes("INSTALL-NOTES-MARK")) F("UA6", "a User agent reads the install knowledge bases");
 if (userKb.includes("OWN-EXTRA-MARK")) F("UA6", "a User agent reads a knowledge base in its folder other than Documents");
 // kb_search names only the agent's own Documents knowledge base in its description, never an install KB's name.
 const kbTools = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/src/kb-search-tool.ts");
-const [userKbTool] = kbTools.kbSearchToolsForTurn({ config: { ...kbConfig, routing: { mode: "pi-session" } }, audience: "agent_owner", components: {}, paths: userPaths });
+// kb_search reads with the built core it imports: its knowledge bases are made by that same core, since a reader takes
+// only what its own knowledgebasesForTurn made.
+const builtCore = await import(process.env.PROJECT_ROOT + "/packages/mindstone-core/dist/index.js");
+const toolConfig = { ...kbConfig, routing: { mode: "pi-session" } };
+const [userKbTool] = kbTools.kbSearchToolsForTurn({ config: toolConfig, audience: "agent_owner", knowledgebases: builtCore.knowledgebasesForTurn({ config: toolConfig, paths: userPaths, audience: "agent_owner", components: {}, grants: { documents: true, available: [], personaKnowledgebases: [] } }), paths: userPaths });
 if (/INSTALL-NAME|INSTALL-DESC/.test(userKbTool?.description ?? "")) F("UA6", `kb_search names an install knowledge base for a User agent: ${userKbTool.description}`);
 if (!userKbTool || !userKbTool.description.includes("OWN-NAME documents")) F("UA6", `control: kb_search does not name the agent's own Documents: ${userKbTool?.description ?? "(no tool)"}`);
-const installKb = JSON.stringify(core.discoverKnowledgebaseRecall({ config: kbConfig }).documents);
+const installKb = JSON.stringify(core.discoverKnowledgebaseRecall(core.knowledgebasesForTurn({ config: kbConfig, paths: core.defaultAgentPaths(), audience: "owner", components: {} }), { paths: core.defaultAgentPaths() }).documents);
 if (!installKb.includes("INSTALL-DOCS-MARK") || installKb.includes("OWN-DOCS-MARK")) F("UA6", "control: the default store reads the install knowledge bases only");
 console.log("UA6 ok");
 
