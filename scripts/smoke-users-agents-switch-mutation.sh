@@ -58,8 +58,8 @@ run_smoke() {
 # The turn id rule (#779): one mutant per rule and route (MA1, MU1-MU4, MK1, MP1, MC1, MR1-MR3) and one per spelling
 # (MS1-MS6, each a normalization of the model that makes that spelling read as the id it spells). MRA puts the
 # configured early return back above the removed-agents read (RU4b counts the reads); MA2 matches the owner's list in
-# any case (RM's mindstone/Mock row wants the list's own answer). M19 and M21 are
-# killed by #779's RA1, which wants the list's own answer: since the mock has a model lookup, an
+# any case (RM's mindstone/Mock row wants the list's own answer). M19 is killed by
+# RM's mindstone/Mock row and M21 by RA1, each of which wants the list's own answer: since the mock has a model lookup, an
 # unlisted mindstone/ model the mock doesn't have is refused by the provider step as well as by the list, so a row shows
 # the list's rule only by its answer, or by an id the provider has (RQ5).
 #
@@ -96,7 +96,7 @@ M15 off, a User agent's id falls back to the default store|packages/mindstone-co
 M16 the CLI needs a key to turn off|packages/mindstone-core/src/multi-user/switch.ts|  const consoleKey = facts.source === "console" {PIPE}{PIPE} change.enabled === true;|  const consoleKey = true;|FAIL R9e: the CLI couldn't turn off with the Console key removed
 M17 the CLI ignores --dry-run|packages/mindstone-cli/src/index.ts|  if (dryRun) {\n    // Plans only|  if (process.env.NEVER_MUT === "1") {\n    // Plans only|FAIL R9f: --dry-run wrote
 M18 the write uses the first plan (no re-plan)|packages/mindstone-core/src/multi-user/switch.ts|    const again = planNow();|    const again = first;|FAIL R12: a CLI change made during the migration was lost
-M19 the default-agent fallback restored for the service token and Admins (Rule A off)|packages/mindstone-gateway/src/index.ts|  if (audience === "owner" && !removed && namesUnlistedId(config, listedModelIds(|  if (false && audience === "owner" && !removed && namesUnlistedId(config, listedModelIds(|FAIL RM: RA1 responses mindstone/title
+M19 the default-agent fallback restored for the service token and Admins (Rule A off)|packages/mindstone-gateway/src/index.ts|  if (audience === "owner" && !removed && namesUnlistedId(config, listedModelIds(|  if (false && audience === "owner" && !removed && namesUnlistedId(config, listedModelIds(|FAIL RM: mindstone/Mock was not refused by the model list
 M17b --dry-run --json applies the change|packages/mindstone-cli/src/index.ts|  if (dryRun) {\n    // Plans only|  if (dryRun && !json) {\n    // Plans only|FAIL R9f: --dry-run --json wrote (on)
 M20 title and summary requests skip the metadata.agentId check (the order before #555's fix)|packages/mindstone-gateway/src/index.ts|namesUnlistedId(config, listedModelIds(config, "owner", caller), titleOrSummary ? "mindstone/default" : model, metadata.agentId)|!titleOrSummary && namesUnlistedId(config, listedModelIds(config, "owner", caller), model, metadata.agentId)|FAIL R3t: mindstone/title, service token, metadata.agentId zq-7x9q: not refused
 M21 the title and summary exemption on every route|packages/mindstone-gateway/src/index.ts|  const titleOrSummary = channel === "openai-chat-completions" && (|  const titleOrSummary = (|FAIL RM: RA1 responses mindstone/title
