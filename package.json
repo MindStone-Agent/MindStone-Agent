@@ -279,6 +279,8 @@
     "smoke:teams-files-mutation": "./scripts/smoke-teams-files-mutation.sh",
     "smoke:teams-images": "./scripts/smoke-teams-images.sh",
     "smoke:teams-images-mutation": "./scripts/smoke-teams-images-mutation.sh",
+    "smoke:teams-approval-cards": "./scripts/smoke-teams-approval-cards.sh",
+    "smoke:teams-approval-cards-mutation": "./scripts/smoke-teams-approval-cards-mutation.sh",
     "smoke:teams-secret-refs": "./scripts/smoke-teams-secret-refs.sh",
     "smoke:email": "./scripts/smoke-email.sh",
     "smoke:calendar": "./scripts/smoke-calendar.sh",

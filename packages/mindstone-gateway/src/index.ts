@@ -9889,6 +9889,8 @@ function approvalSummary(action: ProposedAction) {
     decidedBy: action.decidedBy,
     decisionNote: action.decisionNote,
     queueState: action.queueState,
+    // Where it was decided, when not the Console or the CLI (#786: "teams").
+    ...(action.decidedVia ? { decidedVia: action.decidedVia } : {}),
     // A component card's persona card (#125), so the list can group them.
     ...(action.parentApprovalId ? { parentApprovalId: action.parentApprovalId } : {}),
   };
@@ -13318,7 +13320,9 @@ function teamsApprovalCardFor(params: { connectorId: string; message: ConnectorI
   } catch {
     return {};
   }
-  if (!link || link.role !== "admin") return { hint: TEAMS_CARD_LINK_HINT_TEXT };
+  if (!link) return { hint: TEAMS_CARD_LINK_HINT_TEXT };
+  // A link that isn't an Admin's: no card, and no hint (they have linked; deciding here needs an Admin).
+  if (link.role !== "admin") return {};
   const action = new ApprovalStore().get(first.id, (entry) => approvalVisibleTo(entry, undefined));
   if (!action || action.status !== "pending" || action.ownerKey !== undefined) return {};
   try {

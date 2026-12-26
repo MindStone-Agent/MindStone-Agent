@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Approval cards in Teams (#786). Non-live: a real gateway, the stub Teams service (scripts/stub-teams-server.mjs) as
+# the Bot Connector (it signs the activities and records replies and card edits), and a scripted model
+# (scripts/stub-openai-tool-turns.mjs) whose owner turns ask for a sandbox domain (Q-NET-DOMAIN), a memory file only
+# (Q-MEMORY-ONLY) or three approvals at once (Q-THREE-APPROVALS). Users' agents are on and the Console's signed
+# identity is enforced; Teams links are made as a person makes them (a code from the Console, sent to the bot 1:1).
+#   C1  the linked Admin (in ownerSenders) asks for a domain: the reply carries one Adaptive Card 1.5, Approve and Reject
+#       as Action.Execute (verb mindstone.approval) with Action.Submit fallbacks, data {c, d}, and only the title, the
+#       Console's summary, the domain and the agent; cards.json holds it with the activity id the send returned
+#   C2  no card: an owner with no link (the link line added), a linked User (the same line), the linked Admin's
+#       memory-only turn (a kind with no card); the Console line is the same in each reply
+#   C3  a press that fails verification (no bearer, a bad signature, an expired token, a serviceurl claim that differs,
+#       a channel that isn't msteams, another tenant, a serviceUrl not allowlisted): refused, nothing changed
+#   C4  another allowed person pressing the holder's card in the same channel, and the holder pressing it from another
+#       conversation: TEAMS_CARD_NOT_YOURS_TEXT, nothing changed
+#   C5  the holder demoted, then unlinked: TEAMS_CARD_ADMIN_ONLY_TEXT, nothing changed
+#   C6  Approve without the advanced-settings permission: TEAMS_CARD_ADVANCED_TEXT, nothing changed, the refusal
+#       audited with via "teams"
+#   C7  Approve: applied (sandbox.egress.allow and the proxy's file), decidedBy console:<Admin>, decidedVia "teams",
+#       the audit line with via and the conversation, the transcript event "(from Teams)", the invoke's "Approved at"
+#       card, the card's activity edited with no summary; a Reject in the channel likewise; GET /admin/approvals/<id>
+#   C8  the same activity again (the redelivered line), a used card ("Already approved at"), an unknown card id, data
+#       that isn't a card id or a choice (a plain 200): nothing changed
+#   C9b a card whose approval the Console decided first: "Already approved at", nothing changed
+#   C10 the Action.Submit fallback: the answer as a reply line, and the edit
+#   C13 a turn that raised three approvals: one card, the reply ends with teamsCardMoreText(2)
+#   CP  parity: the same approve through the Console's route and through a card, on two copies of one runtime: the
+#       approvals file, the allow list, the new audit lines and the new transcript events are the same, but for the
+#       times, decidedVia, the audit's via and conversation, and "(from Teams)"
+#   C3s a holder no longer on allowedSenders: TEAMS_CARD_NOT_YOURS_TEXT, nothing changed
+#   C2h replies held for approval (sendPolicy approval_required): no card made or sent, the reply held as before
+#   C9  an expired card (MINDSTONE_TEAMS_CARD_TTL_MS): TEAMS_CARD_EXPIRED_TEXT, still pending
+#   C11 a decision past the budget (MINDSTONE_TEAMS_CARD_BUDGET_MS, the admin write lock held by a provider-key
+#       removal waiting on Pi's auth.json lock): TEAMS_CARD_STILL_DECIDING_TEXT, then decided once the lock frees
+#   C12 no card id in any log, audit line, transcript or reply text, anywhere under the runtime but cards.json and the
+#       delivery queue; the model's reason never on a card or an edit
+# Binds gateway port base+172 and stub port base+173; the model stub takes a free port.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=lib/port-listeners.sh
+source "${SCRIPT_DIR}/lib/port-listeners.sh"
+TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-teams-cards.XXXXXX")"
+LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-teams-cards-logs.XXXXXX")"
+UNIT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-teams-cards-unit.XXXXXX")"
+SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+GATEWAY_PORT="$((SMOKE_PORT_BASE + 172))"
+TEAMS_STUB_PORT="$((SMOKE_PORT_BASE + 173))"
+export BASE="http://127.0.0.1:${GATEWAY_PORT}"
+export TEAMS_STUB_URL="http://127.0.0.1:${TEAMS_STUB_PORT}"
+
+cleanup() {
+  for pid in ${gateway_pid:-} ${stub_pid:-} ${model_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; done
+  rm -rf "${TEMP_RUNTIME}" "${LOG_DIR}" "${UNIT_DIR}"
+}
+trap cleanup EXIT
+fail() { echo "FAIL $1: $2" >&2; exit 1; }
+
+require_port_free "${GATEWAY_PORT}"
+require_port_free "${TEAMS_STUB_PORT}"
+
+# Per-run, made-up values: nothing here is a real credential.
+RAND="$(node -e 'console.log(require("node:crypto").randomBytes(12).toString("hex"))')"
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
+export TC_GATEWAY_TOKEN="teams-cards-gateway-${RAND}"
+export TC_ADMIN_TOKEN="teams-cards-admin-${RAND}"
+export STUB_TEAMS_PORT="${TEAMS_STUB_PORT}"
+export MINDSTONE_TEAMS_ALLOW_STUB=1
+export TEAMS_SMOKE_APP_ID="11111111-2222-3333-4444-555555555555"
+export TEAMS_SMOKE_APP_PASSWORD="teams-cards-secret-${RAND}"
+export TEAMS_SMOKE_TENANT_ID="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+export STUB_TEAMS_APP_ID="${TEAMS_SMOKE_APP_ID}"
+export STUB_TEAMS_APP_PASSWORD="${TEAMS_SMOKE_APP_PASSWORD}"
+export LOG_DIR UNIT_DIR PROJECT_ROOT
+# The sandbox is on (a network proposal needs it) but never reached: nothing listens on port 9.
+printf 'teams-cards-sandbox-token-%s\n' "${RAND}" >"${UNIT_DIR}/sandbox-token"
+export MINDSTONE_SANDBOX_TOKEN_FILE="${UNIT_DIR}/sandbox-token" MINDSTONE_SANDBOX_URL="http://127.0.0.1:9"
+export MINDSTONE_EGRESS_ALLOW_FILE="${TEMP_RUNTIME}/egress/allow.json"
+
+cd "${PROJECT_ROOT}"
+echo "== Teams approval cards smoke test =="
+if [[ "${SMOKE_SKIP_BUILD:-}" != "1" ]]; then npm run build:mindstone >/dev/null; fi
+./scripts/init-runtime.sh >"${LOG_DIR}/init.log"
+export DATA="${TEMP_RUNTIME}/mindstone"
+export CONFIG="${DATA}/config.json"
+mkdir -p "${TEMP_RUNTIME}/work"
+
+TC_IDENTITY_KEYS="$(node --input-type=module -e 'import { generateIdentityKeys } from "./scripts/lib/sign-identity.mjs"; console.log(JSON.stringify(generateIdentityKeys()));')"
+export TC_IDENTITY_KEYS
+
+export STUB_OPENAI_RECORD="${LOG_DIR}/model-stub.jsonl"
+: >"${STUB_OPENAI_RECORD}"
+node scripts/stub-openai-tool-turns.mjs >"${UNIT_DIR}/model-stub.json" 2>"${LOG_DIR}/model-stub.log" &
+model_pid=$!
+for _ in $(seq 1 50); do [[ -s "${UNIT_DIR}/model-stub.json" ]] && break; sleep 0.1; done
+MODEL_STUB_PORT="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).port)' "${UNIT_DIR}/model-stub.json")" || fail setup "the model stub did not start"
+export MODEL_STUB_PORT
+node --input-type=module -e '
+import { upsertIsolatedProvider } from "./packages/mindstone-core/dist/index.js";
+const r = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "stub", { name: "Tool turns stub", baseUrl: "http://127.0.0.1:" + process.env.MODEL_STUB_PORT + "/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] }, { replace: true });
+if (!r.wrote) { console.error("could not register the stub provider: " + r.error); process.exit(1); }' || fail setup "the stub provider was not registered"
+
+# $1: the send policy ("" or approval_required); $2: "restricted" leaves the Admin (A) off allowedSenders.
+write_config() {
+  TC_SEND_POLICY="${1:-}" TC_ALLOW="${2:-all}" python3 - <<'PY'
+import json, os
+p = os.environ["CONFIG"]
+root = os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]
+stub = os.environ["TEAMS_STUB_URL"]
+c = json.load(open(p))
+c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1",
+  "pi": {"agentDir": root + "/pi-agent", "noSkills": True, "noContextFiles": True}}
+c["agents"] = {**c.get("agents", {}), "default": {**c.get("agents", {}).get("default", {}), "id": "default", "defaultModel": "stub/m1"}}
+c["onboarding"] = {**c.get("onboarding", {}), "identity": {"mode": "defer"}}
+c["memory"] = {**c.get("memory", {}), "vectorStore": "sqlite-vec", "autoRecall": False}
+c["memory"].pop("embeddingProvider", None)
+c["multiUser"] = {"enabled": True}
+c.setdefault("gateway", {})["auth"] = {"mode": "token", "tokenEnv": "TC_GATEWAY_TOKEN"}
+c["gateway"]["consoleIdentity"] = {"publicKeys": [json.loads(os.environ["TC_IDENTITY_KEYS"])["publicKey"]]}
+c["gateway"]["admin"] = {"tokenEnv": "TC_ADMIN_TOKEN"}
+c["session"] = {"mode": "per_surface"}
+c["sandbox"] = {**c.get("sandbox", {}), "enabled": True}
+c["workspace"] = {"root": root + "/work"}
+A, B, O, L = "0a0a0a0a-0000-4000-8000-00000000000a", "0b0b0b0b-0000-4000-8000-00000000000b", "0c0c0c0c-0000-4000-8000-00000000000c", "0d0d0d0d-0000-4000-8000-00000000000d"
+allowed = [B, O, L] if os.environ["TC_ALLOW"] == "restricted" else [A, B, O, L]
+c["channels"] = {"teams": {
+  "enabled": True, "appIdEnv": "TEAMS_SMOKE_APP_ID", "tokenEnv": "TEAMS_SMOKE_APP_PASSWORD", "tenantIdEnv": "TEAMS_SMOKE_TENANT_ID",
+  "tokenUrl": stub + "/tenant/oauth2/v2.0/token", "openIdMetadataUrl": stub + "/v1/.well-known/openidconfiguration",
+  "allowedServiceUrls": [stub + "/teams/"],
+  "allowedSenders": allowed,
+  "ownerSenders": [A, B, O, L],
+  "ownerChannels": ["19:cards-owner-channel@thread.tacv2"],
+  "queueDrainMs": 250}}
+if os.environ["TC_SEND_POLICY"]:
+    c["channels"]["teams"]["sendPolicy"] = os.environ["TC_SEND_POLICY"]
+json.dump(c, open(p, "w"), indent=2)
+PY
+}
+
+node scripts/stub-teams-server.mjs >"${LOG_DIR}/teams-stub.log" 2>&1 &
+stub_pid=$!
+for _ in $(seq 1 40); do curl -s "${TEAMS_STUB_URL}/_test/sent" >/dev/null 2>&1 && break; sleep 0.25; done
+curl -s "${TEAMS_STUB_URL}/_test/sent" >/dev/null || fail setup "the Teams stub did not start"
+
+start_gateway() {
+  ./scripts/start-gateway.sh >>"${LOG_DIR}/gateway.log" 2>&1 &
+  gateway_pid=$!
+  for _ in $(seq 1 60); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
+  curl -s "${BASE}/health" >/dev/null || fail "$1" "the gateway did not start"
+  # A request signature dated within 2 s of the gateway process's start is refused (#394): wait 3 s past its first answer.
+  local up
+  up="$(date +%s)"
+  while [[ "$(date +%s)" -le "$((up + 3))" ]]; do sleep 0.25; done
+  for _ in $(seq 1 60); do grep -q '"state": "running"' "${DATA}/connectors/teams/status.json" 2>/dev/null && return 0; sleep 0.25; done
+  fail "$1" "the Teams connector did not start: $(cat "${DATA}/connectors/teams/status.json" 2>/dev/null || echo '<no status>')"
+}
+stop_gateway() {
+  kill "${gateway_pid}" >/dev/null 2>&1 || true
+  wait "${gateway_pid}" >/dev/null 2>&1 || true
+  unset gateway_pid
+}
+phase() {
+  node scripts/smoke-teams-approval-cards.mjs "$1" || { tail -30 "${LOG_DIR}/gateway.log" >&2; fail "$1" "see above"; }
+}
+
+write_config
+start_gateway main
+phase main
+stop_gateway
+
+# CP: one runtime, copied; the same approve through the Console's route on one copy and through a card on the other.
+# The copy goes back to the same path, so every absolute path in the config and the stores is the same in both.
+rsync -a "${TEMP_RUNTIME}/" "${UNIT_DIR}/cp-snapshot/"
+start_gateway CP
+phase cp-console
+stop_gateway
+rsync -a --delete "${TEMP_RUNTIME}/" "${UNIT_DIR}/cp-console-runtime/"
+rsync -a --delete "${UNIT_DIR}/cp-snapshot/" "${TEMP_RUNTIME}/"
+start_gateway CP
+phase cp-teams
+stop_gateway
+phase cp-compare
+rm -rf "${UNIT_DIR}/cp-snapshot" "${UNIT_DIR}/cp-console-runtime"
+
+# C3s and C2h: the Admin off allowedSenders, and replies held for approval.
+write_config approval_required restricted
+start_gateway restricted
+phase restricted
+stop_gateway
+
+# C9 and C11: a short card life and a short decide budget (honored only with MINDSTONE_TEAMS_ALLOW_STUB=1).
+write_config
+export MINDSTONE_TEAMS_CARD_TTL_MS=4000 MINDSTONE_TEAMS_CARD_BUDGET_MS=1000
+start_gateway short
+phase short
+stop_gateway
+unset MINDSTONE_TEAMS_CARD_TTL_MS MINDSTONE_TEAMS_CARD_BUDGET_MS
+
+# C12: every card id, against everything the gateway wrote.
+phase leak
+
+echo "Teams approval cards smoke test passed"

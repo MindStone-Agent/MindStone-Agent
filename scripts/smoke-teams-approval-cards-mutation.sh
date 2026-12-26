@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Mutation check for approval cards in Teams (#786): each guard is turned off in a copy of the tree, the copy is built,
+# and scripts/smoke-teams-approval-cards.sh must fail. A guard whose removal leaves the smoke green is reported and
+# fails this check. Every mutant must build and be in what was built (a mutant that doesn't compile, or that tsc
+# strips, is a failure of this check, never a kill). The working tree is never changed: mutants are built in a
+# temporary copy of the whole tree. The copy is made with rsync -a, node_modules and vendor included, so npm's own
+# relative workspace links (node_modules/@mindstone-agent/* -> ../../packages/*) resolve inside the copy; this suite
+# makes no link of its own, and nothing in the copy points back at this tree. Binds the smoke's ports (base+172 and
+# stub base+173), one mutant at a time. Takes a while (each mutant is a full build and up to a full smoke).
+# Not mutants, on purpose:
+# - the smoke-only overrides (MINDSTONE_TEAMS_CARD_TTL_MS, MINDSTONE_TEAMS_CARD_BUDGET_MS) being honored only with
+#   MINDSTONE_TEAMS_ALLOW_STUB=1: the smoke needs the flag to run the stub, so it can't see a mutant that drops it.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-teams-cards-mutation.XXXXXX")"
+trap 'rm -rf "${WORK}"' EXIT
+cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
+echo "== Teams approval cards mutation check =="
+
+if anchors_only; then
+  # Only the sources are edited in this mode: no build, no node_modules.
+  mkdir -p "${WORK}/tree"
+  rsync -a --exclude node_modules --exclude dist "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/"
+else
+  rsync -a --exclude .git ./ "${WORK}/tree/"
+fi
+
+# --force: a file put back by rsync keeps its old time, so an incremental build would keep the last mutant's output.
+build() { (cd "${WORK}/tree" && npm run build:mindstone -- --force >"${WORK}/build.log" 2>&1); }
+run_smoke() {
+  (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-teams-approval-cards.sh >"${WORK}/smoke.log" 2>&1) || return 1
+  # A pass is the smoke's own last line, not only its exit code.
+  grep -q "^Teams approval cards smoke test passed$" "${WORK}/smoke.log"
+}
+
+anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; grep -m3 '^FAIL' "${WORK}/smoke.log"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes"
+
+# name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement
+MUTANTS=""
+IFS= read -r -d '' MUTANTS <<'EOT' || true
+any sender may decide (the holder check removed)|packages/mindstone-gateway/src/index.ts|  if (card.conversationId !== action.chatId {PIPE}{PIPE} !action.senderId {PIPE}{PIPE} card.holder !== action.senderId) {|  if (card.conversationId !== action.chatId {PIPE}{PIPE} !action.senderId) {
+the conversation not checked|packages/mindstone-gateway/src/index.ts|  if (card.conversationId !== action.chatId {PIPE}{PIPE} !action.senderId {PIPE}{PIPE} card.holder !== action.senderId) {|  if (!action.senderId {PIPE}{PIPE} card.holder !== action.senderId) {
+the advanced check skipped|packages/mindstone-gateway/src/index.ts|  if (decision === "approve" && kind === "sandbox_egress" && !readAdminPermissions(paths.dataDir).advancedSettings) {|  if (decision === "approve" && kind === "sandbox_egress" && Number.isNaN(0)) {
+a used card decides again (the pending check removed)|packages/mindstone-gateway/src/index.ts|  if (approval.status !== "pending") {\n    return answered({ outcome: "decided"|  if (Number.isNaN(0)) {\n    return answered({ outcome: "decided"
+an expired card decides (the TTL check removed)|packages/mindstone-gateway/src/index.ts|  if (Date.now() - Date.parse(card.issuedAt) > teamsCardTtlMs()) return answered(|  if (Date.now() - Date.parse(card.issuedAt) > teamsCardTtlMs() * 1000000) return answered(
+the invoke skips the JWT (the card path before verification)|packages/mindstone-gateway/src/connectors/teams.ts|      const verified = await verifyBotFrameworkJwt(|      const early = teamsCardActionOf(activity);\n      if (early && cardActionHandler) {\n        const answer = await cardActionHandler(ctx, early);\n        return early.form === "execute" ? cardInvokeAnswer(answer) : { status: 200 };\n      }\n      const verified = await verifyBotFrameworkJwt(
+an unlinked or demoted holder decides (the role check removed)|packages/mindstone-gateway/src/index.ts|  if (!link {PIPE}{PIPE} link.role !== "admin") return answered(refused(TEAMS_CARD_ADMIN_ONLY_TEXT,|  if (!link) return answered(refused(TEAMS_CARD_ADMIN_ONLY_TEXT,
+the allowed senders not checked|packages/mindstone-gateway/src/index.ts|  if (!access.allowed) {\n    if (running) running.deniedCount += 1;|  if (Number.isNaN(0)) {\n    if (running) running.deniedCount += 1;
+a card under approval_required|packages/mindstone-gateway/src/index.ts|  if (connectorSendPolicy(connectorId, channelConfig) === "approval_required") return {};|  if (Number.isNaN(0)) return {};
+a card for any kind|packages/mindstone-gateway/src/index.ts|TEAMS_CARD_KINDS.has(String(|Boolean(String(
+the edit carries the summary|packages/mindstone-gateway/src/index.ts|      void connector.editCard(ctx, { chatId: action.chatId, activityId }, answer).catch(|      void connector.editCard(ctx, { chatId: action.chatId, activityId }, { ...answer, text: `${answer.text} ${approval.summary}` }).catch(
+the cardId in a log line|packages/mindstone-gateway/src/index.ts|an approval card's button wasn't acted on (${why})|an approval card's button wasn't acted on (${why}, card ${action.cardId})
+via not audited|packages/mindstone-gateway/src/index.ts|  const viaAudit = via ? { via, ...(input.conversation ? { conversation: input.conversation } : {}) } : {};|  const viaAudit = via ? { ...(input.conversation ? { conversation: input.conversation } : {}) } : {};
+the conversation not audited|packages/mindstone-gateway/src/index.ts|  const viaAudit = via ? { via, ...(input.conversation ? { conversation: input.conversation } : {}) } : {};|  const viaAudit = via ? { via } : {};
+decidedVia not recorded|packages/mindstone-core/src/channels/approval.ts|    if (decision.decidedVia) target.decidedVia = decision.decidedVia;|    void decision.decidedVia;
+the budget not applied|packages/mindstone-gateway/src/index.ts|    budgetTimer = setTimeout(() => resolve(undefined), teamsCardDecideBudgetMs());|    budgetTimer = setTimeout(() => resolve(undefined), TEAMS_CARD_DECIDE_BUDGET_MS);
+the other approvals aren't counted|packages/mindstone-gateway/src/index.ts|...(others > 0 ? { hint: teamsCardMoreText(others) } : {})|...(others < 0 ? { hint: teamsCardMoreText(others) } : {})
+the card's own approval counted among the others|packages/mindstone-gateway/src/index.ts|.id !== action.id).length|.id !== "").length
+a redelivered press is acted on again|packages/mindstone-gateway/src/connectors/teams.ts|        if (cardSeenKey && seen.has(cardSeenKey)) return cardAction.form|        if (cardSeenKey && Number.isNaN(0)) return cardAction.form
+a choice that isn't approve or reject is taken|packages/mindstone-gateway/src/connectors/teams.ts|  if (typeof record.c !== "string" {PIPE}{PIPE} !CARD_ID.test(record.c) {PIPE}{PIPE} (record.d !== "approve" && record.d !== "reject")) return undefined;\n  const aad = typeof activity.from?.aadObjectId === "string" && activity.from.aadObjectId.trim() ? activity.from.aadObjectId.trim().toLowerCase() : undefined;\n  const tenantId = teamsActivityTenant(activity);\n  return {\n    cardId: record.c,\n    choice: record.d,|  if (typeof record.c !== "string" {PIPE}{PIPE} !CARD_ID.test(record.c) {PIPE}{PIPE} record.d === undefined) return undefined;\n  const aad = typeof activity.from?.aadObjectId === "string" && activity.from.aadObjectId.trim() ? activity.from.aadObjectId.trim().toLowerCase() : undefined;\n  const tenantId = teamsActivityTenant(activity);\n  return {\n    cardId: record.c,\n    choice: record.d === "approve" ? "approve" : "reject",
+data that isn't a card id is taken|packages/mindstone-gateway/src/connectors/teams.ts|  if (typeof record.c !== "string" {PIPE}{PIPE} !CARD_ID.test(record.c) {PIPE}{PIPE}|  if (typeof record.c !== "string" {PIPE}{PIPE}
+a card for a linked User|packages/mindstone-gateway/src/index.ts|  if (link.role !== "admin") return {};|  void link.role;
+no link line for an owner with no link|packages/mindstone-gateway/src/index.ts|  if (!link) return { hint: TEAMS_CARD_LINK_HINT_TEXT };|  if (!link) return {};
+an Action.Submit press gets no reply line|packages/mindstone-gateway/src/index.ts|    if (action.form === "submit" && running) await sendConnectorNotice(|    if (Number.isNaN(0) && running) await sendConnectorNotice(
+the card's activity isn't edited|packages/mindstone-gateway/src/index.ts|    if ((answer.outcome === "approved" {PIPE}{PIPE} answer.outcome === "rejected") && activityId && connector?.editCard) {|    if (Number.isNaN(0) && activityId && connector?.editCard) {
+the activity holding the card isn't noted|packages/mindstone-gateway/src/connectors/teams.ts|        noteTeamsCardActivity(connectorDataDir("teams"), message.card.cardId, sentId);|        noteTeamsCardActivity(connectorDataDir("teams"), message.card.cardId, "");
+the model's reason on the card|packages/mindstone-gateway/src/index.ts|    if (action.egress) facts.push({ title: "Domain", value: action.egress.domain });|    if (action.egress) facts.push({ title: "Domain", value: action.egress.domain }, { title: "Why", value: action.egress.reason });
+the transcript event says the Console|packages/mindstone-gateway/src/index.ts|(from ${via === "teams" ? "Teams" : "the Console"})|(from ${via === "teams" ? "the Console" : "the Console"})
+the card path skips the tenant and serviceUrl checks|packages/mindstone-gateway/src/connectors/teams.ts|      if (activity.channelId !== TEAMS_CHANNEL_ID) return refuse(403, "activity channel is not msteams");|      const early = teamsCardActionOf(activity);\n      if (early && cardActionHandler) {\n        const answer = await cardActionHandler(ctx, early);\n        return early.form === "execute" ? cardInvokeAnswer(answer) : { status: 200 };\n      }\n      if (activity.channelId !== TEAMS_CHANNEL_ID) return refuse(403, "activity channel is not msteams");
+the card's refusal audited without via|packages/mindstone-gateway/src/index.ts|approvalId: approval.id, decision, via: "teams", conversation: action.chatId });|approvalId: approval.id, decision, conversation: action.chatId });
+the detail route drops decidedVia|packages/mindstone-gateway/src/index.ts|    ...(action.decidedVia ? { decidedVia: action.decidedVia } : {}),|    ...({}),
+EOT
+
+killed=0
+survived=()
+broken=()
+kills=()
+while IFS='|' read -r name file find replace; do
+  [[ -n "${name}" ]] || continue
+  # TEAMS_CARDS_MUTANTS (a regex on the name) runs some mutants only, to look at one; never in anchors-only mode.
+  if ! anchors_only && [[ -n "${TEAMS_CARDS_MUTANTS:-}" ]] && ! [[ "${name}" =~ ${TEAMS_CARDS_MUTANTS} ]]; then continue; fi
+  rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+  if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
+import sys
+path, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|"), sys.argv[3].replace("\\n", "\n").replace("{PIPE}", "|")
+text = open(path).read()
+if text.count(find) != 1:
+    sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
+open(path, "w").write(text.replace(find, replace))
+PY
+  then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
+  if anchors_only; then anchors_ok; continue; fi
+  if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; continue; fi
+  # The mutant is in what was built: the replacement is in the built file and the original is not.
+  if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
+import sys, re
+src, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|"), sys.argv[3].replace("\\n", "\n").replace("{PIPE}", "|")
+built = src.replace("/src/", "/dist/").replace(".ts", ".js")
+norm = lambda value: re.sub(r"\s+", " ", value).strip()
+text = norm(open(built).read())
+if norm(replace) not in text:
+    sys.exit(f"the mutant is not in {built}: {replace}")
+if text.count(norm(find)) > norm(replace).count(norm(find)):
+    sys.exit(f"the original is still in {built}: {find}")
+PY
+  then broken+=("${name} (not in the build)"); continue; fi
+  if run_smoke; then
+    survived+=("${name}")
+    echo "SURVIVED: ${name}"
+  else
+    killed=$((killed + 1))
+    [[ -z "${TEAMS_CARDS_MUTATION_KEEP_LOGS:-}" ]] || cp "${WORK}/smoke.log" "${TEAMS_CARDS_MUTATION_KEEP_LOGS}/$(echo "${name}" | tr -c 'A-Za-z0-9' '-').log"
+    # Which row failed, and its line.
+    # A smoke that died without naming a row is named by its phase line (FAIL <phase>: see above), or "no FAIL line".
+    rows="$({ grep -oE '^FAIL (C[0-9]+[a-z]*|CP|setup)' "${WORK}/smoke.log" || grep -oE '^FAIL [a-z-]+' "${WORK}/smoke.log" || echo "FAIL no-FAIL-line"; } | sort -u | cut -c6- | tr '\n' ' ')"
+    echo "killed: ${name} [${rows% }] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-200))"
+    kills+=("${name} => ${rows% }")
+  fi
+done <<<"${MUTANTS}"
+if anchors_only; then anchors_finish teams-approval-cards "exactly once"; fi
+
+if [[ ${#kills[@]} -gt 0 ]]; then printf 'KILL: %s\n' "${kills[@]}"; fi
+if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
+if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 ]]; then
+  echo "Teams approval cards mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#broken[@]} broken."
+  exit 1
+fi
+echo "Teams approval cards mutation check passed: all ${killed} mutants killed."

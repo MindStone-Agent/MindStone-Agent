@@ -27,6 +27,9 @@
 //   P-NAME / C-NAME (#543): the child answers with text and a name change block (a delegated reply proposes nothing)
 //   Network proposals (#220): Q-NETWORK asks for PyPI.org with a mindstone-network-proposal block;
 //   Q-NETWORK-WILD asks for a wildcard (never proposed); Q-NETWORK-NPM asks for registry.npmjs.org
+//   Approval cards (#786): "Q-NET-DOMAIN <domain>" asks for that domain (the reason "install the report's packages");
+//   "Q-MEMORY-ONLY <name>" proposes only a memory file <name>.md; "Q-THREE-APPROVALS <name>" raises three approvals in
+//   one reply: one network block (<name>.example.org) and two calendar blocks (core reads one network block per reply)
 //   Memory tools (#120): "M-CALL <tool> <json arguments>" calls that tool with those arguments, then answers
 //   "M-CALL-DONE" (a turn without the tool gets Pi's tool error back, and answers the same)
 //   Tool-use eval (#342): "M-MULTI <json list of {name, arguments}>" calls all of those tools in one
@@ -139,6 +142,15 @@ function plan(messages) {
     if (toolResults === 0) return { content: "INTERMEDIATE-ONE", toolCalls: [call(1)] };
     if (toolResults === 1) return { content: "INTERMEDIATE-TWO", toolCalls: [call(2)] };
     return { content: "FINAL-ANSWER-OK" };
+  }
+  const netDomain = /Q-NET-DOMAIN ([a-z0-9.-]+)/.exec(userText);
+  if (netDomain) return { content: `NETWORK-ASKED ${netDomain[1]} is needed to install the packages.\n\`\`\`mindstone-network-proposal\n${JSON.stringify({ domain: netDomain[1], reason: "install the report's packages" })}\n\`\`\`` };
+  const memoryOnly = /Q-MEMORY-ONLY ([a-z0-9-]+)/.exec(userText);
+  if (memoryOnly) return { content: `MEMORY-ASKED ${memoryOnly[1]}\n\`\`\`mindstone-memory-proposal\n${JSON.stringify({ path: `${memoryOnly[1]}.md`, content: "a note to keep" })}\n\`\`\`` };
+  const three = /Q-THREE-APPROVALS ([a-z0-9-]+)/.exec(userText);
+  if (three) {
+    const calendar = (title) => `\`\`\`mindstone-calendar-proposal\n${JSON.stringify({ operation: "create", resource: "event", data: { title } })}\n\`\`\``;
+    return { content: `THREE-ASKED ${three[1]}\n\`\`\`mindstone-network-proposal\n${JSON.stringify({ domain: `${three[1]}.example.org`, reason: "install the report's packages" })}\n\`\`\`\n${calendar(`${three[1]} standup`)}\n${calendar(`${three[1]} review`)}` };
   }
   if (userText.includes("Q-NETWORK-NPM")) return { content: "NETWORK-NPM-ASKED\n```mindstone-network-proposal\n{\"domain\":\"registry.npmjs.org\",\"reason\":\"npm packages\"}\n```" };
   if (userText.includes("Q-NETWORK-WILD")) return { content: "NETWORK-WILD-ASKED\n```mindstone-network-proposal\n{\"domain\":\"*.pythonhosted.org\",\"reason\":\"package files\"}\n```" };
