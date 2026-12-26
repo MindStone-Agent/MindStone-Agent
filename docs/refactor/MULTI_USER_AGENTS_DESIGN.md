@@ -364,9 +364,9 @@ message), which no taken-back message closes. Only that route writes `owner_edit
 `owner_edit` only with none. With data classification on, the text of each item an edit doesn't keep as it is is
 labeled; above what memory keeps it is refused, and otherwise it raises the conversation's level.
 The routes reach the note under the key the conversation's turns run under (`conversationTurnKey`). There is no admin clear or edit, and the default agent's
-route is unchanged. Two residuals: the last write wins until #796 adds a precondition on the note's `updatedAt`, and
-the refusal of the note's own markers is of their exact text in the owner's text only, with escaping on render for
-every writer left to #797. The design is in [MEMORY_STRATEGY.md](MEMORY_STRATEGY.md) ("The owner's edits").
+route is unchanged. One residual: the last write wins until #796 adds a precondition on the note's `updatedAt`. The
+owner's text holding the note's exact markers is refused, and the render shows every item's `<` as `‹` (#797), so no
+writer's item can close the note's block. The design is in [MEMORY_STRATEGY.md](MEMORY_STRATEGY.md) ("The owner's edits").
 
 ### 4.2 Target entities
 
