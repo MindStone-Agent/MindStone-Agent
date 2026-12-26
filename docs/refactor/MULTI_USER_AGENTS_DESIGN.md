@@ -534,28 +534,37 @@ rename of a store folder made on the host after it, between the turn's start and
 read as it then is.
 
 **The knowledge base re-embed covers each User agent's own Documents (#767).** After an embedder change, the gateway
-embeds a User agent's Documents knowledge base again from its index, as it does the install's. An owner's chat scans
-the install's and the personas' knowledge bases (while the install's Auto Recall is on), then every listed User
-agent's own Documents, store by store; a User agent's own chat scans its own store only. The User stores are scanned
-whatever the install's Auto Recall says (a User agent's recall follows its own Ranked Recall), and an agent with
-Ranked Recall off is still embedded again. The list comes from the agent index through `tryPathsForAgent`, and each
-folder from `knowledgebasesForTurn` as that agent's own turn reads it, with no grants. Each store is its own
-background job in that store (`inLiveStore`), with its own in-flight key (`userAgentKbJobKey`), stops when its agent
-is removed. Before its folder is read or written it is checked that the agent's folder is still `<data>/agents/<id>`
-itself once links are resolved (not a link to another agent's folder or anywhere else), that the knowledge bases
-folder resolves inside it, and that the KB folder is a real folder there, not a link. A store that can't be read is
-skipped, and the scan goes on to the next store; the gateway log gets one line with how many were skipped, no path
+embeds a User agent's Documents knowledge base again from its index, as it does the install's. Each scope is its own
+background job: the install's (its own and the personas' knowledge bases, while the install's Auto Recall is on) is
+one, and each User agent's own Documents is its own, keyed by that store's in-flight key (`userAgentKbJobKey`). An
+owner's chat starts the install's job and every listed User agent's job, each unless that scope's job is already
+queued or running; it never skips a store because another store's job runs. A User agent's own chat starts its own
+store's job only. The User stores are embedded again whatever the install's Auto Recall says (a User agent's recall
+follows its own Ranked Recall), and an agent with Ranked Recall off is still embedded again. At most two jobs run at
+once (an internal limit, not a setting); the others wait in a first-in, first-out queue and are never dropped. A
+job's checks run when it starts, not when it was queued: the config, its scope's pause, and for a User store its
+listing and its folder checks. The queue is kept in memory: a gateway restart loses the jobs in it, and the next chat
+scans again. Each job embeds at most one knowledge base again, and each scope has its own pause after a job that finds
+nothing to do: 30 minutes, or until the embedder changes; the install's also ends when its Auto Recall is turned on,
+and an Admin's retry (the install's or the one for User agents) ends every scope's. The list comes from the agent index through `tryPathsForAgent`, and each
+folder from `knowledgebasesForTurn` as that agent's own turn reads it, with no grants. A store's job is background
+work in that store (`inLiveStore`) and stops when its agent is removed. Before its folder is read or written it is
+checked that the agent's folder is still `<data>/agents/<id>` itself once links are resolved (not a link to another
+agent's folder or anywhere else), that the knowledge bases folder resolves inside it, and that the KB folder is a real
+folder there, not a link. A store that can't be read is skipped; the gateway log gets one line with a count, no path
 and no id. Only the entries that agent's own turn may read are sent to the embedder: this matches #530's own-sources
 rule (no folder or URL source, no source file that is a link or resolves outside its `sources` folder, no part of a
-removed document). One knowledge base is embedded again per scan, as before. The doctor
-(`knowledgebases.userAgents.vectors`) counts them, and the Admin's retry for User agents
+removed document). The doctor (`knowledgebases.userAgents.vectors`) counts them, a store whose `sources` folder can't
+be listed as one that can't be read, and the Admin's retry for User agents
 (`POST /admin/user-agents/knowledgebases/reembed`) clears given-up ones; both give counts only, as do the gateway log and
 the admin audit for them, never an agent's id or name (4.4). Residuals: a link or folder swap made on the host after
-that check and before the vectors file is moved into place is not seen; write access to the host data folder is the
-trust boundary, as above. A removal marked after a store's last entry was sent to the embedder still lets that one
-vectors file be written; the removal waits for the job, then deletes the folder. A User agent's turn can tell whether
-some re-embed job is running: a User turn that ends while one runs starts none, so its own store's re-embed comes
-later. It does not tell which store the job is for. The smoke `smoke:user-agent-kb-reembed` covers this, and
+that check and before the job's last read or write in that store (the vectors file moved into place, or its re-embed
+state written or cleared) is not seen; write access to the host data folder is the trust boundary, as above. A removal
+marked after a store's last entry was sent to the embedder still lets that one vectors file be written; the removal
+waits for the job, then deletes the folder. No job holds another scope's back, so neither an owner's chat nor a User
+agent's own chat is skipped because of another store's job. The two-job limit is shared, though: while two jobs run, a
+User agent's own job waits in the queue, so how soon its store is embedded again can show that other jobs were running
+or queued ahead of it, never which stores or whose. The smoke `smoke:user-agent-kb-reembed` covers this, and
 `smoke:user-agent-kb-reembed-mutation` shows each of its checks can fail.
 
 ### 4.4 What an Admin can and cannot see

@@ -20,9 +20,9 @@ set -euo pipefail
 #   U3 a User store's re-embed is never held back by the install's Documents being indexed (its own in-flight key):
 #      Atlas's chat embeds its store again while the install's Documents index runs; Atlas then recalls by meaning
 #   U4 a removal marked while a User store is embedded again stops the run: nothing more is written into that store
-#   U5 an owner's chat with the install's Auto Recall off still embeds User stores again (the gate split), store by
-#      store, Beacon (Ranked Recall off) included and Ember after Cinder's store that can't be read, while the install's
-#      own KBs wait for its Auto Recall; Cinder's store, a link in it, is never embedded again
+#   U5 an owner's chat with the install's Auto Recall off still embeds User stores again (the gate split), each in its
+#      own job, Beacon (Ranked Recall off) included and Ember as well as Cinder's store that can't be read, while the
+#      install's own KBs wait for its Auto Recall; Cinder's store, a link in it, is never embedded again
 #   U6 only the entries a User turn may read are sent to the embedder: never a folder source's, a URL source's, a
 #      linked source file's or a removed document's (#530's own rule); Ember then recalls its own document by meaning
 #   U7 with the install's Auto Recall on again the install's KBs are embedded again as before and recalled by meaning;
@@ -30,9 +30,18 @@ set -euo pipefail
 #   U8 unit (no gateway): the re-embed refuses a target userAgentKnowledgebaseTargets didn't make, a folder other than
 #      its target's, and a store whose knowledge bases folder was swapped for a link after it was resolved; the in-flight
 #      key is per store
-#   U9 after a change to m3, the embedder refuses Atlas's text for one owner's chat (a counted failure, for U11); then
-#      given-up User stores: the doctor counts them, the Admin's retry for User agents (counts only) clears them, a
-#      User's and an unsigned caller are refused
+#   U16 to U18 (run after U8) after a change to m5, with Flint listed again: one owner's chat queues a job for the
+#      install and for each listed User store (five of them to embed again), and at most two run at once: U16 all of
+#      them finish, U17 at most
+#      two are in flight at any moment (from the stub's request times), U18 a second owner's chat while they are queued
+#      adds no second job for a scope already queued or running
+#   U19, U20 after a change to m6, while Delta's own job is running (the stub slow for its text), an owner's chat that
+#      ends still embeds the install's knowledge bases (U19) and the other User stores (U20) again without waiting for it
+#   U21 after a change to m7, while Atlas's own job is running, Delta's own chat embeds Delta's store again without
+#      waiting for it
+#   U9 after a change to m3, the embedder refuses Atlas's and Beacon's text for one owner's chat (a counted failure
+#      each, for U11); then given-up User stores: the doctor counts them, the Admin's retry for User agents (counts
+#      only) clears them, a User's and an unsigned caller are refused
 #   U10 Users' agents off: an owner's chat embeds no User store; turned on again, the next owner's chat embeds one
 #      without waiting out the pause
 #   U13 (run after U10) after a change to m4, with Users' agents off and the install's Auto Recall off, an owner's
@@ -43,7 +52,9 @@ set -euo pipefail
 #      names an agent's id or a path (the log gives only a count)
 #   U15 unit (no gateway): Beacon's own folder swapped for a link to Delta's after the stores were listed: Beacon's
 #      re-embed and reset change none of Delta's files and send nothing to the embedder
-#   U11 (run after U15) counts only: no User agent's id in the doctor, the retry's answers, the gateway log's knowledge
+#   U22 (run after U15) after a change to m8, the doctor counts a store whose Documents sources folder can't be
+#      listed as one that can't be read
+#   U11 (run after U22) counts only: no User agent's id in the doctor, the retry's answers, the gateway log's knowledge
 #      base lines or the admin audit's knowledge base lines, a failed re-embed's lines included
 #   U12 the doctor reads at most 200 User stores a run and says how many more it didn't check
 # SMOKE_KEEP_GOING=1 records each failure and goes on (to show which rows fail on a tree without this change); the
@@ -94,8 +105,9 @@ CONFIG="${DATA}/config.json"
 export DATA CONFIG UNIT_DIR PROJECT_ROOT BASE
 
 # The stub embedder: one dimension a topic, so meaning matches with no shared words. Every text it is sent is kept,
-# with the model it was asked for. `refuse` (a text) answers 400 for a request holding it; `slow` ({ text, ms }) waits
-# that long before answering a request holding it.
+# with the model it was asked for and the times it came in (`t`) and was answered (`end`). `refuse` (a text) answers 400
+# for a request holding it (a list: any of them); `slow` ({ text, ms }) waits that long before answering a request holding it; `delay` (ms)
+# waits that long before answering any request.
 cat >"${UNIT_DIR}/embedder.mjs" <<'JS'
 import { createServer } from "node:http";
 const TOPICS = [
@@ -107,7 +119,7 @@ const TOPICS = [
   /\b(lantern|candle|wick|glow)\b/i,
   /mindstone embedding health check/i,
 ];
-const state = { refuse: undefined, slow: undefined, requests: [] };
+const state = { refuse: undefined, slow: undefined, delay: 0, requests: [] };
 const vectorFor = (text) => {
   const vector = TOPICS.map((pattern) => (pattern.test(text) ? 1 : 0));
   vector.push(vector.every((value) => value === 0) ? 1 : 0);
@@ -125,10 +137,13 @@ createServer((req, res) => {
     if (req.method !== "POST" || req.url !== "/v1/embeddings") return json(404, {});
     const body = JSON.parse(raw);
     const input = Array.isArray(body.input) ? body.input : [body.input];
-    state.requests.push({ model: body.model, input, t: Date.now() });
-    if (state.refuse && input.some((text) => text.includes(state.refuse))) return json(400, { error: { message: "refused" } });
-    const answer = () => json(200, { object: "list", model: body.model, data: input.map((text, index) => ({ object: "embedding", index, embedding: vectorFor(text) })) });
-    if (state.slow && input.some((text) => text.includes(state.slow.text))) setTimeout(answer, state.slow.ms);
+    const request = { model: body.model, input, t: Date.now() };
+    state.requests.push(request);
+    const send = (status, payload) => { request.end = Date.now(); json(status, payload); };
+    if ([].concat(state.refuse ?? []).some((refused) => input.some((text) => text.includes(refused)))) return send(400, { error: { message: "refused" } });
+    const answer = () => send(200, { object: "list", model: body.model, data: input.map((text, index) => ({ object: "embedding", index, embedding: vectorFor(text) })) });
+    const wait = Math.max(state.delay ?? 0, state.slow && input.some((text) => text.includes(state.slow.text)) ? state.slow.ms : 0);
+    if (wait > 0) setTimeout(answer, wait);
     else answer();
   });
 }).listen(Number(process.env.EMBED_PORT), "127.0.0.1", () => console.log("stub embedder up"));

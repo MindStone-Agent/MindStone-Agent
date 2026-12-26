@@ -220,7 +220,7 @@ const atM2 = snapshot();
   console.log("U4 ok");
 }
 
-// U5: an owner's chat with the install's Auto Recall off still embeds User stores again, store by store.
+// U5: an owner's chat with the install's Auto Recall off still embeds User stores again, each in its own job.
 {
   config((c) => { c.memory.autoRecall = false; });
   const garageBefore = JSON.stringify(tree(join(installDir, "garage")));
@@ -298,13 +298,125 @@ if (typeof core.userAgentKnowledgebaseTargets !== "function" || typeof core.user
   console.log("U8 ok");
 }
 
+// U16 to U18: one job per scope, at most two at once, the others queued first in first out, and a scope queued or
+// running is never queued again.
+const stubState = async () => (await fetch(`${STUB}/_test/state`)).json();
+/** Waits until the stub has had no new request and none open for `ms`, at most `within`. */
+const stubQuiet = async (ms, within) => {
+  const until = Date.now() + within;
+  let last = -1;
+  let since = Date.now();
+  while (Date.now() < until) {
+    const { requests } = await stubState();
+    if (requests.length !== last || requests.some((request) => request.end === undefined)) {
+      last = requests.length;
+      since = Date.now();
+    } else if (Date.now() - since >= ms) return true;
+    await sleep(250);
+  }
+  return false;
+};
+const installAt = (model) => [modelOf(installDir), modelOf(installDir, "garage")].filter((value) => value === model).length;
+{
+  // Flint listed again: its folder is as U4 left it, embedded with m1.
+  const index = JSON.parse(readFileSync(join(D, "agents", "index.json"), "utf8"));
+  index.agents = index.agents.map((agent) => {
+    if (agent.id !== "ua-a5") return agent;
+    const { removed: _removed, ...listed } = agent;
+    return listed;
+  });
+  writeFileSync(join(D, "agents", "index.json"), JSON.stringify(index));
+  config((c) => { c.memory.embeddingProvider = "ollama:m5"; });
+  await stub("/_test/clear");
+  // Every request answered after 400 ms, the install's after 2.5 s, so its job still runs at the second chat.
+  await stub("/_test/set", { delay: 400, slow: { text: "MARK-INSTALL", ms: 2500 } });
+  const users = ["ua-a1", "ua-a2", "ua-a4", "ua-b1", "ua-a5"];
+  const done = () => users.every((id) => modelOf(storeDir(id)) === "m5") && installAt("m5") >= 1;
+  await ownerTurn("U16", "anything new?");
+  await sleep(300);
+  await ownerTurn("U18", "anything new?");
+  await waitFor(done, 60_000);
+  if (!(await stubQuiet(4000, 30_000))) F("U16", "control: the stub embedder never went quiet after the jobs");
+  const { requests } = await stubState();
+  await stub("/_test/set", { delay: 0, slow: null });
+  const left = users.filter((id) => modelOf(storeDir(id)) !== "m5").map((id) => STORES[id].name);
+  if (installAt("m5") < 1) left.unshift("the install");
+  if (left.length) F("U16", `a queued job never ran: ${left.join(", ")} not embedded again with m5`);
+  // Each scope's job, from its first request to its last answer, by the text it sent.
+  // The install's two KBs apart: a second install job (U18's failure) would be a job of its own.
+  const marks = { "the install's documents": /MARK-INSTALL-(DOCS|SLOW)/, "the install's garage": /MARK-INSTALL-GARAGE/, ...Object.fromEntries(users.map((id) => [STORES[id].name, new RegExp(STORES[id].mark)])) };
+  const spans = [];
+  for (const [scope, mark] of Object.entries(marks)) {
+    const own = requests.filter((request) => request.input.some((text) => mark.test(text)));
+    if (own.length) spans.push({ scope, from: Math.min(...own.map((request) => request.t)), to: Math.max(...own.map((request) => request.end)) });
+  }
+  let most = 0;
+  for (const span of spans) most = Math.max(most, spans.filter((other) => other.from <= span.from && span.from < other.to).length);
+  if (spans.length < 6) F("U17", `control: not every scope's job reached the embedder: ${spans.map((span) => span.scope).join(", ")}`);
+  if (most > 2) F("U17", `more than two re-embed jobs were in flight at once: ${most}`);
+  if (most < 2) F("U17", "control: the jobs never ran two at once");
+  // A second job for a scope (queued again while its first was queued or running) sends an entry its first job sent
+  // again, if both run at once, or embeds the install's second KB, if it runs after.
+  const sentOf = new Map();
+  for (const request of requests) for (const text of request.input) if (/MARK-/.test(text)) sentOf.set(text, (sentOf.get(text) ?? 0) + 1);
+  const twice = [...sentOf.values()].filter((sent) => sent > 1).length;
+  if (installAt("m5") !== 1 || twice > 0) F("U18", `a second owner's chat queued a second job for a scope already queued or running: ${twice} entries sent twice, ${installAt("m5")} of the install's knowledge bases embedded again`);
+  await ownerTurn("U18", "anything new?");
+  await waitFor(() => installAt("m5") === 2, 8_000);
+  if (installAt("m5") !== 2) F("U18", "control: the install's second knowledge base was not embedded again by the next owner's chat");
+  console.log("U16 ok");
+  console.log("U17 ok");
+  console.log("U18 ok");
+}
+
+// U19, U20: while a User agent's own job runs, an owner's chat that ends starts the install's job and the other
+// stores' jobs, without waiting for it.
+{
+  config((c) => { c.memory.embeddingProvider = "ollama:m6"; });
+  await stub("/_test/clear");
+  await stub("/_test/set", { slow: { text: "MARK-B1", ms: 10_000 } });
+  await userTurn("U19", "ua-b1", "anything new?");
+  if (!(await waitFor(async () => (await sentTexts()).some((text) => text.includes("MARK-B1")), 10_000))) F("U19", "control: Delta's own job never reached the embedder");
+  const heldFrom = Date.now();
+  await ownerTurn("U19", "anything new?");
+  const others = ["ua-a1", "ua-a2", "ua-a4", "ua-a5"];
+  await waitFor(() => installAt("m6") >= 1 && others.every((id) => modelOf(storeDir(id)) === "m6"), 7_000);
+  if (modelOf(storeDir("ua-b1")) === "m6" || Date.now() - heldFrom > 9_500) F("U19", "control: Delta's own job had finished before the check");
+  if (installAt("m6") < 1) F("U19", "an owner's chat that ended while a User agent's own job ran did not embed the install's knowledge bases again until that job finished");
+  const waiting = others.filter((id) => modelOf(storeDir(id)) !== "m6").map((id) => STORES[id].name);
+  if (waiting.length) F("U20", `an owner's chat that ended while a User agent's own job ran did not embed the other User stores again until that job finished: ${waiting.join(", ")}`);
+  await waitFor(() => modelOf(storeDir("ua-b1")) === "m6", 15_000);
+  await stub("/_test/set", { slow: null });
+  if (modelOf(storeDir("ua-b1")) !== "m6") F("U20", "control: Delta's own job did not finish");
+  console.log("U19 ok");
+  console.log("U20 ok");
+}
+
+// U21: while another store's job runs, a User agent's own chat embeds its own store again without waiting for it.
+{
+  config((c) => { c.memory.embeddingProvider = "ollama:m7"; });
+  await stub("/_test/clear");
+  await stub("/_test/set", { slow: { text: "MARK-A1", ms: 10_000 } });
+  await userTurn("U21", "ua-a1", "anything new?");
+  if (!(await waitFor(async () => (await sentTexts()).some((text) => text.includes("MARK-A1")), 10_000))) F("U21", "control: Atlas's own job never reached the embedder");
+  const heldFrom = Date.now();
+  await userTurn("U21", "ua-b1", "anything new?");
+  await waitFor(() => modelOf(storeDir("ua-b1")) === "m7", 7_000);
+  if (modelOf(storeDir("ua-a1")) === "m7" || Date.now() - heldFrom > 9_500) F("U21", "control: Atlas's own job had finished before the check");
+  if (modelOf(storeDir("ua-b1")) !== "m7") F("U21", "a User agent's own chat that ended while another store's job ran did not embed its own store again until that job finished");
+  await waitFor(() => modelOf(storeDir("ua-a1")) === "m7", 15_000);
+  await stub("/_test/set", { slow: null });
+  console.log("U21 ok");
+}
+
 // U9: given up for m3; the doctor counts them, the Admin's retry clears them.
 {
   config((c) => { c.memory.embeddingProvider = "ollama:m3"; });
-  // A real failure first, for U11: the stub refuses Atlas's text for one owner chat (Atlas is the first store listed),
-  // with the install's Auto Recall off for that chat so the install's KBs are still stale for U10.
+  // A real failure first, for U11: the stub refuses Atlas's and Beacon's text for one owner chat (each store's job
+  // runs on that chat, so both stay waiting for the given-up states below), with the install's Auto Recall off for that
+  // chat so the install's KBs are still stale for U10.
   config((c) => { c.memory.autoRecall = false; });
-  await stub("/_test/set", { refuse: "MARK-A1" });
+  await stub("/_test/set", { refuse: ["MARK-A1", "MARK-A2"] });
   await ownerTurn("U9", "anything new?");
   const failedOnce = await waitFor(() => {
     try { return JSON.parse(readFileSync(join(storeDir("ua-a1"), "documents", "reembed.json"), "utf8")).failures === 1; } catch { return false; }
@@ -443,6 +555,25 @@ if (typeof core.userAgentKnowledgebaseTargets !== "function" || typeof core.user
   if (result?.reembedded || reset !== "none") F("U15", `a link swapped in for a User agent's folder was not refused: ${JSON.stringify({ result, reset })}`);
   rmSync(deltaState);
   console.log("U15 ok");
+}
+
+// U22: a store whose Documents sources folder can't be listed is counted as one that can't be read.
+{
+  // A model no store's vectors were made with: Ember's store is waiting to be embedded again.
+  config((c) => { c.memory.embeddingProvider = "ollama:m8"; });
+  const sources = join(storeDir("ua-a4"), "documents", "sources");
+  const mode = lstatSync(sources).mode & 0o777;
+  const before = (await doctorCheck("U22")).check;
+  let after;
+  chmodSync(sources, 0o000);
+  try {
+    after = (await doctorCheck("U22")).check;
+  } finally {
+    chmodSync(sources, mode);
+  }
+  if (count(before.title, "waiting to be embedded again") < 1) F("U22", `control: Ember's store is not waiting to be embedded again with m8: ${before.title}`);
+  if (count(after.title, "can't be read") !== count(before.title, "can't be read") + 1) F("U22", `the doctor does not count a store whose sources folder can't be listed as one that can't be read: ${before.title} / ${after.title}`);
+  console.log("U22 ok");
 }
 
 // U11: counts only, everywhere the Admin reads.

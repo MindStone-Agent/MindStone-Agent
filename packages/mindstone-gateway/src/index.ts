@@ -2571,34 +2571,50 @@ function decodedKnowledgebaseFolderName(segment: string): string | undefined {
 /**
  * After an owner's turn, a KB whose vectors another embedding model made is
  * embedded again in the background from its index (#151), as memory's chunks
- * are by the backfill (#140). One KB at a time, off the turn (nothing here can
+ * are by the backfill (#140). One KB a job, off the turn (nothing here can
  * fail or slow the reply); a private KB being ingested is left for later. A KB
  * over KB_REEMBED_LIMITS.maxEntries keeps word match until `kb ingest`. Once a
- * scan finds nothing stale or waiting for this model, scans pause for
+ * job finds nothing stale or waiting for this model, that scope's jobs pause for
  * KB_REEMBED_LIMITS.retryAfterMs or until the model changes: a KB made stale
  * later (a CLI ingest with another embedder, a restored file) is still found.
  *
- * User agents' own Documents (#767): an owner's turn scans the install's and the personas' KBs (with the install's
- * Auto Recall on), then every listed User agent's own Documents, store by store, whatever the install's Auto Recall
- * says (a User agent's recall is its own Ranked Recall). A User agent's own turn scans its own store only. Each store is
- * scanned with its own target (userAgentKnowledgebaseTargets), as background work in that store (inLiveStore), with its
- * own in-flight key (userAgentKbJobKey), and stops when its agent is removed. The pause after a clean scan is per scope
- * (the owner's, or one store's), and the owner's also ends when the listed User agents change. Log and audit lines name
- * a User agent's knowledge base by its kind only, never the agent: the Admin reads them.
+ * One job per scope (#767): the install's (its own and the personas' KBs, with the install's Auto Recall on) is one,
+ * and each User agent's own Documents is its own, keyed by its in-flight key (userAgentKbJobKey). An owner's turn
+ * starts the install's job and every listed User agent's job, each unless that scope's job is already queued or
+ * running; a User agent's own turn starts its own store's job only. A User store's job runs whatever the install's
+ * Auto Recall says (a User agent's recall is its own Ranked Recall), with its own target
+ * (userAgentKnowledgebaseTargets), as background work in that store (inLiveStore), and stops when its agent is removed.
+ * At most KB_REEMBED_MAX_JOBS jobs run at once; the others wait in a first-in, first-out queue, never dropped. A job's
+ * checks (the config, the pause, its store's listing and folder checks) run when it starts, not when it was queued.
+ * The queue is in memory: a restart loses it, and the next chat scans again. Each scope has its own pause after a
+ * clean job; the install's also ends when its Auto Recall is turned on. Log and audit lines name a User agent's
+ * knowledge base by its kind only, never the agent: the Admin reads them.
  */
-let kbReembedRunning = false;
-let kbReembedClean: { spec: string; stores: string; at: number } | undefined;
-/** A User agent's own scan's pause after a clean scan, by its store key (#767). */
-const userStoreReembedClean = new Map<string, { spec: string; at: number }>();
+const KB_REEMBED_MAX_JOBS = 2;
+/** The install's scope: its own and the personas' knowledge bases. No User store's key is this (they start "ua-"). */
+const KB_REEMBED_INSTALL_SCOPE = ":install";
+type KbReembedJob = { scope: string; agentId?: string };
+/** The scopes whose job is queued or running: one job per scope at a time (#767). */
+const kbReembedScheduled = new Set<string>();
+const kbReembedQueue: KbReembedJob[] = [];
+let kbReembedJobsRunning = 0;
+/** The config of the latest turn that queued a job: a queued job reads it when it starts. */
+let kbReembedConfig: MindStoneConfig | undefined;
+/** Each scope's pause after a clean job, by its scope. */
+const kbReembedClean = new Map<string, { spec: string; fingerprint: string; at: number }>();
 class KbReembedStoreGone extends Error {}
-/** Admin resets so far (#166): a scan that began before one doesn't set the pause again. */
+/** Admin resets so far (#166): a job that began before one doesn't set the pause again. */
 let kbReembedResets = 0;
 
 /** After an admin reset (#158 review, #166): the next owner chat scans again, whatever a running scan finds. */
 function noteKbReembedReset(): void {
-  kbReembedClean = undefined;
-  userStoreReembedClean.clear();
+  kbReembedClean.clear();
   kbReembedResets += 1;
+}
+
+/** A User agent's store's scope: its Documents KB's in-flight key (#767). */
+function userAgentKbReembedScope(agentId: string): string {
+  return userAgentKbJobKey(agentId, SHARED_DOCUMENTS_KB.id);
 }
 
 /** One User agent's own Documents scanned, in its store: undefined when its agent is gone (#767). */
@@ -2618,60 +2634,105 @@ function reembedUserAgentStore(target: UserAgentKnowledgebaseTarget, embedder: M
   }));
 }
 
+/** Queues a scope's job, unless that scope's job is already queued or running (#767). */
+function scheduleKbReembed(job: KbReembedJob): void {
+  if (kbReembedScheduled.has(job.scope)) return;
+  kbReembedScheduled.add(job.scope);
+  kbReembedQueue.push(job);
+}
+
+/** Starts queued jobs, first in first out, while fewer than KB_REEMBED_MAX_JOBS run; again as each one ends. */
+function pumpKbReembedJobs(): void {
+  while (kbReembedJobsRunning < KB_REEMBED_MAX_JOBS) {
+    const job = kbReembedQueue.shift();
+    if (!job) return;
+    kbReembedJobsRunning += 1;
+    runKbReembedJob(job)
+      .catch((error: unknown) => {
+        console.warn(`[mindstone] knowledge base re-embed failed: ${error instanceof Error ? error.message : String(error)}`);
+      })
+      .finally(() => {
+        kbReembedJobsRunning -= 1;
+        kbReembedScheduled.delete(job.scope);
+        pumpKbReembedJobs();
+      });
+  }
+}
+
 /**
- * `agentPaths`: a User agent's own turn (agent_owner), which scans its own store only (#767). Absent: an owner's
- * turn, which scans the install's and personas' KBs and every User agent's store.
+ * `agentPaths`: a User agent's own turn (agent_owner), which starts its own store's job only (#767). Absent: an
+ * owner's turn, which starts the install's job and every listed User agent's.
  */
 function queueKnowledgebaseReembed(config: MindStoneConfig | undefined, agentPaths?: AgentPaths): void {
-  if (kbReembedRunning) return;
-  kbReembedRunning = true;
+  kbReembedConfig = config;
   const ownStore = agentPaths && isUserAgentStore(agentPaths) ? agentPaths : undefined;
+  setImmediate(() => {
+    try {
+      if (ownStore) {
+        scheduleKbReembed({ scope: userAgentKbReembedScope(ownStore.agentId), agentId: ownStore.agentId });
+      } else {
+        scheduleKbReembed({ scope: KB_REEMBED_INSTALL_SCOPE });
+        for (const target of userAgentKnowledgebaseTargets(config, { paths: runtimePathsFromEnv() }).targets) {
+          scheduleKbReembed({ scope: userAgentKbReembedScope(target.storeKey), agentId: target.storeKey });
+        }
+      }
+    } catch (error) {
+      console.warn(`[mindstone] knowledge base re-embed failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    pumpKbReembedJobs();
+  });
+}
+
+/** One scope's job, when it starts: the install's (no `agentId`) or one User agent's own Documents. */
+function runKbReembedJob(job: KbReembedJob): Promise<void> {
+  const config = kbReembedConfig;
   // Background work for no one turn: counted as the system's, never the turn that started it (#323).
-  void withUsageAttribution(SYSTEM_USAGE, () => (async () => {
+  return withUsageAttribution(SYSTEM_USAGE, () => (async () => {
     await new Promise<void>((resolve) => setImmediate(resolve));
     if (config?.knowledgebases?.recall?.enabled === false) return;
     const embedder = createMemoryEmbeddingProvider(config, process.env, { timeoutMs: KB_EMBED_LIMITS.requestTimeoutMs });
     if (!embedder) return;
     const spec = memoryEmbeddingSpec(embedder);
     const paths = runtimePathsFromEnv();
-    const stores = userAgentKnowledgebaseTargets(config, { paths, ...(ownStore ? { agentId: ownStore.agentId } : {}) }).targets;
-    // The install's Auto Recall is in it too: a scan while it was off looked at no install KB, so turning it on ends the pause.
-    const fingerprint = JSON.stringify([multiUserEnabled(config), isAutoRecallEnabled(config), stores.map((target) => target.storeKey)]);
-    if (ownStore) {
-      const clean = userStoreReembedClean.get(ownStore.agentId);
-      if (clean?.spec === spec && Date.now() - clean.at < KB_REEMBED_LIMITS.retryAfterMs) return;
-    } else if (kbReembedClean?.spec === spec && kbReembedClean.stores === fingerprint && Date.now() - kbReembedClean.at < KB_REEMBED_LIMITS.retryAfterMs) {
-      return;
-    }
+    // The install's Auto Recall is in the install's pause: a job while it was off looked at no install KB, so turning
+    // it on ends the pause.
+    const fingerprint = job.agentId === undefined ? JSON.stringify([isAutoRecallEnabled(config)]) : "";
+    const clean = kbReembedClean.get(job.scope);
+    if (clean?.spec === spec && clean.fingerprint === fingerprint && Date.now() - clean.at < KB_REEMBED_LIMITS.retryAfterMs) return;
     const resetsAtStart = kbReembedResets;
     const now = new Date().toISOString();
-    // The install's and personas' KBs: an owner's turn only, with the install's Auto Recall on.
-    const kbDirs = ownStore || !isAutoRecallEnabled(config) ? [] : [
-      { dir: knowledgebasesDirFromConfig(config, paths) },
-      ...discoverMindStonePersonas(personasDirFromConfig(config, paths)).flatMap((persona) => {
-        const dir = readablePersonaKnowledgebasesDir(persona.dir);
-        return dir ? [{ dir, personaId: persona.id }] : [];
-      }),
-    ];
-    const result = kbDirs.length === 0 ? { deferred: 0 } : await reembedStaleKnowledgebase({
-      kbDirs,
-      embedder,
-      now,
-      // A KB being ingested is skipped, never held: the owner's own ingest
-      // always goes ahead, and writeKbVectors keeps the newer ingest's vectors
-      // if they overlap (#156 review).
-      claim: ({ personaId, kbId }) => (PRIVATE_KB_INGESTS.has(personaId ? `${personaId}/${kbId}` : sharedKbKey(kbId)) ? undefined : () => undefined),
-      beforeBatch: async () => {
-        await waitWhileTurnsRun(() => turnsInFlight.values());
-      },
-    });
-    let done: { kbId: string; personaId?: string; storeKey?: string; vectors: KbVectorsWriteResult; gaveUp?: true } | undefined = result.reembedded;
-    let deferred = result.deferred;
-    // Then User agents' own Documents, one store at a time, while nothing was done yet (one KB a scan).
-    // A store that can't be read is counted and skipped, never the end of the walk; its error names its path, with its
+    let done: { kbId: string; personaId?: string; storeKey?: string; vectors: KbVectorsWriteResult; gaveUp?: true } | undefined;
+    let deferred = 0;
+    if (job.agentId === undefined) {
+      // The install's and personas' KBs, with the install's Auto Recall on.
+      const kbDirs = !isAutoRecallEnabled(config) ? [] : [
+        { dir: knowledgebasesDirFromConfig(config, paths) },
+        ...discoverMindStonePersonas(personasDirFromConfig(config, paths)).flatMap((persona) => {
+          const dir = readablePersonaKnowledgebasesDir(persona.dir);
+          return dir ? [{ dir, personaId: persona.id }] : [];
+        }),
+      ];
+      const result = kbDirs.length === 0 ? { deferred: 0 } : await reembedStaleKnowledgebase({
+        kbDirs,
+        embedder,
+        now,
+        // A KB being ingested is skipped, never held: the owner's own ingest
+        // always goes ahead, and writeKbVectors keeps the newer ingest's vectors
+        // if they overlap (#156 review).
+        claim: ({ personaId, kbId }) => (PRIVATE_KB_INGESTS.has(personaId ? `${personaId}/${kbId}` : sharedKbKey(kbId)) ? undefined : () => undefined),
+        beforeBatch: async () => {
+          await waitWhileTurnsRun(() => turnsInFlight.values());
+        },
+      });
+      done = result.reembedded;
+      deferred = result.deferred;
+    }
+    // A User agent's own Documents: its store listed again now, as the switch, the agent index and its store's checks
+    // are when the job starts. A store that can't be read is counted and skipped; its error names its path, with its
     // agent's id, so only the count is logged.
+    const stores = job.agentId === undefined ? [] : userAgentKnowledgebaseTargets(config, { paths, agentId: job.agentId }).targets;
     let unreadable = 0;
-    for (const target of done ? [] : stores) {
+    for (const target of stores) {
       let store: Awaited<ReturnType<typeof reembedUserAgentStore>>;
       try {
         store = await reembedUserAgentStore(target, embedder, now);
@@ -2725,16 +2786,9 @@ function queueKnowledgebaseReembed(config: MindStoneConfig | undefined, agentPat
       else if (done.vectors.superseded) console.info(`[mindstone] knowledge base ${where} was ingested while it was embedded again; any vectors the ingest wrote are kept`);
       else console.warn(`[mindstone] knowledge base ${where} not embedded again for ${spec} (word match meanwhile; retried later): ${done.vectors.reason}`);
     } else if (deferred === 0 && kbReembedResets === resetsAtStart) {
-      if (ownStore) userStoreReembedClean.set(ownStore.agentId, { spec, at: Date.now() });
-      else kbReembedClean = { spec, stores: fingerprint, at: Date.now() };
+      kbReembedClean.set(job.scope, { spec, fingerprint, at: Date.now() });
     }
-  })(), { replace: true })
-    .catch((error: unknown) => {
-      console.warn(`[mindstone] knowledge base re-embed failed: ${error instanceof Error ? error.message : String(error)}`);
-    })
-    .finally(() => {
-      kbReembedRunning = false;
-    });
+  })(), { replace: true });
 }
 
 /**

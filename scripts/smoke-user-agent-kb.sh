@@ -788,7 +788,7 @@ packages/mindstone-gateway/src/index.ts|reembedStaleKnowledgebase|3|the re-embed
 packages/mindstone-gateway/src/index.ts|resetKnowledgebaseReembed|3|the Admin KB reset routes (install and persona KBs)
 packages/mindstone-core/src/knowledgebase/load.ts|userAgentKnowledgebaseTargets|4|the KB library itself: the re-embed and the doctor's counts take only its targets
 packages/mindstone-core/src/knowledgebase/turn.ts|userAgentKnowledgebaseTargets|1|the re-embed's User agent targets' definition, from the turn's one decision
-packages/mindstone-gateway/src/index.ts|userAgentKnowledgebaseTargets|3|the re-embed queue (background) and the Admin's retry for User agents' Documents
+packages/mindstone-gateway/src/index.ts|userAgentKnowledgebaseTargets|4|the re-embed queue (background: an owner's chat lists the stores, and each store's job its own as it starts) and the Admin's retry for User agents' Documents
 packages/mindstone-core/src/doctor/doctor.ts|userAgentKnowledgebaseVectorCounts|2|doctor on the host: counts of User agents' Documents knowledge bases
 packages/mindstone-core/src/knowledgebase/load.ts|userAgentKnowledgebaseVectorCounts|1|the KB library itself: definition
 packages/mindstone-core/src/knowledgebase/load.ts|resetUserAgentKnowledgebaseReembed|1|the KB library itself: definition
