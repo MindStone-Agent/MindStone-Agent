@@ -585,7 +585,7 @@ await group("M", async () => {
     if (set.status !== 404 || set.text !== unknownSet.text) F("M", `the install's ${label}'s settings through ua-a1: ${set.status} ${set.text} (an unknown memory: ${unknownSet.status} ${unknownSet.text})`);
   }
   // The default store's learned ids are never found through a User agent either: the install's own learned memory and an
-  // Admin's. Weights, settings and undo each get the same 404 as an unknown id, and nothing is changed or read.
+  // Admin's. Weights, settings and undo each get the same 404 as an unknown id.
   for (const mark of ["default-install", "default-admin"]) {
     const w = await raw("GET", weightsOf("ua-a1", MEM[mark].memoryId), ONE);
     const s = await raw("POST", settingsOf("ua-a1"), ONE, { body: { memoryId: MEM[mark].memoryId, critical: false } });
