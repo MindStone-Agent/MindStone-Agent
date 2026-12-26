@@ -6,6 +6,7 @@ import { gatewayCredentialFiles, nonConformingSecretNames } from "../security/se
 import { STORED_SECRET_OWNER_RULE, WEB_SEARCH_KEY_ADDRESS, caseVariantSecretNames, connectorSecretRefusal, describeSecretOwner, findCrossOwnerSecretCopies, readSecretRecords, shownInMessage, storedSecretAddressRefusal, readSecretOwnerRecords, secretOwnerFix, secretOwnerRecordsPath, storedSecretOwner, storedSecretUseRefusal, storedSecretValueIndex } from "../security/secret-owners.js";
 import { readMcpRegistry } from "../mcp/registry.js";
 import { resolveConnectorSecretPath } from "../channels/credentials.js";
+import { teamsAdminListStatus } from "../channels/teams-admin-list.js";
 import { configIdIssues } from "../security/config-ids.js";
 import { readRemovedAgentsRecord, removedAgentsPath } from "../config/removed-agents.js";
 import { consoleIdentityConfigIssues, consoleIdentityEnforced, consoleIdentityKeyEntries, consoleIdentityKeyId, consoleIdentityLockedOut, consoleIdentityMisnamedBlocks, consoleIdentityPrivateKeyPlaces, consoleIdentityRawKey, consoleIdentitySet, namesUserConsoleSession } from "../security/console-identity.js";
@@ -1292,6 +1293,19 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         if (!/File$/.test(setting) || typeof value !== "string" || !value.trim()) continue;
         const refusal = connectorSecretRefusal(paths.dataDir, connectorId, setting, resolveConnectorSecretPath(value, paths), baseUrl ? { address: baseUrl } : {});
         if (refusal) check(checks, "fail", lineId(`connector.secretOwner.${printableKeySourceText(connectorId)}.${printableKeySourceText(setting)}`), `Connector ${shownInMessage(connectorId, 64)}: its ${shownInMessage(setting, 64)} isn't read`, printableKeySourceText(refusal));
+      }
+    }
+    // #786: Teams approval cards need the Console's fresh signed Admin list. A list refused for being behind (a Console
+    // restored from a backup, or a new Console against this gateway) is never taken again until the host resets it.
+    const teamsSection = (config?.channels as Record<string, unknown> | undefined)?.teams as Record<string, unknown> | undefined;
+    if (teamsSection?.enabled === true && (config as { multiUser?: { enabled?: unknown } } | undefined)?.multiUser?.enabled === true) {
+      const adminList = teamsAdminListStatus(paths.dataDir);
+      if ("error" in adminList) {
+        check(checks, "warn", "connector.teams.adminList", "Teams admin list can't be read", `${adminList.error}: Teams approval cards are paused until the Console's next list is taken.`);
+      } else if (adminList.behind && !adminList.fresh) {
+        check(checks, "fail", "connector.teams.adminList", "Teams admin list refused: the Console's sequence is behind the gateway's", `The gateway holds sequence ${adminList.behind.held}; the Console sent ${adminList.behind.sent} (at ${adminList.behind.at}). If the Console's database was restored or replaced, run \`mindstone channels teams-admins reset\` on this host. Teams approval cards are paused until then.`);
+      } else if (!adminList.fresh) {
+        check(checks, "warn", "connector.teams.adminList", "No fresh Admin list from the Console", "Teams approval cards are paused until the Console sends its list (every 60 seconds while it is running and reaches this gateway).");
       }
     }
     // Secrets the upgrade step gave to the connector whose settings named them, when they had no owner: named, so each can be checked.

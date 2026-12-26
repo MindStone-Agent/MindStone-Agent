@@ -110,7 +110,7 @@ import {
 } from "./user-agents.js";
 import { finishRemovalsAtStart, handleUserRequest, type UserApiDeps } from "./user-api.js";
 import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, testTurnPause } from "./store-work.js";
-import { confirmTeamsLinkCode, discardTeamsLinkCodes, teamsLinkCodesWithin, listTeamsLinks, noteTeamsLinkConversation, removeTeamsLinksOfUser, resolveTeamsLink, teamsConversationPart, teamsDefaultAgentId, teamsLinkCodeIn, TeamsLinksError, type TeamsLink, type TeamsLinkRole } from "./teams-links.js";
+import { confirmTeamsLinkCode, discardTeamsLinkCodes, teamsLinkCodesWithin, listTeamsLinks, noteTeamsLinkConversation, refreshTeamsLinkRole, removeTeamsLinksOfUser, resolveTeamsLink, teamsConversationPart, teamsDefaultAgentId, teamsLinkCodeIn, TeamsLinksError, type TeamsLink, type TeamsLinkRole } from "./teams-links.js";
 import { conversationIdOf, learnedListAnswer, learnedUndoAnswer, memorySettingsAnswer, memoryWeightsAnswer, planAnswer, workingNoteAnswer, type AgentDataStore, type LoadedConfig, type WorkingNoteSettings } from "./agent-data-routes.js";
 import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
 import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
@@ -283,6 +283,7 @@ export {
 import { fetchTeamsAttachment, fetchTeamsImage, TEAMS_FILE_MAX_COUNT, teamsAttachedDocumentsBlock, teamsQuotedFileName } from "./connectors/teams-files.js";
 import { connectorDataDir, type ConnectorCardAction, type ConnectorCardAnswer, type ConnectorOutboundCard } from "@mindstone-agent/core";
 import { createTeamsCard, markTeamsCardUsed, readTeamsCard, teamsCardTtlMs } from "./connectors/teams-cards.js";
+import { acceptTeamsAdminList, TEAMS_ADMIN_LIST_SENDER, TeamsAdminListError, teamsAdminListSays } from "@mindstone-agent/core";
 import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, TEAMS_FIELD_GROUPS, teamsChannelConfigProblems, teamsHostOnlyChanges, teamsSectionOn, teamsStillWorkingAfterMs, teamsTokenHost, TEAMS_DATA_IMAGE } from "./connectors/teams.js";
 import "./connectors/loopback.js";
 import "./connectors/telegram.js";
@@ -5801,6 +5802,36 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     sendJson(res, 200, { ok: true, permissions: readAdminPermissions(paths.dataDir) });
     return;
   }
+  if (req.method === "POST" && url.pathname === "/admin/teams/admins") {
+    // The Console's signed list of current Admins (#786 S1), which Teams approval cards require. Only the Console's own
+    // identity, with a request-scope signature (the method, this target, the body's hash and a nonce are signed).
+    const identity = forwardedIdentityOf(req);
+    const listRefused = (status: number, code: string, extra: Record<string, unknown> = {}) => {
+      appendAdminAudit(paths.dataDir, { action: "refused", target: "teams_admin_list", reason: code, ...extra });
+      sendJson(res, status, { ok: false, code, ...extra });
+    };
+    if (identity.state !== "signed" || identity.scope !== "request" || identity.headers["x-mindstone-user-id"] !== TEAMS_ADMIN_LIST_SENDER) {
+      listRefused(403, "not_the_console");
+      return;
+    }
+    const body = await readAdminBody(req, res);
+    if (!body) return;
+    let accepted: ReturnType<typeof acceptTeamsAdminList>;
+    try {
+      accepted = acceptTeamsAdminList(paths.dataDir, body);
+    } catch (error) {
+      if (!(error instanceof TeamsAdminListError)) throw error;
+      listRefused(503, "admin_list_unavailable");
+      return;
+    }
+    if (!accepted.ok) {
+      if (accepted.reason === "behind") listRefused(409, "behind", { held: accepted.held, sent: accepted.sent });
+      else listRefused(400, accepted.reason);
+      return;
+    }
+    sendJson(res, 200, { ok: true, sequence: accepted.sequence });
+    return;
+  }
   if (req.method === "GET" && url.pathname === "/admin/teams/links") {
     // Who is linked to a Teams account (#491): the account, how and when, and the agent chosen. Never a message.
     try {
@@ -10935,6 +10966,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   // Who this request's model calls count against: the verified user and conversation (#323). Set here, after the
   // check, never from the raw headers.
   updateUsageAttribution(usageAttributionOf(req));
+  // #786: a Teams link's role is the one the Console signs now, on every signed request (request scope: never a chat
+  // signature, which can be replayed in its window), not only on the link's own routes. Approval cards also need the
+  // Console's signed Admin list; this keeps the link's copy from lagging. The Console's own identity is no person.
+  refreshTeamsLinkRoleFromRequest(req);
 
   if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
     try {
@@ -12329,6 +12364,20 @@ export function connectorHttpRouteOwner(path: string): string | undefined {
   return connectorHttpRoutes.get(path)?.connectorId;
 }
 
+/** #786: the signed caller's Teams link role, refreshed from this request (see the call site). Never fails the request. */
+function refreshTeamsLinkRoleFromRequest(req: IncomingMessage): void {
+  const identity = forwardedIdentityOf(req);
+  if (identity.state !== "signed" || identity.scope !== "request") return;
+  const userId = identity.headers["x-mindstone-user-id"];
+  const role = identity.headers["x-mindstone-user-role"];
+  if (!userId || !role || userId === TEAMS_ADMIN_LIST_SENDER) return;
+  try {
+    refreshTeamsLinkRole(runtimePathsFromEnv().dataDir, userId, role.toLowerCase() === "admin" ? "admin" : "user");
+  } catch {
+    // a links file that can't be read: the link routes say so; approval cards refuse on it
+  }
+}
+
 /** Serve a connector's route, if one owns this path. True when the request was handled. */
 async function handleConnectorHttpRoute(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
   const owned = connectorHttpRoutes.get(url.pathname);
@@ -13200,7 +13249,7 @@ async function handleConnectorInboundTurn(params: {
       // gets the setup line in the conversation, the owner's with where to finish setup, anyone else's without.
       recordFailure("an inbound message was not answered by a model: setup isn't finished (no model or routing configured)");
       // The Admin's line says where setup is, so it goes only to the owner in a direct message; a shared or owner channel is read by others.
-      // A linked person's turn never gets the Admin's line (where setup is): their link's role only picks a default.
+      // A linked person's turn never gets the Admin's line (where setup is): their link's role picks the default agent (and, with the Console's Admin list, whether approval cards work, #786).
       const setupAudience: RouteAudience = !userTurn && ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId)) ? "owner" : "non_owner";
       replyText = setupIncompleteText(setupAudience);
       // recordSetupIncomplete logs the one line for this answer (#593), naming the connector, never the message id.
@@ -13286,6 +13335,8 @@ export const TEAMS_CARD_ADVANCED_TEXT = "Approving this needs the advanced-setti
 export const TEAMS_CARD_STILL_DECIDING_TEXT = "Still deciding this. The Console's Approvals page will show the outcome.";
 export const TEAMS_CARD_FAILED_TEXT = "This approval couldn't be decided here. Decide it on the Console's Approvals page.";
 export const TEAMS_CARD_UNAVAILABLE_TEXT = "I can't act on this card right now. Decide it on the Console's Approvals page.";
+/** #786 S1: a press while the gateway holds no fresh Admin list from the Console. */
+export const TEAMS_CARD_PAUSED_TEXT = "Deciding approvals here is paused while the Console can't be reached. Decide it on the Console's Approvals page.";
 /** How long a card's decision is waited for within its request: past it, the card says so and the decision finishes. */
 const TEAMS_CARD_DECIDE_BUDGET_MS = 10_000;
 
@@ -13325,6 +13376,9 @@ function teamsApprovalCardFor(params: { connectorId: string; message: ConnectorI
   if (!link) return { hint: TEAMS_CARD_LINK_HINT_TEXT };
   // A link that isn't an Admin's: no card, and no hint (they have linked; deciding here needs an Admin).
   if (link.role !== "admin") return {};
+  // #786 S1: the Console's fresh signed Admin list must say so too (both, never either). No fresh list (the Console
+  // unreachable): no card, and the Console line stays.
+  if (teamsAdminListSays(dataDir, link.userId) !== "yes") return {};
   const action = new ApprovalStore().get(first.id, (entry) => approvalVisibleTo(entry, undefined));
   if (!action || action.status !== "pending" || action.ownerKey !== undefined) return {};
   try {
@@ -13407,6 +13461,10 @@ async function answerTeamsCardAction(connectorId: string, ctx: ConnectorContext,
     return answered(refused(TEAMS_CARD_UNAVAILABLE_TEXT, "the Teams links file can't be used", true));
   }
   if (!link || link.role !== "admin") return answered(refused(TEAMS_CARD_ADMIN_ONLY_TEXT, "the sender isn't linked to an Admin"));
+  // #786 S1: and the Console's fresh signed Admin list says so (both, never either).
+  const listed = teamsAdminListSays(dataDir, link.userId);
+  if (listed === "stale") return answered(refused(TEAMS_CARD_PAUSED_TEXT, "no fresh Admin list from the Console", true));
+  if (listed !== "yes") return answered(refused(TEAMS_CARD_ADMIN_ONLY_TEXT, "the Console's Admin list doesn't hold the sender"));
   const loaded = loadGatewayConfig();
   const decision = action.choice === "approve" ? "approve" : "reject";
   const userId = link.userId;
