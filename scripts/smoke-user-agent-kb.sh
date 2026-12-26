@@ -966,6 +966,7 @@ if (runs("K4d")) {
   if (!text(sink(grant(entry("yard", "yard-notes")), answering("yard"))).includes("HERON-GRANT-YARD")) F("K4d", "control: a grant for yard is not read when yard answers");
   for (const [label, grants, components] of [
     ["a grant for yard while house answers", grant(entry("yard", "yard-notes")), answering("house")],
+    ["an entry naming yard that carries house's install ids and a house KB, while house answers", grant({ ...entry("house", "house-extra"), persona: "yard" }), answering("house")],
     ["a grant for house with no answering persona", NOTES, answering(undefined)],
     ["a grant for house while house failed to load", NOTES, { personaId: "house", skills: [], globalKnowledgebases: [], loadFailed: true }],
   ]) {
@@ -1005,6 +1006,10 @@ if (runs("K4e")) {
   symlinkSync(join(U, "house-notes-install.json"), join(kbDir, ".mindstone-install.json"));
   none("a knowledge base whose install id file is a link");
   rmSync(join(kbDir, ".mindstone-install.json"));
+  put(kbDir, kbFile);
+  // The value builtin belongs to skills that come from code: a file saying it is never an install id.
+  put(kbDir, JSON.stringify({ installId: "builtin" }));
+  if (kinds(sink(grant({ ...entry("house", "house-notes"), kbInstallId: "builtin" }), answering("house"))).includes("persona_private")) F("K4e", "a knowledge base whose install id file says builtin is still granted");
   put(kbDir, kbFile);
   for (const [label, wrong] of [["an entry with no install ids", { persona: "house", kb: "house-notes" }], ["an entry naming its persona's install id as the knowledge base's", { ...entry("house", "house-notes"), kbInstallId: ids.get(personaDir) }]]) {
     const turn = sink(grant(wrong), answering("house"));

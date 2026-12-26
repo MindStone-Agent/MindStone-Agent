@@ -490,7 +490,9 @@ brings only its text there (5.1). The persona's availability control says what i
 **Status (#766, https://github.com/MindStone-Agent/MindStone-Agent/issues/766).** Part 1 ships the
 grant's contract (5.1) and the decision below. Production passes an empty grant until #395's policy
 fills it and #398 sets the answering persona on a User agent's turn, so no persona's private KB
-reaches a `ua-` agent yet. Part 2 wires the two and adds the real-turn checks.
+reaches a `ua-` agent yet. Part 2 wires the two and adds the real-turn checks. The write rules in
+5.1's `knowledgebases.personaKnowledgebases` row (the `422` for a persona that isn't available, and the
+advanced-settings permission) are #395's routes, wired in part 2.
 
 **One decision for a turn's knowledge bases (#530).** `knowledgebasesForTurn`
 (`packages/mindstone-core/src/knowledgebase/turn.ts`) decides which knowledge base folders a turn
@@ -518,12 +520,16 @@ outputs, and its readers refuse the first copy's. The rules:
   from the personas folder and the persona's id, with the same folder check the default store uses (one
   folder name, a real directory under exactly that name, a `knowledgebases` folder that is not a
   link), and never takes a folder from the turn's components. A persona the install can't load grants
-  nothing. Each entry applies only while the persona and the KB both have the install id recorded when
-  it was granted (5.1, "Grants follow the item"), read without following links. Such a KB is read with
+  nothing. Each entry applies only when the persona and the KB both have the install id recorded when
+  it was granted (5.1, "Grants follow the item"), read without following links when the turn starts.
+  `kb_search` works out the turn's KBs again at call time and doesn't check the install ids again, so a
+  KB made again under the same id during a turn can be read until that turn ends. Such a KB is read with
   the rules of the agent's own Documents: links refused, and only its own source files, never its
-  folder or URL sources. Only its indexed entries are read, so what reaches the agent is the KB as last
+  folder or URL sources. Only its indexed entries are read, so a KB's text reaches the agent as last
   ingested (the published copy): a source added but not ingested isn't read, and a persona or KB made
-  again under the same id isn't read until it is granted again. An empty intersection adds no folder.
+  again under the same id isn't read on a later turn until it is granted again. Its name and description
+  come from its `kb.json` as it is now, read on every turn, so an Admin's edit to them reaches the agent
+  at once. An empty intersection adds no folder.
   A workflow step's list can only narrow within it. A delegated child's share is decided in #395's
   delegation slice (P-3).
 - The rule for its own files: "a User agent's knowledge base reads only files in its own sources/
@@ -648,7 +654,7 @@ permission (`admin/permissions.json`).
     },
     "skills":         { "available": [], "builder": true, "sharing": true },
     "personas":       { "available": [] },
-    "knowledgebases": { "documents": true, "available": [] }
+    "knowledgebases": { "documents": true, "available": [], "personaKnowledgebases": [] }
   },
   "admins": { "agents": { "create": true, "max": 10 }, "...": "the same keys as users, same defaults" },
   "overrides": {
@@ -895,6 +901,8 @@ install identity, checked where grants are read, as MCP grants are bound to the 
   fresh id, replacing any `.mindstone-install.json` the source carried, and pack validation refuses
   an archive that contains that file name at any depth, so the name is reserved. The reader never
   accepts the value `builtin` from a file: that identity belongs only to skills that come from code.
+  The file is `{ "installId": "<id>" }`: 8 to 128 letters, digits, hyphens and underscores (a random
+  UUID fits). A reader refuses any other shape, a link, a file over 4 KiB and the value `builtin`.
 - The file is ordinary text to the rest of the product: it passes the code-running check (a regular
   `.json` file), and KB recall never indexes it (only markdown files are indexed, and dotfiles are
   skipped). No other rule should treat it as unexpected, or every granted item would be hidden.

@@ -9,6 +9,8 @@ import { join } from "node:path";
  */
 export const INSTALL_ID_FILE = ".mindstone-install.json";
 
+// The 8-character minimum already refuses `builtin` (7 characters); readInstallId still names the value, so the rule
+// holds if the minimum ever changes (a mutant that allows 7 characters and drops that check is killed by K4e).
 const INSTALL_ID = /^[A-Za-z0-9_-]{8,128}$/;
 
 /**
