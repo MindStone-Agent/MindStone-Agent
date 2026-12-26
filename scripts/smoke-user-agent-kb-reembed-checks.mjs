@@ -152,7 +152,9 @@ for (const id of USERS) if (modelOf(storeDir(id)) !== "m1") F("U0", `control: ${
   console.log("U0 ok");
 }
 
-// U1: the embedder changes to m2; the doctor counts the User stores waiting.
+// U1: the embedder changes to m2; the doctor counts the User stores waiting. A job reads the config when it starts, so
+// the jobs U0's chat queued (with nothing to do for m1) end first.
+await sleep(1500);
 config((c) => { c.memory.embeddingProvider = "ollama:m2"; });
 await stub("/_test/clear");
 const atM2 = snapshot();
@@ -301,13 +303,16 @@ if (typeof core.userAgentKnowledgebaseTargets !== "function" || typeof core.user
 // U16 to U18: one job per scope, at most two at once, the others queued first in first out, and a scope queued or
 // running is never queued again.
 const stubState = async () => (await fetch(`${STUB}/_test/state`)).json();
-/** Waits until the stub has had no new request and none open for `ms`, at most `within`. */
+/**
+ * Waits until the stub has had no new knowledge base request (one holding a seeded MARK- text) and none open for `ms`,
+ * at most `within`. Other requests (a turn's recall query, its memory index) don't count: they aren't a job's.
+ */
 const stubQuiet = async (ms, within) => {
   const until = Date.now() + within;
   let last = -1;
   let since = Date.now();
   while (Date.now() < until) {
-    const { requests } = await stubState();
+    const requests = (await stubState()).requests.filter((request) => request.input.some((text) => /MARK-/.test(text)));
     if (requests.length !== last || requests.some((request) => request.end === undefined)) {
       last = requests.length;
       since = Date.now();
@@ -328,8 +333,10 @@ const installAt = (model) => [modelOf(installDir), modelOf(installDir, "garage")
   writeFileSync(join(D, "agents", "index.json"), JSON.stringify(index));
   config((c) => { c.memory.embeddingProvider = "ollama:m5"; });
   await stub("/_test/clear");
-  // Every request answered after 400 ms, the install's after 2.5 s, so its job still runs at the second chat.
-  await stub("/_test/set", { delay: 400, slow: { text: "MARK-INSTALL", ms: 2500 } });
+  // Every request answered after 400 ms, the install's after 2.5 s, so its job still runs at the second chat, and
+  // Flint's (eight entries) after 1.5 s, so a second job for its scope, queued at the second chat while its first is
+  // still queued, would start while its first runs and send its entries again.
+  await stub("/_test/set", { delay: 400, slow: [{ text: "MARK-INSTALL", ms: 2500 }, { text: "MARK-A5", ms: 1500 }] });
   const users = ["ua-a1", "ua-a2", "ua-a4", "ua-b1", "ua-a5"];
   const done = () => users.every((id) => modelOf(storeDir(id)) === "m5") && installAt("m5") >= 1;
   await ownerTurn("U16", "anything new?");
@@ -573,7 +580,128 @@ const installAt = (model) => [modelOf(installDir), modelOf(installDir, "garage")
   }
   if (count(before.title, "waiting to be embedded again") < 1) F("U22", `control: Ember's store is not waiting to be embedded again with m8: ${before.title}`);
   if (count(after.title, "can't be read") !== count(before.title, "can't be read") + 1) F("U22", `the doctor does not count a store whose sources folder can't be listed as one that can't be read: ${before.title} / ${after.title}`);
+  // The same with vectors current for the config's model: m4, which U14 embedded Ember's store with.
+  config((c) => { c.memory.embeddingProvider = "ollama:m4"; });
+  if (modelOf(storeDir("ua-a4")) !== "m4") F("U22", `control: Ember's vectors are not m4's: ${modelOf(storeDir("ua-a4"))}`);
+  const current = (await doctorCheck("U22")).check;
+  let unlisted;
+  chmodSync(sources, 0o000);
+  try {
+    unlisted = (await doctorCheck("U22")).check;
+  } finally {
+    chmodSync(sources, mode);
+  }
+  if (count(current.title, "current") < 1) F("U22", `control: no store's vectors are current with m4: ${current.title}`);
+  if (count(unlisted.title, "can't be read") !== count(current.title, "can't be read") + 1 || count(unlisted.title, "current") !== count(current.title, "current") - 1) F("U22", `the doctor counts a store whose sources folder can't be listed as current when its vectors are current: ${current.title} / ${unlisted.title}`);
   console.log("U22 ok");
+}
+
+// P1 to P3: a queued job's checks run when it starts. An owner's chat queues the install's job and each listed User
+// store's; with every request answered after 2.5 s, the install's and Atlas's run first and the others wait behind them.
+const QUEUED = ["ua-a2", "ua-a4", "ua-b1", "ua-a5"];
+const sentWith = (requests, id) => requests.filter((request) => request.input.some((text) => text.includes(STORES[id].mark)));
+/** The stores whose job had sent text before `at`: those were running then, not queued. */
+const startedBefore = (requests, at) => QUEUED.filter((id) => sentWith(requests, id).some((request) => request.t < at)).map((id) => STORES[id].name);
+const queueJobs = async (row, model) => {
+  config((c) => { c.memory.embeddingProvider = `ollama:${model}`; });
+  await stub("/_test/clear");
+  await stub("/_test/set", { delay: 2500 });
+  await ownerTurn(row, "anything new?");
+  if (!(await waitFor(async () => (await stubState()).requests.length >= 2, 10_000))) F(row, "control: the first two jobs never reached the embedder");
+};
+
+// P1: the embedder changes while jobs are queued, and no chat follows.
+{
+  await queueJobs("P1", "m9");
+  config((c) => { c.memory.embeddingProvider = "ollama:m10"; });
+  const changedAt = Date.now();
+  if (!(await stubQuiet(4000, 120_000))) F("P1", "control: the stub embedder never went quiet after the jobs");
+  const { requests } = await stubState();
+  await stub("/_test/set", { delay: 0 });
+  const early = startedBefore(requests, changedAt);
+  if (early.length) F("P1", `control: a job that should have been queued had started before the change: ${early.join(", ")}`);
+  const unsent = QUEUED.filter((id) => sentWith(requests, id).length === 0).map((id) => STORES[id].name);
+  if (unsent.length) F("P1", `control: a queued job sent nothing to the embedder: ${unsent.join(", ")}`);
+  const old = QUEUED.filter((id) => sentWith(requests, id).some((request) => request.model !== "m10")).map((id) => STORES[id].name);
+  if (old.length) F("P1", `a job queued before the embedder changed and started after it sent its store's text with the old model: ${old.join(", ")}`);
+  const stale = QUEUED.filter((id) => modelOf(storeDir(id)) !== "m10").map((id) => `${STORES[id].name} ${modelOf(storeDir(id))}`);
+  if (stale.length) F("P1", `a job queued before the embedder changed and started after it did not leave the new model's vectors: ${stale.join(", ")}`);
+  console.log("P1 ok");
+}
+
+// P2: Users' agents are turned off while their stores' jobs are queued, and no chat follows.
+{
+  await queueJobs("P2", "m11");
+  config((c) => { c.multiUser.enabled = false; });
+  const offAt = Date.now();
+  const before = snapshot();
+  try {
+    if (!(await stubQuiet(4000, 120_000))) F("P2", "control: the stub embedder never went quiet after the jobs");
+    const { requests } = await stubState();
+    await stub("/_test/set", { delay: 0 });
+    const early = startedBefore(requests, offAt);
+    if (early.length) F("P2", `control: a job that should have been queued had started before the switch went off: ${early.join(", ")}`);
+    const sent = QUEUED.filter((id) => sentWith(requests, id).length > 0).map((id) => STORES[id].name);
+    if (sent.length) F("P2", `with Users' agents turned off while their jobs were queued, a queued job sent a store's text to the embedder: ${sent.join(", ")}`);
+    const written = changedSince(before).filter((id) => id !== "ua-a1" && id !== "the install").map((id) => STORES[id].name);
+    if (written.length) F("P2", `with Users' agents turned off while their jobs were queued, a queued job wrote a store: ${written.join(", ")}`);
+  } finally {
+    config((c) => { c.multiUser.enabled = true; });
+  }
+  console.log("P2 ok");
+}
+
+// P3: the queued store jobs start with Users' agents off (an owner's chat follows the switch, so a tree whose jobs read
+// the latest chat's config sees it off too); turned on again, the first owner's chat embeds those stores again.
+{
+  await queueJobs("P3", "m12");
+  config((c) => { c.multiUser.enabled = false; });
+  await ownerTurn("P3", "anything new?");
+  if (!(await stubQuiet(4000, 120_000))) F("P3", "control: the stub embedder never went quiet after the jobs");
+  await stub("/_test/set", { delay: 0 });
+  const whileOff = QUEUED.filter((id) => modelOf(storeDir(id)) === "m12").map((id) => STORES[id].name);
+  if (whileOff.length) F("P3", `control: a queued store job embedded its store with Users' agents off: ${whileOff.join(", ")}`);
+  config((c) => { c.multiUser.enabled = true; });
+  await ownerTurn("P3", "anything new?");
+  await waitFor(() => QUEUED.every((id) => modelOf(storeDir(id)) === "m12"), 30_000);
+  const paused = QUEUED.filter((id) => modelOf(storeDir(id)) !== "m12").map((id) => STORES[id].name);
+  if (paused.length) F("P3", `Users' agents turned on again, the first owner's chat waited out a pause instead of embedding these stores again: ${paused.join(", ")}`);
+  console.log("P3 ok");
+}
+
+// U23: two jobs that fail (the admin audit can't be written when they end) free their slots: an owner's chat after
+// them still embeds two other stores again.
+{
+  config((c) => { c.memory.embeddingProvider = "ollama:m13"; });
+  await stub("/_test/clear");
+  await stub("/_test/set", { delay: 1500 });
+  const gatewayLog = join(D, "gateway", "gateway.log");
+  const auditLog = join(D, "admin", "audit.jsonl");
+  const logStart = readFileSync(gatewayLog, "utf8").length;
+  const failed = () => readFileSync(gatewayLog, "utf8").slice(logStart).split("\n").filter((line) => line.includes("knowledge base re-embed failed")).length;
+  const mode = lstatSync(auditLog).mode & 0o777;
+  await userTurn("U23", "ua-b1", "anything new?");
+  await userTurn("U23", "ua-a1", "anything new?");
+  const reached = async () => {
+    const texts = await sentTexts();
+    return ["MARK-B1", "MARK-A1"].every((mark) => texts.some((text) => text.includes(mark)));
+  };
+  if (!(await waitFor(reached, 10_000))) F("U23", "control: Delta's and Atlas's own jobs never reached the embedder");
+  chmodSync(auditLog, 0o444);
+  try {
+    await waitFor(() => failed() >= 2, 15_000);
+  } finally {
+    chmodSync(auditLog, mode);
+  }
+  await stub("/_test/set", { delay: 0 });
+  if (failed() < 2) F("U23", `control: the two jobs did not fail (${failed()} failure lines)`);
+  if (modelOf(storeDir("ua-b1")) !== "m13" || modelOf(storeDir("ua-a1")) !== "m13") F("U23", "control: the failed jobs had not written their stores' vectors");
+  await ownerTurn("U23", "anything new?");
+  const others = ["ua-a2", "ua-a4"];
+  await waitFor(() => others.every((id) => modelOf(storeDir(id)) === "m13"), 20_000);
+  const waiting = others.filter((id) => modelOf(storeDir(id)) !== "m13").map((id) => STORES[id].name);
+  if (waiting.length) F("U23", `after two jobs failed, an owner's chat did not embed other stores again (a failed job's slot was not freed): ${waiting.join(", ")}`);
+  console.log("U23 ok");
 }
 
 // U11: counts only, everywhere the Admin reads.

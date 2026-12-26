@@ -560,9 +560,9 @@ embeds a User agent's Documents knowledge base again from its index, as it does 
 background job: the install's (its own and the personas' knowledge bases, while the install's Auto Recall is on) is
 one, and each User agent's own Documents is its own, keyed by that store's in-flight key (`userAgentKbJobKey`). An
 owner's chat starts the install's job and every listed User agent's job, each unless that scope's job is already
-queued or running; it never skips a store because another store's job runs. A User agent's own chat starts its own
-store's job only. The User stores are embedded again whatever the install's Auto Recall says (a User agent's recall
-follows its own Ranked Recall), and an agent with Ranked Recall off is still embedded again. At most two jobs run at
+queued or running. A User agent's own chat starts its own store's job only. The User stores are embedded again
+whatever the install's Auto Recall says (a User agent's recall follows its own Ranked Recall), and an agent with Ranked
+Recall off is still embedded again. At most two jobs run at
 once (an internal limit, not a setting); the others wait in a first-in, first-out queue and are never dropped. A
 job's checks run when it starts, not when it was queued: the config, its scope's pause, and for a User store its
 listing and its folder checks. The queue is kept in memory: a gateway restart loses the jobs in it, and the next chat
@@ -580,13 +580,13 @@ removed document). The doctor (`knowledgebases.userAgents.vectors`) counts them,
 be listed as one that can't be read, and the Admin's retry for User agents
 (`POST /admin/user-agents/knowledgebases/reembed`) clears given-up ones; both give counts only, as do the gateway log and
 the admin audit for them, never an agent's id or name (4.4). Residuals: a link or folder swap made on the host after
-that check and before the job's last read or write in that store (the vectors file moved into place, or its re-embed
-state written or cleared) is not seen; write access to the host data folder is the trust boundary, as above. A removal
+that check and before the job's last read or write in that store (the re-read of its index and vectors after the vectors
+file is moved into place, or its re-embed state written or cleared) is not seen; write access to the host data folder
+is the trust boundary, as above. A removal
 marked after a store's last entry was sent to the embedder still lets that one vectors file be written; the removal
-waits for the job, then deletes the folder. No job holds another scope's back, so neither an owner's chat nor a User
-agent's own chat is skipped because of another store's job. The two-job limit is shared, though: while two jobs run, a
-User agent's own job waits in the queue, so how soon its store is embedded again can show that other jobs were running
-or queued ahead of it, never which stores or whose. The smoke `smoke:user-agent-kb-reembed` covers this, and
+waits for the job, then deletes the folder. Jobs run at most two at a time, in queue order, and a job also waits while
+any chat turn runs. A User agent's own job may wait behind other jobs, and on an install with few User agents that wait
+can hint that someone else's job is running. The smoke `smoke:user-agent-kb-reembed` covers this, and
 `smoke:user-agent-kb-reembed-mutation` shows each of its checks can fail.
 
 ### 4.4 What an Admin can and cannot see

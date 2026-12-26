@@ -34,7 +34,8 @@ set -euo pipefail
 #      install and for each listed User store (five of them to embed again), and at most two run at once: U16 all of
 #      them finish, U17 at most
 #      two are in flight at any moment (from the stub's request times), U18 a second owner's chat while they are queued
-#      adds no second job for a scope already queued or running
+#      adds no second job for a scope already queued or running (the install's job is running then, and Flint's queued
+#      and held slow, so a second job for either would send entries its first job sends)
 #   U19, U20 after a change to m6, while Delta's own job is running (the stub slow for its text), an owner's chat that
 #      ends still embeds the install's knowledge bases (U19) and the other User stores (U20) again without waiting for it
 #   U21 after a change to m7, while Atlas's own job is running, Delta's own chat embeds Delta's store again without
@@ -52,9 +53,20 @@ set -euo pipefail
 #      names an agent's id or a path (the log gives only a count)
 #   U15 unit (no gateway): Beacon's own folder swapped for a link to Delta's after the stores were listed: Beacon's
 #      re-embed and reset change none of Delta's files and send nothing to the embedder
-#   U22 (run after U15) after a change to m8, the doctor counts a store whose Documents sources folder can't be
-#      listed as one that can't be read
-#   U11 (run after U22) counts only: no User agent's id in the doctor, the retry's answers, the gateway log's knowledge
+#   U22 (run after U15) the doctor counts a store whose Documents sources folder can't be listed as one that can't be
+#      read: after a change to m8 (its vectors stale), and with m4 (its vectors current)
+#   P1 (run after U22) after a change to m9, an owner's chat queues the jobs; the embedder changes to m10 while they are
+#      queued, and no chat follows: every job that starts after the change sends its text with m10 and leaves m10
+#      vectors (a job reads the config when it starts)
+#   P2 after a change to m11, an owner's chat queues the jobs; Users' agents are turned off while they are queued, and
+#      no chat follows: no queued store job sends a store's text or writes a store after the switch goes off (only the
+#      jobs running then go on)
+#   P3 after a change to m12, an owner's chat queues the jobs; Users' agents are turned off and an owner's chat follows,
+#      so the queued store jobs start with the switch off; turned on again, the first owner's chat embeds those stores
+#      again with no Admin's retry (a job that found its store not listed leaves no pause)
+#   U23 after a change to m13, two User agents' own jobs fail (the admin audit can't be written when they end); an
+#      owner's chat after them still embeds two other stores again (a job that fails frees its slot)
+#   U11 (run after U23) counts only: no User agent's id in the doctor, the retry's answers, the gateway log's knowledge
 #      base lines or the admin audit's knowledge base lines, a failed re-embed's lines included
 #   U12 the doctor reads at most 200 User stores a run and says how many more it didn't check
 # SMOKE_KEEP_GOING=1 records each failure and goes on (to show which rows fail on a tree without this change); the
@@ -106,8 +118,8 @@ export DATA CONFIG UNIT_DIR PROJECT_ROOT BASE
 
 # The stub embedder: one dimension a topic, so meaning matches with no shared words. Every text it is sent is kept,
 # with the model it was asked for and the times it came in (`t`) and was answered (`end`). `refuse` (a text) answers 400
-# for a request holding it (a list: any of them); `slow` ({ text, ms }) waits that long before answering a request holding it; `delay` (ms)
-# waits that long before answering any request.
+# for a request holding it (a list: any of them); `slow` ({ text, ms }, or a list of them) waits that long before answering a
+# request holding its text; `delay` (ms) waits that long before answering any request.
 cat >"${UNIT_DIR}/embedder.mjs" <<'JS'
 import { createServer } from "node:http";
 const TOPICS = [
@@ -142,7 +154,7 @@ createServer((req, res) => {
     const send = (status, payload) => { request.end = Date.now(); json(status, payload); };
     if ([].concat(state.refuse ?? []).some((refused) => input.some((text) => text.includes(refused)))) return send(400, { error: { message: "refused" } });
     const answer = () => send(200, { object: "list", model: body.model, data: input.map((text, index) => ({ object: "embedding", index, embedding: vectorFor(text) })) });
-    const wait = Math.max(state.delay ?? 0, state.slow && input.some((text) => text.includes(state.slow.text)) ? state.slow.ms : 0);
+    const wait = Math.max(state.delay ?? 0, ...[].concat(state.slow ?? []).filter((slow) => input.some((text) => text.includes(slow.text))).map((slow) => slow.ms));
     if (wait > 0) setTimeout(answer, wait);
     else answer();
   });

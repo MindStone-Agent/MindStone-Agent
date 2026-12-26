@@ -2598,8 +2598,6 @@ type KbReembedJob = { scope: string; agentId?: string };
 const kbReembedScheduled = new Set<string>();
 const kbReembedQueue: KbReembedJob[] = [];
 let kbReembedJobsRunning = 0;
-/** The config of the latest turn that queued a job: a queued job reads it when it starts. */
-let kbReembedConfig: MindStoneConfig | undefined;
 /** Each scope's pause after a clean job, by its scope. */
 const kbReembedClean = new Map<string, { spec: string; fingerprint: string; at: number }>();
 class KbReembedStoreGone extends Error {}
@@ -2664,7 +2662,6 @@ function pumpKbReembedJobs(): void {
  * owner's turn, which starts the install's job and every listed User agent's.
  */
 function queueKnowledgebaseReembed(config: MindStoneConfig | undefined, agentPaths?: AgentPaths): void {
-  kbReembedConfig = config;
   const ownStore = agentPaths && isUserAgentStore(agentPaths) ? agentPaths : undefined;
   setImmediate(() => {
     try {
@@ -2685,10 +2682,12 @@ function queueKnowledgebaseReembed(config: MindStoneConfig | undefined, agentPat
 
 /** One scope's job, when it starts: the install's (no `agentId`) or one User agent's own Documents. */
 function runKbReembedJob(job: KbReembedJob): Promise<void> {
-  const config = kbReembedConfig;
   // Background work for no one turn: counted as the system's, never the turn that started it (#323).
   return withUsageAttribution(SYSTEM_USAGE, () => (async () => {
     await new Promise<void>((resolve) => setImmediate(resolve));
+    // The config as it is when the job starts, as the memory re-embed reads it, never a chat's from before: every
+    // setting below (the embedder and its key, Auto Recall, the knowledge base folders, the switch) comes from it.
+    const config = loadGatewayConfig().config;
     if (config?.knowledgebases?.recall?.enabled === false) return;
     const embedder = createMemoryEmbeddingProvider(config, process.env, { timeoutMs: KB_EMBED_LIMITS.requestTimeoutMs });
     if (!embedder) return;
@@ -2785,7 +2784,8 @@ function runKbReembedJob(job: KbReembedJob): Promise<void> {
       else if (done.gaveUp) console.warn(`[mindstone] stopped embedding knowledge base ${where} again for ${spec} after ${KB_REEMBED_LIMITS.maxFailures} failures; it uses word match until it is tried again (the Console's Try again, or the reembed route) or ingested again`);
       else if (done.vectors.superseded) console.info(`[mindstone] knowledge base ${where} was ingested while it was embedded again; any vectors the ingest wrote are kept`);
       else console.warn(`[mindstone] knowledge base ${where} not embedded again for ${spec} (word match meanwhile; retried later): ${done.vectors.reason}`);
-    } else if (deferred === 0 && kbReembedResets === resetsAtStart) {
+    } else if (deferred === 0 && kbReembedResets === resetsAtStart && (job.agentId === undefined || stores.length > 0)) {
+      // A store job that found its store not listed (Users' agents off, the agent index unreadable) looked at nothing.
       kbReembedClean.set(job.scope, { spec, fingerprint, at: Date.now() });
     }
   })(), { replace: true });

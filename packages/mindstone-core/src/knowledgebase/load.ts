@@ -805,18 +805,18 @@ function userAgentKnowledgebaseVectorState(
   if (!userAgentStoreHolds(store, kbId) || (store.noLinks && privateKnowledgebaseLinkError(store.dir, kbId))) return "unreadable";
   const loaded = loadMindStoneKnowledgebase(store.dir, kbId);
   if (!loaded.ok) return "unreadable";
+  // A sources folder that can't be listed is "can't be read", as every job counts it, whatever its vectors.
+  try {
+    readdirSync(join(loaded.kb.dir, "sources"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return "unreadable";
+  }
   if (!existsSync(loaded.kb.indexPath)) return "noDocuments";
   const read = readKbIndexWithText(loaded.kb);
   if (!read) return "unreadable";
   const current = readKbVectors(loaded.kb.dir, read.text, embedder, { noLinks: store.noLinks, decode: false });
   if (current.state === "ready") return "current";
   if (current.state !== "stale" || current.cause !== "model") return "notEmbedded";
-  // A sources folder that can't be listed is "can't be read", not "current", as every job that reaches it counts it.
-  try {
-    readdirSync(join(loaded.kb.dir, "sources"));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return "unreadable";
-  }
   if (turnReadableEntries(loaded.kb, read.index.entries, { ownFilesOnly: store.ownFilesOnly }).length === 0) return "current";
   if (read.index.entries.length > KB_REEMBED_LIMITS.maxEntries) return "tooLarge";
   return reembedState(loaded.kb.dir, spec, store.noLinks)?.gaveUp ? "gaveUp" : "waiting";
@@ -1011,7 +1011,7 @@ function turnReadableEntries(kb: MindStoneKnowledgebase, entries: MindStoneKbInd
  * `<real path of the data folder's agents folder>/<id>` itself (so a link swapped in for the agent's folder, to another
  * agent's or anywhere else, is refused); the knowledge bases folder resolves inside it; and the KB folder (with `kbId`)
  * is a real folder, not a link, that resolves to itself there. A change made on the host after this check, up to the
- * job's last write, is not seen (the host data folder is the trust boundary).
+ * job's last read or write, is not seen (the host data folder is the trust boundary).
  */
 function userAgentStoreHolds(store: UserAgentKnowledgebaseTarget, kbId?: string): boolean {
   try {
