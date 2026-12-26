@@ -593,7 +593,7 @@ export async function reembedStaleKnowledgebase(options: {
           timeoutMs: options.timeoutMs ?? KB_REEMBED_LIMITS.timeoutMs,
           keepOnFailure: true,
           // One entry a request: a one-at-a-time embedder answers a turn's own
-          // request after at most one entry (#156 review).
+          // request after at most two entries, one per running job.
           batchSize: 1,
           beforeBatch: options.beforeBatch,
           rateLimit: options.rateLimit ?? KB_REEMBED_LIMITS.rateLimit,

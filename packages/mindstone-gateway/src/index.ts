@@ -2589,8 +2589,8 @@ function decodedKnowledgebaseFolderName(segment: string): string | undefined {
  * Before each batch (one entry a request) a job reads the config again and stops when the embedder's destination
  * (provider, model, address and key, as resolved) changes; a User store's job also stops when Users' agents are turned
  * off or its store is no longer listed, and the install's job when its Auto Recall or knowledge base recall is turned
- * off. At most one entry in flight reaches the old destination after a change. A stopped job records nothing for that
- * knowledge base and sets no pause, so the next chat queues it again. The queue is in memory: a restart loses it, and
+ * off. At most one entry in flight per running job (so at most two) reaches the old destination after a change. A stopped job records nothing for that
+ * knowledge base and sets no pause, so a chat after it stops queues it again. The queue is in memory: a restart loses it, and
  * the next chat scans again. Each scope has its own pause after a
  * clean job; the install's also ends when its Auto Recall is turned on. Log and audit lines name a User agent's
  * knowledge base by its kind only, never the agent: the Admin reads them.
@@ -2711,8 +2711,8 @@ function runKbReembedJob(job: KbReembedJob): Promise<void> {
     // Before each batch, after any wait for turns, the config is read again: the job stops when the embedder's
     // destination changed, for a User store's job when its store is no longer listed (Users' agents turned off
     // included), and for the install's job when its Auto Recall or knowledge base recall is turned off. At most one
-    // entry in flight reaches the old destination after a change; the stopped job records nothing, sets no pause, and
-    // the next chat queues its scope again.
+    // entry in flight per running job (so at most two) reaches the old destination after a change; the stopped job records nothing, sets no pause, and
+    // a chat after it stops queues its scope again.
     let stopped = false;
     const check = () => {
       const current = loadGatewayConfig().config;

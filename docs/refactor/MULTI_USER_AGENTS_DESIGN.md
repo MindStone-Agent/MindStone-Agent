@@ -569,7 +569,7 @@ listing and its folder checks. Before each batch (one entry a request) a job rea
 the embedder's destination changes: its provider, model, address and key as resolved, the same the memory re-embed
 compares. A key moved to another source with an identical value doesn't stop a job. A User store's job also stops
 when Users' agents are turned off or its store is no longer listed, and the install's job when its Auto Recall or
-knowledge base recall is turned off. At most one entry in flight reaches the old destination after a change. A
+knowledge base recall is turned off. At most one entry in flight per running job (so at most two) reaches the old destination after a change. A
 stopped job records nothing for that knowledge base and sets no pause, so a later chat queues it again. The queue is kept in memory: a gateway restart loses the jobs in it, and the next chat
 scans again. Each job embeds at most one knowledge base again, and each scope has its own pause after a job that finds
 nothing to do: 30 minutes, or until the embedder changes; the install's also ends when its Auto Recall is turned on,
@@ -587,9 +587,7 @@ be listed as one that can't be read, and the Admin's retry for User agents
 the admin audit for them, never an agent's id or name (4.4). Residuals: a link or folder swap made on the host after
 that check and before the job's last read or write in that store (the re-read of its index and vectors after the vectors
 file is moved into place, or its re-embed state written or cleared) is not seen; write access to the host data folder
-is the trust boundary, as above. A removal
-marked after a store's last entry was sent to the embedder still lets that one vectors file be written; the removal
-waits for the job, then deletes the folder. Jobs run at most two at a time, in queue order, and a job also waits while
+is the trust boundary, as above. A change that stops a job (a removal, Users' agents turned off, a store no longer listed, the install's Auto Recall or knowledge base recall turned off, or the embedder's destination changed) made after a knowledge base's last entry was sent to the embedder still lets that one vectors file and its audit line be written. A removal waits for the job, then deletes the folder. Jobs run at most two at a time, in queue order, and a job also waits while
 any chat turn runs. A User agent's own job may wait behind other jobs, and on an install with few User agents that wait
 can hint that someone else's job is running. The smoke `smoke:user-agent-kb-reembed` covers this, and
 `smoke:user-agent-kb-reembed-mutation` shows each of its checks can fail.
