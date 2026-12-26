@@ -4,14 +4,17 @@ set -euo pipefail
 # The switch for Users' agents (#555, slice A): PUT /admin/users-agents, `mindstone config --section multiUser`, and the
 # gateway's boot id. Non-live: a local model stub, no model is ever called outside this machine.
 #   R0 the switch reads off on a fresh install: GET /admin/users-agents, /user/agents a 404, a bootId on status
-#   RM a mock install: its listed mindstone/mock is answered; mindstone/Mock is refused with no side effects
+#   RM a mock install: its listed mindstone/mock is answered; mindstone/Mock is refused with no side effects; so are
+#      mindstone/title and mindstone/summary on /v1/responses (service token and Admin), while on chat completions they
+#      are answered and an exact listed model on /v1/responses is answered
 #   R3m off (Rule A): from the service token and an Admin, an id that isn't exactly in the caller's model list (another
 #      case, full-width, an invisible U+034F, a Cyrillic lookalike, junk, a misspelled default) is refused on chat, a
 #      stream and responses, on the model and on metadata.agentId: no model call and nothing written (no transcript,
 #      Pi session, memory or usage row); the exact ua- id gets "Users' agents are off on this install" for every caller
-#   R3t title and summary requests (N3): from the service token, a metadata.agentId that isn't `default`, a
-#      configured agent or an exact ua- id is refused like an unlisted model, with no model call and no usage row (an
-#      Admin's signed request has its metadata.agentId dropped: default agent, no row under the id); no
+#   R3t title and summary requests (#555) on chat completions: from the service token, plain or streamed, and from an
+#      unsigned Admin (no Console key, switch off), a metadata.agentId that isn't `default`, a configured agent or an
+#      exact ua- id is refused like an unlisted model, with no model call and no usage row (a signed Admin's
+#      metadata.agentId is dropped: default agent, no row under the id); no
 #      metadata.agentId, and `default`, are answered with one model call; a User's title naming zq-7x9q is answered as today
 #   R6 generic config writes can't touch multiUser: PATCH /admin/config/multiUser (any case) is a 404, and a multiUser
 #      key carried in every editable section is refused; the config file is unchanged
@@ -365,6 +368,23 @@ await group("RM", async () => {
     for (let i = 0, last = ""; i < 20; i += 1) { await sleep(500); const now = JSON.stringify([...manifest()]); if (now === last) break; last = now; }
     const bad = await noSideEffects("RM", "mindstone/Mock", () => installChat({ model: "mindstone/Mock", messages: [{ role: "user", content: "hello" }] }));
     if (!REFUSED.test(bad.text)) F("RM", `mindstone/Mock was not refused: ${bad.status} ${bad.text.slice(0, 200)}`);
+    // The gateway's own title and summary ids have a branch on chat completions only; on /v1/responses they are ordinary
+    // unlisted models, refused from the service token and an Admin with no model call and nothing written.
+    for (const model of ["mindstone/title", "mindstone/summary"]) {
+      for (const [who, send] of [["service token", (body) => installResponses(body)], ["Admin", (body) => call("POST", "/v1/responses", adminHeaders, body)]]) {
+        const r = await noSideEffects("RM", `responses ${model}, ${who}`, () => send({ model, input: "hello" }));
+        if (!REFUSED.test(r.text)) F("RM", `responses ${model}, ${who}: not refused: ${r.status} ${r.text.slice(0, 200)}`);
+      }
+    }
+    // Controls: the same two models on chat completions keep their answers, and an exact listed model on /v1/responses is answered.
+    for (const model of ["mindstone/title", "mindstone/summary"]) {
+      const r = await installChat({ model, messages: [{ role: "user", content: "How do I rotate a gateway token?" }, { role: "assistant", content: "Use the admin page." }] });
+      if (r.status !== 200 || REFUSED.test(r.text)) F("RM", `${model} on chat completions was not answered: ${r.status} ${r.text.slice(0, 200)}`);
+    }
+    const listed = await installResponses({ model: "mindstone/mock", input: "hello mock" });
+    if (listed.status !== 200 || REFUSED.test(listed.text)) F("RM", `mindstone/mock on /v1/responses was not answered: ${listed.status} ${listed.text.slice(0, 200)}`);
+    // The answered controls' background work (the recall index) settles before the next group's checks.
+    for (let i = 0, last = ""; i < 20; i += 1) { await sleep(500); const now = JSON.stringify([...manifest()]); if (now === last) break; last = now; }
   } finally { writeFileSync(CONFIG, kept); }
 });
 
@@ -374,9 +394,10 @@ await group("R3m", async () => {
 });
 
 await group("R3t", async () => {
-  // Title and summary requests (#555, N3): from the service token and an Admin, a metadata.agentId that isn't exactly
-  // `default`, a configured agent id or an exact ua- id is refused like an unlisted model, before any model call, with no
-  // usage row. Controls: no metadata.agentId, and `default`, are answered with one model call each.
+  // Title and summary requests (#555): from the service token, a metadata.agentId that isn't exactly `default`, a
+  // configured agent id or an exact ua- id is refused like an unlisted model, before any model call, with no usage row
+  // (a signed Admin's metadata.agentId is dropped; an unsigned Admin's is checked, below). Controls: no metadata.agentId,
+  // and `default`, are answered with one model call each.
   const usageRows = () => {
     const path = join(D, "usage", "usage.sqlite");
     if (!existsSync(path)) return 0;
@@ -435,6 +456,35 @@ await group("R3t", async () => {
   }
   // The row counter can see a row: the answered controls wrote some, so the refused ones writing none means something.
   if (controlRows < 1) F("R3t", "the usage counter saw no row for any answered control, so its zero for the refused ones proves nothing");
+  // The streamed form from the service token: refused too, with no model call and no usage row.
+  for (const model of Object.keys(bodies)) {
+    const label = `${model}, service token stream`;
+    const callsBefore = stubCalls();
+    const rowsBefore = usageRows();
+    const r = await installChat(bodies[model]({ stream: true, metadata: { agentId: "zq-7x9q" } }));
+    await sleep(500);
+    if (!REFUSED.test(r.text)) F("R3t", `${label}: not refused: ${r.status} ${r.text.slice(0, 200)}`);
+    if (r.text.includes("STUB-REPLY-OK")) F("R3t", `${label}: answered by the model: ${r.text.slice(0, 200)}`);
+    if (stubCalls() !== callsBefore) F("R3t", `${label}: the model was called ${stubCalls() - callsBefore} time(s)`);
+    if (usageRows() !== rowsBefore) F("R3t", `${label}: ${usageRows() - rowsBefore} usage row(s) written`);
+  }
+  // An unsigned Admin (no Console key, switch off, so identity isn't enforced): its metadata.agentId is kept, so it is
+  // checked like the service token's, plain and streamed.
+  await withoutKeyAsync(async () => {
+    for (const model of Object.keys(bodies)) {
+      for (const stream of [false, true]) {
+        const label = `${model}, unsigned Admin${stream ? " stream" : ""}`;
+        const callsBefore = stubCalls();
+        const rowsBefore = usageRows();
+        const r = await unsignedCall("POST", "/v1/chat/completions", adminHeaders, bodies[model]({ ...(stream ? { stream: true } : {}), metadata: { agentId: "zq-7x9q" } }));
+        await sleep(500);
+        if (!REFUSED.test(r.text)) F("R3t", `${label}: not refused: ${r.status} ${r.text.slice(0, 200)}`);
+        if (r.text.includes("STUB-REPLY-OK")) F("R3t", `${label}: answered by the model: ${r.text.slice(0, 200)}`);
+        if (stubCalls() !== callsBefore) F("R3t", `${label}: the model was called ${stubCalls() - callsBefore} time(s)`);
+        if (usageRows() !== rowsBefore) F("R3t", `${label}: ${usageRows() - rowsBefore} usage row(s) written`);
+      }
+    }
+  });
   // A User's title request naming zq-7x9q behaves as today: the id is dropped (a User's metadata.agentId never routes),
   // the title is answered with one model call.
   for (const model of Object.keys(bodies)) {

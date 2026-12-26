@@ -2147,8 +2147,9 @@ export function agentIdFromModel(config: MindStoneConfig | undefined, model: str
   const m = /^mindstone\/([A-Za-z0-9_.-]+)$/.exec(model);
   // Exact identity (#555): only a `mindstone/<id>` written exactly names an agent. Users' agents on (#391): an exact
   // "ua-" id names that User agent, never "default"; its owner is checked where its store is resolved (turnAgentStore).
-  // Any other spelling is not an agent: for a User it falls back to "default" like an unknown id (#137), and from the
-  // service token or an Admin it is refused before this is reached (consoleTurnCaller, namesUnlistedId).
+  // Any other spelling is not an agent: for a User it falls back to "default" like an unknown id (#137); from the
+  // service token or an Admin, consoleTurnCaller refuses a `mindstone/` model that isn't exactly in the caller's list
+  // (namesUnlistedId), and a model written without exactly that prefix is a provider's model id.
   if (m && multiUserEnabled(config) && m[1].startsWith("ua-")) return m[1];
   if (m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]) && mayAddressAgent(config, m[1], audience)) return m[1];
   // Users' agents off (#555): an exact User agent model is refused (consoleTurnCaller answers that they are off), never
@@ -2166,7 +2167,7 @@ const MODEL_NOT_LISTED_TEXT = "That model isn't in your model list. Choose one f
 
 /**
  * Rule A (#555), for the service token and Admins: whether a turn names an id that isn't exactly one this caller may
- * use. A metadata.agentId (the unsigned install caller's only) must be `default`, a configured agent id, or start with
+ * use. A metadata.agentId (the service token's, or an unsigned Admin's; a signed request's is dropped before this) must be `default`, a configured agent id, or start with
  * "ua-" exactly (that goes on to the owner check and its own refusal). A `mindstone/...` model must be exactly an id
  * of the caller's own model list (openAiModels: its agents, the default-model entries, its own User agents), or
  * `mindstone/default`, or an exact `mindstone/ua-...` (the owner check, or the off answer). Other models (a provider's
@@ -2900,9 +2901,10 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   // isn't exactly an id of this caller's model list is refused, with nothing stored and no model asked (the removed
   // agent's answer). Users keep the default agent's answer for an unknown or a hidden id (#137, #675), so nothing tells
   // them which hidden ids exist.
-  // The gateway's own title and summary requests run no agent turn, so their model is no id to check; their
-  // metadata.agentId still names the usage row's agent, so it gets the same check ("mindstone/default" has no model branch).
-  const titleOrSummary = isTitleRequest(config, input.model) || isSummaryRequest(config, input.model);
+  // The gateway's own title and summary requests exist on chat completions only, where they run no agent turn, so their
+  // model is no id to check; their metadata.agentId still names the usage row's agent, so it gets the same check
+  // ("mindstone/default" has no model branch). On /v1/responses these two ids are ordinary models and get the model check.
+  const titleOrSummary = channel === "openai-chat-completions" && (isTitleRequest(config, input.model) || isSummaryRequest(config, input.model));
   if (audience === "owner" && !removed && namesUnlistedId(config, titleOrSummary ? "mindstone/default" : model, metadata.agentId, caller)) removed = { id: model, code: MODEL_NOT_LISTED_CODE, text: MODEL_NOT_LISTED_TEXT, status: 404 };
   // A User agent (#391), with Users' agents on: its owner's own turn runs as "agent_owner" in a session of its own,
   // `user:<user>:<agent>:<conversation>`, whatever the request's metadata says. Anyone else's request for it goes on to
