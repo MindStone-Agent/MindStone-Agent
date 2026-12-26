@@ -71,6 +71,10 @@ set -euo pipefail
 #       User's link, no card (L14 is the other order: a code issued as admin, then a demotion)
 #   L18 a demotion that couldn't be written to the codes (the links file's folder read-only for that request): the
 #       code is still an Admin's, and redeeming it takes the later signed role: a User's link
+#   L18b the same, with the demotion signed in the code's own second: still a User's link
+#   L20 a press waiting on the lock while the links file can't be read: TEAMS_CARD_UNAVAILABLE_TEXT as a message,
+#       audited "unavailable", nothing applied
+#   L14b L14 redeemed after a restart (the newest-signature memory gone): the demotion was written into the code itself
 #   L19 a late link-code request, redeemed after a restart (the newest-signature memory is gone): the code itself
 #       holds the newest signed role, a User's
 #   L17 paused while waiting (list phase): a press waiting on the lock while its list goes stale answers
@@ -166,17 +170,18 @@ c["session"] = {"mode": "per_surface"}
 c["sandbox"] = {**c.get("sandbox", {}), "enabled": True}
 c["workspace"] = {"root": root + "/work"}
 A, B, O, L, E, G, H = "0a0a0a0a-0000-4000-8000-00000000000a", "0b0b0b0b-0000-4000-8000-00000000000b", "0c0c0c0c-0000-4000-8000-00000000000c", "0d0d0d0d-0000-4000-8000-00000000000d", "0e0e0e0e-0000-4000-8000-00000000000e", "0f0f0f0f-0000-4000-8000-00000000000f", "01010101-0000-4000-8000-000000000001"
-I, J = "02020202-0000-4000-8000-000000000002", "03030303-0000-4000-8000-000000000003"
+I, J, K, M = "02020202-0000-4000-8000-000000000002", "03030303-0000-4000-8000-000000000003", "04040404-0000-4000-8000-000000000004", "05050505-0000-4000-8000-000000000005"
 # E: a linked Admin who is allowed but not an owner (C2g). G: an owner who links with a code issued before a demotion
 # (L14). H: an owner who links with a code from a late, older-signed link-code request (L16). I and J: owners who link
-# with codes whose account was demoted while the links file couldn't be written (L18), or across a restart (L19).
-allowed = [B, O, L, E, G, H, I, J] if os.environ["TC_ALLOW"] == "restricted" else [A, B, O, L, E, G, H, I, J]
+# with codes whose account was demoted while the links file couldn't be written (L18), or across a restart (L19). K: the
+# same as I, with the demotion signed in the code's own second (L18b). M: L14 redeemed after a restart (L14b).
+allowed = [B, O, L, E, G, H, I, J, K, M] if os.environ["TC_ALLOW"] == "restricted" else [A, B, O, L, E, G, H, I, J, K, M]
 c["channels"] = {"teams": {
   "enabled": True, "appIdEnv": "TEAMS_SMOKE_APP_ID", "tokenEnv": "TEAMS_SMOKE_APP_PASSWORD", "tenantIdEnv": "TEAMS_SMOKE_TENANT_ID",
   "tokenUrl": stub + "/tenant/oauth2/v2.0/token", "openIdMetadataUrl": stub + "/v1/.well-known/openidconfiguration",
   "allowedServiceUrls": [stub + "/teams/"],
   "allowedSenders": allowed,
-  "ownerSenders": [A, B, O, L, G, H, I, J],
+  "ownerSenders": [A, B, O, L, G, H, I, J, K, M],
   "ownerChannels": ["19:cards-owner-channel@thread.tacv2"],
   "queueDrainMs": 250}}
 if os.environ["TC_SEND_POLICY"]:

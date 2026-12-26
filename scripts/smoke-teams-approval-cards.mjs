@@ -26,6 +26,8 @@ const AAD = {
   H: "01010101-0000-4000-8000-000000000001", // links to user-y with a code from a late, older-signed request (L16)
   I: "02020202-0000-4000-8000-000000000002", // links to user-w with a code whose demotion couldn't be written (L18)
   J: "03030303-0000-4000-8000-000000000003", // links to user-v with a late request's code, after a restart (L19)
+  K: "04040404-0000-4000-8000-000000000004", // links to user-u: L18 with the demotion in the code's own second (L18b)
+  M: "05050505-0000-4000-8000-000000000005", // links to user-t: L14 redeemed after a restart (L14b)
 };
 const CHANNEL = "19:cards-owner-channel@thread.tacv2"; // in ownerChannels
 const GROUP = "19:cards-group@thread.v2";
@@ -86,7 +88,7 @@ const LIST_PATH = "/admin/teams/admins";
 const LIST_PURPOSE = "mindstone.teams.admins.v1";
 // user-l is on the list on purpose: their link says user, so the link's role alone must keep them from a card.
 // user-x likewise (L14): their link's role, from a code issued before a demotion, must be what keeps them from a card.
-const LIST_ADMINS = ["user-a", "user-b", "user-e", "user-l", "user-x", "user-y", "user-w", "user-v"];
+const LIST_ADMINS = ["user-a", "user-b", "user-e", "user-l", "user-x", "user-y", "user-w", "user-v", "user-u"];
 /**
  * One push, signed with the smoke's Console key exactly as the Console signs (request scope: the method, this target,
  * the body's hash and a nonce, at the real time). `sequence` defaults to the next one; `user`, `scope`, `issuedAt` and
@@ -779,6 +781,48 @@ if (PHASE === "main") {
     same("L18", (await consoleDecide(action.id, "reject")).status, 200, "rejecting it in the Console");
   }
 
+  // L18b: L18 in one second. The code is asked as an Admin and the demotion is signed in the same second (the code's
+  // own signedAt), with the links file's folder read-only for the demotion: the redeemed link is still a User's.
+  {
+    const teamsDir = join(DATA, "connectors", "teams");
+    const second = Math.floor(Date.now() / 1000);
+    const issued = await call("POST", "/user/teams/link-code", as("user-u", "admin"), undefined, { ts: second });
+    if (issued.status !== 200 || !issued.json?.code) F("L18b", `a code for user-u: ${issued.status} ${issued.text}`);
+    chmodSync(teamsDir, 0o500);
+    try {
+      const demoted = await call("GET", "/admin/approvals", as("user-u", "user"), undefined, { ts: second });
+      if (/identity_/.test(demoted.text)) F("L18b", `the demotion's signature was refused: ${demoted.text.slice(0, 200)}`);
+    } finally {
+      chmodSync(teamsDir, 0o700);
+    }
+    const code = Object.values(JSON.parse(readFileSync(join(teamsDir, "links.json"), "utf8")).codes).filter((entry) => entry.userId === "user-u");
+    same("L18b", code.map((entry) => [entry.role, entry.roleSignedAt]), [["admin", second]], "user-u's code after the same-second demotion that couldn't be written (the row's control)");
+    same("L18b", (await dm("L18b", AAD.K, issued.json.code)).map((entry) => entry.body.text), [TEXT.LINKED], "redeeming the code");
+    same("L18b", linkRole(AAD.K), "user", "the new link's role (the same-second demotion)");
+  }
+
+  // L20: a press waits on the admin write lock while the links file becomes unreadable (not JSON); the lock is let go.
+  // The answer is that the card can't be acted on now, as a message, audited "unavailable", nothing applied.
+  {
+    const linksPath = join(DATA, "connectors", "teams", "links.json");
+    let saved;
+    let result;
+    try {
+      result = await pressBehindAdminLock("L20", "l20-unreadable.example.org", async () => {
+        saved = readFileSync(linksPath, "utf8");
+        writeFileSync(linksPath, "{ not json");
+      });
+    } finally {
+      if (saved !== undefined) writeFileSync(linksPath, saved);
+    }
+    const { c, res, before } = result;
+    messageAnswer("L20", res, T.TEAMS_CARD_UNAVAILABLE_TEXT, "a press whose links file couldn't be read while it waited");
+    await sleep(400);
+    same("L20", [approval(c.action.id).status, allowList().includes("l20-unreadable.example.org"), decidedEvents(c.action.id).length, (await editList()).length - before.edits], ["pending", false, 0, 0], "what the refused decision changed");
+    same("L20", audits().slice(before.audit).filter((line) => line.via === "teams").map(({ at: _at, ts: _ts, ...line }) => line), [{ userId: "user-a", action: "refused", status: 403, reason: "unavailable", approvalId: c.action.id, decision: "approve", via: "teams", conversation: dmOf(AAD.A) }], "the refusal's audit line");
+    same("L20", (await consoleDecide(c.action.id, "reject")).status, 200, "rejecting it in the Console");
+  }
+
   // C9b: decided in the Console first.
   {
     const decided = await consoleDecide(c3.action.id, "approve");
@@ -1026,6 +1070,16 @@ if (PHASE === "main") {
     state.l19 = { code: issued.json.code };
     saveState();
   }
+  // L14b, first half: a code issued as an Admin, then the account demoted (a later second), redeemed after the restart:
+  // the newest-signature memory is gone then, so only the demotion written into the code itself can make it a User's.
+  {
+    const issued = await call("POST", "/user/teams/link-code", as("user-t", "admin"));
+    if (issued.status !== 200 || !issued.json?.code) F("L14b", `a code for user-t: ${issued.status} ${issued.text}`);
+    await sleep(1_200);
+    await call("GET", "/admin/approvals", as("user-t", "user"));
+    state.l14b = { code: issued.json.code };
+    saveState();
+  }
   console.log("restricted ok");
 } else if (PHASE === "held") {
   // L19, second half: after the restart, the code from the late request makes a User's link (the confirmation is the
@@ -1033,6 +1087,11 @@ if (PHASE === "main") {
   {
     same("L19", (await dm("L19", AAD.J, state.l19.code)).map((entry) => entry.body.text), [T.TEAMS_LINKED_REVIEWED_TEXT], "redeeming the code after a restart");
     same("L19", linkRole(AAD.J), "user", "the new link's role after a restart");
+  }
+  // L14b, second half.
+  {
+    same("L14b", (await dm("L14b", AAD.M, state.l14b.code)).map((entry) => entry.body.text), [T.TEAMS_LINKED_REVIEWED_TEXT], "redeeming the code after a restart");
+    same("L14b", linkRole(AAD.M), "user", "the new link's role after a restart");
   }
   // C2h: replies held for approval: no card made or sent; the reply is held as before.
   {

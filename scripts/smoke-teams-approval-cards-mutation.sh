@@ -129,6 +129,10 @@ confirm ignores a later signature|packages/mindstone-gateway/src/teams-links.ts|
 user-api issues without the time|packages/mindstone-gateway/src/user-api.ts|const issued = issueTeamsLinkCode(paths.dataDir, { userId, role, signedAt });|const issued = issueTeamsLinkCode(paths.dataDir, { userId, role });
 paused answers admin-only|packages/mindstone-gateway/src/index.ts|      return listed === "yes" ? true : listed === "stale" ? "paused" : "not_allowed";|      return listed === "yes" ? true : "not_allowed";
 the paused refusal isn't answered as paused|packages/mindstone-gateway/src/index.ts|      if (outcome.code === "paused") return { outcome: "refused", text: TEAMS_CARD_PAUSED_TEXT, keepCard: true };|      void 0;
+an unreadable links file under the lock answers admin-only|packages/mindstone-gateway/src/index.ts|      return "unavailable";|      return "not_allowed";
+the unavailable refusal isn't answered as unavailable|packages/mindstone-gateway/src/index.ts|      if (outcome.code === "unavailable") return { outcome: "refused", text: TEAMS_CARD_UNAVAILABLE_TEXT, keepCard: true };|      void 0;
+the caller check drops unavailable|packages/mindstone-gateway/src/index.ts|  if (verdict !== true) throw new ApprovalCallerRefused(verdict === "paused" {PIPE}{PIPE} verdict === "unavailable" ? verdict : "not_allowed");|  if (verdict !== true) throw new ApprovalCallerRefused(verdict === "paused" ? verdict : "not_allowed");
+confirm ignores a same-second signature|packages/mindstone-gateway/src/teams-links.ts|newest.signedAt >= entry.roleSignedAt|newest.signedAt > entry.roleSignedAt
 EOT
 
 killed=0
@@ -172,7 +176,7 @@ PY
     [[ -z "${TEAMS_CARDS_MUTATION_KEEP_LOGS:-}" ]] || cp "${WORK}/smoke.log" "${TEAMS_CARDS_MUTATION_KEEP_LOGS}/$(echo "${name}" | tr -c 'A-Za-z0-9' '-').log"
     # Which row failed, and its line.
     # A smoke that died without naming a row is named by its phase line (FAIL <phase>: see above), or "no FAIL line".
-    rows="$({ grep -oE '^FAIL (C[0-9]+[a-z]*|L[0-9]+|CP|setup)' "${WORK}/smoke.log" || grep -oE '^FAIL [a-z-]+' "${WORK}/smoke.log" || echo "FAIL no-FAIL-line"; } | sort -u | cut -c6- | tr '\n' ' ')"
+    rows="$({ grep -oE '^FAIL (C[0-9]+[a-z]*|L[0-9]+[a-z]*|CP|setup)' "${WORK}/smoke.log" || grep -oE '^FAIL [a-z-]+' "${WORK}/smoke.log" || echo "FAIL no-FAIL-line"; } | sort -u | cut -c6- | tr '\n' ' ')"
     echo "killed: ${name} [${rows% }] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-200))"
     kills+=("${name} => ${rows% }")
   fi
