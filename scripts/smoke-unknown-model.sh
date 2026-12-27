@@ -17,18 +17,22 @@
 #   C3  the same model on the Responses endpoint still answers
 #   C4  /chat/send and an App Engine run naming the configured model still answer, on that model
 #   C5  the agent alias mindstone/default still answers, on the configured default (beta)
-#   C6  a non-owner naming lmstudio/m1 is not refused: a non-owner never chooses the model and gets the agent's
+#   C6  a non-owner naming lmstudio/m1 (outside their model list) is refused with "That agent isn't available to you."
+#       (#779): 200 with the sentence as the reply, code model_not_found, no provider request
 #   C7  with no routing.defaultModel, the agent alias mindstone/default still answers for an API client, a Console
 #       admin and a Console user (the alias then resolves to itself, and is still not a model the owner names)
 #   K1  the Console (a role header sent) naming it gets the refusal as the assistant's reply: 200, the plain message as
-#       the reply's text, finish_reason stop, no provider request
+#       the reply's text, finish_reason stop, no provider request (a regression row: the reply's form is #638's)
 #   K2  the same streamed: a 200 event stream whose text is the message, ending [DONE], no error event, no provider request
-#   K3  what those two stored: the user's message and a model_not_found event holding the message, never a reply, and
-#       nothing in a Pi session file (on pi-session, C1's turn is found in one, so the look can find a turn)
+#   K3  what those two stored: nothing (#779; before, the user's message and a model_not_found event): no transcript
+#       entry, and nothing in a Pi session file (on pi-session, C1's turn is found in one, so the look can find a turn)
 #   K4  the Console's refused turn gives identity formation back and leaves the conversation's path alone: with setup
 #       finished and the agent's IDENTITY.md gone, a refused first turn (k4a) leaves nothing under identity-formation/
 #       and no new console/paths file, and the next conversation (k4b, a configured model) has one
 #       identity_formation_prompted event
+#   K5  the Console's backstop for a model registry that changes, or can't be read, between the entry point's lookup
+#       and the route's, called directly: the message as the reply, stored as an event (not a reply), the turn counts
+#       as not asked; a caller that forwards no role gets the route's answer as it is
 # Binds gateway port base+133; the stubs pick free ports. Synthetic keys only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -196,10 +200,10 @@ mark = calls("beta").length;
 const c5 = await post("/v1/chat/completions", { model: "mindstone/default", messages: [{ role: "user", content: "which model answers?" }] }, "admin", "c5");
 check("C5", c5.status === 200 && c5.json?.choices?.[0]?.message?.content?.includes("BETA-ANSWERED") && calls("beta").length === mark + 1 && lastModel("beta") === "stub-model",
   `expected 200 from the default beta/stub-model, got ${shown(c5)}`);
-mark = calls("beta").length;
+mark = callCount();
 const c6 = await post("/v1/chat/completions", { model: UNKNOWN, messages: [{ role: "user", content: "which model answers?" }] }, "user", "c6");
-check("C6", c6.status === 200 && c6.json?.choices?.[0]?.message?.content?.includes("BETA-ANSWERED") && calls("beta").length === mark + 1,
-  `expected a non-owner's turn to run on the agent's model (beta), got ${shown(c6)}`);
+check("C6", c6.status === 200 && c6.json?.choices?.[0]?.message?.content === "That agent isn't available to you." && c6.json?.mindstone?.code === "model_not_found" && callCount() === mark,
+  `expected a non-owner's turn naming ${UNKNOWN} to be refused with the User's answer and no provider request, got ${shown(c6)}, provider requests ${callCount() - mark}`);
 
 // K1 to K3: the Console's chat (it forwards the user's role) gets the refusal as the assistant's reply (#638), as the
 // setup line (#561) and the quota refusal (#582) are: the Console shows any non-2xx answer as a provider failure.
@@ -238,17 +242,18 @@ const sessionOf = (marker) => {
 const k3Problems = [];
 for (const id of ["K1", "K2"]) {
   const marker = `${id}-${MODE}-MARKER`;
-  const entries = sessionOf(marker);
-  if (!entries.some((entry) => entry.role === "user" && String(entry.text).includes(marker))) k3Problems.push(`${id}: no stored user message`);
-  const events = entries.filter((entry) => entry.role === "event" && entry.metadata?.event === "model_not_found");
-  if (events.length !== 1 || !plainMessage(events[0].text)) k3Problems.push(`${id}: ${events.length} model_not_found events (expected 1 holding the message)`);
-  const replies = entries.filter((entry) => entry.role === "assistant");
-  if (replies.length) k3Problems.push(`${id}: ${replies.length} stored replies`);
+  // Refused before anything is stored (#779): no transcript holds the message, and no event was written for it.
+  const stored = transcriptFiles.filter((path) => readFileSync(path, "utf8").includes(marker));
+  if (stored.length) k3Problems.push(`${id}: in ${stored.length} transcript file(s)`);
+  const events = sessionOf(marker).filter((entry) => entry.role === "event" && entry.metadata?.event === "model_not_found");
+  if (events.length) k3Problems.push(`${id}: ${events.length} model_not_found event(s) stored`);
   const inSession = sessionFiles.filter((path) => readFileSync(path, "utf8").includes(marker));
   if (inSession.length) k3Problems.push(`${id}: in ${inSession.length} Pi session file(s)`);
 }
 // The control: on pi-session, the turn C1 ran is in a Pi session file, so the look above can find one.
 if (MODE === "pi-session" && !sessionFiles.some((path) => readFileSync(path, "utf8").includes(`C1-${MODE}-MARKER`))) k3Problems.push("control: C1's turn is in no Pi session file");
+// The control for the transcript look: C1's answered turn is in a transcript file.
+if (!transcriptFiles.some((path) => readFileSync(path, "utf8").includes(`C1-${MODE}-MARKER`))) k3Problems.push("control: C1's turn is in no transcript file");
 check("K3", k3Problems.length === 0, k3Problems.join("; "));
 
 // The config writer the bash config() runs, with its switches (NO_DEFAULT, ONBOARDING).
@@ -319,6 +324,30 @@ try {
   check("K4", k4Problems.length === 0, k4Problems.join("; "));
 } finally {
   writeConfig();
+}
+
+// K5 (#779): the Console's backstop, for a model registry that changes, or can't be read, between the entry point's
+// lookup and the route's. No request here reaches it (the entry point refuses first, K3), so it is called directly with
+// the route's refusal: the reply is the message, stored as an event and not a reply, the turn counts as not asked,
+// and a caller that forwards no role gets the route's answer as it is.
+{
+  const gw = await import(`${process.cwd()}/packages/mindstone-gateway/dist/index.js`);
+  const core = await import(`${process.cwd()}/packages/mindstone-core/dist/index.js`);
+  const k5Paths = core.pathsForAgent("default");
+  const k5Key = `agent:default:${MODE}-k5`;
+  const k5Text = `The model ${UNKNOWN} isn't available: no model provider on this gateway has it. K5-${MODE}-MARKER`;
+  const k5Routed = { routed: true, status: 404, body: { ok: false, error: k5Text, code: "model_not_found" } };
+  const k5Turn = { sessionKey: k5Key, agentId: "default", source: { substrate: "openai", channel: "openai-chat-completions", chatType: "internal" }, model: UNKNOWN, paths: k5Paths };
+  const k5Problems = [];
+  const k5Api = gw.consoleUnknownModelBackstop(k5Routed, false, k5Turn);
+  if (k5Api !== k5Routed) k5Problems.push(`a caller that forwards no role got ${JSON.stringify(k5Api).slice(0, 200)}`);
+  if (core.readTranscriptEntries(k5Key, { paths: k5Paths }).length) k5Problems.push("a caller that forwards no role stored an entry");
+  const k5 = gw.consoleUnknownModelBackstop(k5Routed, true, k5Turn);
+  if (!(k5.status === 200 && k5.body?.ok === true && k5.body?.unknownModel === true && k5.body?.entry?.text === k5Text)) k5Problems.push(`the Console's reply: ${JSON.stringify(k5).slice(0, 200)}`);
+  const k5Entries = core.readTranscriptEntries(k5Key, { paths: k5Paths });
+  if (!(k5Entries.length === 1 && k5Entries[0].role === "event" && k5Entries[0].metadata?.event === "model_not_found" && k5Entries[0].text === k5Text)) k5Problems.push(`stored: ${JSON.stringify(k5Entries.map((entry) => [entry.role, entry.metadata?.event]))}`);
+  if (gw.turnNotAsked(k5.body) !== true) k5Problems.push("the refused turn counts as asked (identity formation kept, the path moved on)");
+  check("K5", k5Problems.length === 0, k5Problems.join("; "));
 }
 
 process.exit(failures.length ? 1 : 0);
