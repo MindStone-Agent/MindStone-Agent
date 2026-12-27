@@ -574,15 +574,16 @@ if (PHASE === "links") {
     {
       const rotations = join(userStore("ua-x1"), "classification", "rotations.json");
       const saved = readFileSync(rotations);
-      const auditsBefore = audits().length;
+      // Counted, not sliced: audits() joins every file under admin/ in folder order, so new lines needn't be last.
+      const planUnreadable = () => audits().filter((line) => line.includes('"target":"plan"') && line.includes('"reason":"unreadable"')).length;
+      const auditsBefore = planUnreadable();
       writeFileSync(rotations, "nope");
       try {
         const broken = await call("GET", planPath, as("user-x"));
         same("TR11", [broken.status, broken.json?.error], [503, "the plan could not be read"], "the plan GET with the rotations record damaged");
         same("TR11", (await call("DELETE", planPath, as("user-x"))).status, 503, "the plan DELETE with the rotations record damaged");
         same("TR11", (await call("PUT", planPath, as("user-x"), {})).status, 405, "a PUT of the plan with the rotations record damaged");
-        const lines = audits().slice(auditsBefore).filter((line) => line.includes('"target":"plan"') && line.includes('"reason":"unreadable"'));
-        same("TR11", lines.length, 2, "the plan's 503s are audited");
+        same("TR11", planUnreadable() - auditsBefore, 2, "the plan's 503s are audited (GET and DELETE)");
       } finally {
         writeFileSync(rotations, saved);
       }
