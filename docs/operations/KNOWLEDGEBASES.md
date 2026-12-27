@@ -171,7 +171,7 @@ alike.
   that moment waits for the next chat. The re-embed sends one entry a request
   and starts none while a chat turn is running (a turn running more than 10
   minutes, which may never end, stops holding it), so a turn's own question
-  waits behind one entry at most, even with an embedder that answers one
+  waits behind at most two entries, one per running job, even with an embedder that answers one
   request at a time (and behind one request of memory's re-embed, 4 chunks,
   when memory is being embedded again too). On a gateway that is always answering, the re-embed waits
   for a gap; `kb ingest` works meanwhile. A failed attempt keeps the old
@@ -738,3 +738,8 @@ urls), dedicated search with cited hits, ingest-time-only URL fetching
 chat turn (`memory_recall_injected` + a `kb:`-sourced hit), reference-not-
 memory labeling, and the recall opt-out. No live-provider, cloud-source, or
 embedding claims.
+
+Staleness is tested without waiting on the clock (#479): `smoke:kb-sources` moves the stored `fetchedAt` and a folder
+file's mtime instead of sleeping, and `npm run smoke:kb-sources-mutation` breaks each staleness rule (a URL past
+`refreshMs`, a URL just ingested, a fixed time limit in place of `refreshMs`, the stored fetch time, a changed folder
+file) in a copy of the tree and names the smoke row that catches it.

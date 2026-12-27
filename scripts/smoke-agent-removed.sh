@@ -5,13 +5,14 @@
 # models only, no Docker, no live model. The checks are in scripts/smoke-agent-removed-checks.mjs:
 #   T1  the Console's chat (an Admin): 200 reply, streamed and not; T1b a User, for an agent Users could use; T1c a
 #       direct caller: 410; T1e a request that fails its own identity check learns nothing; T1f a User, for an agent
-#       only Admins could use (and an entry recorded before usersCouldAsk): answered by default, the name nowhere;
+#       only Admins could use (and an entry recorded before usersCouldAsk): "That agent isn't available to you." (#779), the name nowhere;
 #       T1g an Admin, for that agent: the refusal
 #   T2  POST /v1/responses: 410   T3  POST /chat/send: 410   T4  RPC chat.send: 410   T5  App Engine runs: 410
 #   T6  a connector whose routing.defaultAgentId names a removed agent: the reply to each admitted sender, nothing
 #       for an untriggered message, nothing stored, the runtime status names the removal
 #   T7  the delegate tool, for an agent removed while the asking turn ran: the tool's sentence, no child session
-#   T8a an id never removed runs as before (before and after a removal), and a missing record logs nothing;
+#   T8a an id not removed gets a User the same answer as any id they can't use (#779), before and after a removal,
+#       and a missing record logs nothing;
 #   T8b configured wins (a raw re-add runs); T8c made again on the Agents page: out of the record, runs;
 #   T8d ids are matched exactly; T8e a title request is never refused
 #   T9  an unreadable record: read as none, one warning line, the doctor names its path only

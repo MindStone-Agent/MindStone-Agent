@@ -1,6 +1,6 @@
 // The test half of scripts/smoke-teams-links.sh (#491): run by it, with the gateway, the Teams stub and the model stub
-// already up. `node scripts/smoke-teams-links.mjs links` runs TL1 to TL9 and TR1 to TR8; `reset` runs TR9 (classification
-// on, a new gateway process). Exits 1 at the first failed row, naming it.
+// already up. `node scripts/smoke-teams-links.mjs links` runs TL1 to TL9 and TR1 to TR8; `reset` runs TR9 and TR11
+// (classification on, a new gateway process). Exits 1 at the first failed row, naming it.
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -538,6 +538,42 @@ if (PHASE === "links") {
   const overlap = sessionFiles(after).filter((file) => sessionFiles(before).includes(file) && readFileSync(file).includes("TR9-BEFORE"));
   if (overlap.length) F("TR9", `the message after the reset is in the same session file as the one before: ${overlap.join(", ")}`);
   same("TR9", storedIn("TR9-AFTER").install, false, "the install store after the reset");
+  // TR11: after the reset, each of the owner's conversation routes reaches what the next Teams turn reads, under the
+  // rotated key (conversationTurnKey, #782): one row per route, the route writes or reads, then a real Teams turn.
+  {
+    const conversation = encodeURIComponent(`teams:${dmOf(AAD.X)}`);
+    const notePath = `/user/agents/ua-x1/conversations/${conversation}/working-note`;
+    const planPath = `/user/agents/ua-x1/conversations/${conversation}/plan`;
+    const lastPrompt = () => modelRecords().at(-1)?.prompt ?? "";
+    const NOTE = "TR11-NOTE the venue is Room 7";
+    const PLAN = "TR11-PLAN book Room 7";
+    // The working note's PUT and GET.
+    const put = await call("PUT", notePath, as("user-x"), { items: [{ class: "fact", text: NOTE }] });
+    same("TR11", put.status, 200, `the owner's working note PUT after the reset (${put.text})`);
+    const shown = await call("GET", notePath, as("user-x"));
+    const turnKey = shown.json?.sessionKey;
+    same("TR11", [shown.status, typeof turnKey === "string" && turnKey.endsWith(":reset-1"), (shown.json?.items ?? []).map((item) => item.text)], [200, true, [NOTE]], `the owner's working note GET after the reset (${shown.text})`);
+    answered("TR11", await dm("TR11", AAD.X, "TR11-TURN1 hello"), "the Teams turn after the note's PUT");
+    if (!lastPrompt().includes(NOTE)) F("TR11", "the Teams turn after the reset wasn't given the note the owner's PUT wrote");
+    // The working note's DELETE.
+    const cleared = await call("DELETE", notePath, as("user-x"));
+    same("TR11", [cleared.status, cleared.json?.cleared], [200, true], `the owner's working note DELETE after the reset (${cleared.text})`);
+    answered("TR11", await dm("TR11", AAD.X, "TR11-TURN2 hello"), "the Teams turn after the note's DELETE");
+    if (lastPrompt().includes("TR11-NOTE")) F("TR11", "the Teams turn after the owner's DELETE was still given the note");
+    // The plan's GET: a plan under the turn's key, as the todo tool writes one in a turn.
+    const core = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-core/dist/index.js`);
+    const store = core.pathsForAgent("ua-x1", { config: { multiUser: { enabled: true } } });
+    core.writeTodoItems({ sessionKey: turnKey, items: [{ text: PLAN, status: "pending" }] }, store);
+    const plan = await call("GET", planPath, as("user-x"));
+    same("TR11", [plan.status, (plan.json?.items ?? []).map((item) => item.text)], [200, [PLAN]], `the owner's plan GET after the reset (${plan.text})`);
+    answered("TR11", await dm("TR11", AAD.X, "TR11-TURN3 hello"), "the Teams turn with the plan");
+    if (!lastPrompt().includes(PLAN)) F("TR11", "control: the Teams turn after the reset wasn't given the plan under its key");
+    // The plan's DELETE.
+    const planCleared = await call("DELETE", planPath, as("user-x"));
+    same("TR11", [planCleared.status, planCleared.json?.cleared], [200, true], `the owner's plan DELETE after the reset (${planCleared.text})`);
+    answered("TR11", await dm("TR11", AAD.X, "TR11-TURN4 hello"), "the Teams turn after the plan's DELETE");
+    if (lastPrompt().includes("TR11-PLAN")) F("TR11", "the Teams turn after the owner's plan DELETE was still given the plan");
+  }
   console.log("reset ok");
 } else if (PHASE === "approval") {
   // TL12: with replies held for approval, a linked sender is answered as before linking: a User's private replies are
