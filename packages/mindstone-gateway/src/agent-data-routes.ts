@@ -99,30 +99,37 @@ export function conversationIdOf(segment: string): string | undefined {
 
 const NO_PLAN = { ok: false, error: "no plan for that conversation" } as const;
 
-const PLAN_UNREADABLE = { ok: false, error: "the plan could not be read" } as const;
+/** The plan's key can't be worked out (the rotations record can't be read): a 503, audited, never the old key's plan. */
+const PLAN_UNREADABLE: RouteAnswer = { status: 503, body: { ok: false, error: "the plan could not be read" }, audit: { action: "refused", status: 503, reason: "unreadable", target: "plan" } };
 
 /**
  * A conversation's plan (#342 item 3): GET shows it, DELETE clears it. `hold` keeps the store from being removed while
  * the plan is cleared (false: the store is gone, and the answer is `unavailable`). The plan is read and cleared under the
  * key the conversation's turns run under (conversationTurnKey), so after a reset the route shows and clears the plan the
- * next turn reads; a rotations record that can't be read is a 503, never the old key's plan.
+ * next turn reads; a rotations record that can't be read is a 503 (after the method and the tool's switch are checked),
+ * never the old key's plan.
  */
 export function planAnswer(store: AgentDataStore, input: { method: string | undefined; conversationId: string; config: MindStoneConfig | undefined; classification: LoadedClassificationPolicy; hold: () => boolean; unavailable: unknown }): RouteAnswer {
-  let sessionKey: string;
-  try {
-    sessionKey = conversationTurnKey(store.sessionKeyFor(input.conversationId), input.classification, store.paths);
-  } catch {
-    return { status: 503, body: PLAN_UNREADABLE };
-  }
+  const turnKey = (): string | undefined => {
+    try {
+      return conversationTurnKey(store.sessionKeyFor(input.conversationId), input.classification, store.paths);
+    } catch {
+      return undefined;
+    }
+  };
   if (input.method === "GET") {
     // Off (tools.todo.enabled false), no plan is shown, as none is placed in a prompt.
     if (!todoSettings(input.config).enabled) return { status: 404, body: NO_PLAN };
+    const sessionKey = turnKey();
+    if (sessionKey === undefined) return PLAN_UNREADABLE;
     const plan = todoForConsole(input.config, sessionKey, store.paths);
     if (!plan.exists || plan.corrupt || plan.items.length === 0) return { status: 404, body: NO_PLAN };
     return { status: 200, body: { ok: true, items: plan.items, counts: plan.counts, ...(plan.updatedAt ? { updatedAt: plan.updatedAt } : {}) } };
   }
   if (input.method === "DELETE") {
     if (!input.hold()) return { status: 404, body: input.unavailable };
+    const sessionKey = turnKey();
+    if (sessionKey === undefined) return PLAN_UNREADABLE;
     // Clearing always clears what there is, the tool on or off, so a Clear never looks done while a plan stays.
     // Nothing to clear (no file) is the same 404 as GET's.
     if (!clearTodo(sessionKey, store.paths)) return { status: 404, body: NO_PLAN };

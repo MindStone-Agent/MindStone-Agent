@@ -771,6 +771,25 @@ if (PHASE === "links") {
     same("TR11", [plan.status, (plan.json?.items ?? []).map((item) => item.text)], [200, [PLAN]], `the owner's plan GET after the reset (${plan.text})`);
     answered("TR11", await dm("TR11", AAD.X, "TR11-TURN3 hello"), "the Teams turn with the plan");
     if (!lastPrompt().includes(PLAN)) F("TR11", "control: the Teams turn after the reset wasn't given the plan under its key");
+    // A rotations record that can't be read: the plan routes answer 503 (audited), never the old key's plan; a method
+    // the route doesn't take is still its 405.
+    {
+      const rotations = join(userStore("ua-x1"), "classification", "rotations.json");
+      const saved = readFileSync(rotations);
+      const auditsBefore = audits().length;
+      writeFileSync(rotations, "nope");
+      try {
+        const broken = await call("GET", planPath, as("user-x"));
+        same("TR11", [broken.status, broken.json?.error], [503, "the plan could not be read"], "the plan GET with the rotations record damaged");
+        same("TR11", (await call("DELETE", planPath, as("user-x"))).status, 503, "the plan DELETE with the rotations record damaged");
+        same("TR11", (await call("PUT", planPath, as("user-x"), {})).status, 405, "a PUT of the plan with the rotations record damaged");
+        const lines = audits().slice(auditsBefore).filter((line) => line.includes('"target":"plan"') && line.includes('"reason":"unreadable"'));
+        same("TR11", lines.length, 2, "the plan's 503s are audited");
+      } finally {
+        writeFileSync(rotations, saved);
+      }
+      same("TR11", (await call("GET", planPath, as("user-x"))).status, 200, "the plan GET once the record is back");
+    }
     // The plan's DELETE.
     const planCleared = await call("DELETE", planPath, as("user-x"));
     same("TR11", [planCleared.status, planCleared.json?.cleared], [200, true], `the owner's plan DELETE after the reset (${planCleared.text})`);
