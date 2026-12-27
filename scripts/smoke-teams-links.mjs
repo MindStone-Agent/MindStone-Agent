@@ -398,6 +398,41 @@ if (PHASE === "links") {
     same("TR5", (await call("PUT", "/user/teams/link", as("user-x"), { agentId: null })).status, 200, "back to the default");
   }
 
+  // TR12 (#779 parity, on #772): a choice made with /agent that is later removed. Teams answers it by the split the
+  // Console's turn uses: the Console gives one answer to a User's removed agent, another User's agent and an unknown
+  // id, so Teams gives its one line to all three (TR5 has the other two); nothing stored, no model call.
+  {
+    same("TR12", await dm("TR12", AAD.X, "/agent xavier two"), ["Done: Xavier two answers you here now. MindStone Console shows the same choice."], "choosing Xavier two with /agent");
+    same("TR12", (await linkOf("user-x")).agentId, "ua-x2", "the choice /agent stored");
+    const removed = await call("DELETE", "/user/agents/ua-x2", as("user-x"));
+    if (removed.status >= 300) F("TR12", `removing Xavier two: ${removed.status} ${removed.text}`);
+    const listed = await call("GET", "/user/agents", as("user-x"));
+    if (listed.text.includes('"ua-x2"')) F("TR12", `Xavier two is still listed after its removal: ${listed.text}`);
+    const before = modelRecords().length;
+    same("TR12", await dm("TR12", AAD.X, "TR12-MARK hello"), [UNAVAILABLE], "the Teams reply after the chosen agent was removed");
+    same("TR12", modelRecords().length, before, "model calls for the removed choice");
+    same("TR12", storedIn("TR12-MARK"), nowhere, "where the message to the removed choice was stored");
+    // The Console's turn for the same three, as the Console sends it (chat scope, signed, the model named).
+    const consoleTurn = async (model) => {
+      const identity = { "x-mindstone-user-role": "user", "x-mindstone-user-id": "user-x", "x-mindstone-conversation-id": "tr12-console" };
+      const body = { model, messages: [{ role: "user", content: "TR12-CONSOLE hello" }] };
+      const res = await fetch(`${BASE}/v1/chat/completions`, { method: "POST", headers: { authorization: `Bearer ${process.env.TL_GATEWAY_TOKEN}`, "content-type": "application/json", ...signedHeaders({ privateKey, headers: identity, scope: "chat", model }) }, body: JSON.stringify(body) });
+      const json = await res.json().catch(() => null);
+      // Apart from the response's id, its timestamp and the echoed request model (#779's own comparison).
+      if (json && typeof json === "object") { delete json.id; delete json.created; delete json.model; }
+      return { status: res.status, body: json };
+    };
+    const removedAnswer = await consoleTurn("mindstone/ua-x2");
+    const othersAnswer = await consoleTurn("mindstone/ua-y1");
+    const unknownAnswer = await consoleTurn("mindstone/ua-nope");
+    if (removedAnswer.status === 200 && JSON.stringify(removedAnswer.body).includes("CHAT-REPLY-OK")) F("TR12", "control: the Console's turn ran on the removed agent");
+    same("TR12", removedAnswer, othersAnswer, "the Console's answer for a removed agent and for another User's (one answer)");
+    same("TR12", removedAnswer, unknownAnswer, "the Console's answer for a removed agent and for an unknown id (one answer)");
+    same("TR12", modelRecords().length, before, "model calls for the Console's three turns");
+    same("TR12", storedIn("TR12-CONSOLE"), nowhere, "where the Console's refused turns were stored");
+    same("TR12", (await call("PUT", "/user/teams/link", as("user-x"), { agentId: null })).status, 200, "back to the default");
+  }
+
   // TR6: the Admin's revoke (the Console's call when it disables or deletes an account).
   {
     const revoked = await call("DELETE", "/admin/teams/links/user-x", as("user-a", "admin"));

@@ -21,6 +21,8 @@ set -euo pipefail
 #        answered as an unlinked sender's
 #   TR7  the User's unlink
 #   TR8  the routes' access: unsigned refused, a User can't list or revoke links
+#   TR12 a choice made with /agent that is later removed: Teams answers it with its one line, as the Console's turn
+#        gives one answer to a removed agent, another User's and an unknown id (#779 parity)
 #   TR10 a links file that can't be read: a linked sender is never answered as an unlinked one
 #   TR9  the owner reset of a User's Teams conversation (#531): off with classification off; the owner's own
 #        agent only, one answer for another User's agent and a missing one; the next message is in a new session
@@ -123,6 +125,8 @@ c["multiUser"] = {"enabled": os.environ["TL_MULTI_USER"] == "on"}
 c.setdefault("gateway", {})["auth"] = {"mode": "token", "tokenEnv": "TL_GATEWAY_TOKEN"}
 c["gateway"]["consoleIdentity"] = {"publicKeys": [json.loads(os.environ["TL_IDENTITY_KEYS"])["publicKey"]]}
 c["gateway"]["admin"] = {"tokenEnv": "TL_ADMIN_TOKEN"}
+# TR12 compares a Teams reply with the Console's turn, which comes in on chat completions.
+c["gateway"]["http"] = {**c["gateway"].get("http", {}), "chatCompletions": {"enabled": True}}
 c["session"] = {"mode": "per_surface"}
 if os.environ["TL_CLASSIFICATION"] == "on":
     c["classification"] = {"enabled": True}
