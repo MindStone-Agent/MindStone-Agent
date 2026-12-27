@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, relative as relativePath, resolve 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import { MockMindStoneProvider } from "./mock-provider.js";
+import { AGENT_NOT_CONFIGURED_TEXT, MODEL_NOT_LISTED_CODE, MODEL_NOT_LISTED_TEXT, UNKNOWN_MODEL_CODE, UNKNOWN_MODEL_STATUS, USER_AGENT_NOT_AVAILABLE, agentIdRefused, namesUnlistedId, requestedAgentId, requestedRpcAgentId, unknownModelRefusal as turnUnknownModelRefusal, userNamesUnlistedId } from "./turn-id-rule.js";
 import {
   consoleIdentityKeys,
   forwardedIdentityCheck,
@@ -109,11 +110,13 @@ import {
   type TurnCaller,
 } from "./user-agents.js";
 import { finishRemovalsAtStart, handleUserRequest, type UserApiDeps } from "./user-api.js";
-import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, testTurnPause } from "./store-work.js";
-import { conversationIdOf, learnedListAnswer, learnedUndoAnswer, memorySettingsAnswer, memoryWeightsAnswer, planAnswer, workingNoteAnswer, type AgentDataStore, type LoadedConfig, type WorkingNoteSettings } from "./agent-data-routes.js";
+import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, storeLive, testTurnPause } from "./store-work.js";
+import { conversationIdOf, conversationTurnKey, learnedListAnswer, learnedUndoAnswer, memorySettingsAnswer, memoryWeightsAnswer, planAnswer, workingNoteAnswer, type AgentDataStore, type LoadedConfig, type WorkingNoteSettings } from "./agent-data-routes.js";
 import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
 import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
 import { adminAgentsWriteDepsWithLock, withAdminWriteLock } from "./admin-write-lock.js";
+import { handleUsersAgentsRequest } from "./users-agents-api.js";
+import { USERS_AGENTS_OFF_CODE, USERS_AGENTS_OFF_TEXT, readMultiUserMigrationMarker } from "@mindstone-agent/core";
 import { AGENT_RENAME_PROPOSAL_INSTRUCTIONS, renameTargetOf } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
@@ -125,7 +128,6 @@ import {
   lowerConversationLevelForRewind,
   noticeSurfaceOf,
   recordTurnClassification,
-  rotatedSessionKey,
   withConversationClassificationLock,
   classificationModelCheck,
   ClassificationModelCheckError,
@@ -295,6 +297,12 @@ import {
   knowledgebasesDirFromConfig,
   personaKnowledgebasesDir,
   reembedStaleKnowledgebase,
+  resetUserAgentKnowledgebaseReembed,
+  userAgentKbJobKey,
+  userAgentKnowledgebaseTargets,
+  type UserAgentKnowledgebaseTarget,
+  type KbVectorsWriteResult,
+  type MemoryEmbeddingProvider,
   knowledgebaseReembedState,
   resetKnowledgebaseReembed,
   waitWhileTurnsRun,
@@ -1392,6 +1400,7 @@ export function userApiDeps(): UserApiDeps {
       return identity.state === "signed" && identity.scope === "request";
     },
     holdStore: (req, paths) => holdStoreFor(req, paths),
+    classification: classificationPolicyFor,
     workingNoteSettings: workingNoteSettingsView,
     loadConfigUnderLock: adminConfigUnderLock,
     unindexMemoryFiles,
@@ -1414,46 +1423,15 @@ async function userAgentModelRequestRefusal(config: MindStoneConfig | undefined,
   return undefined;
 }
 
-/** The status and code of a turn refused for naming a model the gateway doesn't have (#638). */
-const UNKNOWN_MODEL_STATUS = 404;
-const UNKNOWN_MODEL_CODE = "model_not_found";
-/** How much of a requested model id the refusal repeats. */
-const UNKNOWN_MODEL_SHOWN_MAX = 200;
-
-/**
- * The refusal a turn gets when the owner names a model the gateway's model registry doesn't have (#638). Pi runs an
- * id it doesn't know on another model (the configured default, else the first it has), while the reply named the
- * requested one: a user saw a model answer that never did. Only an id the owner's request names is checked, and only
- * when the gateway would run that id as a model: an agent alias (`mindstone/<agentId>`), the agent's or the install's
- * own model setting, a User agent's fixed model and a non-owner's request (which never chooses the model) run as
- * before. A provider with no model registry (the mock route) runs any id. Undefined: the turn may run.
- */
-async function unknownModelRefusal(input: {
+/** The provider step of the turn id rule (turn-id-rule.ts), with this gateway's model resolution. */
+function unknownModelRefusal(input: {
   config: MindStoneConfig | undefined;
   agentId: string;
   metadata: Record<string, unknown> | undefined;
   audience: RouteAudience;
   provider: MindStoneModelProvider | undefined;
 }): Promise<string | undefined> {
-  if (!input.provider?.knowsModel) return undefined;
-  const requested = input.metadata?.model;
-  if (typeof requested !== "string" || !requested) return undefined;
-  // Only the owner chooses the model (a User agent's own turn is "agent_owner", its model fixed), and an agent alias
-  // names the agent, not a model. Both are checked here, not through the resolved model below: with no
-  // routing.defaultModel an alias resolves to itself (mindstone/<agentId>), which that check can't tell from a model id.
-  if (input.audience !== "owner" || isAgentModelAlias(requested, input.config)) return undefined;
-  // The model the turn would run on is the requested id only when the owner names a model, not an agent alias.
-  if (resolveRouteModel(input.config, input.agentId, input.metadata, input.audience).id !== requested) return undefined;
-  let known: boolean;
-  try {
-    known = await input.provider.knowsModel(requested);
-  } catch {
-    // The registry couldn't be read: the turn reports that failure itself.
-    return undefined;
-  }
-  if (known) return undefined;
-  const shown = requested.length > UNKNOWN_MODEL_SHOWN_MAX ? `${requested.slice(0, UNKNOWN_MODEL_SHOWN_MAX)}...` : requested;
-  return `The model ${shown} isn't available: no model provider on this gateway has it. Choose another model, or add the provider that serves it.`;
+  return turnUnknownModelRefusal({ ...input, routeModelId: () => resolveRouteModel(input.config, input.agentId, input.metadata, input.audience).id });
 }
 
 function resolveProvider(config: MindStoneConfig | undefined, agentPaths?: AgentPaths): MindStoneModelProvider | undefined {
@@ -2137,25 +2115,26 @@ async function proposalRepairAnswer(config: MindStoneConfig | undefined, modelId
 export function agentIdFromModel(config: MindStoneConfig | undefined, model: string, metadataAgentId: unknown, audience: RouteAudience = "owner"): string {
   if (typeof metadataAgentId === "string" && metadataAgentId) return metadataAgentId;
   const m = /^mindstone\/([A-Za-z0-9_.-]+)$/.exec(model);
-  // Users' agents on (#391): a "ua-" id names that User agent, never "default"; its owner is checked where its store is
-  // resolved (turnAgentStore), and anyone else is refused. A model that spells one another way than `mindstone/<id>`
-  // (another case, full-width forms, spaces, zero-width or control characters, more than one slash, no "mindstone/") is
-  // refused too: never the default agent. Other strings that are not a ua- id keep the fallback to "default".
-  if (m && multiUserEnabled(config) && claimsUserAgent(m[1])) return m[1];
-  if (multiUserEnabled(config) && looksLikeUserAgentModel(model)) return NOT_A_USER_AGENT_ID;
+  // Exact identity (#555): only a `mindstone/<id>` written exactly names an agent. Users' agents on (#391): an exact
+  // "ua-" id names that User agent, never "default"; its owner is checked where its store is resolved (turnAgentStore).
+  // Any other spelling is not an agent: it resolves to "default" here, and the turn id rule (turn-id-rule.ts) decides
+  // in consoleTurnCaller: a User's id outside their list is refused (#779); from the service token or an Admin, a
+  // `mindstone/` model that isn't exactly in the caller's list is refused, and a model written without exactly that
+  // prefix is a provider's model id, answered only when the turn's provider has it.
+  if (m && multiUserEnabled(config) && m[1].startsWith("ua-")) return m[1];
   if (m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]) && mayAddressAgent(config, m[1], audience)) return m[1];
+  // Users' agents off (#555): an exact User agent model is refused (consoleTurnCaller answers that they are off), never
+  // answered by the default agent. A configured agent whose id takes the prefix keeps working while off.
+  if (m && !multiUserEnabled(config) && m[1].startsWith("ua-") && !(config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]))) return NOT_A_USER_AGENT_ID;
   return "default";
 }
 
-/** A refused stand-in for a model that looks like a User agent but isn't written exactly (#391): never a valid id. */
+/** A refused stand-in for an exact User agent model while Users' agents are off (#555): never a valid id. */
 const NOT_A_USER_AGENT_ID = "ua-";
 
-/** A model id that spells a User agent's, folded as below, with or without "mindstone/" (the hyphen only). */
-function looksLikeUserAgentModel(model: string): boolean {
-  // Folded the way session keys are (#391): whatever its case, full-width forms, spaces, or zero-width and control
-  // characters, a spelling of a ua- id is answered as an agent this request can't use.
-  const folded = model.normalize("NFKC").replace(/[\s\p{Cc}\p{Cf}]/gu, "").toLowerCase();
-  return /^(mindstone\/+)?ua-/.test(folded);
+/** The model ids a caller's own model list holds (openAiModels): the list the turn id rule checks (turn-id-rule.ts). */
+function listedModelIds(config: MindStoneConfig | undefined, audience: RouteAudience, caller: TurnCaller): string[] {
+  return (openAiModels(config, audience, caller) as { data: Array<{ id: string }> }).data.map((entry) => entry.id);
 }
 
 // mayAddressAgent (#137) is core's (config/removed-agents.ts): the Agents page records with it whether Users could use
@@ -2189,8 +2168,17 @@ function removedAgentFor(config: MindStoneConfig | undefined, namedId: string | 
  * never the user, sender, session or message.
  */
 const AGENT_REMOVED_LOG_SURFACES: ReadonlySet<string> = new Set(["openai-chat-completions", "openai-responses", "gateway-rpc", "gateway-rest", "gateway-app-engine", "connector", "delegate"]);
-function logAgentRemoved(surface: string, agentId: string, connectorId?: string, hold?: "reply not sent: approval_required"): void {
+function logAgentRemoved(surface: string, agentId: string, connectorId?: string, hold?: "reply not sent: approval_required", code?: string): void {
   const listed = AGENT_REMOVED_LOG_SURFACES.has(surface) ? surface : "unlisted";
+  // Users' agents off (#555): the same answer, its own line (no id: the model named one only by its spelling).
+  if (code === MODEL_NOT_LISTED_CODE) {
+    console.warn(`[mindstone] model_not_found: a ${listed} turn named an id that isn't in its caller's model list and was refused; nothing was stored.`);
+    return;
+  }
+  if (code === USERS_AGENTS_OFF_CODE) {
+    console.warn(`[mindstone] multi_user_off: a ${listed} turn named a User agent while Users' agents are off and was refused; nothing was stored.`);
+    return;
+  }
   const connector = listed === "connector" && connectorId && getConnector(connectorId as Parameters<typeof getConnector>[0]) ? ` ${connectorId}` : "";
   console.warn(`[mindstone] agent_removed: a ${listed}${connector} turn${hold ? ` (${hold})` : ""} named a removed agent (${shownInMessage(agentId, 64)}) and was refused; nothing was stored.`);
 }
@@ -2571,59 +2559,238 @@ function decodedKnowledgebaseFolderName(segment: string): string | undefined {
 /**
  * After an owner's turn, a KB whose vectors another embedding model made is
  * embedded again in the background from its index (#151), as memory's chunks
- * are by the backfill (#140). One KB at a time, off the turn (nothing here can
+ * are by the backfill (#140). One KB a job, off the turn (nothing here can
  * fail or slow the reply); a private KB being ingested is left for later. A KB
  * over KB_REEMBED_LIMITS.maxEntries keeps word match until `kb ingest`. Once a
- * scan finds nothing stale or waiting for this model, scans pause for
+ * job finds nothing stale or waiting for this model, that scope's jobs pause for
  * KB_REEMBED_LIMITS.retryAfterMs or until the model changes: a KB made stale
  * later (a CLI ingest with another embedder, a restored file) is still found.
+ *
+ * One job per scope (#767): the install's (its own and the personas' KBs, with the install's Auto Recall on) is one,
+ * and each User agent's own Documents is its own, keyed by its in-flight key (userAgentKbJobKey). An owner's turn
+ * starts the install's job and every listed User agent's job, each unless that scope's job is already queued or
+ * running; a User agent's own turn starts its own store's job only. A User store's job runs whatever the install's
+ * Auto Recall says (a User agent's recall is its own Ranked Recall), with its own target
+ * (userAgentKnowledgebaseTargets), as background work in that store (inLiveStore), and stops when its agent is removed.
+ * At most KB_REEMBED_MAX_JOBS jobs run at once; the others wait in a first-in, first-out queue, never dropped. A job's
+ * checks (the config, the pause, its store's listing and folder checks) run when it starts, not when it was queued.
+ * Before each batch (one entry a request) a job reads the config again and stops when the embedder's destination
+ * (provider, model, address and key, as resolved) changes; a User store's job also stops when Users' agents are turned
+ * off or its store is no longer listed, and the install's job when its Auto Recall or knowledge base recall is turned
+ * off. At most one entry in flight per running job (so at most two) reaches the old destination after a change. A stopped job records nothing for that
+ * knowledge base and sets no pause, so a chat after it stops queues it again. The queue is in memory: a restart loses it, and
+ * the next chat scans again. Each scope has its own pause after a
+ * clean job; the install's also ends when its Auto Recall is turned on. Log and audit lines name a User agent's
+ * knowledge base by its kind only, never the agent: the Admin reads them.
  */
-let kbReembedRunning = false;
-let kbReembedClean: { spec: string; at: number } | undefined;
-/** Admin resets so far (#166): a scan that began before one doesn't set the pause again. */
+const KB_REEMBED_MAX_JOBS = 2;
+/** The install's scope: its own and the personas' knowledge bases. No User store's key is this (they start "ua-"). */
+const KB_REEMBED_INSTALL_SCOPE = ":install";
+type KbReembedJob = { scope: string; agentId?: string };
+/** The scopes whose job is queued or running: one job per scope at a time (#767). */
+const kbReembedScheduled = new Set<string>();
+const kbReembedQueue: KbReembedJob[] = [];
+let kbReembedJobsRunning = 0;
+/** Each scope's pause after a clean job, by its scope. */
+const kbReembedClean = new Map<string, { spec: string; fingerprint: string; at: number }>();
+class KbReembedStoreGone extends Error {}
+/** A job's check before a batch found the embedder's destination changed, its store not listed, or the install's recall off (#767). */
+class KbReembedStopped extends Error {}
+/** Admin resets so far (#166): a job that began before one doesn't set the pause again. */
 let kbReembedResets = 0;
 
 /** After an admin reset (#158 review, #166): the next owner chat scans again, whatever a running scan finds. */
 function noteKbReembedReset(): void {
-  kbReembedClean = undefined;
+  kbReembedClean.clear();
   kbReembedResets += 1;
 }
 
-function queueKnowledgebaseReembed(config: MindStoneConfig | undefined): void {
-  if (kbReembedRunning) return;
-  kbReembedRunning = true;
+/** A User agent's store's scope: its Documents KB's in-flight key (#767). */
+function userAgentKbReembedScope(agentId: string): string {
+  return userAgentKbJobKey(agentId, SHARED_DOCUMENTS_KB.id);
+}
+
+/**
+ * One User agent's own Documents scanned, in its store: undefined when its agent is gone (#767). `job` is the job's own
+ * check before each batch (it throws to stop the job) and whether that check has stopped it: a stopped job records
+ * nothing for the knowledge base.
+ */
+function reembedUserAgentStore(target: UserAgentKnowledgebaseTarget, embedder: MemoryEmbeddingProvider, now: string, job: { check: () => void; stopped: () => boolean }) {
+  return inLiveStore(target.paths, () => reembedStaleKnowledgebase({
+    kbDirs: [{ dir: target.dir, store: target }],
+    embedder,
+    now,
+    // Its own store's key only: an ingest of another store or of the install never holds it back (#767).
+    claim: ({ kbId }) => (PRIVATE_KB_INGESTS.has(userAgentKbJobKey(target.storeKey, kbId)) ? undefined : () => undefined),
+    live: () => storeLive(target.paths) && !job.stopped(),
+    beforeBatch: async () => {
+      await waitWhileTurnsRun(() => turnsInFlight.values());
+      // A removal marked meanwhile: stop, so the removal doesn't wait out the run.
+      if (!storeLive(target.paths)) throw new KbReembedStoreGone();
+      job.check();
+    },
+  }));
+}
+
+/** Queues a scope's job, unless that scope's job is already queued or running (#767). */
+function scheduleKbReembed(job: KbReembedJob): void {
+  if (kbReembedScheduled.has(job.scope)) return;
+  kbReembedScheduled.add(job.scope);
+  kbReembedQueue.push(job);
+}
+
+/** Starts queued jobs, first in first out, while fewer than KB_REEMBED_MAX_JOBS run; again as each one ends. */
+function pumpKbReembedJobs(): void {
+  while (kbReembedJobsRunning < KB_REEMBED_MAX_JOBS) {
+    const job = kbReembedQueue.shift();
+    if (!job) return;
+    kbReembedJobsRunning += 1;
+    runKbReembedJob(job)
+      .catch((error: unknown) => {
+        console.warn(`[mindstone] knowledge base re-embed failed: ${error instanceof Error ? error.message : String(error)}`);
+      })
+      .finally(() => {
+        kbReembedJobsRunning -= 1;
+        kbReembedScheduled.delete(job.scope);
+        pumpKbReembedJobs();
+      });
+  }
+}
+
+/**
+ * `agentPaths`: a User agent's own turn (agent_owner), which starts its own store's job only (#767). Absent: an
+ * owner's turn, which starts the install's job and every listed User agent's.
+ */
+function queueKnowledgebaseReembed(config: MindStoneConfig | undefined, agentPaths?: AgentPaths): void {
+  const ownStore = agentPaths && isUserAgentStore(agentPaths) ? agentPaths : undefined;
+  setImmediate(() => {
+    try {
+      if (ownStore) {
+        scheduleKbReembed({ scope: userAgentKbReembedScope(ownStore.agentId), agentId: ownStore.agentId });
+      } else {
+        scheduleKbReembed({ scope: KB_REEMBED_INSTALL_SCOPE });
+        for (const target of userAgentKnowledgebaseTargets(config, { paths: runtimePathsFromEnv() }).targets) {
+          scheduleKbReembed({ scope: userAgentKbReembedScope(target.storeKey), agentId: target.storeKey });
+        }
+      }
+    } catch (error) {
+      console.warn(`[mindstone] knowledge base re-embed failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    pumpKbReembedJobs();
+  });
+}
+
+/** One scope's job, when it starts: the install's (no `agentId`) or one User agent's own Documents. */
+function runKbReembedJob(job: KbReembedJob): Promise<void> {
   // Background work for no one turn: counted as the system's, never the turn that started it (#323).
-  void withUsageAttribution(SYSTEM_USAGE, () => (async () => {
+  return withUsageAttribution(SYSTEM_USAGE, () => (async () => {
     await new Promise<void>((resolve) => setImmediate(resolve));
-    if (config?.knowledgebases?.recall?.enabled === false || !isAutoRecallEnabled(config)) return;
+    // The config as it is when the job starts, as the memory re-embed reads it, never a chat's from before: every
+    // setting below (the embedder and its key, Auto Recall, the knowledge base folders, the switch) comes from it.
+    const config = loadGatewayConfig().config;
+    if (config?.knowledgebases?.recall?.enabled === false) return;
+    // The embedder as resolved (its provider, model, address and key), the identity the memory re-embed compares. Taken
+    // before the embedder is built, so a change between the two stops the job at its first batch.
+    const embedderAtStart = JSON.stringify(resolveMemoryEmbeddingProviderConfig(config) ?? null);
     const embedder = createMemoryEmbeddingProvider(config, process.env, { timeoutMs: KB_EMBED_LIMITS.requestTimeoutMs });
     if (!embedder) return;
     const spec = memoryEmbeddingSpec(embedder);
-    if (kbReembedClean?.spec === spec && Date.now() - kbReembedClean.at < KB_REEMBED_LIMITS.retryAfterMs) return;
-    const resetsAtStart = kbReembedResets;
     const paths = runtimePathsFromEnv();
-    const personasDir = personasDirFromConfig(config, paths);
-    const kbDirs = [
-      { dir: knowledgebasesDirFromConfig(config, paths) },
-      ...discoverMindStonePersonas(personasDir).flatMap((persona) => {
-        const dir = readablePersonaKnowledgebasesDir(persona.dir);
-        return dir ? [{ dir, personaId: persona.id }] : [];
-      }),
-    ];
-    const result = await reembedStaleKnowledgebase({
-      kbDirs,
-      embedder,
-      now: new Date().toISOString(),
-      // A KB being ingested is skipped, never held: the owner's own ingest
-      // always goes ahead, and writeKbVectors keeps the newer ingest's vectors
-      // if they overlap (#156 review).
-      claim: ({ personaId, kbId }) => (PRIVATE_KB_INGESTS.has(personaId ? `${personaId}/${kbId}` : sharedKbKey(kbId)) ? undefined : () => undefined),
-      beforeBatch: async () => {
-        await waitWhileTurnsRun(() => turnsInFlight.values());
-      },
-    });
-    const done = result.reembedded;
-    if (done) {
+    // Before each batch, after any wait for turns, the config is read again: the job stops when the embedder's
+    // destination changed, for a User store's job when its store is no longer listed (Users' agents turned off
+    // included), and for the install's job when its Auto Recall or knowledge base recall is turned off. At most one
+    // entry in flight per running job (so at most two) reaches the old destination after a change; the stopped job records nothing, sets no pause, and
+    // a chat after it stops queues its scope again.
+    let stopped = false;
+    const check = () => {
+      const current = loadGatewayConfig().config;
+      if (
+        JSON.stringify(resolveMemoryEmbeddingProviderConfig(current) ?? null) !== embedderAtStart
+        || (job.agentId !== undefined && !userAgentKnowledgebaseTargets(current, { paths, agentId: job.agentId }).targets.some((listed) => listed.storeKey === job.agentId))
+        || (job.agentId === undefined && (!isAutoRecallEnabled(current) || current?.knowledgebases?.recall?.enabled === false))
+      ) {
+        stopped = true;
+        throw new KbReembedStopped();
+      }
+    };
+    const jobChecks = { check, stopped: () => stopped };
+    // The install's Auto Recall is in the install's pause: a job while it was off looked at no install KB, so turning
+    // it on ends the pause.
+    const fingerprint = job.agentId === undefined ? JSON.stringify([isAutoRecallEnabled(config)]) : "";
+    const clean = kbReembedClean.get(job.scope);
+    if (clean?.spec === spec && clean.fingerprint === fingerprint && Date.now() - clean.at < KB_REEMBED_LIMITS.retryAfterMs) return;
+    const resetsAtStart = kbReembedResets;
+    const now = new Date().toISOString();
+    let done: { kbId: string; personaId?: string; storeKey?: string; vectors: KbVectorsWriteResult; gaveUp?: true } | undefined;
+    let deferred = 0;
+    if (job.agentId === undefined) {
+      // The install's and personas' KBs, with the install's Auto Recall on.
+      const kbDirs = !isAutoRecallEnabled(config) ? [] : [
+        { dir: knowledgebasesDirFromConfig(config, paths) },
+        ...discoverMindStonePersonas(personasDirFromConfig(config, paths)).flatMap((persona) => {
+          const dir = readablePersonaKnowledgebasesDir(persona.dir);
+          return dir ? [{ dir, personaId: persona.id }] : [];
+        }),
+      ];
+      const result = kbDirs.length === 0 ? { deferred: 0 } : await reembedStaleKnowledgebase({
+        kbDirs,
+        embedder,
+        now,
+        // A KB being ingested is skipped, never held: the owner's own ingest
+        // always goes ahead, and writeKbVectors keeps the newer ingest's vectors
+        // if they overlap (#156 review).
+        claim: ({ personaId, kbId }) => (PRIVATE_KB_INGESTS.has(personaId ? `${personaId}/${kbId}` : sharedKbKey(kbId)) ? undefined : () => undefined),
+        live: () => !stopped,
+        beforeBatch: async () => {
+          await waitWhileTurnsRun(() => turnsInFlight.values());
+          check();
+        },
+      });
+      done = result.reembedded;
+      deferred = result.deferred;
+    }
+    // A User agent's own Documents: its store listed again now, as the switch, the agent index and its store's checks
+    // are when the job starts. A store that can't be read is counted and skipped; its error names its path, with its
+    // agent's id, so only the count is logged.
+    const stores = job.agentId === undefined ? [] : userAgentKnowledgebaseTargets(config, { paths, agentId: job.agentId }).targets;
+    let unreadable = 0;
+    for (const target of stores) {
+      let store: Awaited<ReturnType<typeof reembedUserAgentStore>>;
+      try {
+        store = await reembedUserAgentStore(target, embedder, now, jobChecks);
+      } catch {
+        unreadable += 1;
+        continue;
+      }
+      if (!store) continue;
+      deferred += store.deferred;
+      if (store.reembedded) {
+        done = store.reembedded;
+        break;
+      }
+    }
+    // Stopped by its check before a batch: nothing recorded, no pause, no audit or log line (as the memory re-embed).
+    if (stopped) return;
+    if (unreadable > 0) console.warn(`[mindstone] ${unreadable} User agent Documents knowledge base(s) couldn't be read this scan; tried again later`);
+    if (done?.storeKey) {
+      // A User agent's knowledge base: named by its kind only, in the log and the audit, never by its agent.
+      appendAdminAudit(paths.dataDir, {
+        userId: "gateway",
+        action: "kb_reembedded",
+        scope: "user_agent",
+        knowledgebase: done.kbId,
+        embeddingProvider: spec,
+        vectors: done.vectors.state,
+        ...(done.vectors.state === "missing" ? { reason: done.vectors.reason } : {}),
+        ...(done.gaveUp ? { gaveUp: true } : {}),
+        ...(done.vectors.state === "missing" && done.vectors.superseded ? { superseded: true } : {}),
+        ...(done.vectors.state === "missing" && done.vectors.cause ? { cause: done.vectors.cause } : {}),
+      });
+      if (done.vectors.state === "ready") console.info(`[mindstone] a User agent's Documents knowledge base embedded again for ${spec}`);
+      else if (done.gaveUp) console.warn(`[mindstone] stopped embedding a User agent's Documents knowledge base again for ${spec} after ${KB_REEMBED_LIMITS.maxFailures} failures; it uses word match until the Admin's retry for User agents' knowledge bases`);
+      else if (done.vectors.superseded) console.info("[mindstone] a User agent's Documents knowledge base was indexed while it was embedded again; the newer vectors are kept");
+      else console.warn(`[mindstone] a User agent's Documents knowledge base not embedded again for ${spec} (word match meanwhile; retried later): ${done.vectors.reason}`);
+    } else if (done) {
       const where = `${done.personaId ? `${done.personaId}/` : ""}${done.kbId}`;
       appendAdminAudit(paths.dataDir, {
         userId: "gateway",
@@ -2642,16 +2809,11 @@ function queueKnowledgebaseReembed(config: MindStoneConfig | undefined): void {
       else if (done.gaveUp) console.warn(`[mindstone] stopped embedding knowledge base ${where} again for ${spec} after ${KB_REEMBED_LIMITS.maxFailures} failures; it uses word match until it is tried again (the Console's Try again, or the reembed route) or ingested again`);
       else if (done.vectors.superseded) console.info(`[mindstone] knowledge base ${where} was ingested while it was embedded again; any vectors the ingest wrote are kept`);
       else console.warn(`[mindstone] knowledge base ${where} not embedded again for ${spec} (word match meanwhile; retried later): ${done.vectors.reason}`);
-    } else if (result.deferred === 0 && kbReembedResets === resetsAtStart) {
-      kbReembedClean = { spec, at: Date.now() };
+    } else if (deferred === 0 && kbReembedResets === resetsAtStart && (job.agentId === undefined || stores.length > 0)) {
+      // A store job that found its store not listed (Users' agents off, the agent index unreadable) looked at nothing.
+      kbReembedClean.set(job.scope, { spec, fingerprint, at: Date.now() });
     }
-  })(), { replace: true })
-    .catch((error: unknown) => {
-      console.warn(`[mindstone] knowledge base re-embed failed: ${error instanceof Error ? error.message : String(error)}`);
-    })
-    .finally(() => {
-      kbReembedRunning = false;
-    });
+  })(), { replace: true });
 }
 
 /**
@@ -2806,7 +2968,7 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
       senderId: string;
       sessionKey: string;
       /** The request names an agent the Admin removed (#675): the entry point refuses it before anything is stored or asked. */
-      removed?: { id: string; code: string; text: string };
+      removed?: { id: string; code: string; text: string; status?: number };
     } {
   const forwarded = forwardedUser(req);
   const roleHeaderSent = roleHeaderSentOf(req);
@@ -2840,14 +3002,29 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   // A removed agent (#675), beside the model-to-agent resolution above: the id the request names (an unsigned owner's
   // metadata.agentId, else the model's `mindstone/<id>`), never the resolved one, which is already `default`. Not for
   // the gateway's own title and summary requests. A User is told only about an agent Users could use when it was
-  // removed; for any other, the request goes on as for an id the User can't use.
-  let removed: { id: string; code: string; text: string } | undefined;
+  // removed; for any other, the request goes on to the User's rule below, as an id the User can't use.
+  let removed: { id: string; code: string; text: string; status?: number } | undefined;
   if (!isTitleRequest(config, input.model) && !isSummaryRequest(config, input.model)) {
     const namedAgentId = typeof metadata.agentId === "string" && metadata.agentId ? metadata.agentId : /^mindstone\/([A-Za-z0-9_.-]+)$/.exec(model)?.[1];
     const removedEntry = removedAgentFor(config, namedAgentId);
     if (removedEntry && (audience === "owner" || removedEntry.usersCouldAsk === true)) removed = { id: removedEntry.id, ...removedAgentRefusal(removedEntry) };
   }
+  // Users' agents off (#555): a turn naming a User agent's model gets "Users' agents are off on this install", with
+  // nothing stored and no model asked (the removed agent's answer), never the default agent.
+  if (agentId === NOT_A_USER_AGENT_ID && !multiUserEnabled(config)) removed = { id: agentId, code: USERS_AGENTS_OFF_CODE, text: USERS_AGENTS_OFF_TEXT, status: 404 };
   const caller = turnCallerOf(forwarded, roleHeaderSent);
+  // The turn id rule (turn-id-rule.ts), the list step. Rule A (#555): from the install's service token or an Admin (the
+  // owner audience), a metadata.agentId or a model that isn't exactly an id of this caller's model list is refused, with
+  // nothing stored and no model asked (the removed agent's answer); both are checked (#779). A User (#779): a model
+  // that isn't exactly in their own list gets one answer, "That agent isn't available to you.", the same for an
+  // unknown id, a hidden one, one removed while only Admins could use it and a misspelling, so the answer tells them
+  // nothing about which ids exist.
+  // The gateway's own title and summary requests exist on chat completions only, where they run no agent turn, so their
+  // model is no id to check; their metadata.agentId still names the usage row's agent, so it gets the same check
+  // ("mindstone/default" has no model branch). On /v1/responses these two ids are ordinary models and get the model check.
+  const titleOrSummary = channel === "openai-chat-completions" && (isTitleRequest(config, input.model) || isSummaryRequest(config, input.model));
+  if (audience === "owner" && !removed && namesUnlistedId(config, listedModelIds(config, "owner", caller), titleOrSummary ? "mindstone/default" : model, metadata.agentId)) removed = { id: model, code: MODEL_NOT_LISTED_CODE, text: MODEL_NOT_LISTED_TEXT, status: 404 };
+  if (audience !== "owner" && !removed && userNamesUnlistedId(listedModelIds(config, audience, caller), model, titleOrSummary)) removed = { id: model, ...USER_AGENT_NOT_AVAILABLE };
   // A User agent (#391), with Users' agents on: its owner's own turn runs as "agent_owner" in a session of its own,
   // `user:<user>:<agent>:<conversation>`, whatever the request's metadata says. Anyone else's request for it goes on to
   // the entry point's store check, which refuses it before anything is stored.
@@ -2867,7 +3044,8 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
         model,
         agentId,
         senderId: caller.userId,
-        sessionKey: userAgentSessionKey(caller, agentId, forwarded.conversationId),
+        // The key the turn runs under comes from conversationTurnKey, as the working-note routes take it (#782).
+        sessionKey: conversationTurnKey(userAgentSessionKey(caller, agentId, forwarded.conversationId), classificationPolicyFor(config), owned.paths),
       };
     }
   }
@@ -3537,8 +3715,33 @@ function unknownModelAnswered(body: unknown): boolean {
  * A turn that asked no model and wrote nothing into the session: classification refused it, setup isn't finished, or
  * it named a model the gateway doesn't have.
  */
-function turnNotAsked(body: unknown): boolean {
+export function turnNotAsked(body: unknown): boolean {
   return classificationRefused(body) || setupIncompleteAnswered(body) || unknownModelAnswered(body);
+}
+
+/**
+ * The backstop for the Console's unknown model (#638, #779). The entry point refuses such a request before anything is
+ * stored; this answers one the route refused anyway, when the model registry changed, or couldn't be read, between the
+ * entry point's lookup and the route's. The refusal is the assistant's reply in the chat, and what the turn stores is an
+ * event that holds it, not a reply; nothing is added to the session (the route refused it before any model was asked),
+ * and the conversation's path isn't moved on (turnNotAsked). Any other answer is returned as it is.
+ */
+export function consoleUnknownModelBackstop<R extends { routed: boolean; status: number; body: unknown }>(
+  routed: R,
+  roleHeaderSent: boolean,
+  turn: { sessionKey: string; agentId: string; source: ReturnType<typeof gatewayTranscriptSource>; model: string; paths: AgentPaths },
+): R | { routed: true; status: number; body: { ok: true; unknownModel: true; entry: TranscriptEntry } } {
+  if (!(routed.routed && roleHeaderSent && unknownModelRefused(routed.body))) return routed;
+  const refusalText = (routed.body as { error?: unknown }).error;
+  const entry = appendTranscriptEntry({
+    sessionKey: turn.sessionKey,
+    agentId: turn.agentId,
+    role: "event",
+    text: typeof refusalText === "string" ? refusalText : "The model isn't available.",
+    source: turn.source,
+    metadata: { event: UNKNOWN_MODEL_CODE, source: "openai-chat-completions", model: turn.model },
+  }, { paths: turn.paths });
+  return { routed: true, status: 200, body: { ok: true, unknownModel: true, entry } };
 }
 
 /**
@@ -4726,6 +4929,8 @@ async function runConfiguredRouteUncounted(input: {
     if (classified) recordClassifiedContent(classified, entries, source, agentPaths, [{ text: assistantEntry.text ?? "", level: classified.ledger.level }]);
     queueRecallIndex(input.config, agentPaths, input.sessionKey);
     if (input.audience === "owner") queueKnowledgebaseReembed(input.config);
+    // A User agent's own turn: its own store's Documents only (#767).
+    else if (input.audience === "agent_owner" && isUserAgentStore(agentPaths)) queueKnowledgebaseReembed(input.config, agentPaths);
     // Learning from the turn (#317 phase 2): the owner's own unscoped pi-session turn, after its reply.
     if (ownerLearningTurn) {
       const userEntry = [...entries].reverse().find((entry) => entry.role === "user");
@@ -5031,7 +5236,8 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
 
   if (method === "chat.send") {
     const loadedConfig = loadGatewayConfig();
-    const agentId = typeof params.agentId === "string" ? params.agentId.trim() : "default";
+    // The agent id as sent (#779): absent is `default`; a blank string and any other id are not trimmed (the turn id rule below).
+    const agentId = requestedRpcAgentId(params.agentId);
     const source = gatewayTranscriptSource({ substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: params.sessionKey, agentId, substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     if (refusesUserSession(loadedConfig.config, params.sessionKey, sessionKey)) return sessionRefused();
@@ -5051,6 +5257,11 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       logAgentRemoved("gateway-rpc", agentId);
       const refusal = removedAgentRefusal(rpcRemoved);
       return { status: AGENT_REMOVED_STATUS, headers: AGENT_REMOVED_HEADERS, body: rpcError(id, refusal.code, refusal.text) };
+    }
+    // The turn id rule (#779, turn-id-rule.ts): the same rule as /chat/send, the same body over HTTP and the WebSocket.
+    if (agentIdRefused(loadedConfig.config, agentId)) { // rpc chat.send id rule
+      logAgentRemoved("gateway-rpc", agentId, undefined, undefined, MODEL_NOT_LISTED_CODE);
+      return { status: 404, body: rpcError(id, MODEL_NOT_LISTED_CODE, AGENT_NOT_CONFIGURED_TEXT) };
     }
     const userLabel = labelEntry(classificationPolicyFor(loadedConfig.config).policy, { text: message });
     const userEntry = appendTranscriptEntry({
@@ -5735,6 +5946,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     await handleShellToolsRequest(req, res, { configPath, dataDir: paths.dataDir, userId });
     return;
   }
+  if (url.pathname === "/admin/users-agents") return handleUsersAgentsRequest(req, res, { configPath, dataDir: paths.dataDir, userId }, usersAgentsDeps(paths.dataDir));
   // The Agents page's routes (#534): every agent the config defines, and what the form offers. Admins only (the gate
   // above); Users' own agents are never here (design §4.4).
   if (url.pathname === "/admin/agents" || url.pathname.startsWith("/admin/agents/")) {
@@ -5758,6 +5970,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       supervisor: supervisor ?? null,
       ...(evidence ? { supervisorConfirmed: evidence.ok, supervisorDetail: evidence.detail } : {}),
       startedAt: GATEWAY_STARTED_AT,
+      bootId: GATEWAY_BOOT_ID,
+      // Users' agents as this process reads them (#555), for a caller waiting for a restart after switching them.
+      multiUser: { enabled: multiUserEnabled(gateConfig.config), migrationVersion: (() => { const marker = readMultiUserMigrationMarker(paths.dataDir); return marker.state === "ok" ? marker.marker.version : null; })() },
       recentStarts: recentGatewayStarts(paths).length,
       // Signed forwarded identity (#394): whether this request's signature verified, and with which key.
       identity: identityStatusOf(req),
@@ -5861,8 +6076,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sendJson(res, 400, { ok: false, error: "sessionKey is a conversation's session key (one line, at most 512 characters)" });
       return;
     }
-    // Read only: a corrupt file is reported, never moved (the turn and maintainer paths set it aside).
-    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config));
+    // Read only: a corrupt file is reported, never moved (the turn and maintainer paths set it aside). The note is read
+    // under the key the conversation's turns run under (conversationTurnKey): after a connector conversation's reset,
+    // the rotated one.
+    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config), classificationPolicyFor(gateConfig.config));
     sendJson(res, answer.status, answer.body);
     return;
   }
@@ -5996,6 +6213,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals, ...(sandboxProjectResult ? { sandboxProjectResult } : {}) });
     sendJson(res, 200, {
       ok: true,
+      // The process that made this report (#555): a caller after a restart keeps only a report from the new one.
+      bootId: GATEWAY_BOOT_ID,
       report: {
         ...report,
         checks: report.checks.map((entry) => ({
@@ -6510,7 +6729,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     recordRestart(paths, recent);
     restartRequested = true;
     appendAdminAudit(paths.dataDir, { userId, action: "restart_requested", supervisor });
-    sendJson(res, 202, { ok: true, restarting: true, supervisor, startedAt: GATEWAY_STARTED_AT });
+    sendJson(res, 202, { ok: true, restarting: true, supervisor, startedAt: GATEWAY_STARTED_AT, bootId: GATEWAY_BOOT_ID });
     res.once("finish", () => {
       if (supervisor === "managed") spawnRestartHelper(managedRestartPlan(paths) as ManagedRestartPlan, paths);
       // The gateway's own shutdown (main.ts): stop listening, stop the
@@ -6968,6 +7187,28 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         if (!composeRefusal(error, { persona: id })) throw error;
       }
     });
+    return;
+  }
+  // The Admin's retry for User agents' Documents knowledge bases (#767): clears the re-embed state of every listed User
+  // agent's own Documents, so the next chat embeds them again. No agent is named, in the request or in the answer: the
+  // Admin sees counts, never whose (design 4.4). It enqueues nothing itself, as the install's retry doesn't.
+  if (req.method === "POST" && url.pathname === "/admin/user-agents/knowledgebases/reembed") {
+    const body = await readAdminBody(req, res);
+    if (!body) return;
+    if (Object.keys(body).length > 0) {
+      refuse(400, { error: "this route takes no fields", code: "invalid" }, { reason: "invalid" });
+      return;
+    }
+    let reset = 0;
+    let failed = 0;
+    for (const target of userAgentKnowledgebaseTargets(gateConfig.config, { paths }).targets) {
+      const outcome = resetUserAgentKnowledgebaseReembed(target);
+      if (outcome === "reset") reset += 1;
+      else if (outcome === "not_cleared") failed += 1;
+    }
+    noteKbReembedReset();
+    appendAdminAudit(paths.dataDir, { userId, action: "kb_reembed_reset", scope: "user_agents", reset, failed });
+    sendJson(res, 200, { ok: true, reset, failed });
     return;
   }
   // A shared KB's id is its folder's name (#158 review, #166): any name the KB list shows,
@@ -8845,6 +9086,9 @@ const STORED_ID_NOTE = "an agent, persona or workflow id already in the gateway 
  */
 const HOST_ONLY_CONFIG_PATH = new RegExp([
   /^gateway\.(auth|admin|consoleIdentity)(\.|$)/,
+  // Users' agents (#555): switched only through PUT /admin/users-agents, never by a generic config write, and never
+  // carried inside another section (nothing else has a multiUser key).
+  /^(.+\.)?multiUser(\.|$)/,
   /^routing\.pi\.(agentDir|additionalExtensionPaths|additionalSkillPaths|additionalPromptTemplatePaths|additionalThemePaths)(\.|$)/,
   /^routing\.mock\.captureFile(\.|$)/,
   /^workspace\.root(\.|$)/,
@@ -9463,6 +9707,12 @@ function parseProviderRegistration(
 /** A JSON object body, or an error response (then undefined). */
 /** When this gateway process started, so the Console can see a restart happen (#90). */
 const GATEWAY_STARTED_AT = new Date().toISOString();
+/**
+ * This process's boot id (#555): random, made once at start, so a caller waiting for a restart can tell the new
+ * process from the old one (startedAt has millisecond resolution and a clock can step back). Returned by
+ * GET /admin/status, PUT /admin/users-agents, POST /admin/restart and GET /admin/doctor; never on /health.
+ */
+const GATEWAY_BOOT_ID = randomUUID();
 
 const SUPERVISORS = ["launchd", "managed", "systemd", "docker"] as const;
 type Supervisor = (typeof SUPERVISORS)[number];
@@ -10809,6 +11059,22 @@ function auditFinishedUpdateRun(dataDir: string, status: Record<string, unknown>
   }
 }
 
+/** The switch route's deps (#555): the admin write lock, the audit log, and the key id this request verified with. */
+function usersAgentsDeps(dataDir: string): Parameters<typeof handleUsersAgentsRequest>[3] {
+  return {
+    sendJson,
+    readBody: readAdminBody,
+    readConfig: readGatewayConfigFile,
+    configEtagOf: (configPath) => configEtag(readConfigText(configPath)),
+    ifMatchSatisfied,
+    advancedSettings: () => readAdminPermissions(dataDir).advancedSettings,
+    audit: (event) => appendAdminAudit(dataDir, event),
+    adminLock: withAdminWriteLock,
+    bootId: GATEWAY_BOOT_ID,
+    verifiedKid: (req) => { const identity = forwardedIdentityOf(req); return identity.state === "signed" && identity.scope === "request" ? identity.kid : undefined; },
+  };
+}
+
 function appendAdminAudit(dataDir: string, event: Record<string, unknown>): void {
   mkdirSync(`${dataDir}/admin`, { recursive: true });
   // Caller-chosen strings (user id, path) are capped so one entry stays small.
@@ -11099,7 +11365,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     const input = body as Record<string, unknown>;
     const loadedConfig = loadGatewayConfig();
-    const agentId = typeof input.agentId === "string" && input.agentId.trim() ? input.agentId.trim() : "default";
+    // The agent id as sent (#779): absent or blank is `default`; any other id is not trimmed (the turn id rule below).
+    const agentId = requestedAgentId(input.agentId);
     const source = gatewayTranscriptSource({ substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: input.sessionKey, agentId, substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     if (refusesUserSession(loadedConfig.config, input.sessionKey, sessionKey)) {
@@ -11138,6 +11405,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       logAgentRemoved("gateway-rest", agentId);
       const refusal = removedAgentRefusal(restRemoved);
       sendJson(res, AGENT_REMOVED_STATUS, { ok: false, code: refusal.code, error: refusal.text }, AGENT_REMOVED_HEADERS);
+      return;
+    }
+    // The turn id rule (#779, turn-id-rule.ts): an agent id that isn't `default`, a configured agent's or a "ua-" one is
+    // refused before anything is stored, with no model asked.
+    if (agentIdRefused(loadedConfig.config, agentId)) { // rest chat/send id rule
+      logAgentRemoved("gateway-rest", agentId, undefined, undefined, MODEL_NOT_LISTED_CODE);
+      sendJson(res, 404, { ok: false, code: MODEL_NOT_LISTED_CODE, error: AGENT_NOT_CONFIGURED_TEXT });
       return;
     }
     const userEntry = appendTranscriptEntry({
@@ -11329,8 +11603,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // A removed agent (#675): a 410 `agent_removed` for every caller (this route's rule, as for #561 and #638), with
     // nothing stored and no model asked.
     if (caller.removed) {
-      logAgentRemoved("openai-responses", caller.removed.id);
-      sendJson(res, AGENT_REMOVED_STATUS, openAiError(caller.removed.text, "invalid_request_error", caller.removed.code), AGENT_REMOVED_HEADERS);
+      logAgentRemoved("openai-responses", caller.removed.id, undefined, undefined, caller.removed.code);
+      sendJson(res, caller.removed.status ?? AGENT_REMOVED_STATUS, openAiError(caller.removed.text, "invalid_request_error", caller.removed.code), AGENT_REMOVED_HEADERS);
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
@@ -11520,7 +11794,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // text as the assistant's reply, streamed when asked, since the Console shows any non-2xx answer as a provider
     // failure; any other caller gets a 410 `agent_removed`.
     if (caller.removed) {
-      logAgentRemoved("openai-chat-completions", caller.removed.id);
+      logAgentRemoved("openai-chat-completions", caller.removed.id, undefined, undefined, caller.removed.code);
       if (roleHeaderSentOf(req)) {
         const noticeId = `chatcmpl-notice-${Date.now().toString(36)}`;
         const noticeModel = typeof input.model === "string" ? input.model : "mindstone/default";
@@ -11538,7 +11812,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         });
         return;
       }
-      sendJson(res, AGENT_REMOVED_STATUS, openAiError(caller.removed.text, "invalid_request_error", caller.removed.code), AGENT_REMOVED_HEADERS);
+      sendJson(res, caller.removed.status ?? AGENT_REMOVED_STATUS, openAiError(caller.removed.text, "invalid_request_error", caller.removed.code), AGENT_REMOVED_HEADERS);
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
@@ -11718,11 +11992,27 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
 
     // A model the owner names that the gateway doesn't have (#638): refused with nothing stored and no model asked,
-    // as JSON also for a streamed request, since no stream has started. Not a request that forwards a role (the
-    // Console's): the Console shows any non-2xx answer as a model provider failure, so its turn goes on to the route,
-    // which refuses it before any model is asked, and the refusal is the assistant's reply below (the setup line's rule).
+    // as JSON also for a streamed request, since no stream has started. A request that forwards a role (the Console's)
+    // is refused here too (#779), before anything is stored: the Console shows any non-2xx answer as a model provider
+    // failure, so it gets the refusal as the assistant's reply, streamed when asked (the removed agent's form).
     const chatUnknownModel = await unknownModelRefusal({ config: loadedConfig.config, agentId, metadata: { ...metadata, model }, audience, provider: resolveProvider(loadedConfig.config, store.paths) });
-    if (chatUnknownModel && !roleHeaderSent) {
+    if (chatUnknownModel) {
+      if (roleHeaderSent) {
+        const unknownNoticeId = `chatcmpl-notice-${Date.now().toString(36)}`;
+        if (input.stream === true) {
+          sendOpenAiStream(res, { id: unknownNoticeId, model, content: chatUnknownModel });
+          return;
+        }
+        sendJson(res, 200, {
+          id: unknownNoticeId,
+          object: "chat.completion",
+          created: Math.floor(Date.now() / 1000),
+          model,
+          choices: [{ index: 0, message: { role: "assistant", content: chatUnknownModel }, finish_reason: "stop" }],
+          mindstone: { persisted: false, code: UNKNOWN_MODEL_CODE },
+        });
+        return;
+      }
       sendJson(res, UNKNOWN_MODEL_STATUS, openAiError(chatUnknownModel, "invalid_request_error", UNKNOWN_MODEL_CODE));
       return;
     }
@@ -12070,22 +12360,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       const refusal = routed.body as { entry?: TranscriptEntry };
       routed = { routed: true, status: 200, body: { ok: true, providerQuota: true, entry: refusal.entry } };
     }
-    if (routed.routed && roleHeaderSent && unknownModelRefused(routed.body)) {
-      // A model the owner named that the gateway doesn't have (#638), asked by the Console: the same rule as the setup
-      // line and the quota refusal above. The refusal is the assistant's reply in the chat, and what the turn stores is
-      // an event that holds it, never a reply; nothing is added to the session (the route refused it before any model
-      // was asked), and the conversation's path isn't moved on (turnNotAsked).
-      const refusalText = (routed.body as { error?: unknown }).error;
-      const entry = appendTranscriptEntry({
-        sessionKey,
-        agentId,
-        role: "event",
-        text: typeof refusalText === "string" ? refusalText : "The model isn't available.",
-        source,
-        metadata: { event: UNKNOWN_MODEL_CODE, source: "openai-chat-completions", model },
-      }, { paths: store.paths });
-      routed = { routed: true, status: 200, body: { ok: true, unknownModel: true, entry } };
-    }
+    // A model the owner named that the gateway doesn't have (#638), asked by the Console: the backstop (#779).
+    routed = consoleUnknownModelBackstop(routed, roleHeaderSent, { sessionKey, agentId, source, model, paths: store.paths });
     stopHeld();
     res.off("close", onClientClose);
     // A turn data classification refused asked no model: the first-activation prompt is kept for the next one.
@@ -12549,8 +12825,9 @@ async function handleConnectorInbound(params: {
   const connectorClassification = classificationPolicyFor(loadGatewayConfig().config);
   const baseSessionKey = connectorSessionKey({ config: ctx.config, connectorId, agentId, message });
   // A conversation whose classification level was reset runs in a fresh session (§3.3). Only while
-  // classification is on: off, the key is the connector's own, as before.
-  const sessionKey = connectorClassification.enabled ? rotatedSessionKey(baseSessionKey, { paths: store.paths }) : baseSessionKey;
+  // classification is on: off, the key is the connector's own, as before. The key comes from conversationTurnKey, the
+  // one the working-note routes take, so the note they show and edit is the one this turn reads and writes.
+  const sessionKey = conversationTurnKey(baseSessionKey, connectorClassification, store.paths);
   const source = connectorTranscriptSource({ connectorId, message });
   // One decision for the transcript's ownerTurn and the run's audience: the
   // owner's DM, or the owner's turn in an ownerChannels channel. The session

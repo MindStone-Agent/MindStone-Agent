@@ -143,6 +143,9 @@ function chat(model, content, options = {}) {
   return call("POST", "/v1/chat/completions", { ...options, body: { model, messages: [{ role: "user", content }], ...(options.stream ? { stream: true } : {}) } });
 }
 /** The assistant's text of a chat completions answer, streamed or not. */
+// A User's answer for an id they can't use (#779): the plain sentence as the reply, code model_not_found, nothing asked.
+const USER_UNAVAILABLE = "That agent isn't available to you.";
+const userRefused = (answer) => answer.status === 200 && replyText(answer) === USER_UNAVAILABLE && answer.json?.mindstone?.code === "model_not_found";
 function replyText(answer) {
   if (answer.json) return answer.json.choices?.[0]?.message?.content;
   return answer.raw.split("\n").filter((line) => line.startsWith("data: ") && line !== "data: [DONE]")
@@ -241,12 +244,12 @@ editConfig((c) => {
 ungrant();
 await startGateway();
 
-// --- T8a: before any removal there is no record, and an id never removed runs as before ---
+// --- T8a: before any removal there is no record, and an id not removed gets the answer it always gets (#779) ---
 {
   check("T8a", !existsSync(RECORD_FILE), "the record of removed agents exists before any removal");
   const before = stubRequests().length;
   const user = await chat("mindstone/never-was", "hello from a user", { as: "user", conv: "c-never-user" });
-  check("T8a", user.status === 200 && replyText(user) === "STUB-TOOL-TURNS-OK" && stubRequests().length === before + 1, `a User's mindstone/never-was was not answered by default: ${user.status} ${user.raw.slice(0, 200)}`);
+  check("T8a", userRefused(user) && stubRequests().length === before, `a User's mindstone/never-was was not refused with "${USER_UNAVAILABLE}" and no model call: ${user.status} ${user.raw.slice(0, 200)}`);
   const owner = await chat("mindstone/never-was", "hello from the owner", { as: "direct" });
   check("T8a", owner.status === 404 && owner.json?.error?.code === "model_not_found", `an owner's mindstone/never-was was not 404 model_not_found: ${owner.status} ${owner.raw.slice(0, 200)}`);
   check("T8a", !logText().includes("the record of removed agents (admin/removed-agents.json) can't be read"), "a missing record was logged as one that can't be read");
@@ -311,7 +314,7 @@ await removeAgent(TITLE);
   check("T1e", noUser.status === 400 && noUser.json?.error?.code === "missing_user" && !noUser.raw.includes("was removed"), `a User's request with no user id: ${noUser.status} ${noUser.raw.slice(0, 300)}`);
 
   // T1f (b): a User, for an agent only Admins could use, and for an entry recorded before usersCouldAsk (written by
-  // hand here): answered as for any id the User can't use, by default, and the name is nowhere the User or the log has.
+  // hand here): refused as any id the User can't use is (#779), and the name is nowhere the User or the log has.
   const record = readRecord();
   record.push({ id: "legacy-agent", name: "Legacy Keeper", removedAt: "2026-12-01T00:00:00.000Z" });
   writeFileSync(RECORD_FILE, `${JSON.stringify(record, null, 2)}\n`);
@@ -322,7 +325,7 @@ await removeAgent(TITLE);
     const hidden = await chat(`mindstone/${id}`, "are you there?", { as: "user", conv: `c-${id}-user` });
     await sleep(300);
     const seen = [hidden.raw, logText().slice(logBefore), existsSync(AUDIT) ? readFileSync(AUDIT, "utf8").slice(auditBefore) : ""].join("\n");
-    check("T1f", hidden.status === 200 && replyText(hidden) === "STUB-TOOL-TURNS-OK" && stubRequests().length === stubBefore + 1, `a User's request for ${id} was not answered by default: ${hidden.status} ${hidden.raw.slice(0, 300)}`);
+    check("T1f", userRefused(hidden) && stubRequests().length === stubBefore, `a User's request for ${id} was not refused with "${USER_UNAVAILABLE}" and no model call: ${hidden.status} ${hidden.raw.slice(0, 300)}`);
     check("T1f", !seen.includes(name) && !seen.includes(name.split(" ")[1]) && !seen.includes("agent_removed") && !seen.includes("was removed"), `the name of ${id}, or its removal, reached what a User sees or the log: ${seen.slice(0, 300)}`);
   }
 
@@ -374,12 +377,12 @@ for (const scope of [{}, { appId: "smoke-app", userId: "u1" }]) {
 {
   const before = stubRequests().length;
   const user = await chat("mindstone/never-was", "hello again", { as: "user", conv: "c-never-user-2" });
-  check("T8a", user.status === 200 && replyText(user) === "STUB-TOOL-TURNS-OK" && stubRequests().length === before + 1, `after a removal, a User's mindstone/never-was was not answered by default: ${user.status} ${user.raw.slice(0, 200)}`);
+  check("T8a", userRefused(user) && stubRequests().length === before, `after a removal, a User's mindstone/never-was was not refused with "${USER_UNAVAILABLE}" and no model call: ${user.status} ${user.raw.slice(0, 200)}`);
   const owner = await chat("mindstone/never-was", "hello again", { as: "direct" });
   check("T8a", owner.status === 404 && owner.json?.error?.code === "model_not_found", `after a removal, an owner's mindstone/never-was was not 404 model_not_found: ${owner.status} ${owner.raw.slice(0, 200)}`);
 
   const folded = await chat("mindstone/VICTIM", "hello", { as: "user", conv: "c-folded" });
-  check("T8d", folded.status === 200 && replyText(folded) === "STUB-TOOL-TURNS-OK", `a User's mindstone/VICTIM was not answered as today: ${folded.status} ${folded.raw.slice(0, 200)}`);
+  check("T8d", userRefused(folded) && !folded.raw.includes("was removed"), `a User's mindstone/VICTIM was not refused as an id they can't use (#779): ${folded.status} ${folded.raw.slice(0, 200)}`);
 
   const title = await chat("mindstone/title", "Plan a trip to the coast", { conv: "c-title" });
   check("T8e", title.status === 200 && String(title.json?.id ?? "").startsWith("chatcmpl-title-") && !title.raw.includes("was removed"), `a title request after an agent called title was removed: ${title.status} ${title.raw.slice(0, 200)}`);
@@ -412,7 +415,7 @@ const BAD_SHOWN = `${BAD_NAME.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, " ").slice
   for (const n of [1, 2]) {
     stub = stubRequests().length;
     const user = await chat("mindstone/victim", `hello ${n}`, { as: "user", conv: `c-t9-user-${n}` });
-    check("T9", user.status === 200 && replyText(user) === "STUB-TOOL-TURNS-OK" && stubRequests().length === stub + 1, `with an unreadable record, a User's mindstone/victim was not answered as an unknown id (${n}): ${user.status} ${user.raw.slice(0, 200)}`);
+    check("T9", userRefused(user) && stubRequests().length === stub, `with an unreadable record, a User's mindstone/victim was not refused as an unknown id (${n}): ${user.status} ${user.raw.slice(0, 200)}`);
   }
   await sleep(300);
   const warned = count(logText().slice(logBefore), "[mindstone] the record of removed agents (admin/removed-agents.json) can't be read: it isn't valid JSON;");
@@ -429,7 +432,7 @@ const BAD_SHOWN = `${BAD_NAME.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, " ").slice
   for (const n of [1, 2]) {
     const stubBig = stubRequests().length;
     const user = await chat("mindstone/victim", `hello big ${n}`, { as: "user", conv: `c-t9-big-${n}` });
-    check("T9", user.status === 200 && replyText(user) === "STUB-TOOL-TURNS-OK" && stubRequests().length === stubBig + 1, `with a record over 1 MiB, a User's mindstone/victim was not answered as an unknown id (${n}): ${user.status} ${user.raw.slice(0, 200)}`);
+    check("T9", userRefused(user) && stubRequests().length === stubBig, `with a record over 1 MiB, a User's mindstone/victim was not refused as an unknown id (${n}): ${user.status} ${user.raw.slice(0, 200)}`);
   }
   await sleep(300);
   const bigWarned = count(logText().slice(bigLogBefore), "[mindstone] the record of removed agents (admin/removed-agents.json) can't be read: it is larger than 1 MiB;");

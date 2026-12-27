@@ -44,13 +44,14 @@ import {
   modelAllowlist,
   userAgentNameKey,
   type AgentPaths,
+  type LoadedClassificationPolicy,
   type MindStoneConfig,
   type ModelAllowlist,
   type ProposedAction,
   type UserAgentRecord,
 } from "@mindstone-agent/core";
 import { decideAdminAccess } from "./admin-api.js";
-import { conversationIdOf, learnedListAnswer, learnedUndoAnswer, memorySettingsAnswer, memoryWeightsAnswer, planAnswer, workingNoteAnswer, type AgentDataStore, type LoadedConfig, type RouteAnswer, type WorkingNoteSettings } from "./agent-data-routes.js";
+import { conversationIdOf, learnedListAnswer, learnedUndoAnswer, memorySettingsAnswer, memoryWeightsAnswer, planAnswer, workingNoteAnswer, workingNoteClearAnswer, workingNoteReplaceAnswer, type AgentDataStore, type LoadedConfig, type RouteAnswer, type WorkingNoteSettings } from "./agent-data-routes.js";
 import { identityRefusal } from "./identity-signature.js";
 import { callerOwns, claimsUserAgent, type TurnCaller } from "./user-agents.js";
 
@@ -86,6 +87,8 @@ export type UserApiDeps = {
   signedRequest: (req: IncomingMessage) => boolean;
   /** Holds a store for the rest of the request (holdStoreFor), so a removal waits; false when the agent is gone. */
   holdStore: (req: IncomingMessage, paths: AgentPaths) => boolean;
+  /** The loaded classification policy for a config, as the turn resolves it (classificationPolicyFor): one per loaded config. */
+  classification: (config: MindStoneConfig | undefined) => LoadedClassificationPolicy;
   /** The install's working-note settings, as the admin route shows them. */
   workingNoteSettings: (config: MindStoneConfig | undefined) => WorkingNoteSettings;
   /** The config read again under the write lock (the memory writes), as the admin routes read it. */
@@ -108,12 +111,20 @@ const AGENT_DATA_ROUTES: ReadonlyArray<{ name: string; path: RegExp; run: AgentD
     if (conversationId === undefined) return { status: 400, body: { ok: false, error: "a plan needs a conversation id (one line, at most 256 characters)", code: "conversation_invalid" } };
     return planAnswer(store, { method: req.method, conversationId, config, hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody });
   } },
-  // A conversation's working note: GET. The key is the turn's, from the caller; never a session key from the request.
-  { name: "working-note", path: /^\/conversations\/([^/]+)\/working-note$/, run: (store, [segment], { req, config, deps }) => {
-    if (req.method !== "GET") return { status: 405, body: { ok: false, error: "This route takes GET.", code: "method_not_allowed" } };
+  // A conversation's working note: GET shows it, DELETE clears it and PUT replaces its items (#782), each write holding
+  // the store. The key is the turn's, from the caller; never a session key from the request.
+  { name: "working-note", path: /^\/conversations\/([^/]+)\/working-note$/, run: async (store, [segment], { req, res, config, deps }) => {
+    if (req.method !== "GET" && req.method !== "PUT" && req.method !== "DELETE") return { status: 405, body: { ok: false, error: "This route takes GET, PUT or DELETE.", code: "method_not_allowed" } };
     const conversationId = conversationIdOf(segment!);
     if (conversationId === undefined) return { status: 400, body: { ok: false, error: "a working note needs a conversation id (one line, at most 256 characters)", code: "conversation_invalid" } };
-    return workingNoteAnswer(store, store.sessionKeyFor(conversationId), deps.workingNoteSettings(config));
+    // Each body takes the note's key from conversationTurnKey (the turn's key), given the classification policy.
+    if (req.method === "DELETE") return workingNoteClearAnswer(store, { conversationId, classification: deps.classification(config), hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody });
+    if (req.method === "PUT") {
+      const body = await deps.readBody(req, res);
+      if (!body) return { status: 0, body: undefined, sent: true };
+      return workingNoteReplaceAnswer(store, { conversationId, body, classification: deps.classification(config), hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody });
+    }
+    return workingNoteAnswer(store, store.sessionKeyFor(conversationId), deps.workingNoteSettings(config), deps.classification(config));
   } },
   // What was learned in this agent's store, newest first (?limit=, ?before=): every memory in it is the owner's.
   { name: "memory-learned", path: /^\/memory\/learned$/, run: (store, _params, { req, url, config, deps }) => {

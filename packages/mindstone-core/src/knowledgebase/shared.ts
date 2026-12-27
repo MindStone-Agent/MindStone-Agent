@@ -33,6 +33,18 @@ export function documentsKbRoot(config: MindStoneConfig | undefined, paths?: Min
   return isUserAgentStore(resolved) ? join(agentDataDir(resolved), "knowledgebases") : knowledgebasesDirFromConfig(config, resolved);
 }
 
+/**
+ * A User agent's knowledge base among the gateway's in-flight KB jobs (#767): an ingest or a reindex of the same store's
+ * KB holds this key, and one of another store's or of the install never does. The re-embed only checks it: it skips
+ * that KB while the key is held, and never holds the key itself (the gateway keys that store's one re-embed job by it,
+ * in its own queue). `storeKey` is the store's agentStoreKey (the agent's id); every key of a User store starts with it
+ * and a "/", and no install or persona key does (those are `:shared/<kb>` and `<persona>/<kb>`, and no persona id
+ * starts "ua-").
+ */
+export function userAgentKbJobKey(storeKey: string, kbId: string): string {
+  return `${storeKey}/:documents/${kbId}`;
+}
+
 export type SharedDocumentsLocation = {
   /** The knowledge bases folder. */
   root: string;
