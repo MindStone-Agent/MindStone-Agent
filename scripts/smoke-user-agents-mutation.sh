@@ -54,11 +54,11 @@ anchors_only || echo "unmutated copy: smoke passes"
 #   spellings answer alike (A2 and N11 mutate the filtered lookups).
 # - allowNetwork for a User agent turn: it also needs the sandbox and the egress proxy, which this smoke doesn't run, so
 #   opening it changes nothing here (persona and skill proposals: X4b, X4).
-# Retired with #555 (exact identity; Users keep the default agent's answer): N8, "a model not written exactly falls back to default", and
-# N8b and N8c, which weakened the fold (looksLikeUserAgentModel) that #555 removed. A
-# User's model that spells a User agent another way now gets the default agent like any unknown id (#137), so the line
-# it mutated is gone; the service token's and an Admin's refusal of such a model is M19 in
-# smoke-users-agents-switch-mutation.sh, killed by that smoke's R3m.
+# Retired with #555 (exact identity): N8, "a model not written exactly falls back to default", and N8b and N8c, which
+# weakened the fold (looksLikeUserAgentModel) that #555 removed, so the line they mutated is gone. Since #779 a User's
+# model that spells a User agent another way is refused like any id the User can't use (GU2; the switch smoke's MU1
+# brings the default agent's answer back); the service token's and an Admin's refusal of such a model is M19 in
+# smoke-users-agents-switch-mutation.sh.
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
 C1 the owner check dropped|packages/mindstone-gateway/src/user-agents.ts|  return record !== undefined && typeof caller.ownerKey === "string" && caller.ownerKey === record.ownerKey;|  return record !== undefined;|FAIL UA2: the install got User 1
@@ -131,7 +131,7 @@ L2 the install default used for a User agent|packages/mindstone-gateway/src/inde
 L3 a User agent with no model falls back to Pi|packages/mindstone-gateway/src/index.ts|  const fallback = config?.routing?.defaultModel;\n  return fallback && !isAgentModelAlias(fallback, config) ? fallback : undefined;|  return resolveAgentModelId({ config, agentId: record?.id ?? "default" });|FAIL UA10: no model to run on
 L3b the turn runs with no model|packages/mindstone-gateway/src/index.ts|  if (capabilities && !lockedModel) return { routed: true, status: 409,|  if (false) return { routed: true, status: 409,|FAIL UA10: no model to run on
 L3c the entry point asks the turn with no model|packages/mindstone-gateway/src/index.ts|  if (!locked) return NO_USER_AGENT_MODEL_TEXT;|  if (!locked) return undefined;|FAIL GU9: /v1/chat/completions
-L6 a User agent's own alias refused as an unknown model|packages/mindstone-gateway/src/index.ts|  if (input.audience !== "owner" {PIPE}{PIPE} isAgentModelAlias(requested, input.config)) return undefined;|  if (isAgentModelAlias(requested, input.config)) return undefined;|FAIL GU14: expected the agent's answer
+L6 a User agent's own alias refused as an unknown model|packages/mindstone-gateway/src/turn-id-rule.ts|  if (input.audience !== "owner" {PIPE}{PIPE} isAgentModelAlias(requested, input.config)) return undefined;|  if (isAgentModelAlias(requested, input.config)) return undefined;|FAIL GU14: expected the agent's answer
 A1 User agent proposals listed to the Admin|packages/mindstone-gateway/src/index.ts|    const visible = store.list().filter((action) => approvalVisibleTo(action, undefined));|    const visible = store.list();|FAIL GU6: a User agent proposal is listed or counted for the Admin
 A2 a User agent proposal shown to the Admin|packages/mindstone-gateway/src/index.ts|(entry) => approvalVisibleTo(entry, undefined));\n    if (!action) {|(entry) => true);\n    if (!action) {|FAIL GU6: the Admin can see a User agent proposal
 A3 a User agent proposal approvable by anyone|packages/mindstone-core/src/channels/approval-actions.ts|  const action = store.get(id, (entry) => approvalVisibleTo(entry, options.ownerKey));|  const action = store.get(id);|FAIL UA5: deciding a User agent proposal

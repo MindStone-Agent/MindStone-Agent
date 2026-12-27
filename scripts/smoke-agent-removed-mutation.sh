@@ -72,6 +72,7 @@ the connector's notice is marked a tool turn's post|T6|packages/mindstone-gatewa
 a refused delegate call still writes the child's task|T7|packages/mindstone-gateway/src/index.ts|  if (childRemoved) {\n    logAgentRemoved("delegate", input.agentId);|  if (childRemoved) {\n    appendTranscriptEntry({ sessionKey: delegateChildSessionKey(parent.sessionKey, input.agentId), agentId: input.agentId, role: "user", text: input.task }, { paths: parent.paths });\n    logAgentRemoved("delegate", input.agentId);
 metadata.agentId is not read as the named agent|T1d|packages/mindstone-gateway/src/index.ts|typeof metadata.agentId === "string" && metadata.agentId ? metadata.agentId : /^mindstone\/|/^mindstone\/
 an oversized record is read|T9|packages/mindstone-core/src/config/removed-agents.ts|.size > REMOVED_AGENTS_MAX_BYTES)|.size > REMOVED_AGENTS_MAX_BYTES * 64)
+MU1 a User's id outside their list is answered by the default agent again (#779)|T8a|packages/mindstone-gateway/src/index.ts|  if (audience !== "owner" && !removed && userNamesUnlistedId(|  if (false && audience !== "owner" && !removed && userNamesUnlistedId(
 EOT
 
 # One helper for the table (scripts written to the work folder, never run from stdin):

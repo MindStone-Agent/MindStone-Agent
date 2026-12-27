@@ -20,7 +20,7 @@ set -euo pipefail
 #      owner (the install's own client owns none), the agent's own store for its owner, the default store for any other id
 #   G1 (P5, P6) the gateway with multiUser off: turns on every surface run in the default store and create
 #      nothing under <dataDir>/agents/ (no "ua-" folder, no index.json); a "ua-" id is refused with a 404
-#      before anything is stored; an unknown non-"ua-" id still runs in the default store, as before
+#      before anything is stored; an unknown non-"ua-" id on /chat/send is refused with nothing stored (#779)
 #   G2 (P6) with multiUser on: an unlisted and a listed User agent are refused the same way; the refusal body
 #      is the same bytes for all four reasons on each surface, and the gateway keeps serving
 #   G3 (#504 review) a listed User agent's own turn, sent by its owner (#391's second slice: the owner check): every write in its store,
@@ -567,14 +567,14 @@ grep -q 'Mock response' "${LOG_DIR}/body" || fail G1 "the REST turn has no reply
 [[ "$(post /v1/chat/completions '{"model":"mindstone/default","messages":[{"role":"user","content":"hello from completions"}]}')" == 200 ]] || fail G1 "a chat completions turn: $(cat "${LOG_DIR}/body")"
 [[ "$(post /v1/responses '{"model":"mindstone/default","input":"hello from responses"}')" == 200 ]] || fail G1 "a responses turn: $(cat "${LOG_DIR}/body")"
 [[ "$(post /agents/default/runs '{"text":"hello from an app"}')" == 200 ]] || fail G1 "an App Engine run: $(cat "${LOG_DIR}/body")"
-# An unknown id without the prefix: the default store, as before.
-[[ "$(post /chat/send '{"text":"hello someone","agentId":"someone-else"}')" == 200 ]] || fail G1 "an unknown non-ua agent id was refused: $(cat "${LOG_DIR}/body")"
+# An unknown id without the prefix (#779): refused, 404 model_not_found, with nothing stored and no model asked.
+G1_TRANSCRIPTS_BEFORE="$(transcripts)"
+[[ "$(post /chat/send '{"text":"hello someone","agentId":"someone-else"}')" == 404 ]] || fail G1 "an unknown non-ua agent id was not refused: $(cat "${LOG_DIR}/body")"
 BODY_FILE="${LOG_DIR}/body" node -e '
 const b = JSON.parse(require("node:fs").readFileSync(process.env.BODY_FILE, "utf8"));
-const t = b.entry?.text ?? "";
-if (b.ok !== true || b.entry?.agentId !== "someone-else" || !t.includes("Mock response")) process.exit(1);
-if (!require("node:fs").readdirSync(process.env.DATA + "/transcripts").length) process.exit(1);
-' || fail G1 "the unknown non-ua id did not run as before: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-400)"
+if (b.ok !== false || b.code !== "model_not_found" || b.persisted) process.exit(1);
+' || fail G1 "the unknown non-ua id was not refused with model_not_found: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-400)"
+[[ "$(transcripts)" == "${G1_TRANSCRIPTS_BEFORE}" ]] || fail G1 "the refused unknown non-ua id stored something"
 
 # A "ua-" id with multiUser off: refused before anything is stored.
 COUNT_BEFORE="$(transcripts)"

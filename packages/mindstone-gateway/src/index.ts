@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, relative as relativePath, resolve 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import { MockMindStoneProvider } from "./mock-provider.js";
+import { AGENT_NOT_CONFIGURED_TEXT, MODEL_NOT_LISTED_CODE, MODEL_NOT_LISTED_TEXT, UNKNOWN_MODEL_CODE, UNKNOWN_MODEL_STATUS, USER_AGENT_NOT_AVAILABLE, agentIdRefused, namesUnlistedId, requestedAgentId, requestedRpcAgentId, unknownModelRefusal as turnUnknownModelRefusal, userNamesUnlistedId } from "./turn-id-rule.js";
 import {
   consoleIdentityKeys,
   forwardedIdentityCheck,
@@ -1420,46 +1421,15 @@ async function userAgentModelRequestRefusal(config: MindStoneConfig | undefined,
   return undefined;
 }
 
-/** The status and code of a turn refused for naming a model the gateway doesn't have (#638). */
-const UNKNOWN_MODEL_STATUS = 404;
-const UNKNOWN_MODEL_CODE = "model_not_found";
-/** How much of a requested model id the refusal repeats. */
-const UNKNOWN_MODEL_SHOWN_MAX = 200;
-
-/**
- * The refusal a turn gets when the owner names a model the gateway's model registry doesn't have (#638). Pi runs an
- * id it doesn't know on another model (the configured default, else the first it has), while the reply named the
- * requested one: a user saw a model answer that never did. Only an id the owner's request names is checked, and only
- * when the gateway would run that id as a model: an agent alias (`mindstone/<agentId>`), the agent's or the install's
- * own model setting, a User agent's fixed model and a non-owner's request (which never chooses the model) run as
- * before. A provider with no model registry (the mock route) runs any id. Undefined: the turn may run.
- */
-async function unknownModelRefusal(input: {
+/** The provider step of the turn id rule (turn-id-rule.ts), with this gateway's model resolution. */
+function unknownModelRefusal(input: {
   config: MindStoneConfig | undefined;
   agentId: string;
   metadata: Record<string, unknown> | undefined;
   audience: RouteAudience;
   provider: MindStoneModelProvider | undefined;
 }): Promise<string | undefined> {
-  if (!input.provider?.knowsModel) return undefined;
-  const requested = input.metadata?.model;
-  if (typeof requested !== "string" || !requested) return undefined;
-  // Only the owner chooses the model (a User agent's own turn is "agent_owner", its model fixed), and an agent alias
-  // names the agent, not a model. Both are checked here, not through the resolved model below: with no
-  // routing.defaultModel an alias resolves to itself (mindstone/<agentId>), which that check can't tell from a model id.
-  if (input.audience !== "owner" || isAgentModelAlias(requested, input.config)) return undefined;
-  // The model the turn would run on is the requested id only when the owner names a model, not an agent alias.
-  if (resolveRouteModel(input.config, input.agentId, input.metadata, input.audience).id !== requested) return undefined;
-  let known: boolean;
-  try {
-    known = await input.provider.knowsModel(requested);
-  } catch {
-    // The registry couldn't be read: the turn reports that failure itself.
-    return undefined;
-  }
-  if (known) return undefined;
-  const shown = requested.length > UNKNOWN_MODEL_SHOWN_MAX ? `${requested.slice(0, UNKNOWN_MODEL_SHOWN_MAX)}...` : requested;
-  return `The model ${shown} isn't available: no model provider on this gateway has it. Choose another model, or add the provider that serves it.`;
+  return turnUnknownModelRefusal({ ...input, routeModelId: () => resolveRouteModel(input.config, input.agentId, input.metadata, input.audience).id });
 }
 
 function resolveProvider(config: MindStoneConfig | undefined, agentPaths?: AgentPaths): MindStoneModelProvider | undefined {
@@ -2141,9 +2111,10 @@ export function agentIdFromModel(config: MindStoneConfig | undefined, model: str
   const m = /^mindstone\/([A-Za-z0-9_.-]+)$/.exec(model);
   // Exact identity (#555): only a `mindstone/<id>` written exactly names an agent. Users' agents on (#391): an exact
   // "ua-" id names that User agent, never "default"; its owner is checked where its store is resolved (turnAgentStore).
-  // Any other spelling is not an agent: for a User it falls back to "default" like an unknown id (#137); from the
-  // service token or an Admin, consoleTurnCaller refuses a `mindstone/` model that isn't exactly in the caller's list
-  // (namesUnlistedId), and a model written without exactly that prefix is a provider's model id.
+  // Any other spelling is not an agent: it resolves to "default" here, and the turn id rule (turn-id-rule.ts) decides
+  // in consoleTurnCaller: a User's id outside their list is refused (#779); from the service token or an Admin, a
+  // `mindstone/` model that isn't exactly in the caller's list is refused, and a model written without exactly that
+  // prefix is a provider's model id, answered only when the turn's provider has it.
   if (m && multiUserEnabled(config) && m[1].startsWith("ua-")) return m[1];
   if (m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]) && mayAddressAgent(config, m[1], audience)) return m[1];
   // Users' agents off (#555): an exact User agent model is refused (consoleTurnCaller answers that they are off), never
@@ -2155,29 +2126,9 @@ export function agentIdFromModel(config: MindStoneConfig | undefined, model: str
 /** A refused stand-in for an exact User agent model while Users' agents are off (#555): never a valid id. */
 const NOT_A_USER_AGENT_ID = "ua-";
 
-/** The answer to a model or metadata.agentId the caller's own model list doesn't hold (#555, Rule A). */
-const MODEL_NOT_LISTED_CODE = "model_not_found";
-const MODEL_NOT_LISTED_TEXT = "That model isn't in your model list. Choose one from the list.";
-
-/**
- * Rule A (#555), for the service token and Admins: whether a turn names an id that isn't exactly one this caller may
- * use. One check runs. When a metadata.agentId is sent (the service token's, or an unsigned Admin's; a signed
- * request's is dropped before this), only that id is checked: it must be `default`, a configured agent id, or start
- * with "ua-" exactly (that goes on to the owner check and its own refusal), and the model isn't checked (#779).
- * Otherwise the model is checked: a `mindstone/...` model must be exactly an id of the caller's own model list
- * (openAiModels: its agents, the default-model entries, its own User agents), or `mindstone/default`, or an exact
- * `mindstone/ua-...` (the owner check, or the off answer). Other models (a provider's own ids) keep today's routing.
- * On chat completions, consoleTurnCaller passes "mindstone/default" for a title or summary request's model.
- */
-function namesUnlistedId(config: MindStoneConfig | undefined, model: string, metadataAgentId: unknown, caller: TurnCaller): boolean {
-  if (typeof metadataAgentId === "string" && metadataAgentId) {
-    const id = metadataAgentId;
-    return !(id === "default" || id.startsWith("ua-") || Boolean(config?.agents && Object.prototype.hasOwnProperty.call(config.agents, id)));
-  }
-  if (!model.startsWith("mindstone/")) return false;
-  if (model === "mindstone/default" || /^mindstone\/ua-[A-Za-z0-9_.-]+$/.test(model)) return false;
-  const listed = (openAiModels(config, "owner", caller) as { data: Array<{ id: string }> }).data.map((entry) => entry.id);
-  return !listed.includes(model);
+/** The model ids a caller's own model list holds (openAiModels): the list the turn id rule checks (turn-id-rule.ts). */
+function listedModelIds(config: MindStoneConfig | undefined, audience: RouteAudience, caller: TurnCaller): string[] {
+  return (openAiModels(config, audience, caller) as { data: Array<{ id: string }> }).data.map((entry) => entry.id);
 }
 
 // mayAddressAgent (#137) is core's (config/removed-agents.ts): the Agents page records with it whether Users could use
@@ -3045,7 +2996,7 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   // A removed agent (#675), beside the model-to-agent resolution above: the id the request names (an unsigned owner's
   // metadata.agentId, else the model's `mindstone/<id>`), never the resolved one, which is already `default`. Not for
   // the gateway's own title and summary requests. A User is told only about an agent Users could use when it was
-  // removed; for any other, the request goes on as for an id the User can't use.
+  // removed; for any other, the request goes on to the User's rule below, as an id the User can't use.
   let removed: { id: string; code: string; text: string; status?: number } | undefined;
   if (!isTitleRequest(config, input.model) && !isSummaryRequest(config, input.model)) {
     const namedAgentId = typeof metadata.agentId === "string" && metadata.agentId ? metadata.agentId : /^mindstone\/([A-Za-z0-9_.-]+)$/.exec(model)?.[1];
@@ -3056,15 +3007,18 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   // nothing stored and no model asked (the removed agent's answer), never the default agent.
   if (agentId === NOT_A_USER_AGENT_ID && !multiUserEnabled(config)) removed = { id: agentId, code: USERS_AGENTS_OFF_CODE, text: USERS_AGENTS_OFF_TEXT, status: 404 };
   const caller = turnCallerOf(forwarded, roleHeaderSent);
-  // Rule A (#555): from the install's service token or an Admin (the owner audience), a model or metadata.agentId that
-  // isn't exactly an id of this caller's model list is refused, with nothing stored and no model asked (the removed
-  // agent's answer). Users keep the default agent's answer for an unknown or a hidden id (#137, #675), so nothing tells
-  // them which hidden ids exist.
+  // The turn id rule (turn-id-rule.ts), the list step. Rule A (#555): from the install's service token or an Admin (the
+  // owner audience), a metadata.agentId or a model that isn't exactly an id of this caller's model list is refused, with
+  // nothing stored and no model asked (the removed agent's answer); both are checked (#779). A User (#779): a model
+  // that isn't exactly in their own list gets one answer, "That agent isn't available to you.", the same for an
+  // unknown id, a hidden one, one removed while only Admins could use it and a misspelling, so the answer tells them
+  // nothing about which ids exist.
   // The gateway's own title and summary requests exist on chat completions only, where they run no agent turn, so their
   // model is no id to check; their metadata.agentId still names the usage row's agent, so it gets the same check
   // ("mindstone/default" has no model branch). On /v1/responses these two ids are ordinary models and get the model check.
   const titleOrSummary = channel === "openai-chat-completions" && (isTitleRequest(config, input.model) || isSummaryRequest(config, input.model));
-  if (audience === "owner" && !removed && namesUnlistedId(config, titleOrSummary ? "mindstone/default" : model, metadata.agentId, caller)) removed = { id: model, code: MODEL_NOT_LISTED_CODE, text: MODEL_NOT_LISTED_TEXT, status: 404 };
+  if (audience === "owner" && !removed && namesUnlistedId(config, listedModelIds(config, "owner", caller), titleOrSummary ? "mindstone/default" : model, metadata.agentId)) removed = { id: model, code: MODEL_NOT_LISTED_CODE, text: MODEL_NOT_LISTED_TEXT, status: 404 };
+  if (audience !== "owner" && !removed && userNamesUnlistedId(listedModelIds(config, audience, caller), model, titleOrSummary)) removed = { id: model, ...USER_AGENT_NOT_AVAILABLE };
   // A User agent (#391), with Users' agents on: its owner's own turn runs as "agent_owner" in a session of its own,
   // `user:<user>:<agent>:<conversation>`, whatever the request's metadata says. Anyone else's request for it goes on to
   // the entry point's store check, which refuses it before anything is stored.
@@ -3755,8 +3709,33 @@ function unknownModelAnswered(body: unknown): boolean {
  * A turn that asked no model and wrote nothing into the session: classification refused it, setup isn't finished, or
  * it named a model the gateway doesn't have.
  */
-function turnNotAsked(body: unknown): boolean {
+export function turnNotAsked(body: unknown): boolean {
   return classificationRefused(body) || setupIncompleteAnswered(body) || unknownModelAnswered(body);
+}
+
+/**
+ * The backstop for the Console's unknown model (#638, #779). The entry point refuses such a request before anything is
+ * stored; this answers one the route refused anyway, when the model registry changed, or couldn't be read, between the
+ * entry point's lookup and the route's. The refusal is the assistant's reply in the chat, and what the turn stores is an
+ * event that holds it, not a reply; nothing is added to the session (the route refused it before any model was asked),
+ * and the conversation's path isn't moved on (turnNotAsked). Any other answer is returned as it is.
+ */
+export function consoleUnknownModelBackstop<R extends { routed: boolean; status: number; body: unknown }>(
+  routed: R,
+  roleHeaderSent: boolean,
+  turn: { sessionKey: string; agentId: string; source: ReturnType<typeof gatewayTranscriptSource>; model: string; paths: AgentPaths },
+): R | { routed: true; status: number; body: { ok: true; unknownModel: true; entry: TranscriptEntry } } {
+  if (!(routed.routed && roleHeaderSent && unknownModelRefused(routed.body))) return routed;
+  const refusalText = (routed.body as { error?: unknown }).error;
+  const entry = appendTranscriptEntry({
+    sessionKey: turn.sessionKey,
+    agentId: turn.agentId,
+    role: "event",
+    text: typeof refusalText === "string" ? refusalText : "The model isn't available.",
+    source: turn.source,
+    metadata: { event: UNKNOWN_MODEL_CODE, source: "openai-chat-completions", model: turn.model },
+  }, { paths: turn.paths });
+  return { routed: true, status: 200, body: { ok: true, unknownModel: true, entry } };
 }
 
 /**
@@ -5251,7 +5230,8 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
 
   if (method === "chat.send") {
     const loadedConfig = loadGatewayConfig();
-    const agentId = typeof params.agentId === "string" ? params.agentId.trim() : "default";
+    // The agent id as sent (#779): absent is `default`; a blank string and any other id are not trimmed (the turn id rule below).
+    const agentId = requestedRpcAgentId(params.agentId);
     const source = gatewayTranscriptSource({ substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: params.sessionKey, agentId, substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     if (refusesUserSession(loadedConfig.config, params.sessionKey, sessionKey)) return sessionRefused();
@@ -5271,6 +5251,11 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       logAgentRemoved("gateway-rpc", agentId);
       const refusal = removedAgentRefusal(rpcRemoved);
       return { status: AGENT_REMOVED_STATUS, headers: AGENT_REMOVED_HEADERS, body: rpcError(id, refusal.code, refusal.text) };
+    }
+    // The turn id rule (#779, turn-id-rule.ts): the same rule as /chat/send, the same body over HTTP and the WebSocket.
+    if (agentIdRefused(loadedConfig.config, agentId)) { // rpc chat.send id rule
+      logAgentRemoved("gateway-rpc", agentId, undefined, undefined, MODEL_NOT_LISTED_CODE);
+      return { status: 404, body: rpcError(id, MODEL_NOT_LISTED_CODE, AGENT_NOT_CONFIGURED_TEXT) };
     }
     const userLabel = labelEntry(classificationPolicyFor(loadedConfig.config).policy, { text: message });
     const userEntry = appendTranscriptEntry({
@@ -11356,7 +11341,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     const input = body as Record<string, unknown>;
     const loadedConfig = loadGatewayConfig();
-    const agentId = typeof input.agentId === "string" && input.agentId.trim() ? input.agentId.trim() : "default";
+    // The agent id as sent (#779): absent or blank is `default`; any other id is not trimmed (the turn id rule below).
+    const agentId = requestedAgentId(input.agentId);
     const source = gatewayTranscriptSource({ substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: input.sessionKey, agentId, substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     if (refusesUserSession(loadedConfig.config, input.sessionKey, sessionKey)) {
@@ -11395,6 +11381,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       logAgentRemoved("gateway-rest", agentId);
       const refusal = removedAgentRefusal(restRemoved);
       sendJson(res, AGENT_REMOVED_STATUS, { ok: false, code: refusal.code, error: refusal.text }, AGENT_REMOVED_HEADERS);
+      return;
+    }
+    // The turn id rule (#779, turn-id-rule.ts): an agent id that isn't `default`, a configured agent's or a "ua-" one is
+    // refused before anything is stored, with no model asked.
+    if (agentIdRefused(loadedConfig.config, agentId)) { // rest chat/send id rule
+      logAgentRemoved("gateway-rest", agentId, undefined, undefined, MODEL_NOT_LISTED_CODE);
+      sendJson(res, 404, { ok: false, code: MODEL_NOT_LISTED_CODE, error: AGENT_NOT_CONFIGURED_TEXT });
       return;
     }
     const userEntry = appendTranscriptEntry({
@@ -11975,11 +11968,27 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
 
     // A model the owner names that the gateway doesn't have (#638): refused with nothing stored and no model asked,
-    // as JSON also for a streamed request, since no stream has started. Not a request that forwards a role (the
-    // Console's): the Console shows any non-2xx answer as a model provider failure, so its turn goes on to the route,
-    // which refuses it before any model is asked, and the refusal is the assistant's reply below (the setup line's rule).
+    // as JSON also for a streamed request, since no stream has started. A request that forwards a role (the Console's)
+    // is refused here too (#779), before anything is stored: the Console shows any non-2xx answer as a model provider
+    // failure, so it gets the refusal as the assistant's reply, streamed when asked (the removed agent's form).
     const chatUnknownModel = await unknownModelRefusal({ config: loadedConfig.config, agentId, metadata: { ...metadata, model }, audience, provider: resolveProvider(loadedConfig.config, store.paths) });
-    if (chatUnknownModel && !roleHeaderSent) {
+    if (chatUnknownModel) {
+      if (roleHeaderSent) {
+        const unknownNoticeId = `chatcmpl-notice-${Date.now().toString(36)}`;
+        if (input.stream === true) {
+          sendOpenAiStream(res, { id: unknownNoticeId, model, content: chatUnknownModel });
+          return;
+        }
+        sendJson(res, 200, {
+          id: unknownNoticeId,
+          object: "chat.completion",
+          created: Math.floor(Date.now() / 1000),
+          model,
+          choices: [{ index: 0, message: { role: "assistant", content: chatUnknownModel }, finish_reason: "stop" }],
+          mindstone: { persisted: false, code: UNKNOWN_MODEL_CODE },
+        });
+        return;
+      }
       sendJson(res, UNKNOWN_MODEL_STATUS, openAiError(chatUnknownModel, "invalid_request_error", UNKNOWN_MODEL_CODE));
       return;
     }
@@ -12327,22 +12336,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       const refusal = routed.body as { entry?: TranscriptEntry };
       routed = { routed: true, status: 200, body: { ok: true, providerQuota: true, entry: refusal.entry } };
     }
-    if (routed.routed && roleHeaderSent && unknownModelRefused(routed.body)) {
-      // A model the owner named that the gateway doesn't have (#638), asked by the Console: the same rule as the setup
-      // line and the quota refusal above. The refusal is the assistant's reply in the chat, and what the turn stores is
-      // an event that holds it, never a reply; nothing is added to the session (the route refused it before any model
-      // was asked), and the conversation's path isn't moved on (turnNotAsked).
-      const refusalText = (routed.body as { error?: unknown }).error;
-      const entry = appendTranscriptEntry({
-        sessionKey,
-        agentId,
-        role: "event",
-        text: typeof refusalText === "string" ? refusalText : "The model isn't available.",
-        source,
-        metadata: { event: UNKNOWN_MODEL_CODE, source: "openai-chat-completions", model },
-      }, { paths: store.paths });
-      routed = { routed: true, status: 200, body: { ok: true, unknownModel: true, entry } };
-    }
+    // A model the owner named that the gateway doesn't have (#638), asked by the Console: the backstop (#779).
+    routed = consoleUnknownModelBackstop(routed, roleHeaderSent, { sessionKey, agentId, source, model, paths: store.paths });
     stopHeld();
     res.off("close", onClientClose);
     // A turn data classification refused asked no model: the first-activation prompt is kept for the next one.

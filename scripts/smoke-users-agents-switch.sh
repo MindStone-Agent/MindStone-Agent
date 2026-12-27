@@ -6,7 +6,22 @@ set -euo pipefail
 #   R0 the switch reads off on a fresh install: GET /admin/users-agents, /user/agents a 404, a bootId on status
 #   RM a mock install: its listed mindstone/mock is answered; mindstone/Mock is refused with no side effects; so are
 #      mindstone/title and mindstone/summary on /v1/responses (service token and Admin), while on chat completions they
-#      are answered and an exact listed model on /v1/responses is answered
+#      are answered and an exact listed model on /v1/responses is answered. #779: RK1 another provider's id is refused
+#      by the mock's model lookup; RA1-RA5 a listed metadata.agentId doesn't let an unlisted mindstone/ model through
+#      (service token, and an unsigned Admin), RAc3 a signed Admin's is dropped (a regression row); controls RAc1, RAc2,
+#      RK2; RQ5 an unlisted mindstone/mock is refused by the list though the mock has it (a regression row)
+#   RU (#779) a User's unknown, hidden, removed-while-Admins-only and misspelled ids get "That agent isn't available to
+#      you." on chat, a stream and responses (RU1, RU2), the same status, headers and body apart from the id, the
+#      timestamp and the echoed request model (RU1i), with no model call and nothing written, and one id-free log line
+#      each (RU4); RU4b a hidden id's turn reads the same files as an unknown id's (a trace of the gateway's file calls);
+#      RU2t title and summary on responses; RUc controls; RU3 the same on a mock install
+#   RS (#779) the ticket's spellings of a listed id (another case of the prefix, a leading space, a zero-width space,
+#      full-width forms, a bare id) from the service token, an Admin (signed and unsigned) and a User, on Pi (RS2, RS3;
+#      RS4 regression rows) and a mock install (RS1): refused, no model call, nothing written; RS5 a provider with no
+#      model lookup knows no id; RS5b a lookup that fails is left to the turn (a regression row)
+#   RR (#779) /chat/send and RPC chat.send (and one over the WebSocket), on mock and Pi: an agent id that isn't
+#      default, a configured agent or a ua- id is refused as sent with "That agent isn't configured on this gateway."
+#      (RR1, RR2), and so is chat.send's blank string (RR2b), nothing written; RR3 controls (/chat/send's blank is default)
 #   R3m off (Rule A): from the service token and an Admin, an id that isn't exactly in the caller's model list (another
 #      case, full-width, an invisible U+034F, a Cyrillic lookalike, junk, a misspelled default) is refused on chat, a
 #      stream and responses, on the model and on metadata.agentId: no model call and nothing written (no transcript,
@@ -34,10 +49,10 @@ set -euo pipefail
 #      are off on this install", with no model call and nothing written (no transcript, Pi session, memory or usage
 #      row); the agents folder, index and marker unchanged; the Admin's default turn works; a user: session key named
 #      while off leaves the agent's folder unread; R3m's refusals for that real id; a User's lookalike of their own
-#      agent's id (and an unknown id) is answered by the default agent (#137), never reaching their agent or another's
+#      agent's id (and an unknown id) gets "That agent isn't available to you." (#779), reaching no User agent
 #   R12 turn-on race: paused inside the migration, /user/agents is a 404 and a ua- turn is refused; a cap change from
 #      the CLI made meanwhile is kept (the write re-plans on the config as it is then); after, 200; on, R3m's refusals
-#      and the User's lookalikes again
+#      and the User's lookalikes again; RUc the User's own exact agent id is answered; RR3 the ua- controls while on
 #   R9 the CLI: refused without a key (exit 1, nothing changed), on with a key, the cap's rule, --yes needed and the
 #      "what changes" text shown, alone only, a missing --config path refused with nothing created
 #   R9e the CLI turns off with the Console key removed, and with a key no Console holds; turning on still needs a key
@@ -45,6 +60,7 @@ set -euo pipefail
 #   R13 one setting: the route and the CLI leave the same multiUser JSON and audit lines of the same shape
 # Binds gateway port base+152 (serialize per smoke protocol); starts a local model stub on a free port.
 # SMOKE_CONTINUE=1: a failed check ends its group only, and every group is tried (for the fail-first run on main).
+# SMOKE_ROWS_CONTINUE=1 with it: a failed #779 row is printed and the next row runs.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -153,6 +169,9 @@ c = json.load(open(p))
 c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/chat",
   "pi": {"agentDir": root + "/pi-agent", "noSkills": True, "noContextFiles": True}}
 c["agents"] = {**c.get("agents", {}), "default": {**c.get("agents", {}).get("default", {}), "id": "default", "defaultModel": "stub/chat"}}
+# #779: a configured agent Users can be kept from (helper) and one they may use (aria), for the turn id rule's rows.
+c["agents"]["helper"] = {"id": "helper", "defaultModel": "stub/chat"}
+c["agents"]["aria"] = {"id": "aria", "defaultModel": "stub/chat"}
 c["onboarding"] = {**c.get("onboarding", {}), "identity": {"mode": "defer"}}
 c["memory"] = {**c.get("memory", {}), "vectorStore": "sqlite-vec"}
 c["memory"].pop("embeddingProvider", None)
@@ -168,10 +187,35 @@ os.makedirs(os.environ["DATA"] + "/admin", exist_ok=True)
 json.dump({"advancedSettings": True, "grantedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}, open(os.environ["DATA"] + "/admin/permissions.json", "w"))
 PY
 
+# RU4b (#779): a trace of the gateway's own sync file calls, written only while "${UNIT_DIR}/fstrace.on" exists, so a
+# row can count the files one turn reads.
+cat >"${UNIT_DIR}/fstrace.mjs" <<'JS'
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const base = process.env.MINDSTONE_SMOKE_FSTRACE;
+if (base) {
+  const { existsSync, appendFileSync } = fs;
+  let on = false;
+  let checked = 0;
+  const active = () => { const now = Date.now(); if (now - checked > 20) { checked = now; on = existsSync(`${base}.on`); } return on; };
+  for (const name of ["readFileSync", "statSync", "lstatSync", "existsSync", "openSync", "readdirSync", "accessSync", "realpathSync"]) {
+    const original = fs[name];
+    const traced = function (path, ...rest) {
+      if ((typeof path === "string" || path instanceof URL) && active()) appendFileSync(`${base}.log`, `${name} ${String(path)}\n`);
+      return original.call(this, path, ...rest);
+    };
+    Object.assign(traced, original);
+    fs[name] = traced;
+  }
+  syncBuiltinESMExports();
+}
+JS
+export MINDSTONE_SMOKE_FSTRACE_BASE="${UNIT_DIR}/fstrace"
+
 # The gateway under a stub supervisor (as smoke-admin-api's): it exits 75 on POST /admin/restart and the loop starts
 # it again, so R8 sees a real new process.
 mkdir -p "${DATA}/gateway"
-( while [[ ! -e "${SUP_STOP}" && -d "${TEMP_RUNTIME}" ]]; do INVOCATION_ID=stub-invocation MINDSTONE_AGENT_SUPERVISOR=systemd ./scripts/start-gateway.sh >>"${UNIT_DIR}/gateway.log" 2>&1 || true; done ) &
+( while [[ ! -e "${SUP_STOP}" && -d "${TEMP_RUNTIME}" ]]; do NODE_OPTIONS="--import=${UNIT_DIR}/fstrace.mjs" MINDSTONE_SMOKE_FSTRACE="${UNIT_DIR}/fstrace" INVOCATION_ID=stub-invocation MINDSTONE_AGENT_SUPERVISOR=systemd ./scripts/start-gateway.sh >>"${UNIT_DIR}/gateway.log" 2>&1 || true; done ) &
 sup_pid=$!
 for _ in $(seq 1 60); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -s "${BASE}/health" >/dev/null || fail R0 "the gateway did not start"
@@ -180,7 +224,7 @@ up="$(date +%s)"; while [[ "$(date +%s)" -le "$((up + 3))" ]]; do sleep 0.25; do
 
 cat >"${UNIT_DIR}/smoke.mjs" <<'JS'
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, lstatSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, lstatSync } from "node:fs";
 import { join, relative } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
@@ -218,7 +262,7 @@ const send = async (signed, method, path, headers = {}, body) => {
   const res = await fetch(process.env.BASE + path, { method, headers: signed ? signFor(method, path, text ?? null, all) : all, ...(text === undefined ? {} : { body: text }) });
   const out = await res.text();
   let json; try { json = JSON.parse(out); } catch {}
-  return { status: res.status, text: out, json, type: res.headers.get("content-type") ?? "" };
+  return { status: res.status, text: out, json, type: res.headers.get("content-type") ?? "", headers: [...res.headers] };
 };
 const call = (...args) => send(true, ...args);
 const unsignedCall = (...args) => send(false, ...args);
@@ -265,13 +309,66 @@ const noSideEffects = async (group, label, send) => {
   if (r.text.includes("STUB-REPLY-OK")) F(group, `answered by the default agent (${label})`);
   return r;
 };
+// #779, the turn id rule. A batch of turns that must each be refused, with no model call and nothing written: each
+// answer is checked as it comes, then the model stub and the whole runtime once for the batch (a turn that runs
+// stores its message before it answers). `ok` is the row's own check of a refusal.
+const UNAVAILABLE = "That agent isn't available to you.";
+const answeredText = (r) => r.text.includes("STUB-REPLY-OK") || r.text.includes("Mock MindStone response");
+const settleWrites = async () => { for (let i = 0, last = ""; i < 20; i += 1) { await sleep(400); const now = JSON.stringify([...manifest()]); if (now === last) break; last = now; } };
+// SMOKE_ROWS_CONTINUE=1 (the fail-first run on main): a failed #779 row is printed and the next row runs.
+const FR = (group, what) => { if (process.env.SMOKE_ROWS_CONTINUE === "1") { console.error(`FAIL ${group}: ${what}`); process.exitCode = 1; return; } F(group, what); };
+const refusedBatch = async (group, rows, settle = 300) => {
+  const callsBefore = stubCalls();
+  const before = manifest();
+  const out = [];
+  for (const [label, send, ok = (r) => REFUSED.test(r.text)] of rows) {
+    const r = await send();
+    if (answeredText(r)) FR(group, `${label}: answered: ${r.status} ${r.text.slice(0, 200)}`);
+    else if (!ok(r)) FR(group, `${label}: not refused as it should be: ${r.status} ${r.text.slice(0, 200)}`);
+    out.push(r);
+  }
+  await sleep(settle);
+  const labels = rows.map(([label]) => label).join("; ").slice(0, 300);
+  if (stubCalls() !== callsBefore) FR(group, `the model was called ${stubCalls() - callsBefore} time(s) (${labels})`);
+  const changed = manifestDiff(before, manifest());
+  if (changed.length) FR(group, `written (${labels}): ${changed.slice(0, 12).join(", ")}`);
+  return out;
+};
+// A User's refusal (#779): the plain sentence as the reply on chat completions (code model_not_found), a 404 on
+// /v1/responses; a stream is one chunk and [DONE].
+const streamText = (r) => r.text.split("\n").filter((l) => l.startsWith("data: ") && l !== "data: [DONE]").map((l) => { try { return JSON.parse(l.slice(6)).choices?.[0]?.delta?.content ?? ""; } catch { return ""; } }).join("");
+const userRefused = (r) => {
+  if (r.type.includes("text/event-stream")) return r.status === 200 && streamText(r) === UNAVAILABLE && r.text.includes("data: [DONE]");
+  if (r.json?.object === "chat.completion") return r.status === 200 && r.json.choices?.[0]?.message?.content === UNAVAILABLE && r.json.mindstone?.code === "model_not_found" && r.json.mindstone?.persisted === false;
+  return r.status === 404 && r.json?.error?.message === UNAVAILABLE && r.json?.error?.code === "model_not_found";
+};
+const userHeaders = { "x-mindstone-user-role": "user", "x-mindstone-user-id": "user-one", "x-mindstone-conversation-id": "conv-1" };
+const userTurns = (model) => [
+  ["chat", () => call("POST", "/v1/chat/completions", userHeaders, { model, messages: [{ role: "user", content: "hello" }] })],
+  ["stream", () => call("POST", "/v1/chat/completions", userHeaders, { model, stream: true, messages: [{ role: "user", content: "hello" }] })],
+  ["responses", () => call("POST", "/v1/responses", userHeaders, { model, input: "hello" })],
+];
+// The ticket's spellings (#779), for a listed id x: another case of the prefix, a leading space, a zero-width space,
+// a full-width slash, a full-width m, a bare id. None is the exact prefix.
+const SPELLINGS = [["S1", (x) => `MINDSTONE/${x}`], ["S2", (x) => ` mindstone/${x}`], ["S3", (x) => `\u200bmindstone/${x}`], ["S4", (x) => `mindstone\uff0f${x}`], ["S5", (x) => `\uff4dindstone/${x}`], ["S6", (x) => x]];
+// The ways a turn arrives: the service token, an Admin without a Console key (unsigned), an Admin through the Console
+// (signed), a User; on chat, a stream and responses.
+const sendAs = (who) => (path, body) => who === "service token" ? unsignedCall("POST", path, {}, body)
+  : who === "unsigned Admin" ? unsignedCall("POST", path, adminHeaders, body)
+  : call("POST", path, who === "User" ? userHeaders : adminHeaders, body);
+const turnsAs = (who, model, routes = ["chat", "stream", "responses"]) => routes.map((route) => [route, () => route === "responses"
+  ? sendAs(who)("/v1/responses", { model, input: "hello" })
+  : sendAs(who)("/v1/chat/completions", { model, ...(route === "stream" ? { stream: true } : {}), messages: [{ role: "user", content: "hello" }] })]);
+// The removed-agents record and the gateway log, for the rows that name an agent removed while only Admins could use it.
+const gatewayLog = () => readFileSync(join(process.env.UNIT_DIR, "gateway.log"), "utf8");
+const editConfig = (edit) => { const c = cfg(); edit(c); writeFileSync(CONFIG, JSON.stringify(c, null, 2)); };
 // Ids that aren't exactly in a caller's model list (#555, Rule A): another case, full-width letters, an invisible
 // combining character (U+034F), a Cyrillic lookalike, junk, and a misspelling.
 const lookalikes = (id) => [["case", id.toUpperCase()], ["full-width", id.replace("ua-", "\uff55\uff41-")], ["invisible U+034F", id.replace("ua-", "u\u034fa-")], ["Cyrillic a", id.replace("ua-", "u\u0430-")], ["junk", "zq-7x9q"], ["misspelled default", "defualt"]];
 const installChat = (body) => unsignedCall("POST", "/v1/chat/completions", {}, body);
 const installResponses = (body) => unsignedCall("POST", "/v1/responses", {}, body);
 const adminHeaders = { "x-mindstone-user-role": "admin", "x-mindstone-user-id": "admin-one", "x-mindstone-conversation-id": "conv-1" };
-const REFUSED = /model_not_found|isn't in your model list|multi_user_off|agent_unavailable|Users' agents are off on this install/;
+const REFUSED = /model_not_found|isn't in your model list|multi_user_off|agent_unavailable|Users' agents are off on this install|isn't available: no model provider|That agent isn't available to you\./;
 // The service token and an Admin (Rule A): every lookalike refused, with no model call and nothing written, on chat, a
 // stream and responses, on the model and (the install caller's only) on metadata.agentId. The exact id while off gets
 // the off answer, for every caller.
@@ -305,14 +402,11 @@ const strictTurns = async (group, id, off = true) => {
     }
   }
 };
-// Users (#137, #675): a lookalike of their own agent's id gets the default agent's answer, the same as an unknown id,
-// so nothing tells them which hidden ids exist; it never reaches their agent or another User's.
+// Users (#779): a lookalike of their own agent's id gets "That agent isn't available to you.", the same answer as an
+// unknown id, with no model call and nothing written; it doesn't reach their agent or another User's.
 const userLookalikes = async (group, id) => {
   const agentsBefore = manifest(join(D, "agents"));
-  for (const [name, spelled] of lookalikes(id)) {
-    const r = await chat("user-one", `mindstone/${spelled}`, "hello");
-    if (r.status !== 200 || !r.text.includes("STUB-REPLY-OK")) F(group, `a User's ${name} was not answered by the default agent like an unknown id: ${r.status} ${r.text.slice(0, 200)}`);
-  }
+  await refusedBatch(group, lookalikes(id).map(([name, spelled]) => [`a User's ${name}`, () => chat("user-one", `mindstone/${spelled}`, "hello"), userRefused]));
   const changed = manifestDiff(agentsBefore, manifest(join(D, "agents")));
   if (changed.length) F(group, `a User's lookalike reached a User agent's store: ${changed.join(", ")}`);
 };
@@ -369,7 +463,7 @@ await group("RM", async () => {
     // The answered turn's background work (the recall index) settles first, so the refused turn's check sees only itself.
     for (let i = 0, last = ""; i < 20; i += 1) { await sleep(500); const now = JSON.stringify([...manifest()]); if (now === last) break; last = now; }
     const bad = await noSideEffects("RM", "mindstone/Mock", () => installChat({ model: "mindstone/Mock", messages: [{ role: "user", content: "hello" }] }));
-    if (!REFUSED.test(bad.text)) F("RM", `mindstone/Mock was not refused: ${bad.status} ${bad.text.slice(0, 200)}`);
+    if (!/isn't in your model list/.test(bad.text)) F("RM", `mindstone/Mock was not refused by the model list (exact, #555): ${bad.status} ${bad.text.slice(0, 200)}`);
     // The gateway's own title and summary ids have a branch on chat completions only; on /v1/responses they are ordinary
     // unlisted models, refused from the service token and an Admin with no model call and nothing written.
     for (const model of ["mindstone/title", "mindstone/summary"]) {
@@ -386,7 +480,225 @@ await group("RM", async () => {
     const listed = await installResponses({ model: "mindstone/mock", input: "hello mock" });
     if (listed.status !== 200 || REFUSED.test(listed.text)) F("RM", `mindstone/mock on /v1/responses was not answered: ${listed.status} ${listed.text.slice(0, 200)}`);
     // The answered controls' background work (the recall index) settles before the next group's checks.
-    for (let i = 0, last = ""; i < 20; i += 1) { await sleep(500); const now = JSON.stringify([...manifest()]); if (now === last) break; last = now; }
+    await settleWrites();
+    // RK1 (#779): the mock provider has one model, mindstone/mock: another provider's id is refused with #638's answer.
+    await refusedBatch("RM", [["RK1 stub/other, service token", () => installChat({ model: "stub/other", messages: [{ role: "user", content: "hello" }] }), (r) => r.status === 404 && /isn't available: no model provider/.test(r.json?.error?.message ?? "")]]);
+    // RA1-RA5 (#779, the listed-agentId case): a listed metadata.agentId doesn't let an unlisted mindstone/ model through,
+    // and the list's own answer says so (the mock's model lookup would refuse these ids too, with another answer).
+    const listedAgent = { metadata: { agentId: "default" } };
+    const listRefused = (r) => /isn't in your model list/.test(r.text) && /model_not_found/.test(r.text);
+    await refusedBatch("RM", [
+      ["RA1 responses mindstone/title + metadata.agentId default, service token", () => installResponses({ model: "mindstone/title", input: "hello", ...listedAgent }), listRefused],
+      ["RA2 responses mindstone/summary + metadata.agentId default, service token", () => installResponses({ model: "mindstone/summary", input: "hello", ...listedAgent }), listRefused],
+      ["RA3 responses mindstone/zq-7x9q + metadata.agentId default, service token", () => installResponses({ model: "mindstone/zq-7x9q", input: "hello", ...listedAgent }), listRefused],
+      ["RA4 chat mindstone/zq-7x9q + metadata.agentId default, service token", () => installChat({ model: "mindstone/zq-7x9q", messages: [{ role: "user", content: "hello" }], ...listedAgent }), listRefused],
+      ["RA4 stream mindstone/zq-7x9q + metadata.agentId default, service token", () => installChat({ model: "mindstone/zq-7x9q", stream: true, messages: [{ role: "user", content: "hello" }], ...listedAgent }), listRefused],
+    ]);
+    await withoutKeyAsync(() => refusedBatch("RM", [["RA5 responses mindstone/title + metadata.agentId default, unsigned Admin", () => unsignedCall("POST", "/v1/responses", adminHeaders, { model: "mindstone/title", input: "hello", ...listedAgent }), listRefused]]));
+    // RAc3: a signed Admin's metadata.agentId is dropped, so Rule A checks the model alone: refused (passes on main too).
+    await refusedBatch("RM", [["RAc3 responses mindstone/zq-7x9q + metadata.agentId default, signed Admin", () => call("POST", "/v1/responses", adminHeaders, { model: "mindstone/zq-7x9q", input: "hello", ...listedAgent }), listRefused]]);
+    // Controls RAc1, RAc2, RK2: an exact listed model with a listed metadata.agentId on both routes, chat completions'
+    // title and summary with one, and mindstone/mock and mindstone/default alone, are answered.
+    for (const [label, send] of [
+      ["RAc1 chat mindstone/mock + metadata.agentId default", () => installChat({ model: "mindstone/mock", messages: [{ role: "user", content: "hello mock" }], ...listedAgent })],
+      ["RAc1 responses mindstone/mock + metadata.agentId default", () => installResponses({ model: "mindstone/mock", input: "hello mock", ...listedAgent })],
+      ["RAc2 chat mindstone/title + metadata.agentId default", () => installChat({ model: "mindstone/title", messages: [{ role: "user", content: "How do I rotate a gateway token?" }], ...listedAgent })],
+      ["RAc2 chat mindstone/summary + metadata.agentId default", () => installChat({ model: "mindstone/summary", messages: [{ role: "user", content: "How do I rotate a gateway token?" }, { role: "assistant", content: "Use the admin page." }], ...listedAgent })],
+      ["RK2 chat mindstone/mock", () => installChat({ model: "mindstone/mock", messages: [{ role: "user", content: "hello mock" }] })],
+      ["RK2 chat mindstone/default", () => installChat({ model: "mindstone/default", messages: [{ role: "user", content: "hello mock" }] })],
+    ]) {
+      const r = await send();
+      if (r.status !== 200 || REFUSED.test(r.text)) FR("RM", `${label}: control was not answered: ${r.status} ${r.text.slice(0, 200)}`);
+    }
+    await settleWrites();
+    // RQ5 (#779, the list decides): on a mock install whose list doesn't hold mindstone/mock, the service token naming it
+    // is refused by the list, though the mock provider has that model.
+    editConfig((now) => { delete now.routing.defaultModel; });
+    await refusedBatch("RM", [["RQ5 an unlisted mindstone/mock, service token", () => installChat({ model: "mindstone/mock", messages: [{ role: "user", content: "hello" }] }), (r) => r.status === 404 && r.json?.error?.code === "model_not_found" && /isn't in your model list/.test(r.json?.error?.message ?? "")]]);
+  } finally { writeFileSync(CONFIG, kept); }
+});
+
+// RU (#779): a User's id that isn't in their model list gets one answer, "That agent isn't available to you.", for an
+// unknown id, a configured agent they can't use (helper), one removed while only Admins could use it (vault1) and a
+// misspelling: the same status, headers and body apart from the id, the timestamp and the echoed request model, with
+// no model call and nothing written. RU1/RU1i/RU2/RU2t/RU4/RUc on Pi, then RU3 the same on a mock install.
+await group("RU", async () => {
+  const kept = readFileSync(CONFIG, "utf8");
+  // helper is configured but kept from Users; aria is listed for them; vault1 is made and removed while Admins-only.
+  editConfig((c) => { c.routing.nonOwnerAgents = ["default", "aria"]; c.agents.vault1 = { id: "vault1", defaultModel: "stub/chat" }; });
+  mkdirSync(join(D, "agents", "helper"), { recursive: true });
+  writeFileSync(join(D, "agents", "helper", "NOTES.md"), "helper's own folder\n");
+  try {
+    const list = await call("GET", "/admin/agents", ADMIN);
+    const vaultTag = list.json?.agents?.find((agent) => agent.id === "vault1")?.etag;
+    const removed = await call("DELETE", "/admin/agents/vault1", { ...ADMIN, "if-match": vaultTag ?? "" });
+    if (removed.status !== 200) F("RU", `control: removing vault1 answered ${removed.status} ${removed.text.slice(0, 200)}`);
+    const record = JSON.parse(readFileSync(join(D, "admin", "removed-agents.json"), "utf8"));
+    if (!JSON.stringify(record).includes("vault1") || JSON.stringify(record).includes('"usersCouldAsk":true')) F("RU", `control: vault1 isn't recorded as removed while Admins-only: ${JSON.stringify(record).slice(0, 200)}`);
+    await settleWrites();
+    const ids = [["unknown", "mindstone/zq7x9q"], ["hidden", "mindstone/helper"], ["removed while Admins-only", "mindstone/vault1"], ["misspelled", "mindstone/defualt"]];
+    const runRU = async (where) => {
+      if (!manifest().has("mindstone/agents/helper/")) F("RU", "control: the hidden agent's folder isn't in the manifest");
+      const logBefore = gatewayLog().length;
+      const got = {};
+      for (const [route, pick] of [["chat", 0], ["stream", 1], ["responses", 2]]) {
+        const rows = ids.map(([name, model]) => [`${route === "responses" ? "RU2" : "RU1"} ${name} ${model}, User ${route}${where}`, userTurns(model)[pick][1], (r) => REFUSED.test(r.text)]);
+        got[route] = await refusedBatch("RU", rows);
+      }
+      // RU1i: one answer whatever the id. Status and every header but date (content-length follows the body); the body
+      // with the response's id, its timestamp and the echoed request model blanked.
+      const norm = (r) => {
+        if (r.type.includes("text/event-stream")) return r.text.split("\n").map((l) => { if (!l.startsWith("data: {")) return l; const j = JSON.parse(l.slice(6)); return JSON.stringify({ ...j, id: "*", created: "*", model: "*" }); }).join("\n");
+        const j = JSON.parse(r.text);
+        return JSON.stringify(j.object ? { ...j, id: "*", created: "*", model: "*" } : j);
+      };
+      for (const route of ["chat", "stream", "responses"]) {
+        const shape = (r) => JSON.stringify({ status: r.status, headers: r.headers.filter(([n]) => n !== "date" && n !== "content-length"), body: norm(r) });
+        const first = shape(got[route][0]);
+        got[route].forEach((r, i) => {
+          if (shape(r) !== first) FR("RU", `RU1i ${route}${where}: the answer for ${ids[i][0]} differs from the answer for ${ids[0][0]}: ${shape(r).slice(0, 300)} vs ${first.slice(0, 300)}`);
+          const length = r.headers.find(([n]) => n === "content-length")?.[1];
+          if (length !== undefined && Number(length) !== Buffer.byteLength(r.text)) FR("RU", `RU1i ${route}${where}: content-length ${length} isn't the body's length`);
+        });
+      }
+      for (const route of ["chat", "stream", "responses"]) got[route].forEach((r, i) => { if (!userRefused(r)) FR("RU", `${route === "responses" ? "RU2" : "RU1"} ${ids[i][0]}, User ${route}${where}: not the plain answer "${UNAVAILABLE}" with code model_not_found: ${r.status} ${r.text.slice(0, 200)}`); });
+      // RU4: the log gains one id-free model_not_found line per refusal and names none of the ids.
+      const added = gatewayLog().slice(logBefore);
+      const lines = added.split("\n").filter((l) => l.includes("model_not_found:"));
+      if (lines.length !== ids.length * 3) FR("RU", `RU4${where}: ${lines.length} model_not_found log lines for ${ids.length * 3} refusals`);
+      for (const [, model] of ids) if (added.includes(model.slice("mindstone/".length))) FR("RU", `RU4${where}: the log names ${model}`);
+      // RU2t: a User's mindstone/title and mindstone/summary on /v1/responses are ordinary ids, refused the same way.
+      await refusedBatch("RU", ["mindstone/title", "mindstone/summary"].map((model) => [`RU2t responses ${model}, User${where}`, userTurns(model)[2][1], userRefused]));
+    };
+    await runRU("");
+    // RU4b (#779): a User's hidden id makes the same file reads as an unknown id before the one answer (the removed-agents
+    // record included), counted from the gateway's own trace. Each is sent twice; an unknown id's two turns must match too.
+    {
+      const TRACE = process.env.MINDSTONE_SMOKE_FSTRACE_BASE;
+      const runtime = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
+      const readsOf = async (model) => {
+        rmSync(`${TRACE}.log`, { force: true });
+        writeFileSync(`${TRACE}.on`, "");
+        await sleep(100);
+        const r = await userTurns(model)[0][1]();
+        await sleep(100);
+        rmSync(`${TRACE}.on`, { force: true });
+        await sleep(100);
+        if (!userRefused(r)) FR("RU", `RU4b ${model}: not the User's refusal: ${r.status} ${r.text.slice(0, 200)}`);
+        const lines = existsSync(`${TRACE}.log`) ? readFileSync(`${TRACE}.log`, "utf8").split("\n").filter(Boolean) : [];
+        return lines.filter((line) => line.includes(runtime) && !line.endsWith(".log")).map((line) => line.split(runtime).join("<runtime>")).sort();
+      };
+      const unknownA = await readsOf("mindstone/zq7x9q");
+      const unknownB = await readsOf("mindstone/zq7x9q");
+      const hidden = await readsOf("mindstone/helper");
+      if (!unknownA.some((line) => line.endsWith("config.json"))) F("RU", `control: the trace saw no config read: ${JSON.stringify(unknownA)}`);
+      if (JSON.stringify(unknownA) !== JSON.stringify(unknownB)) F("RU", `control: two turns for the same unknown id read different files: ${JSON.stringify(unknownA)} vs ${JSON.stringify(unknownB)}`);
+      if (JSON.stringify(hidden) !== JSON.stringify(unknownA)) FR("RU", `RU4b a hidden id's turn read other files than an unknown id's: hidden ${hidden.length} ${JSON.stringify(hidden)}, unknown ${unknownA.length} ${JSON.stringify(unknownA)}`);
+    }
+    // RUc: the User's listed agents (default, aria) and chat completions' title and summary are answered.
+    for (const [label, send] of [
+      ["RUc mindstone/default", () => call("POST", "/v1/chat/completions", userHeaders, { model: "mindstone/default", messages: [{ role: "user", content: "hello" }] })],
+      ["RUc mindstone/aria", () => call("POST", "/v1/chat/completions", userHeaders, { model: "mindstone/aria", messages: [{ role: "user", content: "hello" }] })],
+      ["RUc chat mindstone/title", () => call("POST", "/v1/chat/completions", userHeaders, { model: "mindstone/title", messages: [{ role: "user", content: "How do I rotate a gateway token?" }] })],
+      ["RUc chat mindstone/summary", () => call("POST", "/v1/chat/completions", userHeaders, { model: "mindstone/summary", messages: [{ role: "user", content: "How do I rotate a gateway token?" }, { role: "assistant", content: "Use the admin page." }] })],
+    ]) {
+      const r = await send();
+      if (r.status !== 200 || !r.text.includes("STUB-REPLY-OK")) FR("RU", `${label}: control was not answered: ${r.status} ${r.text.slice(0, 200)}`);
+    }
+    await settleWrites();
+    // RU3: the same on a mock install.
+    editConfig((c) => { c.routing = { ...c.routing, mode: "mock", defaultModel: "mindstone/mock" }; });
+    await runRU(" (mock)");
+  } finally {
+    writeFileSync(CONFIG, kept);
+    rmSync(join(D, "agents", "helper"), { recursive: true, force: true });
+  }
+});
+
+// RS (#779): the ticket's spellings of a listed id x are not the exact prefix, so they are refused unless the turn's
+// provider has exactly that text, with no model call and nothing written. Spelling by spelling: RS2 the Console's
+// request (an Admin, signed and unsigned) on Pi; RS3 a User on Pi; RS4 the service token on Pi, and an Admin on
+// /v1/responses (regression rows: #638 refused these on main too); RS1 every caller on a mock install; RS5 a provider
+// with no model lookup knows no id. RK1's two spellings of mindstone/mock follow.
+await group("RS", async () => {
+  const xs = ["default", "helper"];
+  const ownerRefused = (r) => REFUSED.test(r.text);
+  const batchFor = (row, who, routes, x, sname, spell) => turnsAs(who, spell(x), routes).map(([route, send]) => [`${row} ${sname} ${JSON.stringify(spell(x))} ${who} ${route}`, send, who === "User" ? userRefused : ownerRefused]);
+  for (const [sname, spell] of SPELLINGS) {
+    await refusedBatch("RS", xs.flatMap((x) => batchFor("RS2", "signed Admin", ["chat", "stream"], x, sname, spell)));
+    await withoutKeyAsync(() => refusedBatch("RS", xs.flatMap((x) => batchFor("RS2", "unsigned Admin", ["chat", "stream"], x, sname, spell))));
+    await refusedBatch("RS", batchFor("RS3", "User", undefined, "default", sname, spell));
+    await refusedBatch("RS", [...xs.flatMap((x) => batchFor("RS4", "service token", undefined, x, sname, spell)), ...xs.flatMap((x) => batchFor("RS4", "signed Admin", ["responses"], x, sname, spell))]);
+    await withoutKeyAsync(() => refusedBatch("RS", xs.flatMap((x) => batchFor("RS4", "unsigned Admin", ["responses"], x, sname, spell))));
+  }
+  const kept = readFileSync(CONFIG, "utf8");
+  editConfig((c) => { c.routing = { ...c.routing, mode: "mock", defaultModel: "mindstone/mock" }; });
+  try {
+    for (const [sname, spell] of SPELLINGS) {
+      await refusedBatch("RS", [...xs.flatMap((x) => batchFor("RS1", "service token", undefined, x, sname, spell)), ...xs.flatMap((x) => batchFor("RS1", "signed Admin", undefined, x, sname, spell)), ...batchFor("RS1", "User", undefined, "default", sname, spell)]);
+      await withoutKeyAsync(() => refusedBatch("RS", xs.flatMap((x) => batchFor("RS1", "unsigned Admin", undefined, x, sname, spell))));
+    }
+    await refusedBatch("RS", [["RK1 MINDSTONE/mock", "MINDSTONE/mock"], ["RK1 mock", "mock"]].map(([label, model]) => [`${label}, service token`, () => installChat({ model, messages: [{ role: "user", content: "hello" }] }), (r) => r.status === 404 && /isn't available: no model provider/.test(r.json?.error?.message ?? "")]));
+  } finally { writeFileSync(CONFIG, kept); }
+  // RS5: a provider with no model lookup knows no id (no shipped provider lacks one, so this is the rule module's own).
+  const rule = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/turn-id-rule.js`);
+  const rs5 = await rule.unknownModelRefusal({ config: cfg(), metadata: { model: "stub/x" }, audience: "owner", provider: { id: "stand-in", listModels: () => [] }, routeModelId: () => "stub/x" });
+  if (typeof rs5 !== "string" || !rs5.includes("isn't available")) FR("RS", `RS5 a provider with no model lookup ran stub/x: ${rs5}`);
+  // RS5b: a lookup that fails leaves the turn to report it (no refusal here; a regression row, #638's).
+  const rs5b = await rule.unknownModelRefusal({ config: cfg(), metadata: { model: "stub/x" }, audience: "owner", provider: { id: "stand-in", listModels: () => [], knowsModel: async () => { throw new Error("the registry can't be read"); } }, routeModelId: () => "stub/x" });
+  if (rs5b !== undefined) FR("RS", `RS5b a model lookup that fails refused the turn instead of leaving it to report the failure: ${rs5b}`);
+});
+
+// RR (#779): /chat/send and RPC chat.send take an agent id: one that isn't `default`, a configured agent or a "ua-" id
+// is refused (404, model_not_found) with no model call and nothing written, taken as sent (a padded id isn't trimmed).
+// RR1 /chat/send, RR2 chat.send over /rpc (and one over the WebSocket), on mock and on Pi; RR3 the controls.
+await group("RR", async () => {
+  const restSend = (agentId) => unsignedCall("POST", "/chat/send", {}, { ...(agentId === undefined ? {} : { agentId }), text: "hello" });
+  const rpcSend = (agentId) => unsignedCall("POST", "/rpc", {}, { id: 7, method: "chat.send", params: { ...(agentId === undefined ? {} : { agentId }), message: "hello" } });
+  const wsSend = (agentId) => new Promise((resolveSend, rejectSend) => {
+    const ws = new WebSocket(`${process.env.BASE.replace("http", "ws")}/rpc`, { headers: { authorization: auth.authorization } });
+    const timer = setTimeout(() => { ws.close(); rejectSend(new Error("the WebSocket call timed out")); }, 8000);
+    ws.addEventListener("open", () => ws.send(JSON.stringify({ id: "w1", method: "chat.send", params: { agentId, message: "hello" } })));
+    ws.addEventListener("message", (event) => { clearTimeout(timer); const text = String(event.data); ws.close(); let json; try { json = JSON.parse(text); } catch {} resolveSend({ status: 0, text, json, type: "", headers: [] }); });
+    ws.addEventListener("error", () => { clearTimeout(timer); rejectSend(new Error("the WebSocket failed to open")); });
+  });
+  const ids = ["zq-7x9q", "HELPER", " helper", "\u200bhelper", "\uff48elper", "defualt", "UA-abc123"];
+  // The answer says which field is wrong: "That agent isn't configured on this gateway." (code model_not_found).
+  const NOT_CONFIGURED = "That agent isn't configured on this gateway.";
+  const restRefused = (r) => r.status === 404 && r.json?.code === "model_not_found" && r.json?.ok === false && r.json?.error === NOT_CONFIGURED;
+  const rpcRefused = (r) => r.status === 404 && r.json?.ok === false && r.json?.error?.code === "model_not_found" && r.json?.error?.message === NOT_CONFIGURED;
+  const kept = readFileSync(CONFIG, "utf8");
+  try {
+    for (const where of [" (mock)", " (Pi)"]) {
+      if (where === " (mock)") editConfig((c) => { c.routing = { ...c.routing, mode: "mock", defaultModel: "mindstone/mock" }; });
+      else writeFileSync(CONFIG, kept);
+      await refusedBatch("RR", ids.map((id) => [`RR1 /chat/send agentId ${JSON.stringify(id)}${where}`, () => restSend(id), restRefused]));
+      await refusedBatch("RR", ids.map((id) => [`RR2 chat.send agentId ${JSON.stringify(id)}${where}`, () => rpcSend(id), rpcRefused]));
+      await refusedBatch("RR", [[`RR2 chat.send over the WebSocket agentId "zq-7x9q"${where}`, () => wsSend("zq-7x9q"), (r) => r.json?.ok === false && r.json?.error?.code === "model_not_found"]]);
+      // RR2b: chat.send takes a blank string as sent, so it is refused like any id that isn't configured (before, it ran
+      // under the agent id "").
+      await refusedBatch("RR", ["", "   "].map((id) => [`RR2b chat.send agentId ${JSON.stringify(id)}${where}`, () => rpcSend(id), rpcRefused]));
+      // RR3, controls: no agentId, default and helper are answered; an exact ua- id keeps the store check's 404
+      // (Users' agents are off here); a removed agent keeps its 410.
+      for (const id of [undefined, "default", "helper"]) {
+        for (const [route, send] of [["/chat/send", restSend], ["chat.send", rpcSend]]) {
+          const r = await send(id);
+          if (r.status !== 200 || !answeredText(r)) FR("RR", `RR3 ${route} agentId ${JSON.stringify(id)}${where}: control was not answered: ${r.status} ${r.text.slice(0, 200)}`);
+        }
+      }
+      // RR3: /chat/send keeps a blank agentId as `default`, as before.
+      for (const id of ["", "   "]) {
+        const r = await restSend(id);
+        if (r.status !== 200 || !answeredText(r) || r.json?.userEntry?.agentId !== "default") FR("RR", `RR3 /chat/send agentId ${JSON.stringify(id)}${where}: control was not answered as default: ${r.status} ${r.text.slice(0, 200)}`);
+      }
+      await settleWrites();
+      await refusedBatch("RR", [
+        [`RR3 /chat/send agentId "ua-abc123" (off)${where}`, () => restSend("ua-abc123"), (r) => r.status === 404 && r.json?.code === "agent_unavailable"],
+        [`RR3 chat.send agentId "ua-abc123" (off)${where}`, () => rpcSend("ua-abc123"), (r) => r.status === 404 && r.json?.error?.code === "agent_unavailable"],
+        [`RR3 /chat/send agentId "vault1" (removed)${where}`, () => restSend("vault1"), (r) => r.status === 410 && r.json?.code === "agent_removed"],
+        [`RR3 chat.send agentId "vault1" (removed)${where}`, () => rpcSend("vault1"), (r) => r.status === 410 && r.json?.error?.code === "agent_removed"],
+      ]);
+    }
   } finally { writeFileSync(CONFIG, kept); }
 });
 
@@ -704,9 +1016,18 @@ await group("R12", async () => {
   }
   const done = await pending;
   // On again: the service token and an Admin are refused for every lookalike, and a User's lookalike of their own
-  // agent is answered by the default agent like an unknown id, never by their agent or another User's.
+  // agent is refused like an unknown id (#779), reaching neither their agent nor another User's.
   await strictTurns("R12", userAgentIds[0], false);
   await userLookalikes("R12", userAgentIds[0]);
+  // RUc (#779), Users' agents on: the User's own exact mindstone/ua- id keeps its answer (their agent's).
+  const own = await chat("user-one", `mindstone/${userAgentIds[0]}`, "hello");
+  if (own.status !== 200 || !own.text.includes("STUB-REPLY-OK")) F("R12", `RUc the User's own exact agent id was not answered: ${own.status} ${own.text.slice(0, 200)}`);
+  await settleWrites();
+  // RR3 (#779), Users' agents on: an exact ua- id no one has and the prefix in another case keep the store check's 404.
+  await refusedBatch("R12", ["ua-abc123", "UA-abc123"].flatMap((id) => [
+    [`RR3 /chat/send agentId ${id} (on)`, () => unsignedCall("POST", "/chat/send", {}, { agentId: id, text: "hello" }), (r) => r.status === 404 && r.json?.code === "agent_unavailable"],
+    [`RR3 chat.send agentId ${id} (on)`, () => unsignedCall("POST", "/rpc", {}, { id: 8, method: "chat.send", params: { agentId: id, message: "hello" } }), (r) => r.status === 404 && r.json?.error?.code === "agent_unavailable"],
+  ]));
   if (done.status !== 200 || done.json?.enabled !== true) F("R12", `turning on after the pause: ${done.status} ${done.text}`);
   if (cfg().multiUser?.maxAgentsPerUser !== 3 || done.json.maxAgentsPerUser !== 3) F("R12", `a CLI change made during the migration was lost: the cap is ${cfg().multiUser?.maxAgentsPerUser}, answered ${done.json.maxAgentsPerUser}`);
   const capLine = lastAudit("users_agents_cap_changed");
