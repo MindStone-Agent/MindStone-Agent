@@ -99,12 +99,21 @@ export function conversationIdOf(segment: string): string | undefined {
 
 const NO_PLAN = { ok: false, error: "no plan for that conversation" } as const;
 
+const PLAN_UNREADABLE = { ok: false, error: "the plan could not be read" } as const;
+
 /**
  * A conversation's plan (#342 item 3): GET shows it, DELETE clears it. `hold` keeps the store from being removed while
- * the plan is cleared (false: the store is gone, and the answer is `unavailable`).
+ * the plan is cleared (false: the store is gone, and the answer is `unavailable`). The plan is read and cleared under the
+ * key the conversation's turns run under (conversationTurnKey), so after a reset the route shows and clears the plan the
+ * next turn reads; a rotations record that can't be read is a 503, never the old key's plan.
  */
-export function planAnswer(store: AgentDataStore, input: { method: string | undefined; conversationId: string; config: MindStoneConfig | undefined; hold: () => boolean; unavailable: unknown }): RouteAnswer {
-  const sessionKey = store.sessionKeyFor(input.conversationId);
+export function planAnswer(store: AgentDataStore, input: { method: string | undefined; conversationId: string; config: MindStoneConfig | undefined; classification: LoadedClassificationPolicy; hold: () => boolean; unavailable: unknown }): RouteAnswer {
+  let sessionKey: string;
+  try {
+    sessionKey = conversationTurnKey(store.sessionKeyFor(input.conversationId), input.classification, store.paths);
+  } catch {
+    return { status: 503, body: PLAN_UNREADABLE };
+  }
   if (input.method === "GET") {
     // Off (tools.todo.enabled false), no plan is shown, as none is placed in a prompt.
     if (!todoSettings(input.config).enabled) return { status: 404, body: NO_PLAN };
@@ -142,14 +151,15 @@ export async function classificationResetAnswer(
 export type WorkingNoteSettings = { enabled: boolean; backgroundUpdates: boolean; implicitLearning: boolean; decisionModel: Record<string, unknown> };
 
 /**
- * The session key a conversation's turns run under now, and so the key its working note is read and written under: the
- * conversation's own key, or, with classification on, after #324's reset (§3.3) the rotated one (`<key>:reset-<n>`).
- * The connector turn and a User agent's owner turn (index.ts) and every working-note route (the admin GET, and the
- * owner's GET, PUT and DELETE, through the bodies below) take the key from this function, so a route never shows or
- * edits a note the turn doesn't read. A turn whose key never rotates (a Console or REST turn on the default store:
- * #324's reset is a connector conversation's only) runs under its own key, which is what this returns for it; any
- * surface whose key can rotate takes its key from here. A rotations record that can't be read throws (the core never
- * falls back to the old key).
+ * The session key a conversation's turns run under now, and so the key its working note and plan are read and written
+ * under: the conversation's own key, or, with classification on, after a reset the rotated one (`<key>:reset-<n>`):
+ * #324's reset of a connector conversation (§3.3), or the owner's reset of their Teams conversation on a User agent
+ * (#491, classificationResetAnswer). The connector turn (a linked User's Teams turn included) and a User agent's owner
+ * turn (index.ts), every working-note route (the admin GET, and the owner's GET, PUT and DELETE) and both plan routes
+ * (the admin and the owner's GET and DELETE, planAnswer) take the key from this function, so a route never shows or
+ * edits a note or plan the turn doesn't read. A turn whose key never rotates (a Console or REST turn on the default
+ * store) runs under its own key, which is what this returns for it; any surface whose key can rotate takes its key from
+ * here. A rotations record that can't be read throws (the core never falls back to the old key).
  */
 export function conversationTurnKey(baseSessionKey: string, classification: LoadedClassificationPolicy, paths: AgentPaths): string {
   return classification.enabled ? rotatedSessionKey(baseSessionKey, { paths }) : baseSessionKey;

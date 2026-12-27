@@ -5875,7 +5875,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       // Keyed as a chat turn is (requestAudience): the owner by role header "admin", or with no role header at all.
-      const answer = planAnswer(data.store, { method: req.method, conversationId, config: gateConfig.config, hold: () => true, unavailable: AGENT_UNAVAILABLE_BODY });
+      const answer = planAnswer(data.store, { method: req.method, conversationId, config: gateConfig.config, classification: classificationPolicyFor(gateConfig.config), hold: () => true, unavailable: AGENT_UNAVAILABLE_BODY });
       sendJson(res, answer.status, answer.body);
       return;
     }

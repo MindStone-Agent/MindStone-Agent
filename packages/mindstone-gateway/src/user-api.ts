@@ -135,7 +135,7 @@ const AGENT_DATA_ROUTES: ReadonlyArray<{ name: string; path: RegExp; run: AgentD
   { name: "plan", path: /^\/conversations\/([^/]+)\/plan$/, run: (store, [segment], { req, config, deps }) => {
     const conversationId = conversationIdOf(segment!);
     if (conversationId === undefined) return { status: 400, body: { ok: false, error: "a plan needs a conversation id (one line, at most 256 characters)", code: "conversation_invalid" } };
-    return planAnswer(store, { method: req.method, conversationId, config, hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody });
+    return planAnswer(store, { method: req.method, conversationId, config, classification: deps.classification(config), hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody });
   } },
   // A conversation's working note: GET shows it, DELETE clears it and PUT replaces its items (#782), each write holding
   // the store. The key is the turn's, from the caller; never a session key from the request.
