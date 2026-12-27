@@ -259,7 +259,7 @@ export type MindStoneRoutingConfig = {
    * The agents a regular (non-admin) Console user may address by name
    * (`mindstone/<agentId>`). Unset: every configured agent. A list: those
    * agents, and always the agent with the id `default`; a request for any
-   * other agent is answered by `default`. A value that is not a list of
+   * other agent is refused (#779). A value that is not a list of
    * names limits them to `default`. The owner is not limited, and neither is
    * an App Engine run, whose agent is the one in its URL (#137).
    */
@@ -564,8 +564,9 @@ export type MindStoneConfig = {
    */
   classification?: MindStoneClassificationConfig;
   /**
-   * Users' own agents (#391, docs/operations/MULTI_USER_AGENTS_DESIGN.md). Off unless `enabled` is true, and set on the
-   * gateway host only (not an editable section). Off, nothing reads `<dataDir>/agents/index.json` and every agent's
+   * Users' own agents (#391, docs/operations/MULTI_USER_AGENTS_DESIGN.md). Off unless `enabled` is true. Switched only
+   * through core's applyUsersAgentsChange (#555: PUT /admin/users-agents and `mindstone config --section multiUser`),
+   * never by a generic config write (not an editable section, and host-only inside any other). Off, nothing reads `<dataDir>/agents/index.json` and every agent's
    * data is where it is today. `maxAgentsPerUser` (default 5) is the most agents each owner may create through
    * /user/agents, Admins included; it moves to the User policy with #395.
    */
