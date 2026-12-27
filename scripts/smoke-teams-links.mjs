@@ -376,35 +376,17 @@ if (PHASE === "links") {
     same("TR4", storedIn("TR4-MARK"), { ...nowhere, install: true }, "where the Admin's message was stored");
   }
 
-  // TR5: a chosen agent that is no longer the User's: the fixed line, nothing stored, no model call.
-  {
-    const file = linksFile();
-    file.links[AAD.X].agentId = "ua-y1";
-    writeFileSync(join(DATA, "connectors", "teams", "links.json"), JSON.stringify(file, null, 2));
-    const before = modelRecords().length;
-    same("TR5", await dm("TR5", AAD.X, "TR5-MARK hello"), [UNAVAILABLE], "the reply for another User's agent");
-    file.links[AAD.X].agentId = "ua-gone";
-    writeFileSync(join(DATA, "connectors", "teams", "links.json"), JSON.stringify(file, null, 2));
-    same("TR5", await dm("TR5", AAD.X, "TR5-MARK again"), [UNAVAILABLE], "the reply for a missing agent");
-    same("TR5", modelRecords().length, before, "model calls");
-    same("TR5", (await linkOf("user-x")).agentAvailable, false, "the link state with the chosen agent gone");
-    // The User's own agent on a model the install doesn't have: answered in words, nothing stored, no model call.
-    same("TR5", (await call("PUT", "/user/teams/link", as("user-x"), { agentId: "ua-x3" })).status, 200, "choosing ua-x3");
-    const noModel = await dm("TR5", AAD.X, "TR5B-MARK hello");
-    if (noModel.length !== 1 || String(noModel[0]).startsWith("CHAT-REPLY-OK") || !/model/i.test(String(noModel[0]))) F("TR5", `the reply for an agent with no model: ${JSON.stringify(noModel)}`);
-    same("TR5", modelRecords().length, before, "model calls after the agent with no model");
-    same("TR5", storedIn("TR5B-MARK"), nowhere, "where the message to an agent with no model was stored");
-    same("TR5", storedIn("TR5-MARK"), nowhere, "where the refused messages were stored");
-    same("TR5", (await call("PUT", "/user/teams/link", as("user-x"), { agentId: null })).status, 200, "back to the default");
-  }
-
   // TR12 (#779 parity, on #772): a choice made with /agent that is later removed. Teams answers it by the split the
   // Console's turn uses: the Console gives one answer to a User's removed agent, another User's agent and an unknown
-  // id, so Teams gives its one line to all three (TR5 has the other two); nothing stored, no model call.
+  // id, so Teams gives its one line to all three (TR5, next, has the other two); nothing stored, no model call.
   {
     same("TR12", await dm("TR12", AAD.X, "/agent xavier two"), ["Done: Xavier two answers you here now. MindStone Console shows the same choice."], "choosing Xavier two with /agent");
     same("TR12", (await linkOf("user-x")).agentId, "ua-x2", "the choice /agent stored");
-    const removed = await call("DELETE", "/user/agents/ua-x2", as("user-x"));
+    // The removal takes the etag read with the agent (If-Match, from the list), as the Console sends it.
+    const read = await call("GET", "/user/agents", as("user-x"));
+    const etag = read.json?.agents?.find((agent) => agent.id === "ua-x2")?.etag;
+    if (read.status !== 200 || !etag) F("TR12", `reading Xavier two before its removal: ${read.status} ${read.text}`);
+    const removed = await call("DELETE", "/user/agents/ua-x2", { ...as("user-x"), "if-match": etag });
     if (removed.status >= 300) F("TR12", `removing Xavier two: ${removed.status} ${removed.text}`);
     const listed = await call("GET", "/user/agents", as("user-x"));
     if (listed.text.includes('"ua-x2"')) F("TR12", `Xavier two is still listed after its removal: ${listed.text}`);
@@ -431,6 +413,28 @@ if (PHASE === "links") {
     same("TR12", modelRecords().length, before, "model calls for the Console's three turns");
     same("TR12", storedIn("TR12-CONSOLE"), nowhere, "where the Console's refused turns were stored");
     same("TR12", (await call("PUT", "/user/teams/link", as("user-x"), { agentId: null })).status, 200, "back to the default");
+  }
+
+  // TR5: a chosen agent that is no longer the User's: the fixed line, nothing stored, no model call.
+  {
+    const file = linksFile();
+    file.links[AAD.X].agentId = "ua-y1";
+    writeFileSync(join(DATA, "connectors", "teams", "links.json"), JSON.stringify(file, null, 2));
+    const before = modelRecords().length;
+    same("TR5", await dm("TR5", AAD.X, "TR5-MARK hello"), [UNAVAILABLE], "the reply for another User's agent");
+    file.links[AAD.X].agentId = "ua-gone";
+    writeFileSync(join(DATA, "connectors", "teams", "links.json"), JSON.stringify(file, null, 2));
+    same("TR5", await dm("TR5", AAD.X, "TR5-MARK again"), [UNAVAILABLE], "the reply for a missing agent");
+    same("TR5", modelRecords().length, before, "model calls");
+    same("TR5", (await linkOf("user-x")).agentAvailable, false, "the link state with the chosen agent gone");
+    // The User's own agent on a model the install doesn't have: answered in words, nothing stored, no model call.
+    same("TR5", (await call("PUT", "/user/teams/link", as("user-x"), { agentId: "ua-x3" })).status, 200, "choosing ua-x3");
+    const noModel = await dm("TR5", AAD.X, "TR5B-MARK hello");
+    if (noModel.length !== 1 || String(noModel[0]).startsWith("CHAT-REPLY-OK") || !/model/i.test(String(noModel[0]))) F("TR5", `the reply for an agent with no model: ${JSON.stringify(noModel)}`);
+    same("TR5", modelRecords().length, before, "model calls after the agent with no model");
+    same("TR5", storedIn("TR5B-MARK"), nowhere, "where the message to an agent with no model was stored");
+    same("TR5", storedIn("TR5-MARK"), nowhere, "where the refused messages were stored");
+    same("TR5", (await call("PUT", "/user/teams/link", as("user-x"), { agentId: null })).status, 200, "back to the default");
   }
 
   // TR6: the Admin's revoke (the Console's call when it disables or deletes an account).
