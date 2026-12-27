@@ -1,6 +1,7 @@
 // The test half of scripts/smoke-teams-links.sh (#491): run by it, with the gateway, the Teams stub and the model stub
-// already up. `node scripts/smoke-teams-links.mjs links` runs the link and routing rows (TL and TR, but
-// TR9 and TR11); `reset` runs TR9 and TR11 (classification on, a new gateway process). Exits 1 at the first failed row, naming it.
+// already up. `node scripts/smoke-teams-links.mjs links` runs TL0 to TL9, TL11, TL14, TL15, TR0 to TR8 and
+// TR10; `reset` runs TR9 and TR11 (classification on, a new gateway process); `approval` runs TL12 and TL16; `off`
+// runs TL13. Exits 1 at the first failed row, naming it.
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
