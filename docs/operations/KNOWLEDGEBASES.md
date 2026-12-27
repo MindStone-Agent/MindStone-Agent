@@ -738,3 +738,8 @@ urls), dedicated search with cited hits, ingest-time-only URL fetching
 chat turn (`memory_recall_injected` + a `kb:`-sourced hit), reference-not-
 memory labeling, and the recall opt-out. No live-provider, cloud-source, or
 embedding claims.
+
+Staleness is tested without waiting on the clock (#479): `smoke:kb-sources` moves the stored `fetchedAt` and a folder
+file's mtime instead of sleeping, and `npm run smoke:kb-sources-mutation` breaks each staleness rule (a URL past
+`refreshMs`, a URL just ingested, a fixed time limit in place of `refreshMs`, the stored fetch time, a changed folder
+file) in a copy of the tree and names the smoke row that catches it.
