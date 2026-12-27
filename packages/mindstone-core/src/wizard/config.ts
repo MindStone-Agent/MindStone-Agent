@@ -74,7 +74,10 @@ export type MindStoneConfigWizardSection =
   | "context"
   | "memory"
   | "identity"
-  | "channels";
+  | "channels"
+  // Users' agents (#555): on or off, and agents per person. Not part of "all"; switched through
+  // applyUsersAgentsChange (core multi-user/switch.ts), never written by the wizard's own save.
+  | "multiUser";
 
 export type MindStoneOnboardingMode = "quickstart" | "manual";
 
@@ -139,6 +142,7 @@ const SECTION_OPTIONS: Array<MindStoneSelectOption<MindStoneConfigWizardSection>
   { value: "memory", label: "Memory", hint: "autoRecall, vector store, embedding provider" },
   { value: "identity", label: "Identity / user", hint: "default agent identity and user paths" },
   { value: "channels", label: "Channels / surfaces", hint: "list available plugins and setup status; diagnostic only for now" },
+  { value: "multiUser", label: "Users' agents", hint: "on or off, and agents per person (mindstone config --section multiUser)" },
 ];
 
 function asPositivePort(value: string, fallback: number): number {
@@ -1696,6 +1700,11 @@ async function configureSection(
       return configureIdentity(config, prompter);
     case "channels":
       return configureChannels(config, prompter);
+    case "multiUser":
+      // Switched on its own, with its checks and its migration (mindstone config --section multiUser), never in a
+      // wizard run that saves the whole config.
+      await prompter.note("Users' agents are switched on their own: run mindstone config --section multiUser.", "Users' agents");
+      return config;
     case "all":
       return config;
   }

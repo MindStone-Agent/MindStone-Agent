@@ -24,6 +24,8 @@ set -euo pipefail
 #   TR10 a links file that can't be read: a linked sender is never answered as an unlinked one
 #   TR9  the owner reset of a User's Teams conversation (#531): off with classification off; the owner's own
 #        agent only, one answer for another User's agent and a missing one; the next message is in a new session
+#   TR11 after that reset, the owner's working note PUT, GET and DELETE and plan GET and DELETE reach the note and plan
+#        the next Teams turn reads (each followed by a real Teams turn)
 #   TL9  no code is ever written to a file, a log or a prompt
 #   TL11 a live code inside other text: thrown away, never stored, never given to a model
 #   TL14 a live code typed another way (spaces, no separators, en dashes, entities, slashes, angle brackets, full-width
@@ -183,7 +185,7 @@ stop_gateway
 # TR9 needs classification on; a new process also starts with no rate-limit counts.
 write_config on
 start_gateway TR9
-node scripts/smoke-teams-links.mjs reset || fail TR9 "see above"
+node scripts/smoke-teams-links.mjs reset || fail TR9/TR11 "see above"
 stop_gateway
 
 # TL12: replies held for approval.

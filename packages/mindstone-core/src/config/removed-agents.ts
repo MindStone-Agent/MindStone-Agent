@@ -69,15 +69,18 @@ export type RemovedAgentLookup = { state: "none" } | { state: "removed"; entry: 
 
 /**
  * Whether the agent a turn names is a removed one. A configured agent is never removed, whatever the record says (an
- * id made again, or re-added by hand); nor is `default`, which can't be removed. Only then is the record read, and the
- * id matched exactly as written (never folded).
+ * id made again, or re-added by hand); nor is `default`, which can't be removed. The record is read for every named id
+ * but `default`, a configured one too (#779), so a hidden id and an unknown one make the same reads; the id is matched
+ * exactly as written (not folded).
  */
 export function removedAgentNamed(config: MindStoneConfig | undefined, namedId: string | undefined, dataDir: string): RemovedAgentLookup {
   if (!namedId || namedId === "default") return { state: "none" };
-  if (config?.agents && Object.prototype.hasOwnProperty.call(config.agents, namedId)) return { state: "none" };
+  // Read for every named id, a configured one too (#779): a User's hidden id and an unknown one then make the same
+  // reads before the one answer. A configured id still wins.
   const record = readRemovedAgentsRecord(dataDir);
   if (!record.ok) return { state: "unreadable", error: record.error };
   const entry = record.entries.find((candidate) => candidate.id === namedId);
+  if (config?.agents && Object.prototype.hasOwnProperty.call(config.agents, namedId)) return { state: "none" };
   return entry ? { state: "removed", entry } : { state: "none" };
 }
 
