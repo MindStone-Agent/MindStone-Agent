@@ -24,6 +24,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 source "${ROOT}/scripts/lib/mutation-anchors.sh"
+# The confinement smoke it runs asks who holds a port through the helper (#705): with neither lsof nor ss, the run
+# stops here, before anything is made or built.
+source "${ROOT}/scripts/lib/port-listeners.sh"
+port_listeners_require
+source "${ROOT}/scripts/lib/fsmonitor-daemons.sh"
 T="$(cd -P "$(mktemp -d "${TMPDIR:-/tmp}/mindstone-project-folder-mutation.XXXXXX")" && pwd -P)"
 # The installer smoke's folders, in a folder of this run's own (in the home, which the installer accepts as a parent).
 if anchors_only; then MUT_PARENT="${T}/parent"; mkdir -p "${MUT_PARENT}"
@@ -32,9 +37,7 @@ export SMOKE_PROJECT_PARENT="${MUT_PARENT}"
 # stop_fsmonitors: stops each git fsmonitor daemon that holds a file in this run's folders (never another's).
 stop_fsmonitors() {
   local pid
-  for pid in $(pgrep -f 'git fsmonitor--daemon' 2>/dev/null || true); do
-    if lsof -p "${pid}" -Fn 2>/dev/null | grep -qF -e "n${MUT_PARENT}/" -e "n${T}/"; then kill "${pid}" 2>/dev/null || true; fi
-  done
+  for pid in $(fsmonitor_daemons_holding "${MUT_PARENT}" "${T}"); do kill "${pid}" 2>/dev/null || true; done
 }
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-45800}"
 sum() { shasum -a 256 "$1" | cut -d' ' -f1; }

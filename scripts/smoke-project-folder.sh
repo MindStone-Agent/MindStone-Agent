@@ -23,7 +23,9 @@
 # SMOKE_REAL_HFS and SMOKE_REAL_EXFAT name git repos on real HFS+ and exFAT volumes, refused by real detection.
 # The folders it makes are under SMOKE_PROJECT_PARENT (default: your home folder), in a new folder whose name starts
 # mindstone-project-smoke., removed at the end: the installer refuses /var, /tmp and hidden folders in a home, so a
-# temporary folder can't stand in for a project. INSTALLER runs another copy of the installer (the mutation check
+# temporary folder can't stand in for a project. The leg that reads your own home from the account database runs the
+# installer with HOME set to a new folder under /var/tmp, outside your home wherever TMPDIR is (and again with TMPDIR
+# inside your home), removed at the end. INSTALLER runs another copy of the installer (the mutation check
 # does). Ports: base+90 and base+91. Exit 0: passed. Exit 2: SKIP, a port is in use. Anything else: a check failed.
 # shellcheck disable=SC2016
 set -euo pipefail
@@ -37,11 +39,13 @@ REAL_GIT="$(command -v git)"
 PATH="$(printf '%s' "${PATH}" | tr ':' '\n' | grep '^/' | paste -sd: -)"
 TMP_DIR="$(cd -P "$(mktemp -d "${TMPDIR:-/tmp}/mindstone-project-folder.XXXXXX")" && pwd -P)"
 PARENT="$(cd -P "$(mktemp -d "${SMOKE_PROJECT_PARENT:-${REAL_HOME}}/mindstone-project-smoke.XXXXXX")" && pwd -P)"
+# The account-database leg's stand-in homes, and the TMPDIR inside your home its second row uses (made by that leg).
+STANDINS=(); IN_HOME_TMP=""
 completed=""
 cleanup() {
   local status=$?
   chmod -R u+rwx "${PARENT}" "${TMP_DIR}" 2>/dev/null || true
-  rm -rf "${TMP_DIR}" "${PARENT}"
+  rm -rf "${TMP_DIR}" "${PARENT}" ${IN_HOME_TMP:+"${IN_HOME_TMP}"} ${STANDINS[@]+"${STANDINS[@]}"}
   # bash 3.2 reports an unbound variable to an EXIT trap as status 0: only reaching the end counts.
   # Said whatever the status: bash 3.2 reports it as 0, newer bash as 1.
   if [[ -z "${completed}" ]]; then echo "ERROR: the smoke stopped before its end" >&2; [[ "${status}" -ne 0 ]] || status=1; fi
@@ -860,9 +864,24 @@ run "${S}/combo" --project "${GAME}" --no-project
 check "(P6) --project with --no-project is refused, nothing made" '[[ "${rc}" != 0 && "${out}" == *"--project and --no-project can'"'"'t be combined."* && ! -e "${S}/combo" ]]'
 run "${A}" --uninstall --project "${GAME}"
 check "(P6) --uninstall with --project is refused, nothing stopped" '[[ "${rc}" != 0 && "${out}" == *"--uninstall can'"'"'t be combined"* ]] && ! grep -q "compose.* down" "${CALLS}"'
-# The owner's own home, from the real account database (getent on Linux, dscl on macOS): no stand-in.
-rc=0; out="$(PATH="${STUB}:${PATH}" HOME="${TMP_DIR}" bash "${INSTALLER}" --dir "${S}/realdb" --source "${ROOT}" --console-source "${CON}" --ref "${SHA}" --without-updater --admin-email owner@example.com --console-port "${CPORT}" --gateway-port "${GPORT}" --project "${REAL_HOME}" </dev/null 2>&1)" || rc=$?
-check "(P6) your own home, read from this machine's account database, is refused" '[[ "${rc}" != 0 && "${out}" == *"it is a home folder ($(cd -P "${REAL_HOME}" && pwd -P))"* && ! -e "${S}/realdb" ]]'
+# The owner's own home, from the real account database (getent on Linux, dscl on macOS): no stand-in for the database.
+# HOME is a stand-in, so that the refusal has to come from the database: a new folder under /var/tmp, outside the real
+# home wherever TMPDIR is. A stand-in under TMPDIR is inside the real home when TMPDIR is (a TMPDIR in the home, as on
+# a CI runner or a build box), and the installer then refuses the home for holding the stand-in, naming that instead.
+REAL_HOME_P="$(cd -P "${REAL_HOME}" && pwd -P)"
+standin_home() { cd -P "$(mktemp -d /var/tmp/mindstone-project-home.XXXXXX)" && pwd -P; }
+# outside_real_home DIR: DIR is neither the real home nor inside it, and doesn't hold it.
+outside_real_home() { [[ "$1/" != "${REAL_HOME_P}/"* && "${REAL_HOME_P}/" != "$1/"* ]]; }
+own_home_leg() { # own_home_leg NAME [TMPDIR]: --project the real home, with a fresh stand-in HOME; sets standin, rc, out
+  local name="$1" tmp="${2:-${TMPDIR:-/tmp}}"
+  standin="$(TMPDIR="${tmp}" standin_home)"; STANDINS+=("${standin}")
+  rc=0; out="$(TMPDIR="${tmp}" PATH="${STUB}:${PATH}" HOME="${standin}" bash "${INSTALLER}" --dir "${S}/${name}" --source "${ROOT}" --console-source "${CON}" --ref "${SHA}" --without-updater --admin-email owner@example.com --console-port "${CPORT}" --gateway-port "${GPORT}" --project "${REAL_HOME}" </dev/null 2>&1)" || rc=$?
+}
+own_home_leg realdb
+check "(P6) your own home, read from this machine's account database, is refused" 'outside_real_home "${standin}" && [[ "${rc}" != 0 && "${out}" == *"it is a home folder (${REAL_HOME_P})"* && ! -e "${S}/realdb" ]]'
+IN_HOME_TMP="$(cd -P "$(mktemp -d "${REAL_HOME}/mindstone-project-smoke-tmp.XXXXXX")" && pwd -P)"
+own_home_leg realdb-tmp-in-home "${IN_HOME_TMP}"
+check "(P6) your own home is refused by its own name with TMPDIR inside it" 'outside_real_home "${standin}" && [[ "${rc}" != 0 && "${out}" == *"it is a home folder (${REAL_HOME_P})"* && ! -e "${S}/realdb-tmp-in-home" ]]'
 
 echo "== (P6) allowed: the install folder's data/workspaces, and an owner who isn't you =="
 # The default install folder is a hidden one in the home (~/.mindstone-stack): its data/workspaces/ is allowed.

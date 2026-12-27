@@ -37,7 +37,7 @@ cleanup() {
   rm -rf "${TEMP}"
 }
 trap cleanup EXIT
-SMOKES=(admin-api agent-removed agents-write-api local-provider-keys models-json-lock ollama-cloud-vision provider-key-sources stored-secret-owner)
+SMOKES=(admin-api agent-removed agents-write-api local-provider-keys models-json-lock ollama-cloud-vision project-folder-mutation provider-key-sources sandbox-confinement stored-secret-owner)
 MESSAGE="neither lsof nor ss is on the PATH"
 LOOKUP='lsof|(^|[^[:alnum:]_.-])(ss +-[a-zA-Z]|fuser |netstat )|/proc/net/tcp'
 failures=0

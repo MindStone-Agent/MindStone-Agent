@@ -32,6 +32,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Who holds a port is asked through the helper (#705): with neither lsof nor ss, stop here, before anything starts.
+source "${ROOT}/scripts/lib/port-listeners.sh"
+port_listeners_require
 # PATH's absolute entries only: a relative entry (".", or "~/x" written without its home) is a folder in the project,
 # where the installer's check (C19) would look for a program a setting names.
 PATH="$(printf '%s' "${PATH}" | tr ':' '\n' | grep '^/' | paste -sd: -)"
@@ -98,9 +101,13 @@ mountinfo() { # mountinfo FILE [ROW...]: ROW is "path options"
 GOOD_MOUNTS="${TMP_DIR}/mountinfo"
 mountinfo "${GOOD_MOUNTS}" "/ ro,relatime" "${WS} rw,nosuid,nodev" "${PROJECT} rw,relatime" "${PROJECT}/.git ro,relatime" "${SCRATCH} rw,nosuid,nodev"
 
-# port_holder PORT: who listens on PORT, for a failure message (lsof where it's installed).
+# port_holder PORT: who listens on PORT, for a failure message (the helper's lookup, then ps for each PID it names).
 port_holder() {
-  if command -v lsof >/dev/null 2>&1; then lsof -nP -iTCP:"$1" -sTCP:LISTEN 2>/dev/null | tail -n +2 | head -3; else echo "(lsof isn't installed: no process named)"; fi
+  local pids rc=0
+  pids="$(port_listener_pids "$1")" || rc=$?
+  if [[ "${rc}" != 0 ]]; then echo "(the lookup returned ${rc}: no process named)"; return 0; fi
+  if [[ -z "${pids}" ]]; then echo "(no listener this user can see)"; return 0; fi
+  ps -o pid=,args= -p "$(printf '%s' "${pids}" | paste -sd, -)" 2>/dev/null | head -3 || true
 }
 # start_server PORT [ENV=VALUE...]: an exec server on PORT. A server stopped just before (P_BAD is used again and
 # again) may still hold the port for a moment, and a loaded machine can take seconds to start node: so the port must
