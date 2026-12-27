@@ -102,4 +102,38 @@ if (history.entries[1].source?.channel !== 'webchat') process.exit(1);
 if (history.entries[1].source?.chatType !== 'internal') process.exit(1);
 NODE
 
+# W1 (#779): the page's own script trims what was typed in its Agent field before it sends, so a stray space typed by
+# hand isn't refused by /chat/send (which takes the id as sent). The page's script runs here against stand-ins for the
+# page and fetch; the body it would send is checked.
+node --input-type=module <<'NODE'
+import { runInNewContext } from "node:vm";
+const html = await (await fetch(`http://127.0.0.1:${process.env.MINDSTONE_AGENT_GATEWAY_PORT}/webchat`)).text();
+const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+if (!script) { console.error("FAIL W1: the page has no script"); process.exit(1); }
+const elements = new Map();
+const element = (id) => {
+  if (!elements.has(id)) elements.set(id, { id, value: "", textContent: "", innerHTML: "", scrollTop: 0, scrollHeight: 0, handlers: {}, addEventListener(type, fn) { this.handlers[type] = fn; }, appendChild() {}, append() {} });
+  return elements.get(id);
+};
+const sent = [];
+const store = new Map();
+const context = {
+  document: { getElementById: element, createElement: () => element(`new-${elements.size}`) },
+  localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) },
+  window: { location: { origin: "http://page.invalid" } },
+  URLSearchParams,
+  JSON,
+  fetch: async (url, init = {}) => { sent.push({ url, body: init.body }); return { ok: true, status: 200, statusText: "OK", text: async () => JSON.stringify({ ok: true, entries: [] }) }; },
+  console,
+};
+runInNewContext(script, context);
+element("agentId").value = " default ";
+element("message").value = "hello";
+await element("composer").handlers.submit({ preventDefault() {} });
+const send = sent.find((call) => String(call.url).endsWith("/chat/send"));
+const agentId = send ? JSON.parse(send.body).agentId : undefined;
+if (agentId !== "default") { console.error(`FAIL W1: the page sent agentId ${JSON.stringify(agentId)} for " default " typed in its Agent field`); process.exit(1); }
+console.log("W1 ok: the page trims its Agent field before it sends");
+NODE
+
 echo "WebChat UI Gateway smoke test passed."
