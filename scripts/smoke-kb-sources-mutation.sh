@@ -59,7 +59,7 @@ Q3a staleness uses the source's refreshMs, not a fixed budget (10 s)|packages/mi
 Q3b staleness uses the source's refreshMs, not a fixed budget (100 s)|packages/mindstone-core/src/knowledgebase/load.ts|        if (now - fetchedAt > source.refreshMs) state = "stale";|        if (now - fetchedAt > 100000) state = "stale";|FAIL S2c: url:guide must read indexed, got stale
 Q4 staleness is measured from the stored fetch time|packages/mindstone-core/src/knowledgebase/load.ts|        const fetchedAt = entries[0]?.fetchedAt ? Date.parse(entries[0].fetchedAt) : 0;|        const fetchedAt = 0;|FAIL S1: nothing should be stale immediately after ingest
 Q5 an ingest stores the URL's fetch time|packages/mindstone-core/src/knowledgebase/sources.ts|    fetchedAt: now,\n||FAIL S1: nothing should be stale immediately after ingest
-Q6 a folder file changed after its ingest reads stale|packages/mindstone-core/src/knowledgebase/load.ts|        else if (statSync(origin).mtimeMs >|        else if (false && statSync(origin).mtimeMs >|FAIL S3: folder mtime bump must show stale, got indexed
+Q6 a folder file changed after its ingest reads stale|packages/mindstone-core/src/knowledgebase/load.ts|entry.sourceMtimeMs))) state = "stale";|entry.sourceMtimeMs)) && false) state = "stale";|FAIL S3: folder mtime bump must show stale, got indexed
 EOT
 # The files {NEWFILE} mutants make, from the list itself: each is removed before every mutant and at the end.
 NEW_FILES=()
