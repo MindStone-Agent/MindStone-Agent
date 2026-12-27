@@ -1,6 +1,6 @@
 // The test half of scripts/smoke-teams-links.sh (#491): run by it, with the gateway, the Teams stub and the model stub
-// already up. `node scripts/smoke-teams-links.mjs links` runs TL1 to TL9 and TR1 to TR8; `reset` runs TR9 and TR11
-// (classification on, a new gateway process). Exits 1 at the first failed row, naming it.
+// already up. `node scripts/smoke-teams-links.mjs links` runs the link and routing rows (TL, TR and TA, but
+// TR9 and TR11); `reset` runs TR9 and TR11 (classification on, a new gateway process). Exits 1 at the first failed row, naming it.
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -379,6 +379,8 @@ if (PHASE === "links") {
   // TR12 (#779 parity, on #772): a choice made with /agent that is later removed. Teams answers it by the split the
   // Console's turn uses: the Console gives one answer to a User's removed agent, another User's agent and an unknown
   // id, so Teams gives its one line to all three (TR5, next, has the other two); nothing stored, no model call.
+  // #779's other half (#675's named answer for a configured agent Users could use that an Admin removed) can't arise in
+  // Teams: /agent offers only the person's own agents (and an Admin's "shared"), and the Teams turn takes only those.
   {
     same("TR12", await dm("TR12", AAD.X, "/agent xavier two"), ["Done: Xavier two answers you here now. MindStone Console shows the same choice."], "choosing Xavier two with /agent");
     same("TR12", (await linkOf("user-x")).agentId, "ua-x2", "the choice /agent stored");
@@ -407,7 +409,10 @@ if (PHASE === "links") {
     const removedAnswer = await consoleTurn("mindstone/ua-x2");
     const othersAnswer = await consoleTurn("mindstone/ua-y1");
     const unknownAnswer = await consoleTurn("mindstone/ua-nope");
-    if (removedAnswer.status === 200 && JSON.stringify(removedAnswer.body).includes("CHAT-REPLY-OK")) F("TR12", "control: the Console's turn ran on the removed agent");
+    // The answer itself, not only its sameness: #779's one refusal, the 200 notice the Console gets (it sends a role
+    // header), nothing stored. An identity refusal, a route that's off or a config error would match three times too.
+    const rule = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/turn-id-rule.js`);
+    same("TR12", [removedAnswer.status, removedAnswer.body?.choices?.[0]?.message?.content, removedAnswer.body?.mindstone], [200, rule.USER_AGENT_NOT_AVAILABLE_TEXT, { persisted: false, code: rule.MODEL_NOT_LISTED_CODE }], "the Console's answer for the removed agent");
     same("TR12", removedAnswer, othersAnswer, "the Console's answer for a removed agent and for another User's (one answer)");
     same("TR12", removedAnswer, unknownAnswer, "the Console's answer for a removed agent and for an unknown id (one answer)");
     same("TR12", modelRecords().length, before, "model calls for the Console's three turns");
