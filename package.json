@@ -139,6 +139,7 @@
     "smoke:packs": "./scripts/smoke-packs.sh",
     "smoke:kb-embeddings": "./scripts/smoke-kb-embeddings.sh",
     "smoke:kb-sources": "./scripts/smoke-kb-sources.sh",
+    "smoke:kb-sources-mutation": "./scripts/smoke-kb-sources-mutation.sh",
     "smoke:kb-url-guard": "./scripts/smoke-kb-url-guard.sh",
     "smoke:kb-upload": "./scripts/smoke-kb-upload.sh",
     "smoke:persona-components": "./scripts/smoke-persona-components.sh",
