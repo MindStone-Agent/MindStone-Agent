@@ -322,6 +322,7 @@ writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
 NODE
 }
 start_gateway() {
+  [[ -z "${gateway_pid:-}" ]] || fail C0 "a gateway is still running"
   # Each wait_for_status reads this gateway's status only: the last gateway's file (C7's "not both" error before the
   # empty-tokenFile start) would otherwise satisfy the next wait before the new connector writes its own.
   rm -f "${STATUS_FILE}"
@@ -389,7 +390,8 @@ echo "ok C6 a changed certificate fails the Test in fixed wording; the admin PAT
 doctor() { node packages/mindstone-cli/dist/index.js doctor </dev/null 2>&1 || true; }
 doctor >"${LOG_DIR}/doctor-ready.txt"
 grep -q "connector.teams.certificate: Teams certificate is ready" "${LOG_DIR}/doctor-ready.txt" || { grep -n "teams" "${LOG_DIR}/doctor-ready.txt" >&2; fail C8 "the doctor doesn't say the certificate is ready"; }
-grep -q "${GOOD_X5T}" "${LOG_DIR}/doctor-ready.txt" || fail C8 "the doctor doesn't name the thumbprint"
+# A fixed string after --: a base64url thumbprint can begin with "-", which grep would read as an option.
+grep -qF -- "${GOOD_X5T}" "${LOG_DIR}/doctor-ready.txt" || fail C8 "the doctor doesn't name the thumbprint"
 chmod 644 "${RUNTIME_DATA}/certs/teams.key"
 doctor >"${LOG_DIR}/doctor-open.txt"
 grep -q "connector.teams.certificate: Teams certificate works, with a warning" "${LOG_DIR}/doctor-open.txt" && grep -q "group/world-readable" "${LOG_DIR}/doctor-open.txt" || fail C8 "the doctor doesn't warn about a key file others can read"
