@@ -726,13 +726,14 @@ Teams settings and status panel say the same next to the send policy.
 **Unlinking and revoking:** a person can unlink in **Settings, Account, Microsoft Teams**. On the
 **Users** page an Admin sees which accounts are linked, and since when, and can revoke one there. The
 admin API's list (`GET /admin/teams/links`) also gives the Teams account and the agent chosen; never a
-message. The Console revokes an account's link when it is disabled (Disable, and Stop running work, which
-tries again), before it is deleted (by an Admin, by its owner, or with the Console's `delete-user`
-script), or when it bans the account (with `BAN_VIOLATIONS` on), retried until the gateway confirms it or
-the ban ends. A banned account can't get a link code or change its link's agent in the Console, but can
-still see and remove its link; after the ban ends, it links again with a new code. A link revoked while Users' agents were off stays revoked. After an unlink or a revoke, the next
-message from that Teams account is answered as before linking. An account enabled again links again with
-a new code.
+message. The Console revokes an account's link when the account is disabled (Disable, and Stop running
+work, which tries again), before it is deleted (by an Admin, by its owner, or with the Console's
+`delete-user` script), and when the Console bans it (with `BAN_VIOLATIONS` on). A ban's revoke is retried
+until the gateway confirms it or the ban ends. A banned account can't get a link code or change its
+link's agent in the Console, but can still see and remove its link; after the ban ends, it links again
+with a new code. A link revoked while Users' agents were off stays revoked. After an unlink or a revoke,
+the next message from that Teams account is answered as before linking. An account enabled again links
+again with a new code.
 
 **When the chosen agent can't be used** (it was removed, or isn't that person's any more), the bot answers
 "The agent you chose for Teams isn't available" and nothing is stored; the Console card says so too. They
