@@ -773,7 +773,7 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
   isn't tried again. The reply waits for it (and for a typing indicator on its way), up to 30 seconds, so it doesn't
   arrive after the reply. Like every Teams setting, a value out of range is refused when it is saved while Teams is
   on (saved with a warning while it is off); one written by hand on the host runs as 30, with a line in the gateway's
-  log.
+  log. A change applies after the gateway restarts.
 - **After the line, a turn can still end without a reply.** A turn that fails or ends with no text posts nothing in
   Teams (the Teams card's status says why), and neither does one that ends with only proposals or whose reply is
   held for approval (both wait in the Console). Then "Still working on your message." is the last thing the person
