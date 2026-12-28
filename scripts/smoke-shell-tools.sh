@@ -91,7 +91,7 @@ lines_before="$(wc -l < "${AUDIT}")"
 code="$(curl -s -o "${TEMP_RUNTIME}/put.json" -w '%{http_code}' -X PUT "${NOUSER[@]}" --data '{"mode":"server"}' "${BASE}/admin/tools/shell")"
 [[ "${code}" == "400" ]] || fail "[N1] a change without a user id: expected 400, got ${code}: $(cat "${TEMP_RUNTIME}/put.json")"
 [[ "$(cfg)" == "${before}" && "$(shasum "${CONFIG}")" == "${before_sum}" ]] || fail "[N1] a change without a user id must not touch the config file: $(cfg)"
-cmp -s "${TEMP_RUNTIME}/put.json" "${TEMP_RUNTIME}/rule.json" || fail "[N3] the refusal's body should be the write rule's own body:$(cat "${TEMP_RUNTIME}/put.json") vs $(cat "${TEMP_RUNTIME}/rule.json")"
+cmp -s "${TEMP_RUNTIME}/put.json" "${TEMP_RUNTIME}/rule.json" || fail "[N3] the refusal's body should be the write rule's own body: $(cat "${TEMP_RUNTIME}/put.json") vs $(cat "${TEMP_RUNTIME}/rule.json")"
 grep -q '"error": *"admin writes need x-mindstone-user-id"' "${TEMP_RUNTIME}/rule.json" || fail "[N3] the rule's body is the documented one: $(cat "${TEMP_RUNTIME}/rule.json")"
 [[ "$(wc -l < "${AUDIT}")" -eq "$((lines_before + 1))" ]] || fail "[N2] the refusal should add one audit line: $(tail -n 2 "${AUDIT}")"
 tail -n 1 "${AUDIT}" | node -e '
