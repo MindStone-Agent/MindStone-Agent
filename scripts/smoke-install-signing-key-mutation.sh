@@ -398,7 +398,7 @@ doctor_mutant K19 doctor '`key id${keyIds.length === 1 ? "" : "s"}: ${keyIds.joi
 doctor_mutant K20 doctor 'const stackConsoleOlder = env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS === "";' 'const stackConsoleOlder = false;'
 smoke_row_mutant K27 "(readme) block 5 (step 8) as written turns Users' agents on" "" '    readme_run "${README_DIR}/block5.sh" || readme_ok=0' '    :'
 smoke_row_mutant K31 "(readme) every bash block of the step ran as written" "" '  basename "$1" >>"${README_DIR}/ran"' '  [[ "$1" == */block5.sh ]] || basename "$1" >>"${README_DIR}/ran"'
-switch_row_mutant K32 "(readme) block 5 (step 8) as written records the switch" 'if (action === "turned_on") input.audit(' 'if (false) input.audit('
+switch_row_mutant K32 "(readme) block 5 (step 8) as written records the switch" 'if (action === "turned_on") input.audit(' 'if (action === "turned_on") void ('
 smoke_row_mutant K28 "(readme) README B5 step 7 has the 4 bash blocks this group runs (5 found)" "a block was added" 'readme_expected="${#README_BLOCKS[@]}"' 'readme_expected=4'
 readme_row_mutant K29 "(readme) README B5 step 7 has the 5 bash blocks this group runs (4 found)" "a block was removed" '   ```bash
    mindstone config --section multiUser --users-agents on --yes
