@@ -377,8 +377,11 @@ People can't chat with an Azure bot until it is part of a Teams app.
      version"), so don't add it earlier. An app set up before January 15 adds it and is published again
      after that date, and by March 1, 2027 (Microsoft: "Publish the updated manifest worldwide by March 1, 2027").
    - **From March 1, 2027,** a file download needs a token from a certificate, a federated identity
-     credential or a managed identity: "a token acquired with a client secret gets HTTP 401". For any
-     install that will take files, use the certificate (#480) rather than the client secret.
+     credential or a managed identity: "a token acquired with a client secret gets HTTP 401". The gateway
+     doesn't send a file token yet, even with a certificate set up (#837): today it downloads only
+     pre-authorized addresses, which Microsoft accepts without a token until that date. For any install that
+     will take files, set up the certificate (#480) rather than the client secret now, so #837 needs no
+     credential change.
    - Microsoft doesn't support files sent to a bot in GCC High, DoD or Teams operated by 21Vianet; there,
      the bot answers a file with the line that it couldn't be downloaded.
    In GCC the Developer Portal runs only as an app inside Teams, not as a website; it isn't available
@@ -702,8 +705,9 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
   another. Redirects are followed and each host is checked as for a file. The address is never written to a log, the
   audit log or the conversation.
 - **How a file is downloaded:** only from the address in the attachment, which must be https on a SharePoint
-  host (`*.sharepoint.com`). Until a certificate is set up (#480), only a pre-authorized address (with a
-  `tempauth` parameter) is fetched; Microsoft accepts those without a token until March 1, 2027. Redirects to
+  host (`*.sharepoint.com`). The gateway sends no file token yet, even with a certificate set up (#837), so
+  only a pre-authorized address (with a `tempauth` parameter) is fetched; Microsoft accepts those without a
+  token until March 1, 2027. Redirects to
   the host holding the file are followed: at most 5, each https, each host checked so it isn't this machine,
   a private network or a cloud metadata address, and a token never goes to a host other than the address's
   own. The address and its query are never written to a log, the audit log or the conversation.
@@ -805,6 +809,30 @@ nothing is taken for a code, and every message is answered as before.
    Teams. With no choice made, a User's first agent (the oldest one they made) answers. An Admin's default
    is the connector's agent, as before linking, and their own agents are offered after it.
 
+**Switching agents from Teams (`/agent`):** in their 1:1 chat with the bot, a linked person can send `/agent` to
+list their own agents (oldest first, the one answering marked) and `/agent <name>` to switch (any case). An exact name
+wins; otherwise the start of a name is enough when only one of their agents begins that way. An Admin's list starts
+with the shared agent, which `/agent shared` always chooses (an Admin's own agent named Shared is chosen on the card).
+A switch is the same choice the Console's card shows, and a choice made on the card is the one `/agent` shows.
+`/agent` is answered by MindStone itself: it never reaches a model and isn't stored. It must be the whole message:
+text that only mentions /agent is an ordinary message.
+- Another person's agent, or a name nobody has, gets "None of your agents goes by that name" (unless it is also the
+  start of one of the person's own agents' names: then it matches that agent).
+- A name that matches more than one of the person's agents switches neither: the bot lists those agents and asks
+  for the exact name (or a choice on the Console's card).
+- In a group chat or a channel, `/agent` never switches anything. When the bot is asked to answer (an @mention, or a
+  trigger prefix) it answers "Use /agent in a 1:1 chat with me"; otherwise it's ignored.
+- While Teams replies wait for approval, `/agent` switches nothing and answers "While your Admin reviews Teams
+  replies, /agent can't switch agents...".
+- When the agent chosen for Teams is gone or no longer the person's, Teams refuses their messages, and `/agent` says
+  so and lists the agents they can choose instead.
+- Each switch is audited (`teams_agent_switched`: the account, its role, the agent before and after; never the
+  message). If the audit line can't be written, nothing switches and the bot says Teams linking isn't working. If the
+  choice then can't be saved, a second line (`teams_agent_switch_not_saved`) says so, and the bot says it too.
+- `/agent` is a typed command. Don't add it to the bot's command menu (the manifest's `commandLists`) yet: a menu pick
+  sends the command's title as the message, and that hasn't been tested in a real tenant. A title without the slash
+  would be an ordinary message to the person's agent.
+
 **What stays the same:**
 
 - **`allowedSenders` still applies first.** A Teams account the connector refuses gets no answer, and a
@@ -828,7 +856,7 @@ shared agent), as before linking. People are told: their Console card says "Your
 replies before they're sent, so your Teams messages go to the shared agent, not your own", and so does the
 bot's link confirmation. MindStone's own fixed notices, such as link confirmations, are sent without
 review. Nothing an agent writes is. The gateway keeps an exact list of the notices that may skip review
-(today, that confirmation, the "still working" line of a long reply, and the two lines a file that can't be read gets), sends nothing else that way, and audits each one it sends
+(today: that confirmation; the two fixed `/agent` lines, sent while replies are reviewed and in a group chat or a channel; the "still working" line of a long reply; and the two lines a file that can't be read gets), sends nothing else that way, and audits each one it sends
 (`connector_notice_unreviewed`, with the notice's id and the conversation, never its text). The Console's
 Teams settings and status panel say the same next to the send policy.
 
