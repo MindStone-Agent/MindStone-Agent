@@ -6,6 +6,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Changed
+- **The README names the Console's Users' agents card (#832).** Two places still said the card would come later; they now say it is in the Console's MindStone settings, for an Admin with advanced settings, from MindStone Console 0.2.16-beta. README only.
+
 ## [0.3.21-beta] - 2026-12-28
 
 Tested with **MindStone Console 0.2.16-beta**.
