@@ -21,12 +21,21 @@ set -euo pipefail
 #        answered as an unlinked sender's
 #   TR7  the User's unlink
 #   TR8  the routes' access: unsigned refused, a User can't list or revoke links
+#   TR12 a choice made with /agent that is later removed: Teams answers it with its one line, as the Console's turn
+#        gives one answer to a removed agent, another User's and an unknown id (#779 parity)
 #   TR10 a links file that can't be read: a linked sender is never answered as an unlinked one
 #   TR9  the owner reset of a User's Teams conversation (#531): off with classification off; the owner's own
 #        agent only, one answer for another User's agent and a missing one; the next message is in a new session
 #   TR11 after that reset, the owner's working note PUT, GET and DELETE and plan GET and DELETE reach the note and plan
 #        the next Teams turn reads (each followed by a real Teams turn)
 #   TL9  no code is ever written to a file, a log or a prompt
+#   TA1-TA9 (#772) /agent in a 1:1 chat: the list (own agents only), a switch (saved where the Console reads it,
+#        audited by id), the Console's choice shown, another person's agent answered like a missing one, an ambiguous
+#        name, group chats never switching, an unlinked sender, an Admin's shared agent, and replies held for approval
+#   TA10-TA17 (#772) an exact name over one it begins, a unique start, /agent inside other text, a blank name, rich
+#        text, a choice that is gone, an Admin's "shared" beside their own Shared, and a switch whose audit line fails
+#   TA18-TA19 (#772) a rich-text message of several paragraphs is ordinary; a gone choice with no agents to choose
+#   TA20-TA21 (#772) a switch audited but not saved (macOS only); a long /agent message parsed in linear time
 #   TL11 a live code inside other text: thrown away, never stored, never given to a model
 #   TL14 a live code typed another way (spaces, no separators, en dashes, entities, slashes, angle brackets, full-width
 #        forms, a zero-width space, digits for letters, after other four-letter words): thrown away
@@ -51,6 +60,8 @@ export BASE="http://127.0.0.1:${GATEWAY_PORT}"
 export TEAMS_STUB_URL="http://127.0.0.1:${TEAMS_STUB_PORT}"
 
 cleanup() {
+  # TA20 makes links.json immutable; a row that exits before its finally would leave it so, and rm would fail.
+  [[ "$(uname -s)" == "Darwin" ]] && chflags -R nouchg "${TEMP_RUNTIME}" 2>/dev/null || true
   for pid in ${gateway_pid:-} ${stub_pid:-} ${model_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; done
   rm -rf "${TEMP_RUNTIME}" "${LOG_DIR}" "${UNIT_DIR}"
 }
@@ -114,6 +125,8 @@ c["multiUser"] = {"enabled": os.environ["TL_MULTI_USER"] == "on"}
 c.setdefault("gateway", {})["auth"] = {"mode": "token", "tokenEnv": "TL_GATEWAY_TOKEN"}
 c["gateway"]["consoleIdentity"] = {"publicKeys": [json.loads(os.environ["TL_IDENTITY_KEYS"])["publicKey"]]}
 c["gateway"]["admin"] = {"tokenEnv": "TL_ADMIN_TOKEN"}
+# TR12 compares a Teams reply with the Console's turn, which comes in on chat completions.
+c["gateway"]["http"] = {**c["gateway"].get("http", {}), "chatCompletions": {"enabled": True}}
 c["session"] = {"mode": "per_surface"}
 if os.environ["TL_CLASSIFICATION"] == "on":
     c["classification"] = {"enabled": True}
@@ -145,12 +158,18 @@ json.dump({"version": 2, "agents": [
   rec("ua-x2", "console:user-x", "Xavier two", "2026-12-02T00:00:00Z"),
   rec("ua-x1", "console:user-x", "Xavier one", "2026-12-01T00:00:00Z"),
   rec("ua-y1", "console:user-y", "Yara one", "2026-12-01T00:00:00Z"),
+  # #772: a name that begins another (Al, Alpha), and a User agent named Shared (an Admin's /agent keyword).
+  rec("ua-y2", "console:user-y", "Al", "2026-12-02T00:00:00Z"),
+  rec("ua-y3", "console:user-y", "Alpha", "2026-12-03T00:00:00Z"),
+  rec("ua-y4", "console:user-y", "Shared", "2026-12-04T00:00:00Z"),
+  # A User's "shared" is a name like any other: with two that begin with it, the exact one wins.
+  rec("ua-y5", "console:user-y", "Shared two", "2026-12-05T00:00:00Z"),
   # On a model the install doesn't have (TR5): answered in words, nothing stored.
   rec("ua-x3", "console:user-x", "Xavier three", "2026-12-03T00:00:00Z", "stub/missing"),
   # An Admin with a User agent of their own: their Teams default is still the connector's agent (TR4).
   rec("ua-a1", "console:user-a", "Admin one", "2026-12-01T00:00:00Z"),
 ]}, open(d + "/agents/index.json", "w"))
-for i, mark in [("ua-x3", "IDENT-X3-MARK"), ("ua-x1", "IDENT-X1-MARK"), ("ua-x2", "IDENT-X2-MARK"), ("ua-y1", "IDENT-Y1-MARK"), ("ua-a1", "IDENT-A1-MARK")]:
+for i, mark in [("ua-x3", "IDENT-X3-MARK"), ("ua-x1", "IDENT-X1-MARK"), ("ua-x2", "IDENT-X2-MARK"), ("ua-y1", "IDENT-Y1-MARK"), ("ua-y2", "IDENT-Y2-MARK"), ("ua-y3", "IDENT-Y3-MARK"), ("ua-y4", "IDENT-Y4-MARK"), ("ua-y5", "IDENT-Y5-MARK"), ("ua-a1", "IDENT-A1-MARK")]:
     os.makedirs(d + "/agents/" + i, exist_ok=True)
     open(d + "/agents/" + i + "/IDENTITY.md", "w").write("# " + i + "\n\n" + mark + ": this agent's identity.\n")
 PY

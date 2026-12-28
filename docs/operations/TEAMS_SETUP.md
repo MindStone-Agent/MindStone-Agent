@@ -716,6 +716,30 @@ nothing is taken for a code, and every message is answered as before.
    Teams. With no choice made, a User's first agent (the oldest one they made) answers. An Admin's default
    is the connector's agent, as before linking, and their own agents are offered after it.
 
+**Switching agents from Teams (`/agent`):** in their 1:1 chat with the bot, a linked person can send `/agent` to
+list their own agents (oldest first, the one answering marked) and `/agent <name>` to switch (any case). An exact name
+wins; otherwise the start of a name is enough when only one of their agents begins that way. An Admin's list starts
+with the shared agent, which `/agent shared` always chooses (an Admin's own agent named Shared is chosen on the card).
+A switch is the same choice the Console's card shows, and a choice made on the card is the one `/agent` shows.
+`/agent` is answered by MindStone itself: it never reaches a model and isn't stored. It must be the whole message:
+text that only mentions /agent is an ordinary message.
+- Another person's agent, or a name nobody has, gets "None of your agents goes by that name" (unless it is also the
+  start of one of the person's own agents' names: then it matches that agent).
+- A name that matches more than one of the person's agents switches neither: the bot lists those agents and asks
+  for the exact name (or a choice on the Console's card).
+- In a group chat or a channel, `/agent` never switches anything. When the bot is asked to answer (an @mention, or a
+  trigger prefix) it answers "Use /agent in a 1:1 chat with me"; otherwise it's ignored.
+- While Teams replies wait for approval, `/agent` switches nothing and answers "While your Admin reviews Teams
+  replies, /agent can't switch agents...".
+- When the agent chosen for Teams is gone or no longer the person's, Teams refuses their messages, and `/agent` says
+  so and lists the agents they can choose instead.
+- Each switch is audited (`teams_agent_switched`: the account, its role, the agent before and after; never the
+  message). If the audit line can't be written, nothing switches and the bot says Teams linking isn't working. If the
+  choice then can't be saved, a second line (`teams_agent_switch_not_saved`) says so, and the bot says it too.
+- `/agent` is a typed command. Don't add it to the bot's command menu (the manifest's `commandLists`) yet: a menu pick
+  sends the command's title as the message, and that hasn't been tested in a real tenant. A title without the slash
+  would be an ordinary message to the person's agent.
+
 **What stays the same:**
 
 - **`allowedSenders` still applies first.** A Teams account the connector refuses gets no answer, and a
@@ -739,7 +763,7 @@ shared agent), as before linking. People are told: their Console card says "Your
 replies before they're sent, so your Teams messages go to the shared agent, not your own", and so does the
 bot's link confirmation. MindStone's own fixed notices, such as link confirmations, are sent without
 review. Nothing an agent writes is. The gateway keeps an exact list of the notices that may skip review
-(today, that confirmation and the "still working" line of a long reply), sends nothing else that way, and audits each one it sends
+(today, that confirmation and two fixed `/agent` lines: the one sent while replies are reviewed and the one sent in a group chat or a channel, and the "still working" line of a long reply), sends nothing else that way, and audits each one it sends
 (`connector_notice_unreviewed`, with the notice's id and the conversation, never its text). The Console's
 Teams settings and status panel say the same next to the send policy.
 
