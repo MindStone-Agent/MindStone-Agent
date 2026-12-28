@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Mutation check for the stack installer's Users' agents option (#555): each guarantee is turned off in a copy of the
+# files (scripts/stack-users-agents.mjs, install-stack.sh), and scripts/smoke-installer-users-agents.sh, run on that
+# copy (TREE), must fail on the check named for that mutant: its first FAIL line must contain the mutant's expected
+# text. A mutant that leaves the smoke green, or that fails some other check first, fails this check. Every mutated file
+# must parse (node --check for .mjs, bash -n for .sh): a mutant that doesn't is broken, not killed. The working tree
+# stays as it is: the copy links packages/ (the built core) and holds its own scripts/, deploy/ and installers. No
+# build; one mutant at a time. install-stack.ps1 is held to install-stack.sh by check-install-signing-key-parity.mjs.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-installer-users-agents-mutation.XXXXXX")"
+# The exit status survives the trap, and a run that didn't reach its end fails (bash 3.2 exits 0 after an
+# unbound-variable error under an EXIT trap).
+trap 'status=$?; rm -rf "${WORK}"; if [[ "${status}" -eq 0 && "${REACHED_END:-}" != "1" ]]; then echo "Installer users agents mutation check stopped before its end." >&2; status=1; fi; exit "${status}"' EXIT
+cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
+echo "== Installer users agents mutation check =="
+
+# name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement | the FAIL text that must
+# kill it (the smoke's first failure must contain it).
+MUTANTS=""
+IFS= read -r -d '' MUTANTS <<'EOT' || true
+MI1 the check doesn't plan (no key test before the change)|scripts/stack-users-agents.mjs|      const plan = core.planUsersAgentsChange(config, change, facts, paths.dataDir);|      const plan = { ok: true, after: { enabled: change.enabled }, actions: [], migrate: change.enabled };|FAIL I3: the check, key (empty): core's sentence
+MI2 an existing config not refused|scripts/stack-users-agents.mjs|    if (present) {|    if (false) {|FAIL I4: on on a volume with a config
+MI3 the change made as the CLI, not the installer|scripts/stack-users-agents.mjs|const facts = { source: "installer", env: process.env };|const facts = { source: "cli", env: process.env };|FAIL I1: one audit line
+MI4 the check ignores gateway.env's key|scripts/stack-users-agents.mjs|      const config = entries.length > 0 ? { gateway: { consoleIdentity: { publicKeys: entries } } } : {};|      const config = {};|FAIL I1: the check passes with the Console's key
+MI5 off taken as on|scripts/stack-users-agents.mjs|const change = { enabled: value === "on" };|const change = { enabled: true };|FAIL I2: the check passes without a key
+MI6 a refused change answered as done|scripts/stack-users-agents.mjs|    if (!result.ok) refuse(result.code, result.text);|    if (!result.ok) answer("USERS_AGENTS_OK {}", 0);|FAIL I3: the change without a key: core's sentence
+MI7 a link where the config would be not counted as one|scripts/stack-users-agents.mjs|      lstatSync(configPath);|      if (lstatSync(configPath).isSymbolicLink()) throw Object.assign(new Error("a link"), { code: "ENOENT" });|FAIL I4: a dangling link
+MI8 the installer's early refusal of an existing config dropped|install-stack.sh|  if [[ -n "${users_agents_flag}" && "$(gateway_config_state)" == "present" ]]; then|  if false; then|FAIL I6: before anything is written
+MI9 the installer takes any value|install-stack.sh|        [[ $# -ge 2 && ( "$2" == on {PIPE}{PIPE} "$2" == off ) ]] {PIPE}{PIPE} fail "--users-agents takes on or off"|        [[ $# -ge 2 ]] {PIPE}{PIPE} fail "--users-agents takes on or off"|FAIL I5: --users-agents maybe
+MI10 the installer skips the change|install-stack.sh|    users_agents_step apply "${users_agents_flag}"\n|    :\n|FAIL I7: the check, then the change
+MI11 the installer skips the check|install-stack.sh|    users_agents_step check "${users_agents_flag}"\n|    :\n|FAIL I7: the check, then the change
+MI12 the installer goes on past a refusal|install-stack.sh|      fail "--users-agents $2: ${line#* }" ;;|      return 0 ;;|FAIL I8: refused with core's sentence
+MI13 an image without the step taken as done|install-stack.sh|  fail "--users-agents $2: the MindStone-Agent image just built couldn't set Users' agents|  return 0; fail "--users-agents $2: the MindStone-Agent image just built couldn't set Users' agents|FAIL I9: an image without the step
+EOT
+
+# edit FILE FIND REPLACE: FIND (escaped as above) must be in FILE exactly once; it is replaced. Exit 1 otherwise.
+edit() {
+  node -e '
+const fs = require("fs");
+const unescape = (value) => value.replace(/\\n/g, "\n").replace(/\{PIPE\}/g, "|");
+const [path, find, replace] = [process.argv[1], unescape(process.argv[2]), unescape(process.argv[3])];
+const text = fs.readFileSync(path, "utf8");
+const count = text.split(find).length - 1;
+if (count !== 1) { console.error(`found ${count} times in ${path}`); process.exit(1); }
+fs.writeFileSync(path, text.replace(find, () => replace));
+' "$1" "$2" "$3"
+}
+
+# The copy: its own scripts/, deploy/, Dockerfile and installers; packages/ linked (the built core, read only).
+mkdir -p "${WORK}/tree"
+rsync -a "${PROJECT_ROOT}/scripts" "${PROJECT_ROOT}/deploy" "${WORK}/tree/"
+cp "${PROJECT_ROOT}/install-stack.sh" "${PROJECT_ROOT}/install-stack.ps1" "${PROJECT_ROOT}/Dockerfile" "${WORK}/tree/"
+ln -s "${PROJECT_ROOT}/packages" "${WORK}/tree/packages"
+restore() { cp "${PROJECT_ROOT}/$1" "${WORK}/tree/$1"; }
+
+# The parse sweep, before anything runs: every mutant's text is found exactly once, each has an expected failure, and
+# no name is used twice. A mutant that fails here doesn't count as killed.
+sweep_bad=0
+while IFS='|' read -r name file find replace expect; do
+  [[ -n "${name}" ]] || continue
+  cp "${PROJECT_ROOT}/${file}" "${WORK}/sweep"
+  edit "${WORK}/sweep" "${find}" "${replace}" 2>/dev/null || { echo "SWEEP: ${name}: its text is not found exactly once in ${file}"; sweep_bad=$((sweep_bad + 1)); }
+  [[ -n "${expect}" ]] || { echo "SWEEP: ${name}: no expected failure"; sweep_bad=$((sweep_bad + 1)); }
+done <<<"${MUTANTS}"
+dupes="$(printf '%s\n' "${MUTANTS}" | awk -F'|' 'NF > 1 { split($1, w, " "); print w[1] }' | sort | uniq -d)"
+[[ -z "${dupes}" ]] || { echo "SWEEP: mutant names used twice: ${dupes}"; sweep_bad=$((sweep_bad + 1)); }
+[[ ${sweep_bad} -eq 0 ]] || anchors_only || { echo "Installer users agents mutation check failed: the parse sweep found ${sweep_bad} problem(s)."; exit 1; }
+anchors_only || echo "parse sweep: $(printf '%s\n' "${MUTANTS}" | grep -c '|') mutants, each found once"
+if [[ "${MUTANT_SWEEP_ONLY:-}" == "1" ]]; then REACHED_END=1; exit 0; fi
+
+run_smoke() {
+  (TREE="${WORK}/tree" "${BASH}" "${WORK}/tree/scripts/smoke-installer-users-agents.sh" </dev/null >"${WORK}/smoke.log" 2>&1) || return 1
+  # A pass is the smoke's own last line, not only its exit code.
+  [[ "$(tail -n 1 "${WORK}/smoke.log")" == "Installer users agents smoke test passed." ]]
+}
+if ! anchors_only; then
+  if ! run_smoke; then echo "the unmutated copy fails the smoke:"; grep -E '^FAIL' "${WORK}/smoke.log" | head -20; tail -5 "${WORK}/smoke.log"; exit 1; fi
+  echo "unmutated copy: smoke passes ($(grep -c '^ok: ' "${WORK}/smoke.log") checks)"
+fi
+
+parsed=()
+killed=0
+ran=0
+survived=()
+broken=()
+wrong=()
+while IFS='|' read -r name file find replace expect; do
+  [[ -n "${name}" ]] || continue
+  # MUTANT_FILTER (a regular expression): run only the mutants whose names match it.
+  if ! anchors_only && [[ -n "${MUTANT_FILTER:-}" && ! "${name}" =~ ${MUTANT_FILTER} ]]; then continue; fi
+  ran=$((ran + 1))
+  restore "${file}"
+  if ! edit "${WORK}/tree/${file}" "${find}" "${replace}" 2>"${WORK}/edit.log"; then
+    anchors_only && anchors_stale "${name}" "text not found once"
+    broken+=("${name} (text not found once)"); restore "${file}"; continue
+  fi
+  if anchors_only; then anchors_ok; restore "${file}"; continue; fi
+  # The mutated file parses: a mutant that breaks the syntax doesn't count as killed.
+  case "${file}" in
+    *.mjs) node --check "${WORK}/tree/${file}" 2>"${WORK}/check.log" || { broken+=("${name} (node --check fails)"); restore "${file}"; continue; } ;;
+    *.sh) bash -n "${WORK}/tree/${file}" 2>"${WORK}/check.log" || { broken+=("${name} (bash -n fails)"); restore "${file}"; continue; } ;;
+  esac
+  parsed+=("${name}")
+  if run_smoke; then
+    survived+=("${name}")
+    echo "SURVIVED: ${name}"
+  elif ! grep -m1 -E '^FAIL' "${WORK}/smoke.log" | grep -qF -- "${expect}"; then
+    wrong+=("${name}: wanted \"${expect}\", first failure: $(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160)")
+    echo "WRONG CHECK: ${name} (first failure: $(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160))"
+  else
+    killed=$((killed + 1))
+    echo "killed: ${name} [$(grep -oE '^FAIL I[0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
+  fi
+  restore "${file}"
+done <<<"${MUTANTS}"
+# anchors_finish exits; the EXIT trap above counts a run that stopped before REACHED_END as a failure.
+if anchors_only; then REACHED_END=1; anchors_finish installer-users-agents "exactly once"; fi
+# A run of no mutants proves nothing: an empty list, or a filter that matches none, is a failure.
+if [[ "${ran}" -eq 0 ]]; then echo "no mutants ran (check MUTANT_FILTER)"; exit 1; fi
+
+if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
+if [[ ${#wrong[@]} -gt 0 ]]; then printf 'WRONG CHECK: %s\n' "${wrong[@]}"; fi
+if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 || ${#wrong[@]} -gt 0 ]]; then
+  echo "Installer users agents mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#broken[@]} broken, ${#wrong[@]} killed by another check."
+  exit 1
+fi
+REACHED_END=1
+echo "parsed (node --check or bash -n): ${#parsed[@]} of ${ran}"
+echo "Installer users agents mutation check passed: all ${killed} mutants killed."

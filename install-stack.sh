@@ -78,7 +78,13 @@ Options:
                         for an install built from local checkouts; with this flag the run fails
                         if it can't be installed. The choice is remembered
   --without-updater     Turn the host updater off and remove it; the choice is remembered
-  --uninstall           Stop and remove the stack's containers. Data is kept
+  --users-agents on|off Users' agents (each person's own agents) on or off, for a fresh
+                        install only: set before the stack first starts, with the same
+                        checks, migration and audit as the Console's switch. On needs a
+                        Console that signs (its key is set up in this run). An install
+                        that has started before is switched in the Console instead
+                        (Settings, Users' agents), and this option is refused there
+  --uninstall          Stop and remove the stack's containers. Data is kept
   --help                Show this help
 
 Environment (only these names are read; COMPOSE_* and the other variables
@@ -363,6 +369,59 @@ users_agents_state() {
     on | off | "unknown: "*) printf '%s' "${out}" ;;
     *) printf "unknown: the gateway image couldn't read the volume" ;;
   esac
+}
+
+# --users-agents (#555): set for a fresh install only. An install whose gateway volume holds a config is switched in the
+# Console or with mindstone config instead; the sentence is scripts/stack-users-agents.mjs's (install-stack.ps1 has it
+# too).
+USERS_AGENTS_EXISTING_TEXT="This install's gateway already has a config, so the installer doesn't change Users' agents here. Turn them on or off in the Console (Settings, Users' agents), or on the gateway host with mindstone config --section multiUser (on the Docker stack: docker compose exec gateway ./scripts/mindstone config --section multiUser). Nothing was changed."
+# Run with node in this install's gateway image, its data volume mounted read-only at /v, no network: whether the
+# volume holds a gateway config (a link counts, as init-runtime counts it). Prints present, absent, or unknown.
+read -r -d '' GATEWAY_CONFIG_JS <<'JS' || true
+const fs = require("fs");
+try {
+  fs.lstatSync("/v/data/config.json");
+  console.log("present");
+} catch (error) {
+  console.log(error && error.code === "ENOENT" ? "absent" : "unknown");
+}
+JS
+# Whether this install's gateway volume holds a config, read before anything is written: present, absent (no volume,
+# or no config in it), or unknown (no image to read it with, or the read failed). Only present refuses here; the
+# gateway image just built checks again after the build (users_agents_step check), so unknown isn't a pass.
+gateway_config_state() {
+  local volume="${COMPOSE_PROJECT_NAME}_gateway-runtime" image="" out
+  docker volume inspect "${volume}" >/dev/null 2>&1 || { printf absent; return 0; }
+  # Its own gateway image (the one its containers use, else the one compose built).
+  [[ ! -f "${INSTALL_DIR}/compose.yml" ]] || image="$(dc images -q gateway 2>/dev/null | head -n 1)" || image=""
+  [[ -n "${image}" ]] || ! docker image inspect "${COMPOSE_PROJECT_NAME}-gateway" >/dev/null 2>&1 || image="${COMPOSE_PROJECT_NAME}-gateway"
+  [[ -n "${image}" ]] || { printf unknown; return 0; }
+  out="$(docker run --rm -i --network none --entrypoint node -v "${volume}:/v:ro" "${image}" - <<<"${GATEWAY_CONFIG_JS}" 2>/dev/null)" || out=""
+  case "${out}" in
+    present | absent) printf '%s' "${out}" ;;
+    *) printf unknown ;;
+  esac
+}
+# users_agents_step check|apply on|off: scripts/stack-users-agents.mjs in the gateway image just built, against the
+# install's volume. check runs with the image's node only (no entrypoint) and writes nothing; apply runs through the
+# entrypoint, which writes config.json and the Console's key first, then core's applyUsersAgentsChange. A refusal stops
+# the run with core's sentence (the rollback is still armed). An image without the step (older than --users-agents)
+# stops it too.
+users_agents_step() {
+  local out="" rc=0 line
+  if [[ "$1" == check ]]; then
+    out="$(dc run --rm --no-deps -T --entrypoint node gateway scripts/stack-users-agents.mjs check "$2" </dev/null 2>&1)" || rc=$?
+  else
+    out="$(dc run --rm --no-deps -T gateway node scripts/stack-users-agents.mjs apply "$2" </dev/null 2>&1)" || rc=$?
+  fi
+  line="$(grep -E '^USERS_AGENTS_(OK|REFUSED) ' <<<"${out}" | tail -n 1)" || line=""
+  case "${line}" in
+    "USERS_AGENTS_REFUSED "*)
+      line="${line#USERS_AGENTS_REFUSED }"
+      fail "--users-agents $2: ${line#* }" ;;
+    "USERS_AGENTS_OK "*) [[ "${rc}" == 0 ]] && return 0 ;;
+  esac
+  fail "--users-agents $2: the MindStone-Agent image just built couldn't set Users' agents (docker compose run gateway exited ${rc}; it may be older than this option): $(tail -n 3 <<<"${out}" | tr '\n' ' ')"
 }
 
 sha256_hex() {
@@ -823,7 +882,7 @@ remove_updater_agent() {
 main() {
   local arg_ref="" arg_console_ref="" arg_ollama_url="" admin_email="" admin_name="" ollama_mode="" uninstall=0
   local arg_source="" arg_console_source="" from_github=0 updater_mode="" updater_flag=""
-  local arg_console_port="" arg_gateway_port=""
+  local arg_console_port="" arg_gateway_port="" users_agents_flag=""
 
   INSTALL_DIR="${MINDSTONE_DIR:-${HOME}/${DEFAULT_DIR_NAME}}"
   while [[ $# -gt 0 ]]; do
@@ -843,6 +902,9 @@ main() {
       --ollama-url) [[ $# -ge 2 ]] || fail "--ollama-url needs a URL"; arg_ollama_url="$2"; shift 2 ;;
       --with-updater) updater_mode="on"; updater_flag=1; shift ;;
       --without-updater) updater_mode="off"; updater_flag=1; shift ;;
+      --users-agents)
+        [[ $# -ge 2 && ( "$2" == on || "$2" == off ) ]] || fail "--users-agents takes on or off"
+        users_agents_flag="$2"; shift 2 ;;
       --uninstall) uninstall=1; shift ;;
       --help|-h) usage; exit 0 ;;
       *) fail "Unknown option: $1 (see --help)" ;;
@@ -865,6 +927,7 @@ main() {
   # -------------------------------------------------------------------------
   # Uninstall: stop and remove the containers. Volumes and files stay.
   if [[ "${uninstall}" == "1" ]]; then
+    [[ -z "${users_agents_flag}" ]] || fail "--users-agents is for installing, not with --uninstall."
     [[ -f "${INSTALL_DIR}/compose.yml" ]] || fail "No MindStone stack found in ${INSTALL_DIR} (no compose.yml)."
     command -v docker >/dev/null 2>&1 || fail "docker is not installed."
     COMPOSE_PROJECT_NAME="$(env_get "${ENV_FILE}" COMPOSE_PROJECT_NAME)"
@@ -1137,6 +1200,11 @@ MSG
     console_signs="$(console_signs_identity "${RAW_CONSOLE}/${console_ref_check}")" || fail "github.com/${CONSOLE_REPO} couldn't be reached to check the MindStone Console at ${CONSOLE_REF_NAME}. Check this machine's internet connection and run this again."
   fi
   [[ "${console_signs}" != "no" ]] || refuse_console_lockout
+  # --users-agents (#555): a fresh install only. A volume that already holds a gateway config is refused here, before
+  # anything is written; one this can't read is checked again in the image just built, after the build.
+  if [[ -n "${users_agents_flag}" && "$(gateway_config_state)" == "present" ]]; then
+    fail "--users-agents ${users_agents_flag}: ${USERS_AGENTS_EXISTING_TEXT}"
+  fi
   # The address the gateway container uses for Ollama.
   [[ "${ollama_url}" =~ ^https?://[^/[:space:]]+(/[^[:space:]]*)?$ ]] || fail "Not an http(s) URL for Ollama: ${ollama_url}"
   local ollama_host="${ollama_url#*://}"
@@ -1506,6 +1574,14 @@ MSG
     fi
   fi
   printf '%s' "${identity_public_key}" | env_set "${gateway_env}" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS
+  # --users-agents (#555), in the gateway image just built with gateway.env as it now is, before the stack starts and
+  # while a refusal still puts everything back: first the check, which writes nothing (a fresh volume only; core's plan
+  # with the key just set up, so no usable key is refused with core's sentence), then the change itself.
+  if [[ -n "${users_agents_flag}" ]]; then
+    users_agents_step check "${users_agents_flag}"
+    users_agents_step apply "${users_agents_flag}"
+    log "Users' agents: ${users_agents_flag} (--users-agents; the same checks, migration and audit as the Console's switch)."
+  fi
   # gateway.env has the key that goes with the images just built: from here a stop puts back nothing.
   ROLLBACK_ARMED=""
   # Nothing is stopped or started before the checks above.

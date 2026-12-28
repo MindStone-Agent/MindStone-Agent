@@ -47,6 +47,8 @@ function Install-MindStoneStack {
         # Accepted so the bash options carry over; the host updater is not on Windows yet.
         [switch]$WithUpdater,
         [switch]$WithoutUpdater,
+        # Users' agents on or off for a fresh install (#555): On or Off.
+        [string]$UsersAgents,
         [switch]$Uninstall,
         [switch]$Help,
         # Set only by the script's last line: without it, the download was cut off.
@@ -178,7 +180,13 @@ Options:
                       Console) is macOS and Linux only (install-stack.sh). The
                       install goes on without it
   -WithoutUpdater     Accepted for the same reason; there is nothing to remove
-  -Uninstall          Stop and remove the stack's containers. Data is kept
+  -UsersAgents On|Off Users' agents (each person's own agents) on or off, for a fresh
+                      install only: set before the stack first starts, with the same
+                      checks, migration and audit as the Console's switch. On needs a
+                      Console that signs (its key is set up in this run). An install
+                      that has started before is switched in the Console instead
+                      (Settings, Users' agents), and this option is refused there
+  -Uninstall         Stop and remove the stack's containers. Data is kept
   -Help               Show this help
 
 Environment (only these names are read; COMPOSE_* and the other variables
@@ -1135,6 +1143,67 @@ console.log(fs.existsSync("packages/mindstone-gateway/dist/identity-signature.js
         return "unknown: the gateway image couldn't read the volume"
     }
 
+    # -UsersAgents (#555): set for a fresh install only. An install whose gateway volume holds a config is switched in
+    # the Console or with mindstone config instead; the sentence is scripts/stack-users-agents.mjs's (install-stack.sh
+    # has it too).
+    $UsersAgentsExistingText = "This install's gateway already has a config, so the installer doesn't change Users' agents here. Turn them on or off in the Console (Settings, Users' agents), or on the gateway host with mindstone config --section multiUser (on the Docker stack: docker compose exec gateway ./scripts/mindstone config --section multiUser). Nothing was changed."
+    # Run with node in this install's gateway image, its data volume mounted read-only at /v, no network: whether the
+    # volume holds a gateway config (a link counts, as init-runtime counts it). Prints present, absent, or unknown.
+    $GatewayConfigJs = @'
+const fs = require("fs");
+try {
+  fs.lstatSync("/v/data/config.json");
+  console.log("present");
+} catch (error) {
+  console.log(error && error.code === "ENOENT" ? "absent" : "unknown");
+}
+'@
+    # Whether this install's gateway volume holds a config, read before anything is written: present, absent (no
+    # volume, or no config in it), or unknown (no image to read it with, or the read failed). Only present refuses
+    # here; the gateway image just built checks again after the build (Invoke-UsersAgentsStep check).
+    function Get-GatewayConfigState {
+        $volume = "$($S.Project)_gateway-runtime"
+        $inspect = Invoke-Native -FilePath $S.Docker -ArgumentList @('volume', 'inspect', $volume) -Capture
+        if ($inspect.ExitCode -ne 0) { return 'absent' }
+        $image = ''
+        if ([IO.File]::Exists([IO.Path]::Combine($S.InstallDir, 'compose.yml'))) {
+            $images = Invoke-Compose -Capture -ArgumentList @('images', '-q', 'gateway')
+            if ($images.ExitCode -eq 0) { $image = @($images.Output -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) | Select-Object -First 1 }
+        }
+        if (-not $image) {
+            $named = Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'inspect', "$($S.Project)-gateway") -Capture
+            if ($named.ExitCode -eq 0) { $image = "$($S.Project)-gateway" }
+        }
+        if (-not $image) { return 'unknown' }
+        $read = Invoke-Native -FilePath $S.Docker -ArgumentList @('run', '--rm', '-i', '--network', 'none', '--entrypoint', 'node', '-v', "${volume}:/v:ro", $image, '-') -Capture -InputText $GatewayConfigJs
+        $answer = ''
+        if ($read.ExitCode -eq 0) { $answer = $read.Output.Trim() }
+        if ($answer -ceq 'present' -or $answer -ceq 'absent') { return $answer }
+        return 'unknown'
+    }
+    # Invoke-UsersAgentsStep check|apply on|off: scripts/stack-users-agents.mjs in the gateway image just built, against
+    # the install's volume. check runs with the image's node only (no entrypoint) and writes nothing; apply runs through
+    # the entrypoint, which writes config.json and the Console's key first, then core's applyUsersAgentsChange. A
+    # refusal stops the run with core's sentence (the rollback is still armed). An image without the step (older than
+    # -UsersAgents) stops it too.
+    function Invoke-UsersAgentsStep([string]$Mode, [string]$Value) {
+        if ($Mode -ceq 'check') {
+            $step = Invoke-Compose -Capture -ArgumentList @('run', '--rm', '--no-deps', '-T', '--entrypoint', 'node', 'gateway', 'scripts/stack-users-agents.mjs', 'check', $Value)
+        } else {
+            $step = Invoke-Compose -Capture -ArgumentList @('run', '--rm', '--no-deps', '-T', 'gateway', 'node', 'scripts/stack-users-agents.mjs', 'apply', $Value)
+        }
+        $lines = @(("$($step.Output)`n$($step.Errors)") -split "`n" | ForEach-Object { $_.TrimEnd("`r") })
+        $line = @($lines | Where-Object { $_ -cmatch '\AUSERS_AGENTS_(OK|REFUSED) ' }) | Select-Object -Last 1
+        if ($line -and $line.StartsWith('USERS_AGENTS_REFUSED ', [StringComparison]::Ordinal)) {
+            $rest = $line.Substring('USERS_AGENTS_REFUSED '.Length)
+            $space = $rest.IndexOf(' ')
+            Exit-Install "-UsersAgents ${Value}: $($rest.Substring($space + 1))"
+        }
+        if ($line -and $step.ExitCode -eq 0) { return }
+        $tail = (@($lines | Where-Object { $_ }) | Select-Object -Last 3) -join ' '
+        Exit-Install "-UsersAgents ${Value}: the MindStone-Agent image just built couldn't set Users' agents (docker compose run gateway exited $($step.ExitCode); it may be older than this option): $tail"
+    }
+
     # A run that stops between the start of the build and the stack's start (#394: a refusal, a failed build, a crash,
     # an interrupt): the stack's images go back to the ids they had before it (a tag the build added is taken off), and
     # .env, compose.yml, librechat.yaml and console.env.example to what they were, so a later `docker compose up` (or
@@ -1279,6 +1348,14 @@ console.log(fs.existsSync("packages/mindstone-gateway/dist/identity-signature.js
 
         # The options: a parameter, else its environment variable (irm | iex takes no parameters).
         $uninstallMode = $Uninstall.IsPresent -or (Test-TruthyEnv 'MINDSTONE_UNINSTALL')
+        # -UsersAgents (#555): on or off, as scripts/stack-users-agents.mjs takes it.
+        $usersAgentsFlag = ''
+        if ($PSBoundParameters.ContainsKey('UsersAgents')) {
+            if ($UsersAgents -ieq 'on') { $usersAgentsFlag = 'on' }
+            elseif ($UsersAgents -ieq 'off') { $usersAgentsFlag = 'off' }
+            else { Exit-Install '-UsersAgents takes On or Off.' }
+            if ($uninstallMode) { Exit-Install '-UsersAgents is for installing, not with -Uninstall.' }
+        }
         if (-not $AdminEmail -and $env:MINDSTONE_ADMIN_EMAIL) { $AdminEmail = $env:MINDSTONE_ADMIN_EMAIL }
         if (-not $AdminName -and $env:MINDSTONE_ADMIN_NAME) { $AdminName = $env:MINDSTONE_ADMIN_NAME }
         $ollamaMode = ''
@@ -1638,6 +1715,11 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             if ($null -eq $consoleSigns) { Exit-Install "github.com/$ConsoleRepo couldn't be reached to check the MindStone Console at $consoleRefName. Check this machine's internet connection and run this again." }
         }
         if ($consoleSigns -eq 'no') { Stop-ConsoleLockout }
+        # -UsersAgents (#555): a fresh install only. A volume that already holds a gateway config is refused here, before
+        # anything is written; one this can't read is checked again in the image just built, after the build.
+        if ($usersAgentsFlag -and (Get-GatewayConfigState) -ceq 'present') {
+            Exit-Install "-UsersAgents ${usersAgentsFlag}: $UsersAgentsExistingText"
+        }
         function Get-ShownCommit([string]$GitRef) {
             if ($GitRef -cmatch '\A[0-9a-f]{40}\z') { return "commit $GitRef" }
             return 'not pinned to a commit'
@@ -2007,6 +2089,14 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             }
         }
         Write-EnvValue $gatewayEnv 'MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS' $identityPublicKey
+        # -UsersAgents (#555), in the gateway image just built with gateway.env as it now is, before the stack starts and
+        # while a refusal still puts everything back: first the check, which writes nothing (a fresh volume only; core's
+        # plan with the key just set up, so no usable key is refused with core's sentence), then the change itself.
+        if ($usersAgentsFlag) {
+            Invoke-UsersAgentsStep 'check' $usersAgentsFlag
+            Invoke-UsersAgentsStep 'apply' $usersAgentsFlag
+            Write-InstallLog "Users' agents: $usersAgentsFlag (-UsersAgents; the same checks, migration and audit as the Console's switch)."
+        }
         # gateway.env has the key that goes with the images just built: from here a stop puts back nothing.
         $S.RollbackArmed = $false
         # Nothing is stopped or started before the checks above.

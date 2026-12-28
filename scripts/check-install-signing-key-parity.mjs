@@ -1,6 +1,8 @@
 // Static check that install-stack.ps1 sets up signed identity (#394) as install-stack.sh does, for machines without
 // PowerShell to run it: the two node scripts byte for byte, the marker path, the key helper, the secrets count and its
 // pattern, build then derive then up (no up --build), the guard before the install folder is made, and the messages.
+// Also the Users' agents option (#555): -UsersAgents runs scripts/stack-users-agents.mjs as --users-agents does (check,
+// then apply, before anything starts), with the same existing-install refusal before the install folder is made.
 //   node scripts/check-install-signing-key-parity.mjs            checks the two installers
 //   node scripts/check-install-signing-key-parity.mjs --selftest also shows each check failing on a broken ps1
 // Prints one line per check; exit 1 when one fails. Ends with "parity check passed." only when it reached its end.
@@ -11,6 +13,7 @@ import { dirname, join } from "node:path";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const sh = readFileSync(join(root, "install-stack.sh"), "utf8");
 const ps1 = readFileSync(join(root, "install-stack.ps1"), "utf8");
+const step = readFileSync(join(root, "scripts/stack-users-agents.mjs"), "utf8");
 
 const shScript = (text, name) => new RegExp(`read -r -d '' ${name} <<'JS' \\|\\| true\\n([\\s\\S]*?)\\nJS\\n`).exec(text)?.[1];
 const psScript = (text, name) => new RegExp(`\\$${name} = @'\\n([\\s\\S]*?)\\n'@\\n`).exec(text)?.[1];
@@ -62,7 +65,7 @@ const MESSAGES = [
 function checks(ps) {
   const results = [];
   const add = (name, ok) => results.push({ name, ok: Boolean(ok) });
-  for (const [shName, psName] of [["DERIVE_CONSOLE_KEY_JS", "DeriveConsoleKeyJs"], ["USERS_AGENTS_JS", "UsersAgentsJs"], ["GATEWAY_VERIFIER_JS", "GatewayVerifierJs"]]) {
+  for (const [shName, psName] of [["DERIVE_CONSOLE_KEY_JS", "DeriveConsoleKeyJs"], ["USERS_AGENTS_JS", "UsersAgentsJs"], ["GATEWAY_VERIFIER_JS", "GatewayVerifierJs"], ["GATEWAY_CONFIG_JS", "GatewayConfigJs"]]) {
     const a = shScript(sh, shName);
     const b = psScript(ps, psName);
     add(`${psName} is ${shName}, byte for byte`, a && b && a === b);
@@ -101,7 +104,7 @@ function checks(ps) {
   add("the rollback writes each file beside itself and renames it over, goes on past a failure, and then keeps the copies", ps.includes("Move-RollbackFile \"$($S.EnvFile).rollback\" $S.EnvFile") && ps.includes("[IO.File]::Replace($Copy, $Target, [NullString]::Value)") && ps.includes("$failed += \" $file\"") && ps.includes("            # Kept: the finally removes the folder only while this names it.\n            $S.RollbackFilesDir = ''") && ps.includes("[IO.File]::WriteAllText([IO.Path]::Combine($S.RollbackFilesDir, '.env'), $S.RollbackEnvText, $Utf8NoBom)"));
   add("the main try ends with a finally that runs the rollback (Ctrl-C runs finally, not catch)", ps.includes("    } finally {\n        # However the run stopped between the start of the build and the stack's start (Ctrl-C runs this, not catch).\n        if ($S.RollbackArmed) { Undo-RefusedBuild }"));
   add("a gateway check that can't run is never a verifier: refused with Users' agents on or unreadable", ps.includes("else { $gatewayBuilt = 'unchecked' }") && order(ps, ["if ($gatewayBuilt -eq 'unchecked') {", "if ($S.UsersAgents -eq 'on') {\n                Exit-Install \"The MindStone-Agent image just built couldn't be checked", "} elseif ($S.UsersAgents -ne 'off') {\n                Stop-UnreadableFlag $S.UsersAgents \"The MindStone-Agent image just built couldn't be checked"]));
-  add("the gateway image just built is checked after the build, before anything stops or starts, and refuses on and unknown", order(ps, ["Invoke-Compose -ArgumentList @('build')", "-InputText $GatewayVerifierJs -ArgumentList @('run', '--rm', '--no-deps', '-T', '--entrypoint', 'node', 'gateway', '-')", "} elseif ($gatewayBuilt -ne 'yes') {", "if ($S.UsersAgents -eq 'on') {\n                Exit-Install \"The MindStone-Agent image just built predates", "} elseif ($S.UsersAgents -ne 'off') {\n                Stop-UnreadableFlag $S.UsersAgents 'The MindStone-Agent image just built predates signed identity'", "if ($gatewayBuilt -eq 'yes') {", "Write-EnvValue $gatewayEnv 'MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS' $identityPublicKey\n        # gateway.env has the key that goes with the images just built: from here a stop puts back nothing.\n        $S.RollbackArmed = $false", OLLAMA_STOP_PS, "Invoke-Compose -ArgumentList @('up', '-d', '--remove-orphans')"]));
+  add("the gateway image just built is checked after the build, before anything stops or starts, and refuses on and unknown", order(ps, ["Invoke-Compose -ArgumentList @('build')", "-InputText $GatewayVerifierJs -ArgumentList @('run', '--rm', '--no-deps', '-T', '--entrypoint', 'node', 'gateway', '-')", "} elseif ($gatewayBuilt -ne 'yes') {", "if ($S.UsersAgents -eq 'on') {\n                Exit-Install \"The MindStone-Agent image just built predates", "} elseif ($S.UsersAgents -ne 'off') {\n                Stop-UnreadableFlag $S.UsersAgents 'The MindStone-Agent image just built predates signed identity'", "if ($gatewayBuilt -eq 'yes') {", "Write-EnvValue $gatewayEnv 'MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS' $identityPublicKey\n", "        # gateway.env has the key that goes with the images just built: from here a stop puts back nothing.\n        $S.RollbackArmed = $false", OLLAMA_STOP_PS, "Invoke-Compose -ArgumentList @('up', '-d', '--remove-orphans')"]));
   add("a refusal after the build puts back the images and .env", ps.includes("if ($S.RollbackArmed) { Undo-RefusedBuild }\n        $exception = New-Object") && ps.includes("@('tag', $entry.Id, $entry.Name)") && ps.includes("@('image', 'rm', $entry.Name)") && ps.includes("[IO.File]::WriteAllText(\"$($S.EnvFile).rollback\", $S.RollbackEnvText, $Utf8NoBom)"));
   add("install-stack.ps1 is pure ASCII (Windows PowerShell 5.1 reads a BOM-less script in the ANSI code page)", [...ps].every((c) => c.charCodeAt(0) < 128));
   add("the flag script strips a BOM written as an escape", (psScript(ps, "UsersAgentsJs") ?? "").includes("/^\\uFEFF/"));
@@ -112,6 +115,18 @@ function checks(ps) {
   }
   add("the image's lockout check runs after the build, and nothing stops or starts before it", order(ps, ["Invoke-Compose -ArgumentList @('build')", "Stop-ConsoleLockout\n                $identityNote", OLLAMA_STOP_PS, "Invoke-Compose -ArgumentList @('up', '-d', '--remove-orphans')"]) && ps.split(OLLAMA_STOP_PS).length === 2);
   add("the summary prints the older-Console note", ps.includes('if ($identityNote) { Write-Host "  $identityNote" }'));
+  // The Users' agents option (#555): -UsersAgents is --users-agents, step for step.
+  {
+    const own = /^const EXISTING_INSTALL_TEXT =\n {2}"([^"\n]+)";$/m.exec(step)?.[1];
+    const shText = /^USERS_AGENTS_EXISTING_TEXT="([^"\n]+)"$/m.exec(sh)?.[1];
+    const psText = /^ {4}\$UsersAgentsExistingText = "([^"\n]+)"$/m.exec(ps)?.[1];
+    add("the existing-install sentence is scripts/stack-users-agents.mjs's, word for word, in both installers", own && own === shText && own === psText);
+  }
+  add("the users-agents step runs the image's script: check with node only (no entrypoint), apply through the entrypoint", ps.includes("@('run', '--rm', '--no-deps', '-T', '--entrypoint', 'node', 'gateway', 'scripts/stack-users-agents.mjs', 'check', $Value)") && ps.includes("@('run', '--rm', '--no-deps', '-T', 'gateway', 'node', 'scripts/stack-users-agents.mjs', 'apply', $Value)") && sh.includes('dc run --rm --no-deps -T --entrypoint node gateway scripts/stack-users-agents.mjs check "$2"') && sh.includes('dc run --rm --no-deps -T gateway node scripts/stack-users-agents.mjs apply "$2"'));
+  add("a refused step stops the run with the script's sentence, and a step that gives no answer stops it too", ps.includes("if ($line -and $line.StartsWith('USERS_AGENTS_REFUSED ', [StringComparison]::Ordinal)) {") && ps.includes("if ($line -and $step.ExitCode -eq 0) { return }") && sh.includes('"USERS_AGENTS_OK "*) [[ "${rc}" == 0 ]] && return 0 ;;') && sh.includes('fail "--users-agents $2: ${line#* }" ;;'));
+  add("the step checks, then applies, after gateway.env has the key and before the rollback is disarmed and anything starts", order(ps, ["Write-EnvValue $gatewayEnv 'MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS' $identityPublicKey\n", "Invoke-UsersAgentsStep 'check' $usersAgentsFlag\n", "Invoke-UsersAgentsStep 'apply' $usersAgentsFlag\n", "$S.RollbackArmed = $false", OLLAMA_STOP_PS]) && order(sh, ['printf \'%s\' "${identity_public_key}" | env_set "${gateway_env}" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS\n', '    users_agents_step check "${users_agents_flag}"\n', '    users_agents_step apply "${users_agents_flag}"\n', '  ROLLBACK_ARMED=""\n', "  dc up -d --remove-orphans\n"]));
+  add("an existing gateway config is refused before the install folder is made", order(ps, ["if ($consoleSigns -eq 'no') { Stop-ConsoleLockout }", "if ($usersAgentsFlag -and (Get-GatewayConfigState) -ceq 'present') {\n            Exit-Install \"-UsersAgents ${usersAgentsFlag}: $UsersAgentsExistingText\"", "Initialize-InstallDir\n"]) && order(sh, ['[[ "${console_signs}" != "no" ]] || refuse_console_lockout', 'if [[ -n "${users_agents_flag}" && "$(gateway_config_state)" == "present" ]]; then\n    fail "--users-agents ${users_agents_flag}: ${USERS_AGENTS_EXISTING_TEXT}"', "  make_install_dir\n"]));
+  add("-UsersAgents takes On or Off only, as --users-agents takes on or off", ps.includes("if ($UsersAgents -ieq 'on') { $usersAgentsFlag = 'on' }") && ps.includes("elseif ($UsersAgents -ieq 'off') { $usersAgentsFlag = 'off' }") && ps.includes("else { Exit-Install '-UsersAgents takes On or Off.' }") && sh.includes('[[ $# -ge 2 && ( "$2" == on || "$2" == off ) ]] || fail "--users-agents takes on or off"'));
   for (const message of MESSAGES) add(`both say: ${message.slice(0, 70)}`, sh.includes(message) && ps.includes(message));
   return results;
 }
@@ -161,6 +176,13 @@ if (process.argv.includes("--selftest")) {
     ["a git-URL Console judged by GitHub again", (s) => s.replace("        } elseif ($consoleClone) {\n            $consoleSigns", "        } elseif ($consoleOtherContext) {\n            $consoleSigns = Test-ConsoleSignsIdentity \"$RawConsole/$consoleGitRef\"\n        } elseif ($consoleClone) {\n            $consoleSigns"), "a clone is checked on GitHub"],
     ["a non-ASCII character", (s) => s.replace("# A value quoted for PowerShell", "# A value quoted for PowerShell \u00e9"), "install-stack.ps1 is pure ASCII"],
     ["the key's randomness from Get-Random", (s) => s.replace("        try { $rng.GetBytes($buffer) } finally { $rng.Dispose() }\n        return [Convert]::ToBase64String($buffer)", "        $buffer = [byte[]](1..$Bytes | ForEach-Object { Get-Random -Maximum 256 })\n        return [Convert]::ToBase64String($buffer)"), "the signing key's randomness"],
+    ["the config script differs", (s) => s.replace('console.log("present");', 'console.log("present ");'), "GatewayConfigJs is"],
+    ["the existing-install sentence reworded", (s) => s.replace("so the installer doesn't change Users' agents here.", "so nothing changes here."), "the existing-install sentence"],
+    ["the check run through the entrypoint", (s) => s.replace("'--entrypoint', 'node', 'gateway', 'scripts/stack-users-agents.mjs', 'check', $Value", "'gateway', 'node', 'scripts/stack-users-agents.mjs', 'check', $Value"), "the users-agents step runs"],
+    ["a step with no answer taken as done", (s) => s.replace("if ($line -and $step.ExitCode -eq 0) { return }", "if ($step.ExitCode -eq 0) { return }"), "a refused step stops"],
+    ["the change applied before the check", (s) => s.replace("            Invoke-UsersAgentsStep 'check' $usersAgentsFlag\n            Invoke-UsersAgentsStep 'apply' $usersAgentsFlag\n", "            Invoke-UsersAgentsStep 'apply' $usersAgentsFlag\n            Invoke-UsersAgentsStep 'check' $usersAgentsFlag\n"), "the step checks, then applies"],
+    ["the existing-config refusal removed", (s) => s.replace("if ($usersAgentsFlag -and (Get-GatewayConfigState) -ceq 'present') {", "if ($false) {"), "an existing gateway config is refused"],
+    ["any -UsersAgents value taken", (s) => s.replace("else { Exit-Install '-UsersAgents takes On or Off.' }", "else { $usersAgentsFlag = $UsersAgents }"), "-UsersAgents takes On or Off"],
     ["a message reworded", (s) => s.replace("enforcement stays off until it is updated.", "enforcement is off."), "both say: The Console in this stack is older than signed identity; enforcement"],
   ];
   for (const [name, change, expect] of breaks) {
