@@ -84,7 +84,7 @@ Options:
                         Console that signs (its key is set up in this run). An install
                         that has started before is switched in the Console instead
                         (Settings, Users' agents), and this option is refused there
-  --uninstall          Stop and remove the stack's containers. Data is kept
+  --uninstall           Stop and remove the stack's containers. Data is kept
   --help                Show this help
 
 Environment (only these names are read; COMPOSE_* and the other variables

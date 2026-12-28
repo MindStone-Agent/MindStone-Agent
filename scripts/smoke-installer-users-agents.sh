@@ -20,9 +20,11 @@
 #   I9 install-stack.sh --users-agents on with a gateway image older than the option: the run stops, saying so, and
 #      nothing starts
 #   I10 install-stack.sh --users-agents off, a fresh install: the config says off
+#   I11 install-stack.sh --users-agents on, a volume with a config but no gateway image (the early read can't tell):
+#      the check in the image just built refuses it, the change doesn't run, nothing starts, the volume is unchanged
 #   What changes (#555): the check prints core's turnOn (on) or turnOff (off) sentences and a refusal prints none (I1
 #   to I4); the installer shows them after the check and before the apply step runs (I7, I10), and shows none when it
-#   refuses or stops (I6, I8, I9)
+#   refuses or stops (I6, I8, I9, I11)
 # TREE (default this checkout) runs another copy (the mutation check does). Needs the built core (npm run
 # build:mindstone). Binds no port; the installer runs are given ports MINDSTONE_SMOKE_PORT_BASE+1 and +2, which must be
 # free. Every row runs; each failure prints a "FAIL <row>:" line. Exit 0 only when every check passed.
@@ -318,6 +320,18 @@ RT="${VOLROOT}/ua10_gateway-runtime"
 check I10 "the install finishes" '[[ "${rc}" == 0 && "${out}" == *"Users'"'"' agents: off (--users-agents"* ]]'
 check I10 "it says what turning off changes (core's turnOff sentences, in order) after the check and before the apply step runs" 'shown off "${TURN_OFF}"'
 check I10 "the volume's config says off" 'json "${RT}/data/config.json" "c.multiUser.enabled === false"'
+rm -f "${CONSOLE_SIGNS}"
+
+echo "== I11 install-stack.sh, a volume with a config and no image to read it with =="
+# The early read can't tell (no gateway image yet), so it is the check in the image just built that refuses.
+mkdir -p "${VOLROOT}/ua11_gateway-runtime/data"
+printf '{}\n' >"${VOLROOT}/ua11_gateway-runtime/data/config.json"
+before="$(tree_sum "${VOLROOT}/ua11_gateway-runtime")"
+: >"${CONSOLE_SIGNS}"
+install "${TMP_DIR}/i11" ua11 --users-agents on
+check I11 "refused by the check in the image just built, with the existing-install sentence" '[[ "${rc}" == 1 && "${out}" == *"STUB: the check step runs"* && "${out}" == *"--users-agents on: ${EXISTING}"* ]]'
+check I11 "the change didn't run, nothing started, the volume unchanged, the stack's files put back" '! grep -q "stack-users-agents.mjs apply" "${CALLS}" && ! started && [[ "$(tree_sum "${VOLROOT}/ua11_gateway-runtime")" == "${before}" && "${out}" == *"Nothing was stopped or started"* ]]'
+check I11 "a refusal says nothing of a change" 'shown_none'
 rm -f "${CONSOLE_SIGNS}"
 
 completed=1

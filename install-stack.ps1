@@ -186,7 +186,7 @@ Options:
                       Console that signs (its key is set up in this run). An install
                       that has started before is switched in the Console instead
                       (Settings, Users' agents), and this option is refused there
-  -Uninstall         Stop and remove the stack's containers. Data is kept
+  -Uninstall          Stop and remove the stack's containers. Data is kept
   -Help               Show this help
 
 Environment (only these names are read; COMPOSE_* and the other variables
@@ -1181,11 +1181,6 @@ try {
         if ($answer -ceq 'present' -or $answer -ceq 'absent') { return $answer }
         return 'unknown'
     }
-    # Invoke-UsersAgentsStep check|apply on|off: scripts/stack-users-agents.mjs in the gateway image just built, against
-    # the install's volume. check runs with the image's node only (no entrypoint) and writes nothing; apply runs through
-    # the entrypoint, which writes config.json and the Console's key first, then core's applyUsersAgentsChange. A
-    # refusal stops the run with core's sentence (the rollback is still armed). An image without the step (older than
-    # -UsersAgents) stops it too.
     # What -UsersAgents changes, before it is applied (#555): the sentences the check step gave (core's
     # USERS_AGENTS_TEXT.turnOn or turnOff). Only a check that passed gives any, so a refusal shows none.
     function Write-UsersAgentsSays([string]$Value) {
@@ -1194,6 +1189,11 @@ try {
         Write-InstallLog "What -UsersAgents $Value changes:"
         foreach ($say in $says) { Write-InstallLog "  $say" }
     }
+    # Invoke-UsersAgentsStep check|apply on|off: scripts/stack-users-agents.mjs in the gateway image just built, against
+    # the install's volume. check runs with the image's node only (no entrypoint) and writes nothing; apply runs through
+    # the entrypoint, which writes config.json and the Console's key first, then core's applyUsersAgentsChange. A
+    # refusal stops the run with core's sentence (the rollback is still armed). An image without the step (older than
+    # -UsersAgents) stops it too.
     function Invoke-UsersAgentsStep([string]$Mode, [string]$Value) {
         if ($Mode -ceq 'check') {
             $step = Invoke-Compose -Capture -ArgumentList @('run', '--rm', '--no-deps', '-T', '--entrypoint', 'node', 'gateway', 'scripts/stack-users-agents.mjs', 'check', $Value)

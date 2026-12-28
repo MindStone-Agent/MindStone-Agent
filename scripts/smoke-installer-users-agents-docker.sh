@@ -74,8 +74,9 @@ install() {
 dcp() { local project="$1"; shift; docker compose --project-directory "${WORK}/${project}" -p "${project}" -f "${WORK}/${project}/compose.yml" "$@"; }
 # gw_file PROJECT PATH: a file from the gateway's volume (data folder), read in the running gateway container.
 gw_file() { dcp "$1" exec -T gateway cat "/home/node/.mindstone-agent/data/$2" 2>/dev/null; }
-# vol_has PROJECT PATH: whether the project's gateway volume holds PATH under data/, read without starting the stack.
-vol_has() { docker run --rm --network none -v "$1_gateway-runtime:/v:ro" --entrypoint sh node:24-bookworm-slim -c "test -e /v/data/$2 || test -L /v/data/$2" >/dev/null 2>&1; }
+# vol_state PROJECT PATH: present or absent, whether the project's gateway volume holds PATH under data/, read without
+# starting the stack. A probe that can't run prints neither, so a check on "absent" fails closed.
+vol_state() { docker run --rm --network none -v "$1_gateway-runtime:/v:ro" --entrypoint sh node:24-bookworm-slim -c "if test -e /v/data/$2 || test -L /v/data/$2; then echo present; else echo absent; fi" 2>/dev/null || true; }
 json() { node -e 'const c = JSON.parse(require("fs").readFileSync(0, "utf8")); process.exit(eval(process.argv[1]) ? 0 : 1)' "$1"; }
 lines() { node -e 'const a = require("fs").readFileSync(0, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); process.exit(eval(process.argv[1]) ? 0 : 1)' "$1"; }
 
@@ -109,7 +110,7 @@ install "${P3}" "${OLD_CONSOLE}" 23 --users-agents on
 check D3 "refused with core's sentence" '[[ "${rc}" == 1 && "${out}" == *"--users-agents on: ${KEY_MISSING}"* ]]'
 check D3 "the refusal says nothing of a change" '[[ "${out}" != *"What --users-agents"* && "${out}" != *"${FIRST_ON}"* ]]'
 check D3 "nothing started" '[[ -z "$(docker ps -q --filter "label=com.docker.compose.project=${P3}")" ]]'
-check D3 "no config in the new volume" '! vol_has "${P3}" config.json'
+check D3 "no config in the new volume (the probe answers absent)" '[[ "$(vol_state "${P3}" config.json)" == absent ]]'
 check D3 "the stack's files put back" '[[ "${out}" == *"Nothing was stopped or started"* && ! -e "${WORK}/${P3}/compose.yml" ]]'
 
 echo "== D4 a fresh install with --users-agents off =="
@@ -118,7 +119,9 @@ install "${P4}" "${CONSOLE}" 25 --users-agents off
 check D4 "the install finishes" '[[ "${rc}" == 0 ]]'
 check D4 "it says what turning off changes before the change is made" 'said off "${FIRST_OFF}"'
 check D4 "the gateway's config says off" 'gw_file "${P4}" config.json | json "c.multiUser.enabled === false"'
-check D4 "no turn-on audit line" '! { gw_file "${P4}" admin/audit.jsonl | lines "a.some((l) => l.action === \"users_agents_turned_on\")"; }'
+# Read in the running gateway, with a marker after it, so a read that can't run fails the check (it fails closed).
+audit4="$(dcp "${P4}" exec -T gateway sh -c "cat /home/node/.mindstone-agent/data/admin/audit.jsonl 2>/dev/null; echo AUDIT_READ" 2>/dev/null || true)"
+check D4 "no turn-on audit line (the gateway answered the read)" '[[ "${audit4}" == *AUDIT_READ && "${audit4}" != *users_agents_turned_on* ]]'
 
 reached_end=1
 if [[ "${FAILED}" -gt 0 ]]; then echo "Installer users agents Docker smoke test failed: ${FAILED} check(s). Logs: ${WORK}/*.log (SMOKE_KEEP=1 keeps them)."; exit 1; fi
