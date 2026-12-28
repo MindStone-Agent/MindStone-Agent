@@ -13,3 +13,4 @@ export * from "./agent-rename.js";
 export * from "./proposal-repair.js";
 export * from "./gateway-notes.js";
 export * from "./approval-actions.js";
+export * from "./client-certificate.js";

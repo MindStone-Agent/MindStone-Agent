@@ -124,6 +124,16 @@ export function usersAgentsState(config: MindStoneConfig | undefined): UsersAgen
   return { enabled: multiUserEnabled(config), maxAgentsPerUser: maxAgentsPerUser(config) };
 }
 
+/**
+ * How many owners have more agents than `cap` (a count, never names; an owner at the cap is not over, and an owner counts
+ * once however many agents they have). The change's answer (PUT) and the settings read (GET) both use this one rule.
+ */
+export function overCapOwnerCount(dataDir: string, cap: number): number {
+  const counts = new Map<string, number>();
+  for (const agent of readUserAgentIndex(dataDir).agents) counts.set(agent.ownerKey, (counts.get(agent.ownerKey) ?? 0) + 1);
+  return [...counts.values()].filter((count) => count > cap).length;
+}
+
 /** The ids of the Console keys the gateway verifies with (the short hex the doctor prints). */
 export function configuredConsoleKeyIds(config: MindStoneConfig | undefined): string[] {
   return [...new Set(consoleIdentityKeyEntries(config).map(consoleIdentityRawKey).filter((raw): raw is Buffer => raw !== undefined).map(consoleIdentityKeyId))];
@@ -182,12 +192,7 @@ export function planUsersAgentsChange(config: MindStoneConfig | undefined, chang
   if (!before.enabled && after.enabled) actions.push("turned_on");
   if (before.enabled && !after.enabled) actions.push("turned_off");
   if (Object.hasOwn(change, "maxAgentsPerUser") && before.maxAgentsPerUser !== after.maxAgentsPerUser) actions.push("cap_changed");
-  let overCapOwners = 0;
-  if (after.enabled) {
-    const counts = new Map<string, number>();
-    for (const agent of readUserAgentIndex(dataDir).agents) counts.set(agent.ownerKey, (counts.get(agent.ownerKey) ?? 0) + 1);
-    overCapOwners = [...counts.values()].filter((count) => count > after.maxAgentsPerUser).length;
-  }
+  const overCapOwners = after.enabled ? overCapOwnerCount(dataDir, after.maxAgentsPerUser) : 0;
   return { ok: true, next, before, after, actions, migrate: after.enabled, kid, overCapOwners };
 }
 
