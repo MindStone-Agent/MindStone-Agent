@@ -173,6 +173,24 @@ export function teamsLinkCodeIn(text: string): string | undefined {
 }
 
 /**
+ * The `/agent` command in a message (#772): undefined when the message isn't one; `{}` to list; `{ name }` to switch.
+ * The whole message must be the command, so ordinary text that mentions /agent is ordinary text.
+ */
+export function teamsAgentCommandIn(text: string): { name?: string } | undefined {
+  // Read as the person typed it, like a link code: a rich-text message's tags and entities don't hide the command.
+  // Line breaks and the ends of block tags are line breaks first, so several paragraphs are several lines, as typed.
+  const plain = plainTextOf(text.replace(/<br\s*\/?>|<\/(?:p|div|li|pre|blockquote|h[1-6])\s*>/gi, "\n"));
+  // No pattern over the name: a lazy name between two runs of spaces backtracks, cubic in the message's length.
+  // A name of only spaces (or a space and an invisible character, taken out above) is no name: the list. A name over
+  // more than one line is ordinary text, as several paragraphs are.
+  const whole = plain.trim();
+  if (!/^\/agent(?:\s|$)/i.test(whole)) return undefined;
+  const name = whole.slice("/agent".length).trim();
+  if (name.includes("\n")) return undefined;
+  return name ? { name } : {};
+}
+
+/**
  * Every piece of a message that might be a code, however it was typed, canonical, for the discard check. Both the
  * text as it came and its plain form are scanned: stripping a tag must never hide a code (`<CODE>`, or a stray `<`).
  */

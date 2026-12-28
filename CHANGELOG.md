@@ -6,6 +6,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### What's new for you
+- **Switch agents from Teams with `/agent`** (#772). In a 1:1 chat with the bot, a linked person sends `/agent` to list their own agents and `/agent <name>` to switch; the Console's Teams card shows the same choice. It never reaches a model, isn't stored, and never switches anything in a group chat or a channel, or while Teams replies wait for approval. Each switch is audited. See TEAMS_SETUP.md, "Switching agents from Teams".
+
 ### Changed
 - **The README names the Console's Users' agents card (#832).** Two places still said the card would come later; they now say it is in the Console's MindStone settings, for an Admin with advanced settings, from MindStone Console 0.2.16-beta. README only.
 
