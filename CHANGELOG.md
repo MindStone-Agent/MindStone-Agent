@@ -6,6 +6,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Fixed
+- **`npm run smoke:updater` reads folder and file modes the same way on Linux and macOS (#825).** It read them with `stat -f '%Lp'` first, which on GNU coreutils is the file system's status, so the text it compared was not the mode alone and the smoke failed on every Linux host. The status folder (755), the backup (700) and the Console's database dump (600) are now read with `stat -c '%a'` first and `stat -f '%Lp'` as the fallback, as the other smokes do. `npm run smoke:updater-mutation` (new) proves the modes are still checked: its row R1 runs the smoke with a copy of the updater that leaves the status folder at 775, which must fail the smoke with "the status folder should be 755", and its mutant M1, a copy of the smoke with that check dropped, is killed by R1. The smoke takes `SMOKE_ROOT` and `SMOKE_UPDATER` for those copies.
+
 ## [0.3.21-beta] - 2026-12-28
 
 Tested with **MindStone Console 0.2.16-beta**.
@@ -43,9 +46,6 @@ Tested with **MindStone Console 0.2.16-beta**.
   - **Doctor:** `connector.teams.certificate`: ready (with the end date and the SHA-256 thumbprint), a warning for a key file others can read, one a user other than the data folder's owner owns, or a certificate ending within 30 days, and a failure for anything the connector would refuse, a client secret beside the certificate included.
   - **Docs:** TEAMS_SETUP.md gains the certificate route (make or export one, upload it to the app registration with the admin role each step needs, place it on the gateway host, change it). The API reference names the two settings.
   - `npm run smoke:teams-certificate` checks each loader rule, the assertion against an openssl-computed thumbprint and the certificate's own public key, a stub Entra token endpoint that verifies the assertion as Entra does (the PS256 signature with a 32-byte salt, `x5t#S256`, `aud`, `iss`, `sub`, `jti`, `exp`, lifetime) and refuses a tampered one, the admin PATCH refusing a secret beside a host certificate or half a certificate, the connector starting, answering and passing its Test with only a certificate, Test failing in fixed wording after the app's certificate changes, the doctor's lines, and that no key text or assertion reaches logs, status, the audit, Test answers or the doctor. `npm run smoke:teams-certificate-mutation` has 42 mutants, the first a gateway that sends no assertion, each failing the smoke.
-
-### Fixed
-- **`npm run smoke:updater` reads folder and file modes the same way on Linux and macOS (#825).** It read them with `stat -f '%Lp'` first, which on GNU coreutils is the file system's status, so the text it compared was not the mode alone and the smoke failed on every Linux host. The status folder (755), the backup (700) and the Console's database dump (600) are now read with `stat -c '%a'` first and `stat -f '%Lp'` as the fallback, as the other smokes do. `npm run smoke:updater-mutation` (new) proves the modes are still checked: its row R1 runs the smoke with a copy of the updater that leaves the status folder at 775, which must fail the smoke with "the status folder should be 755", and its mutant M1, a copy of the smoke with that check dropped, is killed by R1. The smoke takes `SMOKE_ROOT` and `SMOKE_UPDATER` for those copies.
 
 ## [0.3.20-beta] - 2026-12-28
 

@@ -11,6 +11,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
+# The copies are chosen here, never from the caller's shell, so the unmutated run tests this checkout's smoke and updater.
+unset SMOKE_ROOT SMOKE_UPDATER
 source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 SMOKE="scripts/smoke-updater.sh"
 UPDATER="deploy/updater/mindstone-updater.sh"
