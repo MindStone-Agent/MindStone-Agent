@@ -12,9 +12,14 @@
 //
 // Test controls:
 //   POST /_test/send   {target, activity, jwt?: {aud, iss, exp, nbf, serviceUrl, kid, alg, rogue, none, omit}}
-//                      -> signs + POSTs the activity, answers {status}
+//                      -> signs + POSTs the activity, answers {status, body} (#786: body is the gateway's answer,
+//                         parsed JSON, or null when it sent none; an invoke's card answer is here)
 //   POST /_test/fail   {count}  -> fail the next N reply POSTs with HTTP 503
-//   GET  /_test/sent           -> reply activities accepted (with their path + auth check); message activities only
+//   GET  /_test/sent           -> reply activities accepted (with their path + auth check); message activities only;
+//                                 each with the id it was answered with (#786)
+//   PUT  /teams/v3/conversations/:id/activities/:activityId -> an activity edit (#786: a card's outcome), bearer
+//                                 checked like a reply; answers {id}
+//   GET  /_test/edits          -> the edits accepted: {conversationId, activityId, at, body} (#786)
 //   GET  /_test/typing         -> typing activities received (#784), each with its time, accepted or not
 //   POST /_test/fail-typing {count} -> fail the next N typing POSTs with HTTP 503 (#784)
 //   POST /_test/hold-typing {ms}    -> answer every typing POST after ms (0: at once); each is recorded when answered
@@ -73,6 +78,7 @@ let failTokenPlan = [];
 let holdNextTokens = 0;
 let heldTokenRequests = [];
 const sent = [];
+const edits = [];
 const typing = [];
 let files = {};
 const fileRequests = [];
@@ -269,8 +275,18 @@ const server = createServer(async (req, res) => {
         failNextReplies -= 1;
         return json(res, 503, { error: "stub: induced failure" });
       }
-      sent.push({ conversationId: decodeURIComponent(reply[1]), at: Date.now(), body });
-      return json(res, 201, { id: `reply-${sent.length}` });
+      const id = `reply-${sent.length + 1}`;
+      sent.push({ conversationId: decodeURIComponent(reply[1]), at: Date.now(), body, id });
+      return json(res, 201, { id });
+    }
+    // #786: an activity edit (a card's outcome shown to everyone in its chat).
+    const edit = /^\/teams\/v3\/conversations\/([^/]+)\/activities\/([^/]+)$/.exec(url.pathname);
+    if (req.method === "PUT" && edit) {
+      const auth = req.headers.authorization ?? "";
+      if (!issuedToken || auth !== `Bearer ${issuedToken}`) return json(res, 401, { error: "stub: bad bearer" });
+      const body = JSON.parse((await readRaw(req)) || "{}");
+      edits.push({ conversationId: decodeURIComponent(edit[1]), activityId: decodeURIComponent(edit[2]), at: Date.now(), body });
+      return json(res, 200, { id: decodeURIComponent(edit[2]) });
     }
 
     if (req.method === "POST" && url.pathname === "/_test/send") {
@@ -278,7 +294,14 @@ const server = createServer(async (req, res) => {
       const headers = { "Content-Type": "application/json" };
       if (!jwt.omit) headers.Authorization = `Bearer ${signJwt(activity, jwt)}`;
       const response = await fetch(target, { method: "POST", headers, body: JSON.stringify(activity) });
-      return json(res, 200, { status: response.status });
+      const raw = await response.text();
+      let answer = null;
+      try {
+        answer = raw ? JSON.parse(raw) : null;
+      } catch {
+        answer = raw;
+      }
+      return json(res, 200, { status: response.status, body: answer });
     }
     if (req.method === "POST" && url.pathname === "/_test/fail-tokens") {
       const body = JSON.parse((await readRaw(req)) || "{}");
@@ -311,6 +334,7 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { ok: true });
     }
     if (req.method === "GET" && url.pathname === "/_test/sent") return json(res, 200, { sent });
+    if (req.method === "GET" && url.pathname === "/_test/edits") return json(res, 200, { edits });
     if (req.method === "POST" && url.pathname === "/_test/cert") {
       const { pem } = JSON.parse((await readRaw(req)) || "{}");
       registeredCert = new X509Certificate(pem);

@@ -114,6 +114,18 @@ every role: the signed model and conversation decide the agent and the session.
 captured signature can't be moved to another route, query or body. The gateway reads the body (at most 12 MiB; a larger
 one is refused with 413) before it verifies, and the route reads the same bytes after, under its own limit.
 
+**A purpose tag in the body (#786).** A request the Console sends as itself, not for a person, names what it is for in a
+signed body field, `purpose`, and the route checks it: the Teams Admin list (`POST /admin/teams/admins`) carries
+`purpose: "mindstone.teams.admins.v1"` and the reserved user id `mindstone-console`, which no person's id can equal.
+Because `request` binds the route and the body's hash, no other signed request can pass as one, and the header's
+format is unchanged.
+
+**The list's order (#786).** The gateway keeps a list only with a sequence above the one it holds. The Console takes the
+sequence from a MongoDB counter before it reads the list, and reads the list from the primary with majority read
+concern, never a secondary. So a list read after a change always carries a higher sequence than any list read before
+it, and any Console server may send one right after a change (the send every 60 seconds is the cluster leader's). This
+assumes the Console's writes use majority write concern, MongoDB's default since 5.0.
+
 ## 5. Replay
 
 - **`chat`:** no nonce, by design (one signature per run). Inside the window, a replay with the same headers and model
