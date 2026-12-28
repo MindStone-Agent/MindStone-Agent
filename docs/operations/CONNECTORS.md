@@ -259,7 +259,10 @@ configured one and the serviceUrl on `allowedServiceUrls`; refusals are counted 
 `rejectedCount`. Replies go through the delivery queue to the serviceUrl remembered for the
 conversation. Reply-only: no proactive first contact. While a turn the bot answers runs, the connector sends a
 typing indicator (not in a channel) and, past `stillWorkingAfterSeconds`, one "still working" line (#784), each sent
-directly, never through the queue (see TEAMS_SETUP.md, "Using it in Teams").
+directly, never through the queue (see TEAMS_SETUP.md, "Using it in Teams"). A text file sent in a 1:1 chat
+(#785) is downloaded from its SharePoint address (connectors/teams-files.ts: the address checked, redirects
+followed with every hop's host checked, 1 MiB, text types, strict UTF-8) and put in front of the message as the
+Console does; a file that can't be read refuses the turn with a fixed line.
 
 ```jsonc
 // config.channels.teams
