@@ -377,8 +377,11 @@ People can't chat with an Azure bot until it is part of a Teams app.
      version"), so don't add it earlier. An app set up before January 15 adds it and is published again
      after that date, and by March 1, 2027 (Microsoft: "Publish the updated manifest worldwide by March 1, 2027").
    - **From March 1, 2027,** a file download needs a token from a certificate, a federated identity
-     credential or a managed identity: "a token acquired with a client secret gets HTTP 401". For any
-     install that will take files, use the certificate (#480) rather than the client secret.
+     credential or a managed identity: "a token acquired with a client secret gets HTTP 401". The gateway
+     doesn't send a file token yet, even with a certificate set up (#837): today it downloads only
+     pre-authorized addresses, which Microsoft accepts without a token until that date. For any install that
+     will take files, set up the certificate (#480) rather than the client secret now, so #837 needs no
+     credential change.
    - Microsoft doesn't support files sent to a bot in GCC High, DoD or Teams operated by 21Vianet; there,
      the bot answers a file with the line that it couldn't be downloaded.
    In GCC the Developer Portal runs only as an app inside Teams, not as a website; it isn't available
@@ -684,8 +687,9 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
   Files in group chats and channels aren't read: Microsoft doesn't deliver them to a bot there. A message with
   only an image gets no reply: images are not read yet.
 - **How a file is downloaded:** only from the address in the attachment, which must be https on a SharePoint
-  host (`*.sharepoint.com`). Until a certificate is set up (#480), only a pre-authorized address (with a
-  `tempauth` parameter) is fetched; Microsoft accepts those without a token until March 1, 2027. Redirects to
+  host (`*.sharepoint.com`). The gateway sends no file token yet, even with a certificate set up (#837), so
+  only a pre-authorized address (with a `tempauth` parameter) is fetched; Microsoft accepts those without a
+  token until March 1, 2027. Redirects to
   the host holding the file are followed: at most 5, each https, each host checked so it isn't this machine,
   a private network or a cloud metadata address, and a token never goes to a host other than the address's
   own. The address and its query are never written to a log, the audit log or the conversation.
