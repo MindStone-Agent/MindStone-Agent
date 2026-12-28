@@ -80,8 +80,8 @@ for body in '{"mode":"on"}' '{}' '{"mode":"server","extra":1}' '{"mode":["server
 done
 echo "ok: only { mode: off | sandbox | server } is accepted"
 
-# 4b. Every admin write names the deciding user (#588). With advanced settings on and a valid body, the same change
-# without x-mindstone-user-id is refused with the body every other admin write gets, audited, and nothing is written.
+# 4b. The admin API's write rule names the deciding user (#588). With advanced settings on and a valid body, the same change
+# without x-mindstone-user-id is refused with the write rule's own body, audited, and nothing is written.
 # A read needs no user id.
 NOUSER=(-H "Authorization: Bearer ${SHELL_SMOKE_TOKEN}" -H "x-mindstone-admin-token: ${SHELL_SMOKE_ADMIN_TOKEN}" -H 'x-mindstone-user-role: admin' -H 'content-type: application/json')
 curl -s -o "${TEMP_RUNTIME}/rule.json" -X PATCH "${NOUSER[@]}" --data '{"autoRecall":false}' "${BASE}/admin/config/memory"
@@ -91,7 +91,7 @@ lines_before="$(wc -l < "${AUDIT}")"
 code="$(curl -s -o "${TEMP_RUNTIME}/put.json" -w '%{http_code}' -X PUT "${NOUSER[@]}" --data '{"mode":"server"}' "${BASE}/admin/tools/shell")"
 [[ "${code}" == "400" ]] || fail "[N1] a change without a user id: expected 400, got ${code}: $(cat "${TEMP_RUNTIME}/put.json")"
 [[ "$(cfg)" == "${before}" && "$(shasum "${CONFIG}")" == "${before_sum}" ]] || fail "[N1] a change without a user id must not touch the config file: $(cfg)"
-cmp -s "${TEMP_RUNTIME}/put.json" "${TEMP_RUNTIME}/rule.json" || fail "[N3] the refusal's body should be the one every admin write gets: $(cat "${TEMP_RUNTIME}/put.json") vs $(cat "${TEMP_RUNTIME}/rule.json")"
+cmp -s "${TEMP_RUNTIME}/put.json" "${TEMP_RUNTIME}/rule.json" || fail "[N3] the refusal's body should be the write rule's own body:$(cat "${TEMP_RUNTIME}/put.json") vs $(cat "${TEMP_RUNTIME}/rule.json")"
 grep -q '"error": *"admin writes need x-mindstone-user-id"' "${TEMP_RUNTIME}/rule.json" || fail "[N3] the rule's body is the documented one: $(cat "${TEMP_RUNTIME}/rule.json")"
 [[ "$(wc -l < "${AUDIT}")" -eq "$((lines_before + 1))" ]] || fail "[N2] the refusal should add one audit line: $(tail -n 2 "${AUDIT}")"
 tail -n 1 "${AUDIT}" | node -e '
@@ -107,7 +107,7 @@ code="$(curl -s -o "${TEMP_RUNTIME}/put.json" -w '%{http_code}' -X PUT "${NOUSER
 curl -sf -X POST "${H[@]}" --data '{"enabled":true,"confirm":"enable advanced settings"}' "${BASE}/admin/permissions/advanced" >/dev/null
 code="$(curl -s -o "${TEMP_RUNTIME}/put.json" -w '%{http_code}' -X PUT "${NOUSER[@]}" --data '{not json' "${BASE}/admin/tools/shell")"
 { [[ "${code}" == "400" ]] && cmp -s "${TEMP_RUNTIME}/put.json" "${TEMP_RUNTIME}/rule.json"; } || fail "[N6] a change without a user id is refused before its body is read: ${code} $(cat "${TEMP_RUNTIME}/put.json")"
-echo "ok: a change without a user id is refused like every admin write, audited, nothing written; a read needs none"
+echo "ok: a change without a user id is refused under the write rule, audited, nothing written; a read needs none"
 
 # 5. On the server: all four built-ins, sandbox off, the terminal's setting untouched, audited with the user.
 code="$(put '{"mode":"server"}')"
