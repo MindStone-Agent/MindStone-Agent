@@ -79,6 +79,13 @@ import {
   runMindStoneChatTurn,
   TERMINAL_APPROVALS_NOTE,
   runMindStoneConfigWizard,
+  applyUsersAgentsChange,
+  planUsersAgentsChange,
+  appendUsersAgentsAudit,
+  usersAgentsState,
+  USERS_AGENTS_CAP_LIMIT,
+  USERS_AGENTS_TEXT,
+  type UsersAgentsChange,
   runMindStoneOnboardingWizard,
   runtimePathsFromEnv,
   pathsForAgent,
@@ -109,6 +116,8 @@ import {
   ANTHROPIC_SIGN_IN_WARNING,
   anthropicSignInStored,
   anthropicSignInTokenStoredAsKey,
+  restoreIsolatedModelsFile,
+  writeFileAtomicSync,
 } from "@mindstone-agent/core";
 import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents, probeLearningDecisionModel } from "@mindstone-agent/gateway";
 import { runTuiCommand } from "./tui.js";
@@ -129,6 +138,8 @@ function usage(): string {
     "  mindstone tui          Start styled MindStone-Agent TUI over the canonical MindStone session",
     "  mindstone config [--section NAME|--sections a,b] [--dry-run]",
     "                         Configure MindStone-Agent runtime settings or one section",
+    "  mindstone config --section multiUser [--users-agents on|off] [--max-agents-per-user N] [--yes] [--json]",
+    "                         Turn Users' agents on or off, and set how many agents each person may create",
     "  mindstone onboard      First-run onboarding with risk notice, config, and identity/user scaffold",
     "  mindstone reset        Reset the isolated local runtime after typed destructive confirmation",
     "  mindstone auth login openai-codex [--dry-run]",
@@ -587,11 +598,25 @@ function preserveRuntimeFiles(runtimeDir: string, relativePaths: string[]): Pres
   return preserved;
 }
 
+/**
+ * Puts back the Pi files a reset kept, byte for byte. The runtime directory gets its usual mode, as init-runtime.sh
+ * makes it. The Pi agent directory holds keys and sign-ins, so it is made at 0700 before any file goes back, whichever
+ * files were kept. models.json goes back under its cross-process lock at 0600, as every models.json writer writes it
+ * (#500). auth.json goes back at 0600, as Pi writes it, through a new file made at 0600 and renamed into place, so it
+ * is never readable by others, even for a moment.
+ */
 function restoreRuntimeFiles(runtimeDir: string, files: PreservedRuntimeFile[]): void {
+  if (files.length === 0) return;
+  mkdirSync(runtimeDir, { recursive: true });
   for (const file of files) {
     const path = join(runtimeDir, file.relativePath);
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, file.body);
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    if (file.relativePath === "pi-agent/models.json") {
+      const restored = restoreIsolatedModelsFile(dirname(path), file.body);
+      if (restored.error) throw new Error(`Could not put back ${path}: ${restored.error}`);
+      continue;
+    }
+    writeFileAtomicSync(path, file.body, 0o600);
   }
 }
 
@@ -1572,7 +1597,7 @@ async function runKbCommand(rawArgv: string[]): Promise<void> {
   throw new Error(`Unknown kb subcommand: ${sub} (expected list | ingest <id> | search <id> <query> | status [id])`);
 }
 
-const CONFIG_SECTION_VALUES: MindStoneConfigWizardSection[] = ["all", "workspace", "gateway", "routing", "context", "memory", "identity", "channels"];
+const CONFIG_SECTION_VALUES: MindStoneConfigWizardSection[] = ["all", "workspace", "gateway", "routing", "context", "memory", "identity", "channels", "multiUser"];
 
 function parseConfigWizardSection(value: string): MindStoneConfigWizardSection {
   if ((CONFIG_SECTION_VALUES as string[]).includes(value)) return value as MindStoneConfigWizardSection;
@@ -1589,6 +1614,100 @@ function parseConfigWizardSections(argv: string[]): MindStoneConfigWizardSection
     .filter(Boolean)
     .map(parseConfigWizardSection);
   return sections.length ? sections : undefined;
+}
+
+/**
+ * `mindstone config --section multiUser` (#555): Users' agents on or off, and the cap, through core's
+ * applyUsersAgentsChange (the same checks, migration and audit as the Console's switch, with source "cli"). With
+ * --users-agents or --max-agents-per-user it runs without prompts and needs --yes; with neither it asks. --dry-run
+ * plans only: it says what would change, or why it is refused, and writes nothing (no migration either). The CLI can't
+ * see the Console's private key: turning on needs a usable Console key configured on the gateway, and nothing here (nor
+ * the doctor) can show that it is the Console's. That is proven only when a request the Console signs verifies.
+ * Turning off and the cap need no key, so an install whose Console can't sign can always be turned off here.
+ */
+async function runUsersAgentsConfig(argv: string[]): Promise<void> {
+  const json = hasOption(argv, "--json");
+  const sections = parseConfigWizardSections(argv) ?? [];
+  const print = (lines: string[]) => { for (const line of lines) console.log(line); };
+  const fail = (code: string, text: string): void => {
+    if (json) console.log(JSON.stringify({ ok: false, code, error: text }));
+    else console.error(text);
+    process.exitCode = 1;
+  };
+  if (sections.some((section) => section !== "multiUser")) return fail("invalid_section", "multiUser is set on its own: run mindstone config --section multiUser with no other section.");
+  const paths = runtimePathsFromEnv();
+  const configPath = resolve(optionValue(argv, "--config") ?? resolveConfigPath(process.env, paths));
+  const loaded = loadMindStoneConfig(configPath);
+  if (loaded.error) return fail("config_unreadable", `Cannot load MindStone config at ${configPath}: ${loaded.error}`);
+  // Never a new config file: a missing path (a typo in --config or MINDSTONE_AGENT_CONFIG) is refused.
+  if (!loaded.exists) return fail("config_missing", `There is no MindStone config at ${configPath}. Nothing was written. Check the path, or run mindstone onboard first.`);
+  const current = usersAgentsState(loaded.config);
+  const dryRun = hasOption(argv, "--dry-run");
+  const switchFlag = optionValue(argv, "--users-agents");
+  const capFlag = optionValue(argv, "--max-agents-per-user");
+  const change: UsersAgentsChange = {};
+  if (switchFlag !== undefined || capFlag !== undefined) {
+    if (switchFlag !== undefined) {
+      if (switchFlag !== "on" && switchFlag !== "off") return fail("invalid_body", "--users-agents takes on or off.");
+      change.enabled = switchFlag === "on";
+    }
+    // The number as typed: the config validator decides (a whole number from 1 to 1000), so "2.5" and "x" are refused.
+    if (capFlag !== undefined) change.maxAgentsPerUser = /^-?\d+(\.\d+)?$/.test(capFlag.trim()) ? Number(capFlag.trim()) : capFlag;
+    if (!hasOption(argv, "--yes") && !dryRun) {
+      if (!json) print([...(change.enabled === true ? USERS_AGENTS_TEXT.turnOn : change.enabled === false ? USERS_AGENTS_TEXT.turnOff : [])]);
+      return fail("confirm_needed", "Nothing was changed: add --yes to apply.");
+    }
+  } else {
+    const prompter = makeTerminalPrompter();
+    try {
+      await prompter.note(`Users' agents are ${current.enabled ? "on" : "off"}; each person may create up to ${current.maxAgentsPerUser} agents.`, "Users' agents");
+      const choice = await prompter.select({ message: "Users' agents", options: [{ value: "on", label: "On" }, { value: "off", label: "Off" }], initialValue: current.enabled ? "on" : "off" });
+      const cap = await prompter.text({ message: `Agents each person may create (1 to ${USERS_AGENTS_CAP_LIMIT})`, initialValue: String(current.maxAgentsPerUser) });
+      change.enabled = choice === "on";
+      if (cap.trim() !== String(current.maxAgentsPerUser)) change.maxAgentsPerUser = /^-?\d+(\.\d+)?$/.test(cap.trim()) ? Number(cap.trim()) : cap;
+      if (change.enabled !== current.enabled) await prompter.note((change.enabled ? USERS_AGENTS_TEXT.turnOn : USERS_AGENTS_TEXT.turnOff).join("\n"), "What changes");
+      if (!(await prompter.confirm({ message: "Apply this?", initialValue: true }))) {
+        await prompter.outro?.("Nothing was changed.");
+        return;
+      }
+    } finally {
+      prompter.close();
+    }
+  }
+  if (dryRun) {
+    // Plans only: nothing is written and no migration runs.
+    const plan = planUsersAgentsChange(loaded.config, change, { source: "cli", env: process.env }, paths.dataDir);
+    if (!plan.ok) return fail(plan.code, plan.text);
+    if (json) {
+      console.log(JSON.stringify({ ok: true, dryRun: true, ...plan.after, actions: plan.actions, migrate: plan.migrate, overCapOwners: plan.overCapOwners }));
+      return;
+    }
+    print([
+      ...(plan.actions.includes("turned_on") ? USERS_AGENTS_TEXT.turnOn : plan.actions.includes("turned_off") ? USERS_AGENTS_TEXT.turnOff : []),
+      `Dry run: Users' agents would be ${plan.after.enabled ? "on" : "off"}, with up to ${plan.after.maxAgentsPerUser} agents each. Nothing was written.`,
+    ]);
+    return;
+  }
+  const result = await applyUsersAgentsChange({
+    configPath,
+    dataDir: paths.dataDir,
+    change,
+    facts: { source: "cli", env: process.env },
+    userId: null,
+    audit: (event) => { appendUsersAgentsAudit(paths.dataDir, event); },
+  });
+  if (!result.ok) return fail(result.code, result.text);
+  const restart = "Restart the gateway to finish: mindstone gateway restart (native install), or docker compose restart gateway (Docker stack).";
+  if (json) {
+    console.log(JSON.stringify({ ok: true, ...result.after, actions: result.actions, migration: result.migration, restartRequired: result.restartRequired, overCapOwners: result.overCapOwners }));
+    return;
+  }
+  print([
+    `Users' agents are ${result.after.enabled ? "on" : "off"}; each person may create up to ${result.after.maxAgentsPerUser} agents.`,
+    ...(result.overCapOwners > 0 ? [`${result.overCapOwners} people have more agents than the new limit. They keep them all and can't create more until they have fewer.`] : []),
+    ...(result.actions.includes("turned_on") ? ["A Console key is configured on the gateway. Whether it is your Console's key shows only when a request the Console signs verifies (switching from the Console does that); mindstone doctor shows only that a key is configured."] : []),
+    ...(result.restartRequired ? [restart] : []),
+  ]);
 }
 
 async function runIdentityCommand(argv: string[]): Promise<void> {
@@ -2024,7 +2143,9 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
     // The guards live in core, shared with the admin API (#84).
     const check = checkApprovable(store, action.id);
     const { repair } = check;
-    if (!hasOption(argv, "--yes")) {
+    // A name change (#543) is approved only on the Approvals page, under the gateway's lock: the approve below refuses it
+    // (no_rename_writer), so it isn't asked about first.
+    if (!hasOption(argv, "--yes") && action.kind !== "agent_rename") {
       if (!input.isTTY || !output.isTTY) throw new Error("Refusing non-interactive approve without --yes");
       const prompter = makeTerminalPrompter();
       try {
@@ -2098,6 +2219,9 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
         ? `${gold("Approved")} — private knowledge base ${result.kbId} written and ingested for persona ${result.personaId} (${ingested.entryCount} entries; ${kbVectorsLine(ingested.vectors)}).\n`
         : `${gold("Approved")} — private knowledge base ${result.kbId} written for persona ${result.personaId}, but the ingest failed: ${ingested.error}. Run: mindstone kb ingest --persona ${result.personaId} ${result.kbId}\n`);
       if (result.note) output.write(`Warning: ${result.note}.\n`);
+    } else if (result.kind === "agent_rename") {
+      // Not reached from here (the CLI passes no rename writer); said in full should that change.
+      output.write(`${gold("Approved")}: agent ${result.agentId} is now named ${printable(result.name)}.\n`);
     } else if (result.kind === "sandbox_egress") {
       output.write(result.added
         ? `${gold("Approved")} — the sandbox may now reach ${result.domain} (added to sandbox.egress.allow). A running Gateway with the egress proxy (the Docker stack) hands it on within seconds.\n`
@@ -2160,7 +2284,7 @@ async function runCalendarCommand(argv: string[]): Promise<void> {
     throw new Error("channels.calendar is not configured/enabled. Configure it (three REFS: tokenEnv/clientIdEnv/clientSecretEnv) first.");
   }
   const ref = connectorCredentialRefFromChannelConfig(channelConfig);
-  const resolved = ref ? resolveConnectorCredential(ref) : undefined;
+  const resolved = ref ? resolveConnectorCredential(ref, { connectorId: "calendar" }) : undefined;
   if (!resolved?.present) {
     throw new Error(`calendar refresh token unresolved: ${resolved && !resolved.present ? resolved.error : "no tokenEnv/tokenFile ref configured"}`);
   }
@@ -2290,6 +2414,12 @@ async function main(): Promise<void> {
     });
     printDoctor(report);
     if (!report.ok) process.exitCode = 1;
+    return;
+  }
+
+  // Users' agents (#555): their own section, before the wizard, with no model discovery.
+  if (command === "config" && parseConfigWizardSections(process.argv)?.includes("multiUser")) {
+    await runUsersAgentsConfig(process.argv);
     return;
   }
 

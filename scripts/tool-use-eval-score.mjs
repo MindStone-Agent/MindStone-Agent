@@ -26,6 +26,23 @@ export const EVAL_KNOWN_TOOLS = Object.freeze([
   "skill_load",
 ]);
 
+/**
+ * The approval kinds a case's `proposals` may name (#543): what core's ProposedActionKind holds. A proposal is a block in
+ * the reply, not a tool call, so a case that checks one names the card kind the turn must record (`expected`) and any
+ * kinds it must not (`notExpected`), read from the `approval_proposed` events of the case's own session.
+ */
+export const EVAL_PROPOSAL_KINDS = Object.freeze([
+  "connector_send",
+  "memory_write",
+  "connector_mutation",
+  "persona_create",
+  "skill_install",
+  "workflow_create",
+  "persona_kb_create",
+  "sandbox_egress",
+  "agent_rename",
+]);
+
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 const CASE_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
@@ -103,7 +120,7 @@ export function validateEvalSet(set) {
   set.cases.forEach((c, index) => {
     const at = `case ${typeof c?.id === "string" ? c.id : `#${index + 1}`}`;
     if (!c || typeof c !== "object") return errors.push(`${at}: not an object`);
-    const known = new Set(["id", "request", "priorTurns", "tools", "expected", "alternatives", "allowExtra", "cannedResults", "finalTodo", "skillId", "maxRounds", "note"]);
+    const known = new Set(["id", "request", "priorTurns", "tools", "expected", "alternatives", "allowExtra", "cannedResults", "finalTodo", "skillId", "maxRounds", "proposals", "note"]);
     for (const key of Object.keys(c)) if (!known.has(key)) errors.push(`${at}: unknown field ${key}`);
     if (typeof c.id !== "string" || !CASE_ID.test(c.id)) errors.push(`${at}: id must be lower-case letters, digits and dashes`);
     else if (ids.has(c.id)) errors.push(`${at}: duplicate id`);
@@ -115,8 +132,20 @@ export function validateEvalSet(set) {
       const shaped = Array.isArray(turns) && turns.length > 0 && turns.length % 2 === 0 && turns.every((t, n) => t && t.role === (n % 2 === 0 ? "user" : "assistant") && typeof t.content === "string" && t.content.trim() && Object.keys(t).length === 2);
       if (!shaped) errors.push(`${at}: priorTurns must be user/assistant pairs, {role, content}, starting with user`);
     }
-    if (!isToolList(c.tools) || c.tools.length === 0) {
-      errors.push(`${at}: tools must be a non-empty list of tool names (a turn with no tools tests nothing about when to use one)`);
+    // proposals (#543): the card kind the turn must record, and kinds it must not; a known kind each.
+    if (c.proposals !== undefined) {
+      const p = c.proposals;
+      const kindOk = (kind) => typeof kind === "string" && EVAL_PROPOSAL_KINDS.includes(kind);
+      if (!p || typeof p !== "object" || Array.isArray(p) || Object.keys(p).some((key) => key !== "expected" && key !== "notExpected")) errors.push(`${at}: proposals must be {expected, notExpected}`);
+      else {
+        if (!kindOk(p.expected)) errors.push(`${at}: proposals.expected must be one approval kind (${EVAL_PROPOSAL_KINDS.join(", ")})`);
+        if (p.notExpected !== undefined && (!Array.isArray(p.notExpected) || !p.notExpected.every(kindOk))) errors.push(`${at}: proposals.notExpected must be a list of approval kinds (${EVAL_PROPOSAL_KINDS.join(", ")})`);
+        else if (p.notExpected?.includes(p.expected)) errors.push(`${at}: proposals.notExpected names the expected kind`);
+      }
+    }
+    // A case with no tools tests nothing about when to use one, unless it checks what the reply proposes (#543).
+    if (!isToolList(c.tools) || (c.tools.length === 0 && c.proposals === undefined)) {
+      errors.push(`${at}: tools must be a non-empty list of tool names (a turn with no tools tests nothing about when to use one), or an empty list in a case with proposals`);
       return;
     }
     if (new Set(c.tools).size !== c.tools.length) errors.push(`${at}: tools lists a name twice`);
@@ -176,8 +205,9 @@ export function validateEvalSet(set) {
  * `target` is the expected set the precision and recall count against: the one that matched, or else
  * the closest (fewest differences; the primary expected set on a tie).
  */
-export function scoreCase(testCase, calledNames, calls = []) {
+export function scoreCase(testCase, calledNames, calls = [], proposedKinds = []) {
   const called = toolSet(calledNames);
+  const proposals = testCase.proposals ? proposalsVerdict(testCase.proposals, proposedKinds) : undefined;
   const finalTodo = testCase.finalTodo === "all_done" ? finalTodoVerdict(calls) : undefined;
   const skill = typeof testCase.skillId === "string" ? skillIdVerdict(calls, testCase.skillId) : undefined;
   const allowed = toolSet(testCase.allowExtra?.tools ?? []);
@@ -191,8 +221,9 @@ export function scoreCase(testCase, calledNames, calls = []) {
     for (const candidate of targets.slice(1)) if (distance(candidate) < distance(target)) target = candidate;
   }
   return {
-    pass: matched !== undefined && (finalTodo === undefined || finalTodo.ok) && (skill === undefined || skill.ok),
+    pass: matched !== undefined && (finalTodo === undefined || finalTodo.ok) && (skill === undefined || skill.ok) && (proposals === undefined || proposals.ok),
     ...(finalTodo ? { finalTodo } : {}),
+    ...(proposals ? { proposals } : {}),
     ...(skill ? { skillId: skill } : {}),
     called,
     target,
@@ -219,6 +250,18 @@ export function finalTodoVerdict(calls) {
   const open = items.filter((item) => item?.status !== "done");
   if (open.length) return { ok: false, reason: `the plan the turn leaves has ${open.length} item(s) not done (${[...new Set(open.map((item) => String(item?.status)))].join(", ")})` };
   return { ok: true };
+}
+
+/**
+ * proposals (#543): the kinds of the cards the case's own turn recorded (its session's `approval_proposed` events) hold
+ * the expected kind and none of the kinds the case forbids.
+ */
+export function proposalsVerdict(proposals, recordedKinds) {
+  const recorded = [...new Set(recordedKinds)].sort();
+  const forbidden = (proposals.notExpected ?? []).filter((kind) => recorded.includes(kind));
+  if (forbidden.length) return { ok: false, recorded, reason: `proposed ${forbidden.join(", ")}, which the case forbids` };
+  if (!recorded.includes(proposals.expected)) return { ok: false, recorded, reason: `no ${proposals.expected} recorded` };
+  return { ok: true, recorded };
 }
 
 /** skillId: some skill_load call in the turn names exactly this skill (its `id` argument). */

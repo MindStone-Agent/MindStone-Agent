@@ -10,6 +10,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-weighting-mutation.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 echo "== Experiential weighting mutation check =="
 
 rsync -a --exclude node_modules --exclude vendor --exclude .git ./ "${WORK}/tree/"
@@ -32,9 +33,9 @@ run_smoke() {
   grep -q "^Experiential weighting smoke test passed.$" "${WORK}/smoke.log"
 }
 
-build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
-if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated copy: smoke passes"
+anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes"
 
 # name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|"; {AND} separates several edits of
 # the same file, each found exactly once) | replacement (the same number of {AND} parts)
@@ -52,9 +53,9 @@ auto-recall ignores the live fields (overlay removed)|packages/mindstone-core/sr
 the body is rewritten with the front matter|packages/mindstone-core/src/memory/experiential-weights.ts|  return `${bom}${text.slice(0, openLen)}${joined}${rest}`;|  return `${bom}${text.slice(0, openLen)}${joined}${rest.replace(/\s+$/, "")}`;
 recency ignores last_applied|packages/mindstone-core/src/memory/scri-ranking.ts|(lastApplied && lastApplied !== "null" ? lastApplied : undefined) ?? stringValue(hit.timestamp)|stringValue(hit.timestamp) ?? (lastApplied && lastApplied !== "null" ? lastApplied : undefined)
 a memory read is not counted|packages/mindstone-gateway/src/memory-tools.ts|      if (details?.found === true && typeof details.id === "string") {|      if (details?.found === false && typeof details.id === "string") {
-the learned listing shows every admin's memories|packages/mindstone-gateway/src/index.ts|        else if (viewerKey !== undefined && owner === viewerKey) ownerOf.set(id, "you");\n        else return false;|        else ownerOf.set(id, "you");
-GET /admin/memory/weights without the owner rule|packages/mindstone-gateway/src/index.ts|    if (!memory {PIPE}{PIPE} !adminMayManageMemory(memory, consoleUserOwnerKey(userId))) {\n      sendJson(res, 404, { ok: false, error: NO_WEIGHABLE_MEMORY });|    if (!memory) {\n      sendJson(res, 404, { ok: false, error: NO_WEIGHABLE_MEMORY });
-POST /admin/memory/settings without the owner rule|packages/mindstone-gateway/src/index.ts|      if (!memory {PIPE}{PIPE} !adminMayManageMemory(memory, consoleUserOwnerKey(userId))) {\n        refuse(404|      if (!memory) {\n        refuse(404
+the learned listing shows every admin's memories|packages/mindstone-gateway/src/agent-data-routes.ts|      else if (viewerKey !== undefined && owner === viewerKey) ownerOf.set(id, "you");\n      else return false;|      else ownerOf.set(id, "you");
+GET /admin/memory/weights without the owner rule|packages/mindstone-gateway/src/agent-data-routes.ts|  if (!memory {PIPE}{PIPE} !mayManage(store, memory, input.viewerKey)) {\n    return { status: 404, body: { ok: false, error: NO_WEIGHABLE_MEMORY } };|  if (!memory) {\n    return { status: 404, body: { ok: false, error: NO_WEIGHABLE_MEMORY } };
+POST /admin/memory/settings without the owner rule|packages/mindstone-gateway/src/agent-data-routes.ts|    if (!memory {PIPE}{PIPE} !mayManage(store, memory, input.viewerKey)) {\n      return refused(404|    if (!memory) {\n      return refused(404
 memory_feedback refusal names another person's memory differently|packages/mindstone-gateway/src/experiential-weighting.ts|      if (!memory {PIPE}{PIPE} !mayWeighMemory(memory, ownerKey)) return refuse("unknown_memory");|      if (!memory) return refuse("unknown_memory");\n      if (!mayWeighMemory(memory, ownerKey)) return refuse("bad_id");
 the use check on is free (isBool)|packages/mindstone-gateway/src/admin-api.ts|{ pattern: "memory.experientialWeighting.enabled", value: optInOffOrUnchanged },|{ pattern: "memory.experientialWeighting.enabled", value: isBool },
 the read-use rule ignores readCounts false|packages/mindstone-gateway/src/experiential-weighting.ts|  return config?.memory?.experientialWeighting?.readCounts !== false;|  return true;
@@ -67,8 +68,8 @@ only four block forms refused|packages/mindstone-core/src/memory/experiential-we
 a delegated child counts in its own conversation|packages/mindstone-core/src/memory/experiential-weights.ts|  return at >= 0 ? sessionKey.slice(0, at) : sessionKey;|  return at >= 0 ? sessionKey : sessionKey;
 memory_feedback takes its owner from the session key|packages/mindstone-gateway/src/experiential-weighting.ts|  weightingConversationKey,\n{AND}  const ownerKey = deps.callerKey;|  weightingConversationKey,\n  memoryOwnerKeyOfSession,\n{AND}  const ownerKey = memoryOwnerKeyOfSession(turn.sessionKey) ?? deps.callerKey;
 a read takes its owner from the session key|packages/mindstone-gateway/src/experiential-weighting.ts|  weightingConversationKey,\n{AND}    if (!memory {PIPE}{PIPE} !mayWeighMemory(memory, input.callerKey)) return "not_weightable";|  weightingConversationKey,\n  memoryOwnerKeyOfSession,\n{AND}    if (!memory {PIPE}{PIPE} !mayWeighMemory(memory, memoryOwnerKeyOfSession(input.sessionKey) ?? input.callerKey)) return "not_weightable";
-undo without the owner rule|packages/mindstone-gateway/src/index.ts|return owner === INSTALL_OWNER_KEY {PIPE}{PIPE} owner === undoViewer; } });|return owner !== undoViewer {PIPE}{PIPE} owner === undoViewer; } });
-the install's learned memories hidden from the admins|packages/mindstone-gateway/src/index.ts|        if (owner === INSTALL_OWNER_KEY) ownerOf.set(id, "install");|        if (owner === "-") ownerOf.set(id, "install");
+undo without the owner rule|packages/mindstone-gateway/src/agent-data-routes.ts|return owner === INSTALL_OWNER_KEY {PIPE}{PIPE} owner === undoViewer; } });|return owner !== undoViewer {PIPE}{PIPE} owner === undoViewer; } });
+the install's learned memories hidden from the admins|packages/mindstone-gateway/src/agent-data-routes.ts|      if (owner === INSTALL_OWNER_KEY) ownerOf.set(id, "install");|      if (owner === "-") ownerOf.set(id, "install");
 an install memory not manageable by every admin|packages/mindstone-core/src/memory/experiential-weights.ts|  if (memory.ownerKey === INSTALL_OWNER_KEY) return true;\n|  void INSTALL_OWNER_KEY;\n
 a symlinked file is weighable (no lstat)|packages/mindstone-core/src/memory/experiential-weights.ts|      try { if (!lstatSync(path).isFile()) return undefined; } catch { return undefined; }|      void lstatSync;
 a file in a symlinked folder outside the store is weighable (no real-path containment)|packages/mindstone-core/src/memory/experiential-weights.ts|      if (!realPath {PIPE}{PIPE} (!inside(realPath, memoryRoot) && !inside(realPath, journalRoot))) return undefined;|      if (!realPath) return undefined;\n      void inside; void memoryRoot; void journalRoot;
@@ -78,19 +79,19 @@ empty sidecar entries never dropped|packages/mindstone-core/src/memory/experient
 old last recalls never dropped|packages/mindstone-core/src/memory/experiential-weights.ts|    if (entry.lastRecalled && !(Date.parse|    if (LAST_RECALLED_KEEP_DAYS < 0 && entry.lastRecalled && !(Date.parse
 memory_feedback offered with the agent's saves off|packages/mindstone-gateway/src/experiential-weighting.ts|  if (config?.memory?.agentSaves?.enabled === false) return [];\n|  void config?.memory?.agentSaves;\n
 memory_feedback per-turn cap removed|packages/mindstone-gateway/src/experiential-weighting.ts|      if (calls > MEMORY_FEEDBACK_MAX_PER_TURN) return refuse("over_cap");|      if (calls > MEMORY_FEEDBACK_MAX_PER_TURN && false) return refuse("over_cap");
-the weights views show the turn id|packages/mindstone-gateway/src/index.ts|function weightChangeView(entry: { ts: string; source: string; changes: Record<string, unknown>; reason?: string }): Record<string, unknown> {{AND}  return { at: entry.ts, source: entry.source, changes: entry.changes, ...(entry.reason|function weightChangeView(entry: { ts: string; source: string; changes: Record<string, unknown>; reason?: string; turnId?: string }): Record<string, unknown> {{AND}  return { at: entry.ts, source: entry.source, changes: entry.changes, turnId: entry.turnId, ...(entry.reason
+the weights views show the turn id|packages/mindstone-gateway/src/agent-data-routes.ts|function weightChangeView(entry: { ts: string; source: string; changes: Record<string, unknown>; reason?: string }): Record<string, unknown> {{AND}  return { at: entry.ts, source: entry.source, changes: entry.changes, ...(entry.reason|function weightChangeView(entry: { ts: string; source: string; changes: Record<string, unknown>; reason?: string; turnId?: string }): Record<string, unknown> {{AND}  return { at: entry.ts, source: entry.source, changes: entry.changes, turnId: entry.turnId, ...(entry.reason
 doctor silent on an unreadable state|packages/mindstone-core/src/doctor/doctor.ts|  if (stateProblem) {|  if (stateProblem && false) {
 the when-to-use line without "just mentioned"|packages/mindstone-gateway/src/pi-tools-statement-extension.ts|, not when just mentioned||
-Q: no trusted marker, so the user is taken from metadata.sessionKey|packages/mindstone-gateway/src/index.ts|  return weightingCallerKey(isConsoleOwnerTurn(metadata) && user instanceof ConsoleOwnerUser ? user.userId : undefined);|  return isConsoleOwnerTurn(metadata) && user instanceof ConsoleOwnerUser ? weightingCallerKey(user.userId) : memoryOwnerKeyOfSession(typeof metadata?.sessionKey === "string" ? metadata.sessionKey : undefined) ?? INSTALL_OWNER_KEY;
-L2: a read takes its owner from the turn's session key|packages/mindstone-gateway/src/index.ts|callerKey: weightingCallerKeyOfTurn(input.metadata), documentId|callerKey: memoryOwnerKeyOfSession(input.sessionKey) ?? INSTALL_OWNER_KEY, documentId
-L: a read is always the install owner's|packages/mindstone-gateway/src/index.ts|callerKey: weightingCallerKeyOfTurn(input.metadata), documentId|callerKey: INSTALL_OWNER_KEY, documentId
+Q: no trusted marker, so the user is taken from metadata.sessionKey|packages/mindstone-gateway/src/index.ts|  memoryOwnerKeyOfSession,\n{AND}  return weightingCallerKey(isConsoleOwnerTurn(metadata) && user instanceof ConsoleOwnerUser ? user.userId : undefined);|  memoryOwnerKeyOfSession,\n  INSTALL_OWNER_KEY,\n{AND}  return isConsoleOwnerTurn(metadata) && user instanceof ConsoleOwnerUser ? weightingCallerKey(user.userId) : memoryOwnerKeyOfSession(typeof metadata?.sessionKey === "string" ? metadata.sessionKey : undefined) ?? INSTALL_OWNER_KEY;
+L2: a read takes its owner from the turn's session key|packages/mindstone-gateway/src/index.ts|  memoryOwnerKeyOfSession,\n{AND}callerKey: weightingCallerKeyOfTurn(input.metadata), documentId|  memoryOwnerKeyOfSession,\n  INSTALL_OWNER_KEY,\n{AND}callerKey: memoryOwnerKeyOfSession(input.sessionKey) ?? INSTALL_OWNER_KEY, documentId
+L: a read is always the install owner's|packages/mindstone-gateway/src/index.ts|  memoryOwnerKeyOfSession,\n{AND}callerKey: weightingCallerKeyOfTurn(input.metadata), documentId|  memoryOwnerKeyOfSession,\n  INSTALL_OWNER_KEY,\n{AND}callerKey: INSTALL_OWNER_KEY, documentId
 I: the use check takes its owner from the session key|packages/mindstone-gateway/src/experiential-weighting.ts|  weightingConversationKey,\n{AND}    const ownerKey = turn.callerKey;|  weightingConversationKey,\n  memoryOwnerKeyOfSession,\n{AND}    const ownerKey = memoryOwnerKeyOfSession(turn.sessionKey) ?? turn.callerKey;
-K: the use check is always the install owner's|packages/mindstone-gateway/src/index.ts|          callerKey: weightingCallerKeyOfTurn(input.metadata),\n          injected:|          callerKey: INSTALL_OWNER_KEY,\n          injected:
+K: the use check is always the install owner's|packages/mindstone-gateway/src/index.ts|  memoryOwnerKeyOfSession,\n{AND}          callerKey: weightingCallerKeyOfTurn(input.metadata),\n          injected:|  memoryOwnerKeyOfSession,\n  INSTALL_OWNER_KEY,\n{AND}          callerKey: INSTALL_OWNER_KEY,\n          injected:
 M: undo accepts any undone copy|packages/mindstone-core/src/memory/learning.ts|existsSync(undone) ? accepted(undone) : true;|existsSync(undone) ? true : true;
 E: added front-matter lines get no CR|packages/mindstone-core/src/memory/experiential-weights.ts|, cr: eol === |, cr: false && eol === 
 a hard-linked file is weighable|packages/mindstone-core/src/memory/experiential-weights.ts|      try { if (lstatSync(path).nlink > 1) return undefined; } catch { return undefined; }|      void 0;
 last recall recorded on the manual search|packages/mindstone-core/src/memory/search-tool.ts|import { logRecallUsage } from "./recall-usage.js";{AND}  logRecallUsage("manual",|import { logRecallUsage } from "./recall-usage.js";\nimport { recordLastRecalled as mutantRecord } from "./experiential-weights.js";{AND}  try { mutantRecord(matched.slice(0, shown).map((entry, i) => ({ memoryId: entry.hit.sourceId {PIPE}{PIPE} entry.hit.id, kind: entry.hit.kind, rank: i + 1, similarity: 0.5, score: 0.5 })), { callerKey: "" }); } catch { /* mutant */ }\n  logRecallUsage("manual",
-the last recall shown past the owner rule (on the 404)|packages/mindstone-gateway/src/index.ts|      sendJson(res, 404, { ok: false, error: NO_WEIGHABLE_MEMORY });|      sendJson(res, 404, { ok: false, error: NO_WEIGHABLE_MEMORY, lastRecalled: readLastRecalled([id.replace(/#\d+$/, "")], { paths }).get(id.replace(/#\d+$/, "")) });
+the last recall shown past the owner rule (on the 404)|packages/mindstone-gateway/src/agent-data-routes.ts|    return { status: 404, body: { ok: false, error: NO_WEIGHABLE_MEMORY } };|    return { status: 404, body: { ok: false, error: NO_WEIGHABLE_MEMORY, lastRecalled: readLastRecalled([id.replace(/#\d+$/, "")], { paths: store.paths }).get(id.replace(/#\d+$/, "")) } };
 a last-recall write that throws into the turn|packages/mindstone-gateway/src/index.ts|  setImmediate(() => {\n    try {\n      recordLastRecalled(recalled, { callerKey: turn.callerKey, config: turn.config, paths: turn.paths });|  recordLastRecalled(recalled, { callerKey: turn.callerKey, config: turn.config, paths: turn.paths });\n  setImmediate(() => {\n    try {
 53: an unreadable sidecar overwritten by the last-recall write|packages/mindstone-core/src/memory/experiential-weights.ts|  const state = readSidecar(paths, true);\n  for (const [memoryId, hit] of best) {|  const state = readSidecar(paths, false);\n  for (const [memoryId, hit] of best) {
 M1: the last recall's similarity is the final score|packages/mindstone-gateway/src/index.ts|similarity: hit.metadata?.providerScore, score: hit.score }));|similarity: hit.score, score: hit.score }));
@@ -121,7 +122,8 @@ for find, replace in zip(map(unescape, finds), map(unescape, replaces)):
     text = text.replace(find, replace)
 open(path, "w").write(text)
 PY
-  then broken+=("${name} (text not found once)"); continue; fi
+  then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
+  if anchors_only; then anchors_ok; continue; fi
   if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; continue; fi
   # The mutant is in what was built: the replacement is in the built file and the original is not.
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
@@ -149,6 +151,7 @@ PY
     echo "killed: ${name} [$(grep -oE '^FAIL [UG][0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
   fi
 done <<<"${MUTANTS}"
+if anchors_only; then anchors_finish experiential-weighting "exactly once"; fi
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
 
 if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi

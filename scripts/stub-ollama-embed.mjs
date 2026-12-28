@@ -1,5 +1,7 @@
 // A fake Ollama for scripts/smoke-memory-embed-native.sh (#411): no model, loopback only.
 // STUB_PORT: the port. STUB_LOG: one line per request ("request <METHOD> <path> <model>").
+// STUB_LOG_AUTH=1 adds " auth=present" or " auth=none" to each line: whether an Authorization header came, never its value.
+// STUB_REQUIRE_AUTH=1: an embed request with no Authorization header is answered HTTP 401 {"error":{"message":"missing API key"}}.
 // STUB_MISSING: comma-separated embedding models it doesn't have until /api/pull downloads them.
 // STUB_PULL_REDIRECT: models whose /api/pull answers with a redirect (to /moved/api/pull, which it logs).
 // It lists two chat models and two embedding models, says which is which on /api/show, embeds with
@@ -23,7 +25,8 @@ const server = http.createServer((req, res) => {
       // Not JSON: logged without a model.
     }
     const model = parsed.model ?? parsed.name ?? "";
-    if (process.env.STUB_LOG) appendFileSync(process.env.STUB_LOG, `request ${req.method} ${req.url} ${model}\n`);
+    const auth = process.env.STUB_LOG_AUTH === "1" ? (req.headers.authorization === undefined ? " auth=none" : " auth=present") : "";
+    if (process.env.STUB_LOG) appendFileSync(process.env.STUB_LOG, `request ${req.method} ${req.url} ${model}${auth}\n`);
     const json = (status, value) => {
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(value));
@@ -32,6 +35,7 @@ const server = http.createServer((req, res) => {
     if (req.method === "GET" && req.url === "/api/tags") return json(200, { models: models.map((name) => ({ name })) });
     if (req.method === "POST" && req.url === "/api/show") return json(200, { capabilities: /embed/.test(model) ? ["embedding"] : ["completion"] });
     if (req.method === "POST" && req.url === "/v1/embeddings") {
+      if (process.env.STUB_REQUIRE_AUTH === "1" && req.headers.authorization === undefined) return json(401, { error: { message: "missing API key" } });
       if (missing.has(bare(model))) return json(404, { error: { message: `model "${bare(model)}" not found, try pulling it first` } });
       const inputs = Array.isArray(parsed.input) ? parsed.input : [parsed.input];
       return json(200, {

@@ -11,6 +11,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-connector-endpoints-mutation.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 echo "== Connector endpoints mutation check =="
 
 rsync -a --exclude node_modules --exclude vendor --exclude .git ./ "${WORK}/tree/"
@@ -38,12 +39,16 @@ run_smoke() {
   grep -q "^onboard smoke passed: " "${WORK}/smoke.log"
 }
 
-build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
-if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated copy: smoke passes"
+anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes"
 
 # name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement
 MUTANTS=""
+# #623: the startup check refuses a gateway credential carried in a longer value (Bearer <token>, or glued to other
+# text with no whitespace) or base64-encoded, not only the value itself. The E4 wrapped and glued cases pin the check
+# for a credential contained anywhere in the value and the base64 forms. The word split isn't pinned on its own: every
+# credential in the smoke has 16 or more characters, so the contained check refuses Bearer <token> as well.
 IFS= read -r -d '' MUTANTS <<'EOT' || true
 any endpoint URL accepted|packages/mindstone-gateway/src/connectors/endpoints.ts|  return `channels.${connectorId}.${field} may only be ${want}`;|  return undefined;
 a loopback stand-in without the stub flag|packages/mindstone-gateway/src/connectors/endpoints.ts|  return process.env[CONNECTOR_STUB_ENV] === "1";|  return true;
@@ -111,8 +116,13 @@ extra endpoints: a URL with credentials allowed|packages/mindstone-gateway/src/c
 extra endpoints: plain http to another machine allowed|packages/mindstone-gateway/src/connectors/endpoints.ts|    if (!(url.protocol === "https:" {PIPE}{PIPE} (url.protocol === "http:" && isLoopback(url)))) return problem(|    if (false) return problem(
 extra endpoints: allowed for every connector|packages/mindstone-gateway/src/connectors/endpoints.ts|filter((entry) => entry.connectorId === connectorId && entry.field === field)|filter((entry) => entry.field === field)
 connectors start on a gateway credential|packages/mindstone-gateway/src/index.ts|    if (problem) throw new ConnectorConfigError(`credential refused|    if (problem && false) throw new ConnectorConfigError(`credential refused
-a credential file's contents not checked|packages/mindstone-gateway/src/index.ts|      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";\n    }\n  }|      void held;\n    }\n  }
-an env var's value not checked|packages/mindstone-gateway/src/index.ts|      const held = process.env[value]?.trim();\n      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";|      const held = process.env[value]?.trim();\n      void held;
+a credential file's contents not checked|packages/mindstone-gateway/src/index.ts|      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";\n    }\n  }|      void held;\n    }\n  }
+an env var's value not checked|packages/mindstone-gateway/src/index.ts|      const held = process.env[value]?.trim();\n      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";|      const held = process.env[value]?.trim();\n      void held;
+startup: an env var's value compared exactly, not for a gateway credential it carries (#623)|packages/mindstone-gateway/src/index.ts|      const held = process.env[value]?.trim();\n      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";|      const held = process.env[value]?.trim();\n      if (held && gatewayEnvs.some((envName) => held === (process.env[envName] ?? "").trim())) return "a gateway credential";
+startup: a credential file's contents compared exactly, not for a gateway credential they carry (#623)|packages/mindstone-gateway/src/index.ts|      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";\n    }\n  }|      if (held && hostFiles.some((hostFile) => { try { return readFileSync(hostFile, "utf-8").trim() === held; } catch { return false; } })) return "a gateway credential";\n    }\n  }
+startup: an env var's value or a credential file's contents containing whitespace skipped (#623)|packages/mindstone-gateway/src/index.ts|      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";\n    } else if (/File$/.test(key)) {\n      const file = resolveConnectorSecretPath(value, paths);\n      if (hostFiles.some((hostFile) => pointsAtSameFile(hostFile, file))) return "a gateway credential";\n      let held = "";\n      try {\n        if (lstatSync(file).isFile()) held = readFileSync(file, "utf-8").trim();\n      } catch {\n        // Missing: the connector reports it as unresolved.\n      }\n      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";|      if (held && !/\s/.test(held) && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";\n    } else if (/File$/.test(key)) {\n      const file = resolveConnectorSecretPath(value, paths);\n      if (hostFiles.some((hostFile) => pointsAtSameFile(hostFile, file))) return "a gateway credential";\n      let held = "";\n      try {\n        if (lstatSync(file).isFile()) held = readFileSync(file, "utf-8").trim();\n      } catch {\n        // Missing: the connector reports it as unresolved.\n      }\n      if (held && !/\s/.test(held) && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";
+startup: a credential contained anywhere in a value not looked for (#623)|packages/mindstone-gateway/src/gateway-credentials.ts|    .some((credential) => value.includes(credential) {PIPE}{PIPE} base64Forms(credential).some((form) => compact.includes(form)));|    .some((credential) => base64Forms(credential).some((form) => compact.includes(form)));
+startup: a credential found only at the end of a value (#623)|packages/mindstone-gateway/src/gateway-credentials.ts|    .some((credential) => value.includes(credential) {PIPE}{PIPE} base64Forms|    .some((credential) => value.endsWith(credential) {PIPE}{PIPE} base64Forms
 EOT
 
 killed=0
@@ -129,7 +139,8 @@ if text.count(find) != 1:
     sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
 open(path, "w").write(text.replace(find, replace))
 PY
-  then broken+=("${name} (text not found once)"); continue; fi
+  then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
+  if anchors_only; then anchors_ok; continue; fi
   if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; continue; fi
   # The mutant is in what was built: the replacement is in the built file and the original is not.
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
@@ -156,6 +167,7 @@ PY
     echo "killed: ${name} [$(grep -oE '^FAIL [EAO][0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
   fi
 done <<<"${MUTANTS}"
+if anchors_only; then anchors_finish connector-endpoints "exactly once"; fi
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
 
 if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi

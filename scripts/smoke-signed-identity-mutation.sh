@@ -4,6 +4,7 @@
 # doesn't reach its last line, or the gateway stops answering the bare token's control turn) is an error here, never a
 # kill. Run it alone: it rewrites source files for a moment and puts every one back (checked by checksum) when it ends,
 # however it ends. ONLY=<regex of mutant ids> runs just those. A mutant marked "module" runs the module checks only (they cover it); the rest run the whole smoke.
+# A mutant marked "smoke" is in the smoke itself: nothing built changes, so it must change the smoke and still parse.
 # A mutant that changes the signed message on the gateway's side alone (M2-M6, M9, M20, M24) is killed by the vectors:
 # the message must be the contract's byte for byte. The whole smoke fails on those too (every signed control turn is
 # refused), but that is not the named kill.
@@ -41,12 +42,17 @@
 #       key setting leaves enforcement off   M81 no doctor warning for a misnamed block   M82 the Pi adapter reads the
 #       stored default session around the rule   M83 GET /admin/config doesn't list the key ids   M84 the doctor silent on
 #       a private key elsewhere in the key block   M85 the misnamed-block warning misses a name that starts with "console"
+#   M87 the doctor's identity check dropped (#713)  M88 the doctor exits 0 on a failed check (#713)
+#   M89 the start's wait counts from the launch again (#713, smoke)
+#   M90 the identity check's 413 for a signed body over 12 MiB not logged (#770)
+#   M91 that 413's line shows the body's first bytes  M92 that 413's line shows the request's signature (#770)
 #   UM14 forwardedUserOf reads raw headers              UM14b roleHeaderSentOf reads the raw header
 #   UM15 the admin gate reads the raw role header       UM16 usage attribution reads raw headers
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-signed-identity-mutation.XXXXXX")"
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 
@@ -56,7 +62,9 @@ ADMIN_API="packages/mindstone-gateway/src/admin-api.ts"
 CORE_IDENTITY="packages/mindstone-core/src/security/console-identity.ts"
 DOCTOR="packages/mindstone-core/src/doctor/doctor.ts"
 VALIDATION="packages/mindstone-core/src/wizard/config.ts"
-FILES=("${MODULE}" "${GATEWAY}" "${ADMIN_API}" "${CORE_IDENTITY}" "${DOCTOR}" "${VALIDATION}" "packages/mindstone-core/src/routing/session.ts" "packages/mindstone-pi-adapter/src/index.ts")
+CLI="packages/mindstone-cli/src/index.ts"
+SMOKE="scripts/smoke-signed-identity.sh"
+FILES=("${MODULE}" "${GATEWAY}" "${ADMIN_API}" "${CORE_IDENTITY}" "${DOCTOR}" "${VALIDATION}" "${CLI}" "${SMOKE}" "packages/mindstone-core/src/routing/session.ts" "packages/mindstone-pi-adapter/src/index.ts")
 
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
 checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
@@ -80,9 +88,9 @@ cleanup() {
   if [[ -z "${completed}" && "${status}" -eq 0 ]]; then echo "ERROR: the mutation check stopped before its end" >&2; status=1; fi
   exit "${status}"
 }
-trap cleanup EXIT
+if anchors_only; then trap 'rm -rf "${BACKUP}"' EXIT; else trap cleanup EXIT; fi
 # MUTATION_SELFTEST_UNBOUND=1 (the harness self-test): stop here on an unbound variable, which must fail the run.
-if [[ "${MUTATION_SELFTEST_UNBOUND:-}" == "1" ]]; then echo "${MUTATION_SELFTEST_NOT_SET}"; fi
+if ! anchors_only && [[ "${MUTATION_SELFTEST_UNBOUND:-}" == "1" ]]; then echo "${MUTATION_SELFTEST_NOT_SET}"; fi
 
 # Replace the Nth (default: the only) occurrence of $2 with $3 in $1; an error when it isn't there exactly as asked.
 mutate() {
@@ -109,10 +117,10 @@ echo "== Signed forwarded identity mutation check =="
 bash -n scripts/smoke-signed-identity.sh
 node --check scripts/smoke-signed-identity-checks.mjs
 node --check scripts/lib/sign-identity.mjs
-build >/dev/null
-CLEAN_BUILT="$(built_sum)"
-echo "-- unmutated: the smoke passes"
-SKIP_BUILD=1 ./scripts/smoke-signed-identity.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
+anchors_only || build >/dev/null
+anchors_only || CLEAN_BUILT="$(built_sum)"
+anchors_only || echo "-- unmutated: the smoke passes"
+anchors_only || SKIP_BUILD=1 ./scripts/smoke-signed-identity.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 
 killed=0
 killed_ids=()
@@ -121,7 +129,12 @@ run_mutant() {
   # ONLY=<regex of ids> runs just those (while fixing one); the evidence is a run without it.
   if [[ -n "${ONLY:-}" ]] && ! grep -Eq "^(${ONLY})$" <<<"${id}"; then restore; return 0; fi
   build >/dev/null 2>&1 || { echo "ERROR ${id}: the mutant does not build" >&2; exit 1; }
-  [[ "$(built_sum)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built files" >&2; exit 1; }
+  if [[ "${scope}" == "smoke" ]]; then
+    bash -n "${SMOKE}" || { echo "ERROR ${id}: the smoke does not parse" >&2; exit 1; }
+    ! cmp -s "${SMOKE}" "${BACKUP}/${SMOKE}" || { echo "ERROR ${id}: the mutant did not change the smoke" >&2; exit 1; }
+  else
+    [[ "$(built_sum)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built files" >&2; exit 1; }
+  fi
   local out status=0
   if [[ "${scope}" == "module" ]]; then
     out="$(SKIP_BUILD=1 SMOKE_MODULE_ONLY=1 ./scripts/smoke-signed-identity.sh 2>&1)" || status=$?
@@ -153,6 +166,13 @@ run_mutant() {
   build >/dev/null
   [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
 }
+if anchors_only; then
+  # mutate's 4th argument, N, names the Nth occurrence; none (0) means exactly once, as the real mutate does. The 5th,
+  # T, is how many times OLD is in the file (the real mutate ignores it): anchors-only mode wants exactly T, so a new
+  # copy of OLD that would move the Nth is stale.
+  mutate() { if [[ "${4:-0}" == 0 ]]; then anchors_edit "$1" "$2" "$3"; else anchors_edit "$1" "$2" "$3" "nth:$4${5:+:$5}"; fi; }
+  run_mutant() { anchors_mutant "$1"; }
+fi
 
 # --- The signature and the message
 mutate "${MODULE}" '  if (!verified) return { ok: false, code: "identity_signature_invalid" };
@@ -250,7 +270,7 @@ RPC_SITE='    if (refusesUserSession(loadedConfig.config, params.sessionKey, ses
 # The four RPC sites in file order: chat.history, chat.inject, chat.send, chat.abort.
 for spec in "M42|1|12 RPC over HTTP chat.history \(key\): 403" "M43|2|12 RPC over HTTP chat.inject \(key\): 403" "M44|3|12 RPC over HTTP chat.send \(key\): 403" "M45|4|12 RPC over HTTP chat.abort \(key\): 403"; do
   IFS='|' read -r mid nth expected <<<"${spec}"
-  mutate "${GATEWAY}" "${RPC_SITE}" '' "${nth}"
+  mutate "${GATEWAY}" "${RPC_SITE}" '' "${nth}" 4
   run_mutant "${mid}" "${expected}"
 done
 mutate "${GATEWAY}" '    if (refusesUserSession(loadedConfig.config, url.searchParams.get("sessionKey"), sessionKey)) {' '    if (false) {'
@@ -259,7 +279,7 @@ HTTP_SITE='    if (refusesUserSession(loadedConfig.config, input.sessionKey, ses
 # The three HTTP sites in file order: /chat/send, /chat/abort, /chat/inject.
 for spec in "M47|1|12 HTTP send \(key\): 403" "M48|2|12 HTTP abort \(key\): 403" "M49|3|12 HTTP inject \(key\): 403"; do
   IFS='|' read -r mid nth expected <<<"${spec}"
-  mutate "${GATEWAY}" "${HTTP_SITE}" '    if (false) {' "${nth}"
+  mutate "${GATEWAY}" "${HTTP_SITE}" '    if (false) {' "${nth}" 3
   run_mutant "${mid}" "${expected}"
 done
 
@@ -386,9 +406,32 @@ mutate "${MODULE}" '  const user = forwardedUserOf(req);
   return { userId: user.userId, conversationId: user.conversationId };' '  return { userId: req.headers["x-mindstone-user-id"] as string | undefined, conversationId: req.headers["x-mindstone-conversation-id"] as string | undefined };'
 run_mutant UM16 "U1 usageAttributionOf reads the record" module
 
+# --- #713: the doctor's identity check, and the doctor's exit on a failed check (each checked on its captured output)
+mutate "${DOCTOR}" '    check(checks, "fail", "identity.consoleKey", consoleIdentitySet(config)' '    if (false) check(checks, "fail", "identity.consoleKey", consoleIdentitySet(config)'
+run_mutant M87 "18 string key setting: the doctor fails && 18 misspelled key setting: the doctor fails && 18 null key setting: the doctor fails"
+mutate "${CLI}" '    if (!report.ok) process.exitCode = 1;
+' ''
+run_mutant M88 "18 string key setting: the doctor exits non-zero && 18 misspelled key setting: the doctor exits non-zero && 18 null key setting: the doctor exits non-zero && 12b the doctor exits non-zero on the stored default"
+mutate "${SMOKE}" '  if [[ "${1:-}" != "--no-wait" ]]; then while [[ "$(date +%s)" -le "$((ready + 3))" ]]; do sleep 0.25; done; fi' '  if [[ "${1:-}" != "--no-wait" ]]; then while [[ "$(date +%s)" -le "$((launched + 3))" ]]; do sleep 0.25; done; fi'
+run_mutant M89 "4c the first signed request after a delayed gateway start: 200" smoke
+
+# --- #770: the identity check's 413 is logged like every other refusal
+mutate "${MODULE}" '        this.logRefusal("request_too_large", req, parsed.kid, headers["x-mindstone-user-id"]);
+' ''
+run_mutant M90 "11 the gateway log records the identity check's 413"
+mutate "${MODULE}" '      chunks.length = 0;
+' '      (req as unknown as { bodyHead?: string }).bodyHead = Buffer.concat(chunks).subarray(0, 64).toString("utf8");
+      chunks.length = 0;
+'
+mutate "${MODULE}" '    this.log(`[identity] refused ${code}: ${req.method ?? "?"} ${path} kid=${kid ?? "-"} user=${user}${held}`);' '    this.log(`[identity] refused ${code}: ${req.method ?? "?"} ${path} kid=${kid ?? "-"} user=${user}${held}${code === "request_too_large" ? ` body=${(req as unknown as { bodyHead?: string }).bodyHead}` : ""}`);'
+run_mutant M91 "11 no over-limit body in the logs"
+mutate "${MODULE}" '    this.log(`[identity] refused ${code}: ${req.method ?? "?"} ${path} kid=${kid ?? "-"} user=${user}${held}`);' '    this.log(`[identity] refused ${code}: ${req.method ?? "?"} ${path} kid=${kid ?? "-"} user=${user}${held}${code === "request_too_large" ? ` ${String(req.headers[IDENTITY_SIGNATURE_HEADER])}` : ""}`);'
+run_mutant M92 "11 no signature in the logs"
+if anchors_only; then anchors_finish signed-identity "exactly once, or where N is named the Nth occurrence of OLD, which occurs exactly T times"; fi
+
 # Every mutant in this file, each killed: a run with none, or (unfiltered) with fewer, fails. MUTATION_EXPECT overrides
 # the count for a filtered run (the harness self-test).
-EXPECTED_MUTANTS=87
+EXPECTED_MUTANTS=93
 if (( killed == 0 )); then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 expected_count="${MUTATION_EXPECT:-}"
 if [[ -z "${expected_count}" && -z "${ONLY:-}" ]]; then expected_count="${EXPECTED_MUTANTS}"; fi

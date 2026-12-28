@@ -13,6 +13,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-persona-delegation-mutation.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 echo "== Agent persona and delegation mutation check =="
 MARKER="${WORK}/started"
 : >"${MARKER}"
@@ -37,9 +38,9 @@ run_smoke() {
   grep -q "^PASS: each agent answers with its own persona" "${WORK}/smoke.log"
 }
 
-build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
-if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated copy: smoke passes"
+anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes"
 
 # name | the check that must fail (its id) | file | text to find (exactly once; \n is a line break; {PIPE} is a "|")
 # | replacement. A mutant with two edits in one file separates them with {AND} in both the find and the replacement.
@@ -82,7 +83,7 @@ a child persona with no list of its own is not capped|C11|packages/mindstone-cor
 an empty parent list caps nothing|C8|packages/mindstone-core/src/persona/components.ts|  if (!cap) return own;|  if (!cap {PIPE}{PIPE} cap.length === 0) return own;
 a persona of spaces only is accepted|V1|packages/mindstone-core/src/security/config-ids.ts|        if (checkAll {PIPE}{PIPE} value !== previous) issues.push(`agents.${key}.persona is only spaces|        if ((checkAll {PIPE}{PIPE} value !== previous) && key === "\u0000") issues.push(`agents.${key}.persona is only spaces
 the case check never finds a differently cased folder|V5|packages/mindstone-core/src/persona/load.ts|  if (names.includes(personaId)) return undefined;|  if (names.length >= 0) return undefined;
-the admin API accepts a letter-case variant of a persona id|V5|packages/mindstone-gateway/src/index.ts|          if (onDisk) return|          if (onDisk && onDisk === "\u0000") return
+the admin API accepts a letter-case variant of a persona id|V5|packages/mindstone-gateway/src/index.ts|    if (onDisk) return|    if (onDisk && onDisk === "\u0000") return
 an agent's persona id is not checked|V1|packages/mindstone-core/src/security/config-ids.ts|      one(`agents.${key}.persona`|      if (key === "\u0000") one(`agents.${key}.persona`
 mayAsk may name an agent that isn't configured|V2|packages/mindstone-core/src/config/agent-entry.ts|      } else if (mayAsk.some((entry) => !agentIds.has(entry))) {|      } else if (mayAsk.some((entry) => !agentIds.has(entry)) && mayAsk.length > 999) {
 a switch of the wrong type is accepted|V3|packages/mindstone-core/src/config/agent-entry.ts|      if (value[field] !== undefined && typeof value[field] !== "boolean" && changed(field))|      if (value[field] !== undefined && typeof value[field] !== "boolean" && changed(field) && String(field) === "\u0000")
@@ -105,10 +106,10 @@ broken=()
 while IFS='|' read -r name expect file find replace; do
   [[ -n "${name}" ]] || continue
   # AG3_MUTANTS=<text>: only the mutants whose name contains it (a quick re-run of one or two).
-  if [[ -n "${AG3_MUTANTS:-}" && "${name}" != *"${AG3_MUTANTS}"* ]]; then continue; fi
+  if ! anchors_only && [[ -n "${AG3_MUTANTS:-}" && "${name}" != *"${AG3_MUTANTS}"* ]]; then continue; fi
   # On a file system that tells letter case apart (probed, not guessed from the OS), a case variant never
   # loads, so the PATCH refuses it as "no persona" anyway and this mutant can't be killed there.
-  if [[ "${name}" == "the admin API accepts a letter-case variant of a persona id" ]] && ! { : >"${WORK}/case-probe" && [[ -e "${WORK}/CASE-PROBE" ]]; }; then
+  if ! anchors_only && [[ "${name}" == "the admin API accepts a letter-case variant of a persona id" ]] && ! { : >"${WORK}/case-probe" && [[ -e "${WORK}/CASE-PROBE" ]]; }; then
     echo "skipped: ${name} (this file system tells letter case apart, so a case variant never loads and the PATCH refuses it anyway)"
     continue
   fi
@@ -129,7 +130,8 @@ for find, replace in zip(finds, replaces):
     text = text.replace(find, replace)
 open(path, "w").write(text)
 PY
-  then broken+=("${name} (text not found once)"); echo "BROKEN: ${name} (text not found once)"; continue; fi
+  then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); echo "BROKEN: ${name} (text not found once)"; continue; fi
+  if anchors_only; then anchors_ok; continue; fi
   if ! build; then broken+=("${name} (does not build)"); echo "BROKEN: ${name} (does not build)"; tail -5 "${WORK}/build.log"; continue; fi
   if run_smoke; then
     survived+=("${name}")
@@ -145,6 +147,7 @@ PY
     echo "SURVIVED: ${name} (failed on: $(grep -o '^FAIL [A-Z0-9]*' "${WORK}/smoke.log" | sort -u | tr '\n' ' '))"
   fi
 done <<<"${MUTANTS}"
+if anchors_only; then anchors_finish agent-persona-delegation "exactly once"; fi
 
 # Nothing under the real node_modules or vendor may change: the copy only links them.
 changed="$(find "${PROJECT_ROOT}/node_modules" "${PROJECT_ROOT}/vendor" -newer "${MARKER}" -type f 2>/dev/null | head -5)"

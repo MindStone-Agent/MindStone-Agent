@@ -565,6 +565,8 @@ export class ModelRuntime implements Models {
 		const configured = configuredRequestAuthStatus(
 			this.config.getProvider(providerId),
 			this.extensionProviders.get(providerId),
+			// MindStone patch (provider key sources): the provider, for the host policy.
+			providerId,
 		);
 		if (configured) return configured;
 		const check = this.snapshot.auth.get(providerId);
@@ -767,7 +769,8 @@ export class ModelRuntime implements Models {
 		this.updateModelSnapshot();
 		if (
 			this.snapshot.storedProviders.has(providerId) ||
-			configuredRequestAuthStatus(this.config.getProvider(providerId), effective)?.configured
+			// MindStone patch (provider key sources): the provider, for the host policy.
+			configuredRequestAuthStatus(this.config.getProvider(providerId), effective, providerId)?.configured
 		) {
 			const configuredProviders = new Set(this.snapshot.configuredProviders).add(providerId);
 			const auth = new Map(this.snapshot.auth);

@@ -70,7 +70,7 @@ function resolveAppToken(ctx: ConnectorContext): string {
     tokenEnv: ctx.channelConfig.appTokenEnv,
     tokenFile: ctx.channelConfig.appTokenFile,
   } as Record<string, unknown>);
-  const resolved = resolveConnectorCredential(ref);
+  const resolved = resolveConnectorCredential(ref, { connectorId: "slack", fileSetting: "appTokenFile" });
   if (!resolved.present) {
     throw new ConnectorConfigError(`Slack app-level token unresolved (appTokenEnv/appTokenFile): ${!resolved.present ? resolved.error : ""}`);
   }

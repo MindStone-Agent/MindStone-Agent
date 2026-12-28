@@ -788,14 +788,17 @@ const names = mcpToolsToRegister({ dataDir: process.env.DATA }).map((entry) => e
 if (names !== "mcp_stub_a_b,mcp_stub_big,mcp_stub_breakout,mcp_stub_hang,mcp_stub_never") { console.error("FAIL after removing echo the tools are " + names); process.exit(1); }'
 
 # A redirect is an error: the token only reaches the address that was configured.
-expect "$(post /admin/mcp/servers/redir '{"url":"'"${STUB}"'/redir","secret":"mcp-stub.token"}')" 200 "adding a server whose address redirects"
+# Each server's token under its own name: a stored secret is used only by its owner (the stored secret ownership rule).
+expect "$(post /admin/secrets/mcp-redir.token '{"value":"'"${SERVER_TOKEN}"'"}')" 200 "storing the redirecting server's token"
+expect "$(post /admin/mcp/servers/redir '{"url":"'"${STUB}"'/redir","secret":"mcp-redir.token"}')" 200 "adding a server whose address redirects"
 : >"${STUB_LOG}"
 expect "$(post /admin/mcp/servers/redir/discover '{}')" 424 "discovering through a redirect"
 [[ "$(grep -c '"url":"/mcp"' "${STUB_LOG}" || true)" == "0" ]] || { echo "FAIL the client followed a redirect: $(cat "${STUB_LOG}")" >&2; exit 1; }
 expect "$(del /admin/mcp/servers/redir)" 200 "removing that server"
 
 # At most 30 tools a server: the 31st is refused.
-expect "$(post /admin/mcp/servers/many '{"url":"'"${STUB}"'/many","secret":"mcp-stub.token"}')" 200 "adding a server with 31 tools"
+expect "$(post /admin/secrets/mcp-many.token '{"value":"'"${SERVER_TOKEN}"'"}')" 200 "storing the 31-tool server's token"
+expect "$(post /admin/mcp/servers/many '{"url":"'"${STUB}"'/many","secret":"mcp-many.token"}')" 200 "adding a server with 31 tools"
 expect "$(post /admin/mcp/servers/many/discover '{}')" 200 "listing 31 tools"
 cp "${BODY}" "${TEMP_RUNTIME}/many.json"
 for i in $(seq 0 30); do

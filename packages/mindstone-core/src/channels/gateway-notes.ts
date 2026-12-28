@@ -37,6 +37,14 @@ export const PERSONA_DROPPED_NOTE_START = "(The persona proposal was put up for 
 export const SKILL_REFUSED_NOTE_START = "(The skill proposal wasn't saved, and nothing was put up for approval: ";
 export const NETWORK_DROPPED_NOTE_START = "(The network proposal wasn't saved: ";
 export const NETWORK_REFUSED_NOTE_START = "(The network proposal wasn't saved, and nothing was put up for approval: ";
+/** A name change (#543) refused for what it holds, or not needed: the middle is the runtime's reason. */
+export const RENAME_REFUSED_NOTE_START = "(The name change wasn't saved, and nothing was put up for approval: ";
+
+/** A name change dropped because one for this agent is already waiting (#543): at most one waits per agent. */
+export const RENAME_WAITING_NOTE = "(The name change wasn't saved: a name change for this agent is already waiting on the Approvals page. Approve or reject that one first.)";
+
+/** A name block on a chat that can't propose one (#543): anyone but the owner, an App Engine run, a User's own agent. */
+export const RENAME_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE = "(Name changes can't be proposed from this chat, so the name wasn't put up for approval.)";
 
 /**
  * A streamed reply stopped (Stop, a closed tab, a dropped connection, or an abort) while it had proposal text:
@@ -72,12 +80,16 @@ export function extraNetworkBlocksNote(count: number): string {
   return `(Only one network proposal per reply is put up for approval; ${count} other network block(s) were dropped.)`;
 }
 
+export function extraRenameBlocksNote(count: number): string {
+  return `(Only one name change per reply is put up for approval; ${count} other name block(s) in this reply were dropped.)`;
+}
+
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /** A count slot: the templates above with "N" where the number goes. */
-const COUNT_TEMPLATES = [extraPersonaBlocksNote, extraSkillBlocksNote, extraNetworkBlocksNote].map((note) => {
+const COUNT_TEMPLATES = [extraPersonaBlocksNote, extraSkillBlocksNote, extraNetworkBlocksNote, extraRenameBlocksNote].map((note) => {
   const [before, after] = note(0).split("0") as [string, string];
   return { start: before, pattern: new RegExp(`^${escapeRegExp(before)}\\d+${escapeRegExp(after)}$`) };
 });
@@ -91,7 +103,7 @@ export const GATEWAY_NOTE_PATTERNS: readonly RegExp[] = COUNT_TEMPLATES.map((tem
  */
 export const CLASSIFICATION_ROUTE_NOTE_START = "(This conversation holds ";
 
-const EXACT_NOTES = [CONSOLE_APPROVALS_NOTE, TERMINAL_APPROVALS_NOTE, CONNECTOR_APPROVALS_NOTE, PERSONA_CAPPED_NOTE, SKILL_CLASH_NOTE, SKILL_CLASH_EXTRA_NOTE, STOPPED_PROPOSAL_NOTE, SKILL_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE, PERSONA_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE, PROPOSALS_NOT_FROM_THIS_CHAT_NOTE];
+const EXACT_NOTES = [CONSOLE_APPROVALS_NOTE, TERMINAL_APPROVALS_NOTE, CONNECTOR_APPROVALS_NOTE, PERSONA_CAPPED_NOTE, SKILL_CLASH_NOTE, SKILL_CLASH_EXTRA_NOTE, STOPPED_PROPOSAL_NOTE, SKILL_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE, PERSONA_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE, PROPOSALS_NOT_FROM_THIS_CHAT_NOTE, RENAME_WAITING_NOTE, RENAME_PROPOSALS_NOT_FROM_THIS_CHAT_NOTE];
 
 /**
  * The notes whose reason is free text: the fixed start, then anything, then
@@ -102,7 +114,7 @@ const EXACT_NOTES = [CONSOLE_APPROVALS_NOTE, TERMINAL_APPROVALS_NOTE, CONNECTOR_
  * closes the note: a paragraph that goes on past it is the model's own text,
  * and is left whole.
  */
-const REASON_NOTE_STARTS = [PERSONA_REFUSED_NOTE_START, PERSONA_DROPPED_NOTE_START, SKILL_REFUSED_NOTE_START, NETWORK_DROPPED_NOTE_START, NETWORK_REFUSED_NOTE_START];
+const REASON_NOTE_STARTS = [PERSONA_REFUSED_NOTE_START, PERSONA_DROPPED_NOTE_START, SKILL_REFUSED_NOTE_START, NETWORK_DROPPED_NOTE_START, NETWORK_REFUSED_NOTE_START, RENAME_REFUSED_NOTE_START];
 
 /**
  * Data classification's route note, matched as its whole template only (no prefix hold while a reply

@@ -47,9 +47,10 @@ export type McpExtensionOptions = {
   /**
    * A stored secret's value, read when a call is made, with the gateway's own
    * guards (a regular file, never a gateway credential or a connector's
-   * token). Undefined when it is missing or refused.
+   * token, and owned by this server: the stored secret ownership rule). Undefined
+   * when it is missing or refused.
    */
-  readSecret(name: string): string | undefined;
+  readSecret(name: string, serverId: string, url: string): string | undefined;
   /** Recorded for each call: the server, the tool and how it ended. Never arguments or results. */
   onCall?(event: { server: string; tool: string; outcome: "ok" | "tool_error" | "refused" | "failed"; reason?: string; ms: number }): void;
   callTool?: typeof mcpCallTool;
@@ -148,7 +149,8 @@ export function mcpExtensionFactory(options: McpExtensionOptions): (api: McpExte
           }
           let bearer: string | undefined;
           if (server.secret) {
-            bearer = options.readSecret(server.secret);
+            // Sent only to the address the token was entered for (the stored secret ownership rule).
+            bearer = options.readSecret(server.secret, server.id, url.toString());
             if (!bearer) {
               done("refused", "no_secret");
               return text(`Not called: the stored secret for the MCP server "${server.id}" is missing or can't be used.`, { error: "no_secret" });
