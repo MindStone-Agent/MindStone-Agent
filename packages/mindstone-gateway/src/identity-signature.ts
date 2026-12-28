@@ -53,7 +53,7 @@ export type IdentityScope = "chat" | "request";
 export type ForwardedIdentity =
   | { state: "none" }
   | { state: "unsigned"; headers: ForwardedIdentityHeaders; signatureSent: boolean }
-  | { state: "signed"; scope: IdentityScope; kid: string; model: string | null; headers: ForwardedIdentityHeaders };
+  | { state: "signed"; scope: IdentityScope; kid: string; model: string | null; headers: ForwardedIdentityHeaders; /** The signature's own time, in seconds (#786). */ ts?: number };
 
 export type IdentityRefusalCode =
   | "identity_signature_required"
@@ -484,7 +484,7 @@ export class ForwardedIdentityCheck {
       if (used === "replayed") return refuse("identity_signature_replayed", parsed.kid);
       if (used === "full") return refuse("identity_replay_cache_full", parsed.kid);
     }
-    recordForwardedIdentity(req, { state: "signed", scope: parsed.scope, kid: parsed.kid, model: parsed.model, headers });
+    recordForwardedIdentity(req, { state: "signed", scope: parsed.scope, kid: parsed.kid, model: parsed.model, headers, ts: parsed.ts });
     return undefined;
   }
 
