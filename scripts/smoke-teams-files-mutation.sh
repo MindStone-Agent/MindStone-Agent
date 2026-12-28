@@ -56,27 +56,27 @@ the conversation's tenant over the file's|packages/mindstone-gateway/src/connect
 a hop's address isn't checked|packages/mindstone-gateway/src/connectors/teams-files.ts| : await checkedAddresses(url.hostname, publicHostRefused, signal);| : await checkedAddresses(url.hostname, () => false, signal);
 a redirect to http is followed|packages/mindstone-gateway/src/connectors/teams-files.ts|    if (!stubHop && url.protocol !== "https:") return unavailable("a redirect that isn't https");|    void stubHop;
 redirects aren't capped|packages/mindstone-gateway/src/connectors/teams-files.ts|      if (hop >= TEAMS_FILE_MAX_REDIRECTS) return unavailable("too many redirects");|      void hop;
-the capped read takes any size|packages/mindstone-gateway/src/connectors/teams-files.ts|      body = await readCappedBody(response, TEAMS_FILE_MAX_BYTES);|      body = await readCappedBody(response, 64 * 1024 * 1024);
+the capped read takes any size|packages/mindstone-gateway/src/connectors/teams-files.ts|      body = await readCappedBody(response, options.maxBytes);|      body = await readCappedBody(response, 64 * 1024 * 1024);
 a type that isn't read is fetched|packages/mindstone-gateway/src/connectors/teams-files.ts|  if (!responseTypes) return unsupported("a type that isn't read");|  if (!responseTypes) return fetchTeamsAttachment({ ...file, fileType: "txt" }, options);
-the response type isn't checked|packages/mindstone-gateway/src/connectors/teams-files.ts|    if (!NEUTRAL_RESPONSE_TYPES.has(responseType) && !responseTypes.includes(responseType)) {|    if (false) {
-bytes that aren't UTF-8 are read|packages/mindstone-gateway/src/connectors/teams-files.ts|      text = new TextDecoder("utf-8", { fatal: true }).decode(body);|      text = new TextDecoder("utf-8").decode(body);
+the response type isn't checked|packages/mindstone-gateway/src/connectors/teams-files.ts|    acceptsType: (responseType) => NEUTRAL_RESPONSE_TYPES.has(responseType) {PIPE}{PIPE} responseTypes.includes(responseType),|    acceptsType: () => true,
+bytes that aren't UTF-8 are read|packages/mindstone-gateway/src/connectors/teams-files.ts|    text = new TextDecoder("utf-8", { fatal: true }).decode(body);|    text = new TextDecoder("utf-8").decode(body);
 an address in the log line|packages/mindstone-gateway/src/connectors/teams-files.ts|  if (problem) return unavailable(`its address is ${problem}`);|  if (problem) return unavailable(`its address is ${problem} ${file.downloadUrl}`);
 the names' markdown isn't removed|packages/mindstone-gateway/src/connectors/teams-files.ts|    .replace(/[[\]()*_`<>#{PIPE}\\~"]/g, "")|    .replace(/[*]/g, "")
 a scheme in a name isn't broken|packages/mindstone-gateway/src/connectors/teams-files.ts|  cleaned = cleaned.replace(/:\/\//g, "\uFF1A//")|  cleaned = cleaned
 a long name isn't cut|packages/mindstone-gateway/src/connectors/teams-files.ts|  if (characters.length > 100) cleaned = |  if (characters.length > 999) cleaned = 
 the block isn't the Console's|packages/mindstone-gateway/src/connectors/teams-files.ts|}# "${file.name}"|}# ${file.name}
 more than 5 files are read|packages/mindstone-gateway/src/index.ts|  if (files.length > TEAMS_FILE_MAX_COUNT) return refuse(|  if (files.length > 99) return refuse(
-a refused file still sends the message|packages/mindstone-gateway/src/index.ts|    if (!files.ok) return;\n    if (files.block !== undefined) userText|    if (files.ok && files.block !== undefined) userText
+a refused file still sends the message|packages/mindstone-gateway/src/index.ts|    return { ok: false };\n  };|    return JSON.parse('{"ok":true,"images":[]}');\n  };
 the block and the message aren't joined the Console's way|packages/mindstone-gateway/src/index.ts|(files.block !== undefined) userText = `${files.block}|(files.block !== undefined) userText = `${files.block} 
 the name goes out while replies are reviewed|packages/mindstone-gateway/src/index.ts|    const replyText = reviewed {PIPE}{PIPE} name === undefined ? constant :|    const replyText = name === undefined ? constant :
 the refusal never names the file|packages/mindstone-gateway/src/index.ts|    const replyText = reviewed {PIPE}{PIPE} name === undefined ? constant : `${constant} ("${teamsQuotedFileName(name)}")`;|    const replyText = constant; void teamsQuotedFileName;
 a refusal under approval isn't allowlisted|packages/mindstone-gateway/src/index.ts|  teams_file_unsupported: TEAMS_FILE_UNSUPPORTED_TEXT,\n|
 a group chat's file is read|packages/mindstone-gateway/src/connectors/teams.ts|  if (activity.conversation?.conversationType !== "personal") return [];|  void activity;
-a NUL byte is read as text|packages/mindstone-gateway/src/connectors/teams-files.ts|    if (body.includes(0)) return unsupported("not text");|    void body;
+a NUL byte is read as text|packages/mindstone-gateway/src/connectors/teams-files.ts|  if (body.includes(0)) return unsupported("not text");|  void body;
 an empty file goes in the block|packages/mindstone-gateway/src/connectors/teams-files.ts|    if (!file.text) continue;|    void file;
-a message with only empty files gets no reply|packages/mindstone-gateway/src/index.ts|    else if (!userText) userText = TEAMS_ATTACHMENT_ONLY_TEXT;|    else if (!userText) return;
+a message with only empty files gets no reply|packages/mindstone-gateway/src/index.ts|    else if (!userText && files.images.length === 0) userText = TEAMS_ATTACHMENT_ONLY_TEXT;|    else if (!userText && files.images.length === 0) return;
 the token wait has no time limit|packages/mindstone-gateway/src/connectors/teams-files.ts|        bearer = await untilAborted(options.token(`${start.origin}/.default`, tenantId), AbortSignal.timeout(options.tokenTimeoutMs ?? TEAMS_FILE_TOKEN_TIMEOUT_MS));|        bearer = await options.token(`${start.origin}/.default`, tenantId);
-a file-only message is dropped|packages/mindstone-gateway/src/connectors/teams.ts|  if (!text && files.length === 0) return undefined;|  if (!text) return undefined;
+a file-only message is dropped|packages/mindstone-gateway/src/connectors/teams.ts|  if (!text && files.length === 0 && images.length === 0) return undefined;|  if (!text && images.length === 0) return undefined;
 EOT
 
 killed=0

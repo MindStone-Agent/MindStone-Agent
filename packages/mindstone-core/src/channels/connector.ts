@@ -34,12 +34,25 @@ export type ConnectorInboundFile = {
   fileType?: string;
 };
 
+/**
+ * An image pasted into an inbound message (#785: a Teams inline image, an `image/*` attachment on the Bot API).
+ * `contentUrl` is read only by the connector's fetch, with the connector's own token, and only when it is under
+ * `serviceUrl`, the inbound activity's (already checked against the connector's allowlist and its token's claim).
+ * Neither is written to a log, an audit line, the transcript or the message's `metadata`.
+ */
+export type ConnectorInboundImage = {
+  contentUrl: string;
+  serviceUrl: string;
+};
+
 export type ConnectorInboundMessage = {
   /** Connector-native message id (for dedup/acks). */
   messageId?: string;
   text: string;
   /** Files sent with the message (#785). Never stored or logged; see ConnectorInboundFile. */
   files?: ConnectorInboundFile[];
+  /** Images pasted into the message (#785). Never stored or logged; see ConnectorInboundImage. */
+  images?: ConnectorInboundImage[];
   senderId?: string;
   senderLabel?: string;
   chatId?: string;
@@ -221,6 +234,11 @@ export type MindStoneConnector = {
    * delivery queue and never retried: a late retry would show typing after the reply.
    */
   sendTyping?(ctx: ConnectorContext, target: { chatId: string }): Promise<void>;
+  /**
+   * Optional (#785): the token an inbound image is read with (Teams: the Bot Framework token). The caller sends it only
+   * to an image's contentUrl under its activity's serviceUrl, and never across a redirect to another host.
+   */
+  inboundImageToken?(ctx: ConnectorContext): Promise<string>;
   /** Optional connector-specific health probe for doctor/status. */
   probe?(ctx: ConnectorContext): Promise<{ ok: boolean; detail?: string }>;
 };
