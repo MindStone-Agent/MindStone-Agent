@@ -21,7 +21,8 @@
 #   (lockout) with Users' agents on, a Console that can't sign is refused before the build (checkout, clone) or, from its
 #             image, before anything stops or starts; an install whose Console signs isn't; with them off it proceeds
 #   (readme)  every bash block of README B5 step 7, to the section's Check (a source install's key, its rotation, and
-#             step 8's switch for Users' agents with its gateway restart), run as written; the step's block count must
+#             step 8's switch for Users' agents, its audit line and its gateway restart), run as written, while
+#             config.json keeps the gateway port the CLI checks health on; the step's block count must
 #             be the number of blocks this group runs, so a block added or removed fails the group, saying which
 #   (copyback): a file that can't be put back leaves no part-written file, doesn't stop the rest, and its copies are kept
 #   (stop) (unchecked): a half-failed build, a crash, an interrupt, a gateway check that can't run: all put back
@@ -1021,7 +1022,7 @@ print(len(blocks))
 PY
 )"
 if (( readme_found != readme_expected )); then
-  if (( readme_found > readme_expected )); then readme_which="a block was added"; else readme_which="a block was removed"; fi
+  if (( readme_found > readme_expected )); then readme_which="a block was added to the step, or one was taken off README_BLOCKS"; else readme_which="a block was removed from the step, or one was named in README_BLOCKS that the step doesn't have"; fi
   echo "README B5 step 7 has ${readme_found} bash blocks, and this group runs ${readme_expected}: ${readme_which}. Name each block in README_BLOCKS, run it below as written, and check what it does. No block was run."
 fi
 check "(readme) README B5 step 7 has the ${readme_expected} bash blocks this group runs (${readme_found} found)" '[[ "${readme_found}" == "${readme_expected}" ]]'
@@ -1048,6 +1049,10 @@ readme_wait_health() { local i; for ((i = 0; i < 300; i++)); do readme_health &&
 readme_pid() { tr -d '[:space:]' <"${README_DATA}/gateway/gateway.pid" 2>/dev/null || true; }
 readme_alive() { [[ -n "$1" ]] && kill -0 "$1" 2>/dev/null; }
 readme_multiuser() { node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(String((c.multiUser || {}).enabled))' "${README_DATA}/config.json"; }
+# The users_agents_turned_on lines the CLI wrote to the data folder's audit (0 when there is no audit yet).
+readme_audits() { [[ -f "${README_DATA}/admin/audit.jsonl" ]] || { echo 0; return; }; grep -c '"action":"users_agents_turned_on".*"source":"cli"' "${README_DATA}/admin/audit.jsonl" || true; }
+# The config's gateway.port, the port the CLI's own health checks (gateway start, restart, status) use.
+readme_port() { node -e 'const g = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).gateway || {}; console.log(g.port === undefined ? "absent" : String(g.port))' "${README_DATA}/config.json"; }
 readme_doctor() { DOCTOR_IDS="multiUser." doctor "${README_DIR}/checkout/.runtime" "${NO_ENV}" MINDSTONE_AGENT_DATA_DIR="${README_DATA}"; }
 # config_keys and verify read RUNTIME/data/config.json: the checkout's config, seen through a runtime folder.
 README_RT="${README_DIR}/rt"; mkdir -p "${README_RT}/data"
@@ -1081,13 +1086,23 @@ readme_steps() {
   readme_multiuser_before="$(readme_multiuser)"
   readme_doctor_before="$(readme_doctor)"
   readme_pid_before="$(readme_pid)"
+  readme_audit_before="$(readme_audits)"
+  # The CLI's restart checks health on config.json's gateway.port (19789 when it is absent), so block 5 runs only
+  # while the earlier blocks have kept it: a README change that drops it fails this row, and probes no other port.
+  readme_port_before="$(readme_port)"
+  check "(readme) before block 5, config.json keeps gateway.port ${README_GPORT}, the port the CLI's health checks use (it has ${readme_port_before})" '[[ "${readme_port_before}" == "${README_GPORT}" ]]'
   readme_ok=1
-  readme_run "${README_DIR}/block5.sh" || readme_ok=0
+  if [[ "${readme_port_before}" == "${README_GPORT}" ]]; then
+    readme_run "${README_DIR}/block5.sh" || readme_ok=0
+  else
+    readme_ok=0; echo "Block 5 was not run: config.json lost gateway.port, so the CLI's restart would check health on another port."
+  fi
   readme_wait_health || true
   readme_pid_after="$(readme_pid)"
   readme_doctor_after="$(readme_doctor)"
   check "(readme) block 5 (step 8) as written turns Users' agents on: off before, then multiUser.enabled true in config.json, and the doctor's multiUser.identity and multiUser.migration pass" '[[ "${readme_ok}" == 1 && "${readme_multiuser_before}" != true && "${readme_doctor_before}" == *"[pass] multiUser.migration: Users'"'"' agents are off; no migration is needed"* && "$(readme_multiuser)" == true && "${readme_doctor_after}" == *"[pass] multiUser.identity: Users'"'"' agents are on, and the user a request names is verified"* && "${readme_doctor_after}" == *"[pass] multiUser.migration: The multi-user migration marker is version 1"* && "${readme_doctor_after}" != *"[fail]"* ]]'
   check "(readme) block 5 (step 8) as written restarts the gateway: a new process answers /health on the checkout's port, and the one before it is gone" '[[ "${readme_pid_after}" != "${readme_pid_before}" ]] && readme_alive "${readme_pid_after}" && ! readme_alive "${readme_pid_before}" && readme_health'
+  check "(readme) block 5 (step 8) as written records the switch: one users_agents_turned_on audit line from the CLI, none before" '[[ "${readme_audit_before}" == 0 && "$(readme_audits)" == 1 ]]'
   check "(readme) every bash block of the step ran as written (blocks 1 to ${readme_found})" 'readme_all_ran'
   readme_cli gateway stop || true
 }

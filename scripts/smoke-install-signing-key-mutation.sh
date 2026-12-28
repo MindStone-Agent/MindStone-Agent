@@ -54,7 +54,9 @@
 #   E1  the entrypoint's canonical base64 check removed
 #   K27 README B5 step 8's block (the step's fifth) not run      K28 the step's expected block count back to 4
 #   K29 a bash block removed from the README copy's step         K30 a bash block added to the README copy's step
-# K27 to K30 must fail the one row named for them (not only a row of their group). K27 and K28 run a copy of the smoke
+#   K31 block 5 runs but isn't recorded as run (only the "every bash block ran" row can see it)
+#   K32 the Users' agents switch doesn't write its users_agents_turned_on audit line (switch.ts, built, put back)
+# K27 to K32 must fail the one row named for them (not only a row of their group). K27, K28 and K31 run a copy of the smoke
 # (SMOKE_ROOT this checkout), which must parse; K28 to K30 must also print the sentence saying a block was added or
 # removed. Each README copy's step blocks must parse as bash.
 set -euo pipefail
@@ -67,16 +69,25 @@ DOCTOR="packages/mindstone-core/src/doctor/doctor.ts"
 DOCTOR_JS="packages/mindstone-core/dist/doctor/doctor.js"
 cp -p "${DOCTOR}" "${T}/doctor.ts.orig"
 DOCTOR_SUM="$(shasum -a 256 "${DOCTOR}" | cut -d' ' -f1)"
+# The Users' agents switch (K32), written into the source and put back the same way.
+SWITCH="packages/mindstone-core/src/multi-user/switch.ts"
+SWITCH_JS="packages/mindstone-core/dist/multi-user/switch.js"
+cp -p "${SWITCH}" "${T}/switch.ts.orig"
+SWITCH_SUM="$(shasum -a 256 "${SWITCH}" | cut -d' ' -f1)"
 build_core() { npx tsc -b packages/mindstone-core >/dev/null; }
 anchors_only || build_core
 anchors_only || CLEAN_JS_SUM="$(shasum -a 256 "${DOCTOR_JS}" | cut -d' ' -f1)"
+anchors_only || CLEAN_SWITCH_JS_SUM="$(shasum -a 256 "${SWITCH_JS}" | cut -d' ' -f1)"
 completed=""
 cleanup() {
   local status=$?
   cp "${T}/doctor.ts.orig" "${DOCTOR}"
+  cp "${T}/switch.ts.orig" "${SWITCH}"
   if [[ "$(shasum -a 256 "${DOCTOR}" | cut -d' ' -f1)" != "${DOCTOR_SUM}" ]]; then echo "ERROR: ${DOCTOR} was not put back" >&2; status=1; fi
+  if [[ "$(shasum -a 256 "${SWITCH}" | cut -d' ' -f1)" != "${SWITCH_SUM}" ]]; then echo "ERROR: ${SWITCH} was not put back" >&2; status=1; fi
   build_core || status=1
   if [[ "$(shasum -a 256 "${DOCTOR_JS}" | cut -d' ' -f1)" != "${CLEAN_JS_SUM}" ]]; then echo "ERROR: the built doctor differs from the clean build after the run" >&2; status=1; fi
+  if [[ "$(shasum -a 256 "${SWITCH_JS}" | cut -d' ' -f1)" != "${CLEAN_SWITCH_JS_SUM}" ]]; then echo "ERROR: the built switch differs from the clean build after the run" >&2; status=1; fi
   rm -rf "${T}"
   if [[ -z "${completed}" && "${status}" -eq 0 ]]; then echo "ERROR: the mutation check stopped before its end" >&2; status=1; fi
   exit "${status}"
@@ -201,6 +212,18 @@ doctor_mutant() { # doctor_mutant ID TAG OLD NEW: written into the source, built
   build_core
   judge "${id}" "${tag}" "${out}" "${mrc}"
 }
+switch_row_mutant() { # switch_row_mutant ID ROW OLD NEW: written into switch.ts, built, put back; killed by the row ROW
+  local id="$1" row="$2" out mrc=0; shift 2
+  selected "${id}" || return 0
+  total=$((total + 1))
+  python3 "${T}/mutate.py" "${T}/switch.ts.orig" "${SWITCH}" "$@"
+  build_core || { echo "INVALID: ${id} does not build" >&2; exit 1; }
+  [[ "$(shasum -a 256 "${SWITCH_JS}" | cut -d' ' -f1)" != "${CLEAN_SWITCH_JS_SUM}" ]] || { echo "INVALID: ${id} didn't reach the built switch" >&2; exit 1; }
+  out="$(bash scripts/smoke-install-signing-key.sh </dev/null 2>&1)" || mrc=$?
+  cp "${T}/switch.ts.orig" "${SWITCH}"
+  build_core
+  judge_row "${id}" "${row}" "${out}" "${mrc}"
+}
 if anchors_only; then
   # Each kind's OLD NEW pairs, in order, on the file its real run copies from (the doctor's real run copies doctor.ts too).
   anchors_pairs() { local file="$1" id="$2"; shift 3; while (( $# >= 2 )); do anchors_edit "${file}" "$1" "$2"; shift 2; done; anchors_mutant "${id}"; }
@@ -208,6 +231,7 @@ if anchors_only; then
   entrypoint_mutant() { anchors_pairs scripts/docker-gateway-entrypoint.sh "$@"; }
   readme_mutant() { anchors_pairs README.md "$@"; }
   doctor_mutant() { anchors_pairs "${DOCTOR}" "$@"; }
+  switch_row_mutant() { anchors_pairs "${SWITCH}" "$@"; }
   # The row kinds carry ROW and SAYS before their pairs.
   anchors_row_pairs() { local file="$1" id="$2"; shift 4; anchors_pairs "${file}" "${id}" row "$@"; }
   readme_row_mutant() { anchors_row_pairs README.md "$@"; }
@@ -372,7 +396,9 @@ installer_mutant C3 copyback '    # Kept: on_exit_rollback removes the folder on
 readme_mutant K21 readme 'const keys = process.env.ONLY_THIS_KEY ? [] : ((c.gateway.consoleIdentity || {}).publicKeys || []).filter((k) => k !== pub);' 'const keys = [];'
 doctor_mutant K19 doctor '`key id${keyIds.length === 1 ? "" : "s"}: ${keyIds.join(", ")}`' 'undefined'
 doctor_mutant K20 doctor 'const stackConsoleOlder = env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS === "";' 'const stackConsoleOlder = false;'
-smoke_row_mutant K27 "(readme) block 5 (step 8) as written turns Users' agents on" "" '  readme_run "${README_DIR}/block5.sh" || readme_ok=0' '  :'
+smoke_row_mutant K27 "(readme) block 5 (step 8) as written turns Users' agents on" "" '    readme_run "${README_DIR}/block5.sh" || readme_ok=0' '    :'
+smoke_row_mutant K31 "(readme) every bash block of the step ran as written" "" '  basename "$1" >>"${README_DIR}/ran"' '  [[ "$1" == */block5.sh ]] || basename "$1" >>"${README_DIR}/ran"'
+switch_row_mutant K32 "(readme) block 5 (step 8) as written records the switch" 'if (action === "turned_on") input.audit(' 'if (false) input.audit('
 smoke_row_mutant K28 "(readme) README B5 step 7 has the 4 bash blocks this group runs (5 found)" "a block was added" 'readme_expected="${#README_BLOCKS[@]}"' 'readme_expected=4'
 readme_row_mutant K29 "(readme) README B5 step 7 has the 5 bash blocks this group runs (4 found)" "a block was removed" '   ```bash
    mindstone config --section multiUser --users-agents on --yes
@@ -390,7 +416,7 @@ readme_row_mutant K30 "(readme) README B5 step 7 has the 5 bash blocks this grou
 
 if anchors_only; then anchors_finish install-signing-key "exactly once"; fi
 expect="${MUTATION_EXPECT:-}"
-[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=72
+[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=74
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 if [[ -n "${expect}" && "${killed}" -lt "${expect}" ]]; then echo "ERROR: ${killed} mutants killed, ${expect} expected" >&2; exit 1; fi
 echo "Install signing key mutation check passed: ${killed} of ${total} mutants killed by the check named for their case."
