@@ -6,6 +6,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Changed
+- **Docs: a ban removes the Teams link (Teams link: honor account bans).** "Linking Teams to MindStone accounts" in TEAMS_SETUP.md now says the Console also revokes an account's Teams link when it bans the account (with `BAN_VIOLATIONS` on), retried until the gateway confirms it or the ban ends, and that a banned account can't get a link code or change its link's agent but can still see and remove its link. The gateway is unchanged; this ships with the MindStone Console change of the same name.
+
 ### Fixed
 - **`npm run smoke:updater` reads folder and file modes the same way on Linux and macOS (#825).** It read them with `stat -f '%Lp'` first, which on GNU coreutils is the file system's status, so the text it compared was not the mode alone and the smoke failed on every Linux host. The status folder (755), the backup (700) and the Console's database dump (600) are now read with `stat -c '%a'` first and `stat -f '%Lp'` as the fallback, as the other smokes do. `npm run smoke:updater-mutation` (new) proves the modes are still checked: its row R1 runs the smoke with a copy of the updater that leaves the status folder at 775, which must fail the smoke with "the status folder should be 755", and its mutant M1, a copy of the smoke with that check dropped, is killed by R1. The smoke takes `SMOKE_ROOT` and `SMOKE_UPDATER` for those copies.
 
