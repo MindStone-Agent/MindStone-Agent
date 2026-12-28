@@ -152,17 +152,17 @@ rollback_refused_build() {
   fi
 }
 # A run that stops after the stack's files are fetched and before the build (#590): the files only. Nothing was built.
+# Run only from on_exit_rollback, which already ignores INT, TERM and HUP.
 rollback_fetched_files() {
-  trap '' INT TERM
   ROLLBACK_FILES_ARMED=""
   if put_back_files; then
     printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was built, stopped or started: .env, compose.yml, librechat.yaml and console.env.example are as they were before this run." >&2
   fi
 }
 # .env and the files the run downloaded, from the copies main saved (byte for byte, with their modes, whatever the
-# umask when the run stops; .env's before this run first wrote it): each written beside itself, then renamed over it, so a file is the old one or the run's, never part of one (a
-# full disk). A file that can't be put back doesn't stop the others; then the saved copies (.env's among them) are kept
-# and named, and this returns 1.
+# umask when the run stops; .env's before this run first wrote it): each written beside itself, then renamed over it,
+# so a file is the old one or the run's, never part of one (a full disk). A file that can't be put back doesn't stop
+# the others; then the saved copies (.env's among them) are kept and named, and this returns 1.
 put_back_files() {
   local file failed=""
   if [[ -n "${ENV_FILE:-}" && -f "${ENV_FILE}" && -n "${ROLLBACK_FILES_DIR}" && -f "${ROLLBACK_FILES_DIR}/.env" ]]; then
@@ -207,9 +207,12 @@ service_image() {
 # Armed means the build has started and the stack hasn't: however the run ends (a crash under set -e or set -u, an
 # interrupt, a kill), the rollback runs. Decided by ROLLBACK_ARMED, never by $?: bash 3.2 gives an EXIT trap status 0
 # after an unbound-variable error, so an armed exit is made non-zero here. Before the build, from the fetch on
-# (ROLLBACK_FILES_ARMED), the files are put back the same way, a fail() included (#590).
+# (ROLLBACK_FILES_ARMED), the files are put back the same way, a fail() included (#590). The run is ending, so INT,
+# TERM and HUP are ignored from the handler's second line on: one arriving now can't exit from inside it and skip the
+# rollback. The status is read first, since trap itself sets $? to 0.
 on_exit_rollback() {
   local status=$?
+  trap '' INT TERM HUP
   if [[ -n "${ROLLBACK_ARMED:-}" ]]; then
     rollback_refused_build
     [[ "${status}" -ne 0 ]] || status=1

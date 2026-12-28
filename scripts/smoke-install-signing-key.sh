@@ -465,14 +465,14 @@ run() {
   : >"${CALLS}"; : >"${USERS_DB}"
   rc=0
   : >"${INSTALLER_PID_FILE}"
-  # Through launch.py: the installer with SIGINT at its default (not ignored, as a background job's is), and its pid
-  # in INSTALLER_PID_FILE, so a stub can interrupt it.
+  # Through launch.py: the installer with SIGINT at its default (not ignored, as a background job's is) and SIGHUP too
+  # (not ignored, as under nohup), and its pid in INSTALLER_PID_FILE, so a stub can interrupt it.
   out="$(PATH="${EXTRA_PATH:-}${EXTRA_PATH:+:}${STUB}:${PATH}" MINDSTONE_PROJECT="${project}" python3 "${TMP_DIR}/launch.py" bash "${RUN_INSTALLER:-${INSTALLER}}" --dir "${dir}" --without-updater --admin-email owner@example.com --console-port "${CPORT}" --gateway-port "${GPORT}" "$@" 2>&1 </dev/null)" || rc=$?
   if [[ -n "${SMOKE_DEBUG:-}" ]]; then echo "--- run rc=${rc}"; printf '%s\n' "${out}" | tail -n 15; fi
 }
 cat >"${TMP_DIR}/launch.py" <<'PY'
 import os, signal, subprocess, sys
-p = subprocess.Popen(sys.argv[1:], preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+p = subprocess.Popen(sys.argv[1:], preexec_fn=lambda: (signal.signal(signal.SIGINT, signal.SIG_DFL), signal.signal(signal.SIGHUP, signal.SIG_DFL)))
 open(os.environ["INSTALLER_PID_FILE"], "w").write(str(p.pid))
 p.wait()
 sys.exit(p.returncode if p.returncode >= 0 else 128 - p.returncode)
@@ -968,6 +968,20 @@ open(sys.argv[2], "w").write(s.replace(anchor, '  exit 0\n' + anchor) if s.count
 INJECT
 RUN_INSTALLER="${PB_EXIT0_INSTALLER}" run "${GW}" gwimgproj "${GW_ARGS[@]}"
 check "(prebuild) an exit 0 in the window (any bash): exits non-zero and says they are as they were" '[[ "${rc}" != 0 && "${out}" == *"${PB_MSG}"* ]] && prebuild_same'
+prebuild_start
+# An INT, a TERM and a HUP at the top of the exit handler (a copy of the installer sends them to itself there, after a
+# stop at the images that can't be read): ignored, so none of them exits from inside the handler and skips the rollback.
+PB_SIG_INSTALLER="${TMP_DIR}/install-stack-exit-signals.sh"
+python3 - "${RUN_INSTALLER:-${INSTALLER}}" "${PB_SIG_INSTALLER}" <<'INJECT'
+import sys
+s = open(sys.argv[1]).read()
+anchor = '  if [[ -n "${ROLLBACK_ARMED:-}" ]]; then\n'
+open(sys.argv[2], "w").write(s.replace(anchor, '  kill -INT $$; kill -TERM $$; kill -HUP $$\n' + anchor) if s.count(anchor) == 1 else "exit 0\n")
+INJECT
+touch "${INSPECT_DAEMON_ERR}"
+RUN_INSTALLER="${PB_SIG_INSTALLER}" run "${GW}" gwimgproj "${GW_ARGS[@]}"
+rm -f "${INSPECT_DAEMON_ERR}"
+check "(prebuild) an INT, a TERM and a HUP at the top of the exit handler: ignored, exits 1 with its own message and says they are as they were" '[[ "${rc}" == 1 && "${out}" == *"The stack'"'"'s images couldn'"'"'t be read (docker image inspect"* && "${out}" == *"${PB_MSG}"* ]] && prebuild_same && no_rollback_files'
 prebuild_start
 # A stop after the stack has started (the admin account can't be created) keeps the run's files: the stack runs them.
 PU="${TMP_DIR}/prebuild-after-up"

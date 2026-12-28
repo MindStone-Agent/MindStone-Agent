@@ -56,11 +56,13 @@
 #   PB5 the file rollback cleared only when the run ends, not before the stack starts (a later stop puts files back)
 #   PB6 .env put back from text, not its saved bytes
 #   PB7 .env saved at the fetch (after the run's own writes), not before them
-#   PB8 the file rollback can be cut short by TERM          PB9 a crash in the window (bash 3.2: status 0) exits 0
+#   PB8 the exit handler doesn't ignore INT, TERM and HUP (a signal there, or during the file rollback, skips it)
+#   PB9 a crash in the window (bash 3.2: status 0) exits 0
 #   PB10 the copy-back drops the files' modes (a stop under umask 077 leaves them 600)
 #   PB11 the file rollback armed only after the downloads    PB12 "as they were" said after a file failed to go back
 #   PB13 the file rollback cleared only after `up` (an up that fails puts files back under a half-started stack)
 #   PB14 the file rollback skipped when the EXIT status is 0 (a bash 3.2 crash)
+#   PB15 the exit handler ignores INT and TERM but not HUP (a HUP at its top skips the file rollback)
 #   E1  the entrypoint's canonical base64 check removed
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -351,9 +353,9 @@ installer_mutant PB7 prebuild '  cp -p "${ENV_FILE}" "${ROLLBACK_FILES_DIR}/.env
 ' '  cp -p "${ENV_FILE}" "${ROLLBACK_FILES_DIR}/.env"
   ROLLBACK_FILES_ARMED=1
 '
-installer_mutant PB8 prebuild "rollback_fetched_files() {
-  trap '' INT TERM
-" "rollback_fetched_files() {
+installer_mutant PB8 prebuild "  local status=\$?
+  trap '' INT TERM HUP
+" "  local status=\$?
 "
 installer_mutant PB9 prebuild '    rollback_fetched_files
     [[ "${status}" -ne 0 ]] || status=1
@@ -375,6 +377,9 @@ installer_mutant PB13 prebuild '  ROLLBACK_FILES_ARMED=""
   ROLLBACK_FILES_ARMED=""
 '
 installer_mutant PB14 prebuild '  elif [[ -n "${ROLLBACK_FILES_ARMED:-}" ]]; then' '  elif [[ -n "${ROLLBACK_FILES_ARMED:-}" && "${status}" -ne 0 ]]; then'
+installer_mutant PB15 prebuild "  trap '' INT TERM HUP
+" "  trap '' INT TERM
+"
 installer_mutant PB6 prebuild '    if cp -p "${ROLLBACK_FILES_DIR}/.env" "${ENV_FILE}.rollback" && mv' '    if (umask 077; text="$(cat "${ROLLBACK_FILES_DIR}/.env")"; if [[ -n "${text}" ]]; then printf '"'"'%s\n'"'"' "${text}" >"${ENV_FILE}.rollback"; else : >"${ENV_FILE}.rollback"; fi) && mv'
 installer_mutant C1 copyback '        if cp -p "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}.rollback" && mv -f "${INSTALL_DIR}/${file}.rollback" "${INSTALL_DIR}/${file}"; then :' '        if cp -p "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}"; then :'
 installer_mutant C2 copyback '        else rm -f "${INSTALL_DIR}/${file}.rollback"; failed+=" ${file}"; fi' '        else rm -f "${INSTALL_DIR}/${file}.rollback"; failed+=" ${file}"; break; fi'
@@ -388,7 +393,7 @@ doctor_mutant K20 doctor 'const stackConsoleOlder = env.MINDSTONE_CONSOLE_IDENTI
 
 if anchors_only; then anchors_finish install-signing-key "exactly once"; fi
 expect="${MUTATION_EXPECT:-}"
-[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=82
+[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=83
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 if [[ -n "${expect}" && "${killed}" -lt "${expect}" ]]; then echo "ERROR: ${killed} mutants killed, ${expect} expected" >&2; exit 1; fi
 echo "Install signing key mutation check passed: ${killed} of ${total} mutants killed by the check named for their case."
