@@ -9205,7 +9205,7 @@ function agentPersonaProblem(config: MindStoneConfig | undefined): (personaId: s
 /** #786: the caller's own check, made again just before the decision is applied (under the admin write lock), failed. */
 class ApprovalCallerRefused extends Error {
   constructor(readonly code: "not_allowed" | "paused" | "unavailable") {
-    super(code === "paused" ? "deciding approvals here is paused" : "the caller may no longer decide approvals");
+    super(code === "paused" ? "deciding approvals here is paused" : code === "unavailable" ? "the caller's link couldn't be read" : "the caller may no longer decide approvals");
     this.name = "ApprovalCallerRefused";
   }
 }
