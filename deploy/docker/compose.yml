@@ -261,7 +261,8 @@ networks:
   # Internal: MongoDB and the search index have no route out, and only the Console is on it with them.
   db:
     internal: true
-  # The gateway and the sandbox only. Internal: the sandbox has no route to the internet or the host.
+  # The gateway, the sandbox and the egress proxy only. Internal: the sandbox has no route to the internet or
+  # the host; its one way out is the egress proxy, which is also on `outbound`.
   sandbox:
     internal: true
   # The egress proxy's way out (#220). Only the egress proxy is on it.

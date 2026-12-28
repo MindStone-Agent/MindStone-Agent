@@ -193,7 +193,8 @@ export function resolveWeightableMemories(ids: readonly string[], options: { con
   const out = new Map<string, WeightableMemory>();
   let files: Map<string, MemoryDocument> | undefined;
   const fileDocs = () => (files ??= new Map((options.documents ?? discoverFileMemoryDocuments({ config: options.config, paths })).map((doc) => [doc.id, doc])));
-  const local = new Map((options.config?.memory?.localDocuments ?? []).map((doc) => [doc.id, doc]));
+  // A User agent's store never resolves the install's local documents (#531): they are the install's, not the store's.
+  const local = new Map((isUserAgentStore(paths) ? [] : (options.config?.memory?.localDocuments ?? [])).map((doc) => [doc.id, doc]));
   const dirs = fileStoreDirs(options.config, paths);
   const real = (path: string) => { try { return realpathSync(path); } catch { return undefined; } };
   const memoryRoot = real(dirs.memoryDir);

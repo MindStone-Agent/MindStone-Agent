@@ -36,6 +36,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-ollama-cloud-vision-mutation.XXXXXX")"
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 
@@ -61,7 +62,7 @@ cleanup() {
   if [[ -n "${CLEAN_BUILT:-}" && "$(built_sum)" != "${CLEAN_BUILT}" ]]; then echo "ERROR: the built files differ from the clean build after the run" >&2; exit 1; fi
   rm -rf "${BACKUP}"
 }
-trap cleanup EXIT
+if anchors_only; then trap 'rm -rf "${BACKUP}"' EXIT; else trap cleanup EXIT; fi
 
 # Replace exactly one occurrence of $2 with $3 in $1 (an error when it occurs zero or several times).
 mutate() {
@@ -80,10 +81,10 @@ echo "== Ollama Cloud vision mutation check =="
 bash -n scripts/smoke-ollama-cloud-vision.sh
 node --check scripts/stub-ollama-cloud-show.mjs
 node --check scripts/route-ollama-cloud.mjs
-build >/dev/null
-CLEAN_BUILT="$(built_sum)"
-echo "-- unmutated: the smoke passes"
-SKIP_BUILD=1 ./scripts/smoke-ollama-cloud-vision.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
+anchors_only || build >/dev/null
+anchors_only || CLEAN_BUILT="$(built_sum)"
+anchors_only || echo "-- unmutated: the smoke passes"
+anchors_only || SKIP_BUILD=1 ./scripts/smoke-ollama-cloud-vision.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 
 killed=0
 skipped=0
@@ -109,6 +110,7 @@ run_mutant() {
   build >/dev/null
   [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
 }
+if anchors_only; then mutate() { anchors_edit "$1" "$2" "$3"; }; run_mutant() { anchors_mutant "$1"; }; fi
 
 # (Written as a list so TypeScript doesn't narrow presetId and refuse the cloud test inside the block.)
 mutate "${GATEWAY_INDEX}" 'if (presetId === "ollama" || presetId === "ollama-cloud") {' 'if (["ollama"].includes(presetId)) {'
@@ -209,6 +211,7 @@ run_mutant M28 K2
 
 mutate "${CORE_MODELS}" '      if (!keyAccepted) keyRefused = true;' '      keyRefused = true;'
 run_mutant M29 K3
+if anchors_only; then anchors_finish ollama-cloud-vision "exactly once"; fi
 
 [[ "${skipped}" == 0 ]] || echo "(${skipped} mutants not run: ONLY=${ONLY})"
 echo "PASS: ${killed} of $((29 - skipped)) mutants run killed, each by its named assertion; every mutant built and parsed"

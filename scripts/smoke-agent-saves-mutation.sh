@@ -10,6 +10,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-saves-mutation.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 echo "== Agent saves mutation check =="
 
 rsync -a --exclude node_modules --exclude vendor --exclude .git ./ "${WORK}/tree/"
@@ -32,9 +33,9 @@ run_smoke() {
   grep -q "^Agent saves smoke test passed.$" "${WORK}/smoke.log"
 }
 
-build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
-if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated copy: smoke passes"
+anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes"
 
 # name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement
 MUTANTS=""
@@ -116,6 +117,7 @@ the saving and proposing lines are not added to the prompt|packages/mindstone-ga
 #408 security review L2: the transcript's record of a failed cleanup not read|packages/mindstone-gateway/src/agent-saves.ts|LEDGER_CLEANUP_FAILED.has(ledgerKey(sessionKey, paths)) {PIPE}{PIPE} entries.some(|LEDGER_CLEANUP_FAILED.has(ledgerKey(sessionKey, paths)) {PIPE}{PIPE} false && entries.some(
 #408 security review L3: every call past the cap searches the conversation|packages/mindstone-gateway/src/agent-saves.ts|      if (over <= AGENT_SAVE_MAX_PER_TURN) {|      if (over <= Infinity) {
 #408 security review L3: calls past twice the cap not recorded|packages/mindstone-gateway/src/agent-saves.ts|      else if (over === AGENT_SAVE_MAX_PER_TURN + 1) record(|      else if (false) record(
+#797 RE1 the render shows an item's text as written (the shared check removed)|packages/mindstone-core/src/memory/working-note.ts|`- [${item.class}] ${workingNoteFrameText(item.text)}`|`- [${item.class}] ${item.text}`
 EOT
 
 killed=0
@@ -132,7 +134,8 @@ if text.count(find) != 1:
     sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
 open(path, "w").write(text.replace(find, replace))
 PY
-  then broken+=("${name} (text not found once)"); continue; fi
+  then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
+  if anchors_only; then anchors_ok; continue; fi
   if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; continue; fi
   # The mutant is in what was built: the replacement is in the built file and the original is not.
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
@@ -152,10 +155,11 @@ PY
     echo "SURVIVED: ${name}"
   else
     killed=$((killed + 1))
-    # Which checks failed (units U*, gateway G*), and the first failure.
-    echo "killed: ${name} [$(grep -oE '^FAIL [UG][0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
+    # Which checks failed (units U*, gateway G*, the frame rows AS*), and the first failure.
+    echo "killed: ${name} [$(grep -oE '^FAIL ([UG][0-9]+|AS[0-9]+)' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
   fi
 done <<<"${MUTANTS}"
+if anchors_only; then anchors_finish agent-saves "exactly once"; fi
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
 
 if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi

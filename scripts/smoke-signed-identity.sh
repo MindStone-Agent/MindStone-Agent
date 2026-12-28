@@ -20,6 +20,8 @@
 #     4b. The same request signature twice: the second 401 identity_signature_replayed. After a restart, a signature
 #        dated the second before the new process launched: 401 identity_signature_before_restart (the smoke fails if
 #        the restart takes too long to tell that from an expiry).
+#     4c. With the gateway process started 4 s after the launch, the first signed request after the start's wait: 200
+#        (the wait counts from the gateway's first answer, which is never before its own start).
 #     5. A chat signature on /admin/status: 403 identity_signature_scope.
 #     6. One chat signature on three chat calls: all accepted. 6b. Dated 299 s back accepted, 301 s back refused with
 #        the "send it again" text.
@@ -30,7 +32,8 @@
 #        GET /admin/config never shows it; the doctor fails on each, naming its place.
 #     9. With the advanced-settings permission on, a signed Admin's config write adding a public key, or removing the
 #        keys: refused, nothing changed.
-#     11. No key, signature or signed message in the gateway log or /admin/logs; refusals logged with a user-id hash.
+#     11. No key, signature or signed message in the gateway log or /admin/logs; refusals logged with a user-id hash,
+#        the identity check's 413 for a signed body over 12 MiB included, with no body, signature or user id on its line.
 #     12. Admin surfaces must not serve Users' chats: the bare token can't list, read, inject into, send to, abort or
 #        continue (owner metadata.sessionKey) a User's Console session, or a case variant of its key, over HTTP, RPC
 #        over HTTP, RPC over WebSocket and the REST runs route; the session's transcript is unchanged; a signed Admin's
@@ -42,7 +45,7 @@
 #     17. /admin/status says whether the asking request's signature verified, and with which key.
 #     WS. A WebSocket upgrade with an unsigned claim: 401; with the bare token: accepted.
 #     12b. A default session stored on the host before enforcement that names a User's conversation is ignored (the bare
-#        token's turn uses the main session; the User's transcript is unchanged); the doctor names it.
+#        token's turn uses the main session; the User's transcript is unchanged); the doctor names it and exits non-zero.
 #     2 (header alone). An unsigned request with only a conversation id: 401.
 #   Mode "key, flag on": Users and the Admin signed; 19. a model-rule refusal is logged; unsigned refused; the bare token answers; the doctor has no
 #     identity failure. 20. Users' agents (#552), User 1 owning ua-s1a1 and User 2 owning ua-s2b1:
@@ -57,7 +60,7 @@
 #        and User 2's transcript unchanged.
 #     20e. /v1/models lists a User agent to its owner only; the bare token is listed none.
 #   Mode "key setting not readable as keys" (18): publicKeys as a string, a misspelled publicKey, then null: an
-#     unsigned and a signed claim are refused, the bare token answers, the doctor fails, the start log says no key is
+#     unsigned and a signed claim are refused, the bare token answers, the doctor fails and exits non-zero, the start log says no key is
 #     usable; a block under a misspelled name (consoleidentity, consoleIdentiy): the doctor warns and names it.
 #   Mode "no key, flag on" (16): every identity-bearing request is refused, signed or not; the bare token answers on the
 #     Admin agent; the doctor fails (identity.consoleKey); the start log says so, and has the warning for Users' agents
@@ -229,21 +232,48 @@ start_gateway() {
   local launched
   launched="$(date +%s)"
   echo "--- gateway start ${launched}" >>"${GATEWAY_LOG}"
-  ./scripts/start-gateway.sh >>"${GATEWAY_LOG}" 2>&1 &
+  # gateway_start_delay (check 4c only): the gateway process starts that many seconds after the launch, as on a loaded
+  # host. The subshell execs the launcher, which execs node, so gateway_pid is the gateway's own process.
+  ( if [[ -n "${gateway_start_delay:-}" ]]; then sleep "${gateway_start_delay}"; fi; exec ./scripts/start-gateway.sh ) >>"${GATEWAY_LOG}" 2>&1 &
   gateway_pid=$!
   local up=""
   for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && { up=1; break; }; sleep 0.25; done
   if [[ -z "${up}" ]]; then echo "FAIL the gateway did not start"; tail -n 30 "${GATEWAY_LOG}"; exit 1; fi
-  if [[ "${1:-}" != "--no-wait" ]]; then while [[ "$(date +%s)" -le "$((launched + 3))" ]]; do sleep 0.25; done; fi
+  # The restart rule counts from the gateway process's own start, which a loaded host can put seconds after the launch:
+  # count from when it first answers, which is never before it started.
+  local ready
+  ready="$(date +%s)"
+  if [[ "${1:-}" != "--no-wait" ]]; then while [[ "$(date +%s)" -le "$((ready + 3))" ]]; do sleep 0.25; done; fi
 }
 client() { (cd "${TEMP_RUNTIME}" && node --input-type=module -); }
+# The doctor, once per check (#713): its output in doctor_out and its exit in doctor_exit, and each check greps the
+# captured text. Never pipe the doctor into grep -q: under pipefail the pipeline's status is the doctor's, and grep -q
+# stops reading at its match, so the doctor's next write fails and the CLI exits 0. A doctor that fails then passed
+# only when grep won that race, and lost it under load.
+run_doctor() {
+  doctor_exit=0
+  doctor_out="$(./scripts/mindstone doctor 2>&1)" || doctor_exit=$?
+}
+# On a FAIL: the doctor's exit, then the check lines matching $1 (default: identity.*), each with its indented detail
+# line when it has one, colors stripped, at most 19 lines. The doctor names settings by place, never by value.
+doctor_detail() {
+  local clean
+  clean="$(sed $'s/\x1b\\[[0-9;]*m//g' <<<"${doctor_out}")"
+  echo "  the doctor exited ${doctor_exit}; its lines:"
+  DETAIL_RE="] (${1:-identity\\.})" awk 'n >= 19 { exit } $0 ~ ENVIRON["DETAIL_RE"] { print "    " $0; n++; keep = 1; next } keep && /^    / { print "    " $0; n++ } { keep = 0 }' <<<"${clean}"
+}
 # Only a failure or a warning: the doctor also has a pass line for identity.consoleKey (#394 key provisioning).
-doctor_identity() { ./scripts/mindstone doctor 2>&1 | grep -E "\[(fail|warn)\] identity\.consoleKey" || true; }
+doctor_identity() {
+  run_doctor
+  doctor_ident="$(grep -E "\[(fail|warn)\] identity\.consoleKey" <<<"${doctor_out}" || true)"
+}
 # The gateway log since its last start, and the start-log warning for Users' agents with no usable Console key.
 since_start() { awk '/^--- gateway start/{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}' "${GATEWAY_LOG}"; }
 NO_KEY_WARNING="[mindstone] Users' agents are on (multiUser.enabled), but no usable Console public key is set"
 start_warning() { # $1 = case label, $2 = present|absent
-  if since_start | grep -qF "${NO_KEY_WARNING}"; then local seen=present; else local seen=absent; fi
+  local start_log seen=absent
+  start_log="$(since_start)"
+  if grep -qF "${NO_KEY_WARNING}" <<<"${start_log}"; then seen=present; fi
   if [[ "${seen}" == "$2" ]]; then echo "ok $1 the start log's no-key warning for Users' agents: $2"; else echo "FAIL $1 the start log's no-key warning for Users' agents: $2 expected, $seen"; failed_blocks=$((failed_blocks + 1)); fi
 }
 
@@ -266,8 +296,9 @@ const history = await bare("GET", `/chat/history?sessionKey=${encodeURIComponent
 check("off: the bare token still reads a User's session (enforcement off)", history.status === 200 && history.body.entries?.length > 0, history.status);
 finish();
 JS
-doctor_off="$(doctor_identity)"
-if [[ -z "${doctor_off}" ]]; then echo "ok off: the doctor has no identity failure"; else echo "FAIL off: the doctor reports ${doctor_off}"; failed_blocks=$((failed_blocks + 1)); fi
+doctor_identity
+doctor_off="${doctor_ident}"
+if [[ -z "${doctor_off}" ]]; then echo "ok off: the doctor has no identity failure"; else echo "FAIL off: the doctor reports ${doctor_off}"; doctor_detail; failed_blocks=$((failed_blocks + 1)); fi
 stop_gateway
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -543,13 +574,21 @@ check("WS control: the bare token upgrades", (await upgrade({})) === "open");
 const conversationAlone = await raw("POST", "/v1/chat/completions", { "x-mindstone-conversation-id": "c-alone" }, JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: "x" }] }));
 check("2 a conversation id alone, unsigned: 401", conversationAlone.status === 401 && conversationAlone.body.code === "identity_signature_required", conversationAlone);
 
-// 11. Logs.
+// 11. Logs. First a signed request whose body is over the 12 MiB the identity check reads (#770): its 413 is logged
+// like every other refusal, and its line carries no body, signature or claimed user id (the rows below).
+const overLimitMarker = "over-limit-body-770-marker";
+const overLimitBody = overLimitMarker.padEnd(12 * 1024 * 1024 + 1, " ");
+const overLimitPath = "/admin/knowledgebases/documents/sources";
+const overLimitSig = signIdentity({ privateKey: KEY, scope: "request", method: "POST", target: overLimitPath, body: overLimitBody, headers: ADMIN });
+const overLimit = await raw("POST", overLimitPath, { ...ADMIN, [SIGNATURE_HEADER]: overLimitSig, ...ADMIN_CREDENTIAL }, overLimitBody);
 const logs = await call("GET", "/admin/logs?lines=500", { identity: ADMIN });
 const logText = gatewayLog() + JSON.stringify(logs.body.lines ?? []);
 const seed = process.env.SMOKE_PRIVATE_KEY.slice("ed25519-priv:".length);
 check("11 the gateway log records refusals", /\[identity\] refused identity_signature_required: POST \/v1\/chat\/completions kid=- user=[0-9a-f]{8}/.test(gatewayLog()), gatewayLog().split("\n").filter((l) => l.includes("[identity]")).slice(0, 5));
+check("11 the gateway log records the identity check's 413", new RegExp(`\\[identity\\] refused request_too_large: POST ${overLimitPath} kid=${process.env.SMOKE_KID} user=[0-9a-f]{8}`).test(gatewayLog()), { status: overLimit.status, code: overLimit.body.code, lines: gatewayLog().split("\n").filter((l) => l.includes("[identity]")).slice(-5) });
 check("11 no private key in the logs", !logText.includes(seed), "the seed appears");
-check("11 no signature in the logs", !logText.includes(sig6.slice(sig6.indexOf("sig=") + 4)) && !/sig=[A-Za-z0-9_-]{20}/.test(logText), "a signature appears");
+check("11 no signature in the logs", !logText.includes(sig6.slice(sig6.indexOf("sig=") + 4)) && !logText.includes(overLimitSig.slice(overLimitSig.indexOf("sig=") + 4)) && !/sig=[A-Za-z0-9_-]{20}/.test(logText), "a signature appears");
+check("11 no over-limit body in the logs", !logText.includes(overLimitMarker), "the body appears");
 check("11 no signed message in the logs", !logText.includes("mindstone-identity-v1"), "a message appears");
 check("11 no claimed user id in the refusal lines", !gatewayLog().split("\n").filter((l) => l.includes("[identity]")).some((l) => l.includes("6650f1c2a9b3e4d5f6a7b8")), "a user id appears");
 finish();
@@ -558,10 +597,13 @@ JS
 # 9b, continued: the doctor fails on the stored private key, naming its place.
 doctor_9b="$(./scripts/mindstone doctor 2>&1 || true)"
 if grep -q "fail.*identity.consoleKey.entries" <<<"${doctor_9b}" && grep -q "publicKeys\[1\]" <<<"${doctor_9b}" && ! grep -q "ed25519-priv:" <<<"${doctor_9b}"; then echo "ok 9b the doctor fails on a stored private key, by place"; else echo "FAIL 9b the doctor fails on a stored private key, by place"; failed_blocks=$((failed_blocks + 1)); fi
-if grep -A1 "\[fail\] identity.consoleKey.private" <<<"${doctor_9b}" | grep -q "gateway.consoleIdentity.privateKey" && ! grep -qi "ed25519-priv:" <<<"${doctor_9b}"; then echo "ok 9b the doctor fails on a private key beside the keys, by place"; else echo "FAIL 9b the doctor fails on a private key beside the keys, by place"; failed_blocks=$((failed_blocks + 1)); fi
+private_lines="$(grep -A1 "\[fail\] identity.consoleKey.private" <<<"${doctor_9b}" || true)"
+if grep -q "gateway.consoleIdentity.privateKey" <<<"${private_lines}" && ! grep -qi "ed25519-priv:" <<<"${doctor_9b}"; then echo "ok 9b the doctor fails on a private key beside the keys, by place"; else echo "FAIL 9b the doctor fails on a private key beside the keys, by place"; failed_blocks=$((failed_blocks + 1)); fi
 
-# 12b, continued: the doctor names the stored default.
-if ./scripts/mindstone doctor 2>&1 | grep -q "fail.*session.defaultSessionKey"; then echo "ok 12b the doctor fails on the stored default"; else echo "FAIL 12b the doctor fails on the stored default"; failed_blocks=$((failed_blocks + 1)); fi
+# 12b, continued: the doctor names the stored default, and exits non-zero.
+run_doctor
+if grep -q "fail.*session.defaultSessionKey" <<<"${doctor_out}"; then echo "ok 12b the doctor fails on the stored default"; else echo "FAIL 12b the doctor fails on the stored default"; doctor_detail "identity\.|session\.defaultSessionKey"; failed_blocks=$((failed_blocks + 1)); fi
+if [[ "${doctor_exit}" != "0" ]]; then echo "ok 12b the doctor exits non-zero on the stored default"; else echo "FAIL 12b the doctor exits non-zero on the stored default"; doctor_detail "identity\.|session\.defaultSessionKey"; failed_blocks=$((failed_blocks + 1)); fi
 
 # 4b, continued: the restart rule.
 stop_gateway
@@ -582,6 +624,18 @@ for (let i = 0; i < 24; i += 1) {
   await new Promise((resolve) => setTimeout(resolve, 250));
 }
 check("4b control: a fresh signature after the restart is accepted", after.status === 200, after);
+finish();
+JS
+# 4c. The start's wait counts from the gateway's first answer (#713): with the process started 4 s after the launch,
+# the first signed request after the wait is accepted. Counted from the launch, it lands inside the restart rule's 2 s.
+stop_gateway
+gateway_start_delay=4
+start_gateway
+gateway_start_delay=""
+block client <<'JS'
+import { ADMIN, call, check, finish } from "./client.mjs";
+const first = await call("GET", "/admin/status", { identity: ADMIN });
+check("4c the first signed request after a delayed gateway start: 200", first.status === 200 && first.body.identity?.verified === true, first);
 finish();
 JS
 stop_gateway
@@ -694,8 +748,9 @@ check("20e /v1/models lists each User their own agent only", JSON.stringify(l1) 
 check("20e the bare token is listed no User agent", l0.length === 0, l0);
 finish();
 JS
-doctor_on="$(doctor_identity)"
-if [[ -z "${doctor_on}" ]]; then echo "ok on: the doctor has no identity failure"; else echo "FAIL on: the doctor reports ${doctor_on}"; failed_blocks=$((failed_blocks + 1)); fi
+doctor_identity
+doctor_on="${doctor_ident}"
+if [[ -z "${doctor_on}" ]]; then echo "ok on: the doctor has no identity failure"; else echo "FAIL on: the doctor reports ${doctor_on}"; doctor_detail; failed_blocks=$((failed_blocks + 1)); fi
 stop_gateway
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -724,7 +779,9 @@ start_gateway
 if grep -q "\[identity\] gateway.consoleIdentity is set but holds no usable ed25519 public key" "${GATEWAY_LOG}"; then echo "ok 18 the start log says no key is usable"; else echo "FAIL 18 the start log says no key is usable"; failed_blocks=$((failed_blocks + 1)); fi
 for form in string misspelled null; do
   set_identity_block "${form}"
-  if ./scripts/mindstone doctor 2>&1 | grep -q "\[fail\] identity.consoleKey:"; then echo "ok 18 ${form} key setting: the doctor fails"; else echo "FAIL 18 ${form} key setting: the doctor fails"; failed_blocks=$((failed_blocks + 1)); fi
+  run_doctor
+  if grep -q "\[fail\] identity.consoleKey:" <<<"${doctor_out}"; then echo "ok 18 ${form} key setting: the doctor fails"; else echo "FAIL 18 ${form} key setting: the doctor fails"; doctor_detail; failed_blocks=$((failed_blocks + 1)); fi
+  if [[ "${doctor_exit}" != "0" ]]; then echo "ok 18 ${form} key setting: the doctor exits non-zero"; else echo "FAIL 18 ${form} key setting: the doctor exits non-zero"; doctor_detail; failed_blocks=$((failed_blocks + 1)); fi
   FORM="${form}" block client <<'JS'
 import { ADMIN, bare, chat, check, finish } from "./client.mjs";
 const form = process.env.FORM;
@@ -739,9 +796,13 @@ JS
 done
 # A block under another name isn't read: the doctor warns and names it.
 set_identity_block misnamed
-if ./scripts/mindstone doctor 2>&1 | grep -A1 "\[warn\] identity.consoleKey.name" | grep -q "gateway.consoleidentity"; then echo "ok 18 a misnamed block: the doctor warns and names it"; else echo "FAIL 18 a misnamed block: the doctor warns and names it"; failed_blocks=$((failed_blocks + 1)); fi
+run_doctor
+named="$(grep -A1 "\[warn\] identity.consoleKey.name" <<<"${doctor_out}" || true)"
+if grep -q "gateway.consoleidentity" <<<"${named}" && [[ "${doctor_exit}" == "0" ]]; then echo "ok 18 a misnamed block: the doctor warns and names it"; else echo "FAIL 18 a misnamed block: the doctor warns and names it"; doctor_detail; failed_blocks=$((failed_blocks + 1)); fi
 set_identity_block typo
-if ./scripts/mindstone doctor 2>&1 | grep -A1 "\[warn\] identity.consoleKey.name" | grep -q "gateway.consoleIdentiy"; then echo "ok 18 a misspelled block name (consoleIdentiy): the doctor warns and names it"; else echo "FAIL 18 a misspelled block name (consoleIdentiy): the doctor warns and names it"; failed_blocks=$((failed_blocks + 1)); fi
+run_doctor
+named="$(grep -A1 "\[warn\] identity.consoleKey.name" <<<"${doctor_out}" || true)"
+if grep -q "gateway.consoleIdentiy" <<<"${named}" && [[ "${doctor_exit}" == "0" ]]; then echo "ok 18 a misspelled block name (consoleIdentiy): the doctor warns and names it"; else echo "FAIL 18 a misspelled block name (consoleIdentiy): the doctor warns and names it"; doctor_detail; failed_blocks=$((failed_blocks + 1)); fi
 stop_gateway
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -766,8 +827,9 @@ const bareTurn = await bare("POST", "/v1/chat/completions", { model: "mindstone/
 check("16 the bare token still answers on the Admin agent", bareTurn.status === 200, bareTurn);
 finish();
 JS
-doctor_lock="$(doctor_identity)"
-if grep -q "\[fail\] identity.consoleKey:" <<<"${doctor_lock}"; then echo "ok 16 the doctor fails: identity.consoleKey"; else echo "FAIL 16 the doctor doesn't fail on the flag with no key: '${doctor_lock}'"; failed_blocks=$((failed_blocks + 1)); fi
+doctor_identity
+doctor_lock="${doctor_ident}"
+if grep -q "\[fail\] identity.consoleKey:" <<<"${doctor_lock}"; then echo "ok 16 the doctor fails: identity.consoleKey"; else echo "FAIL 16 the doctor doesn't fail on the flag with no key: '${doctor_lock}'"; doctor_detail; failed_blocks=$((failed_blocks + 1)); fi
 stop_gateway
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -806,8 +868,9 @@ const bareTurn = await bare("POST", "/v1/chat/completions", { model: "mindstone/
 check("16b an empty key list, flag on: the bare token still answers on the Admin agent", bareTurn.status === 200, bareTurn);
 finish();
 JS
-doctor_empty="$(doctor_identity)"
-if grep -q "\[fail\] identity.consoleKey:" <<<"${doctor_empty}"; then echo "ok 16b the doctor fails: identity.consoleKey"; else echo "FAIL 16b the doctor doesn't fail on an empty key list with the flag on: '${doctor_empty}'"; failed_blocks=$((failed_blocks + 1)); fi
+doctor_identity
+doctor_empty="${doctor_ident}"
+if grep -q "\[fail\] identity.consoleKey:" <<<"${doctor_empty}"; then echo "ok 16b the doctor fails: identity.consoleKey"; else echo "FAIL 16b the doctor doesn't fail on an empty key list with the flag on: '${doctor_empty}'"; doctor_detail; failed_blocks=$((failed_blocks + 1)); fi
 stop_gateway
 
 if [[ "${failed_blocks}" -gt 0 ]]; then

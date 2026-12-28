@@ -232,8 +232,11 @@ start_gateway
 advanced on
 expect "$(call PATCH /admin/config/tools '{"web":{"search":{"provider":"brave","tokenFile":"secrets/web-search-brave"}}}')" 200 "A2 the Brave key as a stored secret"
 expect "$(call PATCH /admin/config/channels '{"telegram":{"enabled":false,"tokenFile":"secrets/telegram-bot.token"}}')" 200 "A2 the Telegram card's token file"
-expect "$(call PATCH /admin/config/agents '{"myRoot":{"id":"myRoot","description":"an agent"}}')" 200 "A2 an agent named myRoot"
-expect "$(call PATCH /admin/config/agents '{"emptyRoot":{}}')" 200 "A2 an empty agent named emptyRoot"
+# A new id must be lowercase ASCII (#674), so the agent named like a file setting in camel case (myRoot) is one already
+# in the config, made by hand, that a save changes; a new empty agent is named exactly like one (root).
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); c.agents.myRoot={ id: "myRoot", description: "an agent" }; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+expect "$(call PATCH /admin/config/agents '{"myRoot":{"id":"myRoot","description":"an agent, changed"}}')" 200 "A2 a change to an agent named myRoot"
+expect "$(call PATCH /admin/config/agents '{"root":{}}')" 200 "A2 an empty agent named root"
 # A switch whose name ends like a file setting is a switch.
 expect "$(call PATCH /admin/config/memory '{"files":{"includeMemoryFiles":false}}')" 200 "A2 memory.files.includeMemoryFiles, a switch"
 stop_gateway
@@ -274,9 +277,15 @@ ROWS
 [[ "$(cksum <"${CONFIG}")" == "${CONFIG_SUM}" ]] || fail A4 "a refused id was written"
 advanced on
 expect "$(call PATCH /admin/config/routing '{"defaultAgentId":"default"}')" 200 "A4 a plain default agent id"
-# Spaces and capital letters stay allowed, as setup has always taken them.
-expect "$(call PATCH /admin/config/agents '{"My Agent":{"id":"My Agent"}}')" 200 "A4 an agent id with a space and capitals"
-expect "$(call PATCH /admin/config/routing '{"defaultAgentId":"My Agent"}')" 200 "A4 a default agent id with a space and capitals"
+# A space stays allowed in a new id; a capital letter is refused in a new id (#674: new keys are lowercase ASCII), while
+# one already in the config, made by hand, still saves, can be the default agent and can be deleted.
+expect "$(call PATCH /admin/config/agents '{"my agent":{"id":"my agent"}}')" 200 "A4 a new agent id with a space"
+expect "$(call PATCH /admin/config/agents '{"my agent":null}')" 200 "A4 deleting the new agent with a space"
+expect "$(call PATCH /admin/config/agents '{"Your Agent":{"id":"Your Agent"}}')" 422 "A4 a new agent id with capitals"
+grep -q 'must be lowercase ASCII' "${BODY}" || fail A4 "the refusal of a new id with capitals doesn't name the rule: $(cat "${BODY}")"
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); c.agents["My Agent"]={ id: "My Agent" }; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+expect "$(call PATCH /admin/config/agents '{"My Agent":{"id":"My Agent","description":"made by hand"}}')" 200 "A4 a change to an agent id with a space and capitals already in the config"
+expect "$(call PATCH /admin/config/routing '{"defaultAgentId":"My Agent"}')" 200 "A4 a default agent id with a space and capitals already in the config"
 expect "$(call PATCH /admin/config/routing '{"defaultAgentId":"default"}')" 200 "A4 the default agent id back"
 expect "$(call PATCH /admin/config/agents '{"My Agent":null}')" 200 "A4 deleting the agent with a space"
 stop_gateway

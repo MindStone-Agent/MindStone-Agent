@@ -18,6 +18,8 @@ import {
   readAgentDescription,
   agentDescriptionProblem,
   modelAllowlist,
+  modelAllowed,
+  isAgentModelAlias,
   resolveGatewayAuthRequirement,
   type MindStoneConfig,
   BUILT_IN_MINDSTONE_PROFILES,
@@ -532,9 +534,11 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "agents.*.defaultModel", value: isShortText },
   { pattern: "agents.*.contextWindowTokens", value: inRange(1024, 10_000_000) },
   { pattern: "agents.*.profileId", value: isId },
-  // Display text only: a client shows it under the agent's name. It names no
-  // variable, URL, file or directory, opens the agent to nobody and is never
-  // put in a prompt. One line, bounded, no control or format characters.
+  // The agent's purpose: a client shows it under the agent's name, other agents
+  // read it in the delegate tool's list, and an agent made on the Agents page to
+  // form its identity has it in its first formation prompt (#674). It names no
+  // variable, URL, file or directory and opens the agent to nobody. One line,
+  // bounded, no control or format characters.
   { pattern: "agents.*.description", value: isAgentDescription },
   // An agent's own persona and its delegation switches among the configured agents (#534): free for an
   // Admin. A persona is one already on the gateway (the agents PATCH refuses one that doesn't load) and
@@ -731,6 +735,57 @@ export function agentPersonaErrors(before: unknown, after: unknown, loads: (pers
     if (JSON.stringify(previous) === JSON.stringify(value)) continue;
     const problem = typeof value === "string" ? loads(value) : "is not a persona id";
     if (problem) errors.push({ path: `agents.${id}.persona`, error: `agents.${id}.persona names a persona that can't be used: ${problem}` });
+  }
+  return errors;
+}
+
+/** The refusal for a model outside the install's list (#534): the same words on the agents routes and the raw ones. */
+export const MODEL_NOT_ALLOWED_TEXT = "That model isn't in this install's list of available models. Choose one from the list, or add it to the list on the Models page.";
+/** The refusal for an agent left with no model while a list is set (#534). */
+export const MODEL_REQUIRED_TEXT = "An agent runs only on a model from this install's list of available models: give it one from the list, or set the install's default model (routing.defaultModel) to one.";
+
+function hasModel(value: unknown): boolean {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+/**
+ * The model changes a raw config save makes that the install's list doesn't allow (#534, G3): an agent runs only on a
+ * model from the Admin's list, so the raw routes can't get around it. Only while a list is set (unset, or one that
+ * can't be read, allows every model). Read in the config after the save, the list included.
+ * - A changed or new `agents.<id>.defaultModel` or `routing.defaultModel` must be on the list. An agent alias
+ *   (`mindstone/<agent>`) is a placeholder, not a model, and passes.
+ * - Clearing an agent's model (removed, null or "") passes while `routing.defaultModel` is set, which it then follows.
+ * - A new agent with no model is the same: it passes only while `routing.defaultModel` is set.
+ * - Clearing `routing.defaultModel` is refused: an agent with no model of its own would fall through to a model Pi
+ *   picks itself, which the list can't check.
+ * - A value already stored is never checked again on a save that doesn't change it (it keeps working; the doctor flags it).
+ */
+export function rawModelErrors(before: MindStoneConfig | undefined, after: MindStoneConfig | undefined): Array<{ path: string; error: string }> {
+  const allowlist = modelAllowlist(after);
+  if (allowlist.kind !== "list") return [];
+  const errors: Array<{ path: string; error: string }> = [];
+  const allowedModel = (value: string) => isAgentModelAlias(value, after) || modelAllowed(allowlist, value);
+  const installDefault = after?.routing?.defaultModel;
+  const installHasDefault = hasModel(installDefault);
+  if (JSON.stringify(before?.routing?.defaultModel) !== JSON.stringify(installDefault)) {
+    if (!installHasDefault) errors.push({ path: "routing.defaultModel", error: MODEL_REQUIRED_TEXT });
+    else if (!allowedModel(installDefault!)) errors.push({ path: "routing.defaultModel", error: MODEL_NOT_ALLOWED_TEXT });
+  }
+  const agentsBefore = (before?.agents ?? {}) as Record<string, unknown>;
+  const agentsAfter = (after?.agents ?? {}) as Record<string, unknown>;
+  for (const [id, entry] of Object.entries(agentsAfter)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const previousEntry = agentsBefore[id];
+    const isNew = !previousEntry || typeof previousEntry !== "object" || Array.isArray(previousEntry);
+    const previous = isNew ? undefined : (previousEntry as { defaultModel?: unknown }).defaultModel;
+    const value = (entry as { defaultModel?: unknown }).defaultModel;
+    if (!isNew && JSON.stringify(previous) === JSON.stringify(value)) continue;
+    const path = `agents.${id}.defaultModel`;
+    if (!hasModel(value)) {
+      if (!installHasDefault) errors.push({ path, error: MODEL_REQUIRED_TEXT });
+    } else if (typeof value === "string" && !allowedModel(value)) {
+      errors.push({ path, error: MODEL_NOT_ALLOWED_TEXT });
+    }
   }
   return errors;
 }

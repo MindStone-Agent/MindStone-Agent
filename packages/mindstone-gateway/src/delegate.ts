@@ -40,7 +40,9 @@ export type DelegateToolDefinition = {
 /** What a child's run ended with. `reason` is safe to show to the turn's audience. */
 export type DelegateChildOutcome =
   | { ok: true; text: string; proposalsDropped: boolean }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; code?: undefined }
+  /** The agent was removed (#675): `reason` is the whole answer, written for the model. */
+  | { ok: false; code: "agent_removed"; reason: string };
 
 function boundedInt(value: unknown, fallback: number, min: number, max: number): number {
   return typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
@@ -60,7 +62,7 @@ export function delegationLimits(config: MindStoneConfig | undefined): Delegatio
  * agent (a Console turn runs as `default`, a connector turn as routing.defaultAgentId), so both read as
  * routing.defaultAgentId when it is set. Otherwise one agent would be offered an alias of itself.
  */
-function canonicalAgentId(config: MindStoneConfig | undefined, id: string): string {
+export function canonicalAgentId(config: MindStoneConfig | undefined, id: string): string {
   const configuredDefault = config?.routing?.defaultAgentId;
   return id === "default" && typeof configuredDefault === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(configuredDefault) ? configuredDefault : id;
 }
@@ -366,6 +368,7 @@ export function createDelegateTool(input: {
           const why = timedOut ? `it took longer than ${Math.round(input.limits.timeoutMs / 1000)} s` : "the turn was stopped";
           return result(`${agent} did not answer: ${why}.`, { ok: false, agent, reason: timedOut ? "timeout" : "stopped" });
         }
+        if (!outcome.ok && outcome.code === "agent_removed") return result(outcome.reason, { ok: false, agent, reason: "agent_removed" });
         if (!outcome.ok) return result(`${agent} did not answer: ${outcome.reason}.`, { ok: false, agent, reason: "failed" });
         const notes = outcome.proposalsDropped
           ? [`(${agent}'s reply proposed actions for approval; they were not recorded. To do them, propose them yourself.)`]

@@ -9,6 +9,9 @@
 # Binds base+90 and base+92: serialize per smoke protocol. Synthetic sentinel values only; no live model calls.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The processes listening on a port, through lsof or ss; on a host with neither the smoke stops here, saying so (#705).
+source "${SCRIPT_DIR}/lib/port-listeners.sh"
+port_listeners_require
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-key-sources-smoke.XXXXXX")"
 TEMP_RUNTIME="$(cd "${TEMP_RUNTIME}" && pwd -P)"
@@ -17,7 +20,7 @@ GATEWAY_PORT="$((SMOKE_PORT_BASE + 90))"
 STUB_PORT="$((SMOKE_PORT_BASE + 92))"
 stop_gateway() {
   if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid; fi
-  for pid in $(lsof -t -nP -iTCP:"${GATEWAY_PORT}" -sTCP:LISTEN 2>/dev/null); do kill "${pid}" >/dev/null 2>&1 || true; done
+  stop_port_listeners "${GATEWAY_PORT}"
 }
 cleanup() {
   stop_gateway
@@ -50,9 +53,11 @@ export SMOKE_VAL_14="adm:${SMOKE_ADMIN_TOKEN}"
 SMOKE_VAL_15="$(node -e 'process.stdout.write(Buffer.from("ab" + process.env.SMOKE_GW_TOKEN).toString("base64url"))')"; export SMOKE_VAL_15
 # A connector's token variable (step 7) holding a value with the service token in it.
 export SMOKE_CONN_TOKEN="conn-${SMOKE_GW_TOKEN}"
-export SMOKE_VAL_2_API_KEY="${SMOKE_VAL_2}"
-export SMOKE_VAL_8_API_KEY="${SMOKE_VAL_8}"
-export SMOKE_VAL_10_API_KEY="${SMOKE_VAL_10}"
+# Each local provider's own variable holding a gateway credential (a local provider's key comes only from a
+# stored secret or MINDSTONE_LOCAL_<ID>_API_KEY).
+export MINDSTONE_LOCAL_OLLAMA_API_KEY="${SMOKE_VAL_2}"
+export MINDSTONE_LOCAL_LMSTUDIO_API_KEY="${SMOKE_VAL_8}"
+export MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY="${SMOKE_VAL_10}"
 mkdir -p "${PI_CODING_AGENT_DIR}" "${ROUTING_AGENT_DIR}" "${TEMP_RUNTIME}/work"
 : >"${STUB_LOG}"
 cd "${PROJECT_ROOT}"
@@ -359,8 +364,9 @@ echo "secret env.local: $(attempt -X POST "${BASE}/admin/secrets/env.local" -d '
 echo "provider env: $(attempt -X POST "${BASE}/admin/providers/ollama-cloud" -d '{"env":"MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES"}')"
 # The admin API's env registration: a variable the policy refuses is refused there too, before anything is
 # sent to the address given.
-for name in SMOKE_VAL_2_API_KEY SMOKE_VAL_8_API_KEY SMOKE_VAL_10_API_KEY; do
-  answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/openai-compatible" -d "{\"env\":\"${name}\",\"baseUrl\":\"http://127.0.0.1:${STUB_PORT}/reg-${name}/v1\"}")"
+for pair in ollama:MINDSTONE_LOCAL_OLLAMA_API_KEY lmstudio:MINDSTONE_LOCAL_LMSTUDIO_API_KEY openai-compatible:MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY; do
+  preset="${pair%%:*}" name="${pair#*:}"
+  answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/${preset}" -d "{\"env\":\"${name}\",\"baseUrl\":\"http://127.0.0.1:${STUB_PORT}/reg-${name}/v1\"}")"
   echo "registration ${name}: $(tr -d '\n' <<<"${answer}" | cut -c1-160)"
   [[ "${answer}" == *"(422)" && "${answer}" == *"gateway credential"* ]] || fail "the ${name} registration was not refused: ${answer}"
   ! grep -q "/reg-${name}/" "${STUB_LOG}" || fail "the ${name} registration reached the address given"
@@ -481,6 +487,10 @@ assert.throws(() => resolverModule.resolveConfigValueOrThrow(sentinel, 'API key 
   return true;
 });
 assert.equal(resolverModule.resolveConfigValue(sentinel), undefined, "the resolver resolved a refused value");
+// A command for a provider no rule pins, without the flag: the policy itself refuses it (nothing is run).
+assert.equal(resolverModule.resolveConfigValue("!printf ks-sentinel-command", undefined, { providerId: "p-key" }), undefined, "sink: a command for p-key resolved");
+// A gateway credential's variable, by its name alone (its value here is unrelated): the policy itself refuses it.
+assert.equal(resolverModule.resolveConfigValue("${SMOKE_GW_PASSWORD}", { SMOKE_GW_PASSWORD: "unrelated-value-5521" }, { providerId: "p-cred-3" }), undefined, "sink: p-cred-3's gateway credential variable resolved");
 
 // A Pi base without the policy hook: reported for the gateway's start, and the loaders won't use it.
 assert.equal(await providerKeySourceHookProblem(process.env.MINDSTONE_AGENT_ROOT!), undefined, "this Pi base is reported as lacking the hook");
@@ -615,7 +625,7 @@ echo "provider registration with that link: $(tr -d '\n' <<<"${answer}" | cut -c
 # An MCP server saved with a clean token whose stored secret later holds the gateway's credential (as one saved
 # before such values were refused): the doctor reports it, naming only the server.
 attempt -X POST "${BASE}/admin/permissions/advanced" -d '{"enabled":true,"confirm":"enable advanced settings"}' >/dev/null
-answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/secrets/ks-mcp2.secret" -d '{"value":"clean-mcp-token-5521"}')"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/secrets/ks-mcp2.secret" -d '{"value":"clean-mcp-token-5521","owner":"mcp:ks-mcp2"}')"
 [[ "${answer}" == *"(200)" ]] || fail "the stored secret ks-mcp2.secret could not be set up: ${answer}"
 answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/mcp/servers/ks-mcp2" -d '{"url":"https://mcp.example.com/mcp","secret":"ks-mcp2.secret"}')"
 [[ "${answer}" == *"(200)" ]] || fail "the MCP server ks-mcp2 could not be set up: ${answer}"

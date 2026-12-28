@@ -9,7 +9,8 @@ set -euo pipefail
 #   U2 (P2) a User agent's store is confined: every per-agent path and every file its helpers write is under
 #      <dataDir>/agents/<id>/ (the env and config overrides don't apply to it) and nothing in the default store
 #      changes; refused ids (bad pattern, unlisted, any while multiUser is off) are a typed AgentPathsError;
-#      a "ua-" config key works only while multiUser is off; an unknown non-"ua-" id is the default store
+#      a "ua-" config key works only while multiUser is off; an unknown non-"ua-" id is the default store; an
+#      entry this disk treats as the agent's name ("ß" for "ss", "ſ", "ﬁ"; probed per pair) refused, never read or written
 #   U3 (P3) the agent index and migration marker readers, and the doctor's multi-user lines (a fresh install
 #      has no multi-user warning); a new "ua-" config key is refused, an existing one never blocks a save
 #   U6 (#504 review) the web tools read the conversation level in the turn's own store
@@ -19,7 +20,7 @@ set -euo pipefail
 #      owner (the install's own client owns none), the agent's own store for its owner, the default store for any other id
 #   G1 (P5, P6) the gateway with multiUser off: turns on every surface run in the default store and create
 #      nothing under <dataDir>/agents/ (no "ua-" folder, no index.json); a "ua-" id is refused with a 404
-#      before anything is stored; an unknown non-"ua-" id still runs in the default store, as before
+#      before anything is stored; an unknown non-"ua-" id on /chat/send is refused with nothing stored (#779)
 #   G2 (P6) with multiUser on: an unlisted and a listed User agent are refused the same way; the refusal body
 #      is the same bytes for all four reasons on each surface, and the gateway keeps serving
 #   G3 (#504 review) a listed User agent's own turn, sent by its owner (#391's second slice: the owner check): every write in its store,
@@ -198,6 +199,9 @@ writeFileSync(join(D, "agents", "index.json"), JSON.stringify({ version: 1, agen
   { id: "ua-dang1", ownerKey: "user:five", name: "Dangling link", createdAt: NOW },
   { id: "ua-deep1", ownerKey: "user:six", name: "Link inside", createdAt: NOW },
   { id: "ua-case1", ownerKey: "user:seven", name: "Case twin", createdAt: NOW },
+  { id: "ua-ss1", ownerKey: "user:eight", name: "Fold ss", createdAt: NOW },
+  { id: "ua-s1", ownerKey: "user:eight", name: "Fold s", createdAt: NOW },
+  { id: "ua-fi1", ownerKey: "user:eight", name: "Fold fi", createdAt: NOW },
 ] }));
 const on = { multiUser: { enabled: true }, agents: { default: {}, helper: {} }, memory: { files: { memoryDir: base + "/override-memory", journalsDir: "override-journals" } }, knowledgebases: { dir: base + "/override-kbs" } };
 const off = { ...on, multiUser: { enabled: false } };
@@ -275,12 +279,34 @@ mkdirSync(join(D, "agents", "ua-deep1"), { recursive: true });
 symlinkSync(rt.transcriptDir, join(D, "agents", "ua-deep1", "transcripts"));
 const deep = core.tryPathsForAgent("ua-deep1", { config: on });
 if (deep.ok || deep.error.code !== "store_outside") F(`ua-deep1: a store folder that is a link was not refused (${deep.ok ? "ok" : deep.error.code})`);
-// A configured agent folder that differs only in case: on a case-insensitive disk it is ua-case1, so ua-case1 is refused.
+// A folder that differs only in case: on a case-insensitive disk it is ua-case1, so ua-case1 is refused. The folder of
+// an agent is found by its exact name in the agents folder (agentFolder), so it is refused on every disk, whatever
+// realpath returns there (Linux returns the name as given, even in a casefold folder).
 mkdirSync(join(D, "agents", "UA-CASE1"), { recursive: true });
-const caseInsensitive = existsSync(join(D, "agents", "ua-case1"));
 const twin = core.tryPathsForAgent("ua-case1", { config: on });
-if (caseInsensitive && (twin.ok || twin.error.code !== "store_outside")) F(`ua-case1: a folder named in another case was taken as its store (${twin.ok ? twin.paths.agentRoot : twin.error.code})`);
-if (!caseInsensitive && !twin.ok) F("ua-case1 was refused on a case-sensitive disk, where UA-CASE1 is another folder");
+if (twin.ok || twin.error.code !== "store_outside") F(`ua-case1: a folder named in another case was taken as its store (${twin.ok ? twin.paths.agentRoot : twin.error.code})`);
+// Spellings this disk may treat as the name of an agent that the listing rule alone does not ("\u00df" for "ss", "\u017f" for
+// "s", "\ufb01" for "fi" on macOS APFS and Linux casefold). Probed per pair the way the mutation suites probe case: the
+// other spelling is made, and this disk folds it when the plain name then exists. Where it folds, the store is refused
+// (the disk is asked when no entry has the exact name); on every disk, that folder is never read or written through
+// the store. This holds the guarantee the retired "P2 a folder in another case taken as the store" (realpath swap) held.
+mkdirSync(join(base, "fold-probe"), { recursive: true });
+for (const [plain, other] of [["ua-ss1", "ua-\u00df1"], ["ua-s1", "ua-\u017f1"], ["ua-fi1", "ua-\ufb011"]]) {
+  mkdirSync(join(base, "fold-probe", other));
+  const folds = existsSync(join(base, "fold-probe", plain));
+  mkdirSync(join(D, "agents", other));
+  writeFileSync(join(D, "agents", other, "IDENTITY.md"), "# TWIN-SECRET\n");
+  const resolved = core.tryPathsForAgent(plain, { config: on });
+  // What a turn does with the store it resolved: read its identity, write its todos.
+  let readSecret = false;
+  if (resolved.ok) {
+    readSecret = String(core.loadUserAgentIdentity(plain, resolved.paths.agentRoot, "x").identity?.identityMarkdown ?? "").includes("TWIN-SECRET");
+    core.writeTodoItems({ sessionKey: "agent:fold:main", items: [{ text: "planted", status: "pending" }] }, resolved.paths);
+  }
+  const left = readdirSync(join(D, "agents", other)).join(",");
+  if (readSecret || left !== "IDENTITY.md") F(`${plain}: its store reached ${JSON.stringify(other)}, which this disk treats as its name (secret read ${readSecret}, that folder now holds ${left})`);
+  if (folds && (resolved.ok || resolved.error.code !== "store_outside")) F(`${plain}: ${JSON.stringify(other)} in its place was not refused on a disk that folds them (${resolved.ok ? resolved.paths.agentRoot : resolved.error.code})`);
+}
 // With User agents on, the prefix in another case is refused; off, such an id is the default store as before.
 const upper = core.tryPathsForAgent("UA-abc1", { config: on });
 if (upper.ok || upper.error.code !== "invalid_agent_id") F(`UA-abc1 with multiUser on was not refused (${upper.ok ? upper.paths.store : upper.error.code})`);
@@ -494,7 +520,12 @@ writeFileSync(join(installKbs, "notes", "kb.json"), JSON.stringify({ name: "Note
 writeFileSync(join(installKbs, "notes", "sources", "n.md"), "# Notes\n\nThe Kestrelquill plan is INSTALL-KB-MARK.\n");
 if (!(await core.ingestMindStoneKnowledgebase(installKbs, "notes", {})).ok) F("U8", "control: the install KB did not ingest");
 const kbs = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/src/kb-search-tool.ts");
-const [kbTool] = kbs.kbSearchToolsForTurn({ config: { routing: { mode: "pi-session" }, knowledgebases: { dir: installKbs } }, audience: "agent_owner", components: {}, embedder: () => undefined, paths: userPaths });
+const kbConfig = { routing: { mode: "pi-session" }, knowledgebases: { dir: installKbs } };
+// kb_search reads with the built core it imports, so its knowledge bases are made by that core (a reader takes only
+// what its own knowledgebasesForTurn made).
+const builtCore = await import(process.env.PROJECT_ROOT + "/packages/mindstone-core/dist/index.js");
+const kbTurn = builtCore.knowledgebasesForTurn({ config: kbConfig, paths: userPaths, audience: "agent_owner", components: {}, grants: { documents: true, available: [], personaKnowledgebases: [] } });
+const [kbTool] = kbs.kbSearchToolsForTurn({ config: kbConfig, audience: "agent_owner", knowledgebases: kbTurn, embedder: () => undefined, paths: userPaths });
 if (!kbTool) F("U8", "control: kb_search not offered");
 const found = JSON.stringify(await kbTool.execute("u8", { query: "Kestrelquill plan" }));
 if (found.includes("INSTALL-KB-MARK")) F("U8", "a User agent searched the install knowledge bases");
@@ -536,14 +567,14 @@ grep -q 'Mock response' "${LOG_DIR}/body" || fail G1 "the REST turn has no reply
 [[ "$(post /v1/chat/completions '{"model":"mindstone/default","messages":[{"role":"user","content":"hello from completions"}]}')" == 200 ]] || fail G1 "a chat completions turn: $(cat "${LOG_DIR}/body")"
 [[ "$(post /v1/responses '{"model":"mindstone/default","input":"hello from responses"}')" == 200 ]] || fail G1 "a responses turn: $(cat "${LOG_DIR}/body")"
 [[ "$(post /agents/default/runs '{"text":"hello from an app"}')" == 200 ]] || fail G1 "an App Engine run: $(cat "${LOG_DIR}/body")"
-# An unknown id without the prefix: the default store, as before.
-[[ "$(post /chat/send '{"text":"hello someone","agentId":"someone-else"}')" == 200 ]] || fail G1 "an unknown non-ua agent id was refused: $(cat "${LOG_DIR}/body")"
+# An unknown id without the prefix (#779): refused, 404 model_not_found, with nothing stored and no model asked.
+G1_TRANSCRIPTS_BEFORE="$(transcripts)"
+[[ "$(post /chat/send '{"text":"hello someone","agentId":"someone-else"}')" == 404 ]] || fail G1 "an unknown non-ua agent id was not refused: $(cat "${LOG_DIR}/body")"
 BODY_FILE="${LOG_DIR}/body" node -e '
 const b = JSON.parse(require("node:fs").readFileSync(process.env.BODY_FILE, "utf8"));
-const t = b.entry?.text ?? "";
-if (b.ok !== true || b.entry?.agentId !== "someone-else" || !t.includes("Mock response")) process.exit(1);
-if (!require("node:fs").readdirSync(process.env.DATA + "/transcripts").length) process.exit(1);
-' || fail G1 "the unknown non-ua id did not run as before: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-400)"
+if (b.ok !== false || b.code !== "model_not_found" || b.persisted) process.exit(1);
+' || fail G1 "the unknown non-ua id was not refused with model_not_found: $(tr -d '\n' < "${LOG_DIR}/body" | cut -c1-400)"
+[[ "$(transcripts)" == "${G1_TRANSCRIPTS_BEFORE}" ]] || fail G1 "the refused unknown non-ua id stored something"
 
 # A "ua-" id with multiUser off: refused before anything is stored.
 COUNT_BEFORE="$(transcripts)"

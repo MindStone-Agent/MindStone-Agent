@@ -11,6 +11,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-user-agents-mutation.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 echo "== User agents mutation check =="
 
 rsync -a --exclude node_modules --exclude vendor --exclude .git ./ "${WORK}/tree/"
@@ -33,12 +34,14 @@ run_smoke() {
   grep -q "^User agents smoke test passed.$" "${WORK}/smoke.log"
 }
 
-build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
-if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated copy: smoke passes"
+anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes"
 
 # name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement | the FAIL text that must
-# kill it (the smoke's first failure must contain it: a failure of some other check is not a kill)
+# kill it (the smoke's first failure must contain it: a failure of some other check is not a kill). A mutant of more
+# than one edit in its file separates them with {ALSO}, in the text to find and in its replacement alike; each edit's
+# text must be found exactly once.
 #
 # Not here, with reasons (each is defense in depth behind a check that is mutated here, and stays):
 # - consoleTurnCaller's own owner check (it only decides the audience and the session key): with it skipped, every entry
@@ -51,6 +54,11 @@ echo "unmutated copy: smoke passes"
 #   spellings answer alike (A2 and N11 mutate the filtered lookups).
 # - allowNetwork for a User agent turn: it also needs the sandbox and the egress proxy, which this smoke doesn't run, so
 #   opening it changes nothing here (persona and skill proposals: X4b, X4).
+# Retired with #555 (exact identity): N8, "a model not written exactly falls back to default", and N8b and N8c, which
+# weakened the fold (looksLikeUserAgentModel) that #555 removed, so the line they mutated is gone. Since #779 a User's
+# model that spells a User agent another way is refused like any id the User can't use (GU2; the switch smoke's MU1
+# brings the default agent's answer back); the service token's and an Admin's refusal of such a model is M19 in
+# smoke-users-agents-switch-mutation.sh.
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
 C1 the owner check dropped|packages/mindstone-gateway/src/user-agents.ts|  return record !== undefined && typeof caller.ownerKey === "string" && caller.ownerKey === record.ownerKey;|  return record !== undefined;|FAIL UA2: the install got User 1
@@ -58,7 +66,7 @@ C2 owner compared by role|packages/mindstone-gateway/src/user-agents.ts|  return
 C3 an Admin owns every User agent|packages/mindstone-gateway/src/user-agents.ts|  return record !== undefined && typeof caller.ownerKey === "string" && caller.ownerKey === record.ownerKey;|  return record !== undefined && (caller.role === "admin" {PIPE}{PIPE} (typeof caller.ownerKey === "string" && caller.ownerKey === record.ownerKey));|FAIL UA2: an Admin got User 1
 C4 the install owns every User agent|packages/mindstone-gateway/src/user-agents.ts|  return record !== undefined && typeof caller.ownerKey === "string" && caller.ownerKey === record.ownerKey;|  return record !== undefined && (caller.role === "install" {PIPE}{PIPE} (typeof caller.ownerKey === "string" && caller.ownerKey === record.ownerKey));|FAIL UA2: the install got User 1
 C5 the refusal body says why|packages/mindstone-gateway/src/index.ts|    if (!store.ok) { // openai chat completions\n      sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT,|    if (!store.ok) { // openai chat completions\n      sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT + store.error.code,|FAIL GU2: chat completions, User 2 naming Atlas
-C6 a ua- model falls back to default|packages/mindstone-gateway/src/index.ts|  if (m && multiUserEnabled(config) && claimsUserAgent(m[1])) return m[1];|  if (m && process.env.NEVER_MUT === "1" && claimsUserAgent(m[1])) return m[1];|FAIL UA2: a User agent model fell back to default
+C6 a ua- model falls back to default|packages/mindstone-gateway/src/index.ts|  if (m && multiUserEnabled(config) && m[1].startsWith("ua-")) return m[1];|  if (m && process.env.NEVER_MUT === "1" && m[1].startsWith("ua-")) return m[1];|FAIL UA2: a User agent model fell back to default
 C7 chat completions takes the owner from the record|packages/mindstone-gateway/src/index.ts|turnAgentStore(agentId, loadedConfig.config, caller.caller);\n    if (!store.ok) { // openai chat completions|turnAgentStore(agentId, loadedConfig.config, { ...caller.caller, ownerKey: userAgentRecord(runtimePathsFromEnv().dataDir, agentId)?.ownerKey });\n    if (!store.ok) { // openai chat completions|FAIL GU2: chat completions, User 2 naming Atlas
 C8 responses takes the owner from the record|packages/mindstone-gateway/src/index.ts|turnAgentStore(agentId, loadedConfig.config, caller.caller);\n    if (!store.ok) { // openai responses|turnAgentStore(agentId, loadedConfig.config, { ...caller.caller, ownerKey: userAgentRecord(runtimePathsFromEnv().dataDir, agentId)?.ownerKey });\n    if (!store.ok) { // openai responses|FAIL GU2: responses, User 2 naming Atlas
 E1 REST chat/send skips the owner check|packages/mindstone-gateway/src/index.ts|turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);\n    if (!store.ok) { // rest chat/send|tryPathsForAgent(agentId, { config: loadedConfig.config });\n    if (!store.ok) { // rest chat/send|FAIL GU2: a refused request stored something
@@ -90,7 +98,7 @@ S2m RPC chat.abort takes a user: key|packages/mindstone-gateway/src/index.ts|   
 S3 abort by run id across stores|packages/mindstone-gateway/src/index.ts|[byId && byId.storeKey !== storeKey ?|[byId && byId.storeKey === "never-a-store" ?|FAIL UA8: a run in a User agent store was stopped by id
 S3b abort by session across stores|packages/mindstone-gateway/src/run-manager.ts|(storeKey === undefined {PIPE}{PIPE} run.storeKey === storeKey)|true|FAIL UA8: a run in a User agent store was stopped by session
 S3c a run recorded without its store|packages/mindstone-gateway/src/index.ts|    storeKey: agentStoreKey(agentPaths),\n    metadata: { provider: provider.id, model: model.id },|    metadata: { provider: provider.id, model: model.id },|FAIL UA10: a User agent run is recorded in store
-S4 a User agent turn on the install's single session|packages/mindstone-gateway/src/index.ts|        sessionKey: userAgentSessionKey(caller, agentId, forwarded.conversationId),|        sessionKey: gatewaySessionKey({ config, agentId, substrate: "openai", channel, chatType: "internal", senderId: caller.userId }),|FAIL GU1: the conversations are not each in their own session
+S4 a User agent turn on the install's single session|packages/mindstone-gateway/src/index.ts|        sessionKey: conversationTurnKey(userAgentSessionKey(caller, agentId, forwarded.conversationId), classificationPolicyFor(config), owned.paths),|        sessionKey: gatewaySessionKey({ config, agentId, substrate: "openai", channel, chatType: "internal", senderId: caller.userId }),|FAIL GU1: the conversations are not each in their own session
 S5 per-session state keyed by session key only|packages/mindstone-gateway/src/user-agents.ts|  return `${agentStoreKey(paths)}\u0000${sessionKey}`;|  return sessionKey;|FAIL UA3: two stores share a per-session state key
 T1 web tools for a User agent turn|packages/mindstone-gateway/src/index.ts|      ...(capabilities?.web === false ? [] : webToolsForTurn({|      ...(false ? [] : webToolsForTurn({|FAIL GU4: a User agent turn was offered web_fetch
 T2 MCP for a User agent turn|packages/mindstone-gateway/src/index.ts|  if (audience === "owner") return config?.routing?.pi?.noExtensions ? options :|  if (audience === "owner" {PIPE}{PIPE} audience === "agent_owner") return config?.routing?.pi?.noExtensions ? options :|FAIL UA4: a User agent turn runner
@@ -104,8 +112,8 @@ T8 no todo tool for a User agent turn|packages/mindstone-gateway/src/todo-tool.t
 T9 a persona for a User agent turn|packages/mindstone-gateway/src/index.ts|capabilities ? {} : input.route?.personaId|false ? {} : input.route?.personaId|FAIL GU4: a User agent turn was given PERSONA-MARK
 T10 the install invariants for a User agent turn|packages/mindstone-gateway/src/index.ts|documents: [...(capabilities ? [] : input.config?.memory?.localDocuments ?? []), ...fileMemoryDocuments]|documents: [...(input.config?.memory?.localDocuments ?? []), ...fileMemoryDocuments]|FAIL GU4: a User agent turn was given LOCALDOC-MARK
 T10b the install documents in a User agent recall|packages/mindstone-gateway/src/index.ts|            localDocuments: capabilities ? undefined : input.config?.memory?.localDocuments,|            localDocuments: input.config?.memory?.localDocuments,|FAIL GU4: a User agent turn recalled the install documents
-T11 KB recall reads the install folder for a User agent|packages/mindstone-core/src/knowledgebase/load.ts|  if (isUserAgentStore(options.paths)) {|  if (false) {|FAIL UA6: 
-T11b the turn gives KB recall no store|packages/mindstone-gateway/src/index.ts|              ...(capabilities ? { paths: agentPaths } : {}),|              ...({}),|FAIL GU4: a User agent turn does not recall its own Documents
+T11 KB recall reads the install folder for a User agent|packages/mindstone-core/src/knowledgebase/turn.ts|  if (!isUserAgentStore(paths)) {|  if (true) {|FAIL UA6: 
+T11b the turn gives KB recall no store|packages/mindstone-gateway/src/index.ts|      paths: agentPaths,\n      audience: input.audience,\n      components: turnComponents,{ALSO}createKnowledgebaseRecallProvider(turnKnowledgebases, { paths: agentPaths, embedder }){ALSO}      ...kbSearchToolsForTurn({\n        config: input.config,\n        paths: agentPaths,|      paths: defaultAgentPaths(agentPaths),\n      audience: input.audience,\n      components: turnComponents,{ALSO}createKnowledgebaseRecallProvider(turnKnowledgebases, { paths: defaultAgentPaths(agentPaths), embedder }){ALSO}      ...kbSearchToolsForTurn({\n        config: input.config,\n        paths: defaultAgentPaths(agentPaths),|FAIL GU4: a User agent turn does not recall its own Documents
 R1 the turn ignores Ranked Recall off|packages/mindstone-gateway/src/index.ts|enabled: capabilities ? capabilities.rankedRecall : |enabled: capabilities ? true : |FAIL GU1: Ranked Recall off (the record) still recalled
 R1b capabilities ignore the record|packages/mindstone-gateway/src/user-agents.ts|rankedRecall: record?.rankedRecall === true,|rankedRecall: true,|FAIL UA4: Ranked Recall is not the record
 R2 User turns recorded as not the owner|packages/mindstone-gateway/src/index.ts|      ownerTurn: audience === "owner" {PIPE}{PIPE} audience === "agent_owner",\n      ...(forwarded.userRole|      ownerTurn: audience === "owner",\n      ...(forwarded.userRole|FAIL GU1: control
@@ -123,11 +131,12 @@ L2 the install default used for a User agent|packages/mindstone-gateway/src/inde
 L3 a User agent with no model falls back to Pi|packages/mindstone-gateway/src/index.ts|  const fallback = config?.routing?.defaultModel;\n  return fallback && !isAgentModelAlias(fallback, config) ? fallback : undefined;|  return resolveAgentModelId({ config, agentId: record?.id ?? "default" });|FAIL UA10: no model to run on
 L3b the turn runs with no model|packages/mindstone-gateway/src/index.ts|  if (capabilities && !lockedModel) return { routed: true, status: 409,|  if (false) return { routed: true, status: 409,|FAIL UA10: no model to run on
 L3c the entry point asks the turn with no model|packages/mindstone-gateway/src/index.ts|  if (!locked) return NO_USER_AGENT_MODEL_TEXT;|  if (!locked) return undefined;|FAIL GU9: /v1/chat/completions
+L6 a User agent's own alias refused as an unknown model|packages/mindstone-gateway/src/turn-id-rule.ts|  if (input.audience !== "owner" {PIPE}{PIPE} isAgentModelAlias(requested, input.config)) return undefined;|  if (isAgentModelAlias(requested, input.config)) return undefined;|FAIL GU14: expected the agent's answer
 A1 User agent proposals listed to the Admin|packages/mindstone-gateway/src/index.ts|    const visible = store.list().filter((action) => approvalVisibleTo(action, undefined));|    const visible = store.list();|FAIL GU6: a User agent proposal is listed or counted for the Admin
 A2 a User agent proposal shown to the Admin|packages/mindstone-gateway/src/index.ts|(entry) => approvalVisibleTo(entry, undefined));\n    if (!action) {|(entry) => true);\n    if (!action) {|FAIL GU6: the Admin can see a User agent proposal
 A3 a User agent proposal approvable by anyone|packages/mindstone-core/src/channels/approval-actions.ts|  const action = store.get(id, (entry) => approvalVisibleTo(entry, options.ownerKey));|  const action = store.get(id);|FAIL UA5: deciding a User agent proposal
 A3b a User agent proposal rejectable by anyone|packages/mindstone-core/src/channels/approval-actions.ts|  let action = store.get(id, (entry) => approvalVisibleTo(entry, options.ownerKey));|  let action = store.get(id);|FAIL UA5: rejecting a User agent proposal
-A4 every proposal visible to everyone|packages/mindstone-core/src/channels/approval-actions.ts|  return action.ownerKey === undefined {PIPE}{PIPE} (ownerKey !== undefined && action.ownerKey === ownerKey);|  return true;|FAIL UA5: who may see a proposal
+A4 every proposal visible to everyone|packages/mindstone-core/src/channels/approval-actions.ts|  if (action.ownerKey === undefined) return ownerKey === undefined {PIPE}{PIPE} !ownerKey.startsWith("console:");\n  return ownerKey !== undefined && action.ownerKey === ownerKey;|  return true;|FAIL UA5: who may see a proposal
 A5 a User agent turn proposes without its owner|packages/mindstone-gateway/src/index.ts|      ...(input.audience === "agent_owner" ? { ownerKey: consoleUserOwnerKey(agentOwnerOfTurn(input.metadata)?.userId ?? "") } : {}),|      ...({}),|FAIL GU6: a User agent proposal has no owner key
 A5b proposals recorded without the owner key|packages/mindstone-core/src/channels/approval.ts|=> store.propose(params.ownerKey ? { ...action, ownerKey: params.ownerKey } : action),|=> store.propose(action),|FAIL UA5: a User agent turn proposal has no owner key
 A6 a User agent turn proposes connector mutations|packages/mindstone-gateway/src/index.ts|      allowConnectorMutations: input.audience !== "agent_owner",|      allowConnectorMutations: true,|FAIL GU6: a User agent turn recorded a connector mutation
@@ -137,14 +146,11 @@ A7b the CLI shows a User agent proposal|packages/mindstone-cli/src/index.ts|  co
 X1 the owner key compared in any case|packages/mindstone-gateway/src/user-agents.ts|  return record !== undefined && typeof caller.ownerKey === "string" && caller.ownerKey === record.ownerKey;|  return record !== undefined && typeof caller.ownerKey === "string" && caller.ownerKey.toLowerCase() === record.ownerKey.toLowerCase();|FAIL UA2: an owner key in another case owns the agent
 X4 skill proposals from a User agent turn|packages/mindstone-gateway/src/index.ts|    const allowSkill = input.audience === "owner";|    const allowSkill = input.audience === "owner" {PIPE}{PIPE} input.audience === "agent_owner";|FAIL GU6: a User agent turn recorded a skill_install
 X4b persona proposals from a User agent turn|packages/mindstone-gateway/src/index.ts|    const allowPersona = input.audience === "owner" && !input.scope;|    const allowPersona = (input.audience === "owner" {PIPE}{PIPE} input.audience === "agent_owner") && !input.scope;|FAIL GU6: a User agent turn recorded a persona_create
-X5 kb_search names the install knowledge bases for a User agent|packages/mindstone-gateway/src/kb-search-tool.ts|isUserAgentStore(turn.paths) ? userAgentKnowledgebasesDir(turn.paths!) : knowledgebasesDirFromConfig(turn.config)|knowledgebasesDirFromConfig(turn.config)|FAIL UA6: kb_search names an install knowledge base
+X5 kb_search names the install knowledge bases for a User agent|packages/mindstone-gateway/src/kb-search-tool.ts|  const listed = knowledgebasesOf(offered.documents, offered);|  const listed = knowledgebasesOf(offered.documents, { ...offered, kbDirOf: () => turn.config?.knowledgebases?.dir });|FAIL UA6: kb_search names an install knowledge base
 N5 a User agent turn gets skill lists|packages/mindstone-gateway/src/user-agents.ts|  return { skills: [], globalKnowledgebases: [], stepKnowledgebases: [] };|  return { skills: ["*"], globalKnowledgebases: [], stepKnowledgebases: [] };|FAIL UA4: a User agent turn components are not empty lists
 N5b one turn's lists shared with the next|packages/mindstone-gateway/src/user-agents.ts|  return { skills: [], globalKnowledgebases: [], stepKnowledgebases: [] };\n}|  return SHARED_UA_TURN_LISTS;\n}\nconst SHARED_UA_TURN_LISTS = { skills: [], globalKnowledgebases: [], stepKnowledgebases: [] };|FAIL UA4: one turn's lists reach the next
 N5c the turn ignores a User agent's lists|packages/mindstone-gateway/src/index.ts|const turnComponents = capabilities ? userAgentTurnComponents() : input.componentBounds|const turnComponents = capabilities && process.env.NEVER_MUT === "1" ? userAgentTurnComponents() : input.componentBounds|FAIL GU10: a User agent turn was offered an installed skill
 N6 a User agent store runs another agent|packages/mindstone-gateway/src/index.ts|  if (isUserAgentStore(agentPaths) && agentPaths.agentId !== input.agentId) return|  if (false) return|FAIL UA10: a User agent store ran for another agent
-N8 a model not written exactly falls back to default|packages/mindstone-gateway/src/index.ts|  if (multiUserEnabled(config) && looksLikeUserAgentModel(model)) return NOT_A_USER_AGENT_ID;|  if (false) return NOT_A_USER_AGENT_ID;|FAIL UA2: a model written
-N8b model spellings not folded|packages/mindstone-gateway/src/index.ts|  const folded = model.normalize("NFKC").replace(/[\s\p{Cc}\p{Cf}]/gu, "").toLowerCase();|  const folded = model.trim().toLowerCase();|FAIL UA2: a model written
-N8c two slashes not folded|packages/mindstone-gateway/src/index.ts|  return /^(mindstone\/+)?ua-/.test(folded);|  return /^(mindstone\/)?ua-/.test(folded);|FAIL UA2: a model written
 N9 the no-conversation part a conversation id can spell|packages/mindstone-gateway/src/user-agents.ts|export const NO_CONVERSATION_PART = "%no-conversation";|export const NO_CONVERSATION_PART = "no-conversation";|FAIL UA3: the key with no conversation
 N11 approval lookups match hidden proposals|packages/mindstone-core/src/channels/approval.ts|    const actions = visible ? this.#read().actions.filter(visible) : this.#read().actions;|    const actions = this.#read().actions;|FAIL UA5: deciding a User agent proposal
 L4b the turn runs a model Pi doesn't know|packages/mindstone-gateway/src/index.ts|  if (capabilities && lockedModel && !(await userAgentModelAvailable(input.config, lockedModel))) return|  if (capabilities && lockedModel && process.env.NEVER_MUT === "1") return|FAIL GU11: a model Pi doesn't know, called directly
@@ -158,7 +164,7 @@ SI3 the entry-point model check above setup-incomplete|packages/mindstone-gatewa
 B1 briefs read a stored level for a User agent owner|packages/mindstone-gateway/src/index.ts|  return Boolean(conversationId) && ownedUserAgents(config, caller).length === 0;|  return Boolean(conversationId);|FAIL UA9: the owner of a User agent has a brief read at a stored level
 I1 version 1 index not read|packages/mindstone-core/src/paths/agent.ts|= [1, 2];|= [2];|FAIL UA1: a version 1 entry
 I2 a version 1 entry has Ranked Recall off|packages/mindstone-core/src/paths/agent.ts| : true,\n      ...(typeof entry.updatedAt| : false,\n      ...(typeof entry.updatedAt|FAIL UA1: a version 1 entry
-I3 a version 2 model not checked|packages/mindstone-core/src/paths/agent.ts|      if (typeof entry.model !== "string" {PIPE}{PIPE} entry.model.length > 200 {PIPE}{PIPE} !RECORD_MODEL_ID.test(entry.model)) return problems.push(|      if (false) return problems.push(|FAIL UA1: version 2 entries with no model
+I3 a version 2 model not checked|packages/mindstone-core/src/paths/agent.ts|      if (entry.model !== null && !isRecordModelId(entry.model)) return problems.push(|      if (false) return problems.push(|FAIL UA1: version 2 entries with no model
 I4 a version 2 Ranked Recall not checked|packages/mindstone-core/src/paths/agent.ts|      if (typeof entry.rankedRecall !== "boolean") return problems.push(|      if (false) return problems.push(|FAIL UA1: version 2 entries with no model
 EOT
 killed=0
@@ -169,30 +175,40 @@ wrong=()
 while IFS='|' read -r name file find replace expect; do
   [[ -n "${name}" ]] || continue
   # MUTANT_FILTER (a regular expression): run only the mutants whose names match it.
-  if [[ -n "${MUTANT_FILTER:-}" && ! "${name}" =~ ${MUTANT_FILTER} ]]; then continue; fi
+  if ! anchors_only && [[ -n "${MUTANT_FILTER:-}" && ! "${name}" =~ ${MUTANT_FILTER} ]]; then continue; fi
   ran=$((ran + 1))
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import sys
-path, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|"), sys.argv[3].replace("\\n", "\n").replace("{PIPE}", "|")
+path = sys.argv[1]
+unescape = lambda value: value.replace("\\n", "\n").replace("{PIPE}", "|")
+# Several edits in one file are separated by {ALSO}, in the text to find and in its replacement alike.
+finds, replaces = sys.argv[2].split("{ALSO}"), sys.argv[3].split("{ALSO}")
+if len(finds) != len(replaces):
+    sys.exit(f"{len(finds)} texts to find and {len(replaces)} replacements")
 text = open(path).read()
-if text.count(find) != 1:
-    sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
-open(path, "w").write(text.replace(find, replace))
+for find, replace in zip(map(unescape, finds), map(unescape, replaces)):
+    if text.count(find) != 1:
+        sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
+    text = text.replace(find, replace)
+open(path, "w").write(text)
 PY
-  then broken+=("${name} (text not found once)"); continue; fi
+  then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
+  if anchors_only; then anchors_ok; continue; fi
   if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; continue; fi
   # The mutant is in what was built: the replacement is in the built file and the original is not.
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import sys, re
-src, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|"), sys.argv[3].replace("\\n", "\n").replace("{PIPE}", "|")
+src = sys.argv[1]
+unescape = lambda value: value.replace("\\n", "\n").replace("{PIPE}", "|")
 built = src.replace("/src/", "/dist/").replace(".ts", ".js")
 norm = lambda value: re.sub(r"\s+", " ", value).strip()
 text = norm(open(built).read())
-if norm(replace) not in text:
-    sys.exit(f"the mutant is not in {built}: {replace}")
-if text.count(norm(find)) > norm(replace).count(norm(find)):
-    sys.exit(f"the original is still in {built}: {find}")
+for find, replace in zip(map(unescape, sys.argv[2].split("{ALSO}")), map(unescape, sys.argv[3].split("{ALSO}"))):
+    if norm(replace) not in text:
+        sys.exit(f"the mutant is not in {built}: {replace}")
+    if text.count(norm(find)) > norm(replace).count(norm(find)):
+        sys.exit(f"the original is still in {built}: {find}")
 PY
   then broken+=("${name} (not in the build)"); continue; fi
   if run_smoke; then
@@ -208,6 +224,7 @@ PY
     echo "killed: ${name} [$(grep -oE '^FAIL (UA|GU)[0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
   fi
 done <<<"${MUTANTS}"
+if anchors_only; then anchors_finish user-agents "exactly once"; fi
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
 # A run of no mutants proves nothing: an empty list, or a filter that matches none, is a failure.
 if [[ "${ran}" -eq 0 ]]; then echo "no mutants ran (check MUTANT_FILTER)"; exit 1; fi

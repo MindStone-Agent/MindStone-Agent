@@ -177,6 +177,7 @@ The shape is the service-token check's, with a code: `{ "ok": false, "error": "<
 | 401 | `identity_signature_replayed` | a `request` signature already used |
 | 401 | `identity_signature_before_restart` | a `request` signature from before this gateway process started (section 5); the text says to send it again |
 | 403 | `identity_signature_scope` | a signature of the wrong scope for its route |
+| 413 | `request_too_large` | a `request`-scope body over 12 MiB, refused before its signature is verified |
 | 503 | `identity_replay_cache_full` | the replay set is full |
 
 A response never echoes the signature, the message, or which field failed. The gateway logs each refusal reason at

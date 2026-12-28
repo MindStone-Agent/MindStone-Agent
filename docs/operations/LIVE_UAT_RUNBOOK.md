@@ -95,7 +95,7 @@ context-composition stack the mock smokes can only prove structurally:
 - **KB recall in a live answer:** with an indexed KB
   (`mindstone kb ingest <id>`), ask a question the KB answers; confirm the
   reply reflects the KB summary and can cite the source when asked.
-- **Auto Recall relevance:** ask about something from an earlier session;
+- **Ranked Recall relevance:** ask about something from an earlier session;
   confirm recalled memory shapes the answer sensibly (not verbatim dumping).
 
 **Pass:** subjective — the composed prompt stack behaves as designed with a

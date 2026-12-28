@@ -4,7 +4,8 @@ set -euo pipefail
 # Users' agents at turn time (#391, second slice, part a). Non-live: a local model stub, no model is ever called.
 #   UA1 the agent index: version 1 still read (no model, Ranked Recall on), version 2 read, bad entries left out
 #   UA2 the owner check: turnAgentStore for the install, an Admin, the owner and another User; agentIdFromModel never
-#       turns a "ua-" model into "default" with Users' agents on, and is unchanged with them off
+#       turns an exact "ua-" model into "default", with Users' agents on or off (#555: off, it is refused, and a
+#       configured ua- agent id keeps working); any other spelling is "default" for a User, like an unknown id
 #   UA3 session keys: user:<user>:<agent>:<conversation>; the "user:" prefix kept; per-store state keys; the
 #       session-key readers (owner, conversation label)
 #   UA4 what a User agent's turn may use (capabilitiesForTurn and every tool gate)
@@ -18,7 +19,8 @@ set -euo pipefail
 #       off is off
 #   GU2 refusals: another User, an Admin and the install naming a User agent, on every entry point, get the same 404
 #       as an unknown id, with nothing stored; an agent folder holding a link is refused; an Admin's signed
-#       metadata.agentId is dropped (#394), so the turn is the Admin's own and never reaches a User agent's store
+#       metadata.agentId is dropped (#394), so the turn is the Admin's own and doesn't reach a User agent's store; a User's model that spells a
+#       User agent another way gets "That agent isn't available to you." (#779) on both routes, with nothing stored
 #   GU3 session keys on disk; a "user:" session key named by anyone is refused (an Admin's signed metadata.sessionKey
 #       is dropped, #394, so its turn stays in its own session)
 #   GU4 a User agent turn's tools, identity, persona and install documents (and the Admin turn's, as the control)
@@ -38,6 +40,8 @@ set -euo pipefail
 #        owner (not "not set up"); an agent with no model, or one the install lacks, gets the setup line, not a model 409,
 #        called directly and over HTTP (the entry points' model check is skipped there too)
 #       on Pi's default
+#   GU14 a User agent's own alias (mindstone/<ua-id>) with no routing.defaultModel still runs on the agent's model: the
+#        alias resolves to itself there, and it isn't refused as a model no provider has (#638)
 #   Binds gateway port base+120 (serialize per smoke protocol); starts a local model stub on a free port.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -154,17 +158,29 @@ if (store("ua-zzz9", on, ONE).ok || store("ua-a1", off, ONE).ok) F("UA2", "an un
 if (store("ua-a1", on, ua.turnCallerOf({ userId: "ONE", userRole: "user" }, true)).ok) F("UA2", "an owner key in another case owns the agent");
 for (const id of ["default", "helper", "someone"]) if (store(id, on, INSTALL).paths?.store !== "default") F("UA2", `${id} is not the default store`);
 if (gw.agentIdFromModel(on, "mindstone/ua-a1", undefined, "non_owner") !== "ua-a1") F("UA2", "a User agent model fell back to default with Users' agents on");
-if (gw.agentIdFromModel(on, "mindstone/UA-a1", undefined, "non_owner") !== "UA-a1") F("UA2", "the prefix in another case fell back to default with Users' agents on");
-if (gw.agentIdFromModel(off, "mindstone/ua-a1", undefined, "non_owner") !== "default") F("UA2", "with Users' agents off a ua- model no longer falls back as before");
-// A model that looks like a User agent but isn't written exactly is refused (never the default agent) with them on.
+// Exact identity (#555): only "mindstone/ua-" written exactly names a User agent; any other spelling resolves to the
+// default agent here, and the turn id rule in consoleTurnCaller refuses it for a User (#779) as it does for the service
+// token and Admins. It doesn't name a User agent's store.
+if (gw.agentIdFromModel(on, "mindstone/UA-a1", undefined, "non_owner") !== "default") F("UA2", "the prefix in another case did not fall back to default for a User with Users' agents on");
+// With Users' agents off (#555): a ua- model is refused, never answered by the default agent; a configured agent
+// whose id takes the prefix keeps working while off.
+{
+  const offId = gw.agentIdFromModel(off, "mindstone/ua-a1", undefined, "non_owner");
+  if (offId === "default" || store(offId, off, ONE).ok) F("UA2", `with Users' agents off a ua- model ran as ${offId}`);
+  if (gw.agentIdFromModel({ ...off, agents: { ...(off.agents ?? {}), "ua-a1": { id: "ua-a1" } } }, "mindstone/ua-a1", undefined, "owner") !== "ua-a1") F("UA2", "with Users' agents off a configured ua- agent stopped working");
+}
+// A model that looks like a User agent but isn't written exactly resolves to the default agent here (#555); the turn is
+// refused in consoleTurnCaller (#779, GU2).
 for (const model of ["MindStone/ua-a1", "mindstone/ua-a1 ", " mindstone/ua-a1", "ua-a1", "UA-a1", "mindstone/ ua-a1", "mindstone//ua-a1", "\u200bmindstone/ua-a1", "\uff4dindstone/ua-a1", "mindstone/\uff55\uff41-a1", "mindstone/ua\u0000-a1"]) {
   const id = gw.agentIdFromModel(on, model, undefined, "non_owner");
-  if (id === "default" || store(id, on, ONE).ok) F("UA2", `a model written ${JSON.stringify(model)} ran as ${id}`);
-  if (gw.agentIdFromModel(off, model, undefined, "non_owner") !== "default") F("UA2", `with Users' agents off ${JSON.stringify(model)} no longer falls back as before`);
+  if (id !== "default") F("UA2", `a model written ${JSON.stringify(model)} ran as ${id}, not the default agent`);
+  const offId = gw.agentIdFromModel(off, model, undefined, "non_owner");
+  if (offId !== "default") F("UA2", `with Users' agents off ${JSON.stringify(model)} ran as ${offId}, not the default agent`);
 }
 // Other strings that are not a ua- id keep the existing fallback to the default agent (the hyphen only).
 for (const model of ["mindstone/ua_a1", "mindstone/ua\u2010a1", "mindstone/helper-ua-a1"]) {
   if (gw.agentIdFromModel(on, model, undefined, "non_owner") !== "default") F("UA2", `${JSON.stringify(model)} no longer falls back to the default agent`);
+  if (gw.agentIdFromModel(off, model, undefined, "non_owner") !== "default") F("UA2", `with Users' agents off ${JSON.stringify(model)} no longer falls back to the default agent`);
 }
 console.log("UA2 ok");
 
@@ -188,7 +204,8 @@ console.log("UA3 ok");
 
 // UA4: what a User agent turn may use.
 const caps = ua.capabilitiesForTurn(on, userPaths, { rankedRecall: true });
-if (!caps || caps.web !== false || caps.delegate !== false || caps.rankedRecall !== true || Object.keys(caps).length !== 3) F("UA4", `capabilities: ${JSON.stringify(caps)}`);
+// Its knowledge base grants (#530): its own Documents, no install knowledge base and no persona's private one.
+if (!caps || caps.web !== false || caps.delegate !== false || caps.rankedRecall !== true || JSON.stringify(caps.knowledgebases) !== JSON.stringify({ documents: true, available: [], personaKnowledgebases: [] }) || Object.keys(caps).length !== 4) F("UA4", `capabilities: ${JSON.stringify(caps)}`);
 const comps = ua.userAgentTurnComponents();
 if (!Array.isArray(comps.skills) || comps.skills.length || !Array.isArray(comps.globalKnowledgebases) || comps.globalKnowledgebases.length || !Array.isArray(comps.stepKnowledgebases) || comps.stepKnowledgebases.length) F("UA4", `a User agent turn components are not empty lists: ${JSON.stringify(comps)}`);
 // Each turn gets its own lists: what one turn adds to them never reaches the next.
@@ -280,16 +297,22 @@ for (const [root, id, mark] of [[installKbs, "documents", "INSTALL-DOCS-MARK"], 
   if (!done.ok) F("UA6", `control: ${id} did not ingest: ${done.error}`);
 }
 const kbConfig = { ...on, knowledgebases: { dir: installKbs } };
-const userKb = JSON.stringify(core.discoverKnowledgebaseRecall({ config: kbConfig, paths: userPaths }).documents);
+// The turn's knowledge bases (knowledgebasesForTurn), as the gateway's turn decides them for each store.
+const userKbs = (config) => core.knowledgebasesForTurn({ config, paths: userPaths, audience: "agent_owner", components: {}, grants: { documents: true, available: [], personaKnowledgebases: [] } });
+const userKb = JSON.stringify(core.discoverKnowledgebaseRecall(userKbs(kbConfig), { paths: userPaths }).documents);
 if (!userKb.includes("OWN-DOCS-MARK")) F("UA6", "a User agent does not read its own Documents");
 if (userKb.includes("INSTALL-DOCS-MARK") || userKb.includes("INSTALL-NOTES-MARK")) F("UA6", "a User agent reads the install knowledge bases");
 if (userKb.includes("OWN-EXTRA-MARK")) F("UA6", "a User agent reads a knowledge base in its folder other than Documents");
 // kb_search names only the agent's own Documents knowledge base in its description, never an install KB's name.
 const kbTools = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/src/kb-search-tool.ts");
-const [userKbTool] = kbTools.kbSearchToolsForTurn({ config: { ...kbConfig, routing: { mode: "pi-session" } }, audience: "agent_owner", components: {}, paths: userPaths });
+// kb_search reads with the built core it imports: its knowledge bases are made by that same core, since a reader takes
+// only what its own knowledgebasesForTurn made.
+const builtCore = await import(process.env.PROJECT_ROOT + "/packages/mindstone-core/dist/index.js");
+const toolConfig = { ...kbConfig, routing: { mode: "pi-session" } };
+const [userKbTool] = kbTools.kbSearchToolsForTurn({ config: toolConfig, audience: "agent_owner", knowledgebases: builtCore.knowledgebasesForTurn({ config: toolConfig, paths: userPaths, audience: "agent_owner", components: {}, grants: { documents: true, available: [], personaKnowledgebases: [] } }), paths: userPaths });
 if (/INSTALL-NAME|INSTALL-DESC/.test(userKbTool?.description ?? "")) F("UA6", `kb_search names an install knowledge base for a User agent: ${userKbTool.description}`);
 if (!userKbTool || !userKbTool.description.includes("OWN-NAME documents")) F("UA6", `control: kb_search does not name the agent's own Documents: ${userKbTool?.description ?? "(no tool)"}`);
-const installKb = JSON.stringify(core.discoverKnowledgebaseRecall({ config: kbConfig }).documents);
+const installKb = JSON.stringify(core.discoverKnowledgebaseRecall(core.knowledgebasesForTurn({ config: kbConfig, paths: core.defaultAgentPaths(), audience: "owner", components: {} }), { paths: core.defaultAgentPaths() }).documents);
 if (!installKb.includes("INSTALL-DOCS-MARK") || installKb.includes("OWN-DOCS-MARK")) F("UA6", "control: the default store reads the install knowledge bases only");
 console.log("UA6 ok");
 
@@ -603,10 +626,21 @@ const unknownResp = await post("/v1/responses", { model: "mindstone/ua-zzz9", in
 if (unknownOai.status !== 404 || unknownResp.status !== 404) F("GU2", `control: an unknown id: ${unknownOai.status} ${unknownResp.status}`);
 const oaiCases = [
   ["User 2 naming Atlas", { model: "mindstone/ua-a1" }, who("user", "user-two", "r1")],
-  ["User 2 naming Atlas in another case", { model: "mindstone/UA-a1" }, who("user", "user-two", "r1")],
   ["an Admin naming Atlas", { model: "mindstone/ua-a1" }, who("admin", "user-admin", "r1")],
   ["the install naming Atlas in metadata", { model: "mindstone/default", metadata: { agentId: "ua-a1" } }, {}],
   ["User 1 naming an agent whose folder holds a link", { model: "mindstone/ua-l1" }, who("user", "user-one", "r1")],
+];
+for (const [label, body, headers] of oaiCases) {
+  const r = await post("/v1/chat/completions", { ...body, messages: [{ role: "user", content: "REFUSED-PROBE" }] }, headers);
+  if (r.status !== 404 || r.text !== unknownOai.text) F("GU2", `chat completions, ${label}: ${r.status} ${r.text.slice(0, 200)}`);
+  const s = await post("/v1/responses", { ...body, input: "REFUSED-PROBE" }, headers);
+  if (s.status !== 404 || s.text !== unknownResp.text) F("GU2", `responses, ${label}: ${s.status} ${s.text.slice(0, 200)}`);
+}
+// Exact identity (#555): a User's model that names Atlas another way than exactly is not an agent. It gets "That agent
+// isn't available to you." (#779), the same as any id the User can't use, with nothing stored; it doesn't reach Atlas's
+// store or any User agent's.
+const lookalikeCases = [
+  ["User 2 naming Atlas in another case", { model: "mindstone/UA-a1" }, who("user", "user-two", "r1")],
   ["User 2 naming Atlas with the prefix in another case", { model: "MindStone/ua-a1" }, who("user", "user-two", "r1")],
   ["User 2 naming Atlas with a trailing space", { model: "mindstone/ua-a1 " }, who("user", "user-two", "r1")],
   ["User 1 naming Atlas not written exactly", { model: "MindStone/ua-a1" }, who("user", "user-one", "r1")],
@@ -615,12 +649,16 @@ const oaiCases = [
   ["User 2 naming Atlas after a zero-width space", { model: "\u200bmindstone/ua-a1" }, who("user", "user-two", "r1")],
   ["User 2 naming Atlas with a full-width m", { model: "\uff4dindstone/ua-a1" }, who("user", "user-two", "r1")],
 ];
-for (const [label, body, headers] of oaiCases) {
-  const r = await post("/v1/chat/completions", { ...body, messages: [{ role: "user", content: "REFUSED-PROBE" }] }, headers);
-  if (r.status !== 404 || r.text !== unknownOai.text) F("GU2", `chat completions, ${label}: ${r.status} ${r.text.slice(0, 200)}`);
-  const s = await post("/v1/responses", { ...body, input: "REFUSED-PROBE" }, headers);
-  if (s.status !== 404 || s.text !== unknownResp.text) F("GU2", `responses, ${label}: ${s.status} ${s.text.slice(0, 200)}`);
+for (const [label, body, headers] of lookalikeCases) {
+  const r = await post("/v1/chat/completions", { ...body, messages: [{ role: "user", content: "LEARN-NONE LOOKALIKE-PROBE" }] }, headers);
+  const rj = (() => { try { return JSON.parse(r.text); } catch { return undefined; } })();
+  if (r.status !== 200 || rj?.choices?.[0]?.message?.content !== "That agent isn't available to you." || rj?.mindstone?.code !== "model_not_found") F("GU2", `chat completions, ${label}: not the User's refusal: ${r.status} ${r.text.slice(0, 200)}`);
+  const s = await post("/v1/responses", { ...body, input: "LEARN-NONE LOOKALIKE-PROBE" }, headers);
+  const sj = (() => { try { return JSON.parse(s.text); } catch { return undefined; } })();
+  if (s.status !== 404 || sj?.error?.message !== "That agent isn't available to you." || sj?.error?.code !== "model_not_found") F("GU2", `responses, ${label}: not the User's refusal: ${s.status} ${s.text.slice(0, 200)}`);
 }
+const lookalikeStored = grepData("LOOKALIKE-PROBE");
+if (lookalikeStored.length) F("GU2", `a User's refused lookalike of Atlas was stored: ${lookalikeStored.join(", ")}`);
 // An Admin naming Atlas in metadata (#394): a signed request's metadata.agentId is dropped for every role, so the turn
 // is the Admin's own, on the agent its model names (the default), and never reaches Atlas or any User agent's store.
 for (const [label, path, body] of [["chat completions", "/v1/chat/completions", { model: "mindstone/default", metadata: { agentId: "ua-a1" }, messages: [{ role: "user", content: "LEARN-NONE ADMIN-METADATA-PROBE" }] }], ["responses", "/v1/responses", { model: "mindstone/default", metadata: { agentId: "ua-a1" }, input: "LEARN-NONE ADMIN-METADATA-PROBE" }]]) {
@@ -895,6 +933,34 @@ if (existsSync(join(process.env.DATA, "agents", "ua-n1", "transcripts"))) F("an 
 console.log("GU9 ok");
 JS
 if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/nomodel.mjs" || continue_fail "FAIL GU9: (see above)"; else node "${UNIT_DIR}/nomodel.mjs" || fail GU9 "no model (see above)"; fi
+
+# --- GU14: a User agent's own alias with no routing.defaultModel (#638) ---
+# The alias then resolves to itself (mindstone/<ua-id>), which no provider has: it still names the agent, whose own model
+# answers. Still no routing.defaultModel (GU9's config); the agent has a model of its own.
+kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid
+python3 - <<'PY2'
+import json, os
+d = os.environ["DATA"]
+json.dump({"version": 2, "agents": [{"id": "ua-n2", "ownerKey": "console:user-one", "name": "Ownmodel", "description": "", "model": "stub/chat", "rankedRecall": True, "enabledPersonas": [], "skills": [], "sandbox": None, "createdAt": "2026-12-11T00:00:00Z", "updatedAt": "2026-12-11T00:00:00Z"}]}, open(d + "/agents/index.json", "w"))
+os.makedirs(d + "/agents/ua-n2", exist_ok=True)
+PY2
+start_gateway GU14
+cat >"${UNIT_DIR}/ownalias.mjs" <<'JS'
+import { readFileSync } from "node:fs";
+import { signFor } from "./identity.mjs";
+const F = (what) => { console.error(`FAIL GU14: ${what}`); process.exit(1); };
+// (GU14 is one group: SMOKE_CONTINUE needs nothing more here.)
+const headers = { authorization: `Bearer ${process.env.UA_GATEWAY_TOKEN}`, "content-type": "application/json", "x-mindstone-user-role": "user", "x-mindstone-user-id": "user-one", "x-mindstone-conversation-id": "n2-c1" };
+const chats = () => readFileSync(process.env.STUB_LEARNING_RECORD, "utf8").split("\n").filter(Boolean).filter((l) => JSON.parse(l).role === "chat").length;
+const before = chats();
+const body = JSON.stringify({ model: "mindstone/ua-n2", messages: [{ role: "user", content: "LEARN-NONE hello" }] });
+const res = await fetch(process.env.BASE + "/v1/chat/completions", { method: "POST", headers: signFor("POST", "/v1/chat/completions", body, headers), body });
+const text = await res.text();
+if (res.status !== 200 || text.includes("isn't available")) F(`expected the agent's answer, got ${res.status} ${text.replace(/\s*\n\s*/g, " ").slice(0, 300)}`);
+if (chats() !== before + 1) F(`expected one model request, got ${chats() - before}`);
+console.log("GU14 ok");
+JS
+if [[ "${SMOKE_CONTINUE:-}" == "1" ]]; then node "${UNIT_DIR}/ownalias.mjs" || continue_fail "FAIL GU14: (see above)"; else node "${UNIT_DIR}/ownalias.mjs" || fail GU14 "a User agent's own alias (see above)"; fi
 
 # --- GU13: an unconfigured install (no routing mode, #561), Users' agents on ---
 # The order in the turn: the ownership 404s, then setup-incomplete, then the model lock. Someone who doesn't own the agent

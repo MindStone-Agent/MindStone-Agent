@@ -7,9 +7,10 @@ export const AGENT_DESCRIPTION_MAX_CHARS = 160;
  * characters, the soft hyphen), unpaired surrogates, the line and paragraph
  * separators, a few letters that render as nothing, and a run of five or more
  * combining marks. Format characters include the zero-width joiner, so an
- * emoji built from several joined ones is refused too.
+ * emoji built from several joined ones is refused too. A starter identity on the
+ * Agents page is held to the same class, less line breaks and tabs (#674).
  */
-const AGENT_DESCRIPTION_REFUSED = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\u034F\u115F\u1160\u3164\uFFA0\u2800]|\p{M}{5,}/u;
+export const AGENT_DESCRIPTION_REFUSED = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\u034F\u115F\u1160\u3164\uFFA0\u2800]|\p{M}{5,}/u;
 
 /**
  * Reads an `agents.<id>.description` value: one line of display text that a
