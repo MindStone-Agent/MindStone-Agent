@@ -9,6 +9,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ### What's new for you
 - **Switch agents from Teams with `/agent`** (#772). In a 1:1 chat with the bot, a linked person sends `/agent` to list their own agents and `/agent <name>` to switch; the Console's Teams card shows the same choice. It never reaches a model, isn't stored, and never switches anything in a group chat or a channel, or while Teams replies wait for approval. Each switch is audited. See TEAMS_SETUP.md, "Switching agents from Teams".
 
+### Fixed
+- **`npm run smoke:updater` reads folder and file modes the same way on Linux and macOS (#825).** It read them with `stat -f '%Lp'` first, which on GNU coreutils is the file system's status, so the text it compared was not the mode alone and the smoke failed on every Linux host. The status folder (755), the backup (700) and the Console's database dump (600) are now read with `stat -c '%a'` first and `stat -f '%Lp'` as the fallback, as the other smokes do. `npm run smoke:updater-mutation` (new) proves the modes are still checked: its row R1 runs the smoke with a copy of the updater that leaves the status folder at 775, which must fail the smoke with "the status folder should be 755", and its mutant M1, a copy of the smoke with that check dropped, is killed by R1. The smoke takes `SMOKE_ROOT` and `SMOKE_UPDATER` for those copies.
+
 ## [0.3.21-beta] - 2026-12-28
 
 Tested with **MindStone Console 0.2.16-beta**.
