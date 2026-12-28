@@ -20,7 +20,10 @@
 #   (doctor)  the doctor's identity.consoleKey line for each case
 #   (lockout) with Users' agents on, a Console that can't sign is refused before the build (checkout, clone) or, from its
 #             image, before anything stops or starts; an install whose Console signs isn't; with them off it proceeds
-#   (readme)  README B5 step 7 (a source install's key, and its rotation) run as written
+#   (readme)  every bash block of README B5 step 7, to the section's Check (a source install's key, its rotation, and
+#             step 8's switch for Users' agents, its audit line and its gateway restart), run as written, while
+#             config.json keeps the gateway port the CLI checks health on; the step's block count must
+#             be the number of blocks this group runs, so a block added or removed fails the group, saying which
 #   (copyback): a file that can't be put back leaves no part-written file, doesn't stop the rest, and its copies are kept
 #   (stop) (unchecked): a half-failed build, a crash, an interrupt, a gateway check that can't run: all put back
 #   (clone) (fork) (verifier) (flag) (rollback): a cloned Console checked before anything is written; a git-URL Console
@@ -29,12 +32,13 @@
 # CONSOLE_GIT_DIR=<a mindstone-console clone>: the Console trees come from its refs (CONSOLE_OLD_REF, default
 # origin/main; CONSOLE_NEW_REF, default origin/feat/394-console-signing) instead of made-up ones.
 # INSTALLER (default install-stack.sh), ENTRYPOINT_ROOT (a folder with scripts/docker-gateway-entrypoint.sh, env.sh
-# and init-runtime.sh; default this checkout) and README_FILE run other copies (the mutation check does).
+# and init-runtime.sh; default this checkout) and README_FILE run other copies (the mutation check does). SMOKE_ROOT
+# (default the checkout this file is in) is the checkout a copy of this file runs against (the mutation check's copies).
 # Exit 0: passed. Exit 2: SKIP, a port it needs is in use. Anything else: a check failed.
 # shellcheck disable=SC2016
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="${SMOKE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 INSTALLER="${INSTALLER:-${ROOT}/install-stack.sh}"
 ENTRYPOINT_ROOT="${ENTRYPOINT_ROOT:-${ROOT}}"
 README_FILE="${README_FILE:-${ROOT}/README.md}"
@@ -44,6 +48,11 @@ TMP_DIR="$(cd -P "$(mktemp -d "${TMPDIR:-/tmp}/mindstone-install-signing-key.XXX
 completed=""
 cleanup() {
   local status=$?
+  # The (readme) group's gateway, if it is still running: stopped by the CLI, by the PID its own start recorded in
+  # this run's checkout.
+  if [[ -s "${TMP_DIR}/readme/checkout/.runtime/mindstone/gateway/gateway.pid" && -x "${TMP_DIR}/readme/bin/mindstone" ]]; then
+    HOME="${TMP_DIR}/readme/home" "${TMP_DIR}/readme/bin/mindstone" gateway stop --force >/dev/null 2>&1 || true
+  fi
   rm -rf "${TMP_DIR}"
   if [[ -z "${completed}" && "${status}" -eq 0 ]]; then echo "ERROR: the smoke stopped before its end" >&2; status=1; fi
   exit "${status}"
@@ -66,7 +75,9 @@ CPORT=$((BASE + 11))
 GPORT=$((BASE + 12))
 # A port a refused run asks for, which must not reach .env.
 OTHER_PORT=$((BASE + 13))
-for port in "${CPORT}" "${GPORT}" "${OTHER_PORT}"; do
+# The (readme) group's gateway, which README B5 step 8's block restarts.
+README_GPORT=$((BASE + 14))
+for port in "${CPORT}" "${GPORT}" "${OTHER_PORT}" "${README_GPORT}"; do
   if in_use "${port}"; then echo "SKIP: port ${port} is in use on this machine; nothing was checked." >&2; completed=1; exit 2; fi
 done
 [[ -f packages/mindstone-gateway/dist/identity-signature.js && -f packages/mindstone-core/dist/index.js ]] || { echo "Build first: npm run build:mindstone" >&2; exit 1; }
@@ -513,12 +524,14 @@ console.log(JSON.stringify({
 }));
 JS
 verify() { ROOT="${ROOT}" RUNTIME="$1" CONSOLE_ENV="$2" OLD_CONSOLE_ENV="${3:-}" node "${TMP_DIR}/verify.mjs"; }
-# doctor RUNTIME ENVFILE [EXTRA_VAR=VALUE...]: the doctor's identity.consoleKey lines, as JSON, with ENVFILE's variables.
+# doctor RUNTIME ENVFILE [EXTRA_VAR=VALUE...]: the doctor's identity.consoleKey lines (DOCTOR_IDS: the lines whose id
+# starts with it instead), with ENVFILE's variables.
 cat >"${TMP_DIR}/doctor.mjs" <<'JS'
 const { getMindStoneDoctorReport } = await import(`${process.env.ROOT}/packages/mindstone-core/dist/index.js`);
 const env = JSON.parse(process.env.DOCTOR_ENV);
 const report = getMindStoneDoctorReport({ env, inContainer: false });
-const lines = report.checks.filter((entry) => entry.id.startsWith("identity.consoleKey")).map((entry) => `[${entry.severity}] ${entry.id}: ${entry.title}${entry.detail ? ` (${entry.detail})` : ""}`);
+const ids = process.env.DOCTOR_IDS || "identity.consoleKey";
+const lines = report.checks.filter((entry) => entry.id.startsWith(ids)).map((entry) => `[${entry.severity}] ${entry.id}: ${entry.title}${entry.detail ? ` (${entry.detail})` : ""}`);
 console.log(lines.join("\n"));
 JS
 doctor() {
@@ -980,47 +993,120 @@ native_flag_doctor="$(doctor "${ER}" "${NO_ENV}")"
 check "(doctor) Users' agents on and no key, not a stack: fails, naming both fixes" '[[ "${native_flag_doctor}" == *"[fail] identity.consoleKey: Users'"'"' agents are on (multiUser.enabled), but no Console public key is configured"*"Update the Console to a release that signs and configure its key on the gateway host, or turn multiUser.enabled off"* ]]'
 check "(doctor) with the variable absent, the key set: passes naming the key id (the doctor reads config, not the variable)" '[[ "${no_var_doctor}" == *"[pass] identity.consoleKey: Signed identity is enforced with 1 Console key"* ]]'
 
-echo "== (readme) README B5 step 7, run as written, with its rotation =="
-# The step's bash blocks, in order: 1 the key, 2 the key into the Console's .env, 3 the public key into config.json,
-# 4 the rotation's new key. <checkout> and <console checkout> are this run's folders, and HOME a folder of its own.
-README_DIR="${TMP_DIR}/readme"; mkdir -p "${README_DIR}/home" "${README_DIR}/checkout/.runtime/mindstone/data" "${README_DIR}/console/mindstone"
-python3 - "${README_FILE}" "${README_DIR}" <<'PY'
+echo "== (readme) README B5 step 7, run as written, with its rotation and step 8's switch =="
+# The bash blocks from step 7 to the section's Check, in order, one line each: the blocks this group runs. The step's
+# count is checked against this list, so a block added to the README or removed from it fails the group; a new block
+# gets its line here, its run below as written, and a check of what it does.
+README_BLOCKS=(
+  "1 the Console's signing key, made once"
+  "2 the private key into the Console's .env"
+  "3 the public key into config.json"
+  "4 the rotation's new key"
+  "5 step 8: Users' agents on, and the gateway restarted"
+)
+readme_expected="${#README_BLOCKS[@]}"
+# <checkout> and <console checkout> are this run's folders, and HOME a folder of its own. The mindstone command is the
+# one a source install links onto PATH, for <checkout>: this tree's CLI with <checkout>/.runtime, on its own port.
+README_DIR="${TMP_DIR}/readme"; mkdir -p "${README_DIR}/home" "${README_DIR}/checkout/.runtime/mindstone/data" "${README_DIR}/console/mindstone" "${README_DIR}/bin"
+README_DATA="${README_DIR}/checkout/.runtime/mindstone"
+readme_found="$(python3 - "${README_FILE}" "${README_DIR}" <<'PY'
 import re, sys, textwrap
 text = open(sys.argv[1]).read()
 start = text.index("7. **Signed identity**")
 end = text.index("\n**Check:**", start)
 blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", text[start:end], re.S)]
-if len(blocks) != 4:
-    sys.exit("README B5 step 7 should have 4 bash blocks; it has %d" % len(blocks))
 for i, block in enumerate(blocks, 1):
     block = block.replace("<checkout>", sys.argv[2] + "/checkout").replace("<console checkout>", sys.argv[2] + "/console")
     open("%s/block%d.sh" % (sys.argv[2], i), "w").write(block)
+print(len(blocks))
 PY
-printf '{}\n' >"${README_DIR}/checkout/.runtime/mindstone/config.json"
+)"
+if (( readme_found != readme_expected )); then
+  if (( readme_found > readme_expected )); then readme_which="a block was added to the step, or one was taken off README_BLOCKS"; else readme_which="a block was removed from the step, or one was named in README_BLOCKS that the step doesn't have"; fi
+  echo "README B5 step 7 has ${readme_found} bash blocks, and this group runs ${readme_expected}: ${readme_which}. Name each block in README_BLOCKS, run it below as written, and check what it does. No block was run."
+fi
+check "(readme) README B5 step 7 has the ${readme_expected} bash blocks this group runs (${readme_found} found)" '[[ "${readme_found}" == "${readme_expected}" ]]'
+# gateway.port and MINDSTONE_AGENT_GATEWAY_PORT agree, as README B3's "Using another port" says they must.
+printf '{\n  "gateway": {\n    "port": %s\n  }\n}\n' "${README_GPORT}" >"${README_DATA}/config.json"
 printf 'APP_TITLE=MindStone Console\nMINDSTONE_IDENTITY_SIGNING_KEY=\n' >"${README_DIR}/console/mindstone/.env"
-readme_run() { HOME="${README_DIR}/home" ONLY_THIS_KEY="${ONLY_THIS_KEY:-}" bash -e "$1" >/dev/null 2>"${README_DIR}/err" || { echo "README block $1 failed: $(head -c 300 "${README_DIR}/err")"; return 1; }; }
+cat >"${README_DIR}/bin/mindstone" <<EOF
+#!/usr/bin/env bash
+exec env -i PATH="\${PATH}" HOME="\${HOME}" \${TMPDIR:+"TMPDIR=\${TMPDIR}"} MINDSTONE_AGENT_RUNTIME_DIR="${README_DIR}/checkout/.runtime" MINDSTONE_AGENT_GATEWAY_PORT="${README_GPORT}" node "${ROOT}/packages/mindstone-cli/bin/mindstone.js" "\$@"
+EOF
+chmod +x "${README_DIR}/bin/mindstone"
+readme_cli() { HOME="${README_DIR}/home" "${README_DIR}/bin/mindstone" "$@" >/dev/null 2>&1; }
+# readme_run FILE: one block, as written, in this group's HOME with the mindstone command on PATH; each block's file
+# name is kept in README_DIR/ran.
+: >"${README_DIR}/ran"
+readme_run() {
+  basename "$1" >>"${README_DIR}/ran"
+  PATH="${README_DIR}/bin:${PATH}" HOME="${README_DIR}/home" ONLY_THIS_KEY="${ONLY_THIS_KEY:-}" bash -e "$1" >/dev/null 2>"${README_DIR}/err" || { echo "README block $1 failed: $(head -c 300 "${README_DIR}/err")"; return 1; }
+}
+readme_all_ran() { local i; for ((i = 1; i <= readme_found; i++)); do grep -qxF "block${i}.sh" "${README_DIR}/ran" || return 1; done; }
 with_new_key() { sed 's|"$HOME/.mindstone-console-signing-key"|"$HOME/.mindstone-console-signing-key.new"|g' "$1" >"$1.new.sh"; printf '%s' "$1.new.sh"; }
+readme_health() { curl -sf --max-time 2 "http://127.0.0.1:${README_GPORT}/health" 2>/dev/null | grep -qE '"ok": *true'; }
+readme_wait_health() { local i; for ((i = 0; i < 300; i++)); do readme_health && return 0; sleep 0.1; done; return 1; }
+readme_pid() { tr -d '[:space:]' <"${README_DATA}/gateway/gateway.pid" 2>/dev/null || true; }
+readme_alive() { [[ -n "$1" ]] && kill -0 "$1" 2>/dev/null; }
+readme_multiuser() { node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(String((c.multiUser || {}).enabled))' "${README_DATA}/config.json"; }
+# The users_agents_turned_on lines the CLI wrote to the data folder's audit (0 when there is no audit yet).
+readme_audits() { [[ -f "${README_DATA}/admin/audit.jsonl" ]] || { echo 0; return; }; grep -c '"action":"users_agents_turned_on".*"source":"cli"' "${README_DATA}/admin/audit.jsonl" || true; }
+# The config's gateway.port, the port the CLI's own health checks (gateway start, restart, status) use.
+readme_port() { node -e 'const g = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).gateway || {}; console.log(g.port === undefined ? "absent" : String(g.port))' "${README_DATA}/config.json"; }
+readme_doctor() { DOCTOR_IDS="multiUser." doctor "${README_DIR}/checkout/.runtime" "${NO_ENV}" MINDSTONE_AGENT_DATA_DIR="${README_DATA}"; }
 # config_keys and verify read RUNTIME/data/config.json: the checkout's config, seen through a runtime folder.
 README_RT="${README_DIR}/rt"; mkdir -p "${README_RT}/data"
-readme_config() { cp "${README_DIR}/checkout/.runtime/mindstone/config.json" "${README_RT}/data/config.json"; }
-readme_ok=1
-for block in 1 2 3; do readme_run "${README_DIR}/block${block}.sh" || readme_ok=0; done
-readme_config
-check "(readme) the three steps run as written: the key file is 600, config.json gets one public key, the Console's .env one key line" '[[ "${readme_ok}" == 1 && "$(node -e "console.log((require(\"fs\").statSync(process.argv[1]).mode & 0o777).toString(8))" "${README_DIR}/home/.mindstone-console-signing-key")" == 600 && "$(grep -c "^MINDSTONE_IDENTITY_SIGNING_KEY=ed25519-priv:" "${README_DIR}/console/mindstone/.env")" == 1 && "$(config_keys "${README_RT}")" =~ ^\[\"ed25519:[A-Za-z0-9+/]{43}=\"\]$ ]]'
-check "(readme) the Console's key verifies against the gateway's config" '[[ "$(verify "${README_RT}" "${README_DIR}/console/mindstone/.env")" == *"\"own\":\"signed\""* ]]'
-cp "${README_DIR}/console/mindstone/.env" "${README_DIR}/console-before-rotation.env"
-readme_ok=1
-readme_run "${README_DIR}/block4.sh" || readme_ok=0
-readme_run "$(with_new_key "${README_DIR}/block3.sh")" || readme_ok=0
-readme_config
-two_keys="$(config_keys "${README_RT}")"
-readme_run "$(with_new_key "${README_DIR}/block2.sh")" || readme_ok=0
-ONLY_THIS_KEY=1 readme_run "$(with_new_key "${README_DIR}/block3.sh")" || readme_ok=0
-mv "${README_DIR}/home/.mindstone-console-signing-key.new" "${README_DIR}/home/.mindstone-console-signing-key"
-readme_config
-check "(readme) rotation as written: two keys while both are accepted, then only the new one" '[[ "${readme_ok}" == 1 && "${two_keys}" =~ ^\[\"ed25519:[^\"]+\",\"ed25519:[^\"]+\"\]$ && "$(config_keys "${README_RT}")" =~ ^\[\"ed25519:[A-Za-z0-9+/]{43}=\"\]$ ]]'
-readme_verify="$(verify "${README_RT}" "${README_DIR}/console/mindstone/.env" "${README_DIR}/console-before-rotation.env")"
-check "(readme) after the rotation the new key verifies and the old one is refused" '[[ "${readme_verify}" == *"\"own\":\"signed\""* && "${readme_verify}" == *"\"old\":\"identity_signature_invalid\""* ]]'
+readme_config() { cp "${README_DATA}/config.json" "${README_RT}/data/config.json"; }
+readme_steps() {
+  # The gateway is running first, as step B3 leaves it ("Start the gateway first (step B3)").
+  readme_cli gateway start || true
+  readme_wait_health || true
+  readme_started_pid="$(readme_pid)"
+  check "(readme) setup: the checkout's gateway is running, as step B3 leaves it, and answers /health on its port" 'readme_alive "${readme_started_pid}" && readme_health'
+  readme_ok=1
+  for block in 1 2 3; do readme_run "${README_DIR}/block${block}.sh" || readme_ok=0; done
+  readme_config
+  check "(readme) the three steps run as written: the key file is 600, config.json gets one public key, the Console's .env one key line" '[[ "${readme_ok}" == 1 && "$(node -e "console.log((require(\"fs\").statSync(process.argv[1]).mode & 0o777).toString(8))" "${README_DIR}/home/.mindstone-console-signing-key")" == 600 && "$(grep -c "^MINDSTONE_IDENTITY_SIGNING_KEY=ed25519-priv:" "${README_DIR}/console/mindstone/.env")" == 1 && "$(config_keys "${README_RT}")" =~ ^\[\"ed25519:[A-Za-z0-9+/]{43}=\"\]$ ]]'
+  check "(readme) the Console's key verifies against the gateway's config" '[[ "$(verify "${README_RT}" "${README_DIR}/console/mindstone/.env")" == *"\"own\":\"signed\""* ]]'
+  cp "${README_DIR}/console/mindstone/.env" "${README_DIR}/console-before-rotation.env"
+  readme_ok=1
+  readme_run "${README_DIR}/block4.sh" || readme_ok=0
+  readme_run "$(with_new_key "${README_DIR}/block3.sh")" || readme_ok=0
+  readme_config
+  two_keys="$(config_keys "${README_RT}")"
+  readme_run "$(with_new_key "${README_DIR}/block2.sh")" || readme_ok=0
+  ONLY_THIS_KEY=1 readme_run "$(with_new_key "${README_DIR}/block3.sh")" || readme_ok=0
+  mv "${README_DIR}/home/.mindstone-console-signing-key.new" "${README_DIR}/home/.mindstone-console-signing-key"
+  readme_config
+  check "(readme) rotation as written: two keys while both are accepted, then only the new one" '[[ "${readme_ok}" == 1 && "${two_keys}" =~ ^\[\"ed25519:[^\"]+\",\"ed25519:[^\"]+\"\]$ && "$(config_keys "${README_RT}")" =~ ^\[\"ed25519:[A-Za-z0-9+/]{43}=\"\]$ ]]'
+  readme_verify="$(verify "${README_RT}" "${README_DIR}/console/mindstone/.env" "${README_DIR}/console-before-rotation.env")"
+  check "(readme) after the rotation the new key verifies and the old one is refused" '[[ "${readme_verify}" == *"\"own\":\"signed\""* && "${readme_verify}" == *"\"old\":\"identity_signature_invalid\""* ]]'
+  # Block 5, step 8: Users' agents on (the CLI refuses with no Console key, which step 7 left in config.json), then
+  # the gateway restarted. Before it, Users' agents are off and the gateway is the one started above.
+  readme_multiuser_before="$(readme_multiuser)"
+  readme_doctor_before="$(readme_doctor)"
+  readme_pid_before="$(readme_pid)"
+  readme_audit_before="$(readme_audits)"
+  # The CLI's restart checks health on config.json's gateway.port (19789 when it is absent), so block 5 runs only
+  # while the earlier blocks have kept it: a README change that drops it fails this row, and probes no other port.
+  readme_port_before="$(readme_port)"
+  check "(readme) before block 5, config.json keeps gateway.port ${README_GPORT}, the port the CLI's health checks use (it has ${readme_port_before})" '[[ "${readme_port_before}" == "${README_GPORT}" ]]'
+  readme_ok=1
+  if [[ "${readme_port_before}" == "${README_GPORT}" ]]; then
+    readme_run "${README_DIR}/block5.sh" || readme_ok=0
+  else
+    readme_ok=0; echo "Block 5 was not run: config.json lost gateway.port, so the CLI's restart would check health on another port."
+  fi
+  readme_wait_health || true
+  readme_pid_after="$(readme_pid)"
+  readme_doctor_after="$(readme_doctor)"
+  check "(readme) block 5 (step 8) as written turns Users' agents on: off before, then multiUser.enabled true in config.json, and the doctor's multiUser.identity and multiUser.migration pass" '[[ "${readme_ok}" == 1 && "${readme_multiuser_before}" != true && "${readme_doctor_before}" == *"[pass] multiUser.migration: Users'"'"' agents are off; no migration is needed"* && "$(readme_multiuser)" == true && "${readme_doctor_after}" == *"[pass] multiUser.identity: Users'"'"' agents are on, and the user a request names is verified"* && "${readme_doctor_after}" == *"[pass] multiUser.migration: The multi-user migration marker is version 1"* && "${readme_doctor_after}" != *"[fail]"* ]]'
+  check "(readme) block 5 (step 8) as written restarts the gateway: a new process answers /health on the checkout's port, and the one before it is gone" '[[ "${readme_pid_after}" != "${readme_pid_before}" ]] && readme_alive "${readme_pid_after}" && ! readme_alive "${readme_pid_before}" && readme_health'
+  check "(readme) block 5 (step 8) as written records the switch: one users_agents_turned_on audit line from the CLI, none before" '[[ "${readme_audit_before}" == 0 && "$(readme_audits)" == 1 ]]'
+  check "(readme) every bash block of the step ran as written (blocks 1 to ${readme_found})" 'readme_all_ran'
+  readme_cli gateway stop || true
+}
+if (( readme_found == readme_expected )); then readme_steps; fi
 
 [[ "${FAILED}" == 0 ]] || { echo "${FAILED} check(s) failed." >&2; exit 1; }
 echo "Install signing key smoke passed."
