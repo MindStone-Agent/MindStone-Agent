@@ -1,9 +1,12 @@
-import { createHash, createPublicKey, randomUUID, verify as verifySignature } from "node:crypto";
+import { constants as cryptoConstants, createHash, createPublicKey, randomUUID, sign as signData, verify as verifySignature } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  clientCertificateConfigured,
   connectorCredentialRefFromChannelConfig,
   connectorDataDir,
+  loadClientCertificate,
+  type ClientCertificate,
   registerConnector,
   resolveConnectorCredential,
   type ConnectorContext,
@@ -40,10 +43,13 @@ import { ConnectorConfigError, ConnectorHttpError } from "./start-retry.js";
  *     conversation-reference cache on disk, so a queued reply still goes out
  *     after a restart. Reply-only: no proactive first contact.
  *
- * The app password is a ref, the framework-primary credential (tokenEnv/tokenFile);
- * the app id and tenant id are plain values (appId, tenantId: what the Console
- * saves, #405) or refs (appIdEnv/appIdFile, tenantIdEnv/tenantIdFile), one or
- * the other. Nothing here logs a token or a message body.
+ * The app's credential is one of two, never both: a client secret, a ref and the
+ * framework-primary credential (tokenEnv/tokenFile); or (#480) a certificate, two
+ * host-only files (certificateFile, certificateKeyFile), with which the token request
+ * carries a PS256-signed client assertion instead of a secret. The app id and tenant
+ * id are plain values (appId, tenantId: what the Console saves, #405) or refs
+ * (appIdEnv/appIdFile, tenantIdEnv/tenantIdFile), one or the other. Nothing here
+ * logs a token, a key, an assertion or a message body.
  */
 
 export const TEAMS_MESSAGES_PATH = "/api/messages";
@@ -305,7 +311,17 @@ export function teamsChannelConfigProblems(section: unknown): TeamsConfigProblem
     if (typeof value !== "string" || !GUID.test(value.trim())) problems.push({ field: plain, error: `channels.teams.${plain} must be the ${label}, a GUID` });
     if (teams[env] !== undefined || teams[file] !== undefined) problems.push({ field: plain, error: `channels.teams: set ${plain} or ${env}/${file}, not both` });
   }
-  if (teams.tokenEnv === undefined && teams.tokenFile === undefined) problems.push({ field: "tokenFile", error: "channels.teams has no client secret: store it with POST /admin/secrets/teams-app.secret and refer to it as tokenFile" });
+  const hasSecret = teams.tokenEnv !== undefined || teams.tokenFile !== undefined;
+  const hasCertificate = clientCertificateConfigured(teams);
+  if (!hasSecret && !hasCertificate) problems.push({ field: "tokenFile", error: "channels.teams has no client secret: store it with POST /admin/secrets/teams-app.secret and refer to it as tokenFile (or set a certificate on the gateway host: certificateFile and certificateKeyFile)" });
+  // #480: a secret or a certificate, never both (which one the connector used would be a guess), and never half a certificate.
+  if (hasSecret && hasCertificate) problems.push({ field: "certificateFile", error: "channels.teams: set the client secret (tokenFile/tokenEnv) or the certificate (certificateFile and certificateKeyFile), not both" });
+  if (hasCertificate) {
+    for (const key of ["certificateFile", "certificateKeyFile"] as const) {
+      const value = teams[key];
+      if (typeof value !== "string" || !value.trim()) problems.push({ field: "certificateFile", error: `channels.teams.${key} is missing: a certificate needs both certificateFile (the certificate) and certificateKeyFile (its private key)` });
+    }
+  }
   for (const key of TEAMS_SENDER_LISTS) {
     const problem = senderListProblem(key, teams[key]);
     if (problem) problems.push(problem);
@@ -342,13 +358,15 @@ export function teamsChannelConfigIssues(section: unknown): string[] {
  * secret and the ids are read from, and whose signing keys are trusted, are set on the gateway host. The one exception is
  * pointing tokenFile at the secret POST /admin/secrets/teams-app.secret stores. Removing one is allowed.
  */
-export const TEAMS_HOST_ONLY_FIELDS = ["tokenEnv", "tokenFile", "openIdMetadataUrl", "appIdEnv", "appIdFile", "tenantIdEnv", "tenantIdFile"] as const;
+// #480: the certificate and its private key are files on the gateway host, set there only.
+export const TEAMS_HOST_ONLY_FIELDS = ["tokenEnv", "tokenFile", "openIdMetadataUrl", "appIdEnv", "appIdFile", "tenantIdEnv", "tenantIdFile", "certificateFile", "certificateKeyFile"] as const;
 
 /** A problem's field and the settings that can supply it (an id or the secret can be set more than one way). */
 export const TEAMS_FIELD_GROUPS: Readonly<Record<string, readonly string[]>> = {
   appId: ["appId", "appIdEnv", "appIdFile"],
   tenantId: ["tenantId", "tenantIdEnv", "tenantIdFile"],
-  tokenFile: ["tokenFile", "tokenEnv"],
+  tokenFile: ["tokenFile", "tokenEnv", "certificateFile", "certificateKeyFile"],
+  certificateFile: ["certificateFile", "certificateKeyFile", "tokenFile", "tokenEnv"],
   // tokenUrl names the tenant, so a tenant change can make a stored one wrong (#415 review, round 3).
   tokenUrl: ["tokenUrl", "tenantId", "tenantIdEnv", "tenantIdFile"],
 };
@@ -533,9 +551,12 @@ function resolveRef(ctx: ConnectorContext, envKey: string, fileKey: string, labe
   return resolved.value;
 }
 
+/** The app's credential (#480): a client secret, or a certificate whose key signs a client assertion. */
+type TeamsCredential = { kind: "secret"; secret: string } | { kind: "certificate"; certificate: ClientCertificate };
+
 type TeamsSettings = {
   appId: string;
-  appPassword: string;
+  credential: TeamsCredential;
   tenantId: string;
   tokenUrl: string;
   openIdMetadataUrl: string;
@@ -544,7 +565,7 @@ type TeamsSettings = {
 
 /** Everything the connector needs, resolved and validated; throws (fail closed) on anything missing. */
 function teamsSettings(ctx: ConnectorContext): TeamsSettings {
-  if (!ctx.credential) throw new ConnectorConfigError("Teams app password is not resolved (configure tokenEnv or tokenFile)");
+  const credential = teamsCredential(ctx);
   // Lower case, as Entra writes GUIDs: the token audience is compared with it.
   const appId = resolveIdentifier(ctx, "appId", "appIdEnv", "appIdFile", "app id").toLowerCase();
   // A GUID even from a ref, so an appIdFile or appIdEnv can't carry anything else out as client_id (#415 review).
@@ -563,7 +584,7 @@ function teamsSettings(ctx: ConnectorContext): TeamsSettings {
   }
   const tokenUrl = stringSetting(ctx, "tokenUrl") ?? `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`;
   const openIdMetadataUrl = stringSetting(ctx, "openIdMetadataUrl") ?? DEFAULT_OPENID_METADATA_URL;
-  // The client secret goes to tokenUrl, so it must be the tenant's Entra token endpoint (#415 review).
+  // The client secret (or the assertion, #480) goes to tokenUrl, so it must be the tenant's Entra token endpoint (#415 review).
   const tokenUrlProblem = teamsTokenUrlProblem(tokenUrl, tenantId);
   if (tokenUrlProblem) throw new ConnectorConfigError(`Teams ${tokenUrlProblem}`);
   // The metadata decides which keys are trusted, so the override is not a way to switch validation
@@ -571,7 +592,50 @@ function teamsSettings(ctx: ConnectorContext): TeamsSettings {
   if (!isAllowedOpenIdMetadataUrl(openIdMetadataUrl)) {
     throw new ConnectorConfigError("Teams openIdMetadataUrl may only be https://login.botframework.com/… (a loopback stub only with the stub flag)");
   }
-  return { appId, appPassword: ctx.credential, tenantId, tokenUrl, openIdMetadataUrl, allowedServiceUrls };
+  return { appId, credential, tenantId, tokenUrl, openIdMetadataUrl, allowedServiceUrls };
+}
+
+/**
+ * The app's credential (#480): the client secret the framework resolved (tokenEnv/tokenFile), or the certificate the
+ * host names (certificateFile, certificateKeyFile), never both. A certificate is loaded and checked here, each time
+ * the settings are read (startup, each token request and reply, and Test), so a renewed certificate is used from the
+ * next one; its key never leaves this
+ * process except as a signature.
+ */
+function teamsCredential(ctx: ConnectorContext): TeamsCredential {
+  const hasSecretRef = ctx.channelConfig.tokenEnv !== undefined || ctx.channelConfig.tokenFile !== undefined;
+  if (clientCertificateConfigured(ctx.channelConfig)) {
+    if (hasSecretRef) throw new ConnectorConfigError("Teams: set the client secret (tokenFile/tokenEnv) or the certificate (certificateFile and certificateKeyFile), not both");
+    const loaded = loadClientCertificate(ctx.channelConfig, { connectorId: "teams" });
+    if (!loaded.ok) throw new ConnectorConfigError(`Teams certificate: ${loaded.error}`);
+    ctx.registerSecret?.(loaded.certificate.keyPem);
+    return { kind: "certificate", certificate: loaded.certificate };
+  }
+  if (!ctx.credential) throw new ConnectorConfigError("Teams app password is not resolved (configure tokenEnv or tokenFile, or a certificate: certificateFile and certificateKeyFile)");
+  return { kind: "secret", secret: ctx.credential };
+}
+
+/** How long a client assertion is good for: Microsoft asks for 5 to 10 minutes at most. */
+export const TEAMS_ASSERTION_LIFETIME_SECONDS = 300;
+export const CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+
+/**
+ * A client assertion for the token request (#480): a JWT signed PS256 with the certificate's key, its `x5t#S256`
+ * header the certificate's SHA-256 thumbprint, `aud` the token endpoint it is sent to, `iss` and `sub` the app id,
+ * a fresh `jti`, valid from now for TEAMS_ASSERTION_LIFETIME_SECONDS ("certificate credentials" on Microsoft Learn).
+ * PSS with a salt the length of the hash (32 bytes), as RFC 7518 §3.5 has it for PS256. `aud` is the token endpoint
+ * as the URL parser writes it. Exported for the smoke.
+ */
+export function teamsClientAssertion(certificate: ClientCertificate, appId: string, tokenUrl: string, nowSeconds = Math.floor(Date.now() / 1000)): string {
+  const encode = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const header = encode({ alg: "PS256", typ: "JWT", "x5t#S256": certificate.thumbprintS256 });
+  const payload = encode({ aud: new URL(tokenUrl).href, iss: appId, sub: appId, jti: randomUUID(), nbf: nowSeconds, iat: nowSeconds, exp: nowSeconds + TEAMS_ASSERTION_LIFETIME_SECONDS });
+  const signature = signData("sha256", Buffer.from(`${header}.${payload}`), {
+    key: certificate.privateKey,
+    padding: cryptoConstants.RSA_PKCS1_PSS_PADDING,
+    saltLength: cryptoConstants.RSA_PSS_SALTLEN_DIGEST,
+  });
+  return `${header}.${payload}.${signature.toString("base64url")}`;
 }
 
 const botTokens = new Map<string, { token: string; expiresAt: number }>();
@@ -579,8 +643,12 @@ const botTokens = new Map<string, { token: string; expiresAt: number }>();
 const botTokenRequests = new Map<string, Promise<string>>();
 
 function botTokenKey(settings: TeamsSettings): string {
-  // The secret's hash is in the key, so a rotated secret never reuses a token fetched with the old one.
-  return `${settings.tokenUrl}\n${settings.appId}\n${createHash("sha256").update(settings.appPassword).digest("hex")}`;
+  // The secret's hash (or the key's and the certificate's, #480) is in the key, so a rotated credential never reuses a
+  // token fetched with the old one.
+  const credential = settings.credential.kind === "secret"
+    ? `secret:${createHash("sha256").update(settings.credential.secret).digest("hex")}`
+    : `certificate:${settings.credential.certificate.keyFingerprint}:${settings.credential.certificate.thumbprintS256}`;
+  return `${settings.tokenUrl}\n${settings.appId}\n${credential}`;
 }
 
 /** A Bot Connector access token (client credentials), cached until shortly before it expires. */
@@ -595,6 +663,14 @@ async function botToken(ctx: ConnectorContext, settings: TeamsSettings): Promise
   return request;
 }
 
+/** The token request's credential fields: the client secret, or (#480) a fresh client assertion, never both. */
+function teamsCredentialForm(ctx: ConnectorContext, settings: TeamsSettings): Record<string, string> {
+  if (settings.credential.kind === "secret") return { client_secret: settings.credential.secret };
+  const assertion = teamsClientAssertion(settings.credential.certificate, settings.appId, settings.tokenUrl);
+  ctx.registerSecret?.(assertion);
+  return { client_assertion_type: CLIENT_ASSERTION_TYPE, client_assertion: assertion };
+}
+
 /** A token from Entra; kept in the shared cache under `key`, or not kept at all (the Test route's probe). */
 async function requestBotToken(ctx: ConnectorContext, settings: TeamsSettings, key: string | undefined): Promise<string> {
   const payload = await fetchJson(
@@ -605,7 +681,7 @@ async function requestBotToken(ctx: ConnectorContext, settings: TeamsSettings, k
       body: new URLSearchParams({
         grant_type: "client_credentials",
         client_id: settings.appId,
-        client_secret: settings.appPassword,
+        ...teamsCredentialForm(ctx, settings),
         scope: BOT_FRAMEWORK_SCOPE,
       }).toString(),
     },
