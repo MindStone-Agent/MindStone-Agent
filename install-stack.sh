@@ -419,9 +419,24 @@ users_agents_step() {
     "USERS_AGENTS_REFUSED "*)
       line="${line#USERS_AGENTS_REFUSED }"
       fail "--users-agents $2: ${line#* }" ;;
-    "USERS_AGENTS_OK "*) [[ "${rc}" == 0 ]] && return 0 ;;
+    "USERS_AGENTS_OK "*)
+      if [[ "${rc}" == 0 ]]; then
+        # The check's "what changes" sentences (core's), shown by users_agents_say before the change is applied.
+        [[ "$1" != check ]] || USERS_AGENTS_SAYS="$(sed -n 's/^USERS_AGENTS_SAYS //p' <<<"${out}")"
+        return 0
+      fi ;;
   esac
   fail "--users-agents $2: the MindStone-Agent image just built couldn't set Users' agents (docker compose run gateway exited ${rc}; it may be older than this option): $(tail -n 3 <<<"${out}" | tr '\n' ' ')"
+}
+
+# What --users-agents changes, before it is applied (#555): the sentences the check step gave (core's
+# USERS_AGENTS_TEXT.turnOn or turnOff). Only a check that passed gives any, so a refusal shows none.
+USERS_AGENTS_SAYS=""
+users_agents_say() {
+  local line
+  [[ -n "${USERS_AGENTS_SAYS}" ]] || return 0
+  log "What --users-agents $1 changes:"
+  while IFS= read -r line; do [[ -z "${line}" ]] || log "  ${line}"; done <<<"${USERS_AGENTS_SAYS}"
 }
 
 sha256_hex() {
@@ -1576,9 +1591,11 @@ MSG
   printf '%s' "${identity_public_key}" | env_set "${gateway_env}" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS
   # --users-agents (#555), in the gateway image just built with gateway.env as it now is, before the stack starts and
   # while a refusal still puts everything back: first the check, which writes nothing (a fresh volume only; core's plan
-  # with the key just set up, so no usable key is refused with core's sentence), then the change itself.
+  # with the key just set up, so no usable key is refused with core's sentence), then what the change does, in core's
+  # sentences, then the change itself.
   if [[ -n "${users_agents_flag}" ]]; then
     users_agents_step check "${users_agents_flag}"
+    users_agents_say "${users_agents_flag}"
     users_agents_step apply "${users_agents_flag}"
     log "Users' agents: ${users_agents_flag} (--users-agents; the same checks, migration and audit as the Console's switch)."
   fi

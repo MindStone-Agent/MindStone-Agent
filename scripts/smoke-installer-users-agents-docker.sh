@@ -4,6 +4,7 @@
 # and new volumes. Needs Docker with Compose, and the time for full builds (the Console's image is built twice: as
 # given, and from a copy without the signer's marker). Run it where Docker is available; the lane runs cover the same
 # step without Docker (scripts/smoke-installer-users-agents.sh).
+#   What changes: D1 and D4 say it (core's turnOn or turnOff) before the change is made; D2 and D3, refused, say none.
 #   D1 a fresh install with --users-agents on: the run finishes; the gateway's config has Users' agents on and the
 #      Console's key; the audit line's source is installer; the gateway's own `mindstone config --dry-run` reads them
 #      on; the migration marker is there
@@ -56,6 +57,12 @@ done
 KEY_MISSING="$(sed -n 's/^  keyMissing: "\(.*\)",$/\1/p' "${ROOT}/packages/mindstone-core/src/multi-user/switch.ts")"
 [[ -n "${KEY_MISSING}" ]] || { echo "FAIL: core's keyMissing sentence wasn't found in packages/mindstone-core/src/multi-user/switch.ts" >&2; exit 1; }
 EXISTING="$(node "${ROOT}/scripts/stack-users-agents.mjs" text existing)"
+# The first of core's turnOn and turnOff sentences, from its source.
+FIRST_ON="$(sed -n '/^  turnOn: \[$/{n;s/^    "\(.*\)",$/\1/p;}' "${ROOT}/packages/mindstone-core/src/multi-user/switch.ts")"
+FIRST_OFF="$(sed -n '/^  turnOff: \[$/{n;s/^    "\(.*\)",$/\1/p;}' "${ROOT}/packages/mindstone-core/src/multi-user/switch.ts")"
+[[ -n "${FIRST_ON}" && -n "${FIRST_OFF}" ]] || { echo "FAIL: core's turnOn and turnOff sentences weren't found in switch.ts" >&2; exit 1; }
+# said FLAG FIRST: the run said what FLAG changes, with that sentence, before it said the change was made.
+said() { node -e 'const t = require("fs").readFileSync(0, "utf8"); const h = t.indexOf(`What --users-agents ${process.argv[1]} changes:`), s = t.indexOf(process.argv[2], h), d = t.indexOf(`Users\x27 agents: ${process.argv[1]} (--users-agents`); process.exit(h >= 0 && s > h && d > s ? 0 : 1)' "$1" "$2" <<<"${out}"; }
 # install PROJECT CONSOLE_TREE PORT_OFFSET ARGS...: the installer from this checkout into WORK/PROJECT; sets out, rc.
 install() {
   local project="$1" console="$2" offset="$3"; shift 3
@@ -76,6 +83,7 @@ echo "== D1 a fresh install with --users-agents on =="
 P1="ua-docker-on-$$"
 install "${P1}" "${CONSOLE}" 21 --users-agents on
 check D1 "the install finishes and says Users' agents are on" '[[ "${rc}" == 0 && "${out}" == *"Users'"'"' agents: on (--users-agents"* ]]'
+check D1 "it says what turning on changes before the change is made" 'said on "${FIRST_ON}"'
 cfg1="$(gw_file "${P1}" config.json || true)"
 check D1 "the gateway's config: Users' agents on, with the Console's key" 'json "c.multiUser.enabled === true && Array.isArray(c.gateway.consoleIdentity.publicKeys) && c.gateway.consoleIdentity.publicKeys.length === 1" <<<"${cfg1}"'
 check D1 "one turn-on audit line, source installer" 'gw_file "${P1}" admin/audit.jsonl | lines "a.filter((l) => l.action === \"users_agents_turned_on\").length === 1 && a.find((l) => l.action === \"users_agents_turned_on\").source === \"installer\""'
@@ -86,6 +94,7 @@ echo "== D2 the same install again with --users-agents off =="
 sum1="$(printf '%s' "${cfg1}" | shasum -a 256 | cut -c1-64)"
 install "${P1}" "${CONSOLE}" 21 --users-agents off
 check D2 "refused with the existing-install sentence" '[[ "${rc}" == 1 && "${out}" == *"--users-agents off: ${EXISTING}"* ]]'
+check D2 "the refusal says nothing of a change" '[[ "${out}" != *"What --users-agents"* ]]'
 check D2 "before anything is written: no build in this run" '[[ "${out}" != *"Building and starting the stack"* ]]'
 check D2 "the config is unchanged" '[[ "$(gw_file "${P1}" config.json | shasum -a 256 | cut -c1-64)" == "${sum1}" ]]'
 check D2 "the gateway is still running" '[[ -n "$(dcp "${P1}" ps -q gateway 2>/dev/null)" ]]'
@@ -98,6 +107,7 @@ rm -f "${OLD_CONSOLE}/packages/api/markers/signed-identity-signer-v1"
 P3="ua-docker-nokey-$$"
 install "${P3}" "${OLD_CONSOLE}" 23 --users-agents on
 check D3 "refused with core's sentence" '[[ "${rc}" == 1 && "${out}" == *"--users-agents on: ${KEY_MISSING}"* ]]'
+check D3 "the refusal says nothing of a change" '[[ "${out}" != *"What --users-agents"* && "${out}" != *"${FIRST_ON}"* ]]'
 check D3 "nothing started" '[[ -z "$(docker ps -q --filter "label=com.docker.compose.project=${P3}")" ]]'
 check D3 "no config in the new volume" '! vol_has "${P3}" config.json'
 check D3 "the stack's files put back" '[[ "${out}" == *"Nothing was stopped or started"* && ! -e "${WORK}/${P3}/compose.yml" ]]'
@@ -106,6 +116,7 @@ echo "== D4 a fresh install with --users-agents off =="
 P4="ua-docker-off-$$"
 install "${P4}" "${CONSOLE}" 25 --users-agents off
 check D4 "the install finishes" '[[ "${rc}" == 0 ]]'
+check D4 "it says what turning off changes before the change is made" 'said off "${FIRST_OFF}"'
 check D4 "the gateway's config says off" 'gw_file "${P4}" config.json | json "c.multiUser.enabled === false"'
 check D4 "no turn-on audit line" '! { gw_file "${P4}" admin/audit.jsonl | lines "a.some((l) => l.action === \"users_agents_turned_on\")"; }'
 

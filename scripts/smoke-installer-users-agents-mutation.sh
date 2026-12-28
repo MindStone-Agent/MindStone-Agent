@@ -34,6 +34,9 @@ MI10 the installer skips the change|install-stack.sh|    users_agents_step apply
 MI11 the installer skips the check|install-stack.sh|    users_agents_step check "${users_agents_flag}"\n|    :\n|FAIL I7: the check, then the change
 MI12 the installer goes on past a refusal|install-stack.sh|      fail "--users-agents $2: ${line#* }" ;;|      return 0 ;;|FAIL I8: refused with core's sentence
 MI13 an image without the step taken as done|install-stack.sh|  fail "--users-agents $2: the MindStone-Agent image just built couldn't set Users' agents|  return 0; fail "--users-agents $2: the MindStone-Agent image just built couldn't set Users' agents|FAIL I9: an image without the step
+MI14 the installer doesn't say what changes|install-stack.sh|    users_agents_say "${users_agents_flag}"\n    users_agents_step apply|    users_agents_step apply|FAIL I7: it says what turning on changes
+MI15 the installer says what changes after the change is applied|install-stack.sh|    users_agents_say "${users_agents_flag}"\n    users_agents_step apply "${users_agents_flag}"\n|    users_agents_step apply "${users_agents_flag}"\n    users_agents_say "${users_agents_flag}"\n|FAIL I7: it says what turning on changes
+MI16 the check says what changes on a refusal too|scripts/stack-users-agents.mjs|      if (!plan.ok) {\n        refuse(plan.code, plan.text);|      if (!plan.ok) {\n        for (const line of core.USERS_AGENTS_TEXT.turnOn) console.log(`USERS_AGENTS_SAYS ${line}`);\n        refuse(plan.code, plan.text);|FAIL I3: the check, key (empty): says nothing of a change
 EOT
 
 # edit FILE FIND REPLACE: FIND (escaped as above) must be in FILE exactly once; it is replaced. Exit 1 otherwise.

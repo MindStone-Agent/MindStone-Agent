@@ -8,7 +8,9 @@
 //     Refused when the volume already holds a gateway config (an install that has started before: it is switched in
 //     the Console or with `mindstone config`, not by the installer), and otherwise planned by core's
 //     planUsersAgentsChange on the config the entrypoint writes for a new volume, with the Console's key as gateway.env
-//     gives it (MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS). No usable key to turn on: core's sentence.
+//     gives it (MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS). No usable key to turn on: core's sentence. When the plan
+//     passes, it first prints what the change does, core's USERS_AGENTS_TEXT.turnOn or turnOff, one
+//     "USERS_AGENTS_SAYS <sentence>" line each, for the installer to show before it applies; a refusal prints none.
 //   node scripts/stack-users-agents.mjs apply on|off   through the entrypoint (which writes config.json and the
 //     Console's key first): core's applyUsersAgentsChange, its audit lines in the gateway's admin audit log.
 //   node scripts/stack-users-agents.mjs text existing  the existing-install sentence (the installers print it too).
@@ -62,8 +64,14 @@ if (mode === "text" && value === "existing") {
       const entries = keys ? keys.split(",").map((entry) => entry.trim()) : [];
       const config = entries.length > 0 ? { gateway: { consoleIdentity: { publicKeys: entries } } } : {};
       const plan = core.planUsersAgentsChange(config, change, facts, paths.dataDir);
-      if (!plan.ok) refuse(plan.code, plan.text);
-      else answer(`USERS_AGENTS_OK ${JSON.stringify({ mode, enabled: plan.after.enabled, actions: plan.actions, migrate: plan.migrate })}`, 0);
+      if (!plan.ok) {
+        refuse(plan.code, plan.text);
+      } else {
+        // What changes, in core's own sentences (#555), for the installer to show before it applies: only when the
+        // plan passed, so a refusal says nothing of a change that won't happen.
+        for (const line of value === "on" ? core.USERS_AGENTS_TEXT.turnOn : core.USERS_AGENTS_TEXT.turnOff) console.log(`USERS_AGENTS_SAYS ${line}`);
+        answer(`USERS_AGENTS_OK ${JSON.stringify({ mode, enabled: plan.after.enabled, actions: plan.actions, migrate: plan.migrate })}`, 0);
+      }
     }
   } else {
     const result = await core.applyUsersAgentsChange({
