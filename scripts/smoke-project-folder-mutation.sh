@@ -24,10 +24,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 source "${ROOT}/scripts/lib/mutation-anchors.sh"
-# The confinement smoke it runs asks who holds a port through the helper (#705): with neither lsof nor ss, the run
-# stops here, before anything is made or built.
+# The confinement smoke it runs asks who holds a port through the helper (#705): with neither lsof nor ss, a full run
+# stops here, before anything is made or built. Anchors mode runs no smoke, so it doesn't need either tool.
 source "${ROOT}/scripts/lib/port-listeners.sh"
-port_listeners_require
+anchors_only || port_listeners_require
 source "${ROOT}/scripts/lib/fsmonitor-daemons.sh"
 T="$(cd -P "$(mktemp -d "${TMPDIR:-/tmp}/mindstone-project-folder-mutation.XXXXXX")" && pwd -P)"
 # The installer smoke's folders, in a folder of this run's own (in the home, which the installer accepts as a parent).
