@@ -13,6 +13,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ### Added
 - **Teams progress on long replies** (#784). A connector may implement `sendTyping` (core `MindStoneConnector`); Teams does, with a reply's conversation checks. While a Teams turn the bot answers runs, the gateway sends typing after 1 s and every 4 s (not in a channel), and past `channels.teams.stillWorkingAfterSeconds` (whole seconds, 10 to 3600, default 30; the admin config patch refuses other values while Teams is on) one fixed line, `TEAMS_STILL_WORKING_TEXT`. Both are sent directly, never through the delivery queue, and the end of the turn waits for any still on their way before the reply. The line is on the exact-constants allowlist (`teams_still_working`), audited by id. `smoke:teams-progress` (P0 to P3, P3b, P5, P5b, P6 to P9, PT, PU) and `smoke:teams-progress-mutation` (23 mutants). The Teams stub keeps typing activities apart (`/_test/typing`, `/_test/fail-typing`, `/_test/hold-typing`); `/_test/sent` lists message activities only, each with its time.
+
 ## [0.3.20-beta] - 2026-12-28
 
 Tested with **MindStone Console 0.2.15-beta**.
