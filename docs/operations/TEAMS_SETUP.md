@@ -664,7 +664,27 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
 - **Replies are plain text with basic markdown.** The connector sends no Adaptive Cards and no buttons.
   When a turn puts something up for approval, the owner's reply ends with "(Waiting for your approval:
   open Approvals in the MindStone Console.)", and the approval is done in the Console. Approvals and
-  proposals as Teams cards are coming ([#429](https://github.com/MindStone-Agent/MindStone-Agent/issues/429), connector parity).
+  proposals as Teams cards are coming ([#786](https://github.com/MindStone-Agent/MindStone-Agent/issues/786) and [#787](https://github.com/MindStone-Agent/MindStone-Agent/issues/787), under #429, connector parity).
+- **A long reply shows progress** (#784). While a turn the bot answers is running, Teams shows the bot
+  typing: the connector sends a typing indicator after the first second and again every 4 seconds
+  (Teams drops one after a few seconds), and stops when the turn ends, whether the reply is sent, held
+  for approval, or the turn fails. Teams doesn't show typing in a channel, so there is none there.
+  A typing indicator is sent directly: never queued and never retried, so a late retry can't show
+  typing after the reply.
+- **A turn still running past a threshold posts one line**, "Still working on your message.", once
+  per turn, in 1:1 chats, group chats and channels. The threshold is `channels.teams.stillWorkingAfterSeconds`
+  in the gateway's config: a whole number of seconds from 10 to 3600, 30 when unset. While replies
+  wait for approval (`sendPolicy: approval_required`), this line is still sent: it is one of the
+  gateway's fixed lines allowed without review, and each send is audited (`connector_notice_unreviewed`,
+  with its id and the conversation, never its text). The line is sent once, directly: if Teams refuses it, it
+  isn't tried again. The reply waits for it (and for a typing indicator on its way), up to 30 seconds, so it doesn't
+  arrive after the reply. Like every Teams setting, a value out of range is refused when it is saved while Teams is
+  on (saved with a warning while it is off); one written by hand on the host runs as 30, with a line in the gateway's
+  log.
+- **After the line, a turn can still end without a reply.** A turn that fails or ends with no text posts nothing in
+  Teams (the Teams card's status says why), and neither does one that ends with only proposals or whose reply is
+  held for approval (both wait in the Console). Then "Still working on your message." is the last thing the person
+  sees.
 - **It only replies.** It never starts a conversation, so a person has to message the bot first.
 - **With Users' agents on, a person's 1:1 chat can go to their own agent** once they link their Teams
   account: see [Linking Teams to MindStone accounts](#linking-teams-to-mindstone-accounts-users-agents).
@@ -743,7 +763,7 @@ shared agent), as before linking. People are told: their Console card says "Your
 replies before they're sent, so your Teams messages go to the shared agent, not your own", and so does the
 bot's link confirmation. MindStone's own fixed notices, such as link confirmations, are sent without
 review. Nothing an agent writes is. The gateway keeps an exact list of the notices that may skip review
-(today, that confirmation and two fixed `/agent` lines: the one sent while replies are reviewed and the one sent in a group chat or a channel), sends nothing else that way, and audits each one it sends
+(today, that confirmation and two fixed `/agent` lines: the one sent while replies are reviewed and the one sent in a group chat or a channel, and the "still working" line of a long reply), sends nothing else that way, and audits each one it sends
 (`connector_notice_unreviewed`, with the notice's id and the conversation, never its text). The Console's
 Teams settings and status panel say the same next to the send policy.
 

@@ -282,7 +282,7 @@ export {
   verifyBotFrameworkJwt,
   type TeamsActivity,
 } from "./connectors/teams.js";
-import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, TEAMS_FIELD_GROUPS, teamsChannelConfigProblems, teamsHostOnlyChanges, teamsSectionOn, teamsTokenHost } from "./connectors/teams.js";
+import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, TEAMS_FIELD_GROUPS, teamsChannelConfigProblems, teamsHostOnlyChanges, teamsSectionOn, teamsStillWorkingAfterMs, teamsTokenHost } from "./connectors/teams.js";
 import "./connectors/loopback.js";
 import "./connectors/telegram.js";
 import "./connectors/slack.js";
@@ -12789,6 +12789,17 @@ type TeamsUserTurn =
 
 export const TEAMS_LINKED_TEXT =
   "Done: this Teams account is linked to your MindStone account. What you send me in this 1:1 chat now goes to the agent you choose for Teams in MindStone Console (Settings, Account, Microsoft Teams). Group chats and channels are unchanged.";
+/** #784: the one line a Teams turn still running past its threshold posts. Says nothing about when, or who replies. */
+export const TEAMS_STILL_WORKING_TEXT = "Still working on your message.";
+/** #784: a running Teams turn's typing indicator: the first after this long (a reply that fast needs none), then again. */
+const TEAMS_TYPING_FIRST_MS = 1_000;
+/** Teams drops a typing indicator after a few seconds, so it is sent again this often while the turn runs. */
+const TEAMS_TYPING_EVERY_MS = 4_000;
+/**
+ * The longest the end of a turn waits for progress sends still on their way (typing, the line), so none lands after
+ * the reply: a reply send's own timeout. A send slower than that is given up on, and the reply goes.
+ */
+const TEAMS_PROGRESS_SETTLE_MS = 30_000;
 /** #772: a person's own `/agent` command in a Teams 1:1 chat, answered here, never by a model and never stored. */
 export const TEAMS_AGENT_REVIEWED_TEXT =
   "While your Admin reviews Teams replies, /agent can't switch agents. Your Teams messages go to the shared agent until that policy is off.";
@@ -12814,20 +12825,36 @@ export const TEAMS_AGENT_UNAVAILABLE_TEXT =
 /**
  * The only lines sent without review while a connector's replies wait for approval (#491): the gateway's own fixed
  * constants, by id. Never a model's words, never user data, nothing put into them. Each send is audited by id and
- * conversation, never by text. Today there are three: #772's two fixed /agent lines, and the link confirmation that tells a person their Teams messages
- * go to the shared agent while replies are reviewed.
+ * conversation, never by text. Today there are four: the link confirmation that tells a person their Teams messages
+ * go to the shared agent while replies are reviewed, #772's two fixed /agent lines, and #784's "still working" line.
  */
 const UNREVIEWED_NOTICES: Readonly<Record<string, string>> = Object.freeze({
   teams_linked_reviewed: TEAMS_LINKED_REVIEWED_TEXT,
   // #772: what /agent answers while replies are reviewed, and in a group chat or a channel. No names, no list.
   teams_agent_reviewed: TEAMS_AGENT_REVIEWED_TEXT,
   teams_agent_only_direct: TEAMS_AGENT_ONLY_DIRECT_TEXT,
+  // #784: a turn that runs long says so once. No names, nothing from the turn.
+  teams_still_working: TEAMS_STILL_WORKING_TEXT,
 });
-export type UnreviewedNoticeId = "teams_linked_reviewed" | "teams_agent_reviewed" | "teams_agent_only_direct";
+export type UnreviewedNoticeId = "teams_linked_reviewed" | "teams_agent_reviewed" | "teams_agent_only_direct" | "teams_still_working";
 
 /** Whether a line may go out without review: it is exactly the allowlisted constant with that id. */
 export function unreviewedNoticeAllowed(id: string | undefined, text: string): boolean {
   return typeof id === "string" && Object.hasOwn(UNREVIEWED_NOTICES, id) && UNREVIEWED_NOTICES[id] === text;
+}
+
+/**
+ * The audit line for a line sent without review while replies wait for approval (#491, #784): written before the
+ * send; false, and nothing may be sent, when it can't be. Ids and the conversation only, never the text.
+ */
+function auditUnreviewedNotice(connectorId: string, id: string | undefined, chatId: string | null | undefined): boolean {
+  try {
+    appendAdminAudit(runtimePathsFromEnv().dataDir, { action: "connector_notice_unreviewed", connector: connectorId, notice: id, conversation: chatId ?? null });
+    return true;
+  } catch (error) {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an unreviewed notice was not sent: its audit line couldn't be written (${error instanceof Error ? error.message : String(error)})\n`);
+    return false;
+  }
 }
 
 /**
@@ -12842,13 +12869,8 @@ async function sendConnectorNotice(params: { connectorId: string; ctx: Connector
       process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a notice was not sent: replies wait for approval\n`);
       return;
     }
-    try {
-      appendAdminAudit(runtimePathsFromEnv().dataDir, { action: "connector_notice_unreviewed", connector: connectorId, notice: params.unreviewed, conversation: message.chatId ?? null });
-    } catch (error) {
-      // No audit line, no unreviewed send.
-      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an unreviewed notice was not sent: its audit line couldn't be written (${error instanceof Error ? error.message : String(error)})\n`);
-      return;
-    }
+    // No audit line, no unreviewed send.
+    if (!auditUnreviewedNotice(connectorId, params.unreviewed, message.chatId)) return;
   }
   const connector = getConnector(connectorId);
   const outbound = {
@@ -12866,6 +12888,66 @@ async function sendConnectorNotice(params: { connectorId: string; ctx: Connector
     return;
   }
   await drain(queue);
+}
+
+/**
+ * #784: progress while a Teams turn the bot answers is running: a typing indicator (not in a channel, where Teams
+ * doesn't show one), sent directly and never retried, and one "still working" line past the channel's threshold.
+ * Returns `stop`, which every ending of the turn calls: it clears both, and waits, up to TEAMS_PROGRESS_SETTLE_MS, for
+ * every progress send (typing or the line) still on its way, so none lands after the reply.
+ */
+function startTeamsProgress(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined }): () => Promise<void> {
+  const { connectorId, ctx, message, channelConfig } = params;
+  const connector = getConnector(connectorId as Parameters<typeof getConnector>[0]);
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  let stopped = false;
+  // Every progress send still on its way: the end of the turn waits for all of them, so none lands after the reply.
+  const inFlight = new Set<Promise<void>>();
+  const track = (send: Promise<void>) => {
+    inFlight.add(send);
+    void send.finally(() => inFlight.delete(send));
+  };
+  const failed = (what: string) => (error: unknown) => {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: ${what} wasn't sent (${redactConnectorText(connectorId, error instanceof Error ? error.message : String(error))})\n`);
+  };
+  const chatId = message.chatId;
+  const typeOnce = () => {
+    if (stopped || !chatId || !connector?.sendTyping) return;
+    track(connector.sendTyping(ctx, { chatId }).catch(failed("a typing indicator")));
+  };
+  if (message.chatType !== "channel") {
+    const first = setTimeout(() => {
+      typeOnce();
+      const every = setInterval(typeOnce, TEAMS_TYPING_EVERY_MS);
+      every.unref?.();
+      timers.push(every);
+    }, TEAMS_TYPING_FIRST_MS);
+    first.unref?.();
+    timers.push(first);
+  }
+  // The line: one direct attempt, like typing, never the delivery queue, whose retries could land it after the reply.
+  // While replies wait for approval it goes out only as the allowlisted constant, audited by id, as any unreviewed line.
+  const stillWorking = setTimeout(() => {
+    if (stopped || !chatId || !connector) return;
+    if (connectorSendPolicy(connectorId, channelConfig) === "approval_required") {
+      if (!unreviewedNoticeAllowed("teams_still_working", TEAMS_STILL_WORKING_TEXT)) return;
+      // No audit line, no unreviewed send.
+      if (!auditUnreviewedNotice(connectorId, "teams_still_working", chatId)) return;
+    }
+    const line = { text: TEAMS_STILL_WORKING_TEXT, chatId, threadId: message.threadId, inReplyToMessageId: message.messageId, metadata: { ...(message.chatType ? { chatType: message.chatType } : {}) } };
+    track(sendConnectorOutbound(connectorId, connector, ctx, line).catch(failed('the "still working" line')));
+  }, teamsStillWorkingAfterMs(channelConfig));
+  stillWorking.unref?.();
+  timers.push(stillWorking);
+  return async () => {
+    stopped = true;
+    for (const timer of timers) clearTimeout(timer);
+    if (inFlight.size > 0) {
+      let settle: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([Promise.all([...inFlight]), new Promise<void>((resolve) => { settle = setTimeout(resolve, TEAMS_PROGRESS_SETTLE_MS); settle.unref?.(); })]);
+      clearTimeout(settle);
+    }
+  };
 }
 
 /**
@@ -13297,16 +13379,26 @@ async function handleConnectorInboundTurn(params: {
     (routed) => ({ kind: "routed" as const, routed }),
     (error: unknown) => ({ kind: "threw" as const, error }),
   );
+  // #784: Teams shows progress while the turn runs. It starts once the run is under way (the promise above can't throw:
+  // it catches), so nothing before it can leave progress running; every ending below stops it, in the finally.
+  const stopProgress = connectorId === "teams" ? startTeamsProgress({ connectorId, ctx, message, running, channelConfig }) : undefined;
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-  const outcome = deadlineMs && deadlineMs > 0
-    ? await Promise.race([
-        route,
-        new Promise<{ kind: "timeout" }>((resolve) => {
-          deadlineTimer = setTimeout(() => resolve({ kind: "timeout" }), deadlineMs);
-          deadlineTimer.unref?.();
-        }),
-      ]).finally(() => clearTimeout(deadlineTimer))
-    : await route;
+  let outcome: Awaited<typeof route> | { kind: "timeout" };
+  try {
+    outcome = deadlineMs && deadlineMs > 0
+      ? await Promise.race([
+          route,
+          new Promise<{ kind: "timeout" }>((resolve) => {
+            deadlineTimer = setTimeout(() => resolve({ kind: "timeout" }), deadlineMs);
+            deadlineTimer.unref?.();
+          }),
+        ]).finally(() => clearTimeout(deadlineTimer))
+      : await route;
+  } finally {
+    // The run is over (answered, failed, thrown or past its deadline): no more typing, no "still working" line, and
+    // none of either after the reply that follows, whether it is sent or held for approval.
+    await stopProgress?.();
+  }
 
   const noAnswer = (reason: string): string => {
     process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the turn for message ${message.messageId ?? "(no id)"} ended without an answer (${redactConnectorText(connectorId, reason)}); posting the no-answer reply\n`);

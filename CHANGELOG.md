@@ -7,7 +7,11 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ## [Unreleased]
 
 ### What's new for you
+- **Teams shows progress on long replies.** While a turn the bot answers runs, Teams shows the bot typing, and a turn still running after 30 seconds (an Admin can set 10 to 3600) posts one line, "Still working on your message." The line is also sent while replies wait for approval.
 - **Switch agents from Teams with `/agent`** (#772). In a 1:1 chat with the bot, a linked person sends `/agent` to list their own agents and `/agent <name>` to switch; the Console's Teams card shows the same choice. It never reaches a model, isn't stored, and never switches anything in a group chat or a channel, or while Teams replies wait for approval. Each switch is audited. See TEAMS_SETUP.md, "Switching agents from Teams".
+
+### Added
+- **Teams progress on long replies** (#784). A connector may implement `sendTyping` (core `MindStoneConnector`); Teams does, with a reply's conversation checks. While a Teams turn the bot answers runs, the gateway sends typing after 1 s and every 4 s (not in a channel), and past `channels.teams.stillWorkingAfterSeconds` (whole seconds, 10 to 3600, default 30; the admin config patch refuses other values while Teams is on) one fixed line, `TEAMS_STILL_WORKING_TEXT`. Both are sent directly, never through the delivery queue, and the end of the turn waits for any still on their way before the reply. The line is on the exact-constants allowlist (`teams_still_working`), audited by id. `smoke:teams-progress` (P0 to P3, P3b, P5, P5b, P6 to P9, PT, PU) and `smoke:teams-progress-mutation` (23 mutants). The Teams stub keeps typing activities apart (`/_test/typing`, `/_test/fail-typing`, `/_test/hold-typing`); `/_test/sent` lists message activities only, each with its time.
 
 ### Changed
 - **The README names the Console's Users' agents card (#832).** Two places still said the card would come later; they now say it is in the Console's MindStone settings, for an Admin with advanced settings, from MindStone Console 0.2.16-beta. README only.

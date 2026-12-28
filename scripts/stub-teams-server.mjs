@@ -14,7 +14,10 @@
 //   POST /_test/send   {target, activity, jwt?: {aud, iss, exp, nbf, serviceUrl, kid, alg, rogue, none, omit}}
 //                      -> signs + POSTs the activity, answers {status}
 //   POST /_test/fail   {count}  -> fail the next N reply POSTs with HTTP 503
-//   GET  /_test/sent           -> reply activities accepted (with their path + auth check)
+//   GET  /_test/sent           -> reply activities accepted (with their path + auth check); message activities only
+//   GET  /_test/typing         -> typing activities received (#784), each with its time, accepted or not
+//   POST /_test/fail-typing {count} -> fail the next N typing POSTs with HTTP 503 (#784)
+//   POST /_test/hold-typing {ms}    -> answer every typing POST after ms (0: at once); each is recorded when answered
 //   POST /_test/fail-tokens {statuses} -> fail the next token requests, one status each (#486)
 //   POST /_test/hold-tokens {count} -> hold the next N token requests until released (#486
 //                                        review: a start caught mid-await on its token)
@@ -62,6 +65,9 @@ let failTokenPlan = [];
 let holdNextTokens = 0;
 let heldTokenRequests = [];
 const sent = [];
+const typing = [];
+let failNextTyping = 0;
+let holdTypingMs = 0;
 
 function json(res, status, body) {
   res.writeHead(status, { "Content-Type": "application/json" });
@@ -189,11 +195,22 @@ const server = createServer(async (req, res) => {
       const auth = req.headers.authorization ?? "";
       if (!issuedToken || auth !== `Bearer ${issuedToken}`) return json(res, 401, { error: "stub: bad bearer" });
       const body = JSON.parse((await readRaw(req)) || "{}");
+      // #784: typing activities are kept apart (and never use up the induced reply failures).
+      if (body.type === "typing") {
+        const failed = failNextTyping > 0;
+        if (failed) failNextTyping -= 1;
+        const answer = () => {
+          typing.push({ conversationId: decodeURIComponent(reply[1]), at: Date.now(), accepted: !failed, body });
+          return failed ? json(res, 503, { error: "stub: induced typing failure" }) : json(res, 201, { id: `typing-${typing.length}` });
+        };
+        if (holdTypingMs > 0) return void setTimeout(answer, holdTypingMs);
+        return answer();
+      }
       if (failNextReplies > 0) {
         failNextReplies -= 1;
         return json(res, 503, { error: "stub: induced failure" });
       }
-      sent.push({ conversationId: decodeURIComponent(reply[1]), body });
+      sent.push({ conversationId: decodeURIComponent(reply[1]), at: Date.now(), body });
       return json(res, 201, { id: `reply-${sent.length}` });
     }
 
@@ -219,6 +236,15 @@ const server = createServer(async (req, res) => {
       heldTokenRequests = [];
       for (const entry of pending) answerToken(entry.res, entry.form);
       return json(res, 200, { ok: true, released: pending.length });
+    }
+    if (req.method === "GET" && url.pathname === "/_test/typing") return json(res, 200, { typing });
+    if (req.method === "POST" && url.pathname === "/_test/hold-typing") {
+      holdTypingMs = Number(JSON.parse((await readRaw(req)) || "{}").ms ?? 0);
+      return json(res, 200, { ok: true });
+    }
+    if (req.method === "POST" && url.pathname === "/_test/fail-typing") {
+      failNextTyping = Number(JSON.parse((await readRaw(req)) || "{}").count ?? 0);
+      return json(res, 200, { ok: true });
     }
     if (req.method === "POST" && url.pathname === "/_test/fail") {
       const { count } = JSON.parse((await readRaw(req)) || "{}");
