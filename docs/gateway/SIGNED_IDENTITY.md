@@ -163,7 +163,8 @@ install caller. A turn sent that way is not an Admin's Console turn, so it is no
 The admin API (`/admin/*`) needs a signed role, and admin writes also need a signed user id. Without them the admin API
 refuses the call: most routes answer 403 ("the admin API needs the admin role"), and the per-user ones (the usage report
 and a conversation's plan) answer 400 for the missing user id. Sending the headers unsigned gets 401. Where enforcement
-is on, the admin API is the Console's surface; on the gateway host, use the CLI.
+is on, the admin API is the Console's surface; on the gateway, use the CLI (on the Docker stack,
+`docker compose exec gateway ./scripts/mindstone`).
 
 ## 7. Errors
 
