@@ -305,6 +305,10 @@ What shipped, against the stages in §7:
    token, so it shows in `mindstone status` credential presence and the Gateway redacts it from
    every error it stores. The app id and tenant id use `appIdEnv`/`appIdFile` and
    `tenantIdEnv`/`tenantIdFile`, as designed.
+   The certificate §2 left for after the MVP is in (#480): `certificateFile` and `certificateKeyFile`,
+   host-only files, in place of the secret (never both). The token request then carries a client
+   assertion signed PS256 with the key, with `x5t#S256`, instead of `client_secret`; the key never
+   leaves the host (TEAMS_SETUP.md, step 10, Route 3). `smoke:teams-certificate` covers it.
 2. **Tenant id required, as a GUID.** §2 calls it optional-but-recommended; §5.2 says empty tenant
    config allows nobody. The connector refuses to start without a tenant GUID, which is the same
    outcome made visible, and the default token endpoint is that tenant's.
