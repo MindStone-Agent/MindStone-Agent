@@ -9,6 +9,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ### What's new for you
 - **Text files sent to the bot in a Teams 1:1 chat reach the agent.** A .txt, .md, .csv or .json file (up to 1 MB, up to 5 at a time) is read with the message, as in Console chat. A file that can't be read gets a one-line answer instead. The Teams app needs `supportsFiles` in its manifest; see the setup guide for Microsoft's dates in January and March 2027.
 - **Teams shows progress on long replies.** While a turn the bot answers runs, Teams shows the bot typing, and a turn still running after 30 seconds (an Admin can set 10 to 3600) posts one line, "Still working on your message." The line is also sent while replies wait for approval.
+- **Switch agents from Teams with `/agent`** (#772). In a 1:1 chat with the bot, a linked person sends `/agent` to list their own agents and `/agent <name>` to switch; the Console's Teams card shows the same choice. It never reaches a model, isn't stored, and never switches anything in a group chat or a channel, or while Teams replies wait for approval. Each switch is audited. See TEAMS_SETUP.md, "Switching agents from Teams".
 
 ### Known limits
 - **Teams file downloads send no file token yet, even with a certificate set up (#837).** Only pre-authorized (`tempauth`) addresses are downloaded, which Microsoft accepts without a token until March 1, 2027.
