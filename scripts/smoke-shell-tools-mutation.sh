@@ -5,12 +5,15 @@
 # file (a mutant that doesn't compile is a failure of this check, never a kill), and the run must try every mutant
 # listed (a run with none, or fewer than listed, fails). The working tree is never changed: mutants are built in a
 # temporary copy that links node_modules and vendor. Binds the smoke's port (base+61), one mutant at a time.
+# With MUTATION_ANCHORS_ONLY=1 it builds nothing and runs no smoke: it only checks each mutant's text is found exactly
+# once (scripts/lib/mutation-anchors.sh, run by npm run check:mutation-anchors).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-shell-tools-mutation.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 echo "== Shell tools mutation check =="
 
 rsync -a --exclude node_modules --exclude vendor --exclude .git ./ "${WORK}/tree/"
@@ -33,9 +36,9 @@ run_smoke() {
   grep -q "^== Shell tools smoke test passed ==$" "${WORK}/smoke.log"
 }
 
-build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
-if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated copy: smoke passes"
+anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes"
 
 # name | assertion that must fail | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement
 MUTANTS=""
@@ -66,7 +69,8 @@ if text.count(find) != 1:
     sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
 open(path, "w").write(text.replace(find, replace))
 PY
-  then broken+=("${name} (text not found once)"); continue; fi
+  then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
+  if anchors_only; then anchors_ok; continue; fi
   if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; continue; fi
   # The mutant is in what was built: the replacement is in the built file and the original is not.
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
@@ -96,6 +100,7 @@ PY
   fi
 done <<<"${MUTANTS}"
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+if anchors_only; then anchors_finish shell-tools "exactly once"; fi
 
 if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
 if [[ ${#wrong[@]} -gt 0 ]]; then printf 'NOT KILLED BY NAME: %s\n' "${wrong[@]}"; fi
