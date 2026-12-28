@@ -14,6 +14,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   applyUsersAgentsChange,
   configuredConsoleKeyIds,
+  overCapOwnerCount,
   readMultiUserMigrationMarker,
   usersAgentsChangeOf,
   usersAgentsState,
@@ -49,9 +50,12 @@ export async function handleUsersAgentsRequest(
     const loaded = deps.readConfig(where.configPath);
     if (loaded.error) return unreadable();
     const marker = readMultiUserMigrationMarker(where.dataDir);
+    const state = usersAgentsState(loaded.config);
     deps.sendJson(res, 200, {
       ok: true,
-      ...usersAgentsState(loaded.config),
+      ...state,
+      // Owners over the cap, a count with no ids or names; null while Users' agents are off (the count isn't taken).
+      overCapOwners: state.enabled ? overCapOwnerCount(where.dataDir, state.maxAgentsPerUser) : null,
       maxAgentsPerUserLimit: USERS_AGENTS_CAP_LIMIT,
       consoleKeyIds: configuredConsoleKeyIds(loaded.config),
       migration: marker.state === "ok" ? { state: "ok", version: marker.marker.version, steps: Object.keys(marker.marker.steps) } : { state: marker.state },
