@@ -61,6 +61,15 @@ if [[ "${SKIP_BUILD:-}" != "1" ]]; then npm run build:mindstone >/dev/null; fi
 failed=0
 block() { "$@" || failed=$((failed + 1)); }
 say() { if [[ "$1" == ok ]]; then echo "ok $2"; else echo "FAIL $2"; failed=$((failed + 1)); fi; }
+# file_mode <path>: the file's mode as octal digits (600). GNU stat first: on Linux `stat -f` means file-system
+# status and prints a report for the path before failing on the format, so the mode read with BSD's `stat -f %Lp`
+# first held that report too (#608). The BSD/macOS form is the fallback.
+file_mode() {
+  local mode
+  mode="$(stat -c '%a' "$1" 2>/dev/null || true)"
+  [[ "${mode}" =~ ^[0-7]+$ ]] || mode="$(stat -f '%Lp' "$1" 2>/dev/null || true)"
+  printf '%s' "${mode}"
+}
 
 # S. Every gateway decision reads through the last-good reader (readGatewayConfigFile): no source file of the gateway
 # calls loadMindStoneConfig( itself (a new direct read, from a merge or a new route, fails here). Status and doctor
@@ -247,7 +256,15 @@ block client <<'JS'
 import { rmSync, writeFileSync, readFileSync } from "node:fs";
 import { check, finish } from "./client.mjs";
 const { providerKeySourcePolicy } = await import(`${process.env.PROJECT_ROOT}/packages/mindstone-gateway/dist/provider-key-sources.js`);
-const ask = () => providerKeySourcePolicy.allows({ kind: "env", name: "CFG_SMOKE_TOKEN" });
+// Each call names a provider: the policy refuses any value no provider is named for before it reads the config (#631),
+// so an unnamed call would be refused whatever the config held, and these checks could never fail. openai isn't a
+// pinned provider, so its answer comes from the config. The unrelated variable is the control: it is allowed, so a
+// refusal of the token variable comes from the config's credential names, not from the fail-closed rule.
+const PROVIDER = { providerId: "openai" };
+const ask = () => providerKeySourcePolicy.allows({ kind: "env", name: "CFG_SMOKE_TOKEN" }, PROVIDER);
+const askOther = () => providerKeySourcePolicy.allows({ kind: "env", name: "CFG_SMOKE_UNRELATED_KEY" }, PROVIDER);
+check("L control: the provider key source policy allows a variable the config doesn't name as a credential", askOther() === true);
+check("L control: with no provider named, the policy refuses (#631), so each check below names one", providerKeySourcePolicy.allows({ kind: "env", name: "CFG_SMOKE_UNRELATED_KEY" }) === false);
 check("L the provider key source policy refuses the gateway's token variable", ask() === false);
 const good = readFileSync(process.env.CONFIG, "utf8");
 for (const [v, write] of [["unparseable", () => writeFileSync(process.env.CONFIG, '{ "gateway": ')], ["number", () => writeFileSync(process.env.CONFIG, "5\n")], ["missing", () => rmSync(process.env.CONFIG)]]) {
@@ -362,7 +379,7 @@ JS
 touch "${TEMP_RUNTIME}/stop"; wait "${reader_pid}"
 CLI_READS="$(cat "${TEMP_RUNTIME}/reads-cli.json")"
 node -e 'const r = JSON.parse(process.argv[1]); process.exit(r.reads >= 50 && r.torn === 0 && r.missing === 0 ? 0 : 1)' "${CLI_READS}" && say ok "W concurrent reads never see a partial file (CLI writer: ${CLI_READS})" || say fail "W concurrent reads never see a partial file (CLI writer: ${CLI_READS})"
-mode="$(stat -f %Lp "${CONFIG}" 2>/dev/null || stat -c %a "${CONFIG}")"
+mode="$(file_mode "${CONFIG}")"
 [[ "${mode}" == 600 ]] && say ok "W a 0600 config stays 0600 after the CLI writer" || say fail "W a 0600 config stays 0600 after the CLI writer (now ${mode})"
 # The admin API's writer: config writes while the reader runs.
 reader admin
@@ -406,7 +423,7 @@ JS
 touch "${TEMP_RUNTIME}/stop"; wait "${reader_pid}"
 EGRESS_READS="$(cat "${TEMP_RUNTIME}/reads-egress.json")"
 node -e 'const r = JSON.parse(process.argv[1]); process.exit(r.reads >= 50 && r.torn === 0 && r.missing === 0 ? 0 : 1)' "${EGRESS_READS}" && say ok "W concurrent reads never see a partial file (approval egress writer: ${EGRESS_READS})" || say fail "W concurrent reads never see a partial file (approval egress writer: ${EGRESS_READS})"
-mode="$(stat -f %Lp "${CONFIG}" 2>/dev/null || stat -c %a "${CONFIG}")"
+mode="$(file_mode "${CONFIG}")"
 [[ "${mode}" == 600 ]] && say ok "W a 0600 config stays 0600 after the egress writer" || say fail "W a 0600 config stays 0600 after the egress writer (now ${mode})"
 cp "${GOOD}" "${CONFIG}"
 # A config reached through a link keeps the link; the target gets the write.

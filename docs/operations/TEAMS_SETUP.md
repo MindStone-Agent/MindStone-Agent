@@ -2,7 +2,8 @@
 
 This is the Admin's guide to connecting MindStone to Microsoft Teams ([#405](https://github.com/MindStone-Agent/MindStone-Agent/issues/405)). The MindStone side is
 done in the Console: **Settings > Microsoft Teams**, or the connector step of guided setup, plus one
-file on the gateway host if you keep the client secret out of the browser. The Microsoft side is done
+file on the gateway host if you keep the client secret out of the browser, or two (a certificate and its
+key, with a line in the gateway's config) if the app uses a certificate instead of a secret. The Microsoft side is done
 in the Microsoft Entra admin center, the Azure portal and the Teams admin center, and nothing in
 MindStone creates or changes anything there.
 
@@ -29,14 +30,14 @@ match what you see, the cited page is the one to follow.
 
 | Step | Who can do it | Source |
 |---|---|---|
-| 1, 2. Register the app and add a client secret | At least **Application Developer** in Microsoft Entra ID | [Register an app](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app) |
+| 1, 2. Register the app and add a client secret or a certificate | At least **Application Developer** in Microsoft Entra ID, as the app's owner; **Application Administrator** or **Cloud Application Administrator** manage any app's credentials | [Register an app](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app); [Add and manage app credentials](https://learn.microsoft.com/en-us/entra/identity-platform/how-to-add-credentials) |
 | 3. Read the tenant ID | Whoever registered the app (step 1), from the app's **Overview** page; or at least **Global Reader**, for the Entra admin center path | [Register an app and create a service principal](https://learn.microsoft.com/en-us/entra/identity-platform/howto-create-service-principal-portal); [How to find your tenant ID](https://learn.microsoft.com/en-us/entra/fundamentals/how-to-find-tenant) |
 | 4 to 6. Create and configure the Azure Bot | **Contributor** on the subscription, or on the resource group you create it in | [Azure Bot Service security FAQ](https://learn.microsoft.com/en-us/azure/bot-service/security-faq?view=azure-bot-service-4.0) |
 | 8. Change the Teams custom app settings and setup policies, upload an app for the organization | **Teams Administrator** | [Manage your apps](https://learn.microsoft.com/en-us/microsoftteams/manage-apps); [Manage custom app policies and settings](https://learn.microsoft.com/en-us/microsoftteams/teams-custom-app-policies-and-settings) |
 | 8. Upload the app for yourself | A user whose setup policy allows custom app upload | [Upload your custom app](https://learn.microsoft.com/en-us/microsoftteams/platform/concepts/deploy-and-publish/apps-upload) |
 | 9. Read people's object IDs | Any member user, unless your tenant restricts reading other users | [Default user permissions](https://learn.microsoft.com/en-us/entra/fundamentals/users-default-permissions); [Find tenant ID, domain name, user object ID](https://learn.microsoft.com/en-us/partner-center/account-settings/find-ids-and-domain-names) |
 | 9. Assign Teams licenses to test users | At least **License Administrator** or **User Administrator** | [Assign licenses to users](https://learn.microsoft.com/en-us/microsoft-365/admin/manage/assign-licenses-to-users) |
-| 10, 11 and "Removing it": MindStone | A Console Admin with advanced settings on, and shell access to the gateway host for the file route | This repository |
+| 10, 11 and "Removing it": MindStone | A Console Admin with advanced settings on, and shell access to the gateway host for the file route and the certificate route | This repository |
 
 ## 1. Register a single-tenant app in Microsoft Entra ID
 
@@ -51,7 +52,10 @@ The app registration is the bot's identity.
 
 Source: [Register an app in Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app).
 
-## 2. Create a client secret
+## 2. Create a client secret, or upload a certificate
+
+The app needs one credential: a client secret (below), or a certificate (the next section), which
+Microsoft recommends for production. MindStone uses one or the other, never both.
 
 1. In the app registration, go to **Certificates & secrets > Client secrets > New client secret**.
 2. Add a description and choose an expiry. Secrets last at most 24 months, and Microsoft recommends
@@ -62,15 +66,51 @@ Source: [Register an app in Microsoft Entra ID](https://learn.microsoft.com/en-u
 
 You give it to MindStone in step 10.
 
-**Client secrets and production.** MindStone's Teams connector supports a client secret only today;
-certificate and federated credentials are planned ([#480](https://github.com/MindStone-Agent/MindStone-Agent/issues/480)). For production, Microsoft recommends a
-certificate or a federated credential instead: its page says client secrets "are less secure than
+**Client secrets and production.** Microsoft's page says client secrets "are less secure than
 certificate or federated credentials and therefore should **not be used** in production
-environments". Until then, keep the secret's expiry short, let MindStone keep it only in the gateway host's secret
-file (step 10; both routes put it there), keep your own copy in your password manager, and rotate it
-before it expires.
+environments". MindStone supports a certificate ([#480](https://github.com/MindStone-Agent/MindStone-Agent/issues/480), next section); federated credentials and
+managed identities are not supported yet. If you use a secret, keep its expiry short, let MindStone keep
+it only in the gateway host's secret file (step 10; both routes put it there), keep your own copy in
+your password manager, and rotate it before it expires.
 
 Source: [Add and manage app credentials](https://learn.microsoft.com/en-us/entra/identity-platform/how-to-add-credentials).
+
+### A certificate instead of a secret (recommended for production)
+
+With a certificate, MindStone never sends a secret: for each token it signs a short-lived assertion
+with the certificate's private key (PS256, valid for 5 minutes), and Entra checks it against the
+certificate you uploaded. The private key stays on the gateway host.
+
+**What MindStone needs:**
+- an RSA key of at least 2048 bits (EC keys aren't supported), as an **unencrypted** PEM file;
+- the certificate, as a PEM file (it may be the same file as the key);
+- a certificate that is valid now. The doctor warns 30 days before it ends.
+
+**Where the certificate comes from.** Microsoft's page: "For testing purposes, you can create a
+self-signed certificate and configure your apps to authenticate with it. However, **in production**,
+you should purchase a certificate signed by a well-known certificate authority, then use Azure Key
+Vault to manage certificate access and lifetime." Export the certificate and its key as PEM from
+wherever you keep them. To make a self-signed one for a test, on any machine with OpenSSL:
+
+```bash
+(umask 077; openssl req -x509 -newkey rsa:3072 -nodes -keyout teams.key -out teams.crt -days 180 -subj "/CN=MindStone Teams")
+```
+
+`-nodes` leaves the key unencrypted, which MindStone needs, and `umask 077` keeps `teams.key` readable
+only by you (some OpenSSL builds write it readable by everyone otherwise) until it is on the gateway
+host (step 10, Route 3).
+
+**Upload the certificate (never the key) to the app registration:**
+1. In the Microsoft Entra admin center, in **App registrations**, select your app.
+2. Select **Certificates & secrets** > **Certificates** > **Upload certificate**.
+3. Select the certificate file. Microsoft accepts "*.cer*, *.pem*, *.crt*". Select **Add**.
+
+Entra lists the certificate with its **Thumbprint** and end date. To check that the file on the gateway
+host is the one you uploaded, compare that thumbprint with what
+`openssl x509 -in teams.crt -noout -fingerprint -sha1` prints, without the colons. (The doctor shows
+the certificate's SHA-256 thumbprint, the one the assertion names, which is a different value.)
+
+Source: [Add and manage app credentials](https://learn.microsoft.com/en-us/entra/identity-platform/how-to-add-credentials); [Certificate credentials](https://learn.microsoft.com/en-us/entra/identity-platform/certificate-credentials).
 
 ## 3. Find your tenant ID
 
@@ -389,7 +429,9 @@ and Apps**) by at least a License Administrator or User Administrator
 
 Source: [Find tenant ID, domain name, user object ID](https://learn.microsoft.com/en-us/partner-center/account-settings/find-ids-and-domain-names).
 
-## 10. Give MindStone the client secret
+## 10. Give MindStone the client secret (or the certificate)
+
+With a certificate, skip to Route 3.
 
 The gateway reads the client secret from one file: `secrets/teams-app.secret` under its data folder.
 There are two ways to put it there.
@@ -477,6 +519,70 @@ environment variable, the line reads "The client secret is set on the gateway ho
 ignored; the file is used only when the variable is unset or empty. When you save a typed secret in
 the card, the card removes `tokenEnv` so the stored file is the one used.
 
+### Route 3: a certificate on the gateway host
+
+The certificate and its key are files you place on the gateway host, and the config names them in two
+settings that can be set there only: `certificateFile` (the certificate) and `certificateKeyFile` (its
+private key). The Console can't set them, and the key never passes through the browser or the admin
+API. Paths that aren't absolute are read under the data folder (the table in Route 1).
+
+1. Put the files in a folder of their own under the data folder, the key readable only by the gateway's
+   user. On the Docker stack, from the install folder:
+
+   ```bash
+   docker compose exec gateway sh -c 'umask 077; mkdir -p /home/node/.mindstone-agent/data/certs'
+   docker compose cp teams.crt gateway:/home/node/.mindstone-agent/data/certs/teams.crt
+   docker compose cp teams.key gateway:/home/node/.mindstone-agent/data/certs/teams.key
+   docker compose exec -u root gateway sh -c 'cd /home/node/.mindstone-agent/data/certs && chown node:node teams.crt teams.key && chmod 600 teams.key'
+   ```
+
+   On a native install, copy them to `<data folder>/certs/`, then `chmod 700 <data folder>/certs` and
+   `chmod 600 <data folder>/certs/teams.key`. Delete any copy of the key you no longer need.
+2. Name them in `channels.teams` in the gateway's config, `config.json` in the data folder, on the host.
+   Remove `tokenFile` and `tokenEnv` from the section if they are there: with both a secret and a
+   certificate, the connector refuses to start and Test fails, saying "not both".
+
+   ```json
+   "teams": { "enabled": false, "certificateFile": "certs/teams.crt", "certificateKeyFile": "certs/teams.key" }
+   ```
+
+   On the Docker stack, the file is `/home/node/.mindstone-agent/data/config.json` in the `gateway`
+   container, which has no text editor. This sets the two settings and removes `tokenFile` and
+   `tokenEnv`, keeping the rest of the file (its owner and mode too):
+
+   ```bash
+   docker compose exec gateway node -e 'const fs=require(`fs`),f=`/home/node/.mindstone-agent/data/config.json`,c=JSON.parse(fs.readFileSync(f,`utf8`));const t=((c.channels??={}).teams??={enabled:false});delete t.tokenFile;delete t.tokenEnv;t.certificateFile=`certs/teams.crt`;t.certificateKeyFile=`certs/teams.key`;fs.writeFileSync(f,JSON.stringify(c,null,2)+`\n`)'
+   ```
+
+   On a native install, edit `<data folder>/config.json` with any editor.
+3. Run the doctor (`mindstone doctor`, or the Console's doctor). Its `connector.teams.certificate` line
+   says "Teams certificate is ready", with the certificate's end date and SHA-256 thumbprint, or what
+   is wrong: a key file others can read or that a user other than the data folder's owner owns, or a
+   certificate ending within 30 days (warnings); a client secret still in the section, a key that isn't
+   the certificate's, a key under 2048 bits, an encrypted key, or a certificate that has expired
+   (failures). It never shows the key. A certificate file may hold the CA's certificates too, in any
+   order: the app's is the one that is the key's (of two for the same key, the one that ends last).
+4. Go on to step 11. The card says "The app uses a certificate on the gateway host. No client secret
+   is needed; the gateway refuses a secret beside it." in place of the **Client secret** field, and its
+   test button reads **Test the app ID and certificate**. Test works with the certificate. A Console from before
+   certificate support (#480) instead asks for a client secret and won't save the card: update the
+   Console, or set the app ID and tenant ID in the config on the host too.
+
+### Changing the certificate
+
+Upload the new certificate to the app registration first (step 2), so Entra accepts both for a while.
+Then replace the two files on the gateway host, under the same names. The connector reads them for each
+token request and each reply, and Test each time it runs, so the new certificate is used from the next
+one, with no restart. Copy each new file in under a temporary name, give it the same owner and mode as
+in step 1 (on the Docker stack, as root, before the `mv`: `chown node:node` on both temporary files
+and `chmod 600` on the key's. A file `docker compose cp` brings in is root's, and the `openssl` step's
+`umask 077` makes the certificate mode 600 as well as the key, so the gateway's user could read
+neither: a certificate or key it can't read fails every reply and the next start, and fails the
+doctor), and `mv` it over the old one, so no read sees half a file. A reply sent between the two `mv`s
+fails ("don't match") and the reply queue sends it again; to have no such moment at all, keep the certificate and the key in one file, name it
+in both settings, and replace that one file. Check that Teams still answers (Test, then a message),
+then delete the old certificate in Entra.
+
 ### Changing the secret
 
 Create a new secret in Entra (step 2), then either rewrite the file (Route 1) or paste the new one into
@@ -560,12 +666,85 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
   open Approvals in the MindStone Console.)", and the approval is done in the Console. Approvals and
   proposals as Teams cards are coming ([#429](https://github.com/MindStone-Agent/MindStone-Agent/issues/429), connector parity).
 - **It only replies.** It never starts a conversation, so a person has to message the bot first.
+- **With Users' agents on, a person's 1:1 chat can go to their own agent** once they link their Teams
+  account: see [Linking Teams to MindStone accounts](#linking-teams-to-mindstone-accounts-users-agents).
 - **While the endpoint is down** (the proxy stopped, DNS wrong, the gateway restarting or not
   running), messages sent to the bot never reach MindStone, and it has no way to fetch them later: it
   answers only what arrives at `/api/messages`. Don't count on Microsoft delivering them again; ask
   people to send them again once the endpoint is back. A reply that is already queued when the
   gateway restarts is still sent, because the connector remembers where each conversation's replies
   go.
+
+## Linking Teams to MindStone accounts (Users' agents)
+
+With Users' agents on (`multiUser.enabled`), each person can link their Teams account to their MindStone
+account. Their messages to the bot in a **1:1 chat** then go to their own agent, as their own turn, the
+same as a chat in the Console. **Group chats and channels are unchanged:** they always go to the agent the
+connector uses (`routing.defaultAgentId`), linked or not. With Users' agents off, none of this applies:
+nothing is taken for a code, and every message is answered as before.
+
+**How a person links:**
+
+1. In MindStone Console, open **Settings, Account, Microsoft Teams** and choose **Get a link code**. The
+   code is four groups of four letters and digits joined by dashes, as shown, and it works once, for 10
+   minutes.
+2. In Teams, open a **1:1 chat** with the bot and send the code as the whole message, with its dashes
+   (upper or lower case; a pasted code with formatting, or another dash such as an en dash, works too).
+   The bot answers that the account is linked. That message never reaches a model and is never stored in
+   a conversation.
+3. Back in the Console, the card shows the Teams name that linked. Choose which of their agents answers in
+   Teams. With no choice made, a User's first agent (the oldest one they made) answers. An Admin's default
+   is the connector's agent, as before linking, and their own agents are offered after it.
+
+**What stays the same:**
+
+- **`allowedSenders` still applies first.** A Teams account the connector refuses gets no answer, and a
+  code it sends is ignored.
+- **A code anywhere but alone in a 1:1 chat, as shown, stops working.** In a group chat or a channel others
+  can read it, and inside other text it would be stored with that text. A code typed another way (with
+  spaces, slashes or no dashes, or with digits for its letters) is never confirmed either. In each case the
+  bot throws the code away, doesn't store the message or pass it to a model, and (in a 1:1 chat, or when
+  @mentioned) says why. Get a new code and send it alone in a 1:1 chat, as shown. Text that only looks like
+  a code (letters in groups that aren't a live code) is an ordinary message.
+- **One Teams account per MindStone account.** Linking again from another Teams account moves the link.
+  The audit log records which Teams account linked and which one it replaced.
+
+**Limits:** a person can ask for 5 codes in 10 minutes, and a Teams account can send 5 codes in 10
+minutes. Past either, they wait.
+
+**Replies that wait for approval:** with `sendPolicy: "approval_required"` on the Teams channel, replies
+are held in the install's approval queue, which the Admin reads. A person's own agent's replies never go
+there, so on such an install a linked person's 1:1 messages are answered by the connector's agent (the
+shared agent), as before linking. People are told: their Console card says "Your Admin reviews Teams
+replies before they're sent, so your Teams messages go to the shared agent, not your own", and so does the
+bot's link confirmation. MindStone's own fixed notices, such as link confirmations, are sent without
+review. Nothing an agent writes is. The gateway keeps an exact list of the notices that may skip review
+(today, only that confirmation), sends nothing else that way, and audits each one it sends
+(`connector_notice_unreviewed`, with the notice's id and the conversation, never its text). The Console's
+Teams settings and status panel say the same next to the send policy.
+
+**Unlinking and revoking:** a person can unlink in **Settings, Account, Microsoft Teams**. On the
+**Users** page an Admin sees which accounts are linked, and since when, and can revoke one there. The
+admin API's list (`GET /admin/teams/links`) also gives the Teams account and the agent chosen; never a
+message. The Console revokes an account's link when it is disabled (Disable, and Stop running work, which
+tries again) and before it is deleted (by an Admin, by its owner, or with the Console's `delete-user`
+script). A link revoked while Users' agents were off stays revoked. After an unlink or a revoke, the next
+message from that Teams account is answered as before linking. An account enabled again links again with
+a new code.
+
+**When the chosen agent can't be used** (it was removed, or isn't that person's any more), the bot answers
+"The agent you chose for Teams isn't available" and nothing is stored; the Console card says so too. They
+choose another in the Console. An agent whose model the install doesn't have is answered in words, the
+same as in the Console, with nothing stored.
+
+**Where it's kept:** `<dataDir>/connectors/teams/links.json` (mode 600) holds each link (with the Teams
+name that linked) and, for a code not yet used, only its SHA-256 hash and its expiry. If the file can't be
+read, a linked person's message gets "Teams linking isn't working on this install right now" and is not
+sent to any agent; the connector's status says why.
+
+**Resetting a Teams conversation's classification level:** with data classification on, a person can reset
+their own Teams conversation's level on one of their agents (the **Reset the classification level** button on their Teams card, which calls
+`POST /user/agents/<id>/classification/reset`). The conversation continues in a new session, as an Admin's reset does for the connector's agent.
 
 ## Settings that stay on the gateway host
 
@@ -574,7 +753,8 @@ refuses a new value (`422`), with or without advanced settings. Removing one fro
 allowed, and values already in the config keep working. Set them in the gateway's config on the host.
 
 - **Where the client secret, app ID and tenant ID are read from:** `tokenEnv`, `tokenFile`,
-  `appIdEnv`, `appIdFile`, `tenantIdEnv` and `tenantIdFile`. The one exception is pointing `tokenFile`
+  `appIdEnv`, `appIdFile`, `tenantIdEnv` and `tenantIdFile`; and the certificate's files,
+  `certificateFile` and `certificateKeyFile` (step 10, Route 3). The one exception is pointing `tokenFile`
   at the file the Console stores, `secrets/teams-app.secret` (step 10). The card clears the app ID and
   tenant ID settings set on the host when you save IDs in it, and says so first.
 - **The token endpoint, `tokenUrl`:** any new value. It is normally left unset. Set on the host, it may
@@ -592,8 +772,8 @@ path is saved with a warning.
 
 Also:
 
-- Test and the connector at startup refuse a client secret setting that names one of the gateway's own
-  credentials, or another connector's token.
+- Test and the connector at startup refuse a client secret or certificate setting that names one of the
+  gateway's own credentials, and a client secret setting that names another connector's token.
 - A local stand-in for Microsoft (a loopback token endpoint, signing keys or service URL) is accepted
   only when the gateway's own environment sets `MINDSTONE_TEAMS_ALLOW_STUB=1`, as the smoke tests do;
   never set it on a real install.
@@ -613,6 +793,7 @@ Work from MindStone outwards, so nothing keeps sending to a bot that is gone.
 | Custom app settings you changed | Unassign and delete the setup policy you created; set the org-wide custom app setting back if you turned it on for this. | Teams Administrator | Same page |
 | The Developer Portal app | Delete it in the Developer Portal. Microsoft says the app's **Administrator** owner role can delete the app. | An Administrator owner of the app | [Manage apps with Developer Portal](https://learn.microsoft.com/en-us/microsoftteams/platform/concepts/build-and-test/manage-your-apps-in-developer-portal) |
 | The Azure Bot | Select the resource, **Delete**, confirm. Or, if it has its own resource group: first open the group and check that it holds nothing but the bot and what Azure created with it, then select **Delete resource group** and type its name. Deleting a resource group can't be undone. | Permission to delete it (for a group, the `Microsoft.Resources/subscriptions/resourceGroups/delete` action) | [Delete resource groups and resources](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/delete-resource-group) |
+| The certificate | In the app registration, **Certificates & secrets > Certificates**, delete it. On the gateway host, delete the `certs` folder you made (step 10, Route 3). | An owner of the app registration; the host's operator for the files | [Add and manage app credentials](https://learn.microsoft.com/en-us/entra/identity-platform/how-to-add-credentials) |
 | The client secret | In the app registration, **Certificates & secrets > Client secrets**, delete it. Then delete it from your password manager. Deleting the app registration (next row) also ends its use. | An owner of the app registration (owners manage their apps' credentials) | [Default user permissions](https://learn.microsoft.com/en-us/entra/fundamentals/users-default-permissions) |
 | The app registration | **Entra ID > App registrations**, the app, **Overview > Delete**. It can be restored for 30 days. To remove it now: the **Deleted applications** tab, the app, **Delete permanently**, **Yes**. | Delete: at least Cloud Application Administrator, or an owner of the app (members can "Delete owned applications"). Delete permanently: Application Administrator, Cloud Application Administrator, Hybrid Identity Administrator or Application Owner. | [Remove a registered app](https://learn.microsoft.com/en-us/entra/identity-platform/howto-remove-app); [Restore or remove a deleted app](https://learn.microsoft.com/en-us/entra/identity-platform/howto-restore-app); [Default user permissions](https://learn.microsoft.com/en-us/entra/fundamentals/users-default-permissions) |
 | Test users and licenses you created | Unassign the licenses in the Microsoft 365 admin center (**Users > Active users**, the user, **Licenses and Apps**), then delete the users (**Entra ID > Users**, the user, **Delete user**; restorable for 30 days). | Unassigning: at least License Administrator or User Administrator. Deleting users: at least User Administrator. | [Assign licenses to users](https://learn.microsoft.com/en-us/microsoft-365/admin/manage/assign-licenses-to-users); [Create, invite, and delete users](https://learn.microsoft.com/en-us/entra/fundamentals/how-to-create-delete-users) |

@@ -14,6 +14,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-skill-files-mutation.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 echo "== Skill files mutation check =="
 
 rsync -a --exclude node_modules --exclude vendor --exclude .git ./ "${WORK}/tree/"
@@ -59,13 +60,13 @@ leftovers() {
   { ls -A "${WORK}/tree" | grep -vxF -f "${WORK}/tree-entries" || true; }
 }
 
-build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
-if ! run_smoke; then echo "the unmutated copy fails the smoke:"; grep -E '^FAIL' "${WORK}/smoke.log" | head -20; tail -10 "${WORK}/smoke.log"; exit 1; fi
-if grep -q '^FAIL' "${WORK}/smoke.log"; then echo "the unmutated copy printed a FAIL line:"; grep '^FAIL' "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated copy: smoke passes ($(grep -c '^PASS' "${WORK}/smoke.log") checks)"
-cp "${WORK}/smoke.log" "${WORK}/clean.log"
-ls -A "${WORK}/tree" >"${WORK}/tree-entries"
-BEFORE_LEFTOVERS="$(leftovers)"
+anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; grep -E '^FAIL' "${WORK}/smoke.log" | head -20; tail -10 "${WORK}/smoke.log"; exit 1; fi
+if ! anchors_only && grep -q '^FAIL' "${WORK}/smoke.log"; then echo "the unmutated copy printed a FAIL line:"; grep '^FAIL' "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes ($(grep -c '^PASS' "${WORK}/smoke.log") checks)"
+anchors_only || cp "${WORK}/smoke.log" "${WORK}/clean.log"
+anchors_only || ls -A "${WORK}/tree" >"${WORK}/tree-entries"
+anchors_only || BEFORE_LEFTOVERS="$(leftovers)"
 
 # Every check on a skill's files is in code.ts (#403); files-mirror.ts only says which skills the mirror gets.
 F=packages/mindstone-core/src/skills/code.ts
@@ -170,11 +171,11 @@ broken=()
 while IFS='|' read -r name expect file find replace; do
   [[ -n "${name}" ]] || continue
   # MUTANT_ONLY=<text>: only the mutants whose name contains it (to re-check one after a fix).
-  [[ -z "${MUTANT_ONLY:-}" || "${name}" == *"${MUTANT_ONLY}"* ]] || continue
+  anchors_only || [[ -z "${MUTANT_ONLY:-}" || "${name}" == *"${MUTANT_ONLY}"* ]] || continue
   matched=$((matched + 1))
-  if [[ "${name}" == linux:* && "${FD_RELATIVE}" == 0 ]]; then skipped+=("${name}"); echo "SKIPPED (Linux only): ${name}"; continue; fi
+  if ! anchors_only && [[ "${name}" == linux:* && "${FD_RELATIVE}" == 0 ]]; then skipped+=("${name}"); echo "SKIPPED (Linux only): ${name}"; continue; fi
   # The check named must exist, exactly, in the clean run: a mutant can't be killed by a name that isn't one.
-  if ! grep -qxF "PASS ${expect}" "${WORK}/clean.log"; then broken+=("${name} (no check is named exactly: ${expect})"); continue; fi
+  if ! anchors_only && ! grep -qxF "PASS ${expect}" "${WORK}/clean.log"; then broken+=("${name} (no check is named exactly: ${expect})"); continue; fi
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import sys
@@ -184,7 +185,8 @@ if text.count(find) != 1:
     sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
 open(path, "w").write(text.replace(find, replace))
 PY
-  then broken+=("${name} (text not found once)"); continue; fi
+  then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
+  if anchors_only; then anchors_ok; continue; fi
   if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; continue; fi
   if run_smoke; then
     survived+=("${name}")
@@ -205,6 +207,7 @@ PY
     echo "LEFT BEHIND: ${name}"
   fi
 done <<<"${MUTANTS}"
+if anchors_only; then anchors_finish skill-files "exactly once"; fi
 if [[ "${matched}" -eq 0 ]]; then echo "no mutant matched${MUTANT_ONLY:+ MUTANT_ONLY=${MUTANT_ONLY}}"; exit 1; fi
 # The full set is pinned: a mutant lost from the list (an edit, a bad merge) fails the check.
 EXPECTED_MUTANTS=79

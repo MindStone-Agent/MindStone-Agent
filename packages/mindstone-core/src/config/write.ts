@@ -8,14 +8,15 @@ import { dirname } from "node:path";
  * folder is flushed after the rename where the platform allows it. With `mode`, the file gets exactly that mode;
  * without, a new file gets the process's usual mode. With `owner`, a process running as root gives the new file that
  * owner before the rename, so a write as root keeps the file's owner. The temporary file is removed if anything fails.
+ * `content` is text (written as UTF-8) or bytes (written as they are).
  */
-export function writeFileAtomicSync(path: string, content: string, mode?: number, owner?: { uid: number; gid: number }): void {
+export function writeFileAtomicSync(path: string, content: string | Buffer, mode?: number, owner?: { uid: number; gid: number }): void {
   mkdirSync(dirname(path), { recursive: true });
   const temp = `${path}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
   let fd: number | undefined;
   try {
     fd = openSync(temp, "wx", mode ?? 0o666);
-    const bytes = Buffer.from(content, "utf8");
+    const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : content;
     let written = 0;
     while (written < bytes.length) written += writeSync(fd, bytes, written, bytes.length - written);
     if (owner && process.getuid?.() === 0) fchownSync(fd, owner.uid, owner.gid);

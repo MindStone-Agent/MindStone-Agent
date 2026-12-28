@@ -19,16 +19,32 @@
 //   POST /_test/hold-tokens {count} -> hold the next N token requests until released (#486
 //                                        review: a start caught mid-await on its token)
 //   POST /_test/release            -> answer every held token request normally
-//   GET  /_test/stats          -> token requests served / refused, signing-key fetches
+//   GET  /_test/stats          -> token requests served / refused, signing-key fetches, and (certificate mode) the
+//                                 refusal reasons and the assertions accepted
+//
+// Certificate mode (#480): with STUB_TEAMS_CERT_FILE (a PEM certificate), the token endpoint plays Entra for an app
+// whose credential is that certificate. It takes no client_secret, and checks the client assertion as Entra does:
+// client_assertion_type, a three-part JWT, alg PS256, the x5t#S256 header the certificate's SHA-256 thumbprint, the
+// PS256 signature (PSS, a 32-byte salt) against the certificate's public key, aud the token endpoint, iss and sub the app id, a jti not
+// seen before, nbf not in the future, exp in the future and at most 10 minutes after nbf. Each refusal is a 401
+// invalid_client, counted by reason.
+//   POST /_test/cert {pem}     -> register another certificate (the app registration's credential changed)
 
 import { createServer } from "node:http";
-import { createSign, generateKeyPairSync } from "node:crypto";
+import { constants as cryptoConstants, createHash, createSign, generateKeyPairSync, verify as verifySignature, X509Certificate } from "node:crypto";
+import { readFileSync } from "node:fs";
 
 const PORT = Number(process.env.STUB_TEAMS_PORT ?? "19873");
 const APP_ID = process.env.STUB_TEAMS_APP_ID ?? "";
 const APP_PASSWORD = process.env.STUB_TEAMS_APP_PASSWORD ?? "";
 const BASE = `http://127.0.0.1:${PORT}`;
 const KID = "stub-key-1";
+const TOKEN_PATH = "/tenant/oauth2/v2.0/token";
+const ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+let registeredCert = process.env.STUB_TEAMS_CERT_FILE ? new X509Certificate(readFileSync(process.env.STUB_TEAMS_CERT_FILE)) : undefined;
+const seenJti = new Set();
+const assertionRefusals = {};
+let assertionsAccepted = 0;
 
 const signing = generateKeyPairSync("rsa", { modulusLength: 2048 });
 // A second key that is NOT in the JWKS: tokens signed with it under the real kid must be refused.
@@ -60,13 +76,63 @@ async function readRaw(req) {
 
 const b64url = (value) => Buffer.from(typeof value === "string" ? value : JSON.stringify(value)).toString("base64url");
 
+/** Why a client assertion would be refused by Entra, or undefined when it is good (certificate mode). */
+function assertionProblem(form) {
+  if (form.has("client_secret")) return "client_secret sent with a certificate credential";
+  if (form.get("client_assertion_type") !== ASSERTION_TYPE) return "client_assertion_type";
+  const assertion = form.get("client_assertion") ?? "";
+  const parts = assertion.split(".");
+  if (parts.length !== 3 || parts.some((part) => !/^[A-Za-z0-9_-]+$/.test(part))) return "assertion malformed";
+  let header;
+  let claims;
+  try {
+    header = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf-8"));
+    claims = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf-8"));
+  } catch {
+    return "assertion malformed";
+  }
+  if (header.alg !== "PS256") return "alg";
+  if (header.typ !== "JWT") return "typ";
+  if (header["x5t#S256"] !== createHash("sha256").update(registeredCert.raw).digest("base64url")) return "x5t#S256";
+  const signed = verifySignature("sha256", Buffer.from(`${parts[0]}.${parts[1]}`), {
+    key: registeredCert.publicKey,
+    padding: cryptoConstants.RSA_PKCS1_PSS_PADDING,
+    // PS256's salt is the hash's length, 32 bytes (RFC 7518 §3.5), as .NET verifies it: any other salt is refused.
+    saltLength: cryptoConstants.RSA_PSS_SALTLEN_DIGEST,
+  }, Buffer.from(parts[2], "base64url"));
+  if (!signed) return "signature";
+  if (claims.aud !== `${BASE}${TOKEN_PATH}`) return "aud";
+  if (claims.iss !== APP_ID) return "iss";
+  if (claims.sub !== APP_ID) return "sub";
+  if (typeof claims.jti !== "string" || !claims.jti) return "jti";
+  if (seenJti.has(claims.jti)) return "jti replayed";
+  const now = Math.floor(Date.now() / 1000);
+  if (typeof claims.nbf !== "number" || claims.nbf > now + 60) return "nbf";
+  if (typeof claims.exp !== "number" || claims.exp <= now) return "exp";
+  if (claims.exp - claims.nbf > 600) return "lifetime";
+  seenJti.add(claims.jti);
+  return undefined;
+}
+
 /** One token request's answer: a planned failure, a refusal, or a token. */
 function answerToken(res, form) {
   if (failTokenPlan.length > 0) {
     const status = failTokenPlan.shift();
     return json(res, status, { error: "temporarily_unavailable", error_description: `stub: induced HTTP ${status} failure` });
   }
+  if (registeredCert && form.get("grant_type") === "client_credentials" && form.get("client_id") === APP_ID && form.get("scope") === "https://api.botframework.com/.default") {
+    const problem = assertionProblem(form);
+    if (problem) {
+      tokenRefusals += 1;
+      assertionRefusals[problem] = (assertionRefusals[problem] ?? 0) + 1;
+      return json(res, 401, { error: "invalid_client", error_description: `stub: client assertion refused (${problem})` });
+    }
+    assertionsAccepted += 1;
+    issuedToken = `stub-bot-token-${tokenRequests}-${Math.random().toString(36).slice(2)}`;
+    return json(res, 200, { token_type: "Bearer", expires_in: 3600, access_token: issuedToken });
+  }
   if (
+    registeredCert ||
     form.get("grant_type") !== "client_credentials" ||
     form.get("client_id") !== APP_ID ||
     form.get("client_secret") !== APP_PASSWORD ||
@@ -108,7 +174,7 @@ const server = createServer(async (req, res) => {
       jwksFetches += 1;
       return json(res, 200, { keys: [{ ...publicJwk, kid: KID, use: "sig", endorsements: ["msteams"] }] });
     }
-    if (req.method === "POST" && url.pathname === "/tenant/oauth2/v2.0/token") {
+    if (req.method === "POST" && url.pathname === TOKEN_PATH) {
       const form = new URLSearchParams(await readRaw(req));
       tokenRequests += 1;
       if (holdNextTokens > 0) {
@@ -160,7 +226,12 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { ok: true });
     }
     if (req.method === "GET" && url.pathname === "/_test/sent") return json(res, 200, { sent });
-    if (req.method === "GET" && url.pathname === "/_test/stats") return json(res, 200, { tokenRequests, tokenRefusals, jwksFetches, heldTokens: heldTokenRequests.length });
+    if (req.method === "POST" && url.pathname === "/_test/cert") {
+      const { pem } = JSON.parse((await readRaw(req)) || "{}");
+      registeredCert = new X509Certificate(pem);
+      return json(res, 200, { ok: true });
+    }
+    if (req.method === "GET" && url.pathname === "/_test/stats") return json(res, 200, { tokenRequests, tokenRefusals, jwksFetches, heldTokens: heldTokenRequests.length, assertionsAccepted, assertionRefusals });
     return json(res, 404, { error: "not found" });
   } catch (error) {
     return json(res, 500, { error: String(error) });

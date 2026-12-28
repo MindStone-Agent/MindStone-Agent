@@ -44,6 +44,7 @@ NODE
 
 node --input-type=module <<'NODE'
 import { createProviderRouteAgentRunner, providerDiagnosticsFromChatResult } from './packages/mindstone-core/dist/index.js';
+import { createMindStoneCompactionExtension } from './packages/mindstone-gateway/dist/pi-context-pruning-extension.js';
 import { applyPiSessionCompactionSettings, buildMindStonePiExtensionFactories, buildPiSessionPromptParts, buildPiSessionResourceLoaderOptions, capPiSessionManagerOnLoad, createMindStoneCompactionSafeguardExtension, createPiSessionEventCapture, DEFAULT_PI_COMPACTION_RESERVE_TOKENS_FLOOR, PiSessionAgentRunner, piSessionFileForKey, repairPiSessionFileTailIfNeeded, resolvePiSessionResumeCapOptions, withPiSessionFileLock } from './packages/mindstone-gateway/dist/index.js';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -244,16 +245,40 @@ if (!Array.isArray(resourceOptions.extensionFactories) || resourceOptions.extens
 
 // Unless noExtensions is set, every MindStone factory list starts with the earlier-images extension
 // (#295, #228: earlier user messages' images become a note before each model call), whatever the context
-// policy; the policy and the compaction safeguard add theirs after it.
+// policy; the policy adds its own after it, then the gateway's compaction extension (#642), then the compaction
+// safeguard when it is on. The compaction extension handles only session_before_compact: in auto_compact it
+// changes no model call's context (the context edits it makes are Pi's own session entries, not a context
+// handler). Each factory is called with an api that records every call, so a factory that registers anything
+// else is seen.
+const recordedCalls = (factory) => {
+  const calls = [];
+  factory(new Proxy({}, { get: (_target, name) => (...args) => { calls.push([String(name), typeof args[0] === 'string' ? args[0] : typeof args[0]]); } }));
+  return calls;
+};
+const compactionExtensionSource = String(createMindStoneCompactionExtension());
+const checkCompactionExtension = (factories, index, list) => {
+  if (String(factories[index]) !== compactionExtensionSource) throw new Error(`${list}: factory ${index} should be the gateway's compaction extension`);
+  const calls = recordedCalls(factories[index]);
+  if (calls.some(([name, event]) => name === 'on' && event === 'context')) throw new Error(`${list}: the compaction extension registers a context handler: ${JSON.stringify(calls)}`);
+  if (JSON.stringify(calls) !== JSON.stringify([['on', 'session_before_compact']])) throw new Error(`${list}: the compaction extension should register only session_before_compact: ${JSON.stringify(calls)}`);
+};
 const baseFactories = buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' } });
-if (baseFactories.length !== 1) throw new Error('auto-compact policy should create only the earlier-images extension, no context-pruning one');
+if (baseFactories.length !== 2) throw new Error('auto-compact policy should create the earlier-images extension and the compaction extension, no context-pruning one');
+if (JSON.stringify(recordedCalls(baseFactories[0])) !== JSON.stringify([['on', 'context']])) throw new Error('auto-compact policy: the first factory should be the earlier-images extension, registering one context handler');
+checkCompactionExtension(baseFactories, 1, 'auto-compact policy');
 const contextPruningFactories = buildMindStonePiExtensionFactories({
   contextManagement: { mode: 'sliding_window', ceilingPercent: 2, floorPercent: 1, minRecentMessages: 1 },
 });
-// Sliding window: the pruning factory, then the threshold-off one (#509: Pi's threshold compaction doesn't pre-empt the window).
-if (contextPruningFactories.length !== 3) throw new Error('sliding-window context policy did not add its pruning and threshold-off factories after the earlier-images one');
-if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' }, compaction: { safeguardFallback: true } }).length !== 2) throw new Error('compaction safeguard fallback did not create Pi extension factory');
-if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'sliding_window' }, compaction: { safeguardFallback: true } }).length !== 4) throw new Error('sliding window: context pruning, the threshold-off extension (#509) and the compaction safeguard should create three Pi extension factories besides the earlier-images one');
+// Sliding window: the pruning factory, then the threshold-off one (#509: Pi's threshold compaction doesn't pre-empt the window), then the compaction extension.
+if (contextPruningFactories.length !== 4) throw new Error('sliding-window context policy did not add its pruning and threshold-off factories after the earlier-images one, and the compaction extension after them');
+checkCompactionExtension(contextPruningFactories, 3, 'sliding-window context policy');
+const safeguardFactories = buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' }, compaction: { safeguardFallback: true } });
+if (safeguardFactories.length !== 3) throw new Error('compaction safeguard fallback did not create Pi extension factory after the compaction extension');
+checkCompactionExtension(safeguardFactories, 1, 'auto-compact policy with the safeguard');
+if (String(safeguardFactories[2]) !== String(createMindStoneCompactionSafeguardExtension({ safeguardFallback: true }))) throw new Error('compaction safeguard fallback: the last factory should be the safeguard');
+const slidingSafeguardFactories = buildMindStonePiExtensionFactories({ contextManagement: { mode: 'sliding_window' }, compaction: { safeguardFallback: true } });
+if (slidingSafeguardFactories.length !== 5) throw new Error('sliding window: context pruning, the threshold-off extension (#509), the compaction extension and the compaction safeguard should create four Pi extension factories besides the earlier-images one');
+checkCompactionExtension(slidingSafeguardFactories, 3, 'sliding window with the safeguard');
 if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'sliding_window' }, compaction: { safeguardFallback: true }, noExtensions: true }).length !== 0) throw new Error('noExtensions should suppress MindStone inline factories');
 // Run a factory list's context handlers in order, as Pi's emitContext does (vendor/pi coding-agent
 // core/extensions/runner.ts): on a copy of the messages, each handler sees what the one before it left,
@@ -381,11 +406,13 @@ applyPiSessionCompactionSettings({
   compaction: { enabled: true },
 });
 if (compactionOnOverrides[0]?.compaction?.enabled !== true) throw new Error('enabled: true should turn Pi compaction back on');
-// The threshold-off extension cancels a threshold compaction only (#507).
-if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' }, compaction: { enabled: false } }).length !== 2) throw new Error('enabled: false should add the threshold-off extension');
+// The threshold-off extension cancels a threshold compaction only (#507). It comes before the compaction extension.
+const offFactories = buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' }, compaction: { enabled: false } });
+if (offFactories.length !== 3) throw new Error('enabled: false should add the threshold-off extension before the compaction extension');
+checkCompactionExtension(offFactories, 2, 'enabled: false');
 const offHandlers = [];
-for (const factory of buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' }, compaction: { enabled: false } })) factory({ on: (event, handler) => { if (event === 'session_before_compact') offHandlers.push(handler); } });
-if (offHandlers.length !== 1) throw new Error('enabled: false should register one session_before_compact handler');
+offFactories[1]({ on: (event, handler) => { if (event === 'session_before_compact') offHandlers.push(handler); } });
+if (offHandlers.length !== 1) throw new Error('enabled: false: the threshold-off extension should register one session_before_compact handler');
 if ((await offHandlers[0]({ type: 'session_before_compact', reason: 'threshold' }, {}))?.cancel !== true) throw new Error('a threshold compaction should be cancelled with enabled: false');
 for (const reason of ['overflow', 'manual']) if ((await offHandlers[0]({ type: 'session_before_compact', reason }, {})) !== undefined) throw new Error(`a ${reason} compaction should run with enabled: false`);
 

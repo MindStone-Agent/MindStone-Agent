@@ -82,7 +82,7 @@ export function getConnectorVisibilityStatuses(
     .map((connectorId) => {
       const channelConfig = channels[connectorId] ?? {};
       const ref = connectorCredentialRefFromChannelConfig(channelConfig);
-      const resolved = ref ? resolveConnectorCredential(ref, options) : undefined;
+      const resolved = ref ? resolveConnectorCredential(ref, { ...options, connectorId }) : undefined;
       const connectorDefault = getConnector(connectorId)?.defaultSendPolicy;
       const effective = resolveConnectorSendPolicy({ connectorDefault, channelConfig });
       return {

@@ -151,7 +151,7 @@ Memory sources:
 - explicit checkpoints
 - channel transcripts where configured
 
-See `MEMORY_STRATEGY.md` for the detailed strategy: standing context stays thin, auto-recall is ephemeral per turn, and on-demand recall reads full sources when needed.
+See `MEMORY_STRATEGY.md` for the detailed strategy: standing context stays thin, Ranked Recall is ephemeral per turn, and on-demand recall reads full sources when needed.
 
 Memory services:
 
@@ -206,14 +206,14 @@ Knowledgebase ingestion should preserve source metadata:
 There are several possible integration modes:
 
 1. **Dedicated KB vector index** — KB chunks live in a separate index; the agent searches KBs manually or through tools when needed.
-2. **Summary/index vectorization** — KB summaries and an index-of-indexes are available to Auto Recall, while full KB chunks stay in a dedicated KB store.
-3. **Unified recall substrate** — KB chunks participate in Auto Recall alongside memory/transcripts, useful for tightly scoped SME agents.
+2. **Summary/index vectorization** — KB summaries and an index-of-indexes are available to Ranked Recall, while full KB chunks stay in a dedicated KB store.
+3. **Unified recall substrate** — KB chunks participate in Ranked Recall alongside memory/transcripts, useful for tightly scoped SME agents.
 4. **Configurable hybrid** — users/personas choose per-KB behavior.
 
 Recommended default:
 
 ```text
-Use KB summaries/pointers in Auto Recall.
+Use KB summaries/pointers in Ranked Recall.
 Keep full KB chunks in a dedicated KB index.
 Let the agent deliberately search KBs when the summary/pointer indicates relevance.
 ```
@@ -589,7 +589,7 @@ Rationale: personas can package powerful role/domain behavior, skills, workflows
 8. What artifact schema should Workflow Builder use for loops, gated procedures, recurring jobs, and TestFlight-style workflows?
 9. Which skills/workflows may be auto-enabled by policy, and which require explicit approval before activation?
 10. Should KB chunks live in a dedicated vector DB, a shared vector DB with source-kind filtering, or a hybrid summary-pointer model by default?
-11. How should KB refresh, citation, and source invalidation interact with Auto Recall?
+11. How should KB refresh, citation, and source invalidation interact with Ranked Recall?
 12. What are the precedence rules among core identity, permanent persona, task persona, workflow instructions, user instruction, and safety policy?
 13. How should Persona Packs be distributed independently from full Agent Packs?
 

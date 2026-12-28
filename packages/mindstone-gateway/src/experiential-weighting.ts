@@ -214,6 +214,11 @@ export type WeightingDeps = {
   appendEvent: AgentSaveAppendEvent;
   liveConfig?: () => MindStoneConfig | undefined;
   paths?: MindStoneRuntimePaths;
+  /**
+   * Runs a job in its agent store (#391 part b): drops it (undefined) when that store is a User agent that was removed,
+   * and counts it as running there until it settles, so a removal waits for it. Absent: the job just runs.
+   */
+  inStore?: <T>(paths: MindStoneRuntimePaths | undefined, work: () => Promise<T>) => Promise<T | undefined>;
   now?: () => Date;
 };
 
@@ -262,7 +267,8 @@ export class ExperientialWeightingQueue {
         const live = experientialWeightingSettings(config);
         if (!live.on || !live.decision) return;
         const scope = turn.classification?.scope;
-        await (scope ? withClassificationScope(scope, () => this.#weigh({ ...turn, config }, live.decision!)) : this.#weigh({ ...turn, config }, live.decision));
+        const run = () => (scope ? withClassificationScope(scope, () => this.#weigh({ ...turn, config }, live.decision!)) : this.#weigh({ ...turn, config }, live.decision!));
+        await (this.#deps.inStore ? this.#deps.inStore(this.#pathsOf(turn), run) : run()); // use check job
       })
       .catch((error: unknown) => {
         console.warn(`[mindstone] the automatic use check failed: ${error instanceof Error ? error.message : String(error)}`);
