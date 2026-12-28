@@ -42,6 +42,10 @@ set -euo pipefail
 #   R1 on: 200, the flag in the file, the marker version 1 with its steps (0600), audit users_agents_turned_on with the
 #      kid, the PUT answers this process's bootId; /user/agents 200
 #   R4 the cap: 1 with an owner who has 2: both kept, limits {max 1, remaining 0}, create 409, overCapOwners 1, audited
+#   R14 (#814) the settings read's overCapOwners: a number while on (0 under the cap, and at it; 1 with an owner over; 2 with
+#      two owners over though they hold 4 agents; equal to the change's own answer; again on a second read), null while
+#      off (R0 on a fresh install, R3 after turning off with owners still over; the change's own answer stays 0), and no
+#      owner id or agent name anywhere in the read
 #   R5 the cap refused: 0, 1001, 2.5, "5", null, true each 422 cap_invalid, the file unchanged; 1000 accepted
 #   R8 the new process: status bootId A, restart answers A, then status B (not A) with multiUser on and migration 1, and
 #      the doctor's answer carries B with multiUser.migration and multiUser.identity pass
@@ -448,6 +452,8 @@ await group("R0", async () => {
   const ua = await call("GET", "/user/agents", as("user-one"));
   if (ua.status !== 404) F("R0", `/user/agents with Users' agents off: ${ua.status}`);
   userAgents404 = ua.text;
+  // #814: off, the count isn't taken: the key is there and null, never 0.
+  if (!Object.hasOwn(got.json, "overCapOwners") || got.json.overCapOwners !== null) F("R0", `overCapOwners with Users' agents off isn't null: ${got.text}`);
 });
 
 await group("RM", async () => {
@@ -923,6 +929,46 @@ await group("R4", async () => {
   if (third.status !== 409 || third.json?.code !== "limit_reached") F("R4", `a create over the cap: ${third.status} ${third.text}`);
 });
 
+// #814: the settings read reports the owners over the cap while Users' agents are on. Owners user-one (2 agents),
+// user-two (1) and, made here, user-three (2). Ends at cap 1, as R4 left it.
+await group("R14", async () => {
+  const read = async () => await call("GET", "/admin/users-agents", ADMIN);
+  const isCount = (value) => Number.isInteger(value) && value >= 0;
+  // The count is there while on, a whole number, and every owner is under the cap 5.
+  const wide = await put({ maxAgentsPerUser: 5 });
+  if (wide.status !== 200 || wide.json?.overCapOwners !== 0) F("R14b", `cap 5 (PUT): ${wide.status} ${wide.text}`);
+  const g5 = await read();
+  if (g5.status !== 200 || g5.json?.enabled !== true || !isCount(g5.json?.overCapOwners)) F("R14b", `the read has no count while on: ${g5.status} ${g5.text}`);
+  if (g5.json.overCapOwners !== 0) F("R14b", `owners under the cap 5 counted: ${g5.text}`);
+  // At and under: cap 2, user-one holds 2 (at), user-two holds 1 (under).
+  if ((await put({ maxAgentsPerUser: 2 })).status !== 200) F("R14c", "cap 2 refused");
+  const g2 = await read();
+  if (g2.json?.overCapOwners !== 0) F("R14c", `an owner at the cap, or under it, was counted: ${g2.text}`);
+  // Over and at: cap 1, user-one holds 2 (over), user-two holds 1 (at). The read equals the change's own answer.
+  const one = await put({ maxAgentsPerUser: 1 });
+  const g1 = await read();
+  if (g1.json?.overCapOwners !== 1) F("R14d", `cap 1: one owner over, one at the cap: ${g1.text}`);
+  if (one.json?.overCapOwners !== g1.json.overCapOwners) F("R14g", `the change answered ${one.json?.overCapOwners}, the read ${g1.json.overCapOwners}`);
+  const again = await read();
+  if (again.json?.overCapOwners !== 1) F("R14d", `a second read (a reload) lost the count: ${again.text}`);
+  // An owner counts once however many agents they hold: user-three makes 2 (at cap 2), then cap 1 puts two owners over.
+  if ((await put({ maxAgentsPerUser: 2 })).status !== 200) F("R14e", "cap 2 refused");
+  for (const name of ["Fourth", "Fifth"]) {
+    const made = await call("POST", "/user/agents", as("user-three"), { name, model: "stub/chat" });
+    if (made.status !== 201 && made.status !== 200) F("R14e", `creating an agent for user-three: ${made.status} ${made.text}`);
+  }
+  const two = await put({ maxAgentsPerUser: 1 });
+  const g1b = await read();
+  if (g1b.json?.overCapOwners !== 2) F("R14e", `two owners over the cap 1 (4 agents between them): ${g1b.text}`);
+  if (two.json?.overCapOwners !== g1b.json.overCapOwners) F("R14g", `the change answered ${two.json?.overCapOwners}, the read ${g1b.json.overCapOwners}`);
+  // No owner's id or name in the answer: the count is the only trace.
+  const body = g1b.text;
+  for (const name of ["user-one", "user-two", "user-three", "First", "Second", "Third", "Fourth", "Fifth", "Theirs", ...userAgentIds]) {
+    if (body.includes(name)) F("R14f", `the read names ${name}: ${body}`);
+  }
+  if (!isCount(g1b.json.overCapOwners) || Object.keys(g1b.json).some((key) => /owner/i.test(key) && key !== "overCapOwners")) F("R14f", `the read has an owner field besides the count: ${Object.keys(g1b.json)}`);
+});
+
 await group("R5", async () => {
   for (const value of [0, 1001, 2.5, "5", null, true]) {
     const before = sha(CONFIG);
@@ -972,6 +1018,10 @@ await group("R3", async () => {
   const markerBefore = sha(MARKER);
   const got = await put({ enabled: false });
   if (got.status !== 200 || got.json?.enabled !== false || got.json?.restartRequired !== true || cfg().multiUser?.enabled !== false) F("R3", `turning off: ${got.status} ${got.text}`);
+  // #814: off, the read says the count isn't taken (null), though the index still holds owners over the cap.
+  const offRead = await call("GET", "/admin/users-agents", ADMIN);
+  if (offRead.json?.enabled !== false || !Object.hasOwn(offRead.json, "overCapOwners") || offRead.json.overCapOwners !== null) F("R3", `the read after turning off: ${offRead.text}`);
+  if (got.json?.overCapOwners !== 0) F("R3", `the change's own answer while off changed from 0: ${got.text}`);
   const off = lastAudit("users_agents_turned_off");
   if (!off || off.source !== "console" || off.userId !== "admin-one") F("R3", `the audit line: ${JSON.stringify(off)}`);
   const id = userAgentIds[0];
