@@ -322,6 +322,9 @@ writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
 NODE
 }
 start_gateway() {
+  # Each wait_for_status reads this gateway's status only: the last gateway's file (C7's "not both" error before the
+  # empty-tokenFile start) would otherwise satisfy the next wait before the new connector writes its own.
+  rm -f "${STATUS_FILE}"
   ./scripts/start-gateway.sh >"${LOG_DIR}/$1" 2>&1 &
   gateway_pid=$!
   for _ in $(seq 1 40); do curl -s "${GATEWAY_URL}/health" >/dev/null 2>&1 && break; sleep 0.5; done
