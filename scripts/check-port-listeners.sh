@@ -49,7 +49,8 @@ listed="$(grep -l -E "${LOOKUP}|port_listener|stop_port_listeners|require_port_f
 expected="$(printf '%s\n' "${SMOKES[@]}" | LC_ALL=C sort)"
 if [[ "${listed}" != "${expected}" ]]; then fail "S0 list" "the smokes that look up ports aren't the ones this check runs: found [$(echo ${listed})], checking [$(echo ${expected})]"; else ok "S0: the ${#SMOKES[@]} smokes that look up ports are the ones checked"; fi
 for smoke in "${SMOKES[@]}"; do
-  grep -q '^port_listeners_require$' "scripts/smoke-${smoke}.sh" || fail "S0 ${smoke}" "smoke-${smoke}.sh doesn't call port_listeners_require"
+  # A smoke with a mode that runs no smoke (the mutation check's anchors mode) may skip the call in that mode only.
+  grep -q -E '^(anchors_only \|\| )?port_listeners_require$' "scripts/smoke-${smoke}.sh" || fail "S0 ${smoke}" "smoke-${smoke}.sh doesn't call port_listeners_require"
   if grep -v '^[[:space:]]*#' "scripts/smoke-${smoke}.sh" | grep -E "${LOOKUP}" >/dev/null; then fail "S0 ${smoke}" "smoke-${smoke}.sh still looks up ports itself"; fi
 done
 
