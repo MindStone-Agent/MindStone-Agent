@@ -287,8 +287,8 @@ echo "== I7 install-stack.sh, a fresh install, a Console that signs =="
 install "${TMP_DIR}/i7" ua7 --users-agents on
 RT="${VOLROOT}/ua7_gateway-runtime"
 check I7 "the install finishes" '[[ "${rc}" == 0 && "${out}" == *"Users'"'"' agents: on (--users-agents"* ]]'
-check I7 "it says what turning on changes (core's turnOn sentences, in order) after the check and before the apply step runs" 'shown on "${TURN_ON}"'
 check I7 "the check, then the change, then the stack starts" 'node -e '"'"'const t = require("fs").readFileSync(process.argv[1], "utf8"); const at = (s) => t.indexOf(s); const c = at("--entrypoint node gateway scripts/stack-users-agents.mjs check on"), a = at("-T gateway node scripts/stack-users-agents.mjs apply on"), u = at(" up -d"); process.exit(c >= 0 && a > c && u > a ? 0 : 1)'"'"' "${CALLS}"'
+check I7 "it says what turning on changes (core's turnOn sentences, in order) after the check and before the apply step runs" 'shown on "${TURN_ON}"'
 check I7 "the volume's config: on, with the Console's key" 'json "${RT}/data/config.json" "c.multiUser.enabled === true && JSON.stringify(c.gateway.consoleIdentity.publicKeys) === JSON.stringify([process.env.KEY])"'
 check I7 "the migration ran, and the installer's audit line" '[[ "$(marker_state "${RT}/data")" == "ok 1 defaultStore,approvalsOwner" ]] && audit "${RT}/data" "a.length === 1 && a[0].action === \"users_agents_turned_on\" && a[0].source === \"installer\""'
 rm -f "${CONSOLE_SIGNS}"
