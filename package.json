@@ -1,6 +1,6 @@
 {
   "name": "mindstone-agent",
-  "version": "0.3.20-beta",
+  "version": "0.3.21-beta",
   "private": true,
   "license": "BUSL-1.1",
   "type": "module",
@@ -276,6 +276,8 @@
     "smoke:user-agent-kb-reembed": "./scripts/smoke-user-agent-kb-reembed.sh",
     "smoke:user-agent-kb-reembed-mutation": "./scripts/smoke-user-agent-kb-reembed-mutation.sh",
     "smoke:teams-admin-mutation": "./scripts/smoke-teams-admin-mutation.sh",
+    "smoke:teams-links": "./scripts/smoke-teams-links.sh",
+    "smoke:teams-links-mutation": "./scripts/smoke-teams-links-mutation.sh",
     "smoke:teams-certificate": "./scripts/smoke-teams-certificate.sh",
     "smoke:teams-certificate-mutation": "./scripts/smoke-teams-certificate-mutation.sh",
     "smoke:teams-secret-refs": "./scripts/smoke-teams-secret-refs.sh",
