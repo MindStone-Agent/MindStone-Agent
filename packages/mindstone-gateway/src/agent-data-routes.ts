@@ -1,7 +1,7 @@
 /**
  * An agent's own data outside the turn (#531; MULTI_USER_AGENTS_DESIGN.md §4.1, §4.4): the route bodies, each written
- * once and mounted twice, on the admin routes (the default store) and under `/user/agents/<ua-id>/…` (the caller's own
- * User agent).
+ * once and mounted on the admin routes (the default store), under `/user/agents/<ua-id>/…` (the caller's own User
+ * agent), or both. The classification reset (#491) is mounted under `/user/agents` only.
  *
  * - Every body here takes an AgentDataStore: the store the gateway's one sink (agentDataStore, in index.ts) resolved
  *   for this request, after the turn's owner check. No body resolves a store, names a session key from the request on
@@ -42,6 +42,7 @@ import {
   renderWorkingNote,
   resolveWeightableMemories,
   restoreLearnedMemory,
+  rotateConnectorSession,
   rotatedSessionKey,
   setMemoryWeightSettings,
   todoSettings,
@@ -98,21 +99,37 @@ export function conversationIdOf(segment: string): string | undefined {
 
 const NO_PLAN = { ok: false, error: "no plan for that conversation" } as const;
 
+/** The plan's key can't be worked out (the rotations record can't be read): a 503, audited, never the old key's plan. */
+const PLAN_UNREADABLE: RouteAnswer = { status: 503, body: { ok: false, error: "the plan could not be read" }, audit: { action: "refused", status: 503, reason: "unreadable", target: "plan" } };
+
 /**
  * A conversation's plan (#342 item 3): GET shows it, DELETE clears it. `hold` keeps the store from being removed while
- * the plan is cleared (false: the store is gone, and the answer is `unavailable`).
+ * the plan is cleared (false: the store is gone, and the answer is `unavailable`). The plan is read and cleared under the
+ * key the conversation's turns run under (conversationTurnKey), so after a reset the route shows and clears the plan the
+ * next turn reads; a rotations record that can't be read is a 503 (after the method and the tool's switch are checked),
+ * never the old key's plan.
  */
-export function planAnswer(store: AgentDataStore, input: { method: string | undefined; conversationId: string; config: MindStoneConfig | undefined; hold: () => boolean; unavailable: unknown }): RouteAnswer {
-  const sessionKey = store.sessionKeyFor(input.conversationId);
+export function planAnswer(store: AgentDataStore, input: { method: string | undefined; conversationId: string; config: MindStoneConfig | undefined; classification: LoadedClassificationPolicy; hold: () => boolean; unavailable: unknown }): RouteAnswer {
+  const turnKey = (): string | undefined => {
+    try {
+      return conversationTurnKey(store.sessionKeyFor(input.conversationId), input.classification, store.paths);
+    } catch {
+      return undefined;
+    }
+  };
   if (input.method === "GET") {
     // Off (tools.todo.enabled false), no plan is shown, as none is placed in a prompt.
     if (!todoSettings(input.config).enabled) return { status: 404, body: NO_PLAN };
+    const sessionKey = turnKey();
+    if (sessionKey === undefined) return PLAN_UNREADABLE;
     const plan = todoForConsole(input.config, sessionKey, store.paths);
     if (!plan.exists || plan.corrupt || plan.items.length === 0) return { status: 404, body: NO_PLAN };
     return { status: 200, body: { ok: true, items: plan.items, counts: plan.counts, ...(plan.updatedAt ? { updatedAt: plan.updatedAt } : {}) } };
   }
   if (input.method === "DELETE") {
     if (!input.hold()) return { status: 404, body: input.unavailable };
+    const sessionKey = turnKey();
+    if (sessionKey === undefined) return PLAN_UNREADABLE;
     // Clearing always clears what there is, the tool on or off, so a Clear never looks done while a plan stays.
     // Nothing to clear (no file) is the same 404 as GET's.
     if (!clearTodo(sessionKey, store.paths)) return { status: 404, body: NO_PLAN };
@@ -121,18 +138,35 @@ export function planAnswer(store: AgentDataStore, input: { method: string | unde
   return { status: 405, body: { ok: false, error: "GET or DELETE" } };
 }
 
+/**
+ * A conversation's classification level reset (#531 on #491): the conversation moves to a fresh session in this store,
+ * as the Admin's reset does for the connector's agent, so its earlier messages aren't sent to the model as chat history.
+ * The key is the turn's, from the caller (`store.sessionKeyFor`), never one from the request. `hold` keeps the store from
+ * being removed while the session moves (false: the store is gone, and the answer is `unavailable`); `withLock` is the
+ * admin write lock the Admin's reset takes.
+ */
+export async function classificationResetAnswer(
+  store: AgentDataStore,
+  input: { conversationId: string; hold: () => boolean; unavailable: unknown; withLock: <T>(work: () => T | Promise<T>) => Promise<T> },
+): Promise<RouteAnswer> {
+  if (!input.hold()) return { status: 404, body: input.unavailable };
+  const rotated = await input.withLock(() => rotateConnectorSession(store.sessionKeyFor(input.conversationId), { paths: store.paths }));
+  return { status: 200, body: { ok: true, agentId: store.agentId, generation: rotated.generation } };
+}
+
 /** What the working note answer says about the install's settings (the admin route's fields, unchanged). */
 export type WorkingNoteSettings = { enabled: boolean; backgroundUpdates: boolean; implicitLearning: boolean; decisionModel: Record<string, unknown> };
 
 /**
- * The session key a conversation's turns run under now, and so the key its working note is read and written under: the
- * conversation's own key, or, with classification on, after #324's reset (§3.3) the rotated one (`<key>:reset-<n>`).
- * The connector turn and a User agent's owner turn (index.ts) and every working-note route (the admin GET, and the
- * owner's GET, PUT and DELETE, through the bodies below) take the key from this function, so a route never shows or
- * edits a note the turn doesn't read. A turn whose key never rotates (a Console or REST turn on the default store:
- * #324's reset is a connector conversation's only) runs under its own key, which is what this returns for it; any
- * surface whose key can rotate takes its key from here. A rotations record that can't be read throws (the core never
- * falls back to the old key).
+ * The session key a conversation's turns run under now, and so the key its working note and plan are read and written
+ * under: the conversation's own key, or, with classification on, after a reset the rotated one (`<key>:reset-<n>`):
+ * #324's reset of a connector conversation (§3.3), or the owner's reset of their Teams conversation on a User agent
+ * (#491, classificationResetAnswer). The connector turn (a linked User's Teams turn included) and a User agent's owner
+ * turn (index.ts), every working-note route (the admin GET, and the owner's GET, PUT and DELETE) and both plan routes
+ * (the admin and the owner's GET and DELETE, planAnswer) take the key from this function, so a route never shows or
+ * edits a note or plan the turn doesn't read. A turn whose key never rotates (a Console or REST turn on the default
+ * store) runs under its own key, which is what this returns for it; any surface whose key can rotate takes its key from
+ * here. A rotations record that can't be read throws (the core never falls back to the old key).
  */
 export function conversationTurnKey(baseSessionKey: string, classification: LoadedClassificationPolicy, paths: AgentPaths): string {
   return classification.enabled ? rotatedSessionKey(baseSessionKey, { paths }) : baseSessionKey;
