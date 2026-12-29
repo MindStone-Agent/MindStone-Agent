@@ -10,7 +10,7 @@
 #     needs Linux: it reads the command's start from the real /proc). The rule 0 mutants of reap.mjs also run part 1,
 #     and must fail on their D row there too. Under that root the server records the stops it would make and signals nothing, so a
 #     mutant that turns reaping on (G1 to G4) is judged there without stopping anything real. G6 makes that root signal
-#     for real; the tables name only the smoke's own canaries, held so a signalled one stays a zombie.
+#     for real; the tables name only the smoke's own canaries, held so a signaled one stays a zombie.
 #   - Part 3 (the server on this host) isn't run with a mutant here: on a bare host, a mutant that reaps would stop
 #     other people's processes. Its host rows judge the mutants that turn reaping on only inside the image script's
 #     host-analog container (I4, PID 1 bash). With SANDBOX_REAPER_MUTATION_DOCKER=1 on a machine with Docker, each
@@ -115,25 +115,28 @@ if [[ ${reap_total} -eq 0 ]] && ! anchors_only; then echo "no reap.mjs mutant wa
 # The rule 0, made-up root and wiring mutants: a copy of sandbox/*.mjs with one file edited. Each is judged by part 2
 # (the server copy against the made-up root) on the F row named, and, where a D row is named, by part 1 on it too.
 # name @@ file @@ find @@ replace @@ F row that must fail @@ D row that must fail ("" for none) @@ container row ("" for none)
+# A container row written ROW::LINE also needs LINE in the row's inner output (I4 prints it as "  I4: LINE"): the reason
+# the row failed, not just that it did.
 SERVER_MUTANTS=""
 IFS= read -r -d '' SERVER_MUTANTS <<'EOT' || true
 G1 the self check (a) is dropped@@reap.mjs@@  if (self.pid === 1) return { on: true, reason: "PID 1 of this process namespace" };\n@@@@F1 (a) its own entry says pid 1: reaping on, C1 recorded, C2 not@@D1 the server as PID 1 of its namespace reaps@@I1
-G1b no self check: (a) accepts any pid, so reaping is always on@@reap.mjs@@  if (self.pid === 1) return@@  if (true) return@@F4 parent 1 and PID 1 is systemd: reaping off, nothing recorded@@D4 a child of PID 1 named systemd doesn't reap@@I4
+G1b no self check: (a) accepts any pid, so reaping is always on@@reap.mjs@@  if (self.pid === 1) return@@  if (true) return@@F4 parent 1 and PID 1 is systemd: reaping off, nothing recorded@@D4 a child of PID 1 named systemd doesn't reap@@I4::  server: [mindstone-sandbox] reaping on (PID 1 of this process namespace)
 G2 the parent check of (b) is dropped@@reap.mjs@@  if (self.ppid === 1 && INITS.has(init))@@  if (INITS.has(init))@@F5 parent 7 under docker-init: reaping off, nothing recorded@@D5 under docker-init, a server whose parent isn't PID 1 doesn't reap@@I3
-G3a the init-name list accepts any name@@reap.mjs@@  if (self.ppid === 1 && INITS.has(init))@@  if (self.ppid === 1 && true)@@F4 parent 1 and PID 1 is systemd: reaping off, nothing recorded@@D4 a child of PID 1 named systemd doesn't reap@@I4
+G3a the init-name list accepts any name@@reap.mjs@@  if (self.ppid === 1 && INITS.has(init))@@  if (self.ppid === 1 && true)@@F4 parent 1 and PID 1 is systemd: reaping off, nothing recorded@@D4 a child of PID 1 named systemd doesn't reap@@I4::  server: [mindstone-sandbox] reaping on (a child of bash, which is PID 1)
 G3b docker-init is dropped from the init list@@reap.mjs@@export const INITS = new Set(["docker-init", "tini"]);@@export const INITS = new Set(["tini"]);@@F2 (b) parent 1 and PID 1 is docker-init: reaping on, C1 recorded@@D2 a child of docker-init (PID 1) reaps@@I2
 G3c tini is dropped from the init list@@reap.mjs@@export const INITS = new Set(["docker-init", "tini"]);@@export const INITS = new Set(["docker-init"]);@@F3 (b) parent 1 and PID 1 is tini: reaping on, C1 recorded@@D3 a child of tini (PID 1) reaps@@
-G4 always on: the gate is removed and the "off" line left as it is@@server.mjs@@  if (!REAPING.on) return;\n@@@@F4 parent 1 and PID 1 is systemd: reaping off, nothing recorded@@@@I4
+G4 always on: the gate is removed and the "off" line left as it is@@server.mjs@@  if (!REAPING.on) return;\n@@@@F4 parent 1 and PID 1 is systemd: reaping off, nothing recorded@@@@I4::FAIL H1 a same-uid decoy started after the server, adopted by pid 1, is still running after a command ends
 G5 the made-up root is honored without the test variable@@server.mjs@@  if (process.env.MINDSTONE_SANDBOX_FAKE_PROC_TEST !== "1") {@@  if (false) {@@F6 the made-up root without the test variable: exit 1, "test-only", nothing listening@@@@
 K7f starting before the server doesn't keep, with the real server@@reap.mjs@@      if (!(cur.start >= serverStart)) return true;\n@@@@F1b kept under the made-up root: C2 (started before the server) and C3 (whose parent started before it)@@T3 a child of init started before the server stays@@
-G6 the made-up root signals for real@@server.mjs@@      : (pid) => console.log(`[mindstone-sandbox] test: would stop pid ${pid}`),@@      : (pid) => { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } },@@F7 C1, recorded under the made-up root, is still running: nothing was signalled@@@@
+G6 the made-up root signals for real@@server.mjs@@      : (pid) => console.log(`[mindstone-sandbox] test: would stop pid ${pid}`),@@      : (pid) => { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } },@@F7 C1, recorded under the made-up root, is still running: nothing was signaled@@@@
 EOT
 DOCKER_JUDGE="${SANDBOX_REAPER_MUTATION_DOCKER:-0}"
 container_rows=()
 # judge NAME F_ROW D_ROW CONTAINER_ROW: part 2 against ${SERVER_DIR} must fail on F_ROW; part 1 on its reap.mjs must
 # fail on D_ROW when one is named; then the container row, when asked for.
 judge() {
-  local name="$1" expected="$2" synthetic="$3" row="$4" status
+  local name="$1" expected="$2" synthetic="$3" row="$4" status inner=""
+  if [[ "${row}" == *::* ]]; then inner="${row#*::}"; row="${row%%::*}"; fi
   if ! node --check "${SERVER_DIR}/server.mjs" 2>"${WORK}/parse.log" || ! node --check "${SERVER_DIR}/reap.mjs" 2>>"${WORK}/parse.log"; then
     echo "ERROR: ${name} does not parse"; cat "${WORK}/parse.log"; survivors+=("${name} (does not parse)"); return 0
   fi
@@ -167,10 +170,10 @@ judge() {
   set -e
   if [[ "${status}" -eq 0 ]]; then
     echo "SURVIVED in the container: ${name} (${row})"; survivors+=("${name} (survived ${row})")
-  elif grep -q "^FAIL ${row} " "${WORK}/image.log"; then
-    echo "killed in the container: ${name} ($(grep -m1 "^FAIL ${row} " "${WORK}/image.log"))"
+  elif grep -q "^FAIL ${row} " "${WORK}/image.log" && { [[ -z "${inner}" ]] || grep -qF "  ${row}: ${inner}" "${WORK}/image.log"; }; then
+    echo "killed in the container: ${name} ($(grep -m1 "^FAIL ${row} " "${WORK}/image.log")${inner:+; inside: ${inner#"${inner%%[! ]*}"}})"
   else
-    echo "FAILED ANOTHER WAY in the container: ${name} (expected a FAIL ${row} line, exit ${status})"; tail -8 "${WORK}/image.log"
+    echo "FAILED ANOTHER WAY in the container: ${name} (expected a FAIL ${row} line${inner:+ with \"${inner}\" inside}, exit ${status})"; tail -8 "${WORK}/image.log"
     survivors+=("${name} (not killed by ${row})")
   fi
 }
@@ -185,6 +188,12 @@ if ! anchors_only; then
     echo "the unmutated server copy fails part 2 (exit ${baseline}):"; tail -20 "${WORK}/test.log"; exit 1
   fi
   echo "unmutated server copy: part 2 passes"
+  # And through the container rows, mounted as each mutant is: a container kill only counts where these rows pass.
+  if [[ "${DOCKER_JUDGE}" == "1" ]]; then
+    set +e; SANDBOX_SERVER_DIR="${SERVER_DIR}" SANDBOX_REAPER_IMAGE_ROWS="I1 I2 I3 I4" ./scripts/smoke-sandbox-reaper-image.sh >"${WORK}/image.log" 2>&1; baseline=$?; set -e
+    if [[ "${baseline}" -ne 0 ]]; then echo "the unmutated server copy fails the container rows (exit ${baseline}):"; tail -20 "${WORK}/image.log"; exit 1; fi
+    echo "unmutated server copy: container rows I1 to I4 pass"
+  fi
 fi
 while IFS= read -r line; do
   [[ -n "${line}" ]] || continue

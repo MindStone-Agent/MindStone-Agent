@@ -46,7 +46,7 @@
 #
 # Part 2, any OS, one port: the real server (sandbox/server.mjs, or SERVER) against a made-up /proc root. The root is
 # test-only: SANDBOX_PROC_ROOT is refused unless MINDSTONE_SANDBOX_FAKE_PROC_TEST=1 is set too, and under it the
-# server logs "test: would stop pid N" instead of signalling, since a made-up table's pids can be real processes. Each
+# server logs "test: would stop pid N" instead of signaling, since a made-up table's pids can be real processes. Each
 # table lists C1, a real sleep this script owns, as an orphan started after the server, and C2, one started before it;
 # also C3, started after the server but the child of a holder (their parent, another of this script's processes) that
 # is listed as started before it. Before each row's command, the log must show the made-up root in use, and every
@@ -56,7 +56,7 @@
 #   F2   (b) parent 1 and PID 1 is docker-init: on, C1 recorded     F5   parent 7 under docker-init: off
 #   F3   the same under tini                                        F5b  no PID 1 name: off
 #   F4   parent 1 and PID 1 is systemd: off, and nothing recorded   F6   the root without the test variable: exit 1,
-#   F7   C1 is still running after F1: nothing was signalled             "test-only", nothing listening
+#   F7   C1 is still running after F1: nothing was signaled              "test-only", nothing listening
 #
 # Part 3, Linux only (needs /proc), the unmodified server only: the real server run with node on this host. Before its
 # first command, each server's log must say "reaping off"; otherwise the script stops it and fails, before any command
@@ -410,7 +410,7 @@ if has_part 2; then
   fake_row F1 1 0 node
   check "F1 (a) its own entry says pid 1: reaping on, C1 recorded, C2 not" 'logged F1 "reaping on (PID 1 of this process namespace)" && logged F1 "test: would stop pid ${C1}" && ! logged F1 "test: would stop pid ${C2}"'
   check "F1b kept under the made-up root: C2 (started before the server) and C3 (whose parent started before it)" 'logged F1 "reaping on (PID 1 of this process namespace)" && logged F1 "test: would stop pid ${C1}" && ! logged F1 "test: would stop pid ${C2}" && ! logged F1 "test: would stop pid ${C3}" && ! logged F1 "test: would stop pid ${HOLDER}"'
-  check "F7 C1, recorded under the made-up root, is still running: nothing was signalled" 'running "${C1}" && running "${C2}" && running "${C3}"'
+  check "F7 C1, recorded under the made-up root, is still running: nothing was signaled" 'running "${C1}" && running "${C2}" && running "${C3}"'
   fake_row F2 2 1 docker-init
   check "F2 (b) parent 1 and PID 1 is docker-init: reaping on, C1 recorded" 'logged F2 "reaping on (a child of docker-init, which is PID 1)" && logged F2 "test: would stop pid ${C1}" && ! logged F2 "test: would stop pid ${C2}"'
   fake_row F3 2 1 tini

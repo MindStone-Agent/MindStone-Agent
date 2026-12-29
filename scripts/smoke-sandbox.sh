@@ -58,6 +58,7 @@ export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
 cd "${PROJECT_ROOT}"
 echo "== Sandboxed shell smoke test =="
+echo "compose project ${PROJECT}: it builds the image ${PROJECT}-sandbox, labeled mindstone.smoke.run=${PROJECT}"
 npm run build:mindstone >/dev/null
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
 

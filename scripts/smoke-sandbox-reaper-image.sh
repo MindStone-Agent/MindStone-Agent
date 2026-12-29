@@ -21,16 +21,21 @@
 #        a shared host's processes in reach (scripts/smoke-sandbox-reaper-mutation.sh, SANDBOX_REAPER_MUTATION_DOCKER=1).
 #   H4   on a Linux Docker host: the committed server run on the host, then a container started as the same uid
 #        (`sleep 600`, its process adopted by a root-owned shim started after the server); a command runs and ends, and
-#        the container is still running with no exit code. Before the server starts, H4 refuses local changes under
-#        sandbox/ and runs part 2 of the reaper smoke against this checkout's server: its F4 fails a server that logs
-#        "reaping off" and reaps anyway, without anything signalled. Then the server must log "reaping off" before its
+#        the container is still running with no exit code. Before the server starts, H4 refuses a tree that isn't a git
+#        checkout and local changes under sandbox/ or to the gate's scripts (this one and smoke-sandbox-reaper.sh). It then
+#        runs part 2 of the reaper smoke for this checkout's server (the caller's SERVER, REAP_MODULE and
+#        SANDBOX_REAPER_SYNTHETIC_ONLY cleared) and needs its 9 F rows ok: F4 fails a server that logs "reaping off" and
+#        reaps anyway, without anything signaled. Then the server must log "reaping off" before its
 #        command, or it is stopped before any command is sent.
 #
 # Each run has an id (MINDSTONE_SMOKE_RUN_ID, a lane's name say, plus a random suffix). The image and every container
 # carry the label mindstone.smoke.run=<id>, and cleanup removes only containers it started (by the ids docker returned)
 # and only an image with that label; the shared build cache is left alone. Every container gets --memory 512m,
-# --pids-limit 256 and --stop-timeout 5, since containers run outside the caller's resource limits; the build and the
-# attached I4 run are bounded by `timeout`, and a TERM from a timeout around the whole script still runs cleanup.
+# --pids-limit 256 and --stop-timeout 5, since containers run outside the caller's resource limits. The build runs
+# under `timeout 900`. I4's smoke runs under `timeout -k 5 540` inside its container (PID 1 there is bash, which ignores
+# a TERM the docker client forwards), and its docker client under `timeout -k 15 600`. The other rows' containers are
+# detached and have no time bound of their own: each row removes its container, and cleanup removes any left. A TERM
+# to the script runs cleanup once the step running at that moment returns.
 #
 # SANDBOX_SERVER_DIR: a folder holding a server.mjs and reap.mjs to run instead of the image's (mounted read-only over
 # /opt/mindstone-sandbox for I1 to I3, and as the host-analog smoke's SERVER in I4). H4 runs only the unmodified server.
@@ -118,7 +123,7 @@ sandbox() {
   id="$(docker run -d --name "${name}" "${LABELS[@]}" "${LIMITS[@]}" -u 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges \
     --tmpfs /tmp --tmpfs /workspace:uid=1000,gid=1000,exec -v "${TMP_DIR}/token:/run/mindstone-sandbox/token:ro" \
     -p "127.0.0.1:${PORT}:8080" ${mount[@]+"${mount[@]}"} ${opts[@]+"${opts[@]}"} "${IMAGE}" ${cmd[@]+"${cmd[@]}"})" \
-    || { echo "docker run failed for ${name}" >&2; return 1; }
+    || { echo "docker run failed for ${name}" >&2; remove_ours "${name}"; return 1; } # one created but not started
   CONTAINERS+=("${id}")
   CTR="${id}"
   wait_health "${name}"
@@ -237,11 +242,14 @@ if has_row I4; then
   I4_MOUNT=()
   I4_ENV=""
   if [[ -n "${MUT_DIR}" ]]; then I4_MOUNT=(-v "${MUT_DIR}:/mut:ro"); I4_ENV="SERVER=/mut/server.mjs SANDBOX_REAPER_HOST_MUTANT_OK=1"; fi
+  # The bound: PID 1 here is bash, which ignores a TERM the docker client forwards, so the smoke runs under a timeout
+  # inside the container (540 s, then KILL 5 s later), and the client under one outside (600 s, then KILL 15 s later).
+  # Cleanup removes the container by its cidfile either way.
   set +e
-  timeout 600 docker run --cidfile "${TMP_DIR}/i4.cid" --name "mindstone-reaper-i4-${RUN_ID}" "${LABELS[@]}" "${LIMITS[@]}" \
+  timeout -k 15 600 docker run --cidfile "${TMP_DIR}/i4.cid" --name "mindstone-reaper-i4-${RUN_ID}" "${LABELS[@]}" "${LIMITS[@]}" \
     -u "$(id -u):$(id -g)" --read-only --cap-drop ALL --security-opt no-new-privileges \
     --tmpfs /tmp --tmpfs /workspace:uid=1000,gid=1000,exec -v "${ROOT}:/src:ro" ${I4_MOUNT[@]+"${I4_MOUNT[@]}"} \
-    --entrypoint bash "${IMAGE}" -c "cd /src && env TMPDIR=/tmp MINDSTONE_SMOKE_PORT_BASE=${BASE} SANDBOX_REAPER_PARTS=3 ${I4_ENV} ./scripts/smoke-sandbox-reaper.sh; status=\$?; echo \"I4-EXIT \${status}\"; exit \${status}" \
+    --entrypoint bash "${IMAGE}" -c "cd /src && timeout -k 5 540 env TMPDIR=/tmp MINDSTONE_SMOKE_PORT_BASE=${BASE} SANDBOX_REAPER_PARTS=3 ${I4_ENV} ./scripts/smoke-sandbox-reaper.sh; status=\$?; echo \"I4-EXIT \${status}\"; exit \${status}" \
     >"${TMP_DIR}/i4.log" 2>&1
   I4_STATUS=$?
   set -e
@@ -259,16 +267,28 @@ if has_row H4; then
     # H4 runs this checkout's server on the host. First, it must be the committed server (no local edits under
     # sandbox/), and its gate must hold against the made-up /proc root, where stops are recorded and none is sent: part
     # 2 of the reaper smoke, whose F4 fails a server that logs "reaping off" and reaps anyway.
-    if git -C "${ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1 && [[ -n "$(git -C "${ROOT}" status --porcelain -- sandbox)" ]]; then
-      echo "FAIL H4 control: sandbox/ has local changes, so H4 was not started: $(git -C "${ROOT}" status --porcelain -- sandbox | tr '\n' ' ')"
+    GATED=(sandbox scripts/smoke-sandbox-reaper.sh scripts/smoke-sandbox-reaper-image.sh)
+    if ! git -C "${ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      echo "FAIL H4 control: not a git checkout, so local changes to the server can't be ruled out; H4 was not started"
       exit 1
     fi
-    if ! MINDSTONE_SMOKE_PORT_BASE="${BASE}" SANDBOX_REAPER_PARTS=2 ./scripts/smoke-sandbox-reaper.sh >"${TMP_DIR}/h4-gate.log" 2>&1; then
-      echo "FAIL H4 control: part 2 (the made-up root) fails for this checkout's server, so H4 was not started"
+    if [[ -n "$(git -C "${ROOT}" status --porcelain -- "${GATED[@]}")" ]]; then
+      echo "FAIL H4 control: the server or its gate has local changes, so H4 was not started: $(git -C "${ROOT}" status --porcelain -- "${GATED[@]}" | tr '\n' ' ')"
+      exit 1
+    fi
+    # Part 2 for exactly the server H4 starts, whatever the caller's environment holds; its F rows must have run.
+    F_ROWS=0
+    if env -u SANDBOX_REAPER_SYNTHETIC_ONLY -u REAP_MODULE SERVER="${ROOT}/sandbox/server.mjs" MINDSTONE_SMOKE_PORT_BASE="${BASE}" \
+         SANDBOX_REAPER_PARTS=2 ./scripts/smoke-sandbox-reaper.sh >"${TMP_DIR}/h4-gate.log" 2>&1; then
+      F_ROWS="$(grep -c '^ok F' "${TMP_DIR}/h4-gate.log" || true)"
+    fi
+    if [[ "${F_ROWS}" -lt 9 ]] || ! grep -q '^ok F4 ' "${TMP_DIR}/h4-gate.log" \
+       || ! grep -qx 'Sandbox reaper smoke: made-up /proc root checks passed.' "${TMP_DIR}/h4-gate.log"; then
+      echo "FAIL H4 control: part 2 (the made-up root) didn't pass with its 9 F rows for this checkout's server (${F_ROWS} ran), so H4 was not started"
       tail -20 "${TMP_DIR}/h4-gate.log"
       exit 1
     fi
-    echo "ok H4 control: part 2 (the made-up root, F1 to F7) passes for this checkout's server"
+    echo "ok H4 control: part 2 (the made-up root) passes for this checkout's server, ${F_ROWS} F rows ok, F4 among them"
     mkdir -p "${TMP_DIR}/workspace"
     EXEC_CWD="${TMP_DIR}/workspace"
     env -i PATH="${PATH}" SANDBOX_PORT="${PORT}" SANDBOX_TOKEN_FILE="${TMP_DIR}/token" SANDBOX_WORKSPACE="${TMP_DIR}/workspace" \
@@ -284,7 +304,8 @@ if has_row H4; then
     fi
     echo "ok H4 control: the host server logs $(grep '^\[mindstone-sandbox\] reaping off: ' "${TMP_DIR}/h4.log")"
     DECOY_CTR="$(docker run -d --name "mindstone-reaper-h4-decoy-${RUN_ID}" "${LABELS[@]}" "${LIMITS[@]}" -u "$(id -u):$(id -g)" \
-      --entrypoint sleep "${IMAGE}" 600)"
+      --entrypoint sleep "${IMAGE}" 600)" \
+      || { remove_ours "mindstone-reaper-h4-decoy-${RUN_ID}"; echo "FAIL H4 control: the decoy container didn't start"; exit 1; }
     CONTAINERS+=("${DECOY_CTR}")
     DECOY_PID="$(docker inspect -f '{{.State.Pid}}' "${DECOY_CTR}")"
     check "H4 control: the decoy container runs as this uid ($(id -u)), started after the server" '[[ "${DECOY_PID}" -gt 0 ]] && [[ "$(awk "/^Uid:/ { print \$2 }" "/proc/${DECOY_PID}/status")" == "$(id -u)" ]]'
