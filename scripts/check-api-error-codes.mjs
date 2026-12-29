@@ -10,10 +10,11 @@
 //     constant map (`"...": "<code>"`), and each audit reason of a refuse or refused whose body names no code of its
 //     own (that reason is the answer's code: api-error-codes.ts refusalCode);
 //   - the core and gateway types whose codes a route passes on as they are (CODE_SOURCES): each error class's code
-//     argument, and the Users' agents switch's refusal codes.
-// - Every listed code is one a route sends: it is found in one of those places (or among the codes of CODE_FILES,
-//   which build the results the routes answer with), or it is a generic code. A word quoted anywhere else in the
-//   source doesn't count.
+//     argument (a literal, or each literal of a condition), and the Users' agents switch's refusal codes;
+//   - the files whose results the routes answer with (CODE_FILES): each `code:` or `reason:` value, less the `unsent`
+//     ones a route maps to another code.
+// - Every listed code is one a route sends: it is found in one of those places, or it is a generic code. A word
+//   quoted anywhere else in the source doesn't count.
 //   node scripts/check-api-error-codes.mjs             checks the tree
 //   node scripts/check-api-error-codes.mjs --selftest  also shows each check failing on a broken copy
 // Prints one line per problem; exit 1 when there is one. Ends with "API error codes check passed." only when it
@@ -77,9 +78,9 @@ const CODE_FILES = [
   { file: `${CORE}/channels/teams-admin-list.ts` },
 ];
 
-/** A result file's codes: each `code:` or `reason:` value's literals (not a type's indexed name, `X["reason"]`). */
+/** A result file's codes: each `code:` or `reason:` value's literals (not a type's indexed name, `X["reason"]`, or a type's union, `code: "a" | "b"`). */
 function resultCodes(text) {
-  return [...text.matchAll(/\b(?:code|reason): ([^,;}\n]*)/g)].filter((m) => !m[1].includes('["')).flatMap((m) => quoted(m[1]));
+  return [...text.matchAll(/\b(?:code|reason): ([^,;}\n]*)/g)].filter((m) => !m[1].includes('["') && !/^"[a-z][a-z0-9_]*"\s*\|/.test(m[1])).flatMap((m) => quoted(m[1]));
 }
 
 function indexParts(text) {
@@ -135,7 +136,7 @@ function routeLiterals(text) {
   const out = new Set();
   // A code in a body (not a type's field: `readonly code: "..."` or `code: "a" | "b"`): a literal, or each literal of
   // a conditional.
-  for (const m of text.matchAll(/(?<!readonly )\bcode: ("[a-z][a-z0-9_]*"(?!\s*\|)|[^,}\n|]*\?[^,}\n]*)/g)) for (const word of quoted(m[1])) out.add(word);
+  for (const m of text.matchAll(/(?<!readonly )\bcode: ("[a-z][a-z0-9_]*"(?!\s*\|)|(?:[^,}\n|]|\|\|)*\?[^,}\n]*)/g)) for (const word of quoted(m[1])) out.add(word);
   for (const m of text.matchAll(/\b(?:refuse|listRefused)\(\d{3}, "([a-z][a-z0-9_]*)"/g)) out.add(m[1]);
   // The skill defaults note's refusals: `conflict("<code>", text)`.
   for (const m of text.matchAll(/\bconflict\("([a-z][a-z0-9_]*)"/g)) out.add(m[1]);
