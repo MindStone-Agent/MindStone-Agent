@@ -23,6 +23,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   - The design rule for the sandbox manager now allows exactly the Admin-approved project folders (MULTI_USER_AGENTS_DESIGN.md).
   - Smokes: `npm run smoke:project-folder`, `npm run smoke:sandbox-confinement`, `npm run smoke:git-seal`, `npm run check:git-sink`, `scripts/smoke-project-folder-mutation.sh` and its self-test, `npm run check:install-project-parity`, `npm run test:install-project-rules` (PowerShell), and `scripts/smoke-project-folder-stack.sh` with its mutation check (a Linux host with a native engine); `smoke-docker-stack.sh`, `smoke-doctor.sh`, `smoke-updater.sh` and `smoke-shell-tools.sh` gained legs.
 
+### Changed
+- **TEAMS_SETUP's "What you need" lists the same outbound hosts as its "Outbound access" step.** It said three Microsoft hosts; since #785 the gateway also downloads files from a SharePoint host and follows image and file download redirects. Docs only.
+
 ## [0.3.22-beta] - 2026-12-29
 
 Tested with **MindStone Console 0.2.17-beta**.
