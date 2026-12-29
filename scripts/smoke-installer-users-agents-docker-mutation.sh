@@ -18,7 +18,7 @@ source "${ROOT}/scripts/lib/mutation-anchors.sh"
 T="$(cd -P "$(mktemp -d)" && pwd -P)"
 SMOKE_REL=scripts/smoke-installer-users-agents-docker.sh
 SMOKE="${ROOT}/${SMOKE_REL}"
-trap 'status=$?; [[ -z "${MPID:-}" ]] || { kill "${MPID}" 2>/dev/null; wait "${MPID}" 2>/dev/null; }; rm -rf "${T}"; rm -f "${ROOT}"/scripts/.mutant-ua-docker-*.sh; [[ -z "${CURRENT:-}" ]] || sweep "${CURRENT}"; if [[ "${status}" -eq 0 && "${SUITE_REACHED_END:-}" != "1" ]]; then echo "Installer users agents Docker mutation check stopped before its end." >&2; status=1; fi; exit "${status}"' EXIT
+trap 'status=$?; [[ -z "${MPID:-}" ]] || { kill "${MPID}" 2>/dev/null || true; wait "${MPID}" 2>/dev/null || true; }; rm -rf "${T}"; rm -f "${ROOT}"/scripts/.mutant-ua-docker-*.sh; [[ -z "${CURRENT:-}" ]] || sweep "${CURRENT}"; if [[ "${status}" -eq 0 && "${SUITE_REACHED_END:-}" != "1" ]]; then echo "Installer users agents Docker mutation check stopped before its end." >&2; status=1; fi; exit "${status}"' EXIT
 FILTER="${MUTANT_FILTER:-}"
 
 cat >"${T}/mutate.py" <<'PY'
