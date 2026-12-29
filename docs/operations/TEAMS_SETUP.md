@@ -25,7 +25,7 @@ match what you see, the cited page is the one to follow.
 - **A public host name with HTTPS** that reaches the MindStone gateway host, for one path only:
   `/api/messages`. Microsoft's servers send each message there. The reverse proxy that serves it runs
   on the gateway host itself, because the gateway listens on `127.0.0.1` only (step 7).
-- **Outbound HTTPS from the gateway host** to three Microsoft hosts (step 7, "Outbound access").
+- **Outbound HTTPS from the gateway host** to three Microsoft hosts, plus the SharePoint host a file sent in a 1:1 chat is downloaded from and the hosts an image or file download is redirected to (step 7, "Outbound access").
 - **Teams users to test with**, each with a license that includes Teams (step 9).
 
 | Step | Who can do it | Source |

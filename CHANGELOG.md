@@ -6,6 +6,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Changed
+- **TEAMS_SETUP's "What you need" lists the same outbound hosts as its "Outbound access" step.** It said three Microsoft hosts; since #785 the gateway also downloads files from a SharePoint host and follows image and file download redirects. Docs only.
+
 ### Fixed
 - **An install or update that stops after fetching the stack's files and before the build now puts those files back (#590).** A stop in that window (a download that failed, the secrets count, the stack's images that couldn't be read, a crash or an interrupt) left `.env` rewritten and the new `compose.yml`, `librechat.yaml` and `console.env.example` in place, so a later `docker compose up`, or the Console's restart (which reads `librechat.yaml`), could read the new release's files beside the stack that was running. From the moment the files are fetched until the stack starts, a stop now puts back `.env`, `compose.yml`, `librechat.yaml` and `console.env.example` as they were at the start of the run, with their modes (except `.env`, which stays owner-only: the run restricts it before saving it), without touching Docker, and says so: `Nothing was built, stopped or started: .env, compose.yml, librechat.yaml and console.env.example are as they were before this run.` A file that can't be put back is named and the copies from before the run are kept, as after the build. Both installers do this (`install-stack.sh` from its EXIT trap, `install-stack.ps1` from its `finally`). From the build on, the rollback that also puts back the stack's images runs, as before.
   - `.env` is now saved byte for byte before the run first writes it, and both rollbacks put it back from that copy. The rollback after the build used to rebuild it from its text, which dropped trailing blank lines (or added a final newline) in `install-stack.sh` and dropped a byte order mark in `install-stack.ps1`.
