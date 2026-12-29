@@ -6,6 +6,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Changed
+- **TEAMS_SETUP's "What you need" lists the same outbound hosts as its "Outbound access" step.** It said three Microsoft hosts; since #785 the gateway also downloads files from a SharePoint host and follows image and file download redirects. Docs only.
+
 ### Fixed
 - **Taking a domain off the sandbox's list closes what is open to it** (#308 review). The egress proxy rechecks the list every 2 seconds. A tunnel or request open to a name that is no longer listed is closed, and the closure is logged as "revoked". Until now an open tunnel stayed up until it ended. The approval card now also says the grant covers every owner conversation until the domain is removed from the config. It warns when one part of a name mixes writing systems (Latin with Cyrillic, say). A name written wholly in one script isn't flagged; its ASCII form is shown first. Three more special-purpose IPv4 ranges are refused (192.31.196.0/24, 192.52.193.0/24, 192.175.48.0/24). Approving a skill or a network domain reads the advanced-settings permission under the admin write lock, as a config change does, from the Console and from a Teams approval card alike; a permission that expires while the approve waits for the lock refuses it (`npm run smoke:agent-rename`, row R8 (c), with a mutant that reads it before the lock). Covered in `scripts/smoke-egress-proxy.sh` and `scripts/smoke-egress-approval.sh`.
 
