@@ -289,6 +289,13 @@ export type MindStoneConnector = {
    * to an image's contentUrl under its activity's serviceUrl, and never across a redirect to another host.
    */
   inboundImageToken?(ctx: ConnectorContext): Promise<string>;
+  /**
+   * Optional (#837): the token an inbound file is downloaded with (Teams: an app-only token from the app's certificate
+   * for `scope`, `https://<download host>/.default`, in `tenantId`), or undefined when the connector has none to give
+   * (Teams: a client-secret install, which never asks). The caller sends it only to the file's downloadUrl host, and
+   * never across a redirect to another host.
+   */
+  inboundFileToken?(ctx: ConnectorContext, scope: string, tenantId: string): Promise<string | undefined>;
   /** Optional connector-specific health probe for doctor/status. */
   probe?(ctx: ConnectorContext): Promise<{ ok: boolean; detail?: string }>;
 };

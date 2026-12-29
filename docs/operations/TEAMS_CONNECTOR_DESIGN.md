@@ -251,8 +251,9 @@ messaging, Adaptive Cards, message editing/reactions, compliance/export integrat
 any behavior of the real Teams service beyond what the Activity protocol documents —
 until a real single-tenant deployment passes the L1 runbook leg, and then the claim is
 exactly "live-validated single-tenant reply-bot," nothing broader.
-*Update (2026-12-28):* approval cards (#786) and file and image attachments (#785) now ship,
-tested against the stub Bot Connector only; this live-validation boundary still applies to them.
+*Update (2026-12-28):* approval cards (#786), file and image attachments (#785) and the file token
+from the certificate (#837) now ship, tested against the stubs only; this live-validation boundary
+still applies to them.
 
 ## 9. Implementation notes (#32, I1 + I2)
 

@@ -15,7 +15,7 @@ set -euo pipefail
 #      another thumbprint, alg RS256, a PSS salt other than 32 bytes, an expired or over-long assertion, another aud,
 #      iss or sub, a replayed jti, and a client_secret beside the assertion (so a pass below means the gateway's
 #      assertion is good, not that the stub takes anything); and the connector's Test registers the key and each
-#      assertion for redaction
+#      assertion for redaction; a file token (#837) is asked only for a files host's scope and is registered too
 #   C5 end to end, gateway token auth on: with only a certificate (no client secret anywhere), the connector starts
 #      (its startup token), answers a message through the Bot Connector, and the Test route passes; the token requests
 #      carried assertions the stub accepted and no client_secret
@@ -25,7 +25,14 @@ set -euo pipefail
 #   C7 a secret and a certificate together, and a certificate whose key is another's, fail VISIBLY at startup
 #   C8 the doctor: ready, a key file others can read, a key another user owns, a secret beside the certificate, an
 #      expired certificate
-#   C9 no key text and no assertion in logs, status, audit, Test answers or doctor output
+#   CF a file in a 1:1 chat, with only a certificate (#837): an address with no tempauth is downloaded with a file token
+#      the stub issued for the download host's scope (<origin>/.default) in the bot's tenant (CF1) or in the file's own
+#      tenant, asked at that tenant's token endpoint (CF2); across a redirect to the storage host the token goes only
+#      to the first host (CF3); the bot token is never sent for a file, and no token request carries a client_secret
+#      (CF4); a pre-authorized address whose host refuses the token is read without it (CF5); each file's text is in
+#      the stored conversation. CF0 (units): the file token's tenant endpoint (the bot's own tokenUrl, another tenant's
+#      on the same host, nothing for a tenant that isn't a GUID) and its scope rule (a SharePoint host's origin only)
+#   C9 no key text, no assertion and no file token in logs, status, audit, Test answers or doctor output
 # Binds gateway port base+152 and stub port base+153.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -65,6 +72,8 @@ export TEAMS_CERT_GATEWAY_TOKEN="teams-cert-gateway-${RAND}"
 export TEAMS_CERT_ADMIN_TOKEN="teams-cert-admin-${RAND}"
 export STUB_TEAMS_PORT="${STUB_PORT}"
 export MINDSTONE_TEAMS_ALLOW_STUB=1
+# CF (#837): the stub stands in for SharePoint (127.0.0.1) and for the storage host a download redirects to (localhost).
+export MINDSTONE_TEAMS_STUB_FILES_ORIGIN="${STUB_URL},http://localhost:${STUB_PORT}"
 export TEAMS_CERT_APP_ID="11111111-2222-3333-4444-555555555555"
 export TEAMS_CERT_TENANT_ID="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 export STUB_TEAMS_APP_ID="${TEAMS_CERT_APP_ID}"
@@ -121,7 +130,8 @@ import assert from "node:assert/strict";
 import { constants, createHash, sign as signData, verify as verifySignature, X509Certificate, createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { clientKeyOwnerProblem, loadClientCertificate } from "./packages/mindstone-core/src/channels/client-certificate.ts";
-import { teamsClientAssertion, teamsChannelConfigProblems, teamsHostOnlyChanges, TEAMS_ASSERTION_LIFETIME_SECONDS } from "./packages/mindstone-gateway/src/connectors/teams.ts";
+import { teamsClientAssertion, teamsChannelConfigProblems, teamsHostOnlyChanges, teamsTenantTokenUrl, TEAMS_ASSERTION_LIFETIME_SECONDS } from "./packages/mindstone-gateway/src/connectors/teams.ts";
+import { teamsFileTokenScopeOk } from "./packages/mindstone-gateway/src/connectors/teams-files.ts";
 
 const dir = process.env.TEAMS_CERT_DIR!;
 const paths = { dataDir: dir } as never;
@@ -211,6 +221,15 @@ assert.ok(problems({ certificateFile: "a.crt" }).some((e) => e.includes("certifi
 assert.ok(problems({ certificateKeyFile: "a.key" }).some((e) => e.includes("certificateFile is missing")), "C3 the other half is refused");
 assert.deepEqual(teamsHostOnlyChanges({}, { certificateFile: "a.crt", certificateKeyFile: "a.key" }).sort(), ["certificateFile", "certificateKeyFile"], "C3 both certificate settings are host-only");
 console.log("ok C3 admin write check");
+
+// CF0 (#837): where a file token is asked for, and for which scope.
+const entra = { tokenUrl: "https://login.microsoftonline.com/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/oauth2/v2.0/token", tenantId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" };
+assert.equal(teamsTenantTokenUrl(entra, " AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE "), entra.tokenUrl, "CF0 the bot's tenant uses the configured tokenUrl");
+assert.equal(teamsTenantTokenUrl(entra, "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"), "https://login.microsoftonline.com/bbbbbbbb-cccc-dddd-eeee-ffffffffffff/oauth2/v2.0/token", "CF0 another tenant's own endpoint");
+for (const bad of ["common", "organizations", "../evil", "bbbbbbbb-cccc-dddd-eeee-ffffffffffff/../x", ""]) assert.equal(teamsTenantTokenUrl(entra, bad), undefined, `CF0 no token endpoint for tenant ${JSON.stringify(bad)}`);
+assert.ok(teamsFileTokenScopeOk("https://contoso.sharepoint.com/.default"), "CF0 a SharePoint host's scope");
+for (const bad of ["https://api.botframework.com/.default", "https://graph.microsoft.com/.default", "https://contoso.sharepoint.com.evil.com/.default", "https://contoso.sharepoint.com:8443/.default", "http://contoso.sharepoint.com/.default", "https://contoso.sharepoint.com/x/.default", "https://user@contoso.sharepoint.com/.default", "https://contoso.sharepoint.com"]) assert.ok(!teamsFileTokenScopeOk(bad), `CF0 scope refused: ${bad}`);
+console.log("ok CF0 a file token's tenant endpoint and scope");
 TS
 
 STUB_TEAMS_CERT_FILE="${CERTS}/good.crt" node scripts/stub-teams-server.mjs >"${LOG_DIR}/stub.log" 2>&1 &
@@ -283,6 +302,17 @@ const probe = await TEAMS_CONNECTOR.probe!({
 assert.ok(probe.ok, `C4 the probe passes with the certificate: ${probe.detail}`);
 assert.ok(registered.some((value) => value.includes("PRIVATE KEY")), "C4 the key is registered for redaction");
 assert.ok(registered.some((value) => value.startsWith("eyJhbGciOiJQUzI1NiI") && value.split(".").length === 3), "C4 the assertion sent is registered for redaction");
+// #837: a file token is asked only for a files host's scope, and is registered for redaction.
+const fileSecrets: string[] = [];
+const fileCtx = {
+  config: {},
+  channelConfig: { appId, tenantId: process.env.TEAMS_CERT_TENANT_ID, certificateFile: `${dir}/good.crt`, certificateKeyFile: `${dir}/good.key`, tokenUrl, openIdMetadataUrl: `${stub}/v1/.well-known/openidconfiguration` },
+  registerSecret: (value: string) => { fileSecrets.push(value); },
+} as never;
+assert.equal(await TEAMS_CONNECTOR.inboundFileToken!(fileCtx, "https://api.botframework.com/.default", process.env.TEAMS_CERT_TENANT_ID!), undefined, "C4 no file token for a scope that isn't a files host's");
+const fileToken = await TEAMS_CONNECTOR.inboundFileToken!(fileCtx, `${stub}/.default`, process.env.TEAMS_CERT_TENANT_ID!);
+assert.ok(typeof fileToken === "string" && fileToken.startsWith("stub-file-token-"), `C4 a file token for the files host's scope: ${String(fileToken).slice(0, 16)}`);
+assert.ok(fileSecrets.includes(fileToken!), "C4 the file token is registered for redaction");
 console.log("ok C4 the stub refuses what Entra refuses, and the key and assertion are registered for redaction");
 TS
 
@@ -344,10 +374,11 @@ body_check() { node -e 'const b=JSON.parse(require("fs").readFileSync(process.ar
 
 # C4's refusals were deliberate: from here, the gateway's own requests are counted.
 REFUSED_BEFORE="$(stats | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).tokenRefusals))')"
+ACCEPTED_BEFORE="$(stats | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).assertionsAccepted))')"
 write_config
 start_gateway gateway.log
 wait_for_status '"state": "running"' || fail C5 "the connector didn't start with a certificate"
-accepted_at_start="$(stats | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).assertionsAccepted - 1))')" # C4 had one accepted
+accepted_at_start="$(stats | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).assertionsAccepted - Number(process.argv[1])))' "${ACCEPTED_BEFORE}")"
 [[ "${accepted_at_start}" -ge 1 ]] || fail C5 "the startup token request carried no assertion the stub accepted (stats: $(stats))"
 
 # A message from an allowed sender, answered through the Bot Connector with the token the assertion bought.
@@ -368,6 +399,111 @@ body_check 'b.test.ok === true && b.test.detail.includes("bot token acquired")' 
 cp "${BODY}" "${LOG_DIR}/test-ok.json"
 node -e 'const s=JSON.parse(process.argv[1]); process.exit(s.tokenRefusals===Number(process.argv[2]) ? 0 : 1)' "$(stats)" "${REFUSED_BEFORE}" || fail C5 "the stub refused one of the gateway's requests: $(stats)"
 echo "ok C5 a certificate alone: the connector starts, answers, and passes its Test"
+
+# --- CF: a file in a 1:1 chat is downloaded with a file token from the certificate (#837) ---
+CF_GATEWAY_LOG="${LOG_DIR}/gateway.log" CF_GATEWAY_URL="${GATEWAY_URL}" CF_SERVICE_URL="${SERVICE_URL}" CF_ALLOWED_AAD="${ALLOWED_AAD}" CF_DATA="${RUNTIME_DATA}" node --input-type=module - <<'NODE' || fail CF "see above"
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+const STUB = process.env.TEAMS_STUB_URL;
+const STORAGE = STUB.replace("127.0.0.1", "localhost");
+const TENANT = process.env.TEAMS_CERT_TENANT_ID;
+const OTHER_TENANT = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+const SCOPE = `${STUB}/.default`;
+const fail = (row, message) => { console.error(`FAIL (${row}): ${message}`); process.exit(1); };
+const get = async (path) => (await fetch(`${STUB}${path}`)).json();
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const walk = (dir) => readdirSync(dir).flatMap((name) => { const path = join(dir, name); return statSync(path).isDirectory() ? walk(path) : [path]; });
+const stored = (needle) => walk(process.env.CF_DATA).some((path) => readFileSync(path).includes(needle));
+// C4's deliberate requests (a client_secret, no assertion) came before: CF4 counts the token requests from here on.
+const tokenRequestsBefore = (await get("/_test/token-requests")).requests.length;
+
+await fetch(`${STUB}/_test/files`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ files: {
+  "cf1": { body: "CF1-BODY a file in the bot's tenant\n", contentType: "text/plain" },
+  "cf2": { body: "CF2-BODY a file in another tenant\n", contentType: "text/plain" },
+  "cf3": { location: `${STORAGE}/sharepoint/cf3-store?tempauth=CF3-STORAGE-GRANT` },
+  "cf3-store": { body: "CF3-BODY a file on the storage host\n", contentType: "text/plain" },
+  "cf5": { body: "CF5-BODY a pre-authorized file whose host refuses a token\n", contentType: "text/plain", refuseBearer: true },
+} }) });
+
+/** Sends a 1:1 message with one file (its address has no tempauth unless asked); returns the first reply's text. */
+async function send(row, id, fileTenant, { tempauth = false } = {}) {
+  const conversation = `a:cert-file-${id}`;
+  const activity = {
+    type: "message", id: `m-${id}`, timestamp: new Date().toISOString(), serviceUrl: process.env.CF_SERVICE_URL, channelId: "msteams",
+    from: { id: "29:u", name: "Pat", aadObjectId: process.env.CF_ALLOWED_AAD }, recipient: { id: `28:${process.env.TEAMS_CERT_APP_ID}`, name: "bot" },
+    conversation: { id: conversation, conversationType: "personal", tenantId: TENANT }, channelData: { tenant: { id: TENANT } },
+    text: `${row} please read this`,
+    attachments: [{ contentType: "application/vnd.microsoft.teams.file.download.info", name: `${id}.txt`, content: { downloadUrl: `${STUB}/sharepoint/${id}${tempauth ? "?tempauth=CF-GRANT" : ""}`, fileType: "txt", ...(fileTenant ? { tenantId: fileTenant } : {}) } }],
+  };
+  const answer = await (await fetch(`${STUB}/_test/send`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target: `${process.env.CF_GATEWAY_URL}/api/messages`, activity }) })).json();
+  if (answer.status !== 200) fail(row, `the activity was answered ${answer.status}`);
+  for (let i = 0; i < 120; i += 1) {
+    const reply = (await get("/_test/sent")).sent.find((entry) => entry.conversationId === conversation);
+    if (reply) return String(reply.body?.text ?? "");
+    await sleep(250);
+  }
+  return fail(row, "no reply reached the Bot Connector");
+}
+const fileRequests = async (id) => (await get("/_test/file-requests")).requests.filter((entry) => entry.id === id);
+const fileTokens = async () => (await get("/_test/file-tokens")).tokens;
+const tokenFor = async (authorization) => (await fileTokens()).find((issued) => authorization === `Bearer ${issued.token}`);
+
+// CF1: the bot's tenant. The download carried a file token issued for the download host's scope there.
+{
+  const reply = await send("CF1", "cf1");
+  if (!reply.startsWith("Mock response")) fail("CF1", `the file wasn't read; the reply: ${JSON.stringify(reply)}`);
+  const requests = await fileRequests("cf1");
+  if (requests.length !== 1) fail("CF1", `${requests.length} download requests, want 1`);
+  const issued = await tokenFor(requests[0].authorization);
+  if (!issued || issued.scope !== SCOPE || issued.tenant !== "tenant") fail("CF1", `the download's token isn't a file token for ${SCOPE} in the bot's tenant: ${JSON.stringify(issued ?? requests[0].authorization?.slice(0, 22))}`);
+  if (!stored("CF1-BODY")) fail("CF1", "the file's text isn't in the stored conversation");
+  console.log("ok CF1 a file in the bot's tenant is downloaded with a file token for its host's scope");
+}
+// CF2: the file's own tenant, asked at that tenant's token endpoint (the stub checks the assertion's aud is that endpoint).
+{
+  const reply = await send("CF2", "cf2", OTHER_TENANT);
+  if (!reply.startsWith("Mock response")) fail("CF2", `the file wasn't read; the reply: ${JSON.stringify(reply)}`);
+  const requests = await fileRequests("cf2");
+  const issued = requests.length === 1 ? await tokenFor(requests[0].authorization) : undefined;
+  if (!issued || issued.scope !== SCOPE || issued.tenant !== OTHER_TENANT) fail("CF2", `the download's token isn't a file token from the file's tenant: ${JSON.stringify(issued)}`);
+  if (!stored("CF2-BODY")) fail("CF2", "the file's text isn't in the stored conversation");
+  console.log("ok CF2 a file in another tenant is downloaded with a token from that tenant's endpoint");
+}
+// CF3: a redirect to the storage host. The token goes to the download host only.
+{
+  const reply = await send("CF3", "cf3");
+  if (!reply.startsWith("Mock response")) fail("CF3", `the file wasn't read; the reply: ${JSON.stringify(reply)}`);
+  const first = await fileRequests("cf3");
+  const storage = await fileRequests("cf3-store");
+  if (first.length !== 1 || !(await tokenFor(first[0].authorization))) fail("CF3", "the download host's request carried no file token");
+  if (storage.length !== 1) fail("CF3", `${storage.length} storage requests, want 1`);
+  if (storage[0].host !== new URL(STORAGE).host) fail("CF3", `the redirect went to ${storage[0].host}, not the storage host`);
+  if (storage[0].authorization !== null) fail("CF3", "the file token was sent across the redirect to the storage host");
+  if (!stored("CF3-BODY")) fail("CF3", "the file's text isn't in the stored conversation");
+  console.log("ok CF3 across a redirect to the storage host, the token goes only to the download host");
+}
+// CF4: no file request carried the bot token or anything but a file token, and no token request a client_secret.
+{
+  const all = (await get("/_test/file-requests")).requests.filter((entry) => entry.authorization !== null);
+  for (const entry of all) if (!(await tokenFor(entry.authorization))) fail("CF4", `a file request carried something other than a file token (${entry.id})`);
+  const requests = (await get("/_test/token-requests")).requests.slice(tokenRequestsBefore);
+  if (requests.some((entry) => entry.credential !== "assertion")) fail("CF4", `a token request carried no assertion or a client_secret: ${JSON.stringify(requests.filter((entry) => entry.credential !== "assertion"))}`);
+  const fileAsks = requests.filter((entry) => entry.scope !== "https://api.botframework.com/.default");
+  if (fileAsks.length < 2 || fileAsks.some((entry) => entry.outcome !== "file")) fail("CF4", `the file token requests: ${JSON.stringify(fileAsks)}`);
+  console.log("ok CF4 only file tokens go to a file's host, and every token request is a certificate's");
+}
+// CF5: a pre-authorized address whose host refuses the token (401) is fetched once more without it, and read.
+{
+  const reply = await send("CF5", "cf5", undefined, { tempauth: true });
+  if (!reply.startsWith("Mock response")) fail("CF5", `the file wasn't read; the reply: ${JSON.stringify(reply)}`);
+  const requests = await fileRequests("cf5");
+  if (requests.length !== 2 || !(await tokenFor(requests[0].authorization)) || requests[1].authorization !== null) fail("CF5", `want a request with the file token, then one without: ${JSON.stringify(requests.map((r) => Boolean(r.authorization)))}`);
+  if (!stored("CF5-BODY")) fail("CF5", "the file's text isn't in the stored conversation");
+  if (!readFileSync(process.env.CF_GATEWAY_LOG, "utf8").includes("a file was read without a file token (the file token was refused)")) fail("CF5", "the gateway's log doesn't say the file token was refused");
+  console.log("ok CF5 a pre-authorized file whose host refuses the token is read without it");
+}
+NODE
+echo "ok CF a file in a 1:1 chat is downloaded with a file token from the certificate"
 
 # --- C6: the app registration's certificate changed ---
 curl -s -X POST -H 'content-type: application/json' --data "$(node -e 'console.log(JSON.stringify({pem:require("fs").readFileSync(process.argv[1],"utf8")}))' "${CERTS}/other.crt")" "${STUB_URL}/_test/cert" >/dev/null
@@ -496,8 +632,9 @@ for file in "${leak_scan[@]}"; do
   # Every assertion's header starts with this (base64url of {"alg":"PS256").
   grep -qF "eyJhbGciOiJQUzI1NiI" "${file}" && fail C9 "an assertion is in ${file}"
   grep -qF "BEGIN PRIVATE KEY" "${file}" && fail C9 "a key block is in ${file}"
+  grep -qF "stub-file-token-" "${file}" && fail C9 "a file token (#837) is in ${file}"
 done
 [[ ${#leak_scan[@]} -ge 12 ]] || fail C9 "only ${#leak_scan[@]} files to scan: the scan lost its files"
-echo "ok C9 no key text and no assertion in logs, status, audit, Test answers or doctor output (${#leak_scan[@]} files)"
+echo "ok C9 no key text, no assertion and no file token in logs, status, audit, Test answers or doctor output (${#leak_scan[@]} files)"
 
 echo "Teams certificate credential smoke test passed."

@@ -340,10 +340,10 @@ The connector makes HTTPS requests (port 443) from the gateway host to:
 
 | Host | Why | When |
 |---|---|---|
-| `login.microsoftonline.com` | The bot's token, from your tenant's Entra token endpoint | At startup, before replies (the token is kept until shortly before it expires), and on every **Test** |
+| `login.microsoftonline.com` | The bot's token, from your tenant's Entra token endpoint; with a certificate, also a file token, from the file's tenant's endpoint | At startup, before replies (the token is kept until shortly before it expires), and on every **Test**; with a certificate, for a file sent in a 1:1 chat (kept the same way, per file host and tenant) |
 | `login.botframework.com` | Microsoft's signing keys, to check the token on each incoming request | At startup; again when a request arrives and the keys are more than a day old; and at most every 5 minutes when a request names a key it doesn't know. Keys more than two days old aren't trusted. |
 | `smba.trafficmanager.net` (or `smba.infra.gcc.teams.microsoft.com` in GCC) | Sending each reply to the conversation, and downloading an image sent in a message | For every reply, and for each image a message carries |
-| The SharePoint host the file is on (`*.sharepoint.com`, normally your tenant's) | Downloading a file sent in a 1:1 chat | For each text file a 1:1 message carries whose address is pre-authorized |
+| The SharePoint host the file is on (`*.sharepoint.com`, normally your tenant's) | Downloading a file sent in a 1:1 chat | For each text file a 1:1 message carries (with a client secret, only one whose address is pre-authorized) |
 
 If the first two can't be reached, the connector doesn't start, and the status panel shows the error.
 If the third can't be reached, replies are retried and then given up ([CONNECTORS.md](https://github.com/MindStone-Agent/MindStone-Agent/blob/main/docs/operations/CONNECTORS.md), "Delivery
@@ -379,11 +379,12 @@ People can't chat with an Azure bot until it is part of a Teams app.
      version"), so don't add it earlier. An app set up before January 15 adds it and is published again
      after that date, and by March 1, 2027 (Microsoft: "Publish the updated manifest worldwide by March 1, 2027").
    - **From March 1, 2027,** a file download needs a token from a certificate, a federated identity
-     credential or a managed identity: "a token acquired with a client secret gets HTTP 401". The gateway
-     doesn't send a file token yet, even with a certificate set up (#837): today it downloads only
-     pre-authorized addresses, which Microsoft accepts without a token until that date. For any install that
-     will take files, set up the certificate (#480) rather than the client secret now, so #837 needs no
-     credential change.
+     credential or a managed identity: "a token acquired with a client secret gets HTTP 401". With the
+     certificate (#480), the gateway downloads each file with an app-only file token from that certificate
+     (#837), which also needs the `File.ReadSelected.User` permission above. With a client secret it asks
+     for no file token and downloads only pre-authorized addresses, which Microsoft accepts without a token
+     until that date. So for any install that will take files, set up the certificate rather than the
+     client secret.
    - Microsoft doesn't support files sent to a bot in GCC High, DoD or Teams operated by 21Vianet; there,
      the bot answers a file with the line that it couldn't be downloaded.
    In GCC the Developer Portal runs only as an app inside Teams, not as a website; it isn't available
@@ -707,9 +708,19 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
   another. Redirects are followed and each host is checked as for a file. The address is never written to a log, the
   audit log or the conversation.
 - **How a file is downloaded:** only from the address in the attachment, which must be https on a SharePoint
-  host (`*.sharepoint.com`). The gateway sends no file token yet, even with a certificate set up (#837), so
-  only a pre-authorized address (with a `tempauth` parameter) is fetched; Microsoft accepts those without a
-  token until March 1, 2027. Redirects to
+  host (`*.sharepoint.com`). With the certificate, the gateway asks Entra for an app-only file token for
+  that host (the scope `https://<host>/.default`), in the file's tenant (the conversation's when the file
+  names none), at that tenant's token endpoint, and sends it only to that host (#837). It never asks for a
+  file token with a client secret: with one, only a pre-authorized address (with a `tempauth` parameter) is
+  fetched, which Microsoft accepts without a token until March 1, 2027. A file token that fails or takes
+  more than 5 seconds counts as none, so a pre-authorized address is still fetched. A pre-authorized address
+  whose host refuses the token (HTTP 401 or 403) is fetched once more without it. Either way the gateway's
+  log says so ("a file was read without a file token", with the reason), or, when the file can't be read,
+  adds the reason to its line; until March 1, 2027 that line is the sign the certificate setup isn't
+  complete. A token is kept until shortly before it expires (about an hour), so after you fix the app's
+  permissions, a token the host refused may be used until then; restart the gateway to drop it. A file whose tenant is another organization's needs a token in that tenant, which Entra gives
+  only to an app registered there too; the single-tenant app of step 1 can't get one, so after March 1,
+  2027 such a file can't be downloaded. Redirects to
   the host holding the file are followed: at most 5, each https, each host checked so it isn't this machine,
   a private network or a cloud metadata address, and a token never goes to a host other than the address's
   own. The address and its query are never written to a log, the audit log or the conversation.

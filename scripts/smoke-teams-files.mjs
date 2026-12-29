@@ -1,5 +1,5 @@
 // The test half of scripts/smoke-teams-files.sh (#785), run by it. Phases: `units` (FU, no gateway), `main` (F1, F1e to F7,
-// F2r, F2s, F2t, M, N, F9; sendPolicy auto), `approval` (F8), `classification` (C), `leak` (FL, after the gateway
+// F2r, F2s, F2t, M, N, F9, FS; sendPolicy auto), `approval` (F8), `classification` (C), `leak` (FL, after the gateway
 // stopped). Exits 1 at the first failed row, naming it.
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
@@ -110,11 +110,18 @@ if (PHASE === "units") {
   const before = requests.length;
   same("FU", (await files.fetchTeamsAttachment({ name: "a.txt", downloadUrl: `${spOrigin}/plain`, tenantId: "t" }, { token: async () => { throw new Error("no"); } })).reason, "unavailable", "a token provider that fails");
   same("FU", requests.length, before, "requests after a token provider failed, for a URL that isn't pre-authorized");
+  // #837: the log line says why there was no token, in fixed words: a failure's own text only when it is the token
+  // request's fixed wording, never anything else it says (here an address and a secret).
+  const whyWith = async (provider) => (await files.fetchTeamsAttachment({ name: "a.txt", downloadUrl: `${spOrigin}/plain`, tenantId: "t" }, { token: provider })).why;
+  same("FU", await whyWith(async () => { throw new Error(`https://evil.invalid/?x=${MARK}-SECRET`); }), "no file token (the file token request failed), and its address isn't pre-authorized", "a failed token's reason, with an address in the error");
+  same("FU", await whyWith(async () => { throw new Error("Teams file token request failed: HTTP 401 (invalid_client)"); }), "no file token (Teams file token request failed: HTTP 401 (invalid_client)), and its address isn't pre-authorized", "the token request's own wording");
+  same("FU", await whyWith(async () => { throw new Error("Teams file token request failed: HTTP 401 (invalid_client) https://evil.invalid/"); }), "no file token (the file token request failed), and its address isn't pre-authorized", "the token request's wording with anything after it");
   // A provider that never answers is cut off by the token's own time limit (the race is this test's own guard): no
   // token, so an address that isn't pre-authorized is refused, and a pre-authorized one is still fetched.
   const hung = () => new Promise(() => {});
   const hungPlain = files.fetchTeamsAttachment({ name: "a.txt", downloadUrl: `${spOrigin}/plain`, tenantId: "t" }, { token: hung, tokenTimeoutMs: 1_000 });
   same("FU", await Promise.race([hungPlain.then((r) => r.reason), sleep(6_000).then(() => "still waiting")]), "unavailable", "a token provider that never answers");
+  same("FU", (await hungPlain).why, "no file token (the file token took too long), and its address isn't pre-authorized", "a late token's reason");
   const hungTempauth = files.fetchTeamsAttachment({ name: "a.txt", downloadUrl: `${spOrigin}/plain?tempauth=${MARK}`, tenantId: "t" }, { token: hung, tokenTimeoutMs: 1_000 });
   same("FU", await Promise.race([hungTempauth.then((r) => r.text ?? r.why), sleep(6_000).then(() => "still waiting")]), "SP-BYTES", "a pre-authorized address when the token provider never answers");
   same("FU", requests.at(-1)?.authorization, null, "the Authorization header with no token");
@@ -334,8 +341,21 @@ if (PHASE === "main") {
     if (!replies.length || !String(replies[0]).startsWith("CHAT-REPLY-OK")) F("F9", `the reply: ${JSON.stringify(replies)}`);
     same("F9", (await fileRequests()).length, requests, "file requests for a group chat's file");
   }
-  // F1: no download in this phase carried an Authorization header (no file token until #480).
-  same("F1", (await fileRequests()).filter((r) => r.authorization !== null).length, 0, "file requests with an Authorization header");
+  // FS (#837): this gateway's credential is a client secret, so it never asks for a file token: no download in this
+  // phase carried an Authorization header, every token request was for the Bot Framework scope, and a file at an
+  // address with no tempauth is refused without a token request or a download.
+  {
+    const tokenAsks = async () => (await (await fetch(`${STUB}/_test/token-requests`)).json()).requests;
+    const asksBefore = (await tokenAsks()).length;
+    const requests = (await fileRequests()).length;
+    await refused("FS", activity(dm("fs"), "personal", "FS-MARK hello", [attachment("fs.txt", "small", { tempauth: false })]), UNAVAILABLE, "fs.txt", "FS-MARK");
+    same("FS", (await fileRequests()).length, requests, "file requests for an address with no tempauth");
+    const asks = await tokenAsks();
+    if (asks.length < 1) F("FS", "the stub recorded no token request at all, so the scope check below would prove nothing");
+    same("FS", asks.filter((r) => r.scope !== "https://api.botframework.com/.default").length, 0, "token requests for a scope other than Bot Framework's");
+    same("FS", asks.slice(asksBefore).length, asks.slice(asksBefore).filter((r) => r.outcome === "bot").length, "token requests during the refusal that weren't for the bot token");
+    same("FS", (await fileRequests()).filter((r) => r.authorization !== null).length, 0, "file requests with an Authorization header");
+  }
   console.log("main ok");
 } else if (PHASE === "approval") {
   await setFiles({ pdfbytes: { body: "%PDF", contentType: "application/pdf" }, fails: { status: 500 } });

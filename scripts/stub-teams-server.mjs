@@ -24,8 +24,12 @@
 //   POST /_test/fail-typing {count} -> fail the next N typing POSTs with HTTP 503 (#784)
 //   POST /_test/hold-typing {ms}    -> answer every typing POST after ms (0: at once); each is recorded when answered
 //   POST /_test/files {files: {id: {status?, body?, bodyBase64?, contentType?, length?: number|"omit", location?}}}
-//        -> what GET /sharepoint/<id> answers (#785): a file's bytes, a status, or a redirect (location)
-//   GET  /_test/file-requests -> the file requests received: {id, authorization (the header, or null), at}; never the query
+//        -> what GET /sharepoint/<id> answers (#785): a file's bytes, a status, or a redirect (location); with
+//           refuseBearer: true, 401 to any request that carries an Authorization header (#837)
+//   GET  /_test/file-requests -> the file requests received: {id, host (the Host header), authorization (the header, or
+//                                null), at}; never the query
+//        A file request with no tempauth in its query is answered only with a file token this stub issued for that
+//        host's scope (#837), as SharePoint would from March 1, 2027; anything else gets 401.
 //   POST /_test/images {images: {id: {status?, body?, bodyBase64?, contentType?, length?, location?}}}
 //        -> what GET /teams/v3/attachments/<id>/views/original (the Bot API's inline image, bearer required) and
 //           GET /imgstore/<id> (a storage host it redirects to, no bearer) answer (#785, slice b)
@@ -37,6 +41,13 @@
 //   POST /_test/release            -> answer every held token request normally
 //   GET  /_test/stats          -> token requests served / refused, signing-key fetches, and (certificate mode) the
 //                                 refusal reasons and the assertions accepted
+//
+// Token endpoints (#837): /tenant/oauth2/v2.0/token (the bot's tenant, as configured) and /<tenant GUID>/oauth2/v2.0/token
+// (another tenant's). In certificate mode an assertion's aud must be the endpoint it was sent to, and a scope of
+// <a files origin of this stub>/.default (127.0.0.1 or localhost) gets a file token, kept with its scope and tenant.
+//   GET  /_test/token-requests -> every token request: {tenant ("tenant" or the GUID), scope, credential ("secret",
+//                                 "assertion" or "none"), outcome ("bot", "file" or "refused")}; never a credential
+//   GET  /_test/file-tokens    -> the file tokens issued: {token, scope, tenant}
 //
 // Certificate mode (#480): with STUB_TEAMS_CERT_FILE (a PEM certificate), the token endpoint plays Entra for an app
 // whose credential is that certificate. It takes no client_secret, and checks the client assertion as Entra does:
@@ -57,6 +68,10 @@ const BASE = `http://127.0.0.1:${PORT}`;
 const KID = "stub-key-1";
 const TOKEN_PATH = "/tenant/oauth2/v2.0/token";
 const ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+const FILES_ORIGINS = [BASE, `http://localhost:${PORT}`];
+const OTHER_TENANT_TOKEN_PATH = /^\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/oauth2\/v2\.0\/token$/;
+const tokenLog = [];
+const fileTokens = [];
 let registeredCert = process.env.STUB_TEAMS_CERT_FILE ? new X509Certificate(readFileSync(process.env.STUB_TEAMS_CERT_FILE)) : undefined;
 const seenJti = new Set();
 const assertionRefusals = {};
@@ -101,7 +116,7 @@ async function readRaw(req) {
 const b64url = (value) => Buffer.from(typeof value === "string" ? value : JSON.stringify(value)).toString("base64url");
 
 /** Why a client assertion would be refused by Entra, or undefined when it is good (certificate mode). */
-function assertionProblem(form) {
+function assertionProblem(form, tokenPath = TOKEN_PATH) {
   if (form.has("client_secret")) return "client_secret sent with a certificate credential";
   if (form.get("client_assertion_type") !== ASSERTION_TYPE) return "client_assertion_type";
   const assertion = form.get("client_assertion") ?? "";
@@ -125,7 +140,7 @@ function assertionProblem(form) {
     saltLength: cryptoConstants.RSA_PSS_SALTLEN_DIGEST,
   }, Buffer.from(parts[2], "base64url"));
   if (!signed) return "signature";
-  if (claims.aud !== `${BASE}${TOKEN_PATH}`) return "aud";
+  if (claims.aud !== `${BASE}${tokenPath}`) return "aud";
   if (claims.iss !== APP_ID) return "iss";
   if (claims.sub !== APP_ID) return "sub";
   if (typeof claims.jti !== "string" || !claims.jti) return "jti";
@@ -139,12 +154,31 @@ function assertionProblem(form) {
 }
 
 /** One token request's answer: a planned failure, a refusal, or a token. */
-function answerToken(res, form) {
+function answerToken(res, form, tokenPath = TOKEN_PATH) {
+  const tenant = tokenPath === TOKEN_PATH ? "tenant" : OTHER_TENANT_TOKEN_PATH.exec(tokenPath)[1];
+  const entry = { tenant, scope: form.get("scope"), credential: form.has("client_secret") ? "secret" : form.has("client_assertion") ? "assertion" : "none", outcome: "refused" };
+  tokenLog.push(entry);
   if (failTokenPlan.length > 0) {
     const status = failTokenPlan.shift();
     return json(res, status, { error: "temporarily_unavailable", error_description: `stub: induced HTTP ${status} failure` });
   }
-  if (registeredCert && form.get("grant_type") === "client_credentials" && form.get("client_id") === APP_ID && form.get("scope") === "https://api.botframework.com/.default") {
+  // #837: a file token, certificate mode only, for one of this stub's files origins, at any tenant's endpoint.
+  const fileScope = FILES_ORIGINS.some((origin) => form.get("scope") === `${origin}/.default`);
+  if (registeredCert && form.get("grant_type") === "client_credentials" && form.get("client_id") === APP_ID && fileScope) {
+    const problem = assertionProblem(form, tokenPath);
+    if (problem) {
+      tokenRefusals += 1;
+      assertionRefusals[problem] = (assertionRefusals[problem] ?? 0) + 1;
+      return json(res, 401, { error: "invalid_client", error_description: `stub: client assertion refused (${problem})` });
+    }
+    assertionsAccepted += 1;
+    const token = `stub-file-token-${tokenRequests}-${Math.random().toString(36).slice(2)}`;
+    fileTokens.push({ token, scope: form.get("scope"), tenant });
+    entry.outcome = "file";
+    return json(res, 200, { token_type: "Bearer", expires_in: 3600, access_token: token });
+  }
+  // The Bot Framework token is the bot's own tenant's, at the configured endpoint only.
+  if (registeredCert && tokenPath === TOKEN_PATH && form.get("grant_type") === "client_credentials" && form.get("client_id") === APP_ID && form.get("scope") === "https://api.botframework.com/.default") {
     const problem = assertionProblem(form);
     if (problem) {
       tokenRefusals += 1;
@@ -153,10 +187,12 @@ function answerToken(res, form) {
     }
     assertionsAccepted += 1;
     issuedToken = `stub-bot-token-${tokenRequests}-${Math.random().toString(36).slice(2)}`;
+    entry.outcome = "bot";
     return json(res, 200, { token_type: "Bearer", expires_in: 3600, access_token: issuedToken });
   }
   if (
     registeredCert ||
+    tokenPath !== TOKEN_PATH ||
     form.get("grant_type") !== "client_credentials" ||
     form.get("client_id") !== APP_ID ||
     form.get("client_secret") !== APP_PASSWORD ||
@@ -166,6 +202,7 @@ function answerToken(res, form) {
     return json(res, 401, { error: "invalid_client", error_description: "stub: bad client credentials" });
   }
   issuedToken = `${process.env.STUB_TEAMS_TOKEN_MARK ?? "stub-bot-token"}-${tokenRequests}-${Math.random().toString(36).slice(2)}`;
+  entry.outcome = "bot";
   return json(res, 200, { token_type: "Bearer", expires_in: 3600, access_token: issuedToken });
 }
 
@@ -198,23 +235,30 @@ const server = createServer(async (req, res) => {
       jwksFetches += 1;
       return json(res, 200, { keys: [{ ...publicJwk, kid: KID, use: "sig", endorsements: ["msteams"] }] });
     }
-    if (req.method === "POST" && url.pathname === TOKEN_PATH) {
+    if (req.method === "POST" && (url.pathname === TOKEN_PATH || OTHER_TENANT_TOKEN_PATH.test(url.pathname))) {
       const form = new URLSearchParams(await readRaw(req));
       tokenRequests += 1;
       if (holdNextTokens > 0) {
         holdNextTokens -= 1;
-        heldTokenRequests.push({ res, form });
+        heldTokenRequests.push({ res, form, tokenPath: url.pathname });
         return undefined;
       }
-      return answerToken(res, form);
+      return answerToken(res, form, url.pathname);
     }
     // #785: a stand-in for SharePoint's file download (the smoke names this stub's origin as the files origin).
     const fileMatch = /^\/sharepoint\/([^/]+)$/.exec(url.pathname);
     if (req.method === "GET" && fileMatch) {
       const id = decodeURIComponent(fileMatch[1]);
-      fileRequests.push({ id, authorization: typeof req.headers.authorization === "string" ? req.headers.authorization : null, at: Date.now() });
+      const authorization = typeof req.headers.authorization === "string" ? req.headers.authorization : null;
+      fileRequests.push({ id, host: req.headers.host ?? "", authorization, at: Date.now() });
       const spec = Object.hasOwn(files, id) ? files[id] : undefined;
       if (!spec) return json(res, 404, { error: "stub: no such file" });
+      if (spec.refuseBearer && authorization) return json(res, 401, { error: "stub: this file refuses a bearer" });
+      // #837: without tempauth, only a file token issued for this host's own scope is taken (the bot token is not).
+      if (![...url.searchParams.keys()].some((key) => key.toLowerCase() === "tempauth")) {
+        const scope = `http://${req.headers.host ?? ""}/.default`;
+        if (!fileTokens.some((issued) => authorization === `Bearer ${issued.token}` && issued.scope === scope)) return json(res, 401, { error: "stub: no file token for this host" });
+      }
       if (spec.location) {
         res.writeHead(spec.status ?? 302, { location: spec.location });
         return res.end();
@@ -316,7 +360,7 @@ const server = createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/_test/release") {
       const pending = heldTokenRequests;
       heldTokenRequests = [];
-      for (const entry of pending) answerToken(entry.res, entry.form);
+      for (const entry of pending) answerToken(entry.res, entry.form, entry.tokenPath);
       return json(res, 200, { ok: true, released: pending.length });
     }
     if (req.method === "GET" && url.pathname === "/_test/typing") return json(res, 200, { typing });
@@ -340,6 +384,8 @@ const server = createServer(async (req, res) => {
       registeredCert = new X509Certificate(pem);
       return json(res, 200, { ok: true });
     }
+    if (req.method === "GET" && url.pathname === "/_test/token-requests") return json(res, 200, { requests: tokenLog });
+    if (req.method === "GET" && url.pathname === "/_test/file-tokens") return json(res, 200, { tokens: fileTokens });
     if (req.method === "GET" && url.pathname === "/_test/stats") return json(res, 200, { tokenRequests, tokenRefusals, jwksFetches, heldTokens: heldTokenRequests.length, assertionsAccepted, assertionRefusals });
     // #785 slice b: any other GET is recorded with the image requests, so a row can see a fetch to a path the stub
     // doesn't serve.
