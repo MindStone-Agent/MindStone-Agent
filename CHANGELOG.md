@@ -7,6 +7,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ## [Unreleased]
 
 ### Changed
+- **Docs: a ban removes the Teams link (Teams link: honor account bans).** "Linking Teams to MindStone accounts" in TEAMS_SETUP.md now says the Console also revokes an account's Teams link when it bans the account (with `BAN_VIOLATIONS` on), retried until the gateway confirms it or the ban ends. It says the Console's `ban-user` script removes the link with bans on or off and exits non-zero when the gateway doesn't confirm; with bans off the script records no ban, so the account can link again. It also says the Console counts a revoke as done only when the gateway confirms it, which a gateway without its admin API enabled doesn't, and that with bans on a banned account can't get a link code or change its link's agent but can still see and remove its link. The gateway is unchanged; this ships with the MindStone Console change of the same name.
 - **TEAMS_SETUP's "What you need" lists the same outbound hosts as its "Outbound access" step.** It said three Microsoft hosts; since #785 the gateway also downloads files from a SharePoint host and follows image and file download redirects. Docs only.
 
 ### Fixed
