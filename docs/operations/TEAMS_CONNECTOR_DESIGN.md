@@ -161,6 +161,10 @@ Mapping onto the framework's trigger gating (`shouldTriggerConnectorReply`):
   **reply-only + resumable replies**; proactive-first-contact is explicitly out.
 - **Formatting:** MVP sends plain text/basic markdown. Adaptive Cards are a documented
   post-MVP extension point (they change nothing structural — same activities endpoint).
+  *Update (2026-12-28):* a network, connector-action or rename approval raised by an owner's turn can
+  now get an Adaptive Card with Approve and Reject, for a sender whose Teams is linked to a MindStone
+  Admin, sent right after the reply (#786), and messages' files and images are read (#785); see
+  TEAMS_SETUP.md, "Using it in Teams".
 
 ---
 
@@ -247,6 +251,8 @@ messaging, Adaptive Cards, message editing/reactions, compliance/export integrat
 any behavior of the real Teams service beyond what the Activity protocol documents —
 until a real single-tenant deployment passes the L1 runbook leg, and then the claim is
 exactly "live-validated single-tenant reply-bot," nothing broader.
+*Update (2026-12-28):* approval cards (#786) and file and image attachments (#785) now ship,
+tested against the stub Bot Connector only; this live-validation boundary still applies to them.
 
 ## 9. Implementation notes (#32, I1 + I2)
 
