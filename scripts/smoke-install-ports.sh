@@ -94,6 +94,7 @@ case "$*" in
   info*) exit 0 ;;
   "compose version --short") echo 2.33.1 ;;
   "volume inspect "*) exit 1 ;;
+  "ps -a "*) ;; # the project-owner check (#483): no containers of this project
   ps\ *) cat "${PS_OUT}" ;;
   # The derive step (#394): the fixture Console has no signer's marker, so its image answers as an older Console does.
   *" run --rm --no-deps -T --entrypoint node console -") echo NO_SIGNER ;;
