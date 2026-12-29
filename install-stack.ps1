@@ -1177,22 +1177,35 @@ console.log(fs.existsSync("packages/mindstone-gateway/dist/identity-signature.js
         return $null
     }
 
+    # The gateway image a read of its volume runs (#842): the one its containers use, else the one this stack builds, by
+    # its own name as the build's rollback names it: its image: in the resolved config (compose.override.yml's
+    # included), else Compose's own name, <project>-gateway. Only when docker has it; '' when there is neither.
+    function Get-GatewayReadImage {
+        $configLines = @()
+        if ([IO.File]::Exists([IO.Path]::Combine($S.InstallDir, 'compose.yml'))) {
+            $images = Invoke-Compose -Capture -ArgumentList @('images', '-q', 'gateway')
+            if ($images.ExitCode -eq 0) {
+                $image = @($images.Output -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) | Select-Object -First 1
+                if ($image) { return $image }
+            }
+            $config = Invoke-Compose -Capture -ArgumentList @('config', '--format', 'json', '--no-env-resolution')
+            if ($config.ExitCode -eq 0) { $configLines = @($config.Output -split "`n" | ForEach-Object { $_.TrimEnd("`r") }) }
+        }
+        $name = Get-ServiceImage $configLines 'gateway'
+        if (-not $name) { $name = "$($S.Project)-gateway" }
+        $named = Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'inspect', $name) -Capture
+        if ($named.ExitCode -eq 0) { return $name }
+        return ''
+    }
+
     # Whether Users' agents are on in this install's gateway: on, off, or "unknown: " and why. Off when it has no data
     # volume yet (a fresh install has no flag).
-    # Read with its own gateway image (the one its containers use, else the one compose built), without network.
+    # Read with its own gateway image (Get-GatewayReadImage), without network.
     function Get-UsersAgentsState {
         $volume = "$($S.Project)_gateway-runtime"
         $inspect = Invoke-Native -FilePath $S.Docker -ArgumentList @('volume', 'inspect', $volume) -Capture
         if ($inspect.ExitCode -ne 0) { return 'off' }
-        $image = ''
-        if ([IO.File]::Exists([IO.Path]::Combine($S.InstallDir, 'compose.yml'))) {
-            $images = Invoke-Compose -Capture -ArgumentList @('images', '-q', 'gateway')
-            if ($images.ExitCode -eq 0) { $image = @($images.Output -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) | Select-Object -First 1 }
-        }
-        if (-not $image) {
-            $named = Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'inspect', "$($S.Project)-gateway") -Capture
-            if ($named.ExitCode -eq 0) { $image = "$($S.Project)-gateway" }
-        }
+        $image = Get-GatewayReadImage
         if (-not $image) { return 'unknown: there is no gateway image to read it with' }
         $read = Invoke-Native -FilePath $S.Docker -ArgumentList @('run', '--rm', '-i', '--network', 'none', '--entrypoint', 'node', '-v', "${volume}:/v:ro", $image, '-') -Capture -InputText $UsersAgentsJs
         $answer = ''
@@ -1223,15 +1236,7 @@ try {
         $volume = "$($S.Project)_gateway-runtime"
         $inspect = Invoke-Native -FilePath $S.Docker -ArgumentList @('volume', 'inspect', $volume) -Capture
         if ($inspect.ExitCode -ne 0) { return 'absent' }
-        $image = ''
-        if ([IO.File]::Exists([IO.Path]::Combine($S.InstallDir, 'compose.yml'))) {
-            $images = Invoke-Compose -Capture -ArgumentList @('images', '-q', 'gateway')
-            if ($images.ExitCode -eq 0) { $image = @($images.Output -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) | Select-Object -First 1 }
-        }
-        if (-not $image) {
-            $named = Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'inspect', "$($S.Project)-gateway") -Capture
-            if ($named.ExitCode -eq 0) { $image = "$($S.Project)-gateway" }
-        }
+        $image = Get-GatewayReadImage
         if (-not $image) { return 'unknown' }
         $read = Invoke-Native -FilePath $S.Docker -ArgumentList @('run', '--rm', '-i', '--network', 'none', '--entrypoint', 'node', '-v', "${volume}:/v:ro", $image, '-') -Capture -InputText $GatewayConfigJs
         $answer = ''

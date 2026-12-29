@@ -358,14 +358,29 @@ console_signs_identity() {
   esac
 }
 
+# The gateway image a read of its volume runs (#842): the one its containers use, else the one this stack builds, by
+# its own name as the build's rollback names it: its image: in the resolved config (compose.override.yml's included),
+# else Compose's own name, <project>-gateway. Only when docker has it; nothing when there is neither.
+gateway_read_image() {
+  local image="" config_json="" name
+  if [[ -f "${INSTALL_DIR}/compose.yml" ]]; then
+    image="$(dc images -q gateway 2>/dev/null | head -n 1)" || image=""
+    [[ -z "${image}" ]] || { printf '%s' "${image}"; return 0; }
+    config_json="$(dc config --format json --no-env-resolution 2>/dev/null)" || config_json=""
+  fi
+  name="$(service_image gateway <<<"${config_json}")"
+  [[ -n "${name}" ]] || name="${COMPOSE_PROJECT_NAME}-gateway"
+  docker image inspect "${name}" >/dev/null 2>&1 || return 0
+  printf '%s' "${name}"
+}
+
 # Whether Users' agents are on in this install's gateway: on, off, or "unknown: " and why. Off when it has no data volume
 # yet (a fresh install has no flag).
-# Read with its own gateway image (the one its containers use, else the one compose built), without network.
+# Read with its own gateway image (gateway_read_image), without network.
 users_agents_state() {
-  local volume="${COMPOSE_PROJECT_NAME}_gateway-runtime" image="" out
+  local volume="${COMPOSE_PROJECT_NAME}_gateway-runtime" image out
   docker volume inspect "${volume}" >/dev/null 2>&1 || { printf off; return 0; }
-  [[ ! -f "${INSTALL_DIR}/compose.yml" ]] || image="$(dc images -q gateway 2>/dev/null | head -n 1)" || image=""
-  if [[ -z "${image}" ]] && docker image inspect "${COMPOSE_PROJECT_NAME}-gateway" >/dev/null 2>&1; then image="${COMPOSE_PROJECT_NAME}-gateway"; fi
+  image="$(gateway_read_image)"
   [[ -n "${image}" ]] || { printf 'unknown: there is no gateway image to read it with'; return 0; }
   out="$(docker run --rm -i --network none --entrypoint node -v "${volume}:/v:ro" "${image}" - <<<"${USERS_AGENTS_JS}" 2>/dev/null)" || out=""
   case "${out}" in
@@ -393,11 +408,10 @@ JS
 # or no config in it), or unknown (no image to read it with, or the read failed). Only present refuses here; the
 # gateway image just built checks again after the build (users_agents_step check), so unknown isn't a pass.
 gateway_config_state() {
-  local volume="${COMPOSE_PROJECT_NAME}_gateway-runtime" image="" out
+  local volume="${COMPOSE_PROJECT_NAME}_gateway-runtime" image out
   docker volume inspect "${volume}" >/dev/null 2>&1 || { printf absent; return 0; }
-  # Its own gateway image (the one its containers use, else the one compose built).
-  [[ ! -f "${INSTALL_DIR}/compose.yml" ]] || image="$(dc images -q gateway 2>/dev/null | head -n 1)" || image=""
-  [[ -n "${image}" ]] || ! docker image inspect "${COMPOSE_PROJECT_NAME}-gateway" >/dev/null 2>&1 || image="${COMPOSE_PROJECT_NAME}-gateway"
+  # Its own gateway image (gateway_read_image).
+  image="$(gateway_read_image)"
   [[ -n "${image}" ]] || { printf unknown; return 0; }
   out="$(docker run --rm -i --network none --entrypoint node -v "${volume}:/v:ro" "${image}" - <<<"${GATEWAY_CONFIG_JS}" 2>/dev/null)" || out=""
   case "${out}" in
