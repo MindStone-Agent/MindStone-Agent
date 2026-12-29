@@ -6,6 +6,10 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Fixed
+- **`smoke:agent-data-routes` check S matches the admin handler (#861).** Its allowlist named 4 default-store path uses in `handleAdminRequest`. #786 (PR #838) moved the admin approve into `decideAdminApproval`, which Teams cards share, and took the memory reindex after an approved memory proposal with it, so the handler has 3. The allowlist names 3 for `handleAdminRequest` and 1 for `decideAdminApproval`, each with its reason, so S runs to completion. The approvals note stays on its own `onDecision` entry. `npm run smoke:agent-data-routes-mutation` has a mutant (G3) that adds one more unlisted use to the handler and fails S.
+- **`check-agent-file-paths` tells a Promise's resolve from a path call (#862).** A bare call counts as one of node:path's or node:fs's only when the file imports that name from them, under its own name or another (`relative as relativePath`); `path.<name>(` and `fs.<name>(`, and the project's own path calls, count wherever they are. A literal (`undefined`, `null`, `true`, `false`) is never a name that holds the setting, so `{ userPath: undefined }` makes no alias. The gateway's Teams card timer (`resolve(undefined)`) passes the check. `npm run smoke:agents-write-api` W20 adds three planted files on a copy: a Promise's resolve given a name that holds the setting passes (T1), a literal `undefined` beside node:path's resolve passes (T2), and node:path's relative under another name given the setting fails, naming the file and R2 (T3). `npm run smoke:agents-write-api-mutation` adds a mutant for each.
+
 ## [0.3.23-beta] - 2026-12-29
 
 Tested with **MindStone Console 0.2.18-beta**.

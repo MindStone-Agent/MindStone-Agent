@@ -1515,7 +1515,8 @@ index.ts appendEvent defaultAgentPaths 3 | the same
 index.ts executeGatewayRpc defaultAgentPaths 1 | RPC chat.sessions: the install caller, default store (X2)
 index.ts executeGatewayRpc listTranscriptSessions 1 | the same
 index.ts executeGatewayRpc readTranscriptEntries 1 | RPC chat.history: the install caller, through turnAgentStore (X3)
-index.ts handleAdminRequest defaultAgentPaths 4 | admin files out, approvals note, KB: default store (the files slice)
+index.ts handleAdminRequest defaultAgentPaths 3 | admin files out, and the memory reindex after a memory settings or config change: default store (the files slice)
+index.ts decideAdminApproval defaultAgentPaths 1 | the admin approve, shared with Teams cards since #786: an approved memory proposal's reindex, default store
 index.ts handleAdminRequest readStoredFile 1 | admin files out, default store (the files slice)
 index.ts handleAdminRequest unindexMemoryFiles (reference) 1 | handed to the shared undo body, which calls it with the sink's store.paths (agent-data-routes.ts)
 index.ts handleRequest defaultAgentPaths 1 | REST chat.sessions: the install caller, default store (X1)
