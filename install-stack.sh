@@ -694,7 +694,8 @@ describe_source() {
 # number (.windows.1, " (Apple Git-154)") doesn't count. A warning, not a refusal.
 git_lazy_fetch_warning() {
   local v ma mi pa min
-  v="$(sgit --version 2>/dev/null | sed -nE 's/^git version ([0-9]+)\.([0-9]+)\.([0-9]+).*/\1 \2 \3/p')"
+  # A git that can't say its version gives no warning, and doesn't stop the run (set -e, pipefail).
+  v="$(sgit --version 2>/dev/null | sed -nE 's/^git version ([0-9]+)\.([0-9]+)\.([0-9]+).*/\1 \2 \3/p')" || v=""
   [[ -n "${v}" ]] || return 0
   read -r ma mi pa <<<"${v}"
   (( ma < 2 || ( ma == 2 && mi < 45 ) )) || return 0
@@ -1834,7 +1835,7 @@ check_project_dir() {
     0) project_refuse "${why}, which a project folder doesn't support yet (the agent could put code there that your git would run); ${fix}" ;;
     2)
       # git before 2.26 can't say where each setting comes from (git config --show-scope).
-      a="$(sgit --version 2>/dev/null | sed -nE 's/^git version ([0-9]+)\.([0-9]+).*/\1 \2/p')"
+      a="$(sgit --version 2>/dev/null | sed -nE 's/^git version ([0-9]+)\.([0-9]+).*/\1 \2/p')" || a=""
       if [[ -n "${a}" ]] && (( ${a% *} < 2 || ( ${a% *} == 2 && ${a#* } < 26 ) )); then
         project_refuse "its git configuration can't be checked: git ${a% *}.${a#* } is older than 2.26, which can't say where each setting comes from (git config --show-scope); update git"
       fi
