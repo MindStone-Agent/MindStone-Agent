@@ -693,9 +693,10 @@ check_project_owner() {
       # using this Docker. While that stack runs (or when docker can't say), no removal is offered: it would stop a
       # live stack, which is what this check is for.
       local running
-      running="$(docker ps -q --filter "label=com.docker.compose.project=${name}" 2>/dev/null)" || running="unknown"
+      running="$(docker ps -q --filter "label=com.docker.compose.project=${name}" 2>/dev/null)" ||
+        fail "A MindStone stack named ${name} is in Docker, installed at ${dir}, a folder this installer can't open from here, and docker ps couldn't say whether it is running. Install this one under another name with MINDSTONE_PROJECT=<another name>, which leaves that stack alone. Nothing was changed."
       [[ -z "${running}" ]] ||
-        fail "A MindStone stack named ${name} is running in Docker, installed at ${dir}, a folder this installer can't open from here (another user's, on Windows or WSL, on another machine using this Docker, or deleted). Install this one under another name with MINDSTONE_PROJECT=<another name>, which leaves that stack alone. Nothing was changed."
+        fail "A MindStone stack named ${name} is running in Docker, installed at ${dir}, a folder this installer can't open from here (another user's, on Windows or WSL, on another machine using this Docker, or deleted). Install this one under another name with MINDSTONE_PROJECT=<another name>, which leaves that stack alone. If that is this install, moved here while it ran, stop its containers and run this again: you'll be offered their removal, and its data volumes are used again. Nothing was changed."
       fail "A MindStone stack named ${name} is in Docker, installed at ${dir}, a folder that no longer exists (or can't be read). Install this one under another name with MINDSTONE_PROJECT=<another name>, which leaves that stack alone. Or remove the old stack's containers first: docker rm -f \$(docker ps -aq --filter \"label=com.docker.compose.project=${name}\") (its data volumes ${name}_* are kept). If you moved that install here, remove its containers with that command and run this again: its data volumes are used again. Nothing was changed."
     fi
     if [[ "${resolved}" != "${here}" ]]; then

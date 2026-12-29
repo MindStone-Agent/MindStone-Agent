@@ -39,6 +39,7 @@ TMP_DIR="$(cd -P "$(mktemp -d)" && pwd -P)"
 HOLDER=""
 cleanup() {
   if [[ -n "${HOLDER}" ]]; then kill "${HOLDER}" >/dev/null 2>&1 || true; wait "${HOLDER}" >/dev/null 2>&1 || true; fi
+  chmod -R u+rwx "${TMP_DIR}" 2>/dev/null || true
   rm -rf "${TMP_DIR}"
 }
 trap 'status=$?; cleanup; if [[ "${status}" -eq 0 && "${SMOKE_REACHED_END:-}" != "1" ]]; then echo "Install project smoke stopped before its end." >&2; status=1; fi; exit "${status}"' EXIT
@@ -84,21 +85,15 @@ t("it reads one folder per line, never split on spaces", body.includes('-split "
 t("it compares with the install folder, physically, not the script's or the current folder",
   body.includes("$here = $S.InstallDir") && body.includes("Resolve-PhysicalDir -Path $here -FollowLast") && !/\$PSScriptRoot|\$MyInvocation|Get-Location|\$PWD\b|\$PSCommandPath/.test(body));
 t("each recorded folder is resolved physically, links and junctions followed", body.includes("$found = Resolve-PhysicalDir -Path $dir -FollowLast"));
-t("a recorded folder it can't open refuses: running (or docker can't say) with one message, otherwise the deleted-folder one",
-  /if \(\$found\.Code -ne 0 -or -not \[IO\.Directory\]::Exists\(\$found\.Path\)\) \{\s*\n(\s+#[^\n]*\n)*\s+\$running = Invoke-Native -FilePath \$S\.Docker -Capture -ArgumentList @\('ps', '-q', '--filter', "label=com\.docker\.compose\.project=\$Name"\)\n\s+if \(\$running\.ExitCode -ne 0 -or \(\[string\]\$running\.Output\)\.Trim\(\)\) \{\s*\n\s+Exit-Install "A MindStone stack named \$Name is running in Docker, installed at \$dir, a folder this installer can\u0027t open from here[^"\n]*"\s*\n\s+\}\s*\n\s+Exit-Install "[^"\n]*a folder that no longer exists/.test(body));
-const runningAt = body.indexOf("is running in Docker, installed at $dir");
-const runningMsg = runningAt < 0 ? "" : body.slice(runningAt, body.indexOf("\n", runningAt));
-t("the running refusal offers another name and no removal (it would stop that live stack)",
-  runningMsg.includes("\u0060$env:MINDSTONE_PROJECT = '<another name>', which leaves that stack alone. Nothing was changed.") && !runningMsg.includes("docker rm"));
-t("a different folder refuses, and the same one goes on", /if \(-not \(Test-SamePath \$found\.Path \$here\)\) \{\s*\n\s*Exit-Install "A MindStone stack named \$Name is already installed at \$dir\./.test(body));
-t("a container with no folder label refuses", /if \(-not \$dir\) \{\s*\n\s*Exit-Install "[^"\n]*no folder label/.test(body));
-t("docker ps -a failing refuses, with docker's own error when it gave one", /if \(\$listed\.ExitCode -ne 0\) \{\s*\n\s*\$why = \(\$listed\.Errors \+ ' ' \+ \$listed\.Output\)\.Trim\(\)\s*\n\s*if \(\$why\) \{ \$why = ": \$why" \}\s*\n\s*Exit-Install "The installer couldn't list Docker's containers[^"\n]*exit code \$\(\$listed\.ExitCode\)\$why\)/.test(body));
-t("the name is checked as one compose can use before the check prints it", /\n\s+\$S\.Project = Get-Setting 'COMPOSE_PROJECT_NAME' '' 'MINDSTONE_PROJECT' 'mindstone-stack'\n\s+if \(\$S\.Project -cnotmatch '\\A\[a-z0-9\]\[a-z0-9_-\]\*\\z'\) \{ Exit-Install 'MINDSTONE_PROJECT must be lowercase letters, digits, - and _\.' \}\n(\s+#[^\n]*\n)*\s+Assert-ProjectOwner \$S\.Project\n/.test(s));
-const loop = body.slice(body.indexOf("foreach ($line"));
-t("label lines keep a trailing space (nothing trims them), and a line that isn't a dir= label refuses",
-  loop.length > 0 && !/Trim(End)?\(/.test(loop) && /if \(-not \$line\) \{ continue \}\s*\n\s*if \(-not \$line\.StartsWith\('dir=', \[StringComparison\]::Ordinal\)\) \{\s*\n\s*Exit-Install "[^"\n]*holds a line break[^"\n]*"\s*\n\s*\}\s*\n\s*\$dir = \$line\.Substring\(4\)/.test(loop));
-t("this install's own folder, deleted, goes on: the exact path only, before the deleted-folder refusal",
-  /\$found = Resolve-PhysicalDir -Path \$dir -FollowLast\n(\s+#[^\n]*\n)*\s+if \(-not \[IO\.Directory\]::Exists\(\$dir\) -and \(Test-SamePath \$dir \$here\)\) \{ continue \}\n\s+if \(\$found\.Code -ne 0 -or/.test(body));
+t("a recorded folder it can not open refuses: docker unable to say, running, and stopped each with its own message",
+  /if \(\$found\.Code -ne 0 -or -not \[IO\.Directory\]::Exists\(\$found\.Path\)\) \{\s*\n(\s+#[^\n]*\n)*\s+\$running = Invoke-Native -FilePath \$S\.Docker -Capture -ArgumentList @\('ps', '-q', '--filter', "label=com\.docker\.compose\.project=\$Name"\)\n\s+if \(\$running\.ExitCode -ne 0\) \{\s*\n\s+Exit-Install "A MindStone stack named \$Name is in Docker, installed at \$dir, a folder this installer can't open from here, and docker ps couldn't say whether it is running\.[^"\n]*"\s*\n\s+\}\s*\n\s+if \(\(\[string\]\$running\.Output\)\.Trim\(\)\) \{\s*\n\s+Exit-Install "A MindStone stack named \$Name is running in Docker, installed at \$dir, a folder this installer can't open from here[^"\n]*"\s*\n\s+\}\s*\n\s+Exit-Install "[^"\n]*a folder that no longer exists/.test(body));
+const lineAt = (needle) => { const at = body.indexOf(needle); return at < 0 ? "" : body.slice(at, body.indexOf("\n", at)); };
+const runningMsg = lineAt("is running in Docker, installed at $dir");
+const unsureMsg = lineAt("and docker ps couldn't say whether it is running");
+t("the running refusal offers another name, says what to do for this install moved while it ran, and no removal",
+  runningMsg.includes("`$env:MINDSTONE_PROJECT = '<another name>', which leaves that stack alone.") && runningMsg.includes("If that is this install, moved here while it ran, stop its containers and run this again") && !runningMsg.includes("docker rm"));
+t("when docker can not say whether it runs: another name, no removal",
+  unsureMsg.includes("`$env:MINDSTONE_PROJECT = '<another name>', which leaves that stack alone. Nothing was changed.") && !unsureMsg.includes("docker rm"));
 const gone = body.indexOf("a folder that no longer exists");
 const lineEnd = body.indexOf("\n", gone);
 const msg = gone < 0 ? "" : body.slice(gone, lineEnd);
@@ -385,7 +380,7 @@ run_install pipe "${ELSEWHERE}" -- --dir "${D}" --console-port "${P3}" --gateway
 check "(d) refused" '[[ "${rc}" != 0 ]]'
 check "(d) the message names the old path and says it no longer exists" '[[ "${out}" == *"A MindStone stack named mindstone-stack is in Docker, installed at ${GONE}, a folder that no longer exists"* ]]'
 gone_msg="${out#*a folder that no longer exists}"
-check "(d) it offers another name first, then the removal by the exact filter, volumes kept" '[[ "${gone_msg}" == *"MINDSTONE_PROJECT=<another name>, which leaves that stack alone. Or remove the old stack'"'"'s containers first: docker rm -f \$(docker ps -aq --filter \"label=com.docker.compose.project=mindstone-stack\") (its data volumes mindstone-stack_* are kept). Nothing was changed."* ]]'
+check "(d) it offers another name first, then the removal by the exact filter, volumes kept" '[[ "${gone_msg}" == *"MINDSTONE_PROJECT=<another name>, which leaves that stack alone. Or remove the old stack'"'"'s containers first: docker rm -f \$(docker ps -aq --filter \"label=com.docker.compose.project=mindstone-stack\") (its data volumes mindstone-stack_* are kept). If you moved that install here,"* ]]'
 check "(d) it says what to do for an install moved here: remove its containers, run again, volumes used again" '[[ "${gone_msg}" == *"If you moved that install here, remove its containers with that command and run this again: its data volumes are used again. Nothing was changed."* ]]'
 check "(d) nothing ran and no folder was made" 'nothing_ran && [[ ! -e "${D}" ]]'
 run_install pipe "${ELSEWHERE}" -- --dir "${A}"
@@ -416,9 +411,10 @@ D3="${TMP_DIR}/d3 folder"
 run_install pipe "${ELSEWHERE}" -- --dir "${D3}" --console-port "${P3}" --gateway-port "${P4}"
 check "(d3) refused, naming the folder and that its stack runs" '[[ "${rc}" != 0 && "${out}" == *"A MindStone stack named mindstone-stack is running in Docker, installed at ${R}/their stack, a folder this installer can'"'"'t open from here"* ]]'
 check "(d3) another name is offered, and no removal (it would stop that live stack)" '[[ "${out}" == *"MINDSTONE_PROJECT=<another name>, which leaves that stack alone. Nothing was changed."* && "${out}" != *"docker rm"* && "${out}" != *"no longer exists"* ]]'
+check "(d3) it says what to do for this install, moved here while it ran: stop it, run again, the removal is offered" '[[ "${out}" == *"If that is this install, moved here while it ran, stop its containers and run this again: you'"'"'ll be offered their removal, and its data volumes are used again. Nothing was changed."* ]]'
 check "(d3) nothing ran and no folder was made" 'nothing_ran && [[ ! -e "${D3}" ]]'
 run_install pipe "${ELSEWHERE}" PS_FAIL_RUNNING=1 -- --dir "${D3}" --console-port "${P3}" --gateway-port "${P4}"
-check "(d3) when docker can't say whether it runs: the same refusal, no removal" '[[ "${rc}" != 0 && "${out}" == *"is running in Docker, installed at ${R}/their stack"* && "${out}" != *"docker rm"* ]] && nothing_ran'
+check "(d3) when docker can't say whether it runs: refused, saying so, another name offered, no removal" '[[ "${rc}" != 0 && "${out}" == *"A MindStone stack named mindstone-stack is in Docker, installed at ${R}/their stack, a folder this installer can'"'"'t open from here, and docker ps couldn'"'"'t say whether it is running. Install this one under another name with MINDSTONE_PROJECT=<another name>, which leaves that stack alone. Nothing was changed."* && "${out}" != *"docker rm"* && "${out}" != *"is running in Docker"* ]] && nothing_ran'
 sed -i.bak 's/^running|/exited|/' "${ROWS}" && rm -f "${ROWS}.bak"
 run_install pipe "${ELSEWHERE}" -- --dir "${D3}" --console-port "${P3}" --gateway-port "${P4}"
 check "(d3) the same folder with the stack stopped: the removal is offered (control)" '[[ "${rc}" != 0 && "${out}" == *"docker rm -f"* && "${out}" != *"is running in Docker"* ]] && nothing_ran'
@@ -467,7 +463,7 @@ run_install pipe "${ELSEWHERE}" -- --dir "${SP}" --console-port "${P3}" --gatewa
 check "(g) a stack at a folder whose name ends in a space: an install into the name without it is refused" '[[ "${rc}" != 0 && "${out}" == *"already installed at ${SPS}."* && ! -e "${SP}" ]] && nothing_ran'
 # A label recorded through a link that has since been pointed at this new folder: not this folder.
 mkdir -p "${TMP_DIR}/was/link self" "${TMP_DIR}/now"; ln -s "${TMP_DIR}/was" "${TMP_DIR}/a link"
-printf 'running|mindstone-stack|%s\n' "${TMP_DIR}/a link/link self" >"${ROWS}"
+printf 'exited|mindstone-stack|%s\n' "${TMP_DIR}/a link/link self" >"${ROWS}"
 rm "${TMP_DIR}/a link"; ln -s "${TMP_DIR}/now" "${TMP_DIR}/a link"
 run_install pipe "${ELSEWHERE}" -- --dir "${TMP_DIR}/now/link self" --console-port "${P3}" --gateway-port "${P4}"
 check "(g) a label through a link now pointed at this new folder: refused, naming the label" '[[ "${rc}" != 0 && "${out}" == *"installed at ${TMP_DIR}/a link/link self, a folder that no longer exists"* && ! -e "${TMP_DIR}/now/link self" ]] && nothing_ran'

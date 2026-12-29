@@ -151,7 +151,7 @@ all_mutants() {
   mutant sh b compare-to-current-folder-not-install-dir 'local name="$1" here="${INSTALL_DIR}"' 'local name="$1" here="$(pwd -P)"'
   mutant sh c recorded-folder-not-resolved-physically 'resolved="$(CDPATH='"''"' cd -P -- "${dir}" 2>/dev/null && pwd -P)"' 'resolved="$([[ -d "${dir}" ]] && printf "%s" "${dir}")"'
   mutant sh b folders-split-on-spaces-for-loop 'while IFS= read -r line; do' 'for line in ${listed}; do' 'done <<<"${listed}"' 'done'
-  mutant sh d deleted-folder-skipped '      fail "A MindStone stack named ${name} is in Docker, installed at' '      continue; : "A MindStone stack named ${name} is in Docker, installed at'
+  mutant sh d deleted-folder-skipped '      fail "A MindStone stack named ${name} is in Docker, installed at ${dir}, a folder that no longer exists' '      continue; : "A MindStone stack named ${name} is in Docker, installed at ${dir}, a folder that no longer exists'
   mutant sh b same-folder-refused 'if [[ "${resolved}" != "${here}" ]]; then' 'if [[ "${resolved}" == "${here}" ]]; then'
   mutant sh a check-runs-after-compose-up "${CALL}" "${NAME_ONLY}" "${UP}" "${UP}"$'  check_project_owner "${COMPOSE_PROJECT_NAME}"\n'
   mutant sh e stopped-containers-not-listed 'docker ps -a --filter "label=com.docker.compose.project=${name}"' 'docker ps --filter "label=com.docker.compose.project=${name}"'
@@ -172,7 +172,8 @@ all_mutants() {
   mutant sh g name-validated-after-check "${CALL}" "${NAME_ONLY%"${VALIDATE}"}${CHECK_CALL}${VALIDATE}"
   # (review of the fix round) a running stack in a folder the installer can't open; the printed --dir quoted
   mutant sh d3 running-stack-offered-removal '      [[ -z "${running}" ]] ||' '      : ||'
-  mutant sh d3 running-unknown-taken-as-stopped '|| running="unknown"' '|| running=""'
+  mutant sh d3 running-unknown-taken-as-stopped $'        fail "A MindStone stack named ${name} is in Docker, installed at ${dir}, a folder this installer can\'t open from here, and docker ps' $'        : "A MindStone stack named ${name} is in Docker, installed at ${dir}, a folder this installer can\'t open from here, and docker ps'
+  mutant sh d3 moved-while-running-line-dropped $' If that is this install, moved here while it ran, stop its containers and run this again: you\'ll be offered their removal, and its data volumes are used again. Nothing was changed."' ' Nothing was changed."'
   mutant sh d3 stopped-stack-taken-as-running 'running="$(docker ps -q --filter' 'running="$(docker ps -aq --filter'
   mutant sh d moved-install-line-dropped ' If you moved that install here, remove its containers with that command and run this again: its data volumes are used again. Nothing was changed."' ' Nothing was changed."'
   mutant sh a printed-dir-not-quoted '(run this installer with --dir ${qdir})' '(run this installer with --dir \"${dir}\")'
@@ -181,7 +182,7 @@ all_mutants() {
   mutant ps1 h ps1-compare-to-current-folder '$here = $S.InstallDir' '$here = (Get-Location).ProviderPath'
   mutant ps1 h ps1-recorded-folder-not-resolved '$found = Resolve-PhysicalDir -Path $dir -FollowLast' '$found = @{ Code = 0; Path = $dir }'
   mutant ps1 h ps1-folders-split-on-spaces '-split "\r?\n"' "-split '\\s+'"
-  mutant ps1 h ps1-deleted-folder-skipped 'Exit-Install "A MindStone stack named $Name is in Docker' 'continue; "A MindStone stack named $Name is in Docker'
+  mutant ps1 h ps1-deleted-folder-skipped 'Exit-Install "A MindStone stack named $Name is in Docker, installed at $dir, a folder that no longer exists' 'continue; "A MindStone stack named $Name is in Docker, installed at $dir, a folder that no longer exists'
   mutant ps1 h ps1-same-folder-refused 'if (-not (Test-SamePath $found.Path $here)) {' 'if (Test-SamePath $found.Path $here) {'
   mutant ps1 h ps1-check-runs-after-compose-up "${PS_CALL}" '' "${PS_UP}" "${PS_UP}"$'        Assert-ProjectOwner $S.Project\n'
   mutant ps1 h ps1-stopped-containers-not-listed "@('ps', '-a', '--filter'" "@('ps', '--filter'"
@@ -191,8 +192,9 @@ all_mutants() {
   mutant ps1 h ps1-own-deleted-folder-through-links 'if (-not [IO.Directory]::Exists($dir) -and (Test-SamePath $dir $here)) { continue }' 'if ($found.Code -eq 0 -and -not [IO.Directory]::Exists($found.Path) -and (Test-SamePath $found.Path $here)) { continue }'
   mutant ps1 h ps1-trailing-spaces-trimmed '            if (-not $line) { continue }' '            $line = $line.TrimEnd(); if (-not $line) { continue }'
   mutant ps1 h ps1-non-label-line-skipped $'if (-not $line.StartsWith(\'dir=\', [StringComparison]::Ordinal)) {\n                Exit-Install "A container' $'if (-not $line.StartsWith(\'dir=\', [StringComparison]::Ordinal)) {\n                continue; "A container'
-  mutant ps1 h ps1-running-stack-offered-removal 'if ($running.ExitCode -ne 0 -or ([string]$running.Output).Trim()) {' 'if ($false) {'
-  mutant ps1 h ps1-running-unknown-taken-as-stopped 'if ($running.ExitCode -ne 0 -or ([string]$running.Output).Trim()) {' 'if (([string]$running.Output).Trim()) {'
+  mutant ps1 h ps1-running-stack-offered-removal 'if (([string]$running.Output).Trim()) {' 'if ($false) {'
+  mutant ps1 h ps1-running-unknown-taken-as-stopped 'if ($running.ExitCode -ne 0) {' 'if ($false) {'
+  mutant ps1 h ps1-moved-while-running-line-dropped " If that is this install, moved here while it ran, stop its containers and run this again: you'll be offered their removal, and its data volumes are used again. Nothing was changed.\"" " Nothing was changed.\""
   mutant ps1 h ps1-moved-install-line-dropped " If you moved that install here, remove its containers with that command and run this again: its data volumes are used again. Nothing was changed.\"
             }" " Nothing was changed.\"
             }"
