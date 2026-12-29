@@ -99,8 +99,10 @@ t("a container with no folder label refuses", /if \(-not \$dir\) \{\s*\n\s*Exit-
 t("docker ps -a failing refuses, with docker's own error when it gave one", /if \(\$listed\.ExitCode -ne 0\) \{\s*\n\s*\$why = \(\$listed\.Errors \+ ' ' \+ \$listed\.Output\)\.Trim\(\)\s*\n\s*if \(\$why\) \{ \$why = ": \$why" \}\s*\n\s*Exit-Install "The installer couldn't list Docker's containers[^"\n]*exit code \$\(\$listed\.ExitCode\)\$why\)/.test(body));
 t("the name is checked as one compose can use before the check prints it", /\n\s+\$S\.Project = Get-Setting 'COMPOSE_PROJECT_NAME' '' 'MINDSTONE_PROJECT' 'mindstone-stack'\n\s+if \(\$S\.Project -cnotmatch '\\A\[a-z0-9\]\[a-z0-9_-\]\*\\z'\) \{ Exit-Install 'MINDSTONE_PROJECT must be lowercase letters, digits, - and _\.' \}\n(\s+#[^\n]*\n)*\s+Assert-ProjectOwner \$S\.Project\n/.test(s));
 const loop = body.slice(body.indexOf("foreach ($line"));
+// The label handling only: it ends where each folder is resolved (the running branch's Output.Trim() comes later).
+const labelPart = loop.slice(0, Math.max(0, loop.indexOf("$found = Resolve-PhysicalDir -Path $dir -FollowLast")));
 t("label lines keep a trailing space (nothing trims them), and a line that isn't a dir= label refuses",
-  loop.length > 0 && !/\$line\.Trim/.test(loop) && /if \(-not \$line\) \{ continue \}\s*\n\s*if \(-not \$line\.StartsWith\('dir=', \[StringComparison\]::Ordinal\)\) \{\s*\n\s*Exit-Install "[^"\n]*holds a line break[^"\n]*"\s*\n\s*\}\s*\n\s*\$dir = \$line\.Substring\(4\)/.test(loop));
+  labelPart.length > 0 && !/Trim/.test(labelPart) && /if \(-not \$line\) \{ continue \}\s*\n\s*if \(-not \$line\.StartsWith\('dir=', \[StringComparison\]::Ordinal\)\) \{\s*\n\s*Exit-Install "[^"\n]*holds a line break[^"\n]*"\s*\n\s*\}\s*\n\s*\$dir = \$line\.Substring\(4\)/.test(loop));
 t("this install's own folder, deleted, goes on: the exact path only, before the deleted-folder refusal",
   /\$found = Resolve-PhysicalDir -Path \$dir -FollowLast\n(\s+#[^\n]*\n)*\s+if \(-not \[IO\.Directory\]::Exists\(\$dir\) -and \(Test-SamePath \$dir \$here\)\) \{ continue \}\n\s+if \(\$found\.Code -ne 0 -or/.test(body));
 const gone = body.indexOf("a folder that no longer exists");
