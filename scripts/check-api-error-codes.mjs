@@ -170,7 +170,7 @@ if (process.argv.includes("--selftest")) {
     ["a doc row's meaning reworded", { ...files, doc: files.doc.replace(`| \`${firstRow[1]}\` |`, `| \`${firstRow[1]}\` | x |`) }, "row "],
     ["a doc row missing", { ...files, doc: files.doc.replace(new RegExp(`\\n\\| \`${firstRow[1]}\` \\|[^\\n]*`), "") }, "row "],
     ["a code a route sends, not listed", { ...files, routes: { ...files.routes, "user-api.ts": `${files.routes["user-api.ts"]}\nconst x = { code: "selftest_unlisted" };\n` } }, "selftest_unlisted, which isn't on the list"],
-    ["an admin refusal's reason, not listed", { ...files, index: files.index.replace("async function handlePriceTableRequest(", "refuse(400, { error: \"x\" }, { reason: \"selftest_reason\" });\nasync function handlePriceTableRequest(") }, "selftest_reason, which isn't on the list"],
+    ["an admin refusal's reason, not listed", { ...files, index: files.index.replace("async function handlePriceTableRequest(", "async function handlePriceTableRequest(\n  refuse(400, { error: \"x\" }, { reason: \"selftest_reason\" });") }, "selftest_reason, which isn't on the list"],
     ["a listed code that nothing sends", { ...files, codes: files.codes.replace("export const API_ERROR_CODES: Readonly<Record<string, ApiErrorCodeEntry>> = {\n", "export const API_ERROR_CODES: Readonly<Record<string, ApiErrorCodeEntry>> = {\n  selftest_unsent: { family: \"x\", meaning: \"x\" },\n"), doc: files.doc }, "selftest_unsent is listed, but no source sends it"],
     ["a generic code not listed", { ...files, codes: files.codes.replace('  503: "service_unavailable",', '  503: "selftest_generic",') }, "the generic code selftest_generic isn't on the list"],
   ];

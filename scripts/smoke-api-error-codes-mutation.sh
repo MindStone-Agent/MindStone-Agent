@@ -46,7 +46,7 @@ MC3 the admin API off says nothing on /user|packages/mindstone-gateway/src/user-
 MC4 Users' agents off reads as a missing route|packages/mindstone-gateway/src/user-api.ts|return deps.sendJson(res, 404, USER_API_DISABLED);|return deps.sendJson(res, 404, NOT_FOUND);
 MC5 an unknown admin route reads as a missing thing|packages/mindstone-gateway/src/index.ts|{ ok: false, error: "unknown admin endpoint", code: "endpoint_not_found" }|{ ok: false, error: "unknown admin endpoint" }
 MC6 an admin write with no user has no code of its own|packages/mindstone-gateway/src/index.ts|{ ok: false, error: ADMIN_WRITE_NEEDS_USER, code: "user_id_required" }|{ ok: false, error: ADMIN_WRITE_NEEDS_USER }
-MC7 a body that isn't JSON has no code of its own|packages/mindstone-gateway/src/index.ts|{ ok: false, error: "invalid JSON body", code: "body_invalid_json" }|{ ok: false, error: "invalid JSON body" }
+MC7 a body that isn't JSON has no code of its own|packages/mindstone-gateway/src/index.ts|: { ok: false, error: "invalid JSON body", code: "body_invalid_json" });|: { ok: false, error: "invalid JSON body" });
 MC8 an admin write's audit reason isn't its code|packages/mindstone-gateway/src/api-error-codes.ts|  return isApiErrorCode(reason) ? reason : undefined;|  return isApiErrorCode(reason) ? undefined : undefined;
 MC9 a config section that can't be changed has no code of its own|packages/mindstone-gateway/src/index.ts|`unknown or read-only config section: ${section}`, code: "config_section_not_found" }|`unknown or read-only config section: ${section}` }
 MC10 a config file that doesn't load has no code of its own|packages/mindstone-gateway/src/index.ts|{ ok: false, error: CONFIG_UNREADABLE, code: "config_unreadable" }|{ ok: false, error: CONFIG_UNREADABLE }
