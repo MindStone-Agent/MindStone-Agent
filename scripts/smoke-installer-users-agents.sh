@@ -9,8 +9,10 @@
 #   I2 off: no key needed; the config says off; no migration marker, no turn-on audit line
 #   I3 refused without a usable key: the check (the key empty or absent) and the change answer core's sentence; the
 #      check writes nothing; the change leaves the flag off, writes no marker, and audits the refusal as the installer's
-#   I4 refused on an existing install: a volume with a config (or a link where it would be, even a dangling one) is
-#      refused with the existing-install sentence, the config unchanged
+#   I4 an existing install: a volume with a config is refused with the existing-install sentence when the option would
+#      change it (on where they are off, off where they are on), when its config doesn't parse, or for a link where
+#      it would be (even a dangling one); a rerun with the value the config has answers unchanged, saying nothing;
+#      the volume is unchanged either way
 #   I5 the option: on or off only, not with --uninstall, and in --help
 #   I6 install-stack.sh --users-agents on, on a volume that holds a config: refused before anything is written
 #   I7 install-stack.sh --users-agents on, a fresh install with a Console that signs: the check, then the change, then
@@ -22,9 +24,20 @@
 #   I10 install-stack.sh --users-agents off, a fresh install: the config says off
 #   I11 install-stack.sh --users-agents on, a volume with a config but no gateway image (the early read can't tell):
 #      the check in the image just built refuses it, the change doesn't run, nothing starts, the volume is unchanged
-#   What changes (#555): the check prints core's turnOn (on) or turnOff (off) sentences and a refusal prints none (I1
-#   to I4); the installer shows them after the check and before the apply step runs (I7, I10), and shows none when it
-#   refuses or stops (I6, I8, I9, I11)
+#   I12 install-stack.sh --users-agents on, refused (a Console that can't sign) on an install whose gateway.env already
+#      holds a Console key: gateway.env is byte for byte as it was (the key is written only after the step)
+#   I13 install-stack.sh --users-agents on again, on an install where Users' agents are on (a rerun of the same
+#      command): it goes ahead, the check answers unchanged, the change doesn't run, the volume is unchanged (no audit
+#      line), the stack starts; the other value there is still refused before anything is built
+#   I14 install-stack.sh --users-agents on, the apply step exits 1 after the entrypoint wrote the config: the run stops,
+#      naming what the volume now holds (Users' agents read as on), and nothing starts
+#   I15 install-stack.sh --users-agents on, a fresh install where the verifier check can't run (so no Console key): the
+#      run stops with its own sentence before the step, nothing starts, nothing is written to the volume
+#   What changes (#555): the check prints what the plan does, by its actions: turning on prints core's
+#   turnOnBeforeFirstStart (turnOn without the restart sentence: nothing runs yet), and off on a new volume (the
+#   default, so no action) prints nothing (I1, I2); a refusal prints none (I3, I4); the installer shows them after the
+#   check and before the apply step runs (I7), and shows none when there are none (I10, I13) or when it refuses or
+#   stops (I6, I8, I9, I11)
 # TREE (default this checkout) runs another copy (the mutation check does). Needs the built core (npm run
 # build:mindstone). Binds no port; the installer runs are given ports MINDSTONE_SMOKE_PORT_BASE+1 and +2, which must be
 # free. Every row runs; each failure prints a "FAIL <row>:" line. Exit 0 only when every check passed.
@@ -76,7 +89,10 @@ EXISTING="$(node "${STEP}" text existing 2>/dev/null || true)"
 # What turning on and off changes, in core's sentences (USERS_AGENTS_TEXT.turnOn and turnOff), one per line.
 TURN_ON="$(node --input-type=module -e 'const core = await import(process.argv[1]); console.log(core.USERS_AGENTS_TEXT.turnOn.join("\n"))' "${ROOT}/packages/mindstone-core/dist/index.js")"
 TURN_OFF="$(node --input-type=module -e 'const core = await import(process.argv[1]); console.log(core.USERS_AGENTS_TEXT.turnOff.join("\n"))' "${ROOT}/packages/mindstone-core/dist/index.js")"
-[[ "$(wc -l <<<"${TURN_ON}")" -ge 2 && "$(wc -l <<<"${TURN_OFF}")" -ge 2 ]] || { echo "core's turnOn and turnOff sentences weren't read" >&2; exit 1; }
+# Turning on before the stack first starts (the installer's): turnOn without its restart sentence.
+TURN_ON_FIRST="$(node --input-type=module -e 'const core = await import(process.argv[1]); console.log(core.USERS_AGENTS_TEXT.turnOnBeforeFirstStart.join("\n"))' "${ROOT}/packages/mindstone-core/dist/index.js")"
+[[ "$(wc -l <<<"${TURN_ON}")" -ge 2 && "$(wc -l <<<"${TURN_OFF}")" -ge 2 && "$(wc -l <<<"${TURN_ON_FIRST}")" -ge 2 ]] || { echo "core's turnOn, turnOnBeforeFirstStart and turnOff sentences weren't read" >&2; exit 1; }
+RESTART="The gateway restarts once."
 # The "what changes" lines a step printed.
 says() { sed -n 's/^USERS_AGENTS_SAYS //p' <<<"${out}"; }
 
@@ -106,7 +122,8 @@ RT="${TMP_DIR}/i1"; mkdir -p "${RT}"
 KEYS="${KEY}"
 check_step "${RT}" on
 check I1 "the check passes with the Console's key" '[[ "${rc}" == 0 && "$(answer)" == "USERS_AGENTS_OK "*"\"enabled\":true"* ]]'
-check I1 "the check says what turning on changes: core's turnOn sentences, in order" '[[ "$(says)" == "${TURN_ON}" ]]'
+check I1 "the check says what turning on changes before the first start: core's turnOnBeforeFirstStart sentences, in order, without the restart sentence" '[[ "$(says)" == "${TURN_ON_FIRST}" && "$(says)" != *"${RESTART}"* ]]'
+check I1 "core's turnOnBeforeFirstStart is turnOn's first three sentences, word for word, and turnOn's last is the restart" '[[ "${TURN_ON_FIRST}" == "$(head -n 3 <<<"${TURN_ON}")" && "$(wc -l <<<"${TURN_ON}")" -eq 4 && "$(tail -n 1 <<<"${TURN_ON}")" == "${RESTART}"* ]]'
 check I1 "the check writes nothing" '[[ -z "$(ls -A "${RT}")" ]]'
 apply_step "${RT}" on
 check I1 "the change answers on" '[[ "${rc}" == 0 && "$(answer)" == "USERS_AGENTS_OK "*"\"enabled\":true"*"\"turned_on\""* ]]'
@@ -120,7 +137,7 @@ RT="${TMP_DIR}/i2"; mkdir -p "${RT}"
 KEYS=""
 check_step "${RT}" off
 check I2 "the check passes without a key" '[[ "${rc}" == 0 && "$(answer)" == "USERS_AGENTS_OK "*"\"enabled\":false"* ]]'
-check I2 "the check says what turning off changes: core's turnOff sentences, in order" '[[ "$(says)" == "${TURN_OFF}" ]]'
+check I2 "the check says nothing of a change: off is the default on a new volume, so the plan does nothing" '[[ -z "$(says)" ]]'
 apply_step "${RT}" off
 check I2 "the change answers off" '[[ "${rc}" == 0 && "$(answer)" == "USERS_AGENTS_OK "*"\"enabled\":false"* ]]'
 check I2 "the config says off, and has no Console key" 'json "${RT}/data/config.json" "c.multiUser.enabled === false && c.gateway.consoleIdentity === undefined"'
@@ -147,17 +164,34 @@ check I3 "the change without a key: no migration marker" '[[ "$(marker_state "${
 check I3 "the change without a key: the refusal audited as the installer's" 'audit "${RT}/data" "a.length === 1 && a[0].action === \"refused\" && a[0].reason === \"console_key_missing\" && a[0].source === \"installer\""'
 unset KEYS
 
-echo "== I4 refused on an existing install =="
+echo "== I4 an existing install: refused, unless a rerun changes nothing =="
+# A volume the entrypoint has set up (Users' agents off, the Console's key in the config).
 RT="${TMP_DIR}/i4"; mkdir -p "${RT}"
 KEYS="${KEY}"
 step_env "${RT}"; env -i "${STEP_ENV[@]}" bash "${TREE}/scripts/docker-gateway-entrypoint.sh" true >/dev/null
 before="$(tree_sum "${RT}")"
+check_step "${RT}" on
+check I4 "on on a volume with a config (Users' agents off there): the existing-install sentence, exit 1" '[[ "${rc}" == 1 && -n "${EXISTING}" && "$(answer)" == "USERS_AGENTS_REFUSED existing_install ${EXISTING}" ]]'
+check I4 "on on a volume with a config (off there): says nothing of a change" '[[ -z "$(says)" ]]'
+check_step "${RT}" off
+check I4 "a rerun with the value the config has (off): unchanged, exit 0, saying nothing" '[[ "${rc}" == 0 && "$(answer)" == "USERS_AGENTS_OK "*"\"unchanged\":true"* && -z "$(says)" ]]'
+check I4 "the volume is unchanged" '[[ "$(tree_sum "${RT}")" == "${before}" ]]'
+# A volume where Users' agents are on (turned on through the entrypoint, as I1).
+RT="${TMP_DIR}/i4-on"; mkdir -p "${RT}"
+apply_step "${RT}" on
+before="$(tree_sum "${RT}")"
+check_step "${RT}" on
+check I4 "a rerun with the value the config has (on): unchanged, exit 0, saying nothing" '[[ "${rc}" == 0 && "$(answer)" == "USERS_AGENTS_OK "*"\"unchanged\":true"* && -z "$(says)" ]]'
+check_step "${RT}" off
+check I4 "off on a volume with a config (Users' agents on there): the existing-install sentence, exit 1, saying nothing" '[[ "${rc}" == 1 && "$(answer)" == "USERS_AGENTS_REFUSED existing_install ${EXISTING}" && -z "$(says)" ]]'
+check I4 "the volume where they are on is unchanged" '[[ "$(tree_sum "${RT}")" == "${before}" ]]'
+# A config that doesn't parse: neither value is planned on it.
+RT="${TMP_DIR}/i4-bad"; mkdir -p "${RT}/data"
+printf '{ not json\n' >"${RT}/data/config.json"
 for value in on off; do
   check_step "${RT}" "${value}"
-  check I4 "${value} on a volume with a config: the existing-install sentence, exit 1" '[[ "${rc}" == 1 && -n "${EXISTING}" && "$(answer)" == "USERS_AGENTS_REFUSED existing_install ${EXISTING}" ]]'
-  check I4 "${value} on a volume with a config: says nothing of a change" '[[ -z "$(says)" ]]'
+  check I4 "a config that isn't JSON, ${value}: the existing-install sentence, exit 1" '[[ "${rc}" == 1 && "$(answer)" == "USERS_AGENTS_REFUSED existing_install ${EXISTING}" ]]'
 done
-check I4 "the volume is unchanged" '[[ "$(tree_sum "${RT}")" == "${before}" ]]'
 RT="${TMP_DIR}/i4-link"; mkdir -p "${RT}/data"
 ln -s "${TMP_DIR}/nowhere/config.json" "${RT}/data/config.json"
 check_step "${RT}" on
@@ -173,7 +207,11 @@ CONSOLE_SIGNS="${TMP_DIR}/console-signs"
 OLD_IMAGE="${TMP_DIR}/old-image"
 USERS_DB="${TMP_DIR}/users-db"
 INSTALL_OUT="${TMP_DIR}/install-out"
-export CALLS VOLROOT CONSOLE_SIGNS OLD_IMAGE USERS_DB TREE INSTALL_OUT
+# UNCHECKED: the gateway image's verifier check can't run. APPLY_FAILS: the apply step runs (the entrypoint writes the
+# config, then the change), then exits 1.
+UNCHECKED="${TMP_DIR}/unchecked"
+APPLY_FAILS="${TMP_DIR}/apply-fails"
+export CALLS VOLROOT CONSOLE_SIGNS OLD_IMAGE USERS_DB TREE INSTALL_OUT UNCHECKED APPLY_FAILS
 cat >"${STUB}/curl" <<'EOF'
 #!/usr/bin/env bash
 # Only the health checks reach here (the stack's files come from the checkouts): they answer.
@@ -208,27 +246,31 @@ dir=""; prev=""
 for a in "$@"; do [[ "${prev}" != "--project-directory" ]] || dir="${a}"; prev="${a}"; done
 project="$(env_value "${dir}/.env" COMPOSE_PROJECT_NAME)"
 rt="${VOLROOT}/${project}_gateway-runtime"
-# The gateway container's environment: the image's paths with the volume's folder, and gateway.env.
+# The gateway container's environment: the image's paths with the volume's folder, gateway.env, then each `run -e`
+# (which wins over gateway.env, as in Compose: env sets them in order, so the last one stands).
 gw_env=(PATH="${PATH}" HOME="${HOME}" MINDSTONE_AGENT_RUNTIME_DIR="${rt}/runtime" MINDSTONE_AGENT_DATA_DIR="${rt}/data" PI_CODING_AGENT_DIR="${rt}/pi-agent" PI_CODING_AGENT_SESSION_DIR="${rt}/pi-sessions")
 while IFS= read -r line; do [[ ! "${line}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || gw_env+=("${line}"); done <"${dir}/gateway.env" 2>/dev/null || true
+prev=""
+for a in "$@"; do [[ "${prev}" != "-e" ]] || gw_env+=("${a}"); prev="${a}"; done
 case "$*" in
   *" build") mkdir -p "${rt}.image"; exit 0 ;;
   # `compose run` makes the service's volumes.
-  *" run --rm --no-deps -T --entrypoint node gateway -") mkdir -p "${rt}"; script="$(cat)"; cd "${TREE}" && exec env -i PATH="${PATH}" node -e "${script}" ;;
+  *" run --rm --no-deps -T --entrypoint node gateway -") mkdir -p "${rt}"; [[ ! -e "${UNCHECKED}" ]] || exit 1; script="$(cat)"; cd "${TREE}" && exec env -i PATH="${PATH}" node -e "${script}" ;;
   *" run --rm --no-deps -T --entrypoint node console -")
     if [[ -e "${CONSOLE_SIGNS}" ]]; then printf 'PUBLIC_KEY=%s\nKEY_ID=%s\n' "${KEY}" "${KEY_ID}"; else echo NO_SIGNER; fi
     exit 0 ;;
   # OLD_IMAGE: an image older than the option (no step script), as node answers for a missing file.
-  *" run --rm --no-deps -T --entrypoint node gateway scripts/stack-users-agents.mjs "*)
+  *" run --rm --no-deps "*"-T --entrypoint node gateway scripts/stack-users-agents.mjs "*)
     mkdir -p "${rt}"
     if [[ -e "${OLD_IMAGE}" ]]; then echo "Error: Cannot find module '/workspace/MindStone-Agent/scripts/stack-users-agents.mjs'" >&2; exit 1; fi
     # Where the step ran, in the installer's own output (both append to it), so a row can order what it printed.
     echo "STUB: the check step runs" >>"${INSTALL_OUT}"
     cd "${TREE}" && exec env -i "${gw_env[@]}" node "${@: -3}" ;;
-  *" run --rm --no-deps -T gateway node scripts/stack-users-agents.mjs "*)
+  *" run --rm --no-deps "*"-T gateway node scripts/stack-users-agents.mjs "*)
     mkdir -p "${rt}"
     echo "STUB: the apply step runs" >>"${INSTALL_OUT}"
     if [[ -e "${OLD_IMAGE}" ]]; then echo "Error: Cannot find module '/workspace/MindStone-Agent/scripts/stack-users-agents.mjs'" >&2; exit 1; fi
+    if [[ -e "${APPLY_FAILS}" ]]; then env -i "${gw_env[@]}" bash "${TREE}/scripts/docker-gateway-entrypoint.sh" "${@: -4}"; exit 1; fi
     exec env -i "${gw_env[@]}" bash "${TREE}/scripts/docker-gateway-entrypoint.sh" "${@: -4}" ;;
   # The Console's accounts: none until the installer creates its admin, which the Console makes ADMIN.
   *mongosh*"findOne({ email:"*) if [[ -s "${USERS_DB}" ]]; then echo "OK:ADMIN"; else echo "OK:none"; fi; exit 0 ;;
@@ -290,7 +332,7 @@ install "${TMP_DIR}/i7" ua7 --users-agents on
 RT="${VOLROOT}/ua7_gateway-runtime"
 check I7 "the install finishes" '[[ "${rc}" == 0 && "${out}" == *"Users'"'"' agents: on (--users-agents"* ]]'
 check I7 "the check, then the change, then the stack starts" 'node -e '"'"'const t = require("fs").readFileSync(process.argv[1], "utf8"); const at = (s) => t.indexOf(s); const c = at("--entrypoint node gateway scripts/stack-users-agents.mjs check on"), a = at("-T gateway node scripts/stack-users-agents.mjs apply on"), u = at(" up -d"); process.exit(c >= 0 && a > c && u > a ? 0 : 1)'"'"' "${CALLS}"'
-check I7 "it says what turning on changes (core's turnOn sentences, in order) after the check and before the apply step runs" 'shown on "${TURN_ON}"'
+check I7 "it says what turning on changes (core's turnOnBeforeFirstStart sentences, in order) after the check and before the apply step runs, and no restart" 'shown on "${TURN_ON_FIRST}" && [[ "${out}" != *"${RESTART}"* ]]'
 check I7 "the volume's config: on, with the Console's key" 'json "${RT}/data/config.json" "c.multiUser.enabled === true && JSON.stringify(c.gateway.consoleIdentity.publicKeys) === JSON.stringify([process.env.KEY])"'
 check I7 "the migration ran, and the installer's audit line" '[[ "$(marker_state "${RT}/data")" == "ok 1 defaultStore,approvalsOwner" ]] && audit "${RT}/data" "a.length === 1 && a[0].action === \"users_agents_turned_on\" && a[0].source === \"installer\""'
 rm -f "${CONSOLE_SIGNS}"
@@ -318,7 +360,7 @@ echo "== I10 install-stack.sh --users-agents off, a fresh install =="
 install "${TMP_DIR}/i10" ua10 --users-agents off
 RT="${VOLROOT}/ua10_gateway-runtime"
 check I10 "the install finishes" '[[ "${rc}" == 0 && "${out}" == *"Users'"'"' agents: off (--users-agents"* ]]'
-check I10 "it says what turning off changes (core's turnOff sentences, in order) after the check and before the apply step runs" 'shown off "${TURN_OFF}"'
+check I10 "it says nothing of a change: off is the default on a new install, so the plan does nothing" 'shown_none && grep -q "stack-users-agents.mjs apply off" "${CALLS}"'
 check I10 "the volume's config says off" 'json "${RT}/data/config.json" "c.multiUser.enabled === false"'
 rm -f "${CONSOLE_SIGNS}"
 
@@ -333,6 +375,45 @@ check I11 "refused by the check in the image just built, with the existing-insta
 check I11 "the change didn't run, nothing started, the volume unchanged, the stack's files put back" '! grep -q "stack-users-agents.mjs apply" "${CALLS}" && ! started && [[ "$(tree_sum "${VOLROOT}/ua11_gateway-runtime")" == "${before}" && "${out}" == *"Nothing was stopped or started"* ]]'
 check I11 "a refusal says nothing of a change" 'shown_none'
 rm -f "${CONSOLE_SIGNS}"
+
+echo "== I12 install-stack.sh, refused, on an install whose gateway.env already holds a key =="
+# First an install without the option, with a Console that signs: gateway.env gets the Console's key.
+: >"${CONSOLE_SIGNS}"
+install "${TMP_DIR}/i12" ua12
+check I12 "the install without the option finishes, and gateway.env holds the Console's key" '[[ "${rc}" == 0 ]] && grep -qxF "MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS=${KEY}" "${TMP_DIR}/i12/gateway.env"'
+rm -f "${CONSOLE_SIGNS}"
+env_before="$(shasum -a 256 <"${TMP_DIR}/i12/gateway.env" | cut -c1-64)"
+# Then --users-agents on with a Console that can't sign (this run's key is none): refused at the check, as I8.
+install "${TMP_DIR}/i12" ua12 --users-agents on
+check I12 "the run with --users-agents on is refused with core's sentence, nothing started" '[[ "${rc}" == 1 && "${out}" == *"--users-agents on: ${KEY_MISSING}"* ]] && ! started'
+check I12 "the refused run leaves gateway.env as it was, byte for byte (still the earlier key)" '[[ "$(shasum -a 256 <"${TMP_DIR}/i12/gateway.env" | cut -c1-64)" == "${env_before}" ]] && grep -qxF "MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS=${KEY}" "${TMP_DIR}/i12/gateway.env"'
+
+echo "== I13 install-stack.sh --users-agents on again, where Users' agents are on (a rerun) =="
+: >"${CONSOLE_SIGNS}"
+RT="${VOLROOT}/ua7_gateway-runtime"
+before="$(tree_sum "${RT}")"
+install "${TMP_DIR}/i7" ua7 --users-agents on
+check I13 "a rerun with the same value goes ahead: the install finishes and says Users' agents are already on" '[[ "${rc}" == 0 && "${out}" == *"Users'"'"' agents are already on here (--users-agents), so nothing was changed."* ]] && started'
+check I13 "the check runs and the change doesn't (unchanged), and it says nothing of a change" 'grep -q "stack-users-agents.mjs check on" "${CALLS}" && ! grep -q "stack-users-agents.mjs apply" "${CALLS}" && shown_none'
+check I13 "the volume is unchanged: no audit line written, the config as it was" '[[ "$(tree_sum "${RT}")" == "${before}" ]] && audit "${RT}/data" "a.length === 1"'
+install "${TMP_DIR}/i7" ua7 --users-agents off
+check I13 "the other value there is still refused with the existing-install sentence, before anything is built" '[[ "${rc}" == 1 && "${out}" == *"--users-agents off: ${EXISTING}"* ]] && ! grep -qE "compose .* (build|run|up)( |$)" "${CALLS}" && [[ "$(tree_sum "${RT}")" == "${before}" ]]'
+rm -f "${CONSOLE_SIGNS}"
+
+echo "== I14 install-stack.sh --users-agents on, an apply that fails after the entrypoint wrote the config =="
+: >"${CONSOLE_SIGNS}"; : >"${APPLY_FAILS}"
+install "${TMP_DIR}/i14" ua14 --users-agents on
+check I14 "the run stops, naming what the volume now holds (Users' agents read as on) and how the next run starts with it" '[[ "${rc}" == 1 && "${out}" == *"--users-agents on: the MindStone-Agent image just built couldn'"'"'t set Users'"'"' agents"* && "${out}" == *"The gateway'"'"'s data volume may now hold a config, with Users'"'"' agents read as on; a run of the installer without --users-agents starts with it."* ]]'
+check I14 "nothing started" '! started'
+rm -f "${CONSOLE_SIGNS}" "${APPLY_FAILS}"
+
+echo "== I15 install-stack.sh --users-agents on, the verifier check can't run (so no Console key) =="
+: >"${CONSOLE_SIGNS}"; : >"${UNCHECKED}"
+install "${TMP_DIR}/i15" ua15 --users-agents on
+RT="${VOLROOT}/ua15_gateway-runtime"
+check I15 "refused with its own sentence, not core's no-key one" '[[ "${rc}" == 1 && "${out}" == *"--users-agents on: the MindStone-Agent image just built couldn'"'"'t be checked for signed identity, so no Console key was set up. Run this again."* && "${out}" != *"${KEY_MISSING}"* ]]'
+check I15 "before the step: the check didn't run, nothing started, nothing written to the volume, nothing said of a change" '! grep -q "stack-users-agents.mjs" "${CALLS}" && ! started && [[ ! -e "${RT}/data/config.json" ]] && shown_none'
+rm -f "${CONSOLE_SIGNS}" "${UNCHECKED}"
 
 completed=1
 if [[ "${FAILED}" -gt 0 ]]; then echo "Installer users agents smoke test failed: ${FAILED} check(s)."; exit 1; fi

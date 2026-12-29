@@ -112,7 +112,7 @@ function Install-MindStoneStack {
     $NullDevice = '/dev/null'
     if ($OnWindows) { $NullDevice = 'NUL' }
     # What the helpers share: the install folder, its .env, the project, docker's and git's paths.
-    $S = @{ InstallDir = ''; EnvFile = ''; Project = ''; Docker = ''; Git = ''; Sid = ''; UsersAgents = ''; UsersAgentsSays = @(); RollbackArmed = $false; RollbackImages = @(); RollbackEnvText = $null; RollbackFilesDir = '' }
+    $S = @{ InstallDir = ''; EnvFile = ''; Project = ''; Docker = ''; Git = ''; Sid = ''; UsersAgents = ''; UsersAgentsSays = @(); UsersAgentsUnchanged = $false; RollbackArmed = $false; RollbackImages = @(); RollbackEnvText = $null; RollbackFilesDir = '' }
 
     # -------------------------------------------------------------------------
     # Output
@@ -185,7 +185,8 @@ Options:
                       checks, migration and audit as the Console's switch. On needs a
                       Console that signs (its key is set up in this run). An install
                       that has started before is switched in the Console instead
-                      (Settings, Users' agents), and this option is refused there
+                      (Settings, Users' agents): there this option is refused, unless
+                      it gives the value Users' agents already have (it changes nothing)
   -Uninstall          Stop and remove the stack's containers. Data is kept
   -Help               Show this help
 
@@ -1181,39 +1182,48 @@ try {
         if ($answer -ceq 'present' -or $answer -ceq 'absent') { return $answer }
         return 'unknown'
     }
-    # What -UsersAgents changes, before it is applied (#555): the sentences the check step gave (core's
-    # USERS_AGENTS_TEXT.turnOn or turnOff). Only a check that passed gives any, so a refusal shows none.
+    # What -UsersAgents changes, before it is applied (#555): the sentences the check step gave (core's, by what the
+    # plan does: turnOnBeforeFirstStart for turning on, turnOff for turning off, none when it changes nothing). Only a
+    # check that passed gives any, so a refusal shows none.
     function Write-UsersAgentsSays([string]$Value) {
         $says = @($S.UsersAgentsSays | Where-Object { $_ })
         if ($says.Count -eq 0) { return }
         Write-InstallLog "What -UsersAgents $Value changes:"
         foreach ($say in $says) { Write-InstallLog "  $say" }
     }
-    # Invoke-UsersAgentsStep check|apply on|off: scripts/stack-users-agents.mjs in the gateway image just built, against
-    # the install's volume. check runs with the image's node only (no entrypoint) and writes nothing; apply runs through
-    # the entrypoint, which writes config.json and the Console's key first, then core's applyUsersAgentsChange. A
-    # refusal stops the run with core's sentence (the rollback is still armed). An image without the step (older than
-    # -UsersAgents) stops it too.
-    function Invoke-UsersAgentsStep([string]$Mode, [string]$Value) {
+    # Invoke-UsersAgentsStep check|apply on|off KEY: scripts/stack-users-agents.mjs in the gateway image just built,
+    # against the install's volume, with KEY as the Console's key (the one this run has just set up; empty is no key).
+    # Both runs are given it on their command line, ahead of gateway.env, which is written only after the step, so a
+    # refusal or a stop here leaves gateway.env as it was. check runs with the image's node only (no entrypoint) and
+    # writes nothing; apply runs through the entrypoint, which writes config.json and the Console's key first, then
+    # core's applyUsersAgentsChange. A refusal stops the run with core's sentence (the rollback is still armed). An
+    # image without the step (older than -UsersAgents) stops it too. A check that answers unchanged (a rerun with the
+    # value the install already has) sets $S.UsersAgentsUnchanged, and then nothing is applied.
+    function Invoke-UsersAgentsStep([string]$Mode, [string]$Value, [string]$PublicKey) {
         if ($Mode -ceq 'check') {
-            $step = Invoke-Compose -Capture -ArgumentList @('run', '--rm', '--no-deps', '-T', '--entrypoint', 'node', 'gateway', 'scripts/stack-users-agents.mjs', 'check', $Value)
+            $step = Invoke-Compose -Capture -ArgumentList @('run', '--rm', '--no-deps', '-e', "MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS=$PublicKey", '-T', '--entrypoint', 'node', 'gateway', 'scripts/stack-users-agents.mjs', 'check', $Value)
         } else {
-            $step = Invoke-Compose -Capture -ArgumentList @('run', '--rm', '--no-deps', '-T', 'gateway', 'node', 'scripts/stack-users-agents.mjs', 'apply', $Value)
+            $step = Invoke-Compose -Capture -ArgumentList @('run', '--rm', '--no-deps', '-e', "MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS=$PublicKey", '-T', 'gateway', 'node', 'scripts/stack-users-agents.mjs', 'apply', $Value)
         }
         $lines = @(("$($step.Output)`n$($step.Errors)") -split "`n" | ForEach-Object { $_.TrimEnd("`r") })
         $line = @($lines | Where-Object { $_ -cmatch '\AUSERS_AGENTS_(OK|REFUSED) ' }) | Select-Object -Last 1
+        if ($line -and $line.StartsWith('USERS_AGENTS_OK ', [StringComparison]::Ordinal) -and $step.ExitCode -eq 0) {
+            # The check's "what changes" sentences (core's), shown by Write-UsersAgentsSays before the change is applied.
+            if ($Mode -ceq 'check') { $S.UsersAgentsSays = @($lines | Where-Object { $_.StartsWith('USERS_AGENTS_SAYS ', [StringComparison]::Ordinal) } | ForEach-Object { $_.Substring('USERS_AGENTS_SAYS '.Length) }) }
+            if ($Mode -ceq 'check' -and $line.Contains('"unchanged":true')) { $S.UsersAgentsUnchanged = $true }
+            return
+        }
+        # An apply that didn't finish: the entrypoint writes config.json before the change runs, so the volume may hold
+        # a config now. Say what it holds, as read from it.
+        $volumeNote = ''
+        if ($Mode -ceq 'apply') { $volumeNote = " The gateway's data volume may now hold a config, with Users' agents read as $(Get-UsersAgentsState); a run of the installer without -UsersAgents starts with it." }
         if ($line -and $line.StartsWith('USERS_AGENTS_REFUSED ', [StringComparison]::Ordinal)) {
             $rest = $line.Substring('USERS_AGENTS_REFUSED '.Length)
             $space = $rest.IndexOf(' ')
-            Exit-Install "-UsersAgents ${Value}: $($rest.Substring($space + 1))"
-        }
-        if ($line -and $step.ExitCode -eq 0) {
-            # The check's "what changes" sentences (core's), shown by Write-UsersAgentsSays before the change is applied.
-            if ($Mode -ceq 'check') { $S.UsersAgentsSays = @($lines | Where-Object { $_.StartsWith('USERS_AGENTS_SAYS ', [StringComparison]::Ordinal) } | ForEach-Object { $_.Substring('USERS_AGENTS_SAYS '.Length) }) }
-            return
+            Exit-Install "-UsersAgents ${Value}: $($rest.Substring($space + 1))$volumeNote"
         }
         $tail = (@($lines | Where-Object { $_ }) | Select-Object -Last 3) -join ' '
-        Exit-Install "-UsersAgents ${Value}: the MindStone-Agent image just built couldn't set Users' agents (docker compose run gateway exited $($step.ExitCode); it may be older than this option): $tail"
+        Exit-Install "-UsersAgents ${Value}: the MindStone-Agent image just built couldn't set Users' agents (docker compose run gateway exited $($step.ExitCode); it may be older than this option): $tail$volumeNote"
     }
 
     # A run that stops between the start of the build and the stack's start (#394: a refusal, a failed build, a crash,
@@ -1728,9 +1738,12 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         }
         if ($consoleSigns -eq 'no') { Stop-ConsoleLockout }
         # -UsersAgents (#555): a fresh install only. A volume that already holds a gateway config is refused here, before
-        # anything is written; one this can't read is checked again in the image just built, after the build.
+        # anything is written, unless Users' agents there are read as the value asked for (a rerun of the same command,
+        # which changes nothing; the check in the image just built makes sure of that). One this can't read is checked
+        # again in the image just built, after the build.
         if ($usersAgentsFlag -and (Get-GatewayConfigState) -ceq 'present') {
-            Exit-Install "-UsersAgents ${usersAgentsFlag}: $UsersAgentsExistingText"
+            if (-not $S.UsersAgents) { $S.UsersAgents = Get-UsersAgentsState }
+            if ($S.UsersAgents -cne $usersAgentsFlag) { Exit-Install "-UsersAgents ${usersAgentsFlag}: $UsersAgentsExistingText" }
         }
         function Get-ShownCommit([string]$GitRef) {
             if ($GitRef -cmatch '\A[0-9a-f]{40}\z') { return "commit $GitRef" }
@@ -2100,17 +2113,27 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
                 Write-InstallLog "Signed identity: the MindStone-Agent image just built doesn't verify it, so no Console key is set up."
             }
         }
-        Write-EnvValue $gatewayEnv 'MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS' $identityPublicKey
-        # -UsersAgents (#555), in the gateway image just built with gateway.env as it now is, before the stack starts and
-        # while a refusal still puts everything back: first the check, which writes nothing (a fresh volume only; core's
-        # plan with the key just set up, so no usable key is refused with core's sentence), then what the change does,
-        # in core's sentences, then the change itself.
+        # -UsersAgents (#555), in the gateway image just built, before the stack starts and while a refusal still puts
+        # everything back: first the check, which writes nothing (core's plan with the key just set up, so no usable key
+        # is refused with core's sentence; on an install that has started before, only a rerun that changes nothing goes
+        # ahead), then what the change does, in core's sentences, then the change itself. Both are given the key just
+        # set up, before gateway.env has it: gateway.env isn't one of the files the rollback puts back, so it is written
+        # only after them.
         if ($usersAgentsFlag) {
-            Invoke-UsersAgentsStep 'check' $usersAgentsFlag
-            Write-UsersAgentsSays $usersAgentsFlag
-            Invoke-UsersAgentsStep 'apply' $usersAgentsFlag
-            Write-InstallLog "Users' agents: $usersAgentsFlag (-UsersAgents; the same checks, migration and audit as the Console's switch)."
+            # No key because the verifier check couldn't run: said so, not as a Console that can't sign.
+            if ($usersAgentsFlag -ceq 'on' -and $gatewayBuilt -eq 'unchecked' -and -not $identityPublicKey) {
+                Exit-Install "-UsersAgents on: the MindStone-Agent image just built couldn't be checked for signed identity, so no Console key was set up. Run this again."
+            }
+            Invoke-UsersAgentsStep 'check' $usersAgentsFlag $identityPublicKey
+            if ($S.UsersAgentsUnchanged) {
+                Write-InstallLog "Users' agents are already $usersAgentsFlag here (-UsersAgents), so nothing was changed."
+            } else {
+                Write-UsersAgentsSays $usersAgentsFlag
+                Invoke-UsersAgentsStep 'apply' $usersAgentsFlag $identityPublicKey
+                Write-InstallLog "Users' agents: $usersAgentsFlag (-UsersAgents; the same checks, migration and audit as the Console's switch)."
+            }
         }
+        Write-EnvValue $gatewayEnv 'MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS' $identityPublicKey
         # gateway.env has the key that goes with the images just built: from here a stop puts back nothing.
         $S.RollbackArmed = $false
         # Nothing is stopped or started before the checks above.

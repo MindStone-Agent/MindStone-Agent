@@ -5,12 +5,16 @@
 // source "installer": the same checks, migration and audit as the Console's switch and `mindstone config`.
 //
 //   node scripts/stack-users-agents.mjs check on|off   with the image's node only (no entrypoint): writes nothing.
-//     Refused when the volume already holds a gateway config (an install that has started before: it is switched in
-//     the Console or with `mindstone config`, not by the installer), and otherwise planned by core's
-//     planUsersAgentsChange on the config the entrypoint writes for a new volume, with the Console's key as gateway.env
-//     gives it (MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS). No usable key to turn on: core's sentence. When the plan
-//     passes, it first prints what the change does, core's USERS_AGENTS_TEXT.turnOn or turnOff, one
+//     On a fresh volume: planned by core's planUsersAgentsChange on the config the entrypoint writes for a new volume,
+//     with the Console's key as the installer gives it (MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS). No usable key to turn
+//     on: core's sentence. When the plan passes, it first prints what the plan does, by its actions, as
+//     `mindstone config` does: turned_on is core's USERS_AGENTS_TEXT.turnOnBeforeFirstStart (nothing runs yet, so
+//     nothing restarts), turned_off is turnOff, and no action (off, the default on a new volume) prints nothing. One
 //     "USERS_AGENTS_SAYS <sentence>" line each, for the installer to show before it applies; a refusal prints none.
+//     On a volume that already holds a gateway config (an install that has started before, switched in the Console
+//     or with `mindstone config`): core plans the change on that config, and only a plan that passes with no action
+//     (a rerun with the value it already has) goes ahead, answered with "unchanged":true and nothing to say. A real
+//     change, a refusal, or a config that can't be read as JSON is refused with the existing-install sentence.
 //   node scripts/stack-users-agents.mjs apply on|off   through the entrypoint (which writes config.json and the
 //     Console's key first): core's applyUsersAgentsChange, its audit lines in the gateway's admin audit log.
 //   node scripts/stack-users-agents.mjs text existing  the existing-install sentence (the installers print it too).
@@ -47,8 +51,8 @@ if (mode === "text" && value === "existing") {
   const change = { enabled: value === "on" };
   const facts = { source: "installer", env: process.env };
   if (mode === "check") {
-    // Fresh only: a config already there (a link included, even one that dangles, as init-runtime counts it), or one
-    // whose presence can't be read, is an install the installer doesn't switch.
+    // A config already there (a link included, even one that dangles, as init-runtime counts it), or one whose
+    // presence can't be read, is an install the installer doesn't switch: only a rerun that changes nothing goes ahead.
     let present = true;
     try {
       lstatSync(configPath);
@@ -56,10 +60,20 @@ if (mode === "text" && value === "existing") {
       present = !(error && error.code === "ENOENT");
     }
     if (present) {
-      refuse("existing_install", EXISTING_INSTALL_TEXT);
+      // An install that has started before (#555): a rerun of the same command is fine when it changes nothing. Core
+      // plans the change on the config as it is (read as the switch reads it); a plan that passes with no action is
+      // answered as unchanged, with nothing to say, and the installer applies nothing. Anything else is refused.
+      const loaded = core.loadMindStoneConfig(configPath);
+      const current = loaded.exists && !loaded.error ? core.planUsersAgentsChange(loaded.config, change, facts, paths.dataDir) : undefined;
+      if (current && current.ok && current.actions.length === 0) {
+        answer(`USERS_AGENTS_OK ${JSON.stringify({ mode, enabled: current.after.enabled, actions: [], unchanged: true })}`, 0);
+      } else {
+        refuse("existing_install", EXISTING_INSTALL_TEXT);
+      }
     } else {
-      // The config the entrypoint writes on a new volume, as far as the plan reads it: the Console's key from
-      // gateway.env (set: those keys; empty or absent: none).
+      // The config the entrypoint writes on a new volume, as far as the plan reads it: the Console's key as the
+      // installer passes it, the one it has just set up and writes to gateway.env after this step (set: those keys;
+      // empty or absent: none).
       const keys = process.env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS;
       const entries = keys ? keys.split(",").map((entry) => entry.trim()) : [];
       const config = entries.length > 0 ? { gateway: { consoleIdentity: { publicKeys: entries } } } : {};
@@ -67,9 +81,12 @@ if (mode === "text" && value === "existing") {
       if (!plan.ok) {
         refuse(plan.code, plan.text);
       } else {
-        // What changes, in core's own sentences (#555), for the installer to show before it applies: only when the
-        // plan passed, so a refusal says nothing of a change that won't happen.
-        for (const line of value === "on" ? core.USERS_AGENTS_TEXT.turnOn : core.USERS_AGENTS_TEXT.turnOff) console.log(`USERS_AGENTS_SAYS ${line}`);
+        // What the plan does, in core's own sentences (#555), for the installer to show before it applies: only when
+        // the plan passed, so a refusal says nothing of a change that won't happen, and by the plan's actions, as
+        // `mindstone config` says them, so a change that does nothing says nothing. Before the first start nothing
+        // runs, so turning on says turnOn without its restart sentence.
+        const says = plan.actions.includes("turned_on") ? core.USERS_AGENTS_TEXT.turnOnBeforeFirstStart : plan.actions.includes("turned_off") ? core.USERS_AGENTS_TEXT.turnOff : [];
+        for (const line of says) console.log(`USERS_AGENTS_SAYS ${line}`);
         answer(`USERS_AGENTS_OK ${JSON.stringify({ mode, enabled: plan.after.enabled, actions: plan.actions, migrate: plan.migrate })}`, 0);
       }
     }
