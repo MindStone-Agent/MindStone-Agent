@@ -5,9 +5,12 @@
 #   Needs what the smoke needs: Docker with Compose, CONSOLE_SOURCE (a MindStone Console checkout that signs) and
 #   MINDSTONE_SMOKE_PORT_BASE. Refuses (non-zero) unless the unmutated smoke passes as SMOKE_ONLY=D3 first.
 #   The mutated copies are written next to the smoke (scripts/.mutant-ua-docker-*.sh, so the smoke finds this
-#   checkout as it does), and removed on exit. MUTANT_FILTER: an extended regex on the mutant's name; one that matches
-#   no mutant exits 1.
+#   checkout as it does), and removed on exit. Each mutant's run gets its own SMOKE_RUN_ID, and what it leaves (its
+#   cleanup is the broken one) is removed here by that run's exact names. MUTANT_FILTER: an extended regex on the
+#   mutant's name; one that matches no mutant exits 1.
 set -euo pipefail
+# A kept run's mutants would all survive (SMOKE_KEEP=1 skips the checks that kill them).
+unset SMOKE_KEEP
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 # shellcheck source=lib/mutation-anchors.sh
@@ -15,7 +18,7 @@ source "${ROOT}/scripts/lib/mutation-anchors.sh"
 T="$(cd -P "$(mktemp -d)" && pwd -P)"
 SMOKE_REL=scripts/smoke-installer-users-agents-docker.sh
 SMOKE="${ROOT}/${SMOKE_REL}"
-trap 'status=$?; rm -rf "${T}"; rm -f "${ROOT}"/scripts/.mutant-ua-docker-*.sh; [[ -z "${CURRENT:-}" ]] || sweep "${CURRENT}"; if [[ "${status}" -eq 0 && "${SUITE_REACHED_END:-}" != "1" ]]; then echo "Installer users agents Docker mutation check stopped before its end." >&2; status=1; fi; exit "${status}"' EXIT
+trap 'status=$?; [[ -z "${MPID:-}" ]] || { kill "${MPID}" 2>/dev/null; wait "${MPID}" 2>/dev/null; }; rm -rf "${T}"; rm -f "${ROOT}"/scripts/.mutant-ua-docker-*.sh; [[ -z "${CURRENT:-}" ]] || sweep "${CURRENT}"; if [[ "${status}" -eq 0 && "${SUITE_REACHED_END:-}" != "1" ]]; then echo "Installer users agents Docker mutation check stopped before its end." >&2; status=1; fi; exit "${status}"' EXIT
 FILTER="${MUTANT_FILTER:-}"
 
 cat >"${T}/mutate.py" <<'PY'
@@ -31,15 +34,15 @@ open(dst, "w").write(s)
 PY
 
 # sweep PROJECT: what a mutant's run of D3 may have left, by exact names only: the containers, networks and volumes
-# labeled with PROJECT, its probe's volume, the decoy network, and its images.
+# labeled with PROJECT, its gateway volume by name, the decoy network, and its images by their own tags.
 sweep() {
-  local project="$1" id label="com.docker.compose.project"
+  local project="$1" id ref label="com.docker.compose.project"
   for id in $(docker ps -aq --filter "label=${label}=${project}"); do docker rm -fv "${id}" >/dev/null 2>&1 || true; done
   for id in $(docker network ls -q --filter "label=${label}=${project}"); do docker network rm "${id}" >/dev/null 2>&1 || true; done
   for id in $(docker volume ls -q --filter "label=${label}=${project}"); do docker volume rm "${id}" >/dev/null 2>&1 || true; done
   docker volume rm "${project}_gateway-runtime" >/dev/null 2>&1 || true
-  docker network rm "${project}0_decoy" >/dev/null 2>&1 || true
-  for id in $(docker image ls -q --filter "reference=${project}-*" | sort -u); do docker image rm -f "${id}" >/dev/null 2>&1 || true; done
+  docker network rm "${project}-decoy_net" >/dev/null 2>&1 || true
+  for ref in $(docker image ls --format '{{.Repository}}:{{.Tag}}' --filter "reference=${project}-*" | grep -v ':<none>$' | sort -u); do docker image rm "${ref}" >/dev/null 2>&1 || true; done
 }
 
 PASS=count
@@ -59,15 +62,18 @@ mutant() { # mutant NAME CHECK OLD NEW [OLD NEW ...]: CHECK is the text of the D
   python3 -I "${T}/mutate.py" "${SMOKE}" "${file}" "$@" || { echo "INVALID: ${name}: the mutant could not be made" >&2; exit 1; }
   cmp -s "${SMOKE}" "${file}" && { echo "INVALID: ${name} changes nothing" >&2; exit 1; }
   bash -n "${file}" || { echo "INVALID: ${name} does not parse (bash -n)" >&2; exit 1; }
-  # Run in the background for its PID (perl execs bash, so it is the smoke's $$): D3's project is ua-docker-nokey-PID.
-  SMOKE_ONLY=D3 perl -e 'alarm 1800; exec @ARGV' bash "${file}" </dev/null >"${T}/out" 2>&1 &
-  local pid=$!
-  CURRENT="ua-docker-nokey-${pid}"
-  wait "${pid}" || mrc=$?
+  # This run's own id, so D3's project is ua-docker-nokey-ID. In the background, so the exit trap can stop it.
+  local rid
+  rid="m$$-${total}-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+  CURRENT="ua-docker-nokey-${rid}"
+  SMOKE_RUN_ID="${rid}" SMOKE_ONLY=D3 perl -e 'alarm 1800; exec @ARGV' bash "${file}" </dev/null >"${T}/out" 2>&1 &
+  MPID=$!
+  wait "${MPID}" || mrc=$?
+  MPID=""
   out="$(cat "${T}/out")"
   rm -f "${file}"
   # The mutant's cleanup is the broken one, so what it leaves is removed here, by exact names.
-  sweep "ua-docker-nokey-${pid}"
+  sweep "${CURRENT}"
   CURRENT=""
   [[ "${mrc}" != 0 ]] || { echo "SURVIVED: ${name}" >&2; exit 1; }
   local fails
@@ -88,8 +94,9 @@ NETWORKS_BY_LABEL='project_networks() { docker network ls -q --filter "label=${L
 all_mutants() {
   # The bug itself: only compose down, which a refused install (no compose.yml) never reaches.
   mutant label-cleanup-dropped "${NONE_LEFT}" "${BY_LABEL}" ''
-  # Networks chosen by name (Docker's name filter matches a substring), so another project's are removed too.
-  mutant networks-by-name-not-label "${DECOY_STAYS}" "${NETWORKS_BY_LABEL}" 'project_networks() { docker network ls -q --filter "name=$1" | sort -u; }'
+  # Networks chosen by name, not by the label, so the decoy (another project's, named with this one's name first) goes
+  # too. The name pattern is held to this run's own names and the decoy's, so the mutant can't touch another run's.
+  mutant networks-by-name-not-label "${DECOY_STAYS}" "${NETWORKS_BY_LABEL}" 'project_networks() { docker network ls -q --filter "name=^$1(_|-decoy_net\$)" | sort -u; }'
 }
 
 if anchors_only; then PASS=anchors; all_mutants; SUITE_REACHED_END=1; anchors_finish installer-users-agents-docker "exactly once"; fi
