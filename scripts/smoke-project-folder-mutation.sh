@@ -531,6 +531,8 @@ installer_mutant I47 "(P9) a folder another account owns" '    env_set "${ENV_FI
 installer_mutant I48 "(P1) .env holds the resolved folder" '  dir="$(cd -P "${given}" 2>/dev/null && pwd -P)" || project_refuse' '  dir="$(cd "${given}" 2>/dev/null && pwd -L)" || project_refuse' '    dir="$(realpath "${dir}" 2>/dev/null)" || project_refuse "its real name' '    true || project_refuse "its real name'
 installer_mutant I49 "(P13) MINDSTONE_PROJECT_DIR in the shell" '  [[ -z "${arg_project}" || "${no_project}" == 0 ]] || fail' '  [[ -n "${arg_project}" || "${no_project}" == 1 ]] || arg_project="${MINDSTONE_PROJECT_DIR:-}"
   [[ -z "${arg_project}" || "${no_project}" == 0 ]] || fail'
+# A stop after the fetch and before the build (#612's put-back) brings the project files back too.
+installer_mutant I150 "(P16) no folder: .env" 'ROLLBACK_FILES=(compose.yml librechat.yaml console.env.example compose.project.yml compose.project-caseless.yml)' 'ROLLBACK_FILES=(compose.yml librechat.yaml console.env.example)'
 
 # The loop of links (40 hops fail closed) and an option's NAME=value read by its value (I148, I149, below).
 # The warning that git before 2.44 ignores GIT_NO_LAZY_FETCH (a warning, not a refusal).
@@ -745,10 +747,10 @@ if anchors_only; then anchors_finish project-folder "exactly once"; fi
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 277 everywhere; on a case-insensitive disk the 9 that only it can
+# Every mutant written above that this machine runs: 278 everywhere; on a case-insensitive disk the 9 that only it can
 # tell apart (I56-I58, I62-I64, I115, I128, S72), on a case-sensitive one S31, S87 and S89; and E2 where this user has
 # a second group.
-all=277
+all=278
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 9)); else all=$((all + 3)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 # The mutants not applicable on this git (above) are out of every count: the machine's total and a given expectation.

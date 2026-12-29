@@ -20,6 +20,8 @@
 #   (P15) docker compose build runs no git: buildx's git info and labels off (a stand-in docker that runs git as buildx
 #         does unless both are 0; the real buildx is a Docker host's check)
 #   (P13) no shell variable sets the folder
+#   (P16) a run stopped after the stack's files are fetched and before the build (here: the images can't be read) puts
+#         back .env and the project files byte for byte, the project keys and compose.project.yml included
 # SMOKE_REAL_HFS and SMOKE_REAL_EXFAT name git repos on real HFS+ and exFAT volumes, refused by real detection.
 # The folders it makes are under SMOKE_PROJECT_PARENT (default: your home folder), in a new folder whose name starts
 # mindstone-project-smoke., removed at the end: the installer refuses /var, /tmp and hidden folders in a home, so a
@@ -149,6 +151,8 @@ fi
 arg() { printf '%s' "$*" | sed -n "s/.*$1: '\([^']*\)'.*/\1/p"; }
 case "$*" in
   info*) exit 0 ;;
+  # STUB_IMAGE_INSPECT_FAILS=1: the daemon doesn't answer an image read (an error other than "No such image").
+  "image inspect "*) [[ -z "${STUB_IMAGE_INSPECT_FAILS:-}" ]] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; } ;;
   "compose version --short") echo 2.33.1 ;;
   "volume inspect "*) exit 1 ;;
   ps\ *) : ;;
@@ -321,6 +325,18 @@ check "(P5) and says the folder again" '[[ "${out}" == *"Project folder: ${GAME}
 : >"${CALLS}"; rc=0
 out="$(PATH="${STUB}:${ACCT}:${PATH}" MINDSTONE_UPDATER_RUNNING=1 bash "${INSTALLER}" --dir "${A}" --ref "${SHA}" --console-ref main </dev/null 2>&1)" || rc=$?
 check "(P5b) run as the host updater runs it (--dir, --ref, --console-ref), the installer keeps the folder and its files" '[[ "${rc}" == 0 && "$(files_hash "${A}")" == "${kept}" ]] && grep "^docker compose --project-directory " "${CALLS}" | grep -q "compose.project.yml"'
+
+echo "== (P16) a stop after the fetch and before the build puts the project's .env keys and files back =="
+# The run changes the project keys in .env (another folder, then none) and the project files, then stops at the image
+# read, after the fetch: .env and the project files must be byte for byte as before the run.
+GAME16="${P}/game16"; mkrepo "${GAME16}"
+PB_LINE="Nothing was built, stopped or started: .env, compose.yml, librechat.yaml and console.env.example are as they were before this run."
+for leg in "another folder:--project ${GAME16}" "no folder:--no-project"; do
+  label="${leg%%:*}"; read -r -a leg_args <<<"${leg#*:}"
+  STUB_IMAGE_INSPECT_FAILS=1 run "${A}" "${leg_args[@]}"
+  check "(P16) ${label}: refused at the image read, after the fetch, and the files put back" '[[ "${rc}" != 0 && "${out}" == *"The stack'"'"'s images couldn'"'"'t be read"* && "${out}" == *"${PB_LINE}"* ]]'
+  check "(P16) ${label}: .env (the project keys included) and the project files byte for byte as before" '[[ "$(files_hash "${A}")" == "${kept}" && "$(value "${A}" MINDSTONE_PROJECT_DIR)" == "${GAME}" && -f "${A}/compose.project.yml" ]]'
+done
 
 echo "== (P13) no shell variable sets the folder =="
 B13="${S}/p13"
