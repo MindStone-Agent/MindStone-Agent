@@ -24,7 +24,7 @@ import {
   type MindStoneConnector,
 } from "@mindstone-agent/core";
 import { ConnectorConfigError, ConnectorHttpError } from "./start-retry.js";
-import { TEAMS_FILE_DOWNLOAD_INFO_CONTENT_TYPE, teamsInlineImageUrl } from "./teams-files.js";
+import { TEAMS_FILE_DOWNLOAD_INFO_CONTENT_TYPE, teamsFileTokenScopeOk, teamsInlineImageUrl } from "./teams-files.js";
 import { noteTeamsCardActivity, TEAMS_CARD_VERB, teamsAnswerCardJson, teamsApprovalCardJson } from "./teams-cards.js";
 
 /**
@@ -813,10 +813,13 @@ async function botToken(ctx: ConnectorContext, settings: TeamsSettings): Promise
   return request;
 }
 
-/** The token request's credential fields: the client secret, or (#480) a fresh client assertion, never both. */
-function teamsCredentialForm(ctx: ConnectorContext, settings: TeamsSettings): Record<string, string> {
+/**
+ * The token request's credential fields: the client secret, or (#480) a fresh client assertion, never both. The
+ * assertion's aud is `tokenUrl`, the endpoint the request is sent to (the bot's, or a file's tenant's, #837).
+ */
+function teamsCredentialForm(ctx: ConnectorContext, settings: TeamsSettings, tokenUrl = settings.tokenUrl): Record<string, string> {
   if (settings.credential.kind === "secret") return { client_secret: settings.credential.secret };
-  const assertion = teamsClientAssertion(settings.credential.certificate, settings.appId, settings.tokenUrl);
+  const assertion = teamsClientAssertion(settings.credential.certificate, settings.appId, tokenUrl);
   ctx.registerSecret?.(assertion);
   return { client_assertion_type: CLIENT_ASSERTION_TYPE, client_assertion: assertion };
 }
@@ -842,6 +845,75 @@ async function requestBotToken(ctx: ConnectorContext, settings: TeamsSettings, k
   if (!token) throw new Error("Teams token response had no access_token");
   ctx.registerSecret?.(token);
   if (key !== undefined) botTokens.set(key, { token, expiresAt: Date.now() + (Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 3600) * 1000 });
+  return token;
+}
+
+// ---------------------------------------------------------------------------
+// File tokens (#837)
+// ---------------------------------------------------------------------------
+
+/**
+ * The token endpoint a file token for `tenantId` is asked at, or undefined: the configured tokenUrl for the bot's own
+ * tenant; for another tenant, the same origin with that tenant's path, which must pass the tokenUrl rule for that
+ * tenant (Microsoft's login host, or a loopback stub with the stub flag). A tenant that isn't a GUID gets none.
+ * Exported for the smoke.
+ */
+export function teamsTenantTokenUrl(settings: { tokenUrl: string; tenantId: string }, tenantId: string): string | undefined {
+  const tenant = typeof tenantId === "string" ? tenantId.trim().toLowerCase() : "";
+  if (!GUID.test(tenant)) return undefined;
+  if (tenant === settings.tenantId.toLowerCase()) return settings.tokenUrl;
+  const other = `${new URL(settings.tokenUrl).origin}/${tenant}/oauth2/v2.0/token`;
+  return teamsTokenUrlProblem(other, tenant) ? undefined : other;
+}
+
+const fileTokens = new Map<string, { token: string; expiresAt: number }>();
+/** One file-token request at a time per scope, tenant and credential: concurrent downloads wait for it. */
+const fileTokenRequests = new Map<string, Promise<string>>();
+
+/**
+ * An app-only token for downloading a file sent in a 1:1 chat (#837), or undefined. Only a certificate install asks:
+ * Microsoft refuses file downloads with a token from a client secret from March 1, 2027, so a client-secret install
+ * gets no token and never asks for one (a pre-authorized `tempauth` address is still read without one). `scope` must
+ * be `<download host origin>/.default` and `tenantId` a GUID, the file's tenant (else the conversation's); the request
+ * goes to that tenant's token endpoint with an assertion whose aud is that endpoint. Cached per endpoint, app,
+ * credential and scope, until shortly before it expires; the token and each assertion are registered for redaction.
+ */
+async function teamsFileToken(ctx: ConnectorContext, scope: string, tenantId: string): Promise<string | undefined> {
+  const settings = teamsSettings(ctx);
+  if (settings.credential.kind !== "certificate") return undefined;
+  if (!teamsFileTokenScopeOk(scope)) return undefined;
+  const tokenUrl = teamsTenantTokenUrl(settings, tenantId);
+  if (!tokenUrl) return undefined;
+  const key = `${botTokenKey({ ...settings, tokenUrl })}\n${scope}`;
+  const cached = fileTokens.get(key);
+  if (cached && cached.expiresAt - TOKEN_REFRESH_MARGIN_MS > Date.now()) return cached.token;
+  const inFlight = fileTokenRequests.get(key);
+  if (inFlight) return inFlight;
+  const request = requestFileToken(ctx, settings, tokenUrl, scope, key).finally(() => fileTokenRequests.delete(key));
+  fileTokenRequests.set(key, request);
+  return request;
+}
+
+async function requestFileToken(ctx: ConnectorContext, settings: TeamsSettings, tokenUrl: string, scope: string, key: string): Promise<string> {
+  const payload = await fetchJson(
+    tokenUrl,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "client_credentials",
+        client_id: settings.appId,
+        ...teamsCredentialForm(ctx, settings, tokenUrl),
+        scope,
+      }).toString(),
+    },
+    "file token",
+  );
+  const token = typeof payload.access_token === "string" ? payload.access_token : undefined;
+  const expiresIn = Number(payload.expires_in);
+  if (!token) throw new Error("Teams file token response had no access_token");
+  ctx.registerSecret?.(token);
+  fileTokens.set(key, { token, expiresAt: Date.now() + (Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 3600) * 1000 });
   return token;
 }
 
@@ -1232,6 +1304,12 @@ export const TEAMS_CONNECTOR: MindStoneConnector = {
   // #785: inline images are read with the Bot Framework token, sent only to the activity's serviceUrl (teams-files.ts).
   async inboundImageToken(ctx): Promise<string> {
     return botToken(ctx, teamsSettings(ctx));
+  },
+
+  // #837: a file in a 1:1 chat is downloaded with a file token from the certificate, sent only to the file's own host
+  // (teams-files.ts). A client-secret install has none.
+  async inboundFileToken(ctx, scope, tenantId): Promise<string | undefined> {
+    return teamsFileToken(ctx, scope, tenantId);
   },
 
   async probe(ctx) {

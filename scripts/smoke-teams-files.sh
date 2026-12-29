@@ -17,6 +17,8 @@ set -euo pipefail
 #   M   two good files and a bad one: refused, naming the bad one, no model call, nothing stored
 #   N   names in the refusal: markdown, HTML, a link, a line break and 300 characters, neutralized
 #   F9  a file in a group chat: never fetched
+#   FS  (#837) a client-secret install never asks for a file token: no download carries Authorization, every token
+#       request is for the Bot Framework scope, and an address with no tempauth is refused with no token request
 #   FL  the downloadUrl's and a redirect's query (a marker) appear nowhere: logs, audit, stored files, replies
 #   F8  (approval) each refusal is the exact constant alone, audited by id; other text under those ids refused
 #   C   (classification) a file's text is classified as the message is
