@@ -32,4 +32,6 @@ WORKDIR /workspace
 EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=6 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:8080/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+# Exec form, no ENTRYPOINT of its own: the server must be PID 1 (no init) or docker-init's child (the stack's
+# `init: true`), or its reaper stays off (#848, sandbox/reap.mjs rule 0). A shell in between turns it off.
 CMD ["node", "/opt/mindstone-sandbox/server.mjs"]
