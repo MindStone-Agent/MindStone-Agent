@@ -1,6 +1,16 @@
 // Which processes the exec server kills when a command ends (#659). No I/O of its own and nothing runs on import:
-// selectStrays works on parsed /proc entries, and reapLeftovers is handed its reads, kills, pauses and log, so
-// scripts/smoke-sandbox-reaper.sh tests both on made-up process tables on any OS.
+// reapingMode, selectStrays and reapLeftovers work on parsed /proc entries and are handed their reads, kills, pauses
+// and log, so scripts/smoke-sandbox-reaper.sh tests them on made-up process tables on any OS.
+//
+// Rule 0 (#848): the reaper acts only inside its own container. The server decides once, when it starts, from its own
+// /proc entry (/proc/self/stat) and PID 1's name (/proc/1/comm), and logs one line, "reaping on (...)" or
+// "reaping off: ...". It reaps only when
+//   (a) it is PID 1 of the process namespace /proc shows (a container run without an init), or
+//   (b) its parent is PID 1 and PID 1 is docker-init (the stack's `init: true`) or tini.
+// Anywhere else (run directly on a host, where PID 1 is systemd, or under another init) it reaps nothing. The pid is
+// read from /proc/self/stat, never process.pid: in a PID namespace made without mounting its own /proc (`unshare
+// --pid --fork`), process.pid is 1 while /proc still lists the host's processes, and the decision must come from the
+// same view as the table the reaper would act on. There, /proc/self shows the host pid, so the server isn't PID 1.
 //
 // Deny by default: when a command ends, every process is killed except those on a keep list. What a command leaves
 // behind is whatever it started that outlived it, however it got there; listing that would mean listing every way out,
@@ -42,6 +52,24 @@ export function parseStat(text) {
   const start = Number(fields[19]);
   if (![pid, ppid, pgrp, session, start].every(Number.isInteger) || !state) return null;
   return { pid, ppid, pgrp, session, state, start };
+}
+
+/** The inits whose child may reap (rule 0, b). Another init (podman's catatonit, dumb-init) turns reaping off. */
+export const INITS = new Set(["docker-init", "tini"]);
+
+/**
+ * Rule 0: whether the reaper may act, and why, from what the server read once at start. hasProc: the /proc root exists.
+ * self: the server's own /proc entry (parseStat of /proc/self/stat), or undefined when it can't be read. initComm:
+ * /proc/1/comm as read (a trailing newline is ignored), or undefined. Returns { on, reason }; the server logs
+ * "reaping on (<reason>)" or "reaping off: <reason>".
+ */
+export function reapingMode({ hasProc, self, initComm }) {
+  if (!hasProc) return { on: false, reason: "no /proc" };
+  if (!self) return { on: false, reason: "the server's own /proc entry can't be read" };
+  const init = typeof initComm === "string" ? initComm.trim() : "";
+  if (self.pid === 1) return { on: true, reason: "PID 1 of this process namespace" };
+  if (self.ppid === 1 && INITS.has(init)) return { on: true, reason: `a child of ${init}, which is PID 1` };
+  return { on: false, reason: `not the sandbox container's process (pid ${self.pid}, parent ${self.ppid}, PID 1 is ${init || "unreadable"})` };
 }
 
 /**

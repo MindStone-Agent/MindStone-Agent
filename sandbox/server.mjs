@@ -20,7 +20,7 @@ import { createServer } from "node:http";
 import { StringDecoder } from "node:string_decoder";
 import { constants as osConstants } from "node:os";
 import { dirname, isAbsolute, join, normalize } from "node:path";
-import { parseStat, reapLeftovers } from "./reap.mjs";
+import { parseStat, reapingMode, reapLeftovers } from "./reap.mjs";
 
 const PORT = Number(process.env.SANDBOX_PORT ?? 8080);
 const TOKEN_FILE = process.env.SANDBOX_TOKEN_FILE ?? "/run/mindstone-sandbox/token";
@@ -187,27 +187,47 @@ const running = new Set();
 /** Every process in /proc, parsed (sandbox/reap.mjs). A process that is gone by the time it is read is left out. */
 async function readProc() {
   let names;
-  try { names = await readdir("/proc"); } catch { return null; }
+  try { names = await readdir(PROC_ROOT); } catch { return null; }
   const entries = [];
   for (const name of names) {
     if (!/^\d+$/.test(name)) continue;
     let text;
-    try { text = await readFile(`/proc/${name}/stat`, "utf8"); } catch { continue; }
+    try { text = await readFile(`${PROC_ROOT}/${name}/stat`, "utf8"); } catch { continue; }
     const entry = parseStat(text);
     if (entry) entries.push(entry);
   }
   return entries;
 }
 
-// The server's own /proc entry, read once: its start (clock ticks since boot, field 22) is the reaper's bound, and its
-// process group is where its helpers run (sandbox/reap.mjs, rules 3 and 4). Undefined without /proc (macOS), where
-// the reaper does nothing; if /proc is there but the read fails, that is logged once, and the reaper does nothing.
-const SELF = (() => {
-  try { return parseStat(readFileSync("/proc/self/stat", "utf8")) ?? undefined; } catch { return undefined; }
+// A test-only /proc root (#848): scripts/smoke-sandbox-reaper.sh points the server at a folder of made-up /proc
+// entries to check the reaper's decision and selection with the real server on any host. It is honoured only with
+// MINDSTONE_SANDBOX_FAKE_PROC_TEST=1 as well; the root alone stops the server before it listens. Under it the reaper
+// logs the pids it would stop and signals nothing, since a made-up table's pids can belong to real processes.
+const FAKE_PROC_ROOT = (() => {
+  const root = process.env.SANDBOX_PROC_ROOT;
+  if (root === undefined || root === "") return undefined;
+  if (process.env.MINDSTONE_SANDBOX_FAKE_PROC_TEST !== "1") {
+    console.error("[mindstone-sandbox] SANDBOX_PROC_ROOT is test-only: it needs MINDSTONE_SANDBOX_FAKE_PROC_TEST=1; not starting");
+    process.exit(1);
+  }
+  return root;
 })();
-if (SELF === undefined && existsSync("/proc/self")) {
-  console.log("[mindstone-sandbox] the server's start time can't be read from /proc: processes commands leave behind won't be stopped");
+const PROC_ROOT = FAKE_PROC_ROOT ?? "/proc";
+if (FAKE_PROC_ROOT !== undefined) {
+  console.log(`[mindstone-sandbox] test: the /proc root is ${FAKE_PROC_ROOT}; the reaper logs what it would stop and signals nothing`);
 }
+
+// The server's own /proc entry, read once: its start (clock ticks since boot, field 22) is the reaper's bound, and its
+// process group is where its helpers run (sandbox/reap.mjs, rules 3 and 4). With PID 1's name, it also decides once
+// whether the reaper acts at all (rule 0: only inside its own container), and that is logged once, with what was read.
+const SELF = (() => {
+  try { return parseStat(readFileSync(`${PROC_ROOT}/self/stat`, "utf8")) ?? undefined; } catch { return undefined; }
+})();
+const INIT_COMM = (() => {
+  try { return readFileSync(`${PROC_ROOT}/1/comm`, "utf8"); } catch { return undefined; }
+})();
+const REAPING = reapingMode({ hasProc: existsSync(PROC_ROOT), self: SELF, initComm: INIT_COMM });
+console.log(`[mindstone-sandbox] ${REAPING.on ? `reaping on (${REAPING.reason})` : `reaping off: ${REAPING.reason}`}`);
 const SERVER_START = SELF?.start;
 // The reaper's passes (sandbox/reap.mjs): it selects, kills and looks again, every 20 ms, until a pass selects nothing,
 // at most 5 times. A tree is selected whole in one pass, so another pass is needed only for a process forked between a
@@ -222,20 +242,26 @@ const REAP_PASSES = 5;
  * reaches one that started before the server or one whose parent is 0 (selectStrays and reapLeftovers in
  * sandbox/reap.mjs). So a `docker exec` process and the health check stay, with everything they start, and so does
  * anything older than the server. A process an admin's shell left running after the shell exited is stopped. A process
- * the server can't signal (run as root) that isn't kept is logged and stays. Without /proc (macOS) it does nothing.
- * Nothing waits for it: the command's response is sent while it runs.
+ * the server can't signal (run as root) that isn't kept is logged and stays. It does nothing unless the start-up
+ * decision (rule 0, REAPING) found the server inside its own container: not on a host (PID 1 is systemd or launchd),
+ * not under an init other than docker-init or tini, not without /proc (macOS), and not when its own entry can't be
+ * read. Nothing waits for it: the command's response is sent while it runs.
  */
 async function reapStrays() {
+  if (!REAPING.on) return;
   if (!Number.isFinite(SERVER_START)) return;
   const io = {
     read: readProc,
-    kill: (pid) => { try { process.kill(pid, "SIGKILL"); } catch { /* gone, or not ours */ } },
+    kill: FAKE_PROC_ROOT === undefined
+      ? (pid) => { try { process.kill(pid, "SIGKILL"); } catch { /* gone, or not ours */ } }
+      : (pid) => console.log(`[mindstone-sandbox] test: would stop pid ${pid}`),
     pause: () => new Promise((resolve) => setTimeout(resolve, REAP_POLL_MS)),
     log: (text) => console.log(`[mindstone-sandbox] ${text}`),
   };
   await reapLeftovers(io, {
     serverStart: SERVER_START,
-    serverPid: process.pid,
+    // From /proc/self/stat, as the decision is: the pid in the namespace /proc shows (equal to process.pid when on).
+    serverPid: SELF?.pid,
     serverGroup: SELF?.pgrp,
     // A command's shell leads its own session (spawned detached), so its pid is the session id.
     runningSessions: () => new Set([...running].map((child) => child.pid).filter(Boolean)),

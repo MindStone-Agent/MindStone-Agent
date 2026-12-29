@@ -1,11 +1,31 @@
 #!/usr/bin/env bash
-# Mutation check for the stray reaper (#659). Each keep rule, the walk's guards, the passes and the parser are broken
-# in a copy, and scripts/smoke-sandbox-reaper.sh must fail on the check named for it. A mutant that leaves the test green, or fails it only some other way, fails this
-# check. A mutant whose copy doesn't parse is an error, never a kill. The working tree is never changed.
-#   - sandbox/reap.mjs mutants run part 1 of the smoke (made-up tables): no server, no port, any OS.
-#   - W1, a mutant of the server's wiring (the bound back to the finishing command's start), needs part 2 of the smoke,
-#     on Linux: the real server copy, one port (base+90). Where there is no /proc, or orphans aren't adopted by PID 1
-#     (so L5, its check, is skipped), W1 is reported NOT JUDGED with the reason, by name.
+# Mutation check for the stray reaper (#659, #848). Each keep rule, the walk's guards, the passes, the parser, each
+# condition of where it reaps (rule 0) and the test-only /proc root's guards are broken in a copy, and
+# scripts/smoke-sandbox-reaper.sh must fail on the check named for it. A mutant that leaves the test green, or fails
+# it only some other way, fails this check. A mutant whose copy doesn't parse is an error, never a kill. The working
+# tree is never changed.
+#   - K, R and P (sandbox/reap.mjs: the keep rules, the passes, the parser) run part 1 of the smoke (made-up tables):
+#     no server, no port, any OS.
+#   - G1 to G6 and W1 run part 2: the real server copy against a made-up /proc root, one port (base+90), any OS (W1
+#     needs Linux: it reads the command's start from the real /proc). The rule 0 mutants of reap.mjs also run part 1,
+#     and must fail on their D row there too. Under that root the server records the stops it would make and signals nothing, so a
+#     mutant that turns reaping on (G1 to G4) is judged there without stopping anything real. G6 makes that root signal
+#     for real; the tables name only the smoke's own canaries, held so a signalled one stays a zombie.
+#   - Part 3 (the server on this host) is never run with a mutant here: on a bare host, a mutant that reaps would stop
+#     other people's processes. Its host rows judge the mutants that turn reaping on only inside the image script's
+#     host-analog container (I4, PID 1 bash). With SANDBOX_REAPER_MUTATION_DOCKER=1 on a machine with Docker, each
+#     mutant with a container row also runs scripts/smoke-sandbox-reaper-image.sh with its server copy mounted, and
+#     must fail there too; without it those container rows are listed by name as not run here.
+#   G1 the self check (a) dropped              F1, D1        container: I1's reaping-on control
+#   G2 the parent check of (b) dropped         F5, D5        container: I3
+#   G3a the init-name list accepts any name    F4, D4        container: I4 (host-analog)
+#   G3b docker-init dropped from the list      F2, D2        container: I2's reaping-on control
+#   G3c tini dropped from the list             F3, D3
+#   G4 always on: the gate removed, the "off" line left       F4 (a stop recorded)   container: I4 (host-analog)
+#   G5 the made-up root honoured without the test variable    F6
+#   G6 the made-up root signals for real                      F7 (the canary C1 is gone)
+#   W1 the bound back to the finishing command's start        F1 (C1 started after the server, before the command,
+#                                                             isn't recorded)            container: I1's L5
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -13,11 +33,12 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-reaper-mutation.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
 source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
-echo "== Sandbox stray reaper mutation check (#659) =="
+echo "== Sandbox stray reaper mutation check (#659, #848) =="
 COPY="${WORK}/reap.mjs"
 SERVER_DIR="${WORK}/server"
 run_test() { REAP_MODULE="${COPY}" SANDBOX_REAPER_SYNTHETIC_ONLY=1 ./scripts/smoke-sandbox-reaper.sh >"${WORK}/test.log" 2>&1; }
-run_native() { SERVER="${SERVER_DIR}/server.mjs" ./scripts/smoke-sandbox-reaper.sh >"${WORK}/test.log" 2>&1; }
+# Part 2 only, never part 3: the server copy runs only against the made-up /proc root.
+run_fake() { SERVER="${SERVER_DIR}/server.mjs" SANDBOX_REAPER_PARTS="2" ./scripts/smoke-sandbox-reaper.sh >"${WORK}/test.log" 2>&1; }
 # edit FILE FIND REPLACE: FIND (\n is a line break) must occur exactly once.
 edit() {
   FIND="$2" REPLACE="$3" TARGET="$1" node -e '
@@ -28,6 +49,8 @@ edit() {
     if (count !== 1) { console.error(`found ${count} times: ${process.env.FIND}`); process.exit(1); }
     fs.writeFileSync(process.env.TARGET, text.replace(find, () => replace));'
 }
+# failed_on LOG CHECK: the log has the check's FAIL line ("FAIL <check>" alone, or followed by ": <detail>").
+failed_on() { grep -qxF "FAIL $2" "$1" || grep -qF "FAIL $2: " "$1"; }
 
 cp sandbox/reap.mjs "${COPY}"
 anchors_only || run_test || { echo "the unmutated copy fails the test:"; tail -20 "${WORK}/test.log"; exit 1; }
@@ -87,13 +110,98 @@ done <<<"${MUTANTS}"
 reap_total=${total}
 if [[ ${reap_total} -eq 0 ]] && ! anchors_only; then echo "no reap.mjs mutant was run"; exit 1; fi
 
+# The rule 0, made-up root and wiring mutants: a copy of sandbox/*.mjs with one file edited. Each is judged by part 2
+# (the server copy against the made-up root) on the F row named, and, where a D row is named, by part 1 on it too.
+# name @@ file @@ find @@ replace @@ F row that must fail @@ D row that must fail ("" for none) @@ container row ("" for none)
+SERVER_MUTANTS=""
+IFS= read -r -d '' SERVER_MUTANTS <<'EOT' || true
+G1 the self check (a) is dropped@@reap.mjs@@  if (self.pid === 1) return { on: true, reason: "PID 1 of this process namespace" };\n@@@@F1 (a) its own entry says pid 1: reaping on, C1 recorded, C2 not@@D1 the server as PID 1 of its namespace reaps@@I1
+G2 the parent check of (b) is dropped@@reap.mjs@@  if (self.ppid === 1 && INITS.has(init))@@  if (INITS.has(init))@@F5 parent 7 under docker-init: reaping off, nothing recorded@@D5 under docker-init, a server whose parent isn't PID 1 doesn't reap@@I3
+G3a the init-name list accepts any name@@reap.mjs@@  if (self.ppid === 1 && INITS.has(init))@@  if (self.ppid === 1 && true)@@F4 parent 1 and PID 1 is systemd: reaping off, nothing recorded@@D4 a child of PID 1 named systemd doesn't reap@@I4
+G3b docker-init is dropped from the init list@@reap.mjs@@export const INITS = new Set(["docker-init", "tini"]);@@export const INITS = new Set(["tini"]);@@F2 (b) parent 1 and PID 1 is docker-init: reaping on, C1 recorded@@D2 a child of docker-init (PID 1) reaps@@I2
+G3c tini is dropped from the init list@@reap.mjs@@export const INITS = new Set(["docker-init", "tini"]);@@export const INITS = new Set(["docker-init"]);@@F3 (b) parent 1 and PID 1 is tini: reaping on, C1 recorded@@D3 a child of tini (PID 1) reaps@@
+G4 always on: the gate is removed and the "off" line left as it is@@server.mjs@@  if (!REAPING.on) return;\n@@@@F4 parent 1 and PID 1 is systemd: reaping off, nothing recorded@@@@I4
+G5 the made-up root is honoured without the test variable@@server.mjs@@  if (process.env.MINDSTONE_SANDBOX_FAKE_PROC_TEST !== "1") {@@  if (false) {@@F6 the made-up root without the test variable: exit 1, "test-only", nothing listening@@@@
+G6 the made-up root signals for real@@server.mjs@@      : (pid) => console.log(`[mindstone-sandbox] test: would stop pid ${pid}`),@@      : (pid) => { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } },@@F7 C1, recorded under the made-up root, is still running: nothing was signalled@@@@
+EOT
+DOCKER_JUDGE="${SANDBOX_REAPER_MUTATION_DOCKER:-0}"
+container_rows=()
+# judge NAME F_ROW D_ROW CONTAINER_ROW: part 2 against ${SERVER_DIR} must fail on F_ROW; part 1 on its reap.mjs must
+# fail on D_ROW when one is named; then the container row, when asked for.
+judge() {
+  local name="$1" expected="$2" synthetic="$3" row="$4" status
+  if ! node --check "${SERVER_DIR}/server.mjs" 2>"${WORK}/parse.log" || ! node --check "${SERVER_DIR}/reap.mjs" 2>>"${WORK}/parse.log"; then
+    echo "ERROR: ${name} does not parse"; cat "${WORK}/parse.log"; survivors+=("${name} (does not parse)"); return 0
+  fi
+  set +e; run_fake; status=$?; set -e
+  if [[ "${status}" -eq 2 ]]; then
+    echo "ERROR: ${name}: the smoke's port is in use"; survivors+=("${name} (port in use, not run)"); return 0
+  elif [[ "${status}" -eq 0 ]]; then
+    echo "SURVIVED: ${name}"; survivors+=("${name}"); return 0
+  elif failed_on "${WORK}/test.log" "${expected}"; then
+    echo "killed: ${name} (FAIL ${expected})"
+  else
+    echo "FAILED ANOTHER WAY: ${name} (expected FAIL ${expected})"; tail -8 "${WORK}/test.log"
+    survivors+=("${name} (not killed by its check)"); return 0
+  fi
+  if [[ -n "${synthetic}" ]]; then
+    cp "${SERVER_DIR}/reap.mjs" "${COPY}"
+    if run_test; then
+      echo "SURVIVED part 1: ${name}"; survivors+=("${name} (survived part 1)"); return 0
+    elif failed_on "${WORK}/test.log" "${synthetic}"; then
+      echo "killed: ${name} (FAIL ${synthetic})"
+    else
+      echo "FAILED ANOTHER WAY: ${name} (expected FAIL ${synthetic})"; tail -5 "${WORK}/test.log"
+      survivors+=("${name} (not killed by ${synthetic%% *})"); return 0
+    fi
+  fi
+  [[ -n "${row}" ]] || return 0
+  if [[ "${DOCKER_JUDGE}" != "1" ]]; then container_rows+=("${name}: ${row}"); return 0; fi
+  set +e
+  SANDBOX_SERVER_DIR="${SERVER_DIR}" SANDBOX_REAPER_IMAGE_ROWS="${row}" ./scripts/smoke-sandbox-reaper-image.sh >"${WORK}/image.log" 2>&1
+  status=$?
+  set -e
+  if [[ "${status}" -eq 0 ]]; then
+    echo "SURVIVED in the container: ${name} (${row})"; survivors+=("${name} (survived ${row})")
+  elif grep -q "^FAIL ${row} " "${WORK}/image.log"; then
+    echo "killed in the container: ${name} ($(grep -m1 "^FAIL ${row} " "${WORK}/image.log"))"
+  else
+    echo "FAILED ANOTHER WAY in the container: ${name} (expected a FAIL ${row} line, exit ${status})"; tail -8 "${WORK}/image.log"
+    survivors+=("${name} (not killed by ${row})")
+  fi
+}
+fresh_copy() { rm -rf "${SERVER_DIR}"; mkdir -p "${SERVER_DIR}"; cp sandbox/*.mjs "${SERVER_DIR}/"; }
+
+# The unmutated copy first: a kill only counts where part 2 passes without the mutant (part 1 passed above).
+if ! anchors_only; then
+  fresh_copy
+  set +e; run_fake; baseline=$?; set -e
+  if [[ "${baseline}" -ne 0 ]] || ! grep -q '^Sandbox reaper smoke: made-up /proc root checks passed.$' "${WORK}/test.log"; then
+    echo "the unmutated server copy fails part 2 (exit ${baseline}):"; tail -20 "${WORK}/test.log"; exit 1
+  fi
+  echo "unmutated server copy: part 2 passes"
+fi
+while IFS= read -r line; do
+  [[ -n "${line}" ]] || continue
+  total=$((total + 1))
+  name="${line%%@@*}"; rest="${line#*@@}"
+  file="${rest%%@@*}"; rest="${rest#*@@}"
+  find="${rest%%@@*}"; rest="${rest#*@@}"
+  replace="${rest%%@@*}"; rest="${rest#*@@}"
+  expected="${rest%%@@*}"; rest="${rest#*@@}"
+  synthetic="${rest%%@@*}"; row="${rest#*@@}"
+  fresh_copy
+  if ! edit "${SERVER_DIR}/${file}" "${find}" "${replace}"; then
+    anchors_only && anchors_stale "${name}" "anchor not found once"; echo "BROKEN ANCHOR: ${name}"; survivors+=("${name} (anchor not found once)"); continue
+  fi
+  if anchors_only; then anchors_ok; continue; fi
+  judge "${name}" "${expected}" "${synthetic}" "${row}"
+done <<<"${SERVER_MUTANTS}"
+
 # W1: the server passes the finishing command's start (read after spawn) as the bound, instead of its own start.
 W1_NAME="W1 the bound is back to the finishing command's start"
-W1_CHECK="L5 an orphan started after the server, before the command, is reaped when the command ends"
 total=$((total + 1))
-not_judged=""
-rm -rf "${SERVER_DIR}"; mkdir -p "${SERVER_DIR}"
-cp sandbox/server.mjs sandbox/reap.mjs "${SERVER_DIR}/"
+fresh_copy
 w1_ok=1
 edit "${SERVER_DIR}/server.mjs" '    child = spawn("/bin/bash", ["-c", body.command], { cwd, env: COMMAND_ENV, detached: true, stdio: ["ignore", "pipe", "pipe"] });\n' '    child = spawn("/bin/bash", ["-c", body.command], { cwd, env: COMMAND_ENV, detached: true, stdio: ["ignore", "pipe", "pipe"] });\n    child.startTicks = parseStat(readFileSync(`/proc/${child.pid}/stat`, "utf8"))?.start;\n' || w1_ok=0
 edit "${SERVER_DIR}/server.mjs" 'async function reapStrays() {' 'async function reapStrays(commandStart) {' || w1_ok=0
@@ -103,31 +211,12 @@ if [[ "${w1_ok}" -ne 1 ]]; then
   anchors_only && anchors_stale "${W1_NAME}" "anchor not found once"; echo "BROKEN ANCHOR: ${W1_NAME}"; survivors+=("${W1_NAME} (anchor not found once)")
 elif anchors_only; then
   anchors_ok
-elif ! node --check "${SERVER_DIR}/server.mjs" 2>"${WORK}/parse.log"; then
-  echo "ERROR: ${W1_NAME} does not parse"; cat "${WORK}/parse.log"; survivors+=("${W1_NAME} (does not parse)")
 elif [[ ! -r /proc/self/stat ]]; then
-  not_judged="${W1_NAME}: no /proc on this OS ($(uname -s)); it needs part 2 of the smoke on Linux"
+  # W1 reads the command's start from the real /proc; without one its copy fails every command another way.
+  echo "NOT JUDGED here: ${W1_NAME}: no /proc on this OS ($(uname -s)); it needs F1 on Linux, or I1's L5 in the image"
+  total=$((total - 1))
 else
-  # The unmutated server first: a kill only counts where the native smoke passes without the mutant, L5 included.
-  set +e; SERVER="${PROJECT_ROOT}/sandbox/server.mjs" ./scripts/smoke-sandbox-reaper.sh >"${WORK}/baseline.log" 2>&1; baseline=$?; set -e
-  if [[ "${baseline}" -ne 0 ]] || grep -q '^SKIP L1, L1b, L1c, L5' "${WORK}/baseline.log"; then
-    not_judged="${W1_NAME}: the unmutated native smoke did not pass with L5 run (exit ${baseline}); its last lines are above"
-    tail -8 "${WORK}/baseline.log"
-  else
-    set +e; run_native; status=$?; set -e
-    if [[ "${status}" -eq 2 ]]; then
-      echo "ERROR: ${W1_NAME}: the smoke's port is in use"; survivors+=("${W1_NAME} (port in use, not run)")
-    elif grep -q '^SKIP L1, L1b, L1c, L5' "${WORK}/test.log"; then
-      not_judged="${W1_NAME}: L5 was skipped (orphans here aren't adopted by PID 1)"
-    elif [[ "${status}" -eq 0 ]]; then
-      echo "SURVIVED: ${W1_NAME}"; survivors+=("${W1_NAME}")
-    elif grep -qxF "FAIL ${W1_CHECK}" "${WORK}/test.log"; then
-      echo "killed: ${W1_NAME} (FAIL ${W1_CHECK})"
-    else
-      echo "FAILED ANOTHER WAY: ${W1_NAME} (expected FAIL ${W1_CHECK})"; tail -8 "${WORK}/test.log"
-      survivors+=("${W1_NAME} (not killed by its check)")
-    fi
-  fi
+  judge "${W1_NAME}" "F1 (a) its own entry says pid 1: reaping on, C1 recorded, C2 not" "" "I1"
 fi
 if anchors_only; then anchors_finish sandbox-reaper "exactly once"; fi
 
@@ -135,9 +224,8 @@ if [[ ${total} -eq 0 ]]; then echo "no mutant was run"; exit 1; fi
 if [[ ${#survivors[@]} -gt 0 ]]; then
   echo "${#survivors[@]} of ${total} mutants not killed by their check:"; printf ' - %s\n' "${survivors[@]}"; exit 1
 fi
-if [[ -n "${not_judged}" ]]; then
-  echo "NOT JUDGED: ${not_judged}"
-  echo "Sandbox stray reaper mutation check passed ($((total - 1)) of ${total} mutants killed; 1 not judged here, named above)."
-else
-  echo "Sandbox stray reaper mutation check passed (${total} mutants)."
+if [[ ${#container_rows[@]} -gt 0 ]]; then
+  echo "Container rows not run here (they need Docker; SANDBOX_REAPER_MUTATION_DOCKER=1 runs them):"
+  printf ' - %s\n' "${container_rows[@]}"
 fi
+echo "Sandbox stray reaper mutation check passed (${total} mutants killed by their named check)."
