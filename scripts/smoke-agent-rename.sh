@@ -15,7 +15,9 @@
 #       card and say so; a non-Admin approve is 403 with nothing written
 #   R7  an approve changes exactly one file, and in it only the title line (and the forming line on a pending file)
 #   R8  a concurrent page rename: name_changed after a page rename; the old etag is 412 after an approve; the approve runs
-#       under the admin write lock (in process, against the built gateway: a page rename in flight finishes first)
+#       under the admin write lock (in process, against the built gateway: a page rename in flight finishes first); (c) a
+#       sandbox domain's advanced-settings permission is read under the lock (withdrawn while the approve waits: refused
+#       advanced, the card pending; a control keeps it)
 #   R9  `mindstone approvals approve` refuses a name change (no_rename_writer); nothing written, the card still pending
 #   R10 the block is never shown mid-stream (the stream filter, pushed a few characters at a time); R10b the target is
 #       the conversation's own agent: a field naming another is refused, a hand-edited card is 422 rename_mismatch, a
@@ -446,6 +448,41 @@ const approve = (store, id) => gateway.approveAdminCard({ store, id, decidedBy: 
   if (approved.ok || approved.code !== "name_changed") bad(`(b) the approve was ${approved.ok ? "applied" : approved.code}, not refused name_changed: it ran outside the lock`);
   if (readFileSync(identity, "utf8") !== "# Analyst\n\nKept.\n") bad(`(b) the file is not the page's name: ${JSON.stringify(readFileSync(identity, "utf8"))}`);
   if (store.get(card.id)?.status !== "pending") bad(`(b) the card is ${store.get(card.id)?.status}, not pending`);
+}
+// (c) #308 review: a network domain's advanced-settings permission is read under the lock. Granted when the approve is
+// sent, withdrawn while the approve waits for the lock: refused for the permission, and the card stays pending. The
+// control keeps the permission: the same approve gets past that check.
+{
+  mkdirSync(join(work, "admin"), { recursive: true });
+  const perms = join(work, "admin", "permissions.json");
+  const grant = () => {
+    const now = Date.now();
+    writeFileSync(perms, JSON.stringify({ advancedSettings: true, grantedBy: "smoke", grantedAt: new Date(now - 60_000).toISOString(), expiresAt: new Date(now + 3_600_000).toISOString() }));
+  };
+  const NEEDS = "letting the sandbox reach a domain needs the advanced-settings permission";
+  const egressCard = (store) => store.propose({ kind: "sandbox_egress", connectorId: "smoke", agentId: "default", summary: "egress", egress: { domain: "pypi.org", reason: "install packages" } });
+  const whileLocked = async (store, card, during) => {
+    let release;
+    const held = withAdminWriteLock(() => new Promise((resolve) => { release = resolve; }));
+    for (let n = 0; n < 20 && !release; n += 1) await new Promise((resolve) => setImmediate(resolve));
+    if (!release) bad("(c) the test couldn't take the lock");
+    const approving = approve(store, card.id);
+    for (let n = 0; n < 50; n += 1) await new Promise((resolve) => setImmediate(resolve));
+    during();
+    release();
+    await held;
+    return approving;
+  };
+  reset();
+  grant();
+  const store = new core.ApprovalStore({ path: join(work, `approvals-egress-${Date.now()}.json`) });
+  const card = egressCard(store);
+  const refused = await whileLocked(store, card, () => writeFileSync(perms, JSON.stringify({ advancedSettings: false })));
+  if (refused.ok || !refused.message.includes(NEEDS)) bad(`(c) withdrawn while the approve waited for the lock: ${refused.ok ? "approved" : refused.message}, not refused for the permission: it was read outside the lock`);
+  if (store.get(card.id)?.status !== "pending") bad(`(c) the card is ${store.get(card.id)?.status}, not pending`);
+  grant();
+  const control = await whileLocked(store, egressCard(store), () => {});
+  if (!control.ok && control.message.includes(NEEDS)) bad("(c) the control (the permission kept) was refused for the permission");
 }
 for (const line of fails) console.log(line);
 console.log("CHECKS DONE");

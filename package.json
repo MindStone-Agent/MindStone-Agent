@@ -125,6 +125,7 @@
     "smoke:sandbox": "./scripts/smoke-sandbox.sh",
     "smoke:sandbox-reaper": "./scripts/smoke-sandbox-reaper.sh",
     "smoke:sandbox-reaper-mutation": "./scripts/smoke-sandbox-reaper-mutation.sh",
+    "smoke:sandbox-reaper-image": "./scripts/smoke-sandbox-reaper-image.sh",
     "smoke:skill-files-volume": "./scripts/smoke-skill-files-volume.sh",
     "smoke:redact": "./scripts/smoke-redact.sh",
     "smoke:classification": "./scripts/smoke-classification.sh",

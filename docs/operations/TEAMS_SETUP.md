@@ -25,7 +25,7 @@ match what you see, the cited page is the one to follow.
 - **A public host name with HTTPS** that reaches the MindStone gateway host, for one path only:
   `/api/messages`. Microsoft's servers send each message there. The reverse proxy that serves it runs
   on the gateway host itself, because the gateway listens on `127.0.0.1` only (step 7).
-- **Outbound HTTPS from the gateway host** to three Microsoft hosts (step 7, "Outbound access").
+- **Outbound HTTPS from the gateway host** to three Microsoft hosts, plus the SharePoint host a file sent in a 1:1 chat is downloaded from and the hosts an image or file download is redirected to (step 7, "Outbound access").
 - **Teams users to test with**, each with a license that includes Teams (step 9).
 
 | Step | Who can do it | Source |
@@ -865,11 +865,19 @@ Teams settings and status panel say the same next to the send policy.
 **Unlinking and revoking:** a person can unlink in **Settings, Account, Microsoft Teams**. On the
 **Users** page an Admin sees which accounts are linked, and since when, and can revoke one there. The
 admin API's list (`GET /admin/teams/links`) also gives the Teams account and the agent chosen; never a
-message. The Console revokes an account's link when it is disabled (Disable, and Stop running work, which
-tries again) and before it is deleted (by an Admin, by its owner, or with the Console's `delete-user`
-script). A link revoked while Users' agents were off stays revoked. After an unlink or a revoke, the next
-message from that Teams account is answered as before linking. An account enabled again links again with
-a new code.
+message. The Console revokes an account's link when the account is disabled (Disable, and Stop running
+work, which tries again), before it is deleted (by an Admin, by its owner, or with the Console's
+`delete-user` script), and when the Console bans it (with `BAN_VIOLATIONS` on): that revoke is retried
+until the gateway confirms it or the ban ends, and if the Console can't record it, it is tried once and
+the failure is logged. The Console's `ban-user` script removes the link too, with bans on or off. It
+exits non-zero when the gateway doesn't confirm, and when the gateway's settings aren't set where it
+runs (`--no-gateway` says the Console has no gateway). With bans off, the script records no ban, so the
+account keeps its Console access and can link again with a new code. The Console counts a revoke as
+done only when the gateway confirms it, which a gateway without its admin API enabled doesn't. With
+bans on, a banned account can't get a link code or change its link's agent in the Console, but can
+still see and remove its link; after the ban ends, it links again with a new code. A link revoked while
+Users' agents were off stays revoked. After an unlink or a revoke, the next message from that Teams
+account is answered as before linking. An account enabled again links again with a new code.
 
 **When the chosen agent can't be used** (it was removed, or isn't that person's any more), the bot answers
 "The agent you chose for Teams isn't available" and nothing is stored; the Console card says so too. They
