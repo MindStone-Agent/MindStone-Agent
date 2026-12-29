@@ -367,7 +367,8 @@ gateway_read_image() {
   if [[ -f "${INSTALL_DIR}/compose.yml" ]]; then
     image="$(dc images -q gateway 2>/dev/null | head -n 1)" || image=""
     [[ -z "${image}" ]] || { printf '%s' "${image}"; return 0; }
-    config_json="$(dc config --format json --no-env-resolution 2>/dev/null)" || config_json=""
+    # The rollback's read, its options in another order: that line is a mutation anchor, and must stay the only one.
+    config_json="$(dc config --no-env-resolution --format json 2>/dev/null)" || config_json=""
   fi
   name="$(service_image gateway <<<"${config_json}")"
   if [[ -n "${name}" ]] && docker image inspect "${name}" >/dev/null 2>&1; then printf '%s' "${name}"; return 0; fi
