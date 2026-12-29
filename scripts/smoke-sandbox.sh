@@ -76,7 +76,12 @@ services:
   # The skill-files volume as a host folder the native gateway fills (#403): a bind with the same target, so it
   # takes the volume's place, read-only as the stack mounts it. (A local volume bound to a host path doesn't
   # work on Docker Desktop, whose daemon can't see the host's paths.)
+  # The image this smoke builds (${PROJECT}-sandbox) carries the run's label, so whoever cleans up after it can check
+  # an image is this run's before removing it.
   sandbox:
+    build:
+      labels:
+        mindstone.smoke.run: "${PROJECT}"
     volumes:
       - type: bind
         source: "\${SKILL_FILES_HOST}"
