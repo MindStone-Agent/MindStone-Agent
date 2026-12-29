@@ -20,6 +20,8 @@
 #   (P15) docker compose build runs no git: buildx's git info and labels off (a stand-in docker that runs git as buildx
 #         does unless both are 0; the real buildx is a Docker host's check)
 #   (P13) no shell variable sets the folder
+#   (P17) a git whose --version fails: the install goes on with no lazy-fetch warning, and an unreadable configuration
+#         is refused for itself, not stopped without a reason
 #   (P16) a run stopped after the stack's files are fetched and before the build (here: the images can't be read) puts
 #         back .env and the project files byte for byte, the project keys and compose.project.yml included
 # SMOKE_REAL_HFS and SMOKE_REAL_EXFAT name git repos on real HFS+ and exFAT volumes, refused by real detection.
@@ -182,6 +184,8 @@ echo "git $*" >>"${CALLS}"
 # (--exec-path): the real git does that.
 a=("$@"); while [[ "${a[0]:-}" == -c && ${#a[@]} -ge 2 ]]; do a=("${a[@]:2}"); done
 case " ${a[*]} " in *" ls-files --stage "* | *" config --file "* | *" config --system "* | " --exec-path ") exec "${REAL_GIT}" "$@" ;; esac
+# STUB_GIT_VERSION_FAILS=1: a git that can't say its version (--version exits non-zero, printing nothing).
+[[ -z "${STUB_GIT_VERSION_FAILS:-}" || "${a[0]:-}" != --version ]] || exit 1
 case "${a[0]:-}" in --version) echo "git version ${STUB_GIT_VERSION:-2.50.0}"; exit 0 ;; check-ref-format) exit 0 ;; esac
 exit 1
 EOF
@@ -998,6 +1002,16 @@ lazy_leg git-2.40.2 2.40.2 0
 lazy_leg git-2.44.0 2.44.0 1
 lazy_leg git-2.44.1 2.44.1 0
 lazy_leg git-2.45.0 2.45.0 0
+
+echo "== (P17) a git that can't say its version: the run goes on, and the refusal names the real reason =="
+# A checkout is described (--source), so the GIT_NO_LAZY_FETCH check reads git's version: none, so no warning, and the
+# install goes ahead past "Install dir:".
+STUB_GIT_VERSION_FAILS=1 run "${S}/git-no-version"
+check "(P17) git-no-version: the install goes ahead past \"Install dir:\", with no GIT_NO_LAZY_FETCH warning" '[[ "${rc}" == 0 && "${out}" == *"Install dir:"* && "${out}" == *"MindStone is running."* && "${out}" != *"GIT_NO_LAZY_FETCH"* ]]'
+# A git configuration that can't be read, with a git that can't say its version: refused for the configuration, not
+# for the version, and not stopped without a reason.
+mkrepo "${P}/cfg-unreadable-no-version"
+STUB_GIT_VERSION_FAILS=1 GIT_CONFIG_GLOBAL="${TMP_DIR}/broken.gitconfig" refused_exact cfg-unreadable-no-version "its git configuration can't be read (git config --list failed); install git, or fix the configuration so git can read it" --project "${P}/cfg-unreadable-no-version"
 
 if [[ "${FAILED}" -gt 0 ]]; then echo "${FAILED} check(s) failed."; completed=1; exit 1; fi
 echo "Project folder smoke passed."
