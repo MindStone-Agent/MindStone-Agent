@@ -31,6 +31,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 # shellcheck source=lib/port-listeners.sh
 source "${SCRIPT_DIR}/lib/port-listeners.sh"
+port_listeners_require
 TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-teams-images.XXXXXX")"
 LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-teams-images-logs.XXXXXX")"
 UNIT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-teams-images-unit.XXXXXX")"

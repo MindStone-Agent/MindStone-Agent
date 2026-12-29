@@ -33,6 +33,9 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=lib/port-listeners.sh
+source "${SCRIPT_DIR}/lib/port-listeners.sh"
+port_listeners_require
 TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-missing-key-smoke.XXXXXX")"
 TEMP_RUNTIME="$(cd "${TEMP_RUNTIME}" && pwd -P)"
 # The smoke's own scripts, apart from the runtime the gateway reads.
@@ -54,8 +57,7 @@ WRAP_FILE="${SCRATCH}/wrap-refusal.txt"
 [[ "${#WRAP_MARKER}" == "70" ]] || { echo "FAIL setup: the marker is ${#WRAP_MARKER} characters, not 70" >&2; exit 1; }
 stop_gateway() {
   if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid; fi
-  local pid
-  for pid in $(lsof -t -nP -iTCP:"${GATEWAY_PORT}" -sTCP:LISTEN 2>/dev/null || true); do kill "${pid}" >/dev/null 2>&1 || true; done
+  stop_port_listeners "${GATEWAY_PORT}"
 }
 cleanup() {
   stop_gateway

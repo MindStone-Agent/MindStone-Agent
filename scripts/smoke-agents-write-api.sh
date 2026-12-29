@@ -47,7 +47,8 @@
 #   W18 an agents folder that can't be read refuses a create at once (409 id_taken), and the gateway keeps answering;
 #       a rename through a folder below it that can't be listed is refused (N/A as root); W19 the agent-<n> ids stop at agent-1000
 #   W20 only the resolver resolves identityPath and userPath (check-agent-file-paths), and the check fires on a copy
-#       with a planted reader of each form
+#       with a planted reader of each form; a Promise's resolve and a literal undefined aren't path calls or names, and
+#       node:path's relative under another name and node:path's join from a destructured await import are (T1 to T4, #862)
 #   W21 a path outside the agent's folder (absolute, or with ..) still loads and the doctor names it; a create never
 #       copies one (it notes the new agent has no owner profile); the raw routes take none
 #   P1-P9 talking to other agents, as plan section 7.5 lists them; P10 and P11 a list emptied by pair changes; P12 the
@@ -736,6 +737,31 @@ for form in R1 R2 R3; do
     fail W20 "the check passes with a planted ${form} reader"
   else
     grep -qE "packages/mindstone-gateway/src/agents-api.ts:[0-9]+: ${form} " "${TEMP_RUNTIME}/tripwire-${form}.log" || fail W20 "the check failed without naming the planted ${form} reader in agents-api.ts: $(head -3 "${TEMP_RUNTIME}/tripwire-${form}.log" | tr '\n' ' ')"
+  fi
+done
+# What isn't a path call (#862), each in a file of its own on a fresh copy:
+#   T1 a Promise's resolve given a name that holds the setting, in a file where nothing binds `resolve` to node:path's:
+#      passes
+#   T2 `{ userPath: undefined }` beside node:path's resolve given undefined: a literal is a value, not a name; passes.
+#      The gateway's Teams card timer, `resolve(undefined)`, was flagged through this shape (`userPath: undefined` in
+#      the same file); the run on the real tree above covers it
+#   T3 node:path's relative under another name, given a name that holds the setting: fails, naming the file and R2
+#   T4 node:path's join from a destructured `await import("node:path")`, given a name that holds the setting: fails,
+#      naming the file and R2
+for form in T1 T2 T3 T4; do
+  rm -rf "${TRIP}"; mkdir -p "${TRIP}"
+  (cd "${PROJECT_ROOT}" && find packages -path '*/node_modules' -prune -o -path '*/dist' -prune -o -path '*/src/*' -name '*.ts' -print | tar -cf - -T -) | tar -xf - -C "${TRIP}"
+  case "${form}" in
+    T1) printf '%s\n' 'export function plantedTimer(c: any) { const own = c.agents.x.userPath; return new Promise((resolve) => setTimeout(() => resolve(own), 1)); }' ;;
+    T2) printf '%s\n' 'import { resolve } from "node:path";' 'export const plantedReset = () => ({ userPath: undefined });' 'export const plantedRoot = () => resolve(undefined as unknown as string);' ;;
+    T3) printf '%s\n' 'import { relative as relativePath } from "node:path";' 'export function plantedReader(c: any, d: string) { const own = c.agents.x.identityPath; return relativePath(d, own); }' ;;
+    T4) printf '%s\n' 'export async function plantedDynamic(c: any, d: string) {' '  const { join } = await import("node:path");' '  const own = c.agents.x.userPath;' '  return join(d, own);' '}' ;;
+  esac >"${TRIP}/packages/mindstone-gateway/src/planted-${form}.ts"
+  if [[ "${form}" == T3 || "${form}" == T4 ]]; then
+    node scripts/check-agent-file-paths.mjs "${TRIP}" >"${TEMP_RUNTIME}/tripwire-${form}.log" 2>&1 && fail W20 "the check passes with node:path's $([[ "${form}" == T3 ]] && echo "relative under another name" || echo "join from a dynamic import") given the setting (${form})"
+    grep -qE "packages/mindstone-gateway/src/planted-${form}.ts:[0-9]+: R2 " "${TEMP_RUNTIME}/tripwire-${form}.log" || fail W20 "the check failed without naming the planted ${form} reader: $(head -3 "${TEMP_RUNTIME}/tripwire-${form}.log" | tr '\n' ' ')"
+  else
+    node scripts/check-agent-file-paths.mjs "${TRIP}" >"${TEMP_RUNTIME}/tripwire-${form}.log" 2>&1 || fail W20 "the check takes ${form} for a path call: $(head -3 "${TEMP_RUNTIME}/tripwire-${form}.log" | tr '\n' ' ')"
   fi
 done
 rm -rf "${TRIP}"
