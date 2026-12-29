@@ -11,7 +11,7 @@ The connector itself, and why it works the way it does, is in
 [TEAMS_CONNECTOR_DESIGN.md](https://github.com/MindStone-Agent/MindStone-Agent/blob/main/docs/operations/TEAMS_CONNECTOR_DESIGN.md) and [CONNECTORS.md](https://github.com/MindStone-Agent/MindStone-Agent/blob/main/docs/operations/CONNECTORS.md). Its state
 today: tested against a local stub of Microsoft's Bot Connector, not yet in a real tenant (the live
 test is [#405](https://github.com/MindStone-Agent/MindStone-Agent/issues/405) part 2). It answers messages; it doesn't start conversations. Replies are plain text with
-basic markdown: there are no cards or buttons in Teams (see [Using it in Teams](#using-it-in-teams)).
+basic markdown. When a turn puts a network, connector-action or rename request up for approval, an Owner whose Teams is linked to a MindStone Admin also gets a card with Approve and Reject, unless replies wait for approval (see [Using it in Teams](#using-it-in-teams)).
 
 Each Microsoft step below cites the Microsoft Learn page it follows (read on 2026-12-08 and
 2026-12-10). Microsoft renames menus from time to time, and its own pages sometimes use
@@ -25,7 +25,7 @@ match what you see, the cited page is the one to follow.
 - **A public host name with HTTPS** that reaches the MindStone gateway host, for one path only:
   `/api/messages`. Microsoft's servers send each message there. The reverse proxy that serves it runs
   on the gateway host itself, because the gateway listens on `127.0.0.1` only (step 7).
-- **Outbound HTTPS from the gateway host** to three Microsoft hosts (step 7, "Outbound access").
+- **Outbound HTTPS from the gateway host** to three Microsoft hosts, plus the SharePoint host a file sent in a 1:1 chat is downloaded from and the hosts an image or file download is redirected to (step 7, "Outbound access").
 - **Teams users to test with**, each with a license that includes Teams (step 9).
 
 | Step | Who can do it | Source |
@@ -342,18 +342,20 @@ The connector makes HTTPS requests (port 443) from the gateway host to:
 |---|---|---|
 | `login.microsoftonline.com` | The bot's token, from your tenant's Entra token endpoint | At startup, before replies (the token is kept until shortly before it expires), and on every **Test** |
 | `login.botframework.com` | Microsoft's signing keys, to check the token on each incoming request | At startup; again when a request arrives and the keys are more than a day old; and at most every 5 minutes when a request names a key it doesn't know. Keys more than two days old aren't trusted. |
-| `smba.trafficmanager.net` (or `smba.infra.gcc.teams.microsoft.com` in GCC) | Sending each reply to the conversation | For every reply |
+| `smba.trafficmanager.net` (or `smba.infra.gcc.teams.microsoft.com` in GCC) | Sending each reply to the conversation, and downloading an image sent in a message | For every reply, and for each image a message carries |
+| The SharePoint host the file is on (`*.sharepoint.com`, normally your tenant's) | Downloading a file sent in a 1:1 chat | For each text file a 1:1 message carries whose address is pre-authorized |
 
 If the first two can't be reached, the connector doesn't start, and the status panel shows the error.
 If the third can't be reached, replies are retried and then given up ([CONNECTORS.md](https://github.com/MindStone-Agent/MindStone-Agent/blob/main/docs/operations/CONNECTORS.md), "Delivery
-queue"). The connector doesn't follow redirects. On a network with an outbound allow-list, allow these
-three hosts. In the Docker stack, the sandbox's egress allow-list doesn't apply to the gateway: it is
+queue"). The token, key and reply requests don't follow redirects. An image or file download follows up to 5
+https redirects to the host that holds it, each host checked (see [Using it in Teams](#using-it-in-teams)). On a
+network with an outbound allow-list, allow these hosts and the hosts those downloads are redirected to. In the Docker stack, the sandbox's egress allow-list doesn't apply to the gateway: it is
 the host's or the network's firewall that has to allow them.
 
 Microsoft's own firewall list for Azure Bot Service is wider (it also names `*.botframework.com` and
 the Windows sign-in hosts) because it covers its SDKs and other channels
 ([Azure Bot Service security FAQ](https://learn.microsoft.com/en-us/azure/bot-service/security-faq?view=azure-bot-service-4.0)).
-The three hosts above are what this connector uses.
+The hosts above, and the hosts an image or file download is redirected to, are what this connector uses.
 
 ## 8. Install the app in Teams
 
