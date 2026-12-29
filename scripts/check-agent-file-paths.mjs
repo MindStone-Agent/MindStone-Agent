@@ -7,16 +7,20 @@
 //   R1  a path call whose arguments, on that same line, name identityPath or userPath. A path call is one of the
 //       project's own (PROJECT_CALLS: resolvePathRelativeToConfig, resolvePath, realOrParent, readText), or one of
 //       node:path's and node:fs's (NODE_CALLS: resolve, join, relative, dirname, basename, isAbsolute, the listed
-//       synchronous node:fs calls) called as `path.<name>(` or `fs.<name>(`, or by a name the file imports from
-//       node:path, path, node:fs or fs (under that name or another: `relative as relativePath`). A bare `resolve(`
-//       in a file that doesn't import resolve from node:path is a Promise's resolve or another function, not a path
-//       call (#862);
+//       synchronous node:fs calls) called as `path.<name>(` or `fs.<name>(`, or by a name the file binds to one of
+//       them from node:path, path, node:fs or fs (or the posix and win32 forms of path): a static import, under that
+//       name or another (`relative as relativePath`, a default import before the braces too), or a destructured
+//       `await import(...)` or `require(...)` (`const { join } = await import("node:path")`, `join: j`). A bare
+//       `resolve(` in a file where nothing binds the name `resolve` that way (the gateway imports node:path's as
+//       `resolvePath`) is a Promise's resolve or another function, not a path call (#862);
 //   R2  one of the two alias forms, `const own = <chain>.identityPath` (or let, var) and `{ identityPath: own }`,
 //       whose name a path call is then given, on one line, anywhere in the same file. A literal (`undefined`, `null`,
-//       `true`, `false`) is a value, not a name, so `{ userPath: undefined }` makes no alias (#862);
+//       `true`, `false`, `NaN`, `Infinity`, `this`) is a value, not a name, so `{ userPath: undefined }` makes no
+//       alias (#862);
 //   R3  the setting's name as a string ("identityPath", 'userPath', or in backquotes), as a computed key reads it.
 // It does not follow a value through a local helper, a call split over lines, a ternary, another destructuring shape
-// or a loop, and it does not know the asynchronous, promise or stream fs calls. EXCEPTIONS lists each other line that
+// or a loop; it does not know a node call reached through a namespace or default import under another name
+// (`import * as nodePath`, then `nodePath.join(`); and it does not know the asynchronous, promise or stream fs calls. EXCEPTIONS lists each other line that
 // names a setting as text without reading it, with its reason. Usage: node scripts/check-agent-file-paths.mjs [<root>]
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -44,14 +48,20 @@ const SETTING_STRING = /(["'`])(identityPath|userPath)\1/;
 const PROJECT_CALLS = ["resolvePathRelativeToConfig", "resolvePath", "realOrParent", "readText"];
 /** node:path's and node:fs's: a path call as `path.<name>(` or `fs.<name>(`, or by a name the file imports it under. */
 const NODE_CALLS = ["resolve", "join", "relative", "dirname", "basename", "isAbsolute", "existsSync", "readFileSync", "writeFileSync", "appendFileSync", "openSync", "lstatSync", "statSync", "realpathSync", "readlinkSync", "mkdirSync", "rmSync", "renameSync", "unlinkSync", "copyFileSync"];
-const NODE_MODULES = new Set(["node:path", "path", "node:fs", "fs"]);
-/** The local names a file imports NODE_CALLS under, from node:path, path, node:fs or fs (`relative as relativePath`). */
+const NODE_MODULES = new Set(["node:path", "path", "node:path/posix", "path/posix", "node:path/win32", "path/win32", "node:fs", "fs"]);
+/** The local names a file binds NODE_CALLS to from node:path, path, node:fs or fs: a static import (`relative as
+ * relativePath`, a default import before the braces too) or a destructured `await import(...)` or `require(...)`
+ * (`join: j`). Each form is its pattern for the braces and module, and its pattern for one name inside them. */
+const BINDINGS = [
+  [/\bimport\s*(?:type\s+)?(?:\w+\s*,\s*)?\{([^}]*)\}\s*from\s*["']([^"']+)["']/g, /^\s*(?:type\s+)?(\w+)(?:\s+as\s+(\w+))?\s*$/],
+  [/\b(?:const|let|var)\s*\{([^}]*)\}\s*=\s*(?:await\s+import|require)\s*\(\s*["']([^"']+)["']\s*\)/g, /^\s*(\w+)(?:\s*:\s*(\w+))?\s*$/],
+];
 function nodeImports(text) {
   const names = new Set();
-  for (const m of text.matchAll(/\bimport\s*(?:type\s+)?\{([^}]*)\}\s*from\s*["']([^"']+)["']/g)) {
+  for (const [form, specifier] of BINDINGS) for (const m of text.matchAll(form)) {
     if (!NODE_MODULES.has(m[2])) continue;
     for (const part of m[1].split(",")) {
-      const spec = /^\s*(?:type\s+)?(\w+)(?:\s+as\s+(\w+))?\s*$/.exec(part);
+      const spec = specifier.exec(part);
       if (spec && NODE_CALLS.includes(spec[1])) names.add(spec[2] ?? spec[1]);
     }
   }

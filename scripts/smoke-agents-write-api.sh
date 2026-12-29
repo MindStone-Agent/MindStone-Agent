@@ -740,21 +740,26 @@ for form in R1 R2 R3; do
   fi
 done
 # What isn't a path call (#862), each in a file of its own on a fresh copy:
-#   T1 a Promise's resolve given a name that holds the setting, in a file that doesn't import resolve from node:path:
-#      passes (the gateway's Teams card timer, `resolve(undefined)`, is this shape)
-#   T2 `{ userPath: undefined }` beside node:path's resolve given undefined: a literal is a value, not a name; passes
+#   T1 a Promise's resolve given a name that holds the setting, in a file where nothing binds `resolve` to node:path's:
+#      passes
+#   T2 `{ userPath: undefined }` beside node:path's resolve given undefined: a literal is a value, not a name; passes.
+#      The gateway's Teams card timer, `resolve(undefined)`, was flagged through this shape (`userPath: undefined` in
+#      the same file); the run on the real tree above covers it
 #   T3 node:path's relative under another name, given a name that holds the setting: fails, naming the file and R2
-for form in T1 T2 T3; do
+#   T4 node:path's join from a destructured `await import("node:path")`, given a name that holds the setting: fails,
+#      naming the file and R2
+for form in T1 T2 T3 T4; do
   rm -rf "${TRIP}"; mkdir -p "${TRIP}"
   (cd "${PROJECT_ROOT}" && find packages -path '*/node_modules' -prune -o -path '*/dist' -prune -o -path '*/src/*' -name '*.ts' -print | tar -cf - -T -) | tar -xf - -C "${TRIP}"
   case "${form}" in
     T1) printf '%s\n' 'export function plantedTimer(c: any) { const own = c.agents.x.userPath; return new Promise((resolve) => setTimeout(() => resolve(own), 1)); }' ;;
     T2) printf '%s\n' 'import { resolve } from "node:path";' 'export const plantedReset = () => ({ userPath: undefined });' 'export const plantedRoot = () => resolve(undefined as unknown as string);' ;;
     T3) printf '%s\n' 'import { relative as relativePath } from "node:path";' 'export function plantedReader(c: any, d: string) { const own = c.agents.x.identityPath; return relativePath(d, own); }' ;;
+    T4) printf '%s\n' 'export async function plantedDynamic(c: any, d: string) {' '  const { join } = await import("node:path");' '  const own = c.agents.x.userPath;' '  return join(d, own);' '}' ;;
   esac >"${TRIP}/packages/mindstone-gateway/src/planted-${form}.ts"
-  if [[ "${form}" == T3 ]]; then
-    node scripts/check-agent-file-paths.mjs "${TRIP}" >"${TEMP_RUNTIME}/tripwire-${form}.log" 2>&1 && fail W20 "the check passes with node:path's relative under another name given the setting (T3)"
-    grep -qE "packages/mindstone-gateway/src/planted-T3.ts:[0-9]+: R2 " "${TEMP_RUNTIME}/tripwire-${form}.log" || fail W20 "the check failed without naming the planted T3 reader: $(head -3 "${TEMP_RUNTIME}/tripwire-${form}.log" | tr '\n' ' ')"
+  if [[ "${form}" == T3 || "${form}" == T4 ]]; then
+    node scripts/check-agent-file-paths.mjs "${TRIP}" >"${TEMP_RUNTIME}/tripwire-${form}.log" 2>&1 && fail W20 "the check passes with node:path's $([[ "${form}" == T3 ]] && echo "relative under another name" || echo "join from a dynamic import") given the setting (${form})"
+    grep -qE "packages/mindstone-gateway/src/planted-${form}.ts:[0-9]+: R2 " "${TEMP_RUNTIME}/tripwire-${form}.log" || fail W20 "the check failed without naming the planted ${form} reader: $(head -3 "${TEMP_RUNTIME}/tripwire-${form}.log" | tr '\n' ' ')"
   else
     node scripts/check-agent-file-paths.mjs "${TRIP}" >"${TEMP_RUNTIME}/tripwire-${form}.log" 2>&1 || fail W20 "the check takes ${form} for a path call: $(head -3 "${TEMP_RUNTIME}/tripwire-${form}.log" | tr '\n' ' ')"
   fi
