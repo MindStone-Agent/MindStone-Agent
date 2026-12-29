@@ -12,6 +12,7 @@
 //   markers and STUB-SUMMARY sentinels it carried, its message count and size. What the model was sent, not
 //   what the caller logged.
 // - With STUB_DELAY_FILE set, while that file exists a turn's reply waits the milliseconds written in it.
+// - With STUB_SUMMARY_FAIL_FILE set, while that file exists a summary request is refused (HTTP 400).
 // Prints {"port": N} once listening; runs until killed.
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -30,6 +31,9 @@ const LENGTH_EVERY = Number(process.env.STUB_LENGTH_EVERY ?? 1);
 // STUB_DELAY_FILE: while that file exists, a turn's reply (not a summary's) waits the milliseconds written in it, so
 // two conversations' turns are in flight at the same time (#510).
 const DELAY_FILE = process.env.STUB_DELAY_FILE;
+// STUB_SUMMARY_FAIL_FILE: while that file exists, a summary request is refused (HTTP 400, not retried) and recorded as
+// "summary_refused", so the compaction can't write its summary (#510).
+const SUMMARY_FAIL_FILE = process.env.STUB_SUMMARY_FAIL_FILE;
 let turnReplies = 0;
 /** What a provider counts for an image part (the same 4,800 characters Pi estimates). */
 const IMAGE_CHARS = 4800;
@@ -105,6 +109,12 @@ const server = createServer((req, res) => {
           code: "context_length_exceeded",
         },
       }));
+      return;
+    }
+    if (isSummary && SUMMARY_FAIL_FILE && existsSync(SUMMARY_FAIL_FILE)) {
+      if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ kind: "summary_refused", at: Date.now(), messageCount: conversation.length, markers, summarySentinels })}\n`);
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "stub: summary refused for this test", type: "invalid_request_error", code: "stub_summary_refused" } }));
       return;
     }
     let reply;

@@ -841,6 +841,8 @@ const BOOKKEEPING_EVENTS = new Set([
   "identity_formation_prompted",
   "handoff_replayed",
   "context_window_pruned",
+  // Pi's compaction record on the pi-session route (#510): about the session, not said in it.
+  "pi_compaction",
   "auto_compact_warning",
   "routing_not_implemented",
   "setup_incomplete",

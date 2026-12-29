@@ -7,11 +7,13 @@
 #      counts are what was sent.
 #   2. auto_compact: when Pi summarizes, the transcript records it, on the turn it happened, with its reason.
 #   In every conversation, each pruned event is the Pi window's own (source "pi-session"), at most one per turn: the
-#   gateway's window over the transcript writes none on this route, before the turn or after it.
+#   gateway's window over the transcript writes none on this route.
 #   3. Two conversations at once, with the same sliding window: the window's cut is told only to the turn of the
 #      session it cut. "pair-a" is long enough to be cut on every turn; each of its last four turns starts while a turn
 #      of the short "pair-b" is waiting for its reply (the stub holds turn replies 1.5 s, and records when each request
 #      arrived, which shows the overlap). "pair-b" is never cut, so it gets no pruned event.
+#   4. auto_compact with every summary request refused: the compaction leaves older messages out without a summary
+#      (the gateway's fallback, #642), and its event says so (fallback: true) instead of saying Pi summarized.
 # Each check prints "FAIL <name>" when it fails (scripts/smoke-context-events-mutation.sh reads them).
 # Binds gateway port base+148; the stub picks a free port. Synthetic key only, no live model.
 set -euo pipefail
@@ -36,7 +38,7 @@ BASE="http://127.0.0.1:${GATEWAY_PORT}"
 WINDOW=128000
 export STUB_LONG_RECORD="${TEMP_RUNTIME}/requests.jsonl"
 : >"${STUB_LONG_RECORD}"
-STUB_DELAY_FILE="${TEMP_RUNTIME}/stub-delay" STUB_LONG_WINDOW="${WINDOW}" node "${PROJECT_ROOT}/scripts/stub-long-conversation.mjs" >"${TEMP_RUNTIME}/stub.json" &
+STUB_DELAY_FILE="${TEMP_RUNTIME}/stub-delay" STUB_SUMMARY_FAIL_FILE="${TEMP_RUNTIME}/stub-summary-fail" STUB_LONG_WINDOW="${WINDOW}" node "${PROJECT_ROOT}/scripts/stub-long-conversation.mjs" >"${TEMP_RUNTIME}/stub.json" &
 stub_pid=$!
 for _ in $(seq 1 50); do [[ -s "${TEMP_RUNTIME}/stub.json" ]] && break; sleep 0.1; done
 export STUB_URL="http://127.0.0.1:$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).port)' "${TEMP_RUNTIME}/stub.json")/v1"
@@ -96,6 +98,10 @@ for n in 1 2 3 4; do
   wait "${b_pid}"
 done
 rm -f "${TEMP_RUNTIME}/stub-delay"
+# 4. A compaction whose summary can't be written.
+: >"${TEMP_RUNTIME}/stub-summary-fail"
+scenario fallback 24 '{"mode":"auto_compact"}'
+rm -f "${TEMP_RUNTIME}/stub-summary-fail"
 
 node - "${STUB_LONG_RECORD}" "${DATA}/transcripts" <<'NODE'
 const fs = require("fs");
@@ -163,18 +169,24 @@ const overlapped = [1, 2, 3, 4].filter((n) => {
   const b = pairB.find((r) => newest(r) === 100 + n);
   const a = pairA.find((r) => newest(r) === 16 + n);
   const cut = (aEvents[16 + n] ?? []).some((e) => e.metadata?.event === "context_window_pruned");
-  return b && a && cut && a.at > b.at && a.at - b.at < 1500;
+  return b && a && cut && a.at - b.at > 50 && a.at - b.at < 1500;
 });
 check("pair-a was cut while a pair-b turn was in flight (the test's own precondition)", overlapped.length > 0, JSON.stringify({ a: pairA.slice(-4).map((r) => ({ turn: newest(r), at: r.at })), b: pairB.map((r) => ({ turn: newest(r), at: r.at })) }));
 const bPruned = Object.entries(bEvents).filter(([, list]) => list.some((e) => e.metadata?.event === "context_window_pruned")).map(([t]) => Number(t));
 check("no pruned event in a conversation the window never cut, while another conversation was cut", pairB.length === 4 && bPruned.length === 0, `pair-b requests ${pairB.length}, pruned events on its turns ${JSON.stringify(bPruned)}`);
 // Every conversation: a pruned event on this route is the Pi window's, never the gateway's own window over the
 // transcript (it fires on turns the Pi window also cuts, so the checks above can't tell the two apart).
-const strays = ["window", "compact", "pair-a", "pair-b"].flatMap((scenario) => Object.entries(eventsByTurn(scenario)).flatMap(([t, list]) => {
+const strays = ["window", "compact", "pair-a", "pair-b", "fallback"].flatMap((scenario) => Object.entries(eventsByTurn(scenario)).flatMap(([t, list]) => {
   const pruned = list.filter((e) => e.metadata?.event === "context_window_pruned");
   return pruned.filter((e) => e.metadata?.source !== "pi-session").map(() => `${scenario} turn ${t}: not the Pi window's`).concat(pruned.length > 1 ? [`${scenario} turn ${t}: ${pruned.length} pruned events`] : []);
 }));
 check("every pruned event is the Pi window's own, at most one per turn", strays.length === 0, JSON.stringify(strays.slice(0, 6)));
+
+// 4. A compaction whose summary was refused: its event says the messages were left out without one.
+const refused = (byScenario.fallback ?? []).filter((r) => r.kind === "summary_refused");
+const fallbackEvents = Object.values(eventsByTurn("fallback")).flat().filter((e) => e.metadata?.event === "pi_compaction");
+check("a summary was refused on this run (the test's own precondition)", refused.length > 0, "no summary request was refused");
+check("a compaction left out without a summary says so", fallbackEvents.length > 0 && fallbackEvents.every((e) => e.metadata?.fallback === true && /without a summary/.test(e.text) && !/Pi summarized/.test(e.text)), JSON.stringify(fallbackEvents.map((e) => ({ text: e.text, metadata: e.metadata }))).slice(0, 600));
 if (failed > 0) { console.log(`${failed} check(s) failed`); process.exit(1); }
 NODE
 echo "Context events smoke test passed."

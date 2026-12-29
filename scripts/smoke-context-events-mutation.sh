@@ -42,13 +42,14 @@ anchors_only || echo "unmutated copy: smoke passes (${CHECKS} checks)"
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
 the core window's pruned event is written after a pi-session turn again|packages/mindstone-gateway/src/index.ts|    } else if (route.promptWindow.pruneEvent) {|    }\n    if (route.promptWindow.pruneEvent) {|every pruned event is the Pi window's own
-the core window's pruned event is written before a pi-session turn again|packages/mindstone-gateway/src/index.ts|  if (result.pruneEvent && resolveRoutingMode(input.config) !== "pi-session") {|  if (result.pruneEvent) {|every pruned event is the Pi window's own
 the window's cut isn't reported|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|        runtime?.windowCut?.({|        void runtime;\n        void ({|a pruned event is written for every turn whose request left messages out
 the window's cut is told to every session's turn|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|        runtime?.windowCut?.({|        void runtime;\n        for (const other of compactionRuntimes.values()) other.windowCut?.({|no pruned event in a conversation the window never cut
 the turn drops the cuts it was told|packages/mindstone-gateway/src/pi-session-executor.ts|              contextPruned: windowCuts.slice(),|              contextPruned: windowCuts.slice(0, 0),|a pruned event is written for every turn whose request left messages out
 the event counts what the window was given, not what it sent|packages/mindstone-gateway/src/index.ts|        keptMessages: last.messagesAfter,|        keptMessages: last.messagesBefore,|the pruned event's counts are what was sent
 Pi's compactions aren't carried to the gateway|packages/mindstone-gateway/src/pi-session-executor.ts|      if (type === "compaction_end") capture.compactions.push(|      if (type === "compaction_end" && false) capture.compactions.push(|a compaction event is written on the turn Pi summarized
 the compaction event doesn't say why|packages/mindstone-gateway/src/index.ts|reason: compaction.reason ?? "unknown", retried|reason: "unknown", retried|the compaction event says why
+a fallback compaction is carried as summarized|packages/mindstone-gateway/src/pi-session-executor.ts|fallback: compactionRecordOf((event as { result?: unknown }).result)?.path === "fallback" });|fallback: false });|a compaction left out without a summary says so
+the compaction event says Pi summarized a fallback|packages/mindstone-gateway/src/index.ts|    const fallback = compaction.fallback === true;|    const fallback = false;|a compaction left out without a summary says so
 EOT
 
 survivors=()

@@ -391,7 +391,7 @@ export type PiSessionEventSummary = {
 type PiSessionEventCapture = {
   events: PiSessionEventSummary[];
   /** Each compaction the session finished or gave up this turn (#510), kept apart from `events`, which is capped. */
-  compactions: Array<{ reason?: string; aborted: boolean; failed: boolean; willRetry: boolean }>;
+  compactions: Array<{ reason?: string; aborted: boolean; failed: boolean; willRetry: boolean; fallback: boolean }>;
   eventCounts: Record<string, number>;
   assistantTexts: string[];
   /** Each assistant message that ended with text, in order; `brokeOff`: its model call failed or was aborted. */
@@ -650,6 +650,17 @@ export function piSessionCompactionRuntime(input: {
     noteFailure: input.onFailure,
     ...(input.onRequestTooLarge ? { requestTooLarge: input.onRequestTooLarge } : {}),
   };
+}
+
+/** What a turn did to what the model was sent (#510): the sliding window's cuts and Pi's compactions. */
+export type PiSessionTurnContext = { contextPruned: unknown[]; compactions: unknown[] };
+const turnContextOfError = new WeakMap<object, PiSessionTurnContext>();
+/**
+ * The context report of a turn that threw (#510): a compaction stays in the session whatever happens to the turn after
+ * it, so the gateway records it from the error as it does from a result. Undefined for any other error.
+ */
+export function piSessionTurnContextOfError(error: unknown): PiSessionTurnContext | undefined {
+  return error !== null && typeof error === "object" ? turnContextOfError.get(error) : undefined;
 }
 
 function compactionRecordOf(result: unknown): MindStoneCompactionRecord | undefined {
@@ -1897,7 +1908,8 @@ export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEv
         if (finished) capture.assistantMessages.push({ text: finished, brokeOff: summary.stopReason === "error" || summary.stopReason === "aborted" });
       }
       if (type === "tool_execution_end") capture.toolCalled = true;
-      if (type === "compaction_end") capture.compactions.push({ reason: summary.compactionReason, aborted: summary.compactionAborted === true, failed: Boolean(summary.errorMessage), willRetry: summary.compactionWillRetry === true });
+      // fallback: the gateway's compaction wrote it with no summary, the summary having failed (#642).
+      if (type === "compaction_end") capture.compactions.push({ reason: summary.compactionReason, aborted: summary.compactionAborted === true, failed: Boolean(summary.errorMessage), willRetry: summary.compactionWillRetry === true, fallback: compactionRecordOf((event as { result?: unknown }).result)?.path === "fallback" });
       if (event.type === "agent_end") {
         rememberAssistantText([...(event.messages ?? [])].reverse().find((message) => message.role === "assistant"));
       }
@@ -2508,7 +2520,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
               eventCounts: capture.eventCounts,
               events: capture.events,
               // What was done to what the model was sent this turn (#510): the sliding window's cuts, one per
-              // model call it cut, and Pi's compactions.
+              // request it cut (a retried call is a request of its own), and Pi's compactions.
               contextPruned: windowCuts.slice(),
               compactions: capture.compactions.slice(),
               assistantTexts: capture.assistantTexts,
@@ -2519,6 +2531,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
             },
           },
         };
+      } catch (error) {
+        // A turn that throws keeps its context report with the error (#510).
+        if (error !== null && typeof error === "object") turnContextOfError.set(error, { contextPruned: windowCuts.slice(), compactions: capture.compactions.slice() });
+        throw error;
       } finally {
         request.signal?.removeEventListener("abort", abortSession);
         unsubscribe?.();
