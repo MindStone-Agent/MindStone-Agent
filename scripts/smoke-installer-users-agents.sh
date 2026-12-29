@@ -34,6 +34,10 @@
 #      naming what the volume now holds (Users' agents read as on), and nothing starts
 #   I15 install-stack.sh --users-agents on, a fresh install where the verifier check can't run (so no Console key): the
 #      run stops with its own sentence before the step, nothing starts, nothing is written to the volume
+#   I16 install-stack.sh --users-agents off, a kept install where Users' agents are on, whose .env was saved by hand
+#      with a byte order mark and CRLF line endings, and whose gateway image is gone (the early read can't tell): the
+#      check in the image just built refuses it, and .env, gateway.env, compose.yml and librechat.yaml are byte for
+#      byte as they were (the rollback puts .env and the stack's files back from the copies made at the fetch)
 #   What changes (#555): the check prints what the plan does, by its actions: turning on prints core's
 #   turnOnBeforeFirstStart (turnOn without the restart sentence: nothing runs yet), and off on a new volume (the
 #   default, so no action) prints nothing (I1, I2); a refusal prints none (I3, I4); the installer shows them after the
@@ -415,6 +419,37 @@ RT="${VOLROOT}/ua15_gateway-runtime"
 check I15 "refused with its own sentence, not core's no-key one" '[[ "${rc}" == 1 && "${out}" == *"--users-agents on: the MindStone-Agent image just built couldn'"'"'t be checked for signed identity, so no Console key was set up. Run this again."* && "${out}" != *"${KEY_MISSING}"* ]]'
 check I15 "before the step: the check didn't run, nothing started, nothing written to the volume, nothing said of a change" '! grep -q "stack-users-agents.mjs" "${CALLS}" && ! started && [[ ! -e "${RT}/data/config.json" ]] && shown_none'
 rm -f "${CONSOLE_SIGNS}" "${UNCHECKED}"
+
+echo "== I16 install-stack.sh --users-agents off, a kept install whose .env was saved with a byte order mark and CRLF =="
+# The kept install: installed with --users-agents on and a Console that signs, so its volume's config says on.
+: >"${CONSOLE_SIGNS}"
+I16="${TMP_DIR}/i16"
+install "${I16}" ua16 --users-agents on
+check I16 "the kept install finishes, with Users' agents on in its volume" '[[ "${rc}" == 0 ]] && json "${VOLROOT}/ua16_gateway-runtime/data/config.json" "c.multiUser.enabled === true"'
+# Then .env saved by hand in an editor that writes a byte order mark and CRLF line endings, and compose.yml and
+# librechat.yaml as an earlier release had them (this run's come from the checkouts). The gateway image is gone, so the
+# early read can't tell what the volume holds, and the check in the image just built is what refuses.
+{ printf '\357\273\277'; awk '{ printf "%s\r\n", $0 }' "${I16}/.env"; } >"${I16}/.env.edited"
+chmod 600 "${I16}/.env.edited"
+mv -f "${I16}/.env.edited" "${I16}/.env"
+printf '# as an earlier release had it\n' >>"${I16}/compose.yml"
+printf '# as an earlier release had it\n' >>"${I16}/librechat.yaml"
+rm -rf "${VOLROOT}/ua16_gateway-runtime.image"
+four_sums() { (cd "${I16}" && shasum -a 256 .env gateway.env compose.yml librechat.yaml); }
+before="$(four_sums)"
+vol_before="$(tree_sum "${VOLROOT}/ua16_gateway-runtime")"
+bom="$(head -c 3 "${I16}/.env" | od -An -tx1 | tr -d ' \n')"
+crlf_lines="$(grep -c $'\r$' "${I16}/.env" || true)"
+all_lines="$(wc -l <"${I16}/.env" | tr -d ' ')"
+check I16 "the hand-saved .env starts with a byte order mark and ends every line with CRLF" '[[ "${bom}" == efbbbf && "${all_lines}" -gt 0 && "${crlf_lines}" == "${all_lines}" ]]'
+# Rerun with --users-agents off. The refs and Ollama's address are given on the command line: a value read from a
+# CRLF .env ends in a carriage return, which the ref and URL checks refuse before anything is written, so without them
+# the run would stop there and never reach the fetch.
+install "${I16}" ua16 --users-agents off --ref main --console-ref main --ollama-url "http://host.docker.internal:11434/v1"
+check I16 "--users-agents off is refused by the check in the image just built, with the existing-install sentence; the change doesn't run and nothing starts" '[[ "${rc}" == 1 && "${out}" == *"STUB: the check step runs"* && "${out}" == *"--users-agents off: ${EXISTING}"* ]] && ! grep -q "stack-users-agents.mjs apply" "${CALLS}" && ! started'
+check I16 ".env (its byte order mark and CRLF included), gateway.env, compose.yml and librechat.yaml are byte for byte as they were" '[[ "$(four_sums)" == "${before}" ]]'
+check I16 "the volume is unchanged" '[[ "$(tree_sum "${VOLROOT}/ua16_gateway-runtime")" == "${vol_before}" ]]'
+rm -f "${CONSOLE_SIGNS}"
 
 completed=1
 if [[ "${FAILED}" -gt 0 ]]; then echo "Installer users agents smoke test failed: ${FAILED} check(s)."; exit 1; fi
