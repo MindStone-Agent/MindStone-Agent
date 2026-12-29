@@ -438,9 +438,9 @@ GW_IMAGE_DIR="${VOLROOT}/image-registry.example.com_team_mindstone-gateway_842"
 : >"${CONSOLE_SIGNS}"
 install "${TMP_DIR}/i16" ua16
 check I16 "the first install finishes" '[[ "${rc}" == 0 ]]'
+printf 'services:\n  gateway:\n    image: %s\n' "${GW_IMAGE}" >"${TMP_DIR}/i16/compose.override.yml"
 # docker compose down -v --rmi local: the volumes and the local images go.
 rm -rf "${VOLROOT}/ua16_gateway-runtime" "${VOLROOT}/ua16_gateway-runtime.image"
-printf 'services:\n  gateway:\n    image: %s\n' "${GW_IMAGE}" >"${TMP_DIR}/i16/compose.override.yml"
 : >"${UNCHECKED}"
 install "${TMP_DIR}/i16" ua16
 check I16 "the trigger holds: the override's image was built, and Compose's own name was not" '[[ -d "${GW_IMAGE_DIR}" && ! -e "${VOLROOT}/ua16_gateway-runtime.image" ]]'
@@ -450,8 +450,8 @@ rm -f "${UNCHECKED}"
 # with its config, stays). Its own build makes the override's image again (the first case's is removed first).
 install "${TMP_DIR}/i16b" ua16b --users-agents on
 check I16 "the first install with Users' agents on finishes" '[[ "${rc}" == 0 && -f "${VOLROOT}/ua16b_gateway-runtime/data/config.json" ]]'
-rm -rf "${VOLROOT}/ua16b_gateway-runtime.image" "${GW_IMAGE_DIR}"
 printf 'services:\n  gateway:\n    image: %s\n' "${GW_IMAGE}" >"${TMP_DIR}/i16b/compose.override.yml"
+rm -rf "${VOLROOT}/ua16b_gateway-runtime.image" "${GW_IMAGE_DIR}"
 : >"${UNCHECKED}"
 install "${TMP_DIR}/i16b" ua16b
 check I16 "Users' agents read as on with the override's image: refused with the on sentence, not as unreadable, and nothing starts" '[[ "${rc}" == 1 && "${out}" == *"The MindStone-Agent image just built couldn'"'"'t be checked for signed identity (docker compose run gateway failed; see above), which Users'"'"' agents need."* && "${out}" != *"couldn'"'"'t be read from the gateway'"'"'s config.json"* ]] && grep -qF -- "docker run --rm -i --network none --entrypoint node -v ua16b_gateway-runtime:/v:ro ${GW_IMAGE} -" "${CALLS}" && [[ -d "${GW_IMAGE_DIR}" && ! -e "${VOLROOT}/ua16b_gateway-runtime.image" ]] && ! started'
