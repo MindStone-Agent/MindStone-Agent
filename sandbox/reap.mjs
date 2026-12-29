@@ -8,7 +8,7 @@
 //   (a) it is PID 1 of the process namespace /proc shows (a container run without an init), or
 //   (b) its parent is PID 1 and PID 1 is docker-init (the stack's `init: true`) or tini.
 // Anywhere else (run directly on a host, where PID 1 is systemd, or under another init) it reaps nothing. The pid is
-// read from /proc/self/stat, never process.pid: in a PID namespace made without mounting its own /proc (`unshare
+// read from /proc/self/stat, not process.pid: in a PID namespace made without mounting its own /proc (`unshare
 // --pid --fork`), process.pid is 1 while /proc still lists the host's processes, and the decision must come from the
 // same view as the table the reaper would act on. There, /proc/self shows the host pid, so the server isn't PID 1.
 //

@@ -2,8 +2,8 @@
 # Mutation check for the stray reaper (#659, #848). Each keep rule, the walk's guards, the passes, the parser, each
 # condition of where it reaps (rule 0) and the test-only /proc root's guards are broken in a copy, and
 # scripts/smoke-sandbox-reaper.sh must fail on the check named for it. A mutant that leaves the test green, or fails
-# it only some other way, fails this check. A mutant whose copy doesn't parse is an error, never a kill. The working
-# tree is never changed.
+# it only some other way, fails this check. A mutant whose copy doesn't parse is an error, not a kill. The working
+# tree is left as it is.
 #   - K, R and P (sandbox/reap.mjs: the keep rules, the passes, the parser) run part 1 of the smoke (made-up tables):
 #     no server, no port, any OS.
 #   - G1 to G6 and W1 run part 2: the real server copy against a made-up /proc root, one port (base+90), any OS (W1
@@ -11,18 +11,20 @@
 #     and must fail on their D row there too. Under that root the server records the stops it would make and signals nothing, so a
 #     mutant that turns reaping on (G1 to G4) is judged there without stopping anything real. G6 makes that root signal
 #     for real; the tables name only the smoke's own canaries, held so a signalled one stays a zombie.
-#   - Part 3 (the server on this host) is never run with a mutant here: on a bare host, a mutant that reaps would stop
+#   - Part 3 (the server on this host) isn't run with a mutant here: on a bare host, a mutant that reaps would stop
 #     other people's processes. Its host rows judge the mutants that turn reaping on only inside the image script's
 #     host-analog container (I4, PID 1 bash). With SANDBOX_REAPER_MUTATION_DOCKER=1 on a machine with Docker, each
 #     mutant with a container row also runs scripts/smoke-sandbox-reaper-image.sh with its server copy mounted, and
 #     must fail there too; without it those container rows are listed by name as not run here.
 #   G1 the self check (a) dropped              F1, D1        container: I1's reaping-on control
+#   G1b no self check: (a) accepts any pid     F4, D4        container: I4 (host-analog)
 #   G2 the parent check of (b) dropped         F5, D5        container: I3
 #   G3a the init-name list accepts any name    F4, D4        container: I4 (host-analog)
 #   G3b docker-init dropped from the list      F2, D2        container: I2's reaping-on control
 #   G3c tini dropped from the list             F3, D3
 #   G4 always on: the gate removed, the "off" line left       F4 (a stop recorded)   container: I4 (host-analog)
-#   G5 the made-up root honoured without the test variable    F6
+#   G5 the made-up root honored without the test variable     F6
+#   K7f rule 4's "started before the server" keep dropped, with the real server     F1b, T3
 #   G6 the made-up root signals for real                      F7 (the canary C1 is gone)
 #   W1 the bound back to the finishing command's start        F1 (C1 started after the server, before the command,
 #                                                             isn't recorded)            container: I1's L5
@@ -37,7 +39,7 @@ echo "== Sandbox stray reaper mutation check (#659, #848) =="
 COPY="${WORK}/reap.mjs"
 SERVER_DIR="${WORK}/server"
 run_test() { REAP_MODULE="${COPY}" SANDBOX_REAPER_SYNTHETIC_ONLY=1 ./scripts/smoke-sandbox-reaper.sh >"${WORK}/test.log" 2>&1; }
-# Part 2 only, never part 3: the server copy runs only against the made-up /proc root.
+# Part 2 only, not part 3: the server copy runs only against the made-up /proc root.
 run_fake() { SERVER="${SERVER_DIR}/server.mjs" SANDBOX_REAPER_PARTS="2" ./scripts/smoke-sandbox-reaper.sh >"${WORK}/test.log" 2>&1; }
 # edit FILE FIND REPLACE: FIND (\n is a line break) must occur exactly once.
 edit() {
@@ -116,12 +118,14 @@ if [[ ${reap_total} -eq 0 ]] && ! anchors_only; then echo "no reap.mjs mutant wa
 SERVER_MUTANTS=""
 IFS= read -r -d '' SERVER_MUTANTS <<'EOT' || true
 G1 the self check (a) is dropped@@reap.mjs@@  if (self.pid === 1) return { on: true, reason: "PID 1 of this process namespace" };\n@@@@F1 (a) its own entry says pid 1: reaping on, C1 recorded, C2 not@@D1 the server as PID 1 of its namespace reaps@@I1
+G1b no self check: (a) accepts any pid, so reaping is always on@@reap.mjs@@  if (self.pid === 1) return@@  if (true) return@@F4 parent 1 and PID 1 is systemd: reaping off, nothing recorded@@D4 a child of PID 1 named systemd doesn't reap@@I4
 G2 the parent check of (b) is dropped@@reap.mjs@@  if (self.ppid === 1 && INITS.has(init))@@  if (INITS.has(init))@@F5 parent 7 under docker-init: reaping off, nothing recorded@@D5 under docker-init, a server whose parent isn't PID 1 doesn't reap@@I3
 G3a the init-name list accepts any name@@reap.mjs@@  if (self.ppid === 1 && INITS.has(init))@@  if (self.ppid === 1 && true)@@F4 parent 1 and PID 1 is systemd: reaping off, nothing recorded@@D4 a child of PID 1 named systemd doesn't reap@@I4
 G3b docker-init is dropped from the init list@@reap.mjs@@export const INITS = new Set(["docker-init", "tini"]);@@export const INITS = new Set(["tini"]);@@F2 (b) parent 1 and PID 1 is docker-init: reaping on, C1 recorded@@D2 a child of docker-init (PID 1) reaps@@I2
 G3c tini is dropped from the init list@@reap.mjs@@export const INITS = new Set(["docker-init", "tini"]);@@export const INITS = new Set(["docker-init"]);@@F3 (b) parent 1 and PID 1 is tini: reaping on, C1 recorded@@D3 a child of tini (PID 1) reaps@@
 G4 always on: the gate is removed and the "off" line left as it is@@server.mjs@@  if (!REAPING.on) return;\n@@@@F4 parent 1 and PID 1 is systemd: reaping off, nothing recorded@@@@I4
-G5 the made-up root is honoured without the test variable@@server.mjs@@  if (process.env.MINDSTONE_SANDBOX_FAKE_PROC_TEST !== "1") {@@  if (false) {@@F6 the made-up root without the test variable: exit 1, "test-only", nothing listening@@@@
+G5 the made-up root is honored without the test variable@@server.mjs@@  if (process.env.MINDSTONE_SANDBOX_FAKE_PROC_TEST !== "1") {@@  if (false) {@@F6 the made-up root without the test variable: exit 1, "test-only", nothing listening@@@@
+K7f starting before the server doesn't keep, with the real server@@reap.mjs@@      if (!(cur.start >= serverStart)) return true;\n@@@@F1b kept under the made-up root: C2 (started before the server) and C3 (whose parent started before it)@@T3 a child of init started before the server stays@@
 G6 the made-up root signals for real@@server.mjs@@      : (pid) => console.log(`[mindstone-sandbox] test: would stop pid ${pid}`),@@      : (pid) => { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } },@@F7 C1, recorded under the made-up root, is still running: nothing was signalled@@@@
 EOT
 DOCKER_JUDGE="${SANDBOX_REAPER_MUTATION_DOCKER:-0}"
@@ -170,7 +174,8 @@ judge() {
     survivors+=("${name} (not killed by ${row})")
   fi
 }
-fresh_copy() { rm -rf "${SERVER_DIR}"; mkdir -p "${SERVER_DIR}"; cp sandbox/*.mjs "${SERVER_DIR}/"; }
+# Readable by any uid: a container row mounts the copy and runs it as the image's user, whatever this host's uid is.
+fresh_copy() { rm -rf "${SERVER_DIR}"; mkdir -p "${SERVER_DIR}"; cp sandbox/*.mjs "${SERVER_DIR}/"; chmod 755 "${SERVER_DIR}"; chmod 644 "${SERVER_DIR}"/*.mjs; }
 
 # The unmutated copy first: a kill only counts where part 2 passes without the mutant (part 1 passed above).
 if ! anchors_only; then

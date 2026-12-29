@@ -200,7 +200,7 @@ async function readProc() {
 }
 
 // A test-only /proc root (#848): scripts/smoke-sandbox-reaper.sh points the server at a folder of made-up /proc
-// entries to check the reaper's decision and selection with the real server on any host. It is honoured only with
+// entries to check the reaper's decision and selection with the real server on any host. It is honored only with
 // MINDSTONE_SANDBOX_FAKE_PROC_TEST=1 as well; the root alone stops the server before it listens. Under it the reaper
 // logs the pids it would stop and signals nothing, since a made-up table's pids can belong to real processes.
 const FAKE_PROC_ROOT = (() => {
