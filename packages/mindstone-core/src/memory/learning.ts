@@ -18,6 +18,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { join, relative } from "node:path";
 import type { MindStoneConfig } from "../config/index.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
+import { agentDataDir } from "../paths/agent.js";
 import { fileMemoryDirectory, LEARNED_MEMORY_ID_PREFIX, parseMarkdown } from "./file-memory.js";
 import { redactSecrets } from "./redact.js";
 import { readIsolatedModelsConfig } from "../provider/local-models.js";
@@ -366,6 +367,8 @@ export type LearnedMemoryWrite = {
    * model decided or wrote it; the text is the owner's verbatim quote. Absent: implicit learning.
    */
   source?: "agent_save";
+  /** When the owner sent the message a memory was saved from (#407: it may be an earlier message of the conversation). */
+  sourceMessageAt?: string;
   now?: Date;
 };
 
@@ -402,6 +405,7 @@ export function writeLearnedMemory(input: LearnedMemoryWrite): { id: string; fil
     `source_message_ids: ${frontmatterValue(decision.source_message_ids.join(", "))}`,
     `why: ${frontmatterValue(JSON.stringify(why), 2000)}`,
     ...(input.source ? [`source: ${input.source}`] : []),
+    ...(input.sourceMessageAt ? [`source_message_at: ${frontmatterValue(input.sourceMessageAt, 40)}`] : []),
     ...(input.decisionModel !== undefined ? [`decision_model: ${frontmatterValue(input.decisionModel, 200)}`] : []),
     ...(input.writerModel !== undefined ? [`writer_model: ${frontmatterValue(input.writerModel, 200)}`] : []),
     "---",
@@ -550,7 +554,7 @@ export function listLearnedMemories(options: {
       next = items[items.length - 1]!.id;
       break;
     }
-    const item = readLearnedFile(join(root, relativeFileFor(id)), id, paths.dataDir, options.include);
+    const item = readLearnedFile(join(root, relativeFileFor(id)), id, agentDataDir(paths), options.include);
     if (item) items.push(item);
   }
   return { items, ...(next ? { next } : {}) };
@@ -588,7 +592,7 @@ export function undoLearnedMemory(options: {
     const seen = existsSync(file) ? accepted(file) : existsSync(undone) ? accepted(undone) : true;
     if (!seen) return { ok: false, status: 404, error: "no such learned memory" };
   }
-  const item = existsSync(file) ? readLearnedFile(file, options.id, (options.paths ?? runtimePathsFromEnv()).dataDir) : undefined;
+  const item = existsSync(file) ? readLearnedFile(file, options.id, agentDataDir(options.paths ?? runtimePathsFromEnv())) : undefined;
   if (!item) {
     if (existsSync(undone)) return { ok: false, status: 409, error: "that learned memory was already undone" };
     return { ok: false, status: 404, error: "no such learned memory" };

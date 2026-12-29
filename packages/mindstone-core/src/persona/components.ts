@@ -102,6 +102,17 @@ export function isRealDirectory(path: string): boolean {
 }
 
 /**
+ * A persona's private-KB folder, when a turn may read it: the persona's id is one folder name, its folder is a real
+ * directory on disk under exactly that name, and its `knowledgebases` folder is not a link. The one check for both
+ * resolveTurnComponents and knowledgebasesForTurn's persona knowledge base grant (#766), so the two can't drift.
+ */
+export function personaPrivateKnowledgebasesDir(persona: { id: string; dir: string }): string | undefined {
+  return isSafeComponentId(persona.id) && isRealDirectory(persona.dir) && isExactEntry(persona.dir)
+    ? readablePersonaKnowledgebasesDir(persona.dir)
+    : undefined;
+}
+
+/**
  * The components in play for one turn. Nothing changes when no persona
  * answers: every skill and every global KB, and a workflow step's lists are
  * only logged, as before. A persona that should answer but doesn't load
@@ -132,15 +143,47 @@ export function resolveTurnComponents(params: {
   if (!persona) return {};
   const skills = narrow(persona.skills.length ? unique(persona.skills) : undefined, decision?.skills);
   const globalKnowledgebases = persona.knowledgebases.length ? unique(persona.knowledgebases) : undefined;
-  const privateDir = params.privateAllowed && isSafeComponentId(persona.id) && isRealDirectory(persona.dir) && isExactEntry(persona.dir)
-    ? readablePersonaKnowledgebasesDir(persona.dir)
-    : undefined;
+  const privateDir = params.privateAllowed ? personaPrivateKnowledgebasesDir(persona) : undefined;
   return {
     personaId: persona.id,
     ...(skills ? { skills } : {}),
     ...(globalKnowledgebases ? { globalKnowledgebases } : {}),
     ...(decision?.knowledgebases.length ? { stepKnowledgebases: unique(decision.knowledgebases) } : {}),
     ...(privateDir ? { privateKnowledgebases: { personaId: persona.id, dir: privateDir } } : {}),
+  };
+}
+
+/** A list capped by another; an absent list means "everything" on either side. */
+function capList(own: string[] | undefined, cap: string[] | undefined): string[] | undefined {
+  if (!cap) return own;
+  if (!own) return [...cap];
+  return own.filter((id) => cap.includes(id));
+}
+
+/**
+ * A delegated child's components when its agent has a persona of its own (#534): that
+ * persona's skills and knowledge bases, never more than the asking turn had.
+ * - Skills and global KBs: the child persona's list narrowed to the parent's (absent: everything).
+ * - A workflow step's KB list on the parent turn narrows the child too.
+ * - Private KBs: only when the parent turn searched the same persona's private KBs; another
+ *   persona's private KBs are never reachable from the parent turn, so the child gets none.
+ * - A child persona that failed to load gets nothing (as resolveTurnComponents gives it).
+ */
+export function capTurnComponents(own: MindStoneTurnComponents, parent: MindStoneTurnComponents): MindStoneTurnComponents {
+  if (own.loadFailed) return own;
+  const skills = capList(own.skills, parent.skills);
+  const globalKnowledgebases = capList(own.globalKnowledgebases, parent.globalKnowledgebases);
+  const privateKnowledgebases = own.privateKnowledgebases
+    && parent.privateKnowledgebases?.personaId === own.privateKnowledgebases.personaId
+    && parent.privateKnowledgebases.dir === own.privateKnowledgebases.dir
+    ? own.privateKnowledgebases
+    : undefined;
+  return {
+    ...(own.personaId ? { personaId: own.personaId } : {}),
+    ...(skills ? { skills } : {}),
+    ...(globalKnowledgebases ? { globalKnowledgebases } : {}),
+    ...(parent.stepKnowledgebases ? { stepKnowledgebases: [...parent.stepKnowledgebases] } : {}),
+    ...(privateKnowledgebases ? { privateKnowledgebases } : {}),
   };
 }
 

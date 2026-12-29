@@ -24,13 +24,13 @@ export type IntegrationBuilderBrief = {
 export const INTEGRATION_BUILDER_SKILL: MindStoneSkillDefinition = {
   id: "integration-builder",
   label: "Integration Builder",
-  description: "Builds integration briefs and implementation checklists for APIs, webhooks, channel adapters, tools, automations, and agent bridges.",
+  description: "Plans a connection between the agent and an outside system (an API, a webhook, a chat app, a tool or an automation): a brief with the safety checks and a step-by-step implementation checklist.",
   whenToUse: [
-    "creating a new API/client integration",
-    "designing a webhook or event-ingest surface",
-    "planning a channel adapter or messaging bridge",
-    "adding a tool surface that touches external systems",
-    "turning an automation idea into a safe implementation plan",
+    "Someone asks to connect the agent or their systems to an outside API, service or app",
+    "Someone asks to receive webhooks or events from another system",
+    "Someone asks to bring a new chat or messaging app to the agent",
+    "Someone asks for a new tool that reads from or writes to an outside system",
+    "Someone has an automation idea and wants a safe plan to build it",
   ],
   outputs: [
     "interface map",

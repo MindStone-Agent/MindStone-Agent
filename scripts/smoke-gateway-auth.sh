@@ -99,7 +99,7 @@ await expect("/v1/responses", {
   method: "POST",
   headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
   body: JSON.stringify({ model: "mindstone/default", input: "token auth authorized responses" }),
-}, 501);
+}, 503);
 NODE
 stop_gateway
 
@@ -133,7 +133,7 @@ await expect("/v1/responses", {
   method: "POST",
   headers: { "content-type": "application/json", authorization: `Basic ${basic}` },
   body: JSON.stringify({ model: "mindstone/default", input: "password auth authorized responses" }),
-}, 501);
+}, 503);
 NODE
 stop_gateway
 

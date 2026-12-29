@@ -2,9 +2,9 @@
  * kb_search (#342 item 7): an explicit search of the knowledge bases, added to a turn as an SDK tool
  * in its metadata, as the memory tools are.
  *
- * What it searches: exactly the knowledge bases this turn's automatic recall would use, worked out
- * from the same turn components (the persona's global list, a workflow step's narrowing, the persona's
- * own private KBs on the turns that may have them), with the recall provider's own search
+ * What it searches: exactly the knowledge bases this turn's automatic recall uses, the turn's own
+ * `TurnKnowledgebases` (knowledgebasesForTurn, #530: the persona's global list, a workflow step's narrowing and the
+ * persona's own private KBs on the turns that may have them; a User agent's own Documents), with the recall provider's own search
  * (`KnowledgebaseRecallProvider`: by words, and by meaning where a KB has vectors from the install's
  * embedder). Nothing else is read: a private KB of another persona is never in the set.
  *
@@ -28,9 +28,7 @@ import {
   detectClassified,
   discoverKnowledgebaseRecall,
   kbSearchSettings,
-  knowledgebaseRecallSettings,
   KnowledgebaseRecallProvider,
-  knowledgebasesDirFromConfig,
   loadMindStoneKnowledgebase,
   logRecallUsage,
   maskDetectorHits,
@@ -43,8 +41,10 @@ import {
   type MemoryToolDefinition,
   type MemoryToolResult,
   type MindStoneConfig,
-  type MindStoneTurnComponents,
+  type KnowledgebaseRecall,
   type TurnClassification,
+  type TurnKnowledgebases,
+  type MindStoneRuntimePaths,
 } from "@mindstone-agent/core";
 
 export const KB_SEARCH_TOOL_NAME = "kb_search";
@@ -63,32 +63,31 @@ const KB_SEARCH_LISTED = 12;
 
 export type KbSearchTurn = {
   config: MindStoneConfig | undefined;
-  audience: "owner" | "non_owner" | "tenant";
+  /** The turn's agent store (#391): its knowledge bases are read only for it, and its recall-usage log gets the search's line. */
+  paths: MindStoneRuntimePaths;
+  audience: "owner" | "non_owner" | "tenant" | "agent_owner";
   /** The turn's recall scope (recallScope, else scope): hits are filtered by it as recall filters them. */
   scope?: Record<string, string>;
-  /** The turn's components (resolveTurnComponents, or a delegated child's parent's). */
-  components: Pick<MindStoneTurnComponents, "globalKnowledgebases" | "stepKnowledgebases" | "privateKnowledgebases">;
+  /** The turn's knowledge bases (knowledgebasesForTurn): all it reads, when the turn starts and at each call. */
+  knowledgebases: TurnKnowledgebases;
   /** The turn's classification, when classification is on: detector hits in results are masked. */
   classified?: TurnClassification;
   /** For tests: the embedder (default: the install's, as recall's). */
   embedder?: () => MemoryEmbeddingProvider | undefined;
 };
 
-/** The recall documents this turn's KB recall would search, from the same options. */
-function turnRecall(turn: KbSearchTurn, embedder?: MemoryEmbeddingProvider) {
-  return discoverKnowledgebaseRecall({
-    config: turn.config,
-    only: turn.components.globalKnowledgebases,
-    step: turn.components.stepKnowledgebases,
-    private: turn.components.privateKnowledgebases,
-    ...(embedder ? { embedder } : {}),
-  });
+/** The recall documents this turn's KB recall searches: the turn's own knowledge bases, read again on each call. */
+function turnRecall(turn: KbSearchTurn, embedder?: MemoryEmbeddingProvider): KnowledgebaseRecall {
+  return discoverKnowledgebaseRecall(turn.knowledgebases, { paths: turn.paths, ...(embedder ? { embedder } : {}) });
 }
 
 type KbListing = { id: string; personaId?: string; name: string; description?: string };
 
-/** The knowledge bases a set of recall documents comes from, each once, global ones first. */
-function knowledgebasesOf(documents: Array<{ metadata?: Record<string, unknown> }>, turn: KbSearchTurn): KbListing[] {
+/**
+ * The knowledge bases a set of recall documents comes from, each once, global ones first. Each KB's name is read from
+ * the folder its documents were read from (`kbDirOf`), never from a folder chosen here.
+ */
+function knowledgebasesOf(documents: Array<{ id: string; metadata?: Record<string, unknown> }>, recall: KnowledgebaseRecall): KbListing[] {
   const seen = new Map<string, KbListing>();
   for (const document of documents) {
     const id = document.metadata?.kbId;
@@ -96,7 +95,7 @@ function knowledgebasesOf(documents: Array<{ metadata?: Record<string, unknown> 
     const personaId = typeof document.metadata?.personaId === "string" ? document.metadata.personaId : undefined;
     const key = `${personaId ?? ""}:${id}`;
     if (seen.has(key)) continue;
-    const dir = personaId ? turn.components.privateKnowledgebases?.dir : knowledgebasesDirFromConfig(turn.config);
+    const dir = recall.kbDirOf?.(document.id);
     const loaded = dir ? loadMindStoneKnowledgebase(dir, id) : undefined;
     const kb = loaded?.ok ? loaded.kb : undefined;
     seen.set(key, { id, ...(personaId ? { personaId } : {}), name: kb?.name ?? id, ...(kb?.description ? { description: kb.description } : {}) });
@@ -152,11 +151,12 @@ export function kbSearchToolsForTurn(turn: KbSearchTurn): MemoryToolDefinition[]
   // A no-extensions install gets no tools the gateway adds, as with the memory tools.
   if (config?.routing?.pi?.noExtensions) return [];
   // The audiences KB recall serves (index.ts memoryRecall.enabled): never a non-owner's turn.
-  if (turn.audience !== "owner" && turn.audience !== "tenant") return [];
+  // A User agent's own turn too (#391), on the knowledge bases its store gives it (knowledgebasesForTurn).
+  if (turn.audience !== "owner" && turn.audience !== "tenant" && turn.audience !== "agent_owner") return [];
   const offered = turnRecall(turn);
   // Nothing to search: no tool (knowledgebases.recall.enabled false, no indexed KB, a persona that failed to load).
   if (offered.documents.length === 0) return [];
-  const listed = knowledgebasesOf(offered.documents, turn);
+  const listed = knowledgebasesOf(offered.documents, offered);
   const names = listed.slice(0, KB_SEARCH_LISTED).map(describeKnowledgebase);
   const more = listed.length - names.length;
   const policy = turn.classified?.loaded.policy;
@@ -194,7 +194,7 @@ export function kbSearchToolsForTurn(turn: KbSearchTurn): MemoryToolDefinition[]
       // ingested or removed since the turn started. The set is the turn's, never wider.
       const embedder = (turn.embedder ?? (() => createMemoryEmbeddingProvider(config)))();
       const recall = turnRecall(turn, embedder);
-      const available = knowledgebasesOf(recall.documents, turn);
+      const available = knowledgebasesOf(recall.documents, recall);
       if (available.length === 0) return textResult("Not searched: no knowledge base can be searched in this conversation now.", { error: "no_knowledgebase" });
       let documents = recall.documents;
       if (kb !== undefined) {
@@ -203,7 +203,7 @@ export function kbSearchToolsForTurn(turn: KbSearchTurn): MemoryToolDefinition[]
           return textResult(`Not searched: there is no knowledge base ${JSON.stringify(seenOutsideText(kb, 64))} here. This conversation can search: ${available.map((entry) => entry.id).join(", ")}.`, { error: "unknown_kb", knowledgebases: available.map((entry) => entry.id) });
         }
       }
-      const provider = new KnowledgebaseRecallProvider({ ...recall, documents }, { ...(embedder ? { embedder } : {}), ...knowledgebaseRecallSettings(config) });
+      const provider = new KnowledgebaseRecallProvider({ ...recall, documents }, { ...(embedder ? { embedder } : {}), ...turn.knowledgebases.settings });
       const raw = await provider.search({ text: query, limit: KB_SEARCH_CANDIDATES });
       // A source can come back by meaning and by words: the first copy (meaning) is kept. Scope as recall filters it.
       const seen = new Set<string>();
@@ -247,7 +247,7 @@ export function kbSearchToolsForTurn(turn: KbSearchTurn): MemoryToolDefinition[]
         ? `${leftOut} more result${leftOut === 1 ? "" : "s"} left out ${trimmedBy === "size" ? `to keep this under ${KB_SEARCH_MAX_OUTPUT_CHARS} characters` : `by limit ${limit}`}. Narrow the query${kb === undefined ? " or give kb" : ""} to see them.`
         : undefined;
       // Manual recall is logged as such (#36), with what was shown, as memory search logs its own. Fail-open.
-      logRecallUsage("manual", query, hits.slice(0, shown), new Set());
+      logRecallUsage("manual", query, hits.slice(0, shown), new Set(), turn.paths);
       return textResult(frameKbResult(`${JSON.stringify(seenOutsideText(query, 100))}${kb !== undefined ? ` in kb ${JSON.stringify(seenOutsideText(kb, 64))}` : ""}`, listing, note), {
         query,
         ...(kb !== undefined ? { kb } : {}),

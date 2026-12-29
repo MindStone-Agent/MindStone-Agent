@@ -1,5 +1,6 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { PERSONA_COMPONENT_LIMITS } from "../channels/approval.js";
 
 /**
  * A persona the agent proposes for itself (#105), held on a `persona_create`
@@ -25,12 +26,13 @@ export const PERSONA_PROPOSAL_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export const PERSONA_PROPOSAL_INSTRUCTIONS = [
   "# Proposing a persona",
   "When the user asks you to, or once identity formation has given you enough to go on, you can propose a working persona for yourself: your name, voice, working style and boundaries, and the skills, workflows and knowledge bases it works with. It is saved only if the owner approves it in the MindStone Console, and it takes effect only when they switch to it there.",
-  "Propose it by ending your reply with exactly one fenced code block, not inside any other block. Its first line is exactly ```mindstone-persona-proposal (no space or line break between the backticks and the name), then one line of JSON, then a line of three backticks. `id` is lowercase letters, digits and hyphens. The JSON looks like this:",
+  "Propose it by ending your reply with exactly one fenced code block, not inside any other block. Put it after your text, starting on a line of its own. Its first line is exactly ```mindstone-persona-proposal (no space or line break between the backticks and the name, and nothing after the name), then one line of JSON, then a line of three backticks to close it. `id` is lowercase letters, digits and hyphens. The JSON looks like this:",
   '{"id":"wren","name":"Wren","description":"One line on who this persona is.","voice":"How you speak.","workingStyle":"How you work with the user.","boundaries":["Something you will not do."]}',
-  "It can also carry `components`: existing skills, workflows and shared knowledge bases by id (listing none means all skills and all shared knowledge bases), and new ones it brings. List only ids that exist here: never an id from this example. Each new one is its own card that the owner approves after the persona. Bring a new skill only when the owner asked for one; otherwise list existing skills, or leave `skills` out. Limits: up to 3 new skills, each with the fields of a skill proposal and not an existing skill's id; up to 3 new workflows, each with a lowercase id and route or gate steps, none of which names a persona; up to 2 new private knowledge bases, each with a lowercase id and 1 to 5 sources of markdown `text` (at most 20,000 characters each), written as `{\"id\": ..., \"sources\": [{\"text\": ...}]}` with an id and text of your own. Don't list an id you also bring as new. If any part doesn't hold up, nothing is saved and your reply says why. For example:",
+  "It can also carry `components`: existing skills, workflows and shared knowledge bases by id (listing none means all skills and all shared knowledge bases), and new ones it brings. List only ids that exist here, and only the ones this persona needs: never an id from this example, and never every id just because it exists. Each new one is its own card that the owner approves after the persona. Bring a new skill only when the owner asked for one; otherwise list existing skills, or leave `skills` out. Limits: up to 3 new skills, each with the fields of a skill proposal and not an existing skill's id; up to 3 new workflows, each with a lowercase id and route or gate steps, none of which names a persona; up to 2 new private knowledge bases, each with a lowercase id and 1 to 5 sources of markdown `text` (at most 20,000 characters each), written as `{\"id\": ..., \"sources\": [{\"text\": ...}]}` with an id and text of your own. Don't list an id you also bring as new. If any part doesn't hold up, nothing is saved and your reply says why. For example:",
   '"components":{"skills":[],"workflows":[],"knowledgebases":[],"new":{"skills":[],"workflows":[],"privateKnowledgebases":[]}}',
   "The block is removed from what the user sees, so say in a sentence or two what the persona is. Don't say yourself that it is up for approval or where to approve it: where the owner reads your reply, that is added for them. A persona sets your voice, working style, and the skills, workflows and knowledge bases you use in it: it never overrides your core identity, the user's boundaries or safety rules. Don't claim it is active until the user says they switched to it.",
   "Once switched to, a persona is used in every chat, including other people's chats and connectors, so keep private details about the user out of it and out of its knowledge bases: those belong in USER.md.",
+  "Never propose a persona just to carry a name. A name the user gives you is a name change, proposed on its own (its format is in your instructions where you can propose one), not a persona.",
 ].join("\n");
 
 /** The ids a persona proposal can list (#160): what the owner has installed now. */
@@ -49,8 +51,12 @@ const CATALOG_SHOWN = 40;
  * The instruction for an owner's turn, with the ids that exist on this
  * install (#160): an agent that can't see them copies the example's.
  */
-export function personaProposalInstructions(catalog?: PersonaComponentCatalog): string {
-  if (!catalog) return PERSONA_PROPOSAL_INSTRUCTIONS;
+export function personaProposalInstructions(catalog?: PersonaComponentCatalog, lastProposalFeedback?: string): string {
+  // What happened to the proposal in the agent's last reply (#416): `lastPersonaProposalFeedback`'s line.
+  const feedback = lastProposalFeedback?.trim() ? [lastProposalFeedback.trim()] : [];
+  // Each list field's exact shape, with the code's own caps (#448: a list of objects where ids belong is refused).
+  const lists = `Each list is a JSON array: \`boundaries\` holds up to ${LIMITS.boundaries} one-line strings; \`components.skills\`, \`components.workflows\` and \`components.knowledgebases\` each hold up to ${PERSONA_COMPONENT_LIMITS.listed} ids as plain strings, never objects (for example "components":{"skills":["qa"]}, with an id that exists here); the lists under \`new\` hold whole new skills, workflows and knowledge bases as objects, within the limits above.`;
+  if (!catalog) return [PERSONA_PROPOSAL_INSTRUCTIONS, lists, ...feedback].join("\n");
   const shown = (ids: string[]) => {
     if (!ids.length) return "none";
     const head = ids.slice(0, CATALOG_SHOWN).join(", ");
@@ -58,11 +64,15 @@ export function personaProposalInstructions(catalog?: PersonaComponentCatalog): 
   };
   return [
     PERSONA_PROPOSAL_INSTRUCTIONS,
-    `On this install, the existing ids are: installed skills: ${shown(catalog.skills)}; workflows: ${shown(catalog.workflows)}; shared knowledge bases: ${shown(catalog.knowledgebases)}. List only these (or leave a list out), and in a new workflow's steps name only these skills and knowledge bases, or new ones the persona brings. A proposal that names any other id isn't saved, and your reply says which.`,
+    lists,
+    `On this install, the existing ids are: installed skills: ${shown(catalog.skills)}; workflows: ${shown(catalog.workflows)}; shared knowledge bases: ${shown(catalog.knowledgebases)}. List only the ones this persona needs from these, not all of them (or leave a list out: no skills listed means every skill), up to ${PERSONA_COMPONENT_LIMITS.listed} per list, and in a new workflow's steps name only these skills and knowledge bases, or new ones the persona brings. A listed id that isn't here is left out of the proposal, and your reply says which; a proposal whose lists end up empty, or whose new workflow names any other id, isn't saved.`,
+    ...feedback,
   ].join("\n");
 }
 
-const LIMITS = { name: 60, description: 300, voice: 1500, workingStyle: 1500, boundary: 300, boundaries: 12 };
+/** A persona proposal's text limits (the repair's shape text reads them too, #448). */
+export const PERSONA_PROPOSAL_TEXT_LIMITS = { name: 60, description: 300, voice: 1500, workingStyle: 1500, boundary: 300, boundaries: 12 } as const;
+const LIMITS = PERSONA_PROPOSAL_TEXT_LIMITS;
 
 /**
  * Characters an approver can't see: controls, format characters (bidi
@@ -88,9 +98,34 @@ function text(value: unknown, max: number, singleLine = false): string | undefin
   return trimmed;
 }
 
+/**
+ * The keys a persona proposal must carry to be valid: all of `all`, and at least one of `oneOf`
+ * (`parsePersonaProposal` checks them, then each value).
+ */
+export const PERSONA_PROPOSAL_REQUIRED_KEYS = { all: ["id", "name"], oneOf: ["voice", "workingStyle"] } as const;
+
+/**
+ * The keys that make JSON a persona proposal at all (#416 PM ruling: "the persona's name and persona
+ * text; `id` isn't needed for the shape"). A text-form block with them is a proposal, validated with
+ * PERSONA_PROPOSAL_REQUIRED_KEYS (a card when it holds up, the owner's note when it doesn't); one
+ * without them is text that mentions the fence, with no note.
+ */
+export const PERSONA_PROPOSAL_SHAPE_KEYS = { all: ["name"], oneOf: ["voice", "workingStyle"] } as const;
+
+function hasKeys(value: unknown, keys: { all: readonly string[]; oneOf: readonly string[] }): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return keys.all.every((key) => record[key] !== undefined) && keys.oneOf.some((key) => record[key] !== undefined);
+}
+
+/** A JSON value with a persona proposal's shape (PERSONA_PROPOSAL_SHAPE_KEYS), whatever its values. */
+export function hasPersonaProposalShape(value: unknown): boolean {
+  return hasKeys(value, PERSONA_PROPOSAL_SHAPE_KEYS);
+}
+
 /** The payload from a parsed proposal block, or undefined when it doesn't hold up. */
 export function parsePersonaProposal(value: unknown): PersonaProposalPayload | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  if (!hasKeys(value, PERSONA_PROPOSAL_REQUIRED_KEYS)) return undefined;
   const record = value as Record<string, unknown>;
   const id = typeof record.id === "string" ? record.id.trim() : "";
   if (!PERSONA_PROPOSAL_ID.test(id)) return undefined;

@@ -15,6 +15,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-classification-mutation.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 echo "== Classification mutation check =="
 
 # The copy: everything but node_modules, vendor and .git; node_modules entries are links to this
@@ -46,8 +47,8 @@ run_smoke() {
 }
 
 # The unmutated copy passes first, or nothing below means anything.
-if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated copy: smoke passes"
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes"
 
 # name | file | text to find (exactly once) | replacement
 # (read, not $(cat <<EOF): bash 3.2 misparses a quote inside a heredoc in a command substitution.)
@@ -56,7 +57,7 @@ IFS= read -r -d '' MUTANTS <<'EOF' || true
 refuse path (gateway)|packages/mindstone-gateway/src/index.ts|  if (classified?.outcome.outcome === "refuse") {|  if (classified?.outcome.outcome === "refuse" && (false as boolean)) {
 route path (gateway)|packages/mindstone-gateway/src/index.ts|  if (classified?.outcome.outcome === "route") model = { ...model, id: classified.outcome.model };|  if (classified?.outcome.outcome === "route" && (false as boolean)) model = { ...model, id: classified.outcome.model };
 sticky level (the conversation level read back)|packages/mindstone-core/src/classification/turn.ts|    sessionLevel: sidecar ? sidecarLevel(policy, sidecar, rewind) : undefined,|    sessionLevel: undefined,
-rewind lowers the level when it settles|packages/mindstone-gateway/src/index.ts|              lowerConversationLevelForRewind({ sessionKey: input.sessionKey, takenBack: hashes.takenBack, kept: hashes.kept, runId: raiseToken });|              void hashes;
+rewind lowers the level when it settles|packages/mindstone-gateway/src/index.ts|              lowerConversationLevelForRewind({ sessionKey: input.sessionKey, takenBack: hashes.takenBack, kept: hashes.kept, runId: raiseToken }, { paths: agentPaths });|              void hashes;
 client-sent classification ignored|packages/mindstone-gateway/src/classification-gate.ts|  if (!classificationOn \|\| !metadata \|\| !Object.hasOwn(metadata, "classification")) return metadata;|  if (!classificationOn \|\| !metadata \|\| !Object.hasOwn(metadata, "classification") \|\| (true as boolean)) return metadata;
 handoff session check (core chat turn)|packages/mindstone-core/src/chat/run.ts|    && handoffSessionKey(currentHandoff.text) === input.sessionKey|    && true
 refuse path (core chat turn)|packages/mindstone-core/src/chat/run.ts|    if (classified.outcome.outcome === "refuse") {|    if (classified.outcome.outcome === "refuse" && (false as boolean)) {
@@ -73,22 +74,22 @@ a route target Pi's registry doesn't list never fits|packages/mindstone-gateway/
 the last check on the model Pi resolved (pi-session)|packages/mindstone-gateway/src/pi-session-executor.ts|      if (typeof classificationCheck === "function") (classificationCheck|      if (typeof classificationCheck === "function" && (false as boolean)) (classificationCheck
 the last check counts a level risen since preflight|packages/mindstone-core/src/classification/turn.ts|      if (now) levels.push(now.level);|      void now;
 a turn records only what it adds|packages/mindstone-core/src/classification/turn.ts|      level: classified.ledger.added.level,|      level: classified.ledger.level,
-a late refusal drops the turn's raise|packages/mindstone-gateway/src/index.ts|        dropConversationRaise({ sessionKey: input.sessionKey, runId: raiseToken });|        void raiseToken;
-a refused turn doesn't move the conversation path|packages/mindstone-gateway/src/index.ts|    if (!classificationRefused(routed.body)) recordConversationPath(|    if (true as boolean) recordConversationPath(
+a late refusal drops the turn's raise|packages/mindstone-gateway/src/index.ts|        dropConversationRaise({ sessionKey: input.sessionKey, runId: raiseToken }, { paths: agentPaths });|        void raiseToken;
+a refused turn doesn't move the conversation path|packages/mindstone-gateway/src/index.ts|    if (!turnNotAsked(routed.body)) recordConversationPath(|    if (true as boolean) recordConversationPath(
 the last check on the model Pi resolved (pi route)|packages/mindstone-gateway/src/pi-provider.ts|    if (typeof classificationCheck === "function") (classificationCheck|    if (typeof classificationCheck === "function" && (false as boolean)) (classificationCheck
 a handoff is recorded at the level of its whole tail|packages/mindstone-core/src/classification/ledger.ts|  return maxLevel(policy.order, entries.filter((entry) => entry.role !== "event").map((entry) => ledgerEntryLabel(policy, entry).level), turnLevel);|  return maxLevel(policy.order, [], turnLevel);
 an unreadable raise makes the sidecar unreadable|packages/mindstone-core/src/classification/sidecar.ts|    if (raises.length !== parsed.raises.length) return undefined;|    void raises;
 entries stored while the config is invalid are labelled at the top|packages/mindstone-core/src/classification/ledger.ts|  else loaded = askedOn ? Object.freeze({ policy: INVALID_LABEL_POLICY,|  else loaded = askedOn ? Object.freeze({ policy: OFF_POLICY,
 a stopped reply is labelled at its turn's level|packages/mindstone-gateway/src/index.ts|          decidedTurn = decided;|          void decided;
 the invalid-config notice tells the user an admin must fix the settings|packages/mindstone-core/src/classification/ledger.ts|no message is sent to any model until an admin fixes the classification settings|no message is sent to any model for now
-a reset connector conversation uses its fresh session|packages/mindstone-gateway/src/index.ts|  const sessionKey = connectorClassification.enabled ? rotatedSessionKey(baseSessionKey) : baseSessionKey;|  const sessionKey = baseSessionKey;
+a reset connector conversation uses its fresh session|packages/mindstone-gateway/src/index.ts|  const sessionKey = conversationTurnKey(baseSessionKey, connectorClassification, store.paths);|  const sessionKey = baseSessionKey;
 classification is an editable config section|packages/mindstone-gateway/src/admin-api.ts|  "classification",\n  "contextManagement",|  "contextManagement",
 a classification block that doesn't validate can't be turned on|packages/mindstone-gateway/src/index.ts|        if (!resolved.ok && turnsOn) {|        if (!resolved.ok && turnsOn && (false as boolean)) {
 classification's permission is checked before validation|packages/mindstone-gateway/src/index.ts|        if (!readAdminPermissions(paths.dataDir).advancedSettings) {\n          refuse(403, {\n            error: "these settings need the advanced-settings permission",\n            errors: changed.map(|        if ((false as boolean) && !readAdminPermissions(paths.dataDir).advancedSettings) {\n          refuse(403, {\n            error: "these settings need the advanced-settings permission",\n            errors: changed.map(
 classification problems don't quote the value|packages/mindstone-gateway/src/index.ts|  return maskInlineSecrets(issue.replace(/([,;] got )|  return maskInlineSecrets(issue.replace(/(DISABLED)
 the credential detector isn't masked as a secret|packages/mindstone-gateway/src/admin-api.ts|  if (isDetectorSettings(key, value)) return false;|  void isDetectorSettings;
 the credential detector can be written|packages/mindstone-gateway/src/admin-api.ts|  const secretSlot = !detectorSlot && (|  const secretSlot = (detectorSlot \|\| true) && (
-classification warnings are returned|packages/mindstone-gateway/src/index.ts|...(classificationWarnings.length ? { warnings: classificationWarnings } : {})|...({})
+classification warnings are returned|packages/mindstone-gateway/src/index.ts|      const warnings = [...classificationWarnings, ...teamsWarnings, ...storedIdNote];|      const warnings = [...teamsWarnings, ...storedIdNote];
 the guarded runtime checks completeSimple|packages/mindstone-gateway/src/classification-runtime.ts|          try {\n            checkClassifiedModelCall(modelId(model));\n          } catch (error) {\n            return Promise.reject(error);|          try {\n            void modelId;\n          } catch (error) {\n            return Promise.reject(error);
 the guarded runtime checks streamSimple|packages/mindstone-gateway/src/classification-runtime.ts|          try {\n            checkClassifiedModelCall(modelId(model));\n          } catch (error) {\n            if (error instanceof ClassificationCallRefusedError)|          try {\n            void modelId;\n          } catch (error) {\n            if (error instanceof ClassificationCallRefusedError)
 a forged ticket is refused at runtime|packages/mindstone-core/src/classification/scope.ts|    if (!check.ok) refuse(|    if (!check.ok && (false as boolean)) refuse(
@@ -124,6 +125,7 @@ while IFS= read -r line; do
   # Split on the first unescaped "|": the find text and the replacement may hold "\|".
   find_text="$(python3 -c 'import re,sys; parts=re.split(r"(?<!\\)\|", sys.argv[1], maxsplit=1); print(parts[0].replace("\\|","|").replace("\\n","\n"), end="")' "${rest}")"
   replace_text="$(python3 -c 'import re,sys; parts=re.split(r"(?<!\\)\|", sys.argv[1], maxsplit=1); print(parts[1].replace("\\|","|").replace("\\n","\n"), end="")' "${rest}")"
+  if anchors_only; then anchors_edit "${WORK}/tree/${file}" "${find_text}" "${replace_text}"; anchors_mutant "${name}"; continue; fi
   cp "${WORK}/tree/${file}" "${WORK}/original"
   FIND="${find_text}" REPLACE="${replace_text}" python3 - "${WORK}/tree/${file}" <<'PY'
 import os, sys
@@ -146,6 +148,7 @@ PY
   fi
   cp "${WORK}/original" "${WORK}/tree/${file}"
 done <<<"${MUTANTS}"
+if anchors_only; then anchors_finish classification "exactly once"; fi
 
 if [[ "${total}" -lt 58 ]]; then echo "only ${total} mutants were read; expected 58"; exit 1; fi
 echo "${killed} of ${total} mutants killed"

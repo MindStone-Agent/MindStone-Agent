@@ -8,7 +8,7 @@ import type { MindStoneSkillDefinition } from "./types.js";
  * Framework text is copyrighted: the skills name control ids and short titles only. Each SKILL.md stays under
  * GRC_COMPLIANCE_SKILL_MARKDOWN_LIMIT characters, plain ASCII.
  */
-export const GRC_COMPLIANCE_SKILLS_VERSION = "1.0.0";
+export const GRC_COMPLIANCE_SKILLS_VERSION = "1.0.1";
 
 export const GRC_COMPLIANCE_SKILL_MARKDOWN_LIMIT = 6_000;
 
@@ -17,8 +17,8 @@ export const CONTROL_MAPPING_SKILL: MindStoneSkillDefinition = {
   label: "Control mapping",
   description: "Maps an organization's policies, procedures and controls to NIST CSF 2.0, ISO/IEC 27001:2022 or CIS Controls v8, searching its knowledge bases and citing the document passages behind each mapping.",
   whenToUse: [
-    "The owner asks to map policies, procedures or controls to NIST CSF, ISO 27001, CIS Controls or another framework",
-    "The owner asks which framework controls the organization's documents cover, or for a crosswalk or coverage matrix",
+    "Someone asks to map policies, procedures or controls to NIST CSF, ISO 27001, CIS Controls or another framework",
+    "Someone asks which framework controls the organization's documents cover, or for a crosswalk or coverage matrix",
   ],
   outputs: ["A mapping table: control id, short title, organization evidence with citation, coverage rating", "A list of controls with no evidence found"],
   safetyNotes: [
@@ -33,8 +33,8 @@ export const POLICY_GAP_REVIEW_SKILL: MindStoneSkillDefinition = {
   label: "Policy gap review",
   description: "Compares a policy or standard against a framework or a requirement set and lists each gap with evidence from the policy text and recommended language to close it.",
   whenToUse: [
-    "The owner asks to review a policy for gaps against a framework, regulation, contract clause or requirement list",
-    "The owner asks whether a policy meets a requirement set, or what a policy is missing",
+    "Someone asks to review a policy for gaps against a framework, regulation, contract clause or requirement list",
+    "Someone asks whether a policy meets a requirement set, or what a policy is missing",
   ],
   outputs: ["A gap table: requirement, what the policy says (quoted), gap rating, recommended language", "A short summary of the most important gaps"],
   safetyNotes: [

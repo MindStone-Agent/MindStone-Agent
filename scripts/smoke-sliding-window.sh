@@ -67,7 +67,7 @@ const sent = await post("/chat/send", {
     contextWindowTokens: 5000,
     reservedTokens: 0,
   },
-}, 501);
+}, 503);
 
 console.log(JSON.stringify(sent.promptWindow, null, 2));
 if (sent.promptWindow.mode !== "sliding_window") process.exit(1);

@@ -14,11 +14,15 @@
 #   - a failed health check rolls back: the previous version's installer runs with the previous
 #     refs (from .env), and the status says rolled_back
 #   - an installer that fails both ways: rollback_failed, with the backup's path
+#   - the status folder (755), the backup (700) and its database dump (600) have their modes, read with GNU stat
+#     first and BSD stat second, so the same way on Linux and macOS (#825)
 # Binds base+71 (API and raw files) and base+72/73 (gateway, Console); serialize per smoke
-# protocol. No real Docker, GitHub or stack is used.
+# protocol. No real Docker, GitHub or stack is used. SMOKE_ROOT (default the checkout this file is in) is the
+# checkout a copy of this file runs against, and SMOKE_UPDATER (default this checkout's updater) the updater it
+# runs: the mutation check uses both.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+PROJECT_ROOT="${SMOKE_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 T="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-updater-smoke.XXXXXX")"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 API_PORT="$((SMOKE_PORT_BASE + 71))"
@@ -30,7 +34,7 @@ cleanup() {
 }
 trap cleanup EXIT
 echo "== Host updater smoke test =="
-UPDATER="${PROJECT_ROOT}/deploy/updater/mindstone-updater.sh"
+UPDATER="${SMOKE_UPDATER:-${PROJECT_ROOT}/deploy/updater/mindstone-updater.sh}"
 bash -n "${UPDATER}"
 
 # Run it on the host. In Docker on macOS a bind mount reports other permissions, so the status folder's
@@ -169,7 +173,7 @@ run
 want_like "${S}/updater.json" lastSeen "20*Z" "heartbeat"
 want "${S}/updater.json" repo MindStone-Agent/MindStone-Agent "the heartbeat names the updater's own repo"
 [[ ! -f "${S}/status.json" ]] || { echo "no request should write no status" >&2; exit 1; }
-[[ "$(stat -f '%Lp' "${S}" 2>/dev/null || stat -c '%a' "${S}")" == 755 ]] || { echo "the status folder should be 755" >&2; exit 1; }
+[[ "$(stat -c '%a' "${S}" 2>/dev/null || stat -f '%Lp' "${S}")" == 755 ]] || { echo "the status folder should be 755" >&2; exit 1; }
 
 # --- 2. A held lock: the request is left alone.
 request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"2026-12-06T01:00:00Z"}'
@@ -205,16 +209,13 @@ want "${S}/status.json" requestedBy admin1 "who asked"
 [[ "$(cat "${T}/installs.log")" == "${SHA_NEW} --dir ${DIR} --ref ${SHA_NEW} --console-ref ${SHA_CON} updater=1" ]] || { echo "the release's own installer should run with both SHAs: $(cat "${T}/installs.log")" >&2; exit 1; }
 BK="$(field "${S}/status.json" backup)"
 [[ -f "${BK}/files/gateway.env" && -f "${BK}/files/console.env" && -f "${BK}/files/.env" && -f "${BK}/files/updater_updater.conf" ]] || { echo "config and secrets should be backed up: $(ls -a "${BK}/files")" >&2; exit 1; }
-[[ "$(stat -f '%Lp' "${BK}" 2>/dev/null || stat -c '%a' "${BK}")" == 700 ]] || { echo "the backup should be private (700)" >&2; exit 1; }
+[[ "$(stat -c '%a' "${BK}" 2>/dev/null || stat -f '%Lp' "${BK}")" == 700 ]] || { echo "the backup should be private (700)" >&2; exit 1; }
 grep -q '"outcome": "succeeded"' "${S}/history.jsonl" || { echo "the history should record the update" >&2; exit 1; }
 grep -q "^request /repos/MindStone-Agent/MindStone-Agent/releases/tags/v0.3.0-beta " "${T}/stub.log" || { echo "the release should be asked of the updater's own repo" >&2; exit 1; }
 # The Console's database is in the backup (#453), private, and the status names the version updated from.
 [[ "$(cat "${BK}/mongodb.archive.gz" 2>/dev/null)" == "fake mongodump archive" ]] || { echo "the backup should hold the Console's database dump" >&2; exit 1; }
-[[ "$(stat -f '%Lp' "${BK}/mongodb.archive.gz" 2>/dev/null || stat -c '%a' "${BK}/mongodb.archive.gz")" == 600 ]] || { echo "the database dump should be 600" >&2; exit 1; }
+[[ "$(stat -c '%a' "${BK}/mongodb.archive.gz" 2>/dev/null || stat -f '%Lp' "${BK}/mongodb.archive.gz")" == 600 ]] || { echo "the database dump should be 600" >&2; exit 1; }
 want "${S}/status.json" fromVersion 0.2.0-beta "the version updated from (#453)"
-# macOS (this machine, or the stub's default): the heartbeat carries no linger field.
-node -e 'const h=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if ("linger" in h) process.exit(1)' "${S}/updater.json" \
-  || { echo "a heartbeat off Linux should have no linger field" >&2; exit 1; }
 
 # --- 5. Within the cooldown: refused.
 rm -f "${S}/status.json" "${T}/installs.log"; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"2026-12-06T01:05:00Z"}'
@@ -271,10 +272,19 @@ kept="$(find "${DIR}/backups" -mindepth 2 -maxdepth 2 -type d -name files | wc -
 [[ ! -e "${DIR}/backups/20200101T000001Z" && ! -e "${DIR}/backups/20200101T000002Z" && -e "${DIR}/backups/20200101T000006Z" ]] || { echo "the oldest backups should go first: $(ls "${DIR}/backups")" >&2; exit 1; }
 [[ ! -e "${DIR}/backups/20200101T000000Z-logonly" && -e "${DIR}/backups/29990101T000000Z-recentlog" ]] || { echo "only a log folder older than 7 days should go: $(ls "${DIR}/backups")" >&2; exit 1; }
 
-# --- 6e. On Linux the heartbeat says whether this user lingers (#453), as a boolean.
-printf '#!/usr/bin/env bash\nif [[ "$1" == "-s" ]]; then echo Linux; else exec /usr/bin/uname "$@"; fi\n' > "${T}/bin/uname"
+# --- 6e. On Linux the heartbeat says whether this user lingers (#453), as a boolean; anywhere else it has no
+# linger field. The system name is faked both ways, so each case runs on whichever machine runs this smoke (#661).
+printf '#!/usr/bin/env bash\nif [[ "$1" == "-s" ]]; then echo "${FAKE_UNAME_S:-Linux}"; else exec /usr/bin/uname "$@"; fi\n' > "${T}/bin/uname"
 printf '#!/usr/bin/env bash\necho "${FAKE_LINGER:-no}"\n' > "${T}/bin/loginctl"
 chmod +x "${T}/bin/uname" "${T}/bin/loginctl"
+# Off Linux (macOS): no linger field, even where loginctl would say yes. The heartbeat is removed first, so the
+# check reads this run's heartbeat and can't pass on a file that was never written.
+rm -f "${S}/updater.json"
+fresh; FAKE_UNAME_S=Darwin FAKE_LINGER=yes run
+[[ -f "${S}/updater.json" ]] || { echo "the run off Linux wrote no heartbeat" >&2; exit 1; }
+want "${S}/updater.json" updaterVersion "$(sed -n 's/^UPDATER_VERSION=\([0-9]*\).*/\1/p' "${UPDATER}")" "the heartbeat off Linux"
+node -e 'const h=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if ("linger" in h) process.exit(1)' "${S}/updater.json" \
+  || { echo "a heartbeat off Linux should have no linger field: $(cat "${S}/updater.json")" >&2; exit 1; }
 fresh; run
 node -e 'const h=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if (h.linger !== false) process.exit(1)' "${S}/updater.json" || { echo "Linux without lingering: linger should be false: $(cat "${S}/updater.json")" >&2; exit 1; }
 FAKE_LINGER=yes bash "${UPDATER}" --dir "${DIR}" >>"${T}/updater.log" 2>&1

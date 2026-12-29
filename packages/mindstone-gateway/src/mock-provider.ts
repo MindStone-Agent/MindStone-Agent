@@ -29,6 +29,11 @@ export class MockMindStoneProvider implements MindStoneModelProvider {
     return [{ id: "mindstone/mock", provider: this.id, name: "MindStone Mock", contextWindowTokens: 128_000 }];
   }
 
+  /** The one model this provider has (#779): a mock install answers only `mindstone/mock`, written exactly. */
+  async knowsModel(modelId: string): Promise<boolean> {
+    return modelId === "mindstone/mock";
+  }
+
   async completeChat(request: MindStoneChatRequest): Promise<MindStoneChatResult> {
     if (request.signal?.aborted) throw new Error("aborted");
     if (this.#captureFile) {

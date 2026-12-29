@@ -1,4 +1,5 @@
 import {
+  storedDefaultSessionKey,
   appendTranscriptEntry,
   classificationPolicyFor,
   labelEntry,
@@ -12,7 +13,9 @@ import {
   listTranscriptSessions,
   loadMindStoneConfig,
   logRecallUsage,
-  neutralizeProviderPayload,
+  neutralizeProviderPayloadReport,
+  restoreFileToolArguments,
+  type ModelControlTokenScope,
   loadMindStoneIdentity,
   loadMindStoneSkillArtifact,
   recallMindStoneMemory,
@@ -20,7 +23,11 @@ import {
   runMindStoneConfigWizard,
   ollamaDecisionSetupOptions,
   runtimePathsFromEnv,
+  pathsForAgent,
+  DEFAULT_AGENT_ID,
   skillsDirFromConfig,
+  skillsListAvailable,
+  recordMindStoneSkillsFullForm,
   buildMindStoneSkillsPrompt,
   sqliteMemoryDatabasePath,
   SqliteMemoryRecallProvider,
@@ -119,6 +126,7 @@ type PiExtensionApi = {
   on(event: "session_tree", handler: (event: PiSessionTreeEvent, ctx: unknown) => Promise<void> | void): void;
   on(event: "before_agent_start", handler: (event: PiBeforeAgentStartEvent, ctx: unknown) => Promise<PiBeforeAgentStartResult | void> | PiBeforeAgentStartResult | void): void;
   on(event: "before_provider_request", handler: (event: { type: "before_provider_request"; payload: unknown }, ctx: unknown) => Promise<unknown> | unknown): void;
+  on(event: "tool_call", handler: (event: { type: "tool_call"; toolName: string; toolCallId: string; input: Record<string, unknown> }, ctx: unknown) => Promise<{ block?: boolean; reason?: string } | void> | { block?: boolean; reason?: string } | void): void;
   registerCommand(
     name: string,
     command: {
@@ -235,7 +243,8 @@ function defaultAgentAndSession() {
   const { loaded } = loadedRuntimeConfig();
   const config = loaded.config;
   const agentId = config?.routing?.defaultAgentId ?? "default";
-  const sessionKey = config?.session?.defaultSessionKey ?? "agent:default:main";
+  // The stored default through core's rule (#394: one that names a User's Console conversation is ignored).
+  const sessionKey = storedDefaultSessionKey(config) ?? "agent:default:main";
   return { loaded, config, agentId, sessionKey };
 }
 
@@ -326,7 +335,7 @@ function mindstoneContextMessage(): string {
 }
 
 function transcriptStatusMessage(sessionKeyInput?: unknown): { text: string; details: Record<string, unknown> } {
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   const { sessionKey: defaultSessionKey } = defaultAgentAndSession();
   const sessionKey = typeof sessionKeyInput === "string" && sessionKeyInput.trim() ? sessionKeyInput.trim() : defaultSessionKey;
   const sessions = listTranscriptSessions({ paths });
@@ -406,7 +415,10 @@ export function buildPiAdapterSkillsContext(): { text: string; details: Record<s
   // The same section core chat puts in the owner's prompt (#104), in full: the adapter has no skill_load, so it
   // never gets the catalog form the gateway's pi-session turns load from (#342 item 5).
   const { config } = defaultAgentAndSession();
-  const skills = buildMindStoneSkillsPrompt(skillsDirFromConfig(config, runtimePathsFromEnv()), { loadOnDemand: false });
+  const skillsDir = skillsDirFromConfig(config, runtimePathsFromEnv());
+  const skills = buildMindStoneSkillsPrompt(skillsDir, { loadOnDemand: false, listAvailable: skillsListAvailable(config) });
+  // Skills in full, never loaded (#462): recorded, so the Skills page counts the next 30 days as unknown.
+  if (skills.inPrompt.length + skills.listedOnly.length > 0) recordMindStoneSkillsFullForm(skillsDir);
   return { text: skills.promptText, details: { installed: skills.installed, mode: skills.mode, inPrompt: skills.inPrompt.length, listedOnly: skills.listedOnly.length } };
 }
 
@@ -504,7 +516,7 @@ function recordPiAdapterTree(event: PiSessionTreeEvent): void {
 }
 
 function memoryStatusMessage(): { text: string; details: Record<string, unknown> } {
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   const stats = getSqliteMemoryIndexStats(paths);
   const text = [
     "MindStone memory status",
@@ -547,7 +559,7 @@ async function memorySearchMessage(query: string, limit: number): Promise<{ text
   // so auto-vs-manual pull can be compared empirically (#36 AC, shared schema).
   // "injected" is false here: manual search displays results, it does not inject
   // them into a model turn. Fail-open logger — never breaks the search path.
-  logRecallUsage("manual", query, hits, new Set());
+  logRecallUsage("manual", query, hits, new Set(), pathsForAgent(DEFAULT_AGENT_ID));
   return {
     text: [
       `MindStone recall search: ${query}`,
@@ -667,9 +679,21 @@ async function runConfigWizardCommand(args: string, ctx: PiCommandContext): Prom
 export default function mindstoneAgentPiAdapter(pi: PiExtensionApi): void {
   pi.on("before_agent_start", async (event) => injectPiAdapterPromptContext(event));
 
-  // Media-placeholder tokens in text plus an image in the request fail it with a 500 on some
-  // providers (core: provider/model-control-tokens.ts). The returned payload is what Pi sends.
-  pi.on("before_provider_request", async (event) => neutralizeProviderPayload(event.payload));
+  // Media-placeholder tokens in text fail a request with a 500 on some providers: with an image, and
+  // on deepseek-v4.1-flash:cloud without one (#549; core: provider/model-control-tokens.ts). Only
+  // what was measured is rewritten. The returned payload is what Pi sends.
+  let lastRewrite: ModelControlTokenScope = "none";
+  pi.on("before_provider_request", async (event, ctx) => {
+    const report = neutralizeProviderPayloadReport(event.payload, (ctx as { model?: unknown } | undefined)?.model);
+    lastRewrite = report.scope;
+    return report.payload;
+  });
+  // The way back: the model saw what the latest request rewrote in full-width form, so Pi's edit and
+  // write tools get that form back to raw in their file content before they run (Pi: mutate
+  // event.input). Nothing rewritten, nothing restored.
+  pi.on("tool_call", async (event) => {
+    restoreFileToolArguments(event.toolName, event.input, lastRewrite);
+  });
 
   pi.on("session_shutdown", async (event) => {
     recordPiAdapterShutdown(event);

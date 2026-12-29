@@ -26,6 +26,8 @@ import {
   resolveConfigPath,
   resolveConfiguredSessionKey,
   runtimePathsFromEnv,
+  pathsForAgent,
+  DEFAULT_AGENT_ID,
   verifyPack,
   writeTrustStore,
   type MindStoneConfig,
@@ -118,7 +120,7 @@ function appendPackEvent(config: MindStoneConfig, event: "pack_installed" | "pac
 export async function runPacksCommand(argv: string[]): Promise<void> {
   const sub = argv[3];
   const json = argv.includes("--json");
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   const loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
   const config: MindStoneConfig = loaded.config ?? {};
   const packPaths = packPathsFromConfig(config, paths);

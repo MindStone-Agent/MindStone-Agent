@@ -20,6 +20,7 @@ import {
 } from "./manifest.js";
 import { satisfiesRange } from "./semver.js";
 import { capabilityList } from "../persona/load.js";
+import { installedSkillHasFiles, packSkillFileProblem } from "../skills/code.js";
 import {
   clearStaging,
   findOwningPack,
@@ -229,6 +230,20 @@ function stagePack(archive: Buffer, packPaths: PackPaths, dataDir: string, optio
   // §4 final invariant — denylist scan at install (build also runs it).
   const denylist = denylistScan(files);
   if (denylist.length > 0) return { ok: false, errors: ["denylist scan failed:", ...denylist.map((finding) => `  ${finding}`)] };
+
+  // Skill files (#403) aren't supported in packs yet: a skill's files/ folder, a `files` list in a packed
+  // skill.json, and a packed skill over an installed skill that has files are all refused, so "install
+  // refuses files that fail the rules" holds on every way in (packs have their own digests, not the
+  // skill-file guard), and a pack can never silently drop an installed skill's files.
+  for (const file of files) {
+    const problem = packSkillFileProblem(file.path, file.data);
+    if (problem) return { ok: false, errors: [problem] };
+  }
+  for (const skillId of artifactIdsFromArchive(files, "skills")) {
+    if (installedSkillHasFiles(join(dataDir, "skills"), skillId)) {
+      return { ok: false, errors: [`skill "${skillId}" is installed with files, and a pack can't replace it; uninstall it first`] };
+    }
+  }
 
   // Artifact well-formedness: declared ids must exist as valid artifact dirs.
   const wellFormed: Array<[string, string[], string[]]> = [

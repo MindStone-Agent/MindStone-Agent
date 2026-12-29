@@ -263,7 +263,8 @@ export class ReadOnlyAuthStorage implements CredentialStore {
 		if (credential.type !== "api_key" || !credential.key || isCommandConfigValue(credential.key)) {
 			return structuredClone(credential);
 		}
-		return { ...credential, key: resolveConfigValue(credential.key, credential.env) };
+		// MindStone patch (provider key sources): the provider is named, so the host policy can apply its rule.
+		return { ...credential, key: resolveConfigValue(credential.key, credential.env, { providerId }) };
 	}
 
 	async list(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
@@ -443,7 +444,8 @@ export class AuthStorage implements CredentialStore {
 		options?.signal?.throwIfAborted();
 		if (credential?.type !== "api_key") return credential;
 		if (credential.key === undefined) return credential;
-		return { ...credential, key: resolveConfigValue(credential.key, credential.env) };
+		// MindStone patch (provider key sources): the provider is named, so the host policy can apply its rule.
+		return { ...credential, key: resolveConfigValue(credential.key, credential.env, { providerId: provider }) };
 	}
 
 	async modify(

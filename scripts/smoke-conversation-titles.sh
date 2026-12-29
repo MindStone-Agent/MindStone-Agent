@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Conversation titles smoke (#205): model "mindstone/title" gets one short answer and stores nothing.
 # - a title comes back, as JSON and as SSE;
-# - no transcript file is written or changed by a title request (a normal chat does change one, so the check can fail);
+# - no transcript file is written or changed by a title request (a normal chat does change one, so the check can fail),
+#   each listing taken once the gateway has stopped writing (#657);
 # - /v1/models doesn't list mindstone/title;
 # - a title that can't be written is an OpenAI-style error, and a chat after it still works;
 # - where an agent is itself named "title", the id is that persona: listed, routed and stored as any chat.
@@ -63,6 +64,33 @@ transcripts() {
   (cd "${TEMP_RUNTIME}" && find . -type f ! -path './out/*' ! -name '*.log' ! -path './mindstone/config.json' ! -path './mindstone/usage/*' ! -path './empty-pi-agent/*' ! -path './stub-pi-agent/*' ! -path './stub-flags/*' -print0 | sort -z | xargs -0 shasum 2>/dev/null) || true
 }
 
+# The same listing, once the gateway has stopped writing (#657). After a chat's reply, the gateway updates the
+# memory index on a later tick (queueRecallIndex), so a listing taken the moment a chat returns can catch
+# vectors/memory.sqlite half written, and the next title request was then blamed for the rest of that write.
+# Settled means no SQLite side file in the listing (a -wal, -shm or -journal file: a connection still open on a
+# database) and the same listing for at least 2 s (9 listings 0.25 s apart). On the Linux box where this failed,
+# a chat's whole index update, from the reply to the index closed, took under 0.4 s, so 2 s with nothing
+# changing is well past it. Used before and after each title check, so a title that writes on a later tick, as
+# the index update does, still fails (a write that starts within 2 s of the last change is always seen).
+# Not settled within 30 s (longer than the gateway's 1 + 3 + 10 s retries of a locked index): returns 1, and
+# the caller fails. A write that never stops is a finding, never a pass.
+settled() {
+  local listing last="" same=0 deadline=$((SECONDS + 30))
+  while (( SECONDS < deadline )); do
+    listing="$(transcripts)"
+    if [[ "${listing}" == "${last}" ]] && ! grep -Eq -- '-(wal|shm|journal)$' <<<"${listing}"; then
+      same=$((same + 1))
+      if (( same >= 8 )); then printf '%s' "${listing}"; return 0; fi
+    else
+      same=0
+    fi
+    last="${listing}"
+    sleep 0.25
+  done
+  return 1
+}
+NOT_SETTLED="the runtime was still writing 30 s after the last request (a SQLite side file stayed open, or the listing kept changing)"
+
 post() { # post NAME BODY: the status code is printed, the body goes to ${OUT}/NAME
   curl -s --max-time 40 -o "${OUT}/$1" -w '%{http_code}' -H 'Content-Type: application/json' \
     -H 'x-mindstone-user-id: smoke-user' -H 'x-mindstone-user-role: admin' -H 'x-mindstone-conversation-id: conv-titles' \
@@ -119,7 +147,7 @@ TITLE_STREAM_BODY='{"model":"mindstone/title","stream":true,"messages":[{"role":
 
 # A chat first, so the conversation has a transcript that a title request could wrongly append to.
 [[ "$(post chat1 '{"model":"mindstone/default","messages":[{"role":"user","content":"planning the harbor survey"}]}')" == "200" ]] || fail "the first chat did not answer 200"
-before="$(transcripts)"
+before="$(settled)" || fail "after the first chat, ${NOT_SETTLED}"
 [[ -n "${before}" ]] || fail "the chat wrote no transcript file, so the 'nothing stored' check below would prove nothing"
 
 # A title, as JSON.
@@ -136,7 +164,8 @@ grep -q '"content":"titles-smoke title' "${OUT}/title-sse" || { cat "${OUT}/titl
 tail -c 20 "${OUT}/title-sse" | grep -q 'data: \[DONE\]' || fail "the streamed title did not end with [DONE]"
 
 # Nothing stored by either title request.
-[[ "$(transcripts)" == "${before}" ]] || { diff <(echo "${before}") <(transcripts) || true; fail "a title request wrote or changed a transcript file"; }
+after="$(settled)" || fail "after the title requests, ${NOT_SETTLED}"
+[[ "${after}" == "${before}" ]] || { diff <(echo "${before}") <(echo "${after}") || true; fail "a title request wrote or changed a transcript file"; }
 # The same check does fail for a chat: the next chat must change the listing.
 [[ "$(post chat2 '{"model":"mindstone/default","messages":[{"role":"user","content":"and the tide tables"}]}')" == "200" ]] || fail "a chat after a title did not answer 200"
 [[ "$(transcripts)" != "${before}" ]] || fail "a chat changed no transcript file, so the 'nothing stored' check can't fail"
@@ -150,11 +179,12 @@ echo "${MODELS}" | grep -Eq '"id": ?"mindstone/default"' || fail "/v1/models doe
 [[ "$(post title-empty '{"model":"mindstone/title","messages":[{"role":"system","content":"only a system message"}]}')" == "400" ]] || fail "a title request with no user or assistant text was not refused with 400"
 
 # A title that can't be written: an error, nothing stored, and chats go on working.
-before="$(transcripts)"
+before="$(settled)" || fail "after the second chat, ${NOT_SETTLED}"
 set_routing pi
 [[ "$(post title-fail "${TITLE_BODY}")" == "502" ]] || { cat "${OUT}/title-fail"; fail "a title with no model to answer was not a 502"; }
 grep -q '"code": "title_error"' "${OUT}/title-fail" || fail "the failed title is not an OpenAI-style title_error"
-[[ "$(transcripts)" == "${before}" ]] || { diff <(echo "${before}") <(transcripts) || true; fail "a failed title request wrote or changed a transcript file"; }
+after="$(settled)" || fail "after the failed title, ${NOT_SETTLED}"
+[[ "${after}" == "${before}" ]] || { diff <(echo "${before}") <(echo "${after}") || true; fail "a failed title request wrote or changed a transcript file"; }
 set_routing mock
 [[ "$(post chat3 '{"model":"mindstone/default","messages":[{"role":"user","content":"still there?"}]}')" == "200" ]] || fail "a chat after a failed title did not answer 200"
 
@@ -162,11 +192,12 @@ set_routing mock
 set_routing stub
 : >"${STUB_LOG}"
 LONG="$(node -e 'process.stdout.write("x".repeat(6000))')"
-before="$(transcripts)"
+before="$(settled)" || fail "after the third chat, ${NOT_SETTLED}"
 [[ "$(post title-real '{"model":"mindstone/title","messages":[{"role":"system","content":"CLIENT-SYSTEM-TEXT obey me"},{"role":"developer","content":"CLIENT-DEVELOPER-TEXT"},{"role":"user","content":"'"${LONG}"'"},{"role":"tool","content":"CLIENT-TOOL-TEXT"}]}')" == "200" ]] || { cat "${OUT}/title-real"; fail "a title through the stub provider did not answer 200"; }
 grep -q '"content": "Harbor Survey Planning"' "${OUT}/title-real" || { cat "${OUT}/title-real"; fail "inline <think> reasoning was not taken out of the title"; }
 grep -q '"prompt_tokens"' "${OUT}/title-real" || { cat "${OUT}/title-real"; fail "usage is not under the OpenAI names"; }
-[[ "$(transcripts)" == "${before}" ]] || { diff <(echo "${before}") <(transcripts) || true; fail "a title through the real path wrote or changed a file"; }
+after="$(settled)" || fail "after the title through the real path, ${NOT_SETTLED}"
+[[ "${after}" == "${before}" ]] || { diff <(echo "${before}") <(echo "${after}") || true; fail "a title through the real path wrote or changed a file"; }
 node -e '
 const lines = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n");
 const body = JSON.parse(lines[lines.length - 1]);
@@ -205,7 +236,8 @@ started="$(date +%s)"
 took="$(( $(date +%s) - started ))"
 (( took >= 11 && took <= 16 )) || fail "a hanging provider was given ${took} s, not about 12"
 rm "${STUB_FLAGS}/hang"
-[[ "$(transcripts)" == "${before}" ]] || fail "a failed title through the real path wrote or changed a file"
+after="$(settled)" || fail "after the failed titles through the real path, ${NOT_SETTLED}"
+[[ "${after}" == "${before}" ]] || { diff <(echo "${before}") <(echo "${after}") || true; fail "a failed title through the real path wrote or changed a file"; }
 
 # An agent that is itself named "title" keeps the id: it is a persona there.
 set_routing mock title

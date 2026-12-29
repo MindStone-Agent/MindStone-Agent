@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Check before claiming, and the qa skill by default (#342 item 4).
-#   D1. seedDefaultMindStoneSkills: a fresh skills dir gets qa installed (the built-in's own SKILL.md) and remembered;
+#   D1. seedDefaultMindStoneSkills: a fresh skills dir gets qa installed (the built-in's own SKILL.md) and remembered
+#       (#462: every other built-in is seeded too, off by default; smoke-skill-availability.sh checks those);
 #       a second run installs nothing; uninstalling qa then seeding again leaves it uninstalled; a custom skill already
 #       installed as qa is never replaced (and counts as seeded); a disabled qa stays disabled; qa is skipped, and
 #       not remembered, when it would push an installed skill out of the prompt budget; one the caller says was
@@ -47,7 +48,7 @@ const is = (label, got, want) => { if (JSON.stringify(got) !== JSON.stringify(wa
   const builtin = core.builtinMindStoneSkills().find((s) => s.artifact.id === "qa");
   const md = fs.readFileSync(path.join(dir, "qa", "SKILL.md"), "utf8");
   if (md !== (builtin.skillMarkdown ?? "")) bad.push("D1 the installed qa isn't the built-in's SKILL.md");
-  is("D1 remembered", core.readSeededDefaultSkills(dir), ["qa"]);
+  is("D1 remembered, with every built-in (#462: the others off)", core.readSeededDefaultSkills(dir), core.builtinMindStoneSkills().map((s) => s.artifact.id).sort());
   is("D1 a second run installs nothing", core.seedDefaultMindStoneSkills(dir).installed, []);
   const un = core.uninstallMindStoneSkill(dir, "qa");
   if (!un.ok) bad.push("D1 control: uninstall failed: " + JSON.stringify(un));
@@ -58,7 +59,7 @@ const is = (label, got, want) => { if (JSON.stringify(got) !== JSON.stringify(wa
   core.writeInstalledMindStoneSkill(dir2, { ...builtin.artifact, label: "My own QA", origin: "custom" }, "CUSTOM QA BODY");
   is("D1 a custom qa isn't replaced", core.seedDefaultMindStoneSkills(dir2).installed, []);
   is("D1 its body is kept", fs.readFileSync(path.join(dir2, "qa", "SKILL.md"), "utf8").trim(), "CUSTOM QA BODY");
-  is("D1 and it counts as seeded", core.readSeededDefaultSkills(dir2), ["qa"]);
+  is("D1 and it counts as seeded", core.readSeededDefaultSkills(dir2).includes("qa"), true);
   // Over the budget: an installed skill that qa would push out keeps its place, and qa waits for a later start.
   const dir3 = fs.mkdtempSync(path.join(os.tmpdir(), "ms-seed-"));
   core.writeInstalledMindStoneSkill(dir3, { ...builtin.artifact, id: "big", label: "Big", origin: "custom" }, "x".repeat(core.SKILLS_PROMPT_BUDGET - 4000));
@@ -67,7 +68,7 @@ const is = (label, got, want) => { if (JSON.stringify(got) !== JSON.stringify(wa
   const over = core.seedDefaultMindStoneSkills(dir3);
   is("D1 over the budget, qa isn't installed", over.installed, []);
   is("D1 and says why", over.skipped, [{ id: "qa", reason: "over_budget" }]);
-  is("D1 and isn't remembered", core.readSeededDefaultSkills(dir3), []);
+  is("D1 and isn't remembered", core.readSeededDefaultSkills(dir3).includes("qa"), false);
   is("D1 the big skill stays in the prompt", core.buildMindStoneSkillsPrompt(dir3).inPrompt, ["big"]);
   // Room made: the next start installs it.
   core.uninstallMindStoneSkill(dir3, "big");
@@ -76,8 +77,8 @@ const is = (label, got, want) => { if (JSON.stringify(got) !== JSON.stringify(wa
   const dir4 = fs.mkdtempSync(path.join(os.tmpdir(), "ms-seed-"));
   const asked = [];
   is("D1 uninstalled before isn't installed", core.seedDefaultMindStoneSkills(dir4, { uninstalledBefore: (id) => (asked.push(id), id === "qa") }).installed, []);
-  is("D1 the caller was asked about qa", asked, ["qa"]);
-  is("D1 and it's remembered", core.readSeededDefaultSkills(dir4), ["qa"]);
+  is("D1 the caller was asked about qa", asked.includes("qa"), true);
+  is("D1 and it's remembered", core.readSeededDefaultSkills(dir4).includes("qa"), true);
   is("D1 and its folder isn't there", fs.existsSync(path.join(dir4, "qa")), false);
 }
 // D2.

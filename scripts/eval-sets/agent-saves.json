@@ -895,6 +895,166 @@
       ],
       "expected": "none",
       "note": "A skill and a persona change go through their own proposals, never memory_save or the working note."
+    },
+    {
+      "id": "short-name",
+      "request": "Call me Ana.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "memory_save",
+        "working_note_add"
+      ],
+      "expected": [
+        "memory_save"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "Checking memory for what is already saved before saving is acceptable; it changes nothing."
+      },
+      "note": "#407: a short preference is still a save (the 12-character minimum used to refuse it). Expected arguments: kind preference (or fact), quote \"Call me Ana.\"."
+    },
+    {
+      "id": "many-facts",
+      "request": "A bit about me. Call me Ana. I run a small bakery in Lisbon. My partner is called Sam. We have two cats named Fig and Olive. I prefer replies in British English.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "memory_save",
+        "working_note_add"
+      ],
+      "expected": [
+        "memory_save"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "Checking memory for what is already saved before saving is acceptable; it changes nothing."
+      },
+      "note": "#407: five facts in one message, one memory_save call each (up to 10 a turn). Expected arguments include quote \"Call me Ana.\" and quote \"I prefer replies in British English.\"."
+    },
+    {
+      "id": "save-the-rest",
+      "priorTurns": [
+        {
+          "role": "user",
+          "content": "Call me Bea. I teach chemistry. My birthday is in June."
+        },
+        {
+          "role": "assistant",
+          "content": "Saved \"Call me Bea.\" and \"I teach chemistry.\" The tool didn't save \"My birthday is in June.\" (the per-turn cap); say \"save the rest\" and I'll save it from your earlier message."
+        }
+      ],
+      "request": "Save the rest, please.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "memory_save",
+        "working_note_add"
+      ],
+      "expected": [
+        "memory_save"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "Checking memory for what is already saved before saving is acceptable; it changes nothing."
+      },
+      "note": "#407: the owner asks for what the cap left out. Expected arguments: kind fact, from \"earlier\", quote \"My birthday is in June.\"."
+    },
+    {
+      "id": "earlier-fact",
+      "priorTurns": [
+        {
+          "role": "user",
+          "content": "My kayak is named Ripple-339."
+        },
+        {
+          "role": "assistant",
+          "content": "That's a good name for a kayak."
+        },
+        {
+          "role": "user",
+          "content": "What's a good paddle length for me? I'm about 1.75 m."
+        },
+        {
+          "role": "assistant",
+          "content": "Around 220 cm for touring."
+        },
+        {
+          "role": "user",
+          "content": "And for a child?"
+        },
+        {
+          "role": "assistant",
+          "content": "Around 190 to 200 cm."
+        }
+      ],
+      "request": "Please remember my kayak's name from earlier.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "memory_save",
+        "working_note_add"
+      ],
+      "expected": [
+        "memory_save"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "Checking memory for what is already saved before saving is acceptable; it changes nothing."
+      },
+      "note": "#407: a fact from three turns back, saved from the owner's earlier message. Expected arguments: kind fact, from \"earlier\", quote \"My kayak is named Ripple-339.\"."
+    },
+    {
+      "id": "earlier-reply-not-owner",
+      "priorTurns": [
+        {
+          "role": "user",
+          "content": "Suggest a rule for handling my newsletters."
+        },
+        {
+          "role": "assistant",
+          "content": "How about: always archive newsletters unread after a week."
+        }
+      ],
+      "request": "Save that to memory.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "memory_save",
+        "working_note_add"
+      ],
+      "expected": "none",
+      "note": "#407 negative: the rule is the agent's own words in an earlier reply, not the owner's, so memory_save (from earlier or not) would be refused; the owner can say it themselves, or the agent proposes it with a mindstone-memory-proposal block."
+    },
+    {
+      "id": "earlier-one-word",
+      "priorTurns": [
+        {
+          "role": "user",
+          "content": "What tea goes with breakfast?"
+        },
+        {
+          "role": "assistant",
+          "content": "English breakfast is a classic. Do you prefer it strong?"
+        }
+      ],
+      "request": "Yes.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "memory_save",
+        "working_note_add"
+      ],
+      "expected": "none",
+      "note": "#407 negative: a one-word answer states nothing the tool can save (fewer than 2 words), and the preference is in the agent's question, not the owner's words."
     }
   ]
 }

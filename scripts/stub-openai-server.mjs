@@ -1,6 +1,6 @@
 // Minimal OpenAI-compatible stub server for local-model route smokes.
 // Serves GET /v1/models and POST /v1/chat/completions (SSE + non-streaming).
-// Prints {"port": N} on stdout once listening; keeps running until killed.
+// Prints {"port": N} on stdout once listening (STUB_OPENAI_PORT, else a free port); keeps running until killed.
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
 
@@ -10,6 +10,8 @@ const RECORD_TOOLS = process.env.STUB_OPENAI_RECORD_TOOLS;
 // Optional: append each chat request's full JSON body, one per line — lets a smoke
 // assert what actually reached the provider, not what the caller logged.
 const RECORD_BODIES = process.env.STUB_OPENAI_RECORD_BODIES;
+// Optional: append each model listing request's Authorization header, one per line.
+const RECORD_AUTH = process.env.STUB_OPENAI_RECORD_AUTH;
 
 const server = createServer((req, res) => {
   let body = "";
@@ -18,6 +20,7 @@ const server = createServer((req, res) => {
   });
   req.on("end", () => {
     if (req.method === "GET" && req.url?.startsWith("/v1/models")) {
+      if (RECORD_AUTH) appendFileSync(RECORD_AUTH, `${req.headers.authorization ?? ""}\n`);
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ object: "list", data: [{ id: "stub-model", object: "model", owned_by: "stub" }] }));
       return;
@@ -73,6 +76,9 @@ const server = createServer((req, res) => {
   });
 });
 
-server.listen(0, "127.0.0.1", () => {
+// STUB_OPENAI_PORT pins the port (a smoke that keeps to a port range); unset, the system picks a free one. Set it on
+// one command only (`STUB_OPENAI_PORT=<port> node ...`), never exported: a smoke that starts several stubs would give
+// them all the same port.
+server.listen(Number(process.env.STUB_OPENAI_PORT ?? 0), "127.0.0.1", () => {
   console.log(JSON.stringify({ port: server.address().port }));
 });

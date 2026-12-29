@@ -17,9 +17,13 @@ import {
   getMindStoneSystemStatus,
   readAgentDescription,
   agentDescriptionProblem,
+  modelAllowlist,
+  modelAllowed,
+  isAgentModelAlias,
   resolveGatewayAuthRequirement,
   type MindStoneConfig,
   BUILT_IN_MINDSTONE_PROFILES,
+  isSetupIncomplete,
 } from "@mindstone-agent/core";
 
 export type AdminGateDecision = { allowed: true; admin: boolean } | { allowed: false; status: number; error: string };
@@ -79,11 +83,15 @@ function matchesDigest(value: string, digest: Buffer): boolean {
  * required (the Console server holds it, and it forwards who is asking), but
  * any forwarded role passes; `admin` says whether it was the admin role, and
  * the caller holds a non-admin to their own data.
+ *
+ * `userRole` is the forwarded role as the identity check recorded it (#394): signed where signing is enforced. The
+ * gate never reads the role header itself.
  */
 export function decideAdminAccess(input: {
   config: MindStoneConfig | undefined;
   configPath: string;
   headers: IncomingMessage["headers"];
+  userRole: string | undefined;
   anyRole?: boolean;
 }): AdminGateDecision {
   const notEnabled: AdminGateDecision = { allowed: false, status: 404, error: "the admin API is not enabled on this gateway" };
@@ -99,7 +107,7 @@ export function decideAdminAccess(input: {
   if (!presented || !matchesDigest(presented, adminDigest)) {
     return { allowed: false, status: 401, error: "the admin API needs the admin credential" };
   }
-  const admin = headerValue(input.headers, "x-mindstone-user-role")?.toLowerCase() === "admin";
+  const admin = input.userRole?.trim().toLowerCase() === "admin";
   if (!admin && !input.anyRole) {
     return { allowed: false, status: 403, error: "the admin API needs the admin role" };
   }
@@ -137,7 +145,9 @@ function normalizeKey(key: string): string {
 }
 
 /** Keys that look like secrets but aren't: a session key is a routing id, a public key is public. */
-const NOT_SECRET_SUFFIXES = ["sessionkey", "publickey"];
+const NOT_SECRET_SUFFIXES = ["sessionkey", "publickey", "publickeys"];
+/** A private signing key's text (core's `ed25519-priv:` format), anywhere in a value: always masked (maskConfig). */
+const PRIVATE_KEY_TEXT = /ed25519-priv:/i;
 
 export function isSecretKey(key: string): boolean {
   const lower = normalizeKey(key);
@@ -283,7 +293,7 @@ const SECRET_FLAG_WITH_VALUE = /^(--?[\w-]*(?:key|token|secret|password|passwd|a
 function maskArgs(items: unknown[]): unknown[] {
   return items.map((item, index) => {
     if (typeof item !== "string") return maskConfig(item);
-    if (item.length > MAX_SCANNED_STRING) return { set: true };
+    if (item.length > MAX_SCANNED_STRING || PRIVATE_KEY_TEXT.test(item)) return { set: true };
     const previous = items[index - 1];
     if (typeof previous === "string" && SECRET_FLAG.test(previous)) return "***";
     const withValue = SECRET_FLAG_WITH_VALUE.exec(item);
@@ -308,6 +318,9 @@ function isSet(value: unknown): boolean {
  * tokenFile, …) are kept.
  */
 export function maskConfig(value: unknown, key = "", parentIsSecretMap = false): unknown {
+  // A private signing key is never shown, whatever its setting's name (#394): the gateway holds none, so one pasted
+  // anywhere (into consoleIdentity.publicKeys, say) is masked, never echoed to the Console.
+  if (typeof value === "string" && PRIVATE_KEY_TEXT.test(value)) return { set: true };
   if (masksWhole(key, value) || (parentIsSecretMap && key)) return { set: isSet(value) };
   if (typeof value === "string") {
     if (isProseKey(key)) return value;
@@ -349,8 +362,9 @@ export function onboardingSteps(config: MindStoneConfig | undefined): {
   steps: Record<"provider" | "persona" | "memory" | "identity" | "connectors", OnboardingStep>;
 } {
   const mode = config?.routing?.mode ?? "placeholder";
-  const provider: OnboardingStep = mode === "placeholder"
-    ? { done: false, detail: "no model provider chosen (routing.mode is placeholder)" }
+  // The same rule the gateway answers by (#561): placeholder, unset, or a value that isn't a routing mode.
+  const provider: OnboardingStep = isSetupIncomplete(config)
+    ? { done: false, detail: `no model provider chosen (routing.mode is ${mode})` }
     : { done: true, detail: `routing.mode ${mode}${config?.routing?.defaultModel ? `, model ${config.routing.defaultModel}` : ""}` };
   const agentIds = Object.keys(config?.agents ?? {});
   // The step is named for the persona chosen in setup (onboarding.profile), and
@@ -439,6 +453,12 @@ const isNote: Check = (value) => value === undefined || (typeof value === "strin
 /** An agent's one-line description (display text): removed, or a value core's check accepts. An empty string clears it. */
 const isAgentDescription: Check = (value) => value === undefined || readAgentDescription(value).valid;
 const isId: Check = (value) => value === undefined || (typeof value === "string" && PLAIN_ID.test(value));
+/** An agent's own persona (#534): cleared (removed, null or ""), or a persona id. */
+const isPersonaIdOrNone: Check = (value) => value === undefined || value === null || value === "" || (typeof value === "string" && PLAIN_ID.test(value));
+/** An agent's mayAsk (#534): removed, "all", or a list of ids (validateMindStoneConfig checks they are agents). */
+const isMayAsk: Check = (value) => value === undefined || value === "all" || (Array.isArray(value) && value.length <= 256 && value.every((id) => typeof id === "string" && PLAIN_ID.test(id)));
+/** An agent's delegation block written whole as an empty object, or removed (#534). */
+const isEmptyBlock: Check = (value) => value === undefined || value === null || (Boolean(value) && typeof value === "object" && !Array.isArray(value) && Object.keys(value as object).length === 0);
 const oneOf = (...allowed: string[]): Check => (value) => value === undefined || (typeof value === "string" && allowed.includes(value));
 /** Only turning something off is free. */
 const onlyOff: Check = (value) => value === false;
@@ -499,6 +519,10 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // Which model describes images for a model that can't see them (#228). Like defaultModel, it
   // names a model already set up; it sends each turn's images to that model's provider.
   { pattern: "routing.visionModel", value: isShortText },
+  // The models agents may use (#538). Widening and narrowing are both free: the list only narrows what
+  // agents.*.defaultModel (free) can already reach, and nothing is enforced at turn time. Clearing is free;
+  // a value that isn't a valid list is not (and validateMindStoneConfig refuses it).
+  { pattern: "routing.availableModels", value: (value) => value === undefined || modelAllowlist({ routing: { availableModels: value as string[] } }).kind === "list" },
   // The background decision model and writer (#317 phase 2): each sends every owner turn to its
   // model's provider in the background, so setting or changing one needs the permission, like a
   // provider. Clearing one is free (no decision model means learning is off).
@@ -510,10 +534,22 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "agents.*.defaultModel", value: isShortText },
   { pattern: "agents.*.contextWindowTokens", value: inRange(1024, 10_000_000) },
   { pattern: "agents.*.profileId", value: isId },
-  // Display text only: a client shows it under the agent's name. It names no
-  // variable, URL, file or directory, opens the agent to nobody and is never
-  // put in a prompt. One line, bounded, no control or format characters.
+  // The agent's purpose: a client shows it under the agent's name, other agents
+  // read it in the delegate tool's list, and an agent made on the Agents page to
+  // form its identity has it in its first formation prompt (#674). It names no
+  // variable, URL, file or directory and opens the agent to nobody. One line,
+  // bounded, no control or format characters.
   { pattern: "agents.*.description", value: isAgentDescription },
+  // An agent's own persona and its delegation switches among the configured agents (#534): free for an
+  // Admin. A persona is one already on the gateway (the agents PATCH refuses one that doesn't load) and
+  // is never a path. askable and mayAsk only narrow what routing.delegation allows; askSelf lets an agent
+  // ask itself for a fresh start, a child with the same audience and tools as its parent. Nothing else
+  // under agents.* is made free: these exact paths only.
+  { pattern: "agents.*.persona", value: isPersonaIdOrNone },
+  { pattern: "agents.*.delegation.askable", value: isBool },
+  { pattern: "agents.*.delegation.askSelf", value: isBool },
+  { pattern: "agents.*.delegation.mayAsk", value: isMayAsk },
+  { pattern: "agents.*.delegation", value: isEmptyBlock },
   // Automatic recall is on by default (#106). Turning it back on after the
   // owner turned it off still needs the permission: it indexes and recalls the
   // owner's memory files, which a tenant run can still see (#71; chat
@@ -552,6 +588,9 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "tools.todo.enabled", value: isBool },
   // Skills on demand (#342 item 5): on or off, both free; either way only installed (admin-approved) skills reach the prompt.
   { pattern: "skills.loadOnDemand", value: isBool },
+  // The "Available to turn on" block and skill_describe (#462): on or off, both free; either way only installed and
+  // shipped skills' own descriptions reach the prompt, never a draft or a proposal.
+  { pattern: "skills.listAvailable", value: isBool },
   // The agent's own saves (#342 PR B): off is free, a change that leaves it on is free, back on from false (set true
   // or the key removed) needs the permission, like the working note.
   { pattern: "memory.agentSaves.enabled", value: autoRecallOffOrUnchanged },
@@ -644,6 +683,12 @@ export function isAdvancedChange(path: string, nextConfig: unknown, previousConf
   const channel = /^channels\.([^.]+)(\.|$)/.exec(path);
   if (channel && valueAt(previousConfig, `channels.${channel[1]}`) === undefined
     && valueAt(nextConfig, `channels.${channel[1]}.enabled`) !== false) return true;
+  // routing.availableModels (#538): a hand-edited object there shows up as paths below the key. Recovering from
+  // it is free: the write must leave the key cleared or as a valid list, which are free on their own.
+  if (path.startsWith("routing.availableModels.")) {
+    const next = valueAt(nextConfig, "routing.availableModels");
+    return !(next === undefined || modelAllowlist({ routing: { availableModels: next as string[] } }).kind === "list");
+  }
   const rule = SAFE_SETTINGS.find((candidate) => matchesPattern(candidate.pattern, path));
   if (!rule) return true;
   return !rule.value(valueAt(nextConfig, path), valueAt(previousConfig, path));
@@ -667,6 +712,80 @@ export function agentDescriptionErrors(before: unknown, after: unknown): Array<{
     if (JSON.stringify(previous) === JSON.stringify(agent.description)) continue;
     const problem = agentDescriptionProblem(agent.description);
     if (problem) errors.push({ path: `agents.${id}.description`, error: `agents.${id}.description ${problem}` });
+  }
+  return errors;
+}
+
+/**
+ * The agents' own personas a change to the agents section sets that don't load (#534), one error per
+ * agent, named by path. Only a persona the change sets or alters is checked: one already in a
+ * hand-edited config.json doesn't block other changes (`mindstone doctor` warns about it), and
+ * clearing one (removed, null or "") is free; one of spaces only is left to validateMindStoneConfig, which refuses it. `loads` says whether a persona id loads.
+ */
+export function agentPersonaErrors(before: unknown, after: unknown, loads: (personaId: string) => string | undefined): Array<{ path: string; error: string }> {
+  const isObject = (value: unknown): value is Record<string, unknown> =>
+    Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  if (!isObject(after)) return [];
+  const errors: Array<{ path: string; error: string }> = [];
+  for (const [id, agent] of Object.entries(after)) {
+    if (!isObject(agent) || !Object.hasOwn(agent, "persona")) continue;
+    const value = agent.persona;
+    if (value === null || value === undefined || (typeof value === "string" && !value.trim())) continue;
+    const previous = isObject(before) && isObject(before[id]) ? before[id].persona : undefined;
+    if (JSON.stringify(previous) === JSON.stringify(value)) continue;
+    const problem = typeof value === "string" ? loads(value) : "is not a persona id";
+    if (problem) errors.push({ path: `agents.${id}.persona`, error: `agents.${id}.persona names a persona that can't be used: ${problem}` });
+  }
+  return errors;
+}
+
+/** The refusal for a model outside the install's list (#534): the same words on the agents routes and the raw ones. */
+export const MODEL_NOT_ALLOWED_TEXT = "That model isn't in this install's list of available models. Choose one from the list, or add it to the list on the Models page.";
+/** The refusal for an agent left with no model while a list is set (#534). */
+export const MODEL_REQUIRED_TEXT = "An agent runs only on a model from this install's list of available models: give it one from the list, or set the install's default model (routing.defaultModel) to one.";
+
+function hasModel(value: unknown): boolean {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+/**
+ * The model changes a raw config save makes that the install's list doesn't allow (#534, G3): an agent runs only on a
+ * model from the Admin's list, so the raw routes can't get around it. Only while a list is set (unset, or one that
+ * can't be read, allows every model). Read in the config after the save, the list included.
+ * - A changed or new `agents.<id>.defaultModel` or `routing.defaultModel` must be on the list. An agent alias
+ *   (`mindstone/<agent>`) is a placeholder, not a model, and passes.
+ * - Clearing an agent's model (removed, null or "") passes while `routing.defaultModel` is set, which it then follows.
+ * - A new agent with no model is the same: it passes only while `routing.defaultModel` is set.
+ * - Clearing `routing.defaultModel` is refused: an agent with no model of its own would fall through to a model Pi
+ *   picks itself, which the list can't check.
+ * - A value already stored is never checked again on a save that doesn't change it (it keeps working; the doctor flags it).
+ */
+export function rawModelErrors(before: MindStoneConfig | undefined, after: MindStoneConfig | undefined): Array<{ path: string; error: string }> {
+  const allowlist = modelAllowlist(after);
+  if (allowlist.kind !== "list") return [];
+  const errors: Array<{ path: string; error: string }> = [];
+  const allowedModel = (value: string) => isAgentModelAlias(value, after) || modelAllowed(allowlist, value);
+  const installDefault = after?.routing?.defaultModel;
+  const installHasDefault = hasModel(installDefault);
+  if (JSON.stringify(before?.routing?.defaultModel) !== JSON.stringify(installDefault)) {
+    if (!installHasDefault) errors.push({ path: "routing.defaultModel", error: MODEL_REQUIRED_TEXT });
+    else if (!allowedModel(installDefault!)) errors.push({ path: "routing.defaultModel", error: MODEL_NOT_ALLOWED_TEXT });
+  }
+  const agentsBefore = (before?.agents ?? {}) as Record<string, unknown>;
+  const agentsAfter = (after?.agents ?? {}) as Record<string, unknown>;
+  for (const [id, entry] of Object.entries(agentsAfter)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const previousEntry = agentsBefore[id];
+    const isNew = !previousEntry || typeof previousEntry !== "object" || Array.isArray(previousEntry);
+    const previous = isNew ? undefined : (previousEntry as { defaultModel?: unknown }).defaultModel;
+    const value = (entry as { defaultModel?: unknown }).defaultModel;
+    if (!isNew && JSON.stringify(previous) === JSON.stringify(value)) continue;
+    const path = `agents.${id}.defaultModel`;
+    if (!hasModel(value)) {
+      if (!installHasDefault) errors.push({ path, error: MODEL_REQUIRED_TEXT });
+    } else if (typeof value === "string" && !allowedModel(value)) {
+      errors.push({ path, error: MODEL_NOT_ALLOWED_TEXT });
+    }
   }
   return errors;
 }

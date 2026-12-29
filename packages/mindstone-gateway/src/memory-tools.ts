@@ -23,9 +23,11 @@ import {
   selectMemoryRecallProvider,
   type MemoryToolDefinition,
   type MindStoneConfig,
+  type MindStoneRuntimePaths,
 } from "@mindstone-agent/core";
 
-export type MemoryToolsAudience = "owner" | "non_owner" | "tenant";
+/** "agent_owner": a User agent's own owner, on its own store (#391). */
+export type MemoryToolsAudience = "owner" | "non_owner" | "tenant" | "agent_owner";
 
 /** This turn's memory tools, or none. */
 export function memoryToolsForTurn(input: {
@@ -33,6 +35,8 @@ export function memoryToolsForTurn(input: {
   audience: MemoryToolsAudience;
   scope?: Record<string, string>;
   agentId: string;
+  /** The turn's agent store (#391): the memory searched and read. Absent: the default store. */
+  paths?: MindStoneRuntimePaths;
   /**
    * Experiential weighting (#188): called with the id of each memory document `mindstone_memory_read` opened (found),
    * after its result is made. A read counts as a use (the caller applies the cap and the owner rule). Never throws
@@ -44,21 +48,25 @@ export function memoryToolsForTurn(input: {
   if (config?.routing?.mode !== "pi-session") return [];
   // A no-extensions install gets no tools the gateway adds, as with delegate.
   if (config?.routing?.pi?.noExtensions) return [];
-  if (input.audience !== "owner" || input.scope !== undefined) return [];
+  // The owner's own turn, or a User agent's own owner on that agent's store (#391).
+  if ((input.audience !== "owner" && input.audience !== "agent_owner") || input.scope !== undefined) return [];
   const memory = config?.memory;
   const sqlite = memory?.vectorStore === "sqlite-vec";
   const files = memory?.files?.enabled !== false;
-  const localDocuments = memory?.localDocuments ?? [];
+  // The install's own documents are the Admin's: never searched by a User agent's turn.
+  const localDocuments = input.audience === "agent_owner" ? [] : memory?.localDocuments ?? [];
   // No memory to search: no memory tools (a turn with no tools is told so, #290).
   if (!sqlite && !files && localDocuments.length === 0) return [];
+  const paths = input.paths;
   const tools = createMemoryTools({
     provider: () => selectMemoryRecallProvider({
-      sqlite: sqlite ? createSqliteMemoryRecallProvider({ config }) : undefined,
+      sqlite: sqlite ? createSqliteMemoryRecallProvider({ config, ...(paths ? { paths } : {}) }) : undefined,
       localDocuments,
-      fileMemory: discoverFileMemoryDocuments({ config }),
+      fileMemory: discoverFileMemoryDocuments({ config, ...(paths ? { paths } : {}) }),
     }),
-    documents: () => [...localDocuments, ...discoverFileMemoryDocuments({ config })],
+    documents: () => [...localDocuments, ...discoverFileMemoryDocuments({ config, ...(paths ? { paths } : {}) })],
     agentId: input.agentId,
+    ...(paths ? { paths } : {}),
   });
   const onRead = input.onRead;
   if (!onRead) return tools;

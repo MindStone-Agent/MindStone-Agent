@@ -48,6 +48,7 @@ const PURPOSE_LABELS: Record<string, string> = {
   vision_describe: "Image description",
   provider_test: "Provider test",
   skill_builder: "Skill Builder",
+  proposal_repair: "Proposal repair: correcting an invalid proposal block",
 };
 
 const VIEW_TITLES: Record<UsageReportView, string> = {
