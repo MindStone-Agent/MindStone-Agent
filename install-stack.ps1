@@ -115,7 +115,7 @@ function Install-MindStoneStack {
     $NullDevice = '/dev/null'
     if ($OnWindows) { $NullDevice = 'NUL' }
     # What the helpers share: the install folder, its .env, the project, docker's and git's paths.
-    $S = @{ InstallDir = ''; EnvFile = ''; Project = ''; Docker = ''; Git = ''; Sid = ''; UsersAgents = ''; UsersAgentsSays = @(); UsersAgentsUnchanged = $false; RollbackArmed = $false; RollbackImages = @(); RollbackEnvText = $null; RollbackFilesDir = ''; ProjectDir = ''; ProjectCaseless = $false }
+    $S = @{ InstallDir = ''; EnvFile = ''; Project = ''; Docker = ''; Git = ''; Sid = ''; UsersAgents = ''; UsersAgentsSays = @(); UsersAgentsUnchanged = $false; RollbackArmed = $false; RollbackFilesArmed = $false; RollbackImages = @(); RollbackFilesDir = ''; ProjectDir = ''; ProjectCaseless = $false }
     # -Project (#613): refused on every host until its Windows test and an NTFS security pass.
     $ProjectNotYet = "A project folder isn't supported on Windows yet; it needs its Windows test first."
 
@@ -1498,11 +1498,15 @@ try {
     # .env, compose.yml, librechat.yaml and console.env.example to what they were, so a later `docker compose up` (or
     # the Console's restart, which reads librechat.yaml) runs what was running, never what was refused. The install
     # records them and arms this from just before the build until gateway.env has its key.
+    # A run that stops earlier, after the stack's files are fetched and before the build (#590: a failed download, the
+    # secrets count, the images that can't be read, a crash, Ctrl-C), puts back the files only: the install arms that
+    # part ($S.RollbackFilesArmed) from the fetch, and the finally runs it. Both are cleared before the stack starts.
     $RollbackFiles = @('compose.yml', 'librechat.yaml', 'console.env.example')
     # The project folder's files (#613): put back, or removed when they weren't there before the run.
     $RollbackFiles += @('compose.project.yml', 'compose.project-caseless.yml')
     function Undo-RefusedBuild {
         $S.RollbackArmed = $false
+        $S.RollbackFilesArmed = $false
         # Each tag is then read back: what docker says it names now, not whether the command succeeded (the image it
         # should name may be gone). One that isn't back, or that docker can't read back, is named, and the stack isn't
         # called as it was.
@@ -1523,13 +1527,30 @@ try {
                 Write-InstallWarning "The image $($entry.Name) couldn't be taken off (it wasn't there before this run): remove it before the next docker compose up."
             }
         }
-        # .env and the files the run downloaded: each written beside itself, then renamed over it, so a file is the old
-        # one or the run's, never part of one (a full disk). A file that can't be put back doesn't stop the others; then
-        # the saved copies (.env's among them) are kept and named.
+        if ((Restore-SavedFiles) -and -not $failedImages) {
+            Write-InstallLog "Nothing was stopped or started: the stack's images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run."
+        }
+    }
+
+    # A run that stops after the stack's files are fetched and before the build (#590): the files only. Nothing was built.
+    function Undo-FetchedFiles {
+        $S.RollbackFilesArmed = $false
+        if (Restore-SavedFiles) {
+            Write-InstallLog 'Nothing was built, stopped or started: .env, compose.yml, librechat.yaml and console.env.example are as they were before this run.'
+        }
+    }
+
+    # .env and the files the run downloaded, from the copies the install saved (byte for byte; .env's before this run
+    # first wrote it): each written beside itself, then renamed over it, so a file is the old one or the run's, never
+    # part of one (a full disk). A file that can't be put back doesn't stop the others; then the saved copies (.env's
+    # among them) are kept and named, and this returns $false.
+    function Restore-SavedFiles {
         $failed = ''
-        if ($null -ne $S.RollbackEnvText -and [IO.File]::Exists($S.EnvFile)) {
+        $savedEnv = ''
+        if ($S.RollbackFilesDir) { $savedEnv = [IO.Path]::Combine($S.RollbackFilesDir, '.env') }
+        if ($savedEnv -and [IO.File]::Exists($savedEnv) -and $S.EnvFile -and [IO.File]::Exists($S.EnvFile)) {
             try {
-                [IO.File]::WriteAllText("$($S.EnvFile).rollback", $S.RollbackEnvText, $Utf8NoBom)
+                [IO.File]::Copy($savedEnv, "$($S.EnvFile).rollback", $true)
                 Move-RollbackFile "$($S.EnvFile).rollback" $S.EnvFile
             } catch {
                 try { [IO.File]::Delete("$($S.EnvFile).rollback") } catch { Write-Verbose 'The partial copy could not be removed.' }
@@ -1558,9 +1579,9 @@ try {
             Write-Host "Nothing was stopped or started, but$failed couldn't be put back: the copies from before this run are in $($S.RollbackFilesDir). Copy them into $($S.InstallDir) before the next docker compose up or Console restart."
             # Kept: the finally removes the folder only while this names it.
             $S.RollbackFilesDir = ''
-        } elseif (-not $failedImages) {
-            Write-InstallLog "Nothing was stopped or started: the stack's images, .env, compose.yml and librechat.yaml are as they were before this run."
+            return $false
         }
+        return $true
     }
 
     # The id of the image a tag names, or '' when docker says there is no such image. $null when docker can't say (the
@@ -2156,8 +2177,10 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         }
         if (-not [IO.File]::Exists($S.EnvFile)) { [IO.File]::WriteAllText($S.EnvFile, '', $Utf8NoBom) }
         Protect-Path $S.EnvFile
-        # .env as it was, for a refusal after the build (Undo-RefusedBuild). It holds no secrets.
-        $S.RollbackEnvText = [IO.File]::ReadAllText($S.EnvFile)
+        # .env as it was, byte for byte, for a rollback (Restore-SavedFiles): before this run writes it. It holds no secrets.
+        $S.RollbackFilesDir = [IO.Path]::Combine([IO.Path]::GetTempPath(), "mindstone-install-files.$(Get-RandomHex 6)")
+        [void][IO.Directory]::CreateDirectory($S.RollbackFilesDir)
+        [IO.File]::Copy($S.EnvFile, [IO.Path]::Combine($S.RollbackFilesDir, '.env'), $true)
         # The Console's clone (#174), before .env is written: its files are checked before they replace the stack's (#394).
         $consoleCommit = ''
         if ($consoleClone) {
@@ -2251,15 +2274,13 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         if ($consoleCheckout) { $consoleFiles = $consoleCheckout }
         if ($consoleClone) { $consoleFiles = $cloneContext }
         Write-InstallLog "Getting the stack's files..."
-        # The files below as they were, for a rollback (Undo-RefusedBuild).
-        $S.RollbackFilesDir = [IO.Path]::Combine([IO.Path]::GetTempPath(), "mindstone-install-files.$(Get-RandomHex 6)")
-        [void][IO.Directory]::CreateDirectory($S.RollbackFilesDir)
-        # .env as it was too, so a copy is kept if it can't be put back.
-        [IO.File]::WriteAllText([IO.Path]::Combine($S.RollbackFilesDir, '.env'), $S.RollbackEnvText, $Utf8NoBom)
+        # The files below as they were, for a rollback (Restore-SavedFiles).
         foreach ($keptFile in $RollbackFiles) {
             $source = [IO.Path]::Combine($S.InstallDir, $keptFile)
             if ([IO.File]::Exists($source)) { [IO.File]::Copy($source, [IO.Path]::Combine($S.RollbackFilesDir, $keptFile), $true) }
         }
+        # From here until the stack starts, a stop puts back .env and these files (#590); from the build on, the images too.
+        $S.RollbackFilesArmed = $true
         Save-Download "$msaFiles/deploy/docker/compose.yml" ([IO.Path]::Combine($S.InstallDir, 'compose.yml'))
         # The project folder's files (#613), from the same ref as compose.yml; without a project, none.
         $projectFiles = @()
@@ -2465,6 +2486,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         Write-EnvValue $gatewayEnv 'MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS' $identityPublicKey
         # gateway.env has the key that goes with the images just built: from here a stop puts back nothing.
         $S.RollbackArmed = $false
+        $S.RollbackFilesArmed = $false
         # Nothing is stopped or started before the checks above.
         if (-not $profiles) {
             # Back from -WithOllama: the in-stack Ollama stops; its models volume stays.
@@ -2673,7 +2695,8 @@ COMPOSE_* or OLLAMA_BASE_URL set in this session overrides it, so remove those f
         throw 'The MindStone install stopped; see the message above.'
     } finally {
         # However the run stopped between the start of the build and the stack's start (Ctrl-C runs this, not catch).
-        if ($S.RollbackArmed) { Undo-RefusedBuild }
+        # Before the build, from the fetch on, the files only (#590), an Exit-Install included.
+        if ($S.RollbackArmed) { Undo-RefusedBuild } elseif ($S.RollbackFilesArmed) { Undo-FetchedFiles }
         if ($S.RollbackFilesDir -and [IO.Directory]::Exists($S.RollbackFilesDir)) { [IO.Directory]::Delete($S.RollbackFilesDir, $true) }
     }
 }
