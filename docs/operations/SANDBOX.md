@@ -147,7 +147,7 @@ install-stack.sh --dir <install folder> --project ~/games/space
 - the folder's `.git`, read-only, over it at `/workspace/project/.git`;
 - `/scratch`, in memory (1 GB, `MINDSTONE_SANDBOX_SCRATCH_SIZE`), for everything of ours: the home folder, pip and npm installs, caches and long outputs' logs. Nothing of ours lands in the repository.
 
-On a case-insensitive folder (the macOS default), `/workspace/project/.GIT` would reach the real `.git` through the read-write mount, so the installer also writes `compose.project-caseless.yml`, which mounts `.git` read-only under its seven other ASCII spellings. Both use Compose's long bind syntax with `create_host_path: false`: a folder that was moved or deleted makes `up` fail, naming it, instead of Docker creating an empty one.
+On a case-insensitive folder (the macOS default), `/workspace/project/.GIT` would reach the real `.git` through the read-write mount, so the installer also writes `compose.project-caseless.yml`, which mounts `.git` read-only under its seven other ASCII spellings. Those eight mounts sit on one mount point, and the sandbox's mount table names it by whichever spelling was looked up last (`/workspace/project/.GIT` after an `ls .GIT`). So the exec server takes a mount-table entry at any spelling of `.git` as `.git`'s mount when that spelling is the same folder as `.git` (the same device and inode, which only a case-insensitive folder has), and every such entry must be read-only. On a case-sensitive folder only `.git` counts. Both files use Compose's long bind syntax with `create_host_path: false`: a folder that was moved or deleted makes `up` fail, naming it, instead of Docker creating an empty one.
 
 To start or recreate the stack by hand, use the installer's files, in this order, in the install folder:
 
@@ -156,6 +156,8 @@ docker compose -f compose.yml [-f compose.override.yml] -f compose.project.yml [
 ```
 
 A plain `docker compose up -d` starts a sandbox without the folder. The gateway still expects it, so the agent's writes there are refused ("no project folder is mounted in the sandbox"), and `mindstone doctor` fails `sandbox.project`. Re-running the installer puts it right.
+
+**On macOS, the folder must be shared with the Docker engine's VM.** The engine runs in a Linux VM and can mount only the folders that VM shares from the Mac: Docker Desktop's file sharing list (Settings, Resources, File sharing), or colima's `mounts` (in its `colima.yaml`, or `colima start --mount`). The installer doesn't check this yet. With a folder outside them, the stack doesn't start: `up` fails with Docker's own error, `bind source path does not exist`, and the folder's path. Share the folder (or a folder above it) with the VM, restart the engine, and run the installer again.
 
 **What the agent can write.** From the sandbox, the folder is the only host path that can be written. The root stays read-only; `/scratch`, `/tmp` and `/workspace` are in memory and gone on a restart.
 - The file tools (`write`, `edit`) and the exec server check every write, folder creation, check for writing and command's working folder. The path's real location, its links followed from the deepest part that exists, must be in `/workspace/project`, `/scratch` or `/tmp`.

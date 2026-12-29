@@ -189,8 +189,9 @@ async function readMounts() {
 
 /**
  * The project's state, read on every call that writes: whether the folder is mounted, whether its .git is
- * a read-only mount, and whether every spelling of .git that reaches the same directory is unwritable (a
- * case-insensitive folder). `roots` are the realpaths writes may land under.
+ * a read-only mount (found at any spelling that is the same directory, on a case-insensitive folder), and whether every
+ * spelling of .git that reaches the same directory is unwritable (a case-insensitive folder). `roots` are the realpaths
+ * writes may land under.
  */
 async function projectState() {
   if (!PROJECT_DIR) return { project: null, mounted: false, gitReadOnly: false, problem: undefined, roots: [] };
@@ -204,11 +205,15 @@ async function projectState() {
   }
   state.mounted = mounts.has(PROJECT_DIR);
   const gitPath = join(PROJECT_DIR, ".git");
-  const gitOptions = mounts.get(gitPath);
-  state.gitReadOnly = Boolean(gitOptions && gitOptions.includes("ro"));
+  // The mount table's entries at any spelling of .git. On a case-insensitive folder the read-only binds of every spelling
+  // sit on one mount point, which the mount table names by whichever spelling was looked up last (.GIT after `ls .GIT`).
+  // Each entry, at any spelling, must be read-only.
+  const gitMounts = GIT_SPELLINGS.map((spelling) => join(PROJECT_DIR, spelling)).filter((path) => mounts.has(path));
+  const writableMount = gitMounts.find((path) => !mounts.get(path).includes("ro"));
+  state.gitReadOnly = gitMounts.length > 0 && !writableMount;
   if (!state.mounted) { state.problem = `${PROJECT_DIR} is not a mount point`; return state; }
-  if (!gitOptions) { state.problem = `${gitPath} is not mounted on its own`; return state; }
-  if (!state.gitReadOnly) { state.problem = `${gitPath} is mounted read-write`; return state; }
+  if (writableMount) { state.problem = `${writableMount} is mounted read-write`; return state; }
+  if (gitMounts.length === 0) { state.problem = `${gitPath} is not mounted on its own`; return state; }
   let gitInfo;
   try {
     gitInfo = await stat(gitPath);
@@ -217,6 +222,32 @@ async function projectState() {
     return state;
   }
   if (!gitInfo.isDirectory()) { state.problem = `${gitPath} is not a folder`; return state; }
+  // An entry is .git's mount when it is at .git, or at another spelling that is the same folder as .git (same device and
+  // inode), which only a case-insensitive folder has. On a case-sensitive folder another spelling is another name.
+  let gitMounted = false;
+  for (const mountPath of gitMounts) {
+    if (mountPath === gitPath) {
+      gitMounted = true;
+      break;
+    }
+    let seen;
+    try {
+      seen = await stat(mountPath);
+    } catch (error) {
+      // A spelling that isn't there names nothing; anything else (no permission, a loop) fails closed.
+      if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") {
+        state.gitReadOnly = false;
+        state.problem = `${mountPath} can't be checked (${error?.code ?? "error"})`;
+        return state;
+      }
+      continue;
+    }
+    if (seen.dev === gitInfo.dev && seen.ino === gitInfo.ino) {
+      gitMounted = true;
+      break;
+    }
+  }
+  if (!gitMounted) { state.gitReadOnly = false; state.problem = `${gitPath} is not mounted on its own`; return state; }
   for (const spelling of GIT_SPELLINGS) {
     const path = join(PROJECT_DIR, spelling);
     let info;

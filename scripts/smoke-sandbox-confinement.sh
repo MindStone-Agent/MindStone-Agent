@@ -9,7 +9,9 @@
 #   (C9b)    a ".." after a link is resolved as written, before the check, so the write lands where it was checked
 #   (C10)    a command's HOME, installs and output log are in /scratch; nothing of ours lands in the project
 #   (C11)    without a project nothing is confined (as before), and /workspace/project is refused ENOPROJECT
-#   (C12)    the project or its read-only .git not mounted as expected: every write and command answers ENOPROJECT
+#   (C12)    the project or its read-only .git not mounted as expected: every write and command answers ENOPROJECT; on a
+#            case-insensitive folder the .git mount named by another spelling (the one looked up last) is still .git's,
+#            and read-only at every spelling, including for the watch over running commands
 #   (C13)    the server refuses to start as uid 0 or gid 0
 #   (C14)    git status and git diff work against a read-only .git (GIT_OPTIONAL_LOCKS=0)
 #   (C15)    a submodule, however it is marked (the index read through git: split, SHA-256, or git failing), refuses
@@ -299,6 +301,114 @@ bad_server git-rw "is mounted read-write" "/ ro" "${WS} rw" "${PROJECT} rw" "${P
 chmod u+w "${PROJECT}/.git"
 bad_server git-writable "can be written" "/ ro" "${WS} rw" "${PROJECT} rw" "${PROJECT}/.git ro"
 chmod a-w "${PROJECT}/.git"
+# A case-sensitive folder: another spelling of .git is another name, so a mount-table entry there isn't .git's mount,
+# whether that name is absent or another folder.
+if [[ ! -e "${PROJECT}/.GIT" ]]; then
+  bad_server git-variant-case-sensitive "${PROJECT}/.git is not mounted on its own" "/ ro" "${WS} rw" "${PROJECT} rw" "${PROJECT}/.GIT ro,relatime"
+  mkdir "${PROJECT}/.GIT"
+  bad_server git-variant-case-sensitive-folder "${PROJECT}/.git is not mounted on its own" "/ ro" "${WS} rw" "${PROJECT} rw" "${PROJECT}/.GIT ro,relatime"
+  rmdir "${PROJECT}/.GIT"
+else
+  echo "note: this folder is case-insensitive, so the case-sensitive .git-spelling legs run only on a case-sensitive one"
+fi
+
+echo "== (C12) a case-insensitive folder: the .git mount named by another spelling =="
+# On a case-insensitive folder (APFS shared into a Linux VM, as colima shares it) the read-only binds of every spelling of
+# .git sit on one mount point, and the mount table names it by whichever spelling was looked up last (.GIT after a
+# lookup of .GIT). That entry is .git's mount when its spelling is the same folder as .git, and every entry at any
+# spelling must be read-only. On a case-sensitive disk the stand-in folder's .GIT and .Git are links to its .git (the
+# same device and inode, which is what the rule compares), kept out of the server's listing of the folder, as a
+# case-insensitive folder lists one name there (caseless.mjs, test-only).
+CASELESS="${WS}/caseless"
+mkdir -p "${CASELESS}/src"
+git -C "${CASELESS}" -c init.defaultBranch=main init -q
+printf 'print(1)\n' >"${CASELESS}/src/main.py"
+git -C "${CASELESS}" add src/main.py
+git -C "${CASELESS}" -c user.name=t -c user.email=t@example.com commit -qm init
+for spelling in .GIT .Git; do [[ -e "${CASELESS}/${spelling}" ]] || ln -s .git "${CASELESS}/${spelling}"; done
+chmod -R a-w "${CASELESS}/.git"
+check "(C12) caseless setup: .GIT and .Git are the same folder as .git" '[[ "${CASELESS}/.GIT" -ef "${CASELESS}/.git" && "${CASELESS}/.Git" -ef "${CASELESS}/.git" ]]'
+cat >"${TMP_DIR}/caseless.mjs" <<'EOF'
+// Test-only: the stand-in folder (CASELESS_DIR) listed as a case-insensitive folder lists it, with one name for .git
+// (its other spellings are links to .git here). No product seam.
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const dir = process.env.CASELESS_DIR;
+const listing = fs.promises.readdir;
+fs.promises.readdir = async function readdir(path, options) {
+  const entries = await listing.call(this, path, options);
+  if (String(path) !== dir) return entries;
+  return entries.filter((entry) => {
+    const name = typeof entry === "string" ? entry : entry.name;
+    return name === ".git" || name.toLowerCase() !== ".git";
+  });
+};
+syncBuiltinESMExports();
+EOF
+CASELESS_MOUNTS="${TMP_DIR}/mountinfo-caseless"
+# caseless_mounts [ROW...]: the stand-in's mount table with ROW for .git, written whole and then moved into place (the
+# server reads it on every call and every watch).
+caseless_mounts() {
+  mountinfo "${CASELESS_MOUNTS}.new" "/ ro" "${WS} rw" "${CASELESS} rw" "$@" "${SCRATCH} rw"
+  mv -f "${CASELESS_MOUNTS}.new" "${CASELESS_MOUNTS}"
+}
+caseless_mounts "${CASELESS}/.git ro,relatime"
+start_server "${P_BAD}" SANDBOX_WORKSPACE="${WS}" SANDBOX_PROJECT_DIR="${CASELESS}" SANDBOX_SCRATCH_DIR="${SCRATCH}" SANDBOX_TMP_DIR="${TMPD}" SANDBOX_MOUNTINFO="${CASELESS_MOUNTS}" SANDBOX_WATCH_MS=300 CASELESS_DIR="${CASELESS}" NODE_OPTIONS="--import=file://${TMP_DIR}/caseless.mjs"
+# caseless_usable LABEL: a write and a command in the folder succeed, and /v1/project names no problem.
+caseless_usable() {
+  local label="$1"
+  call "${P_BAD}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${CASELESS}/src/new.py")")"
+  check "(C12) ${label}: a write in the project succeeds" '[[ "${status}" == 204 && -f "${CASELESS}/src/new.py" ]]'
+  call "${P_BAD}" /v1/exec "$(printf '{"command":"touch ran-here","cwd":%s}' "$(jstr "${CASELESS}")")"
+  check "(C12) ${label}: a command in the project runs" '[[ "${status}" == 200 && "${body}" == *"\"exit\":0"* && -e "${CASELESS}/ran-here" ]]'
+  call "${P_BAD}" /v1/project '{}'
+  check "(C12) ${label}: /v1/project says mounted, .git read-only, and no problem" '[[ "${status}" == 200 ]] && node -e '"'"'const b=JSON.parse(process.argv[1]); process.exit(b.mounted===true && b.gitReadOnly===true && !("problem" in b) ? 0 : 1)'"'"' "${body}"'
+  rm -f "${CASELESS}/src/new.py" "${CASELESS}/ran-here"
+}
+# caseless_refused LABEL WANT: a write and a command answer 503 ENOPROJECT naming WANT, and /v1/project names it.
+caseless_refused() {
+  local label="$1" want="$2"
+  call "${P_BAD}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${CASELESS}/src/blocked.py")")"
+  check "(C12) ${label}: a write in the project answers 503 ENOPROJECT naming it" '[[ "${status}" == 503 && "${body}" == *"\"code\":\"ENOPROJECT\""* && "${body}" == *"${want}"* && ! -e "${CASELESS}/src/blocked.py" ]]'
+  call "${P_BAD}" /v1/exec "$(printf '{"command":"touch ran-here","cwd":%s}' "$(jstr "${CASELESS}")")"
+  check "(C12) ${label}: a command answers 503 ENOPROJECT and doesn't run" '[[ "${status}" == 503 && "${body}" == *"\"code\":\"ENOPROJECT\""* && ! -e "${CASELESS}/ran-here" ]]'
+  call "${P_BAD}" /v1/project '{}'
+  check "(C12) ${label}: /v1/project names the problem" '[[ "${status}" == 200 && "${body}" == *"\"problem\":"*"${want}"* ]]'
+  rm -f "${CASELESS}/src/blocked.py" "${CASELESS}/ran-here"
+}
+caseless_usable git-variant-exact
+caseless_mounts "${CASELESS}/.GIT ro,relatime"
+caseless_usable git-variant-upper
+caseless_mounts "${CASELESS}/.Git ro,relatime"
+caseless_usable git-variant-mixed
+caseless_mounts "${CASELESS}/.GIT rw,relatime"
+caseless_refused git-variant-rw "${CASELESS}/.GIT is mounted read-write"
+caseless_mounts "${CASELESS}/.git ro,relatime" "${CASELESS}/.GIT rw,relatime"
+caseless_refused git-variant-rw-beside "${CASELESS}/.GIT is mounted read-write"
+caseless_mounts
+caseless_refused git-variant-none "${CASELESS}/.git is not mounted on its own"
+# The watch (every SANDBOX_WATCH_MS) reads the same state: a running command keeps running while the mount table's name
+# for .git changes from .git to .GIT, both read-only, and is stopped when that entry turns read-write.
+# caseless_long ROW: starts "sleep 6; echo finished" in the folder, changes the mount table to ROW after 1.5 s, and waits;
+# sets long_body and long_took.
+caseless_long() {
+  local pid start
+  caseless_mounts "${CASELESS}/.git ro,relatime"
+  start="$(date +%s)"
+  curl -s -o "${TMP_DIR}/caseless-long" -H "authorization: Bearer ${TOKEN}" -H 'content-type: application/json' --data-binary "$(printf '{"command":"sleep 6; echo finished","cwd":%s}' "$(jstr "${CASELESS}")")" "http://127.0.0.1:${P_BAD}/v1/exec" &
+  pid=$!
+  sleep 1.5
+  caseless_mounts "$1"
+  wait "${pid}" || true
+  long_took=$(( $(date +%s) - start ))
+  long_body="$(cat "${TMP_DIR}/caseless-long" 2>/dev/null || true)"
+}
+caseless_long "${CASELESS}/.GIT ro,relatime"
+check "(C18) git-variant-watch: a running command keeps running when the mount table names .git as .GIT, read-only" '[[ "${long_body}" == *"\"exit\":0"* && "$(decode <<<"${long_body}")" == *"finished"* ]]'
+caseless_long "${CASELESS}/.GIT rw,relatime"
+check "(C18) git-variant-watch-rw: a running command is stopped when that entry turns read-write" '[[ "${long_body}" == *"\"error\":\"the command was stopped: the project folder isn'"'"'t usable as it is (${CASELESS}/.GIT is mounted read-write"* && "$(decode <<<"${long_body}")" != *"finished"* && "${long_took}" -lt 6 ]]'
+stop_last
+chmod -R u+w "${CASELESS}"; rm -rf "${CASELESS}"
 
 echo "== (C15) the index is read through git: a split index, a SHA-256 repository, git failing =="
 # alt_server DIR [ENV=VALUE...]: the exec server on P_BAD with DIR as its project, mounted as the stack mounts it.

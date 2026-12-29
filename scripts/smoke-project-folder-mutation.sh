@@ -502,6 +502,9 @@ if [[ -e "${PROBE}/.GIT" && "${PROBE}/.GIT" -ef "${PROBE}/.git" ]]; then
 else
   # Only a case-sensitive folder can hold a spelling of .git that stat can't follow (a link loop).
   server_mutant S31 "(C12) spelling-unreadable" '      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") continue;' '      continue;'
+  # Only a case-sensitive folder has a spelling of .git that is another name (#618): the mount table's entry there isn't
+  # .git's mount.
+  server_mutant S87 "(C12) git-variant-case-sensitive:" '    if (mountPath === gitPath) {' '    if (true) {'
   installer_mutant I46 "(P1) a case-sensitive folder" '  if [[ -e "${dir}/.GIT" && "${dir}/.GIT" -ef "${dir}/.git" ]]; then PROJECT_CASELESS=1; fi' '  PROJECT_CASELESS=1'
 fi
 # Real names, which only a case-insensitive disk can tell from the names given.
@@ -616,7 +619,11 @@ server_mutant S14 "(C10) HOME" 'const HOME_DIR = PROJECT_DIR ? SCRATCH_DIR : WOR
 server_mutant S15 "(C10) a long output" '  const logDir = join(HOME_DIR, ".mindstone", "output");' '  const logDir = join(PROJECT_DIR || WORKSPACE, ".mindstone", "output");'
 server_mutant S16 "(C10) HOME" '  ...(PROJECT_DIR ? { GIT_OPTIONAL_LOCKS: "0" } : {}),' ''
 server_mutant S17 "(C12) no-project" '  state.mounted = mounts.has(PROJECT_DIR);' '  state.mounted = true;'
-server_mutant S18 "(C12) git-rw" '  state.gitReadOnly = Boolean(gitOptions && gitOptions.includes("ro"));' '  state.gitReadOnly = Boolean(gitOptions);'
+server_mutant S18 "(C12) git-rw" '  const writableMount = gitMounts.find((path) => !mounts.get(path).includes("ro"));' '  const writableMount = undefined;'
+# The .git mount named by another spelling on a case-insensitive folder (the colima host, #618): found at any spelling
+# that is the same folder as .git, and read-only at every spelling.
+server_mutant S86 "(C12) git-variant-upper:" '  const gitMounts = GIT_SPELLINGS.map((spelling) => join(PROJECT_DIR, spelling)).filter((path) => mounts.has(path));' '  const gitMounts = [gitPath].filter((path) => mounts.has(path));'
+server_mutant S88 "(C12) git-variant-rw:" '  const writableMount = gitMounts.find((path) => !mounts.get(path).includes("ro"));' '  const writableMount = [gitPath].filter((path) => mounts.has(path)).find((path) => !mounts.get(path).includes("ro"));'
 server_mutant S19 "(C12) git-writable" '  for (const spelling of GIT_SPELLINGS) {' '  for (const spelling of []) {'
 server_mutant S20 "(C13) as uid 0" 'if (typeof process.getuid === "function" && (process.getuid() === 0 || process.getgid() === 0 || process.getgroups().includes(0))) {' 'if (typeof process.getuid === "function" && (process.getgid() === 0 || process.getgroups().includes(0))) {'
 server_mutant S21 "(C13) as gid 0" 'process.getuid() === 0 || process.getgid() === 0 || process.getgroups().includes(0)' 'process.getuid() === 0 || process.getgroups().includes(0)'
@@ -739,10 +746,11 @@ if anchors_only; then anchors_finish project-folder "exactly once"; fi
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 275 everywhere; on a case-insensitive disk the 9 that only it can
-# tell apart (I56-I58, I62-I64, I115, I128, S72), on a case-sensitive one S31; and E2 where this user has a second group.
-all=275
-if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 9)); else all=$((all + 1)); fi
+# Every mutant written above that this machine runs: 277 everywhere; on a case-insensitive disk the 9 that only it can
+# tell apart (I56-I58, I62-I64, I115, I128, S72), on a case-sensitive one S31 and S87; and E2 where this user has a
+# second group.
+all=277
+if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 9)); else all=$((all + 2)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 # The mutants not applicable on this git (above) are out of every count: the machine's total and a given expectation.
 all=$((all - not_applicable))
