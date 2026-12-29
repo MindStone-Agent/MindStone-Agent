@@ -1,5 +1,5 @@
 // The test half of scripts/smoke-teams-files.sh (#785), run by it. Phases: `units` (FU, no gateway), `main` (F1, F1e to F7,
-// F2r, F2s, F2t, M, N, F9; sendPolicy auto), `approval` (F8), `classification` (C), `leak` (FL, after the gateway
+// F2r, F2s, F2t, M, N, F9, FS; sendPolicy auto), `approval` (F8), `classification` (C), `leak` (FL, after the gateway
 // stopped). Exits 1 at the first failed row, naming it.
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";

@@ -713,7 +713,11 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
   names none), at that tenant's token endpoint, and sends it only to that host (#837). It never asks for a
   file token with a client secret: with one, only a pre-authorized address (with a `tempauth` parameter) is
   fetched, which Microsoft accepts without a token until March 1, 2027. A file token that fails or takes
-  more than 5 seconds counts as none, so a pre-authorized address is still fetched. Redirects to
+  more than 5 seconds counts as none, so a pre-authorized address is still fetched, and the gateway's log
+  line says why there was none. A pre-authorized address whose host refuses the token is fetched once more
+  without it. A file whose tenant is another organization's needs a token in that tenant, which Entra gives
+  only to an app registered there too; the single-tenant app of step 1 can't get one, so after March 1,
+  2027 such a file can't be downloaded. Redirects to
   the host holding the file are followed: at most 5, each https, each host checked so it isn't this machine,
   a private network or a cloud metadata address, and a token never goes to a host other than the address's
   own. The address and its query are never written to a log, the audit log or the conversation.

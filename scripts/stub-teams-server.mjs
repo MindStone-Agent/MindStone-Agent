@@ -24,7 +24,8 @@
 //   POST /_test/fail-typing {count} -> fail the next N typing POSTs with HTTP 503 (#784)
 //   POST /_test/hold-typing {ms}    -> answer every typing POST after ms (0: at once); each is recorded when answered
 //   POST /_test/files {files: {id: {status?, body?, bodyBase64?, contentType?, length?: number|"omit", location?}}}
-//        -> what GET /sharepoint/<id> answers (#785): a file's bytes, a status, or a redirect (location)
+//        -> what GET /sharepoint/<id> answers (#785): a file's bytes, a status, or a redirect (location); with
+//           refuseBearer: true, 401 to any request that carries an Authorization header (#837)
 //   GET  /_test/file-requests -> the file requests received: {id, host (the Host header), authorization (the header, or
 //                                null), at}; never the query
 //        A file request with no tempauth in its query is answered only with a file token this stub issued for that
@@ -252,6 +253,7 @@ const server = createServer(async (req, res) => {
       fileRequests.push({ id, host: req.headers.host ?? "", authorization, at: Date.now() });
       const spec = Object.hasOwn(files, id) ? files[id] : undefined;
       if (!spec) return json(res, 404, { error: "stub: no such file" });
+      if (spec.refuseBearer && authorization) return json(res, 401, { error: "stub: this file refuses a bearer" });
       // #837: without tempauth, only a file token issued for this host's own scope is taken (the bot token is not).
       if (![...url.searchParams.keys()].some((key) => key.toLowerCase() === "tempauth")) {
         const scope = `http://${req.headers.host ?? ""}/.default`;
@@ -358,7 +360,7 @@ const server = createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/_test/release") {
       const pending = heldTokenRequests;
       heldTokenRequests = [];
-      for (const entry of pending) answerToken(entry.res, entry.form);
+      for (const entry of pending) answerToken(entry.res, entry.form, entry.tokenPath);
       return json(res, 200, { ok: true, released: pending.length });
     }
     if (req.method === "GET" && url.pathname === "/_test/typing") return json(res, 200, { typing });
