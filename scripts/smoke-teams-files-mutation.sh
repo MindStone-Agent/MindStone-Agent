@@ -58,7 +58,7 @@ a redirect to http is followed|packages/mindstone-gateway/src/connectors/teams-f
 redirects aren't capped|packages/mindstone-gateway/src/connectors/teams-files.ts|      if (hop >= TEAMS_FILE_MAX_REDIRECTS) return unavailable("too many redirects");|      void hop;
 the capped read takes any size|packages/mindstone-gateway/src/connectors/teams-files.ts|      body = await readCappedBody(response, options.maxBytes);|      body = await readCappedBody(response, 64 * 1024 * 1024);
 a type that isn't read is fetched|packages/mindstone-gateway/src/connectors/teams-files.ts|  if (!responseTypes) return unsupported("a type that isn't read");|  if (!responseTypes) return fetchTeamsAttachment({ ...file, fileType: "txt" }, options);
-the response type isn't checked|packages/mindstone-gateway/src/connectors/teams-files.ts|    acceptsType: (responseType) => NEUTRAL_RESPONSE_TYPES.has(responseType) {PIPE}{PIPE} responseTypes.includes(responseType),|    acceptsType: () => true,
+the response type isn't checked|packages/mindstone-gateway/src/connectors/teams-files.ts|    acceptsType: (responseType: string) => NEUTRAL_RESPONSE_TYPES.has(responseType) {PIPE}{PIPE} responseTypes.includes(responseType),|    acceptsType: () => true,
 bytes that aren't UTF-8 are read|packages/mindstone-gateway/src/connectors/teams-files.ts|    text = new TextDecoder("utf-8", { fatal: true }).decode(body);|    text = new TextDecoder("utf-8").decode(body);
 an address in the log line|packages/mindstone-gateway/src/connectors/teams-files.ts|  if (problem) return unavailable(`its address is ${problem}`);|  if (problem) return unavailable(`its address is ${problem} ${file.downloadUrl}`);
 the names' markdown isn't removed|packages/mindstone-gateway/src/connectors/teams-files.ts|    .replace(/[[\]()*_`<>#{PIPE}\\~"]/g, "")|    .replace(/[*]/g, "")
@@ -77,6 +77,7 @@ an empty file goes in the block|packages/mindstone-gateway/src/connectors/teams-
 a message with only empty files gets no reply|packages/mindstone-gateway/src/index.ts|    else if (!userText && files.images.length === 0) userText = TEAMS_ATTACHMENT_ONLY_TEXT;|    else if (!userText && files.images.length === 0) return;
 the token wait has no time limit|packages/mindstone-gateway/src/connectors/teams-files.ts|        bearer = await untilAborted(options.token(`${start.origin}/.default`, tenantId), AbortSignal.timeout(options.tokenTimeoutMs ?? TEAMS_FILE_TOKEN_TIMEOUT_MS));|        bearer = await options.token(`${start.origin}/.default`, tenantId);
 a file-only message is dropped|packages/mindstone-gateway/src/connectors/teams.ts|  if (!text && files.length === 0 && images.length === 0) return undefined;|  if (!text && images.length === 0) return undefined;
+a client-secret install asks for a file token (#837)|packages/mindstone-gateway/src/connectors/teams.ts|  if (settings.credential.kind !== "certificate") return undefined;\n|  void "no credential check";\n
 EOT
 
 killed=0

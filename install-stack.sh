@@ -78,6 +78,15 @@ Options:
                         for an install built from local checkouts; with this flag the run fails
                         if it can't be installed. The choice is remembered
   --without-updater     Turn the host updater off and remove it; the choice is remembered
+  --users-agents on|off Users' agents (each person's own agents) on or off, for a fresh
+                        install only: set before the stack first starts, with the same
+                        checks, migration and audit as the Console's switch. On needs a
+                        Console that signs (its key is set up in this run). An install
+                        that has started before is switched in the Console instead
+                        (Settings, Users' agents): there this option is refused, unless
+                        it gives the value Users' agents already have (it changes nothing)
+                        and core's checks pass on that config; otherwise run it without
+                        the option
   --project PATH        Approve PATH as the agent's project folder (#613): the sandbox mounts it
                         read-write at /workspace/project, with its .git read-only, and runs
                         as the folder's owner. It must be a git clone (run git init first). A
@@ -374,6 +383,88 @@ users_agents_state() {
     on | off | "unknown: "*) printf '%s' "${out}" ;;
     *) printf "unknown: the gateway image couldn't read the volume" ;;
   esac
+}
+
+# --users-agents (#555): set for a fresh install only. An install whose gateway volume holds a config is switched in the
+# Console or with mindstone config instead; the sentence is scripts/stack-users-agents.mjs's (install-stack.ps1 has it
+# too).
+USERS_AGENTS_EXISTING_TEXT="This install's gateway already has a config, so the installer doesn't change Users' agents here. Turn them on or off in the Console (Settings, Users' agents), or on the gateway host with mindstone config --section multiUser (on the Docker stack: docker compose exec gateway ./scripts/mindstone config --section multiUser). Nothing was changed."
+# Run with node in this install's gateway image, its data volume mounted read-only at /v, no network: whether the
+# volume holds a gateway config (a link counts, as init-runtime counts it). Prints present, absent, or unknown.
+read -r -d '' GATEWAY_CONFIG_JS <<'JS' || true
+const fs = require("fs");
+try {
+  fs.lstatSync("/v/data/config.json");
+  console.log("present");
+} catch (error) {
+  console.log(error && error.code === "ENOENT" ? "absent" : "unknown");
+}
+JS
+# Whether this install's gateway volume holds a config, read before anything is written: present, absent (no volume,
+# or no config in it), or unknown (no image to read it with, or the read failed). Only present refuses here; the
+# gateway image just built checks again after the build (users_agents_step check), so unknown isn't a pass.
+gateway_config_state() {
+  local volume="${COMPOSE_PROJECT_NAME}_gateway-runtime" image="" out
+  docker volume inspect "${volume}" >/dev/null 2>&1 || { printf absent; return 0; }
+  # Its own gateway image (the one its containers use, else the one compose built).
+  [[ ! -f "${INSTALL_DIR}/compose.yml" ]] || image="$(dc images -q gateway 2>/dev/null | head -n 1)" || image=""
+  [[ -n "${image}" ]] || ! docker image inspect "${COMPOSE_PROJECT_NAME}-gateway" >/dev/null 2>&1 || image="${COMPOSE_PROJECT_NAME}-gateway"
+  [[ -n "${image}" ]] || { printf unknown; return 0; }
+  out="$(docker run --rm -i --network none --entrypoint node -v "${volume}:/v:ro" "${image}" - <<<"${GATEWAY_CONFIG_JS}" 2>/dev/null)" || out=""
+  case "${out}" in
+    present | absent) printf '%s' "${out}" ;;
+    *) printf unknown ;;
+  esac
+}
+# users_agents_step check|apply on|off KEY: scripts/stack-users-agents.mjs in the gateway image just built, against the
+# install's volume, with KEY as the Console's key (the one this run has just set up; empty is no key). Both runs are
+# given it on their command line, ahead of gateway.env, which is written only after the step, so a refusal or a stop
+# here leaves gateway.env as it was. check runs with the image's node only (no entrypoint) and writes nothing; apply
+# runs through the entrypoint, which writes config.json and the Console's key first, then core's
+# applyUsersAgentsChange. A refusal stops the run with core's sentence (the rollback is still armed). An image without
+# the step (older than --users-agents) stops it too. A check that answers unchanged (a rerun with the value the install
+# already has) sets USERS_AGENTS_UNCHANGED, and then nothing is applied.
+users_agents_step() {
+  local out="" rc=0 line volume_note=""
+  if [[ "$1" == check ]]; then
+    out="$(dc run --rm --no-deps -e "MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS=$3" -T --entrypoint node gateway scripts/stack-users-agents.mjs check "$2" </dev/null 2>&1)" || rc=$?
+  else
+    out="$(dc run --rm --no-deps -e "MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS=$3" -T gateway node scripts/stack-users-agents.mjs apply "$2" </dev/null 2>&1)" || rc=$?
+  fi
+  line="$(grep -E '^USERS_AGENTS_(OK|REFUSED) ' <<<"${out}" | tail -n 1)" || line=""
+  case "${line}" in
+    "USERS_AGENTS_OK "*)
+      if [[ "${rc}" == 0 ]]; then
+        # The check's "what changes" sentences (core's), shown by users_agents_say before the change is applied.
+        [[ "$1" != check ]] || USERS_AGENTS_SAYS="$(sed -n 's/^USERS_AGENTS_SAYS //p' <<<"${out}")"
+        [[ "$1" != check || "${line}" != *'"unchanged":true'* ]] || USERS_AGENTS_UNCHANGED=1
+        return 0
+      fi ;;
+  esac
+  # An apply that didn't finish: the entrypoint writes config.json before the change runs, so the volume may hold a
+  # config now. Say what it holds, as read from it.
+  [[ "$1" != apply ]] || volume_note=" The gateway's data volume may now hold a config, with Users' agents read as $(users_agents_state); a run of the installer without --users-agents starts with it."
+  case "${line}" in
+    "USERS_AGENTS_REFUSED "*)
+      line="${line#USERS_AGENTS_REFUSED }"
+      fail "--users-agents $2: ${line#* }${volume_note}" ;;
+  esac
+  # An apply with no answer, or one that exited non-zero: the check just ran the same script in the same image, so it
+  # isn't an older image; the change didn't finish.
+  [[ "$1" != apply ]] || fail "--users-agents $2: the change didn't finish in the MindStone-Agent image just built (docker compose run gateway exited ${rc}): $(tail -n 3 <<<"${out}" | tr '\n' ' ')${volume_note}"
+  fail "--users-agents $2: the MindStone-Agent image just built couldn't set Users' agents (docker compose run gateway exited ${rc}; it may be older than this option): $(tail -n 3 <<<"${out}" | tr '\n' ' ')"
+}
+
+# What --users-agents changes, before it is applied (#555): the sentences the check step gave (core's, by what the plan
+# does: turnOnBeforeFirstStart for turning on, turnOff for turning off, none when it changes nothing). Only a check that
+# passed gives any, so a refusal shows none.
+USERS_AGENTS_SAYS=""
+USERS_AGENTS_UNCHANGED=""
+users_agents_say() {
+  local line
+  [[ -n "${USERS_AGENTS_SAYS}" ]] || return 0
+  log "What --users-agents $1 changes:"
+  while IFS= read -r line; do [[ -z "${line}" ]] || log "  ${line}"; done <<<"${USERS_AGENTS_SAYS}"
 }
 
 sha256_hex() {
@@ -699,6 +790,57 @@ port_is_ours() {
   # Whether this stack's own containers publish 127.0.0.1:PORT (a re-run).
   docker ps --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" --format '{{.Ports}}' 2>/dev/null |
     grep -q "127.0.0.1:$1->"
+}
+
+# A compose project belongs to one install folder (#483). Compose labels every container with the
+# folder it ran for (com.docker.compose.project.working_dir: INSTALL_DIR, which dc passes as
+# --project-directory). Containers of this project from another folder, from one that no longer
+# exists, or with no folder recorded stop the run before anything is written or started. Stopped
+# containers count (-a). Both sides are compared as physical paths, one line at a time (a path may
+# hold spaces). An update of the same folder goes on as before.
+check_project_owner() {
+  local name="$1" here="${INSTALL_DIR}" errfile listed line dir resolved why rc=0
+  if [[ -d "${here}" ]]; then
+    here="$(CDPATH='' cd -P -- "${here}" && pwd -P)" || fail "${INSTALL_DIR} can't be read."
+  fi
+  errfile="$(mktemp "${TMPDIR:-/tmp}/mindstone-ps.XXXXXX")"
+  listed="$(docker ps -a --filter "label=com.docker.compose.project=${name}" --format 'dir={{.Label "com.docker.compose.project.working_dir"}}' 2>"${errfile}")" || rc=$?
+  why="$(tr '\n' ' ' <"${errfile}")"
+  rm -f "${errfile}"
+  why="${why%"${why##*[![:space:]]}"}"
+  if [[ "${rc}" != 0 ]]; then
+    fail "The installer couldn't list Docker's containers to check that the project name ${name} isn't another install's (docker ps -a failed with exit code ${rc}${why:+: ${why}}). Nothing was changed."
+  fi
+  while IFS= read -r line; do
+    # A line ending (CR) is not part of the folder; a space is (a folder's name may end in one).
+    line="${line%$'\r'}"
+    [[ -n "${line}" ]] || continue
+    # docker prints one dir= line per container: a line without it is the rest of a label that holds a
+    # line break, so that container's folder can't be read.
+    [[ "${line}" == dir=* ]] || fail "A container in Docker carries the compose project name ${name} with a folder label the installer can't read (it holds a line break), so it can't tell which install it belongs to. Install this one under another name with MINDSTONE_PROJECT=<another name>. Nothing was changed."
+    dir="${line#dir=}"
+    [[ -n "${dir}" ]] || fail "A container in Docker carries the compose project name ${name} but no folder label, so the installer can't tell which install it belongs to. Install this one under another name with MINDSTONE_PROJECT=<another name>. Nothing was changed."
+    # This install's own folder, deleted since and installed into again, is still this folder: the label
+    # is the very path this run installs into (the installer records the path it resolved), and it goes
+    # on, as an update does. Only that exact path counts: no symlink or ".." is followed here.
+    [[ -e "${dir}" || "${dir}" != "${here}" ]] || continue
+    if ! resolved="$(CDPATH='' cd -P -- "${dir}" 2>/dev/null && pwd -P)"; then
+      # A folder this installer can't open: deleted, or another user's, or on Windows or WSL, or on another machine
+      # using this Docker. While that stack runs (or when docker can't say), no removal is offered: it would stop a
+      # live stack, which is what this check is for.
+      local running
+      running="$(docker ps -q --filter "label=com.docker.compose.project=${name}" 2>/dev/null)" ||
+        fail "A MindStone stack named ${name} is in Docker, installed at ${dir}, a folder this installer can't open from here, and docker ps couldn't say whether it is running. Install this one under another name with MINDSTONE_PROJECT=<another name>, which leaves that stack alone. Nothing was changed."
+      [[ -z "${running}" ]] ||
+        fail "A MindStone stack named ${name} is running in Docker, installed at ${dir}, a folder this installer can't open from here (another user's, on Windows or WSL, on another machine using this Docker, or deleted). Install this one under another name with MINDSTONE_PROJECT=<another name>, which leaves that stack alone. If that is this install, moved here while it ran, stop its containers and run this again: you'll be offered their removal, and its data volumes are used again. Nothing was changed."
+      fail "A MindStone stack named ${name} is in Docker, installed at ${dir}, a folder that no longer exists (or can't be read). Install this one under another name with MINDSTONE_PROJECT=<another name>, which leaves that stack alone. Or remove the old stack's containers first: docker rm -f \$(docker ps -aq --filter \"label=com.docker.compose.project=${name}\") (its data volumes ${name}_* are kept). If you moved that install here, remove its containers with that command and run this again: its data volumes are used again. Nothing was changed."
+    fi
+    if [[ "${resolved}" != "${here}" ]]; then
+      local qdir
+      printf -v qdir '%q' "${dir}"
+      fail "A MindStone stack named ${name} is already installed at ${dir}. Update that one (run this installer with --dir ${qdir}), or install this one under another name with MINDSTONE_PROJECT=<another name>. Nothing was changed."
+    fi
+  done <<<"${listed}"
 }
 
 # -------------------------------------------------------------------------
@@ -1701,7 +1843,7 @@ check_project_dir() {
 main() {
   local arg_ref="" arg_console_ref="" arg_ollama_url="" admin_email="" admin_name="" ollama_mode="" uninstall=0
   local arg_source="" arg_console_source="" from_github=0 updater_mode="" updater_flag=""
-  local arg_console_port="" arg_gateway_port=""
+  local arg_console_port="" arg_gateway_port="" users_agents_flag=""
   local arg_project="" no_project=0
 
   INSTALL_DIR="${MINDSTONE_DIR:-${HOME}/${DEFAULT_DIR_NAME}}"
@@ -1724,6 +1866,9 @@ main() {
       --without-updater) updater_mode="off"; updater_flag=1; shift ;;
       --project) [[ $# -ge 2 && -n "$2" ]] || fail "--project needs the path of a folder"; arg_project="$2"; shift 2 ;;
       --no-project) no_project=1; shift ;;
+      --users-agents)
+        [[ $# -ge 2 && ( "$2" == on || "$2" == off ) ]] || fail "--users-agents takes on or off"
+        users_agents_flag="$2"; shift 2 ;;
       --uninstall) uninstall=1; shift ;;
       --help|-h) usage; exit 0 ;;
       *) fail "Unknown option: $1 (see --help)" ;;
@@ -1754,6 +1899,7 @@ main() {
   # -------------------------------------------------------------------------
   # Uninstall: stop and remove the containers. Volumes and files stay.
   if [[ "${uninstall}" == "1" ]]; then
+    [[ -z "${users_agents_flag}" ]] || fail "--users-agents is for installing, not with --uninstall."
     [[ -f "${INSTALL_DIR}/compose.yml" ]] || fail "No MindStone stack found in ${INSTALL_DIR} (no compose.yml)."
     command -v docker >/dev/null 2>&1 || fail "docker is not installed."
     COMPOSE_PROJECT_NAME="$(env_get "${ENV_FILE}" COMPOSE_PROJECT_NAME)"
@@ -1892,6 +2038,9 @@ MSG
     [[ "${INSTALL_DIR}" =~ ^/[A-Za-z0-9._/@+\ -]*$ ]] || fail "${INSTALL_DIR}: the install folder's path may hold only letters, digits, spaces and . _ / @ + - for the Console to be built there. Choose another --dir."
   fi
   COMPOSE_PROJECT_NAME="$(setting COMPOSE_PROJECT_NAME "" MINDSTONE_PROJECT mindstone-stack)"
+  [[ "${COMPOSE_PROJECT_NAME}" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "MINDSTONE_PROJECT must be lowercase letters, digits, - and _."
+  # The name compose will use is this folder's, or the run stops here (#483).
+  check_project_owner "${COMPOSE_PROJECT_NAME}"
 
   # -------------------------------------------------------------------------
   # The two host ports (#525), settled before anything is downloaded, cloned, built or asked.
@@ -1988,7 +2137,6 @@ MSG
   previous_ollama_url="$(env_get "${ENV_FILE}" OLLAMA_BASE_URL)"
   ollama_url="$(setting OLLAMA_BASE_URL "${ollama_url}" MINDSTONE_OLLAMA_BASE_URL "${HOST_OLLAMA_URL}")"
 
-  [[ "${COMPOSE_PROJECT_NAME}" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "MINDSTONE_PROJECT must be lowercase letters, digits, - and _."
   for ref in "${MINDSTONE_REF}" "${CONSOLE_REF}"; do
     # The refs go into download URLs and into git: no "..", which a URL path collapses into
     # another repository, no leading "-", no empty path segment.
@@ -2064,6 +2212,14 @@ MSG
     console_signs="$(console_signs_identity "${RAW_CONSOLE}/${console_ref_check}")" || fail "github.com/${CONSOLE_REPO} couldn't be reached to check the MindStone Console at ${CONSOLE_REF_NAME}. Check this machine's internet connection and run this again."
   fi
   [[ "${console_signs}" != "no" ]] || refuse_console_lockout
+  # --users-agents (#555): a fresh install only. A volume that already holds a gateway config is refused here, before
+  # anything is written, unless Users' agents there are read as the value asked for (a rerun of the same command, which
+  # changes nothing; the check in the image just built makes sure of that). One this can't read is checked again in
+  # the image just built, after the build.
+  if [[ -n "${users_agents_flag}" && "$(gateway_config_state)" == "present" ]]; then
+    [[ -n "${users_agents}" ]] || users_agents="$(users_agents_state)"
+    [[ "${users_agents}" == "${users_agents_flag}" ]] || fail "--users-agents ${users_agents_flag}: ${USERS_AGENTS_EXISTING_TEXT}"
+  fi
   # The address the gateway container uses for Ollama.
   [[ "${ollama_url}" =~ ^https?://[^/[:space:]]+(/[^[:space:]]*)?$ ]] || fail "Not an http(s) URL for Ollama: ${ollama_url}"
   local ollama_host="${ollama_url#*://}"
@@ -2463,6 +2619,25 @@ MSG
       warn "Signed identity: the MindStone-Agent image just built couldn't be checked for it, so no Console key is set up."
     else
       log "Signed identity: the MindStone-Agent image just built doesn't verify it, so no Console key is set up."
+    fi
+  fi
+  # --users-agents (#555), in the gateway image just built, before the stack starts and while a refusal still puts
+  # everything back: first the check, which writes nothing (core's plan with the key just set up, so no usable key is
+  # refused with core's sentence; on an install that has started before, only a rerun that changes nothing goes ahead),
+  # then what the change does, in core's sentences, then the change itself. Both are given the key just set up, before
+  # gateway.env has it: gateway.env isn't one of the files the rollback puts back, so it is written only after them.
+  if [[ -n "${users_agents_flag}" ]]; then
+    # No key because the verifier check couldn't run: said so, not as a Console that can't sign.
+    if [[ "${users_agents_flag}" == on && "${gateway_built}" == unchecked && -z "${identity_public_key}" ]]; then
+      fail "--users-agents on: the MindStone-Agent image just built couldn't be checked for signed identity, so no Console key was set up. Run this again."
+    fi
+    users_agents_step check "${users_agents_flag}" "${identity_public_key}"
+    if [[ -n "${USERS_AGENTS_UNCHANGED}" ]]; then
+      log "Users' agents are already ${users_agents_flag} here (--users-agents), so nothing was changed."
+    else
+      users_agents_say "${users_agents_flag}"
+      users_agents_step apply "${users_agents_flag}" "${identity_public_key}"
+      log "Users' agents: ${users_agents_flag} (--users-agents; the same checks, migration and audit as the Console's switch)."
     fi
   fi
   printf '%s' "${identity_public_key}" | env_set "${gateway_env}" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS

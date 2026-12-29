@@ -12,6 +12,9 @@ set -euo pipefail
 #   environment holds nothing of the gateway's; curl to the internet fails; write, read and edit
 #   change files in the sandbox and nothing on the gateway; a stopped turn kills its `sleep 600`.
 #   A setsid process ends with its command, and a `docker exec` process started before or during a command outlives it (#659).
+#   The sandbox logs "reaping on (a child of docker-init, which is PID 1)": the server reaps only inside its own
+#   container (#848), and the stack's `init: true` makes it docker-init's child. A sandbox container run any other way
+#   should use --init as well; scripts/smoke-sandbox-reaper-image.sh covers the image without and with it.
 # Fail closed: an unreachable sandbox, a wrong token and a missing token each run nothing anywhere.
 # Also: the compose definition and the running container carry the hardening; no service mounts the
 # Docker socket; the image is pinned by digest; non-owner turns get no built-ins in sandbox mode, and a
@@ -55,6 +58,7 @@ export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
 cd "${PROJECT_ROOT}"
 echo "== Sandboxed shell smoke test =="
+echo "compose project ${PROJECT}: it builds the image ${PROJECT}-sandbox, labeled mindstone.smoke.run=${PROJECT}"
 npm run build:mindstone >/dev/null
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
 
@@ -73,7 +77,12 @@ services:
   # The skill-files volume as a host folder the native gateway fills (#403): a bind with the same target, so it
   # takes the volume's place, read-only as the stack mounts it. (A local volume bound to a host path doesn't
   # work on Docker Desktop, whose daemon can't see the host's paths.)
+  # The image this smoke builds (${PROJECT}-sandbox) carries the run's label, so whoever cleans up after it can check
+  # an image is this run's before removing it.
   sandbox:
+    build:
+      labels:
+        mindstone.smoke.run: "${PROJECT}"
     volumes:
       - type: bind
         source: "\${SKILL_FILES_HOST}"
@@ -460,6 +469,10 @@ echo "ok: an image reads as an image"
 expect_in "TILDE-MARK" "$(tool_result)" "~ in write and in bash"
 echo "ok: ~ is the sandbox's home in the file tools and in bash"
 
+# The reaper's start-up decision (#848): in the stack the server is docker-init's child, so it reaps.
+dc logs sandbox 2>&1 | grep -qF "[mindstone-sandbox] reaping on (a child of docker-init, which is PID 1)" \
+  || fail "the sandbox should log reaping on as docker-init's child: $(dc logs sandbox 2>&1 | grep 'reaping' | head -3)"
+echo "ok: the sandbox reaps, as docker-init's child"
 # A process that leaves the command's process group (setsid) is killed when the command ends.
 # The command waits until the process has its own session (or the command's group kill would beat
 # setsid to it and the leg would prove nothing), and shows it running there as a control.

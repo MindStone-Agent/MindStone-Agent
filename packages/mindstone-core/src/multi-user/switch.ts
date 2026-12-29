@@ -88,6 +88,15 @@ export const USERS_AGENTS_TEXT = {
     "Nothing is moved or deleted. You can turn this off again.",
     "The gateway restarts once. A chat that is running at that moment stops and needs sending again.",
   ],
+  /**
+   * Turning on before the stack first starts (the stack installer's --users-agents on, #555): turnOn's sentences
+   * without the restart, since nothing runs yet. The same words as turnOn's first three.
+   */
+  turnOnBeforeFirstStart: [
+    "Every request the Console sends for a person must carry the Console's signature, and the Console's signing key is required.",
+    "Each person can create their own agents, up to the limit. Each agent has its own memory, Documents and conversations, and Admins can't read them.",
+    "Nothing is moved or deleted. You can turn this off again.",
+  ],
   turnOff: [
     "People's own agents stop answering. A conversation with one says that Users' agents are off on this install.",
     "Their agents, memory, Documents, conversations and approvals stay on this server, unchanged, and nobody reads them. They come back when you turn this on again.",
