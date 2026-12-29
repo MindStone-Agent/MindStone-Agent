@@ -867,14 +867,17 @@ Teams settings and status panel say the same next to the send policy.
 admin API's list (`GET /admin/teams/links`) also gives the Teams account and the agent chosen; never a
 message. The Console revokes an account's link when the account is disabled (Disable, and Stop running
 work, which tries again), before it is deleted (by an Admin, by its owner, or with the Console's
-`delete-user` script), and when the Console bans it: an automatic ban (with `BAN_VIOLATIONS` on), retried
-until the gateway confirms it or the ban ends, or the Console's `ban-user` script, with bans on or off,
-which exits non-zero when the gateway doesn't confirm. The Console counts a revoke as done only when the
-gateway confirms it, which a gateway without its admin API enabled doesn't. A banned account can't get a
-link code or change its link's agent in the Console, but can still see and remove its link; after the ban
-ends, it links again with a new code. A link revoked while Users' agents were off stays revoked. After an
-unlink or a revoke, the next message from that Teams account is answered as before linking. An account
-enabled again links again with a new code.
+`delete-user` script), and when the Console bans it (with `BAN_VIOLATIONS` on): that revoke is retried
+until the gateway confirms it or the ban ends, and if the Console can't record it, it is tried once and
+the failure is logged. The Console's `ban-user` script removes the link too, with bans on or off. It
+exits non-zero when the gateway doesn't confirm, and when the gateway's settings aren't set where it
+runs (`--no-gateway` says the Console has no gateway). With bans off, the script records no ban, so the
+account keeps its Console access and can link again with a new code. The Console counts a revoke as
+done only when the gateway confirms it, which a gateway without its admin API enabled doesn't. With
+bans on, a banned account can't get a link code or change its link's agent in the Console, but can
+still see and remove its link; after the ban ends, it links again with a new code. A link revoked while
+Users' agents were off stays revoked. After an unlink or a revoke, the next message from that Teams
+account is answered as before linking. An account enabled again links again with a new code.
 
 **When the chosen agent can't be used** (it was removed, or isn't that person's any more), the bot answers
 "The agent you chose for Teams isn't available" and nothing is stored; the Console card says so too. They
