@@ -14,12 +14,14 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
+# shellcheck source=lib/mutation-anchors.sh
+source "${ROOT}/scripts/lib/mutation-anchors.sh"
 T="$(cd -P "$(mktemp -d)" && pwd -P)"
 trap 'status=$?; rm -rf "${T}"; if [[ "${status}" -eq 0 && "${SMOKE_REACHED_END:-}" != "1" ]]; then echo "Install project mutation check stopped before its end." >&2; status=1; fi; exit "${status}"' EXIT
 SMOKE="${ROOT}/scripts/smoke-install-project.sh"
 FILTER="${MUTANT_FILTER:-}"
 
-if [[ "${MUTATION_SELFTEST:-1}" == 1 ]]; then
+if ! anchors_only && [[ "${MUTATION_SELFTEST:-1}" == 1 ]]; then
   self_rc=0
   self_out="$(MUTATION_SELFTEST=0 MUTANT_FILTER='^no-such-mutant$' bash "${BASH_SOURCE[0]}" </dev/null 2>&1)" || self_rc=$?
   if [[ "${self_rc}" != 1 || "${self_out}" != *"matches no mutant"* ]]; then
@@ -101,6 +103,13 @@ mutant() { # mutant sh|ps1 CASE NAME OLD NEW [OLD NEW ...]
   local kind="$1" tag="$2" name="$3"
   shift 3
   if [[ -n "${FILTER}" ]] && ! grep -qE -- "${FILTER}" <<<"${name}"; then return 0; fi
+  if [[ "${PASS}" == anchors ]]; then
+    # Anchors-only mode (#610): the mutant's edits, in order, on the file its real run copies from.
+    local afile="install-stack.${kind}"
+    while (( $# >= 2 )); do anchors_edit "${afile}" "$1" "$2"; shift 2; done
+    anchors_mutant "${name}"
+    return 0
+  fi
   if [[ "${PASS}" == count ]]; then matched=$((matched + 1)); return 0; fi
   total=$((total + 1))
   local src="${ROOT}/install-stack.${kind}" file="${T}/${name}.${kind}" out mrc=0
@@ -142,9 +151,8 @@ all_mutants() {
   mutant sh b compare-to-current-folder-not-install-dir 'local name="$1" here="${INSTALL_DIR}"' 'local name="$1" here="$(pwd -P)"'
   mutant sh c recorded-folder-not-resolved-physically 'resolved="$(CDPATH='"''"' cd -P -- "${dir}" 2>/dev/null && pwd -P)"' 'resolved="$([[ -d "${dir}" ]] && printf "%s" "${dir}")"'
   mutant sh b folders-split-on-spaces-for-loop 'while IFS= read -r line; do' 'for line in ${listed}; do' 'done <<<"${listed}"' 'done'
-  mutant sh d deleted-folder-skipped 'pwd -P)" ||
-      fail "A MindStone stack named ${name} is in Docker' 'pwd -P)" || continue; : "A MindStone stack named ${name} is in Docker'
-  mutant sh b same-folder-refused '[[ "${resolved}" == "${here}" ]] ||' '[[ "${resolved}" != "${here}" ]] ||'
+  mutant sh d deleted-folder-skipped '      fail "A MindStone stack named ${name} is in Docker, installed at' '      continue; : "A MindStone stack named ${name} is in Docker, installed at'
+  mutant sh b same-folder-refused 'if [[ "${resolved}" != "${here}" ]]; then' 'if [[ "${resolved}" == "${here}" ]]; then'
   mutant sh a check-runs-after-compose-up "${CALL}" "${NAME_ONLY}" "${UP}" "${UP}"$'  check_project_owner "${COMPOSE_PROJECT_NAME}"\n'
   mutant sh e stopped-containers-not-listed 'docker ps -a --filter "label=com.docker.compose.project=${name}"' 'docker ps --filter "label=com.docker.compose.project=${name}"'
   mutant sh f name-recomputed-from-shell "${CALL}" $'  check_project_owner "${MINDSTONE_PROJECT:-${COMPOSE_PROJECT_NAME:-mindstone-stack}}"\n'"${NAME_ONLY}"
@@ -162,6 +170,12 @@ all_mutants() {
   mutant sh g trailing-spaces-trimmed "line=\"\${line%\$'\\r'}\"" 'while [[ "${line}" == *[[:space:]] ]]; do line="${line%?}"; done'
   mutant sh g non-label-line-skipped '[[ "${line}" == dir=* ]] || fail' '[[ "${line}" == dir=* ]] || continue; : fail'
   mutant sh g name-validated-after-check "${CALL}" "${NAME_ONLY%"${VALIDATE}"}${CHECK_CALL}${VALIDATE}"
+  # (review of the fix round) a running stack in a folder the installer can't open; the printed --dir quoted
+  mutant sh d3 running-stack-offered-removal '      [[ -z "${running}" ]] ||' '      : ||'
+  mutant sh d3 running-unknown-taken-as-stopped '|| running="unknown"' '|| running=""'
+  mutant sh d3 stopped-stack-taken-as-running 'running="$(docker ps -q --filter' 'running="$(docker ps -aq --filter'
+  mutant sh d moved-install-line-dropped ' If you moved that install here, remove its containers with that command and run this again: its data volumes are used again. Nothing was changed."' ' Nothing was changed."'
+  mutant sh a printed-dir-not-quoted '(run this installer with --dir ${qdir})' '(run this installer with --dir \"${dir}\")'
   # --- install-stack.ps1, by its text
   mutant ps1 h ps1-compare-to-script-folder '$here = $S.InstallDir' '$here = $PSScriptRoot'
   mutant ps1 h ps1-compare-to-current-folder '$here = $S.InstallDir' '$here = (Get-Location).ProviderPath'
@@ -177,9 +191,15 @@ all_mutants() {
   mutant ps1 h ps1-own-deleted-folder-through-links 'if (-not [IO.Directory]::Exists($dir) -and (Test-SamePath $dir $here)) { continue }' 'if ($found.Code -eq 0 -and -not [IO.Directory]::Exists($found.Path) -and (Test-SamePath $found.Path $here)) { continue }'
   mutant ps1 h ps1-trailing-spaces-trimmed '            if (-not $line) { continue }' '            $line = $line.TrimEnd(); if (-not $line) { continue }'
   mutant ps1 h ps1-non-label-line-skipped $'if (-not $line.StartsWith(\'dir=\', [StringComparison]::Ordinal)) {\n                Exit-Install "A container' $'if (-not $line.StartsWith(\'dir=\', [StringComparison]::Ordinal)) {\n                continue; "A container'
+  mutant ps1 h ps1-running-stack-offered-removal 'if ($running.ExitCode -ne 0 -or ([string]$running.Output).Trim()) {' 'if ($false) {'
+  mutant ps1 h ps1-running-unknown-taken-as-stopped 'if ($running.ExitCode -ne 0 -or ([string]$running.Output).Trim()) {' 'if (([string]$running.Output).Trim()) {'
+  mutant ps1 h ps1-moved-install-line-dropped " If you moved that install here, remove its containers with that command and run this again: its data volumes are used again. Nothing was changed.\"
+            }" " Nothing was changed.\"
+            }"
   mutant ps1 h ps1-name-validated-after-check "${PS_VALIDATE}${PS_CALL}" "${PS_CALL}" "${PS_PIN}" "${PS_VALIDATE}${PS_PIN}"
 }
 
+if anchors_only; then PASS=anchors; all_mutants; SMOKE_REACHED_END=1; anchors_finish install-project "exactly once"; fi
 all_mutants
 if [[ "${matched}" == 0 ]]; then echo "MUTANT_FILTER '${FILTER}' matches no mutant: nothing would be checked." >&2; exit 1; fi
 

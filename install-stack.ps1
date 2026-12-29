@@ -1031,7 +1031,14 @@ leaves the folder, if you added files of your own such as compose.override.yml.)
             # exact path counts (case ignored on Windows): no link or ".." is followed here.
             if (-not [IO.Directory]::Exists($dir) -and (Test-SamePath $dir $here)) { continue }
             if ($found.Code -ne 0 -or -not [IO.Directory]::Exists($found.Path)) {
-                Exit-Install "A MindStone stack named $Name is in Docker, installed at $dir, a folder that no longer exists (or can't be read). Install this one under another name: `$env:MINDSTONE_PROJECT = '<another name>', which leaves that stack alone. Or remove the old stack's containers first: docker rm -f (docker ps -aq --filter `"label=com.docker.compose.project=$Name`") (its data volumes ${Name}_* are kept). Nothing was changed."
+                # A folder this installer can't open: deleted, or another user's, or on Windows or WSL, or on another
+                # machine using this Docker. While that stack runs (or when docker can't say), no removal is offered:
+                # it would stop a live stack, which is what this check is for.
+                $running = Invoke-Native -FilePath $S.Docker -Capture -ArgumentList @('ps', '-q', '--filter', "label=com.docker.compose.project=$Name")
+                if ($running.ExitCode -ne 0 -or ([string]$running.Output).Trim()) {
+                    Exit-Install "A MindStone stack named $Name is running in Docker, installed at $dir, a folder this installer can't open from here (another user's, on Windows or WSL, on another machine using this Docker, or deleted). Install this one under another name: `$env:MINDSTONE_PROJECT = '<another name>', which leaves that stack alone. Nothing was changed."
+                }
+                Exit-Install "A MindStone stack named $Name is in Docker, installed at $dir, a folder that no longer exists (or can't be read). Install this one under another name: `$env:MINDSTONE_PROJECT = '<another name>', which leaves that stack alone. Or remove the old stack's containers first: docker rm -f (docker ps -aq --filter `"label=com.docker.compose.project=$Name`") (its data volumes ${Name}_* are kept). If you moved that install here, remove its containers with that command and run this again: its data volumes are used again. Nothing was changed."
             }
             if (-not (Test-SamePath $found.Path $here)) {
                 Exit-Install "A MindStone stack named $Name is already installed at $dir. Update that one (run this installer with -Dir $(Format-Quoted $dir)), or install this one under another name: `$env:MINDSTONE_PROJECT = '<another name>'. Nothing was changed."

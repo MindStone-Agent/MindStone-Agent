@@ -688,10 +688,21 @@ check_project_owner() {
     # is the very path this run installs into (the installer records the path it resolved), and it goes
     # on, as an update does. Only that exact path counts: no symlink or ".." is followed here.
     [[ -e "${dir}" || "${dir}" != "${here}" ]] || continue
-    resolved="$(CDPATH='' cd -P -- "${dir}" 2>/dev/null && pwd -P)" ||
-      fail "A MindStone stack named ${name} is in Docker, installed at ${dir}, a folder that no longer exists (or can't be read). Install this one under another name with MINDSTONE_PROJECT=<another name>, which leaves that stack alone. Or remove the old stack's containers first: docker rm -f \$(docker ps -aq --filter \"label=com.docker.compose.project=${name}\") (its data volumes ${name}_* are kept). Nothing was changed."
-    [[ "${resolved}" == "${here}" ]] ||
-      fail "A MindStone stack named ${name} is already installed at ${dir}. Update that one (run this installer with --dir \"${dir}\"), or install this one under another name with MINDSTONE_PROJECT=<another name>. Nothing was changed."
+    if ! resolved="$(CDPATH='' cd -P -- "${dir}" 2>/dev/null && pwd -P)"; then
+      # A folder this installer can't open: deleted, or another user's, or on Windows or WSL, or on another machine
+      # using this Docker. While that stack runs (or when docker can't say), no removal is offered: it would stop a
+      # live stack, which is what this check is for.
+      local running
+      running="$(docker ps -q --filter "label=com.docker.compose.project=${name}" 2>/dev/null)" || running="unknown"
+      [[ -z "${running}" ]] ||
+        fail "A MindStone stack named ${name} is running in Docker, installed at ${dir}, a folder this installer can't open from here (another user's, on Windows or WSL, on another machine using this Docker, or deleted). Install this one under another name with MINDSTONE_PROJECT=<another name>, which leaves that stack alone. Nothing was changed."
+      fail "A MindStone stack named ${name} is in Docker, installed at ${dir}, a folder that no longer exists (or can't be read). Install this one under another name with MINDSTONE_PROJECT=<another name>, which leaves that stack alone. Or remove the old stack's containers first: docker rm -f \$(docker ps -aq --filter \"label=com.docker.compose.project=${name}\") (its data volumes ${name}_* are kept). If you moved that install here, remove its containers with that command and run this again: its data volumes are used again. Nothing was changed."
+    fi
+    if [[ "${resolved}" != "${here}" ]]; then
+      local qdir
+      printf -v qdir '%q' "${dir}"
+      fail "A MindStone stack named ${name} is already installed at ${dir}. Update that one (run this installer with --dir ${qdir}), or install this one under another name with MINDSTONE_PROJECT=<another name>. Nothing was changed."
+    fi
   done <<<"${listed}"
 }
 
