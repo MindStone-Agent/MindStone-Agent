@@ -19,7 +19,14 @@
 #   D5 D1's install again with --users-agents on (the value it has; after D2, on D1's ports): the run finishes, saying
 #      Users' agents are already on and nothing was changed, with no "what changes" block and no apply step (still one
 #      turn-on audit line); gateway.env, the volume's config and its migration marker are byte for byte as they were
-# Every container, volume, network and image a project makes is removed on exit (SMOKE_KEEP=1 keeps them). Ports:
+#   D3 also (#856): the refusal leaves its project's networks (docker compose run made them; compose.yml was put
+#      back), and its cleanup removes every network, container and volume of its project, but not a decoy network
+#      labeled with another project whose name starts with this one's
+#   D6 the run's cleanup (#856): before it, the run's projects have containers and networks; after it, no network,
+#      container or volume of any of them is left
+# Every container, volume, network and image a project makes is removed on exit, whether or not its compose.yml is
+# there: compose down when it is, then by the project label, which Docker matches exactly (SMOKE_KEEP=1 keeps them, and
+# skips D3's cleanup checks and D6). SMOKE_ONLY=D3 runs D3 alone (the mutation suite's run). Ports:
 # MINDSTONE_SMOKE_PORT_BASE+21 to +28 on 127.0.0.1, which must be free. Each check prints "ok:" or "FAIL <row>:"; any
 # FAIL exits 1; the last line is "Installer users agents Docker smoke test passed." only when every check passed.
 #   CONSOLE_SOURCE=<mindstone-console checkout> MINDSTONE_SMOKE_PORT_BASE=<base> scripts/smoke-installer-users-agents-docker.sh
@@ -32,19 +39,38 @@ CONSOLE="$(cd -P "${CONSOLE_SOURCE}" && pwd -P)"
 docker compose version >/dev/null 2>&1 || { echo "FAIL: Docker Compose is needed" >&2; exit 1; }
 WORK="$(cd -P "$(mktemp -d "${TMPDIR:-/tmp}/mindstone-installer-users-agents-docker.XXXXXX")" && pwd -P)"
 BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+# SMOKE_ONLY=D3 runs D3 alone, with its cleanup checks: the mutation suite's run (#856).
+ONLY="${SMOKE_ONLY:-}"
+[[ -z "${ONLY}" || "${ONLY}" == D3 ]] || { echo "FAIL: SMOKE_ONLY can only be D3" >&2; exit 1; }
 PROJECTS=()
+DECOYS=()
 FAILED=0
 reached_end=0
+LABEL=com.docker.compose.project
+# The objects a project made, by Docker's exact match on the project label (#856): one ID per line, sorted.
+project_containers() { docker ps -aq --filter "label=${LABEL}=$1" | sort -u; }
+project_networks() { docker network ls -q --filter "label=${LABEL}=$1" | sort -u; }
+# Its volumes: those with the label, and the one vol_state's probe makes without it (named exactly PROJECT_gateway-runtime).
+project_volumes() { { docker volume ls -q --filter "label=${LABEL}=$1"; docker volume ls -q | grep -Fx -- "$1_gateway-runtime" || true; } | sort -u; }
+# remove_project PROJECT: everything Compose project PROJECT made, whether or not its compose.yml is there (#856). A
+# refused install (D3) has run docker compose run, which made the project's networks, and then removed compose.yml, so
+# compose down can't be the only cleanup: the project's containers, networks and volumes are also removed by the label,
+# which Docker matches exactly, so another project's objects are never selected. Its images go by their name prefix.
+remove_project() {
+  local project="$1" id
+  if [[ -f "${WORK}/${project}/compose.yml" ]]; then
+    docker compose --project-directory "${WORK}/${project}" -p "${project}" -f "${WORK}/${project}/compose.yml" --profile ollama down -v --remove-orphans --rmi local >/dev/null 2>&1 || true
+  fi
+  for id in $(project_containers "${project}"); do docker rm -fv "${id}" >/dev/null 2>&1 || true; done
+  for id in $(project_networks "${project}"); do docker network rm "${id}" >/dev/null 2>&1 || true; done
+  for id in $(project_volumes "${project}"); do docker volume rm "${id}" >/dev/null 2>&1 || true; done
+  for id in $(docker image ls -q --filter "reference=${project}-*" | sort -u); do docker image rm -f "${id}" >/dev/null 2>&1 || true; done
+}
 cleanup() {
-  local rc=$? project volume
+  local rc=$? project
   if [[ "${SMOKE_KEEP:-}" != "1" ]]; then
-    for project in "${PROJECTS[@]+"${PROJECTS[@]}"}"; do
-      if [[ -f "${WORK}/${project}/compose.yml" ]]; then
-        docker compose --project-directory "${WORK}/${project}" -p "${project}" -f "${WORK}/${project}/compose.yml" --profile ollama down -v --remove-orphans --rmi local >/dev/null 2>&1 || true
-      fi
-      for volume in $(docker volume ls -q --filter "name=^${project}_"); do docker volume rm "${volume}" >/dev/null 2>&1 || true; done
-      for image in $(docker image ls -q --filter "reference=${project}-*" | sort -u); do docker image rm -f "${image}" >/dev/null 2>&1 || true; done
-    done
+    for project in $(printf '%s\n' "${PROJECTS[@]+"${PROJECTS[@]}"}" | sort -u); do remove_project "${project}"; done
+    for project in "${DECOYS[@]+"${DECOYS[@]}"}"; do docker network rm "${project}" >/dev/null 2>&1 || true; done
     rm -rf "${WORK}"
   else
     echo "kept: ${WORK} and the projects ${PROJECTS[*]+"${PROJECTS[*]}"}"
@@ -99,6 +125,7 @@ gw_sum() {
   rm -f "${tmp}"
 }
 
+if [[ -z "${ONLY}" ]]; then
 echo "== D1 a fresh install with --users-agents on =="
 P1="ua-docker-on-$$"
 install "${P1}" "${CONSOLE}" 21 --users-agents on
@@ -132,6 +159,7 @@ check D5 "no What --users-agents on changes block and no apply step (no applied 
 check D5 "gateway.env is byte for byte as it was" '[[ "${env5}" != unread && "$(file_sum "${WORK}/${P1}/gateway.env")" == "${env5}" ]]'
 check D5 "the volume's config is byte for byte as it was" '[[ "${cfg5}" != unread && "$(gw_sum "${P1}" config.json)" == "${cfg5}" ]]'
 check D5 "the migration marker is byte for byte as it was" '[[ "${marker5}" != unread && "$(gw_sum "${P1}" admin/multi-user-migration.json)" == "${marker5}" ]]'
+fi
 
 echo "== D3 a fresh install with --users-agents on and a Console that can't sign =="
 OLD_CONSOLE="${WORK}/console-unsigned"
@@ -145,7 +173,24 @@ check D3 "the refusal says nothing of a change" '[[ "${out}" != *"What --users-a
 check D3 "nothing started" '[[ -z "$(docker ps -q --filter "label=com.docker.compose.project=${P3}")" ]]'
 check D3 "no config in the new volume (the probe answers absent)" '[[ "$(vol_state "${P3}" config.json)" == absent ]]'
 check D3 "the stack's files put back" '[[ "${out}" == *"Nothing was stopped or started"* && ! -e "${WORK}/${P3}/compose.yml" ]]'
+# #856: the refusal came after docker compose run (the check in the image just built), which made the project's
+# networks, and the stack's files were put back, so there is no compose.yml. Its cleanup still removes them, and only
+# them: a decoy network labeled with another project, whose name starts with this one's, stays.
+if [[ "${SMOKE_KEEP:-}" != "1" ]]; then
+  nets3="$(project_networks "${P3}")"
+  check D3 "the refusal left its project's networks (what its cleanup has to remove)" '[[ -n "${nets3}" ]]'
+  DECOY="${P3}0_decoy"
+  DECOYS+=("${DECOY}")
+  docker network create --label "${LABEL}=${P3}0" "${DECOY}" >/dev/null 2>&1 || true
+  remove_project "${P3}"
+  check D3 "its cleanup leaves no network, container or volume of its project (the probe's volume too)" '[[ -z "$(project_networks "${P3}")$(project_containers "${P3}")$(project_volumes "${P3}")" ]] && ! docker volume inspect "${P3}_gateway-runtime" >/dev/null 2>&1'
+  check D3 "its cleanup leaves another project's network, whose name starts with this one's" '[[ "$(docker network inspect -f "{{.Name}}" "${DECOY}" 2>/dev/null)" == "${DECOY}" ]]'
+  docker network rm "${DECOY}" >/dev/null 2>&1 || true
+else
+  echo "skipped: D3's cleanup checks (SMOKE_KEEP=1 keeps the projects)"
+fi
 
+if [[ -z "${ONLY}" ]]; then
 echo "== D4 a fresh install with --users-agents off =="
 P4="ua-docker-off-$$"
 install "${P4}" "${CONSOLE}" 25 --users-agents off
@@ -155,6 +200,22 @@ check D4 "the gateway's config says off" 'gw_file "${P4}" config.json | json "c.
 # Read in the running gateway, with a marker after it, so a read that can't run fails the check (it fails closed).
 audit4="$(dcp "${P4}" exec -T gateway sh -c "cat /home/node/.mindstone-agent/data/admin/audit.jsonl 2>/dev/null; echo AUDIT_READ" 2>/dev/null || true)"
 check D4 "no turn-on audit line (the gateway answered the read)" '[[ "${audit4}" == *AUDIT_READ && "${audit4}" != *users_agents_turned_on* ]]'
+
+echo "== D6 the run's cleanup, for every project it made =="
+if [[ "${SMOKE_KEEP:-}" != "1" ]]; then
+  # Read with the same selectors as the cleanup, before and after it: what the run's projects hold before (D1's and D4's
+  # stacks are running), and that nothing of them is left after.
+  held=""
+  left=""
+  for project in $(printf '%s\n' "${PROJECTS[@]}" | sort -u); do held+="$(project_networks "${project}")$(project_containers "${project}")"; done
+  for project in $(printf '%s\n' "${PROJECTS[@]}" | sort -u); do remove_project "${project}"; done
+  for project in $(printf '%s\n' "${PROJECTS[@]}" | sort -u); do left+="$(project_networks "${project}")$(project_containers "${project}")$(project_volumes "${project}")"; done
+  check D6 "before the cleanup, the run's projects have containers and networks" '[[ -n "${held}" ]]'
+  check D6 "after it, no network, container or volume of any of the run's projects is left" '[[ -z "${left}" ]]'
+else
+  echo "skipped: D6 (SMOKE_KEEP=1 keeps the projects)"
+fi
+fi
 
 reached_end=1
 if [[ "${FAILED}" -gt 0 ]]; then echo "Installer users agents Docker smoke test failed: ${FAILED} check(s). Logs: ${WORK}/*.log (SMOKE_KEEP=1 keeps them)."; exit 1; fi

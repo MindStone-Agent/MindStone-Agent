@@ -276,6 +276,7 @@
     "smoke:installer-users-agents": "./scripts/smoke-installer-users-agents.sh",
     "smoke:installer-users-agents-mutation": "./scripts/smoke-installer-users-agents-mutation.sh",
     "smoke:installer-users-agents-docker": "./scripts/smoke-installer-users-agents-docker.sh",
+    "smoke:installer-users-agents-docker-mutation": "./scripts/smoke-installer-users-agents-docker-mutation.sh",
     "smoke:agent-data-routes": "./scripts/smoke-agent-data-routes.sh",
     "smoke:agent-data-routes-mutation": "./scripts/smoke-agent-data-routes-mutation.sh",
     "smoke:user-agent-kb": "./scripts/smoke-user-agent-kb.sh",
