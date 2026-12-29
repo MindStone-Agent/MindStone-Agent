@@ -33,7 +33,7 @@ const failures = [];
 const is = (label, got, want) => { const a = JSON.stringify(got), b = JSON.stringify(want); if (a !== b) failures.push(`${label}: got ${a}, want ${b}`); };
 
 // --- Addresses
-for (const blocked of ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255", "198.18.0.1", "192.0.2.1", "::1", "::", "fc00::1", "fd12:3456::1", "fe80::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254", "::ffff:7f00:1", "::FFFF:a9fe:a9fe", "0:0:0:0:0:ffff:7f00:0001", "::7f00:1", "::a9fe:a9fe", "::ffff:0:7f00:1", "::ffff:0:a00:5", "64:ff9b::7f00:1", "2001:db8::1", "2002:7f00:1::1", "not-an-address"]) is(`blocked ${blocked}`, addressBlocked(blocked), true);
+for (const blocked of ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255", "198.18.0.1", "192.0.2.1", "::1", "::", "fc00::1", "fd12:3456::1", "fe80::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254", "::ffff:7f00:1", "::FFFF:a9fe:a9fe", "0:0:0:0:0:ffff:7f00:0001", "::7f00:1", "::a9fe:a9fe", "::ffff:0:7f00:1", "::ffff:0:a00:5", "64:ff9b::7f00:1", "2001:db8::1", "192.31.196.1", "192.52.193.1", "192.175.48.1", "2002:7f00:1::1", "not-an-address"]) is(`blocked ${blocked}`, addressBlocked(blocked), true);
 for (const open of ["8.8.8.8", "1.1.1.1", "151.101.0.223", "11.0.0.1", "172.32.0.1", "2606:4700:4700::1111", "2a04:4e42::223", "::ffff:8.8.8.8", "::ffff:808:808", "2001:4860:4860::8888"]) is(`open ${open}`, addressBlocked(open), false);
 
 // --- Names
@@ -164,7 +164,8 @@ proxy.close();
 
 // --- Through an upstream proxy (the admin's, from the environment): bytes both ways.
 const upstreamSeen = [];
-const upstream = createServer((req, res) => { upstreamSeen.push(`${req.method} ${req.url} host=${req.headers.host}`); res.writeHead(200, { "content-type": "text/plain" }).end("hello from upstream http"); });
+// A request whose path holds /slow is never answered: it stays in flight.
+const upstream = createServer((req, res) => { upstreamSeen.push(`${req.method} ${req.url} host=${req.headers.host}`); if (req.url.includes("/slow")) return; res.writeHead(200, { "content-type": "text/plain" }).end("hello from upstream http"); });
 upstream.on("connect", (req, socket) => {
   upstreamSeen.push(`CONNECT ${req.url}`);
   socket.write("HTTP/1.1 200 Connection Established\r\n\r\nGREETING");
@@ -234,6 +235,56 @@ got = await getVia(named.address().port, "http://pypi.org/x");
 reply = await connectVia(named.address().port, "inner.corp-names.org:443");
 is("upstreamNames: the name goes upstream, and a private answer is still refused here", [upstreamSeen, reply.startsWith("HTTP/1.1 403")], [["CONNECT pypi.org:443", "GET http://pypi.org/x host=pypi.org"], true]);
 named.close();
+
+// Taking a name off the list closes what is open to it: tunnels and requests in flight. A name
+// still on the list keeps its tunnel.
+writeFileSync(allowFile, JSON.stringify({ allow: ["keep-open.org", "drop-now.org"] }));
+const revoking = await startProxy({ port: 0, host: "127.0.0.1", allowFile, upstream: { host: "127.0.0.1", port: upstream.address().port }, resolve: async () => ["151.101.0.223"], revokeCheckMs: 150 });
+const rPort = revoking.address().port;
+const openTunnel = (target) => new Promise((resolve) => {
+  const state = { open: false, closed: false };
+  const socket = connect(rPort, "127.0.0.1", () => socket.write(`CONNECT ${target} HTTP/1.1\r\nhost: ${target}\r\n\r\n`));
+  socket.on("data", (chunk) => { if (String(chunk).startsWith("HTTP/1.1 200")) { state.open = true; resolve({ socket, state }); } });
+  socket.on("close", () => { state.closed = true; resolve({ socket, state }); });
+  socket.on("error", () => {});
+});
+const keepTunnel = await openTunnel("keep-open.org:443");
+const dropTunnel = await openTunnel("drop-now.org:443");
+let slowClosed = false;
+const slow = request({ host: "127.0.0.1", port: rPort, path: "http://drop-now.org/slow", headers: { host: "drop-now.org" } });
+slow.on("error", () => { slowClosed = true; });
+slow.on("close", () => { slowClosed = true; });
+slow.end();
+await new Promise((r) => setTimeout(r, 300));
+is("revoke: both tunnels open, the request in flight, before the change", [keepTunnel.state.open, dropTunnel.state.open, dropTunnel.state.closed, slowClosed], [true, true, false, false]);
+writeFileSync(allowFile, JSON.stringify({ allow: ["keep-open.org"] }));
+utimesSync(allowFile, new Date(), new Date(Date.now() + 30_000));
+await new Promise((r) => setTimeout(r, 700));
+is("revoke: the revoked name's tunnel and request are closed, the other tunnel stays open", [dropTunnel.state.closed, slowClosed, keepTunnel.state.closed], [true, true, false]);
+keepTunnel.socket.destroy();
+revoking.close();
+
+// A plain HTTP request the sandbox drops during the lookup leaves nothing tracked: when its name is
+// later taken off the list, there is nothing to close and no "revoked" line.
+writeFileSync(allowFile, JSON.stringify({ allow: ["slow-lookup.org"] }));
+const lines = [];
+const realWrite = process.stdout.write.bind(process.stdout);
+process.stdout.write = (chunk, ...rest) => { lines.push(String(chunk)); return realWrite(chunk, ...rest); };
+const lookupWait = await startProxy({ port: 0, host: "127.0.0.1", allowFile, upstream: { host: "127.0.0.1", port: upstream.address().port }, resolve: async () => { await new Promise((r) => setTimeout(r, 300)); return ["151.101.0.223"]; }, revokeCheckMs: 100 });
+for (let i = 0; i < 3; i += 1) {
+  const early = request({ host: "127.0.0.1", port: lookupWait.address().port, path: "http://slow-lookup.org/x", headers: { host: "slow-lookup.org" } });
+  early.on("error", () => {});
+  early.end();
+  setTimeout(() => early.destroy(), 50);
+}
+await new Promise((r) => setTimeout(r, 600));
+writeFileSync(allowFile, JSON.stringify({ allow: [] }));
+utimesSync(allowFile, new Date(), new Date(Date.now() + 60_000));
+await new Promise((r) => setTimeout(r, 400));
+process.stdout.write = realWrite;
+is("revoke: requests dropped during the lookup were never tracked (no revoked lines)", lines.filter((l) => l.includes('"decision":"revoked"') && l.includes("slow-lookup.org")).length, 0);
+is("revoke: ... they are logged as closed before they opened", lines.filter((l) => l.includes("closed the connection before it was opened") && l.includes("slow-lookup.org")).length, 3);
+lookupWait.close();
 upstream.close();
 
 // --- One limit for tunnels and plain HTTP, taken before the lookup; a sandbox that leaves during

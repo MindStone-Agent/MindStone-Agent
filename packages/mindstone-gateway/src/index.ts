@@ -7438,8 +7438,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
 
   if (req.method === "POST" && approvalMatch && approvalMatch[2]) {
     // Approve or reject a proposed action (#84), with the same guards as
-    // `mindstone approvals` (core's approval actions). No advanced-settings
-    // gate: approving is the normal path for an approval_required connector.
+    // `mindstone approvals` (core's approval actions). A send or a mutation needs no
+    // advanced-settings permission (approving is the normal path for an approval_required
+    // connector); a skill or a network domain does, checked under the lock below.
     const decision = approvalMatch[2] as "approve" | "reject";
     const body = await readAdminBody(req, res);
     if (!body) return;
@@ -9202,6 +9203,17 @@ function agentPersonaProblem(config: MindStoneConfig | undefined): (personaId: s
   };
 }
 
+/**
+ * #308 review: a skill or a network domain needs the advanced-settings permission, read under the admin write lock
+ * (approveAdminCard), so one that expires while the approve waits for the lock refuses it.
+ */
+class ApprovalNeedsAdvanced extends Error {
+  constructor(readonly kind: "skill_install" | "sandbox_egress") {
+    super(kind === "skill_install" ? "installing a skill needs the advanced-settings permission" : "letting the sandbox reach a domain needs the advanced-settings permission");
+    this.name = "ApprovalNeedsAdvanced";
+  }
+}
+
 /** #786: the caller's own check, made again just before the decision is applied (under the admin write lock), failed. */
 class ApprovalCallerRefused extends Error {
   constructor(readonly code: "not_allowed" | "paused" | "unavailable") {
@@ -9229,8 +9241,8 @@ export type AdminApprovalDecision =
 /**
  * Approve or reject one install approval (#84), the one code path for the Console's route
  * (`POST /admin/approvals/<id>/approve|reject`) and a Teams approval card (#786), so both make the same checks, apply
- * the same way and write the same audit: the advanced-settings permission for a skill or a sandbox domain, the decision
- * under the admin write lock (approveAdminCard), then the transcript event and the `approval_<decided>` audit line,
+ * the same way and write the same audit: under the admin write lock (approveAdminCard), the caller's re-check, then the
+ * advanced-settings permission for a skill or a sandbox domain, then the decision; then the transcript event and the `approval_<decided>` audit line,
  * with `via: "teams"` and the conversation added for a card. A refusal says why, for the caller to answer and audit.
  */
 export async function decideAdminApproval(input: {
@@ -9268,17 +9280,8 @@ export async function decideAdminApproval(input: {
     appendAdminAudit(paths.dataDir, { userId, action: `approval_${decided}`, approvalId: action.id, kind: action.kind, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}), ...(renamed ? { agentId: renamed } : {}), ...viaAudit });
     if (renamed && decided === "approved") appendAdminAudit(paths.dataDir, { userId, target: "agents", action: "agent_updated", agentId: renamed, fields: ["name"], approvalId: action.id, ...viaAudit });
   };
-  const kind = store.get(id, (entry) => approvalVisibleTo(entry, undefined))?.kind;
-  // Installing a skill changes what the agent is told on every turn, so it
-  // needs the advanced-settings permission, as installing from the Skills page does (#104).
-  if (decision === "approve" && kind === "skill_install" && !readAdminPermissions(paths.dataDir).advancedSettings) {
-    return { ok: false, status: 403, error: "installing a skill needs the advanced-settings permission", code: "advanced", reason: "advanced" };
-  }
-  // Letting the sandbox reach a domain opens it to the internet there, so it needs the
-  // advanced-settings permission too, as editing sandbox.egress.allow in the config does (#220).
-  if (decision === "approve" && kind === "sandbox_egress" && !readAdminPermissions(paths.dataDir).advancedSettings) {
-    return { ok: false, status: 403, error: "letting the sandbox reach a domain needs the advanced-settings permission", code: "advanced", reason: "advanced" };
-  }
+  // A skill or a network domain needs the advanced-settings permission: approveAdminCard reads it under the admin write
+  // lock (#308 review), for the Console's route and Teams' cards alike, and refuses with ApprovalNeedsAdvanced.
   try {
     if (decision === "approve") {
       const approved = await approveAdminCard({ store, id, decidedBy: `console:${userId}`, ...(via ? { decidedVia: via } : {}), ...(input.stillAllowed ? { stillAllowed: input.stillAllowed } : {}), force: input.force === true, onDecision, configPath, paths });
@@ -9305,6 +9308,7 @@ export async function decideAdminApproval(input: {
     return { ok: true, decision, rejected };
   } catch (error) {
     if (error instanceof ApprovalCallerRefused) return { ok: false, status: 403, error: error.message, code: error.code, reason: error.code };
+    if (error instanceof ApprovalNeedsAdvanced) return { ok: false, status: 403, error: error.message, code: "advanced", reason: "advanced" };
     if (!(error instanceof ApprovalActionError)) throw error;
     return { ok: false, status: error.status, error: error.publicMessage, code: error.code, reason: error.code };
   }
@@ -9335,6 +9339,14 @@ export async function approveAdminCard(input: {
   return withAdminWriteLock(async () => {
     checkApprovalCaller(input.stillAllowed);
     const current = readGatewayConfigFile(configPath).config;
+    // Installing a skill changes what the agent is told on every turn (#104), and letting the sandbox reach a domain
+    // opens it to the internet there (#220): both need the advanced-settings permission, as their settings pages do.
+    // Read here, under the lock, as the config PATCH reads it, so one that expires while the approve waits refuses it
+    // (#308 review). Nothing is decided on a refusal.
+    const kindNow = store.get(input.id, (entry) => approvalVisibleTo(entry, undefined))?.kind;
+    if ((kindNow === "skill_install" || kindNow === "sandbox_egress") && !readAdminPermissions(paths.dataDir).advancedSettings) {
+      throw new ApprovalNeedsAdvanced(kindNow);
+    }
     const result = approveProposedAction(store, checkApprovable(store, input.id), {
       decidedBy: input.decidedBy,
       ...(input.decidedVia ? { decidedVia: input.decidedVia } : {}),
