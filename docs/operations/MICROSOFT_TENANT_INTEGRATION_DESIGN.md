@@ -170,6 +170,14 @@ the Bot Connector JWT, a separate `approvers` allowlist (not the sender allowlis
 anyone who may talk to the agent), and the approver identity. Adaptive Card `Action.Execute` actions (card schema 1.5) arrive as `adaptiveCard/action`
 `invoke` activities, which #20 I1 does not map (it maps `message` only); W6 adds that mapping.
 
+**Status (#786, 2026-12):** the Teams half of this is built, differently from the plan above in three places.
+Apply-on-approve already lives in core (`approval-actions.ts`) and the Console's approve route, and a Teams card calls
+that same route code (`decideAdminApproval`), so a card can't force either. The card is posted in the reply to the
+owner's own turn, not to a channel, and only the person it was posted to may use it, whose Teams must be linked to a
+MindStone Admin (#491): that link, not a separate `approvers` allowlist, is the approver identity, and `decidedBy` is
+`console:<user id>` with `decidedVia: "teams"`. Memory, persona and skill proposals as cards are #787; the scheduled
+consolidation run (W5) and a channel of cards for a role owner are not built.
+
 ### D6. Governance signals go out through the Agent 365 SDK, not a bespoke exporter
 
 Observability: OpenTelemetry spans for invocation, tool call, and inference, emitted through the

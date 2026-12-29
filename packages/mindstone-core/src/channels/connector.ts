@@ -20,10 +20,39 @@ import type { ChannelCapabilities, ChannelId, ChannelMeta } from "./types.js";
  *   Gateway (runtime-status.ts + the Gateway connector runtime).
  */
 
+/**
+ * A file sent with an inbound message (#785: a Teams `file.download.info` attachment in a 1:1 chat). `downloadUrl` is
+ * a credential (a pre-authorized address carries its grant in the URL): it is never written to a log, an audit line,
+ * an error, the transcript or the message's `metadata`, and is read only by the connector's fetch.
+ */
+export type ConnectorInboundFile = {
+  name: string;
+  downloadUrl: string;
+  /** The tenant a file token is asked for in; the conversation's when absent. */
+  tenantId?: string;
+  /** The file's extension, as the platform reports it (`txt`, `pdf`). */
+  fileType?: string;
+};
+
+/**
+ * An image pasted into an inbound message (#785: a Teams inline image, an `image/*` attachment on the Bot API).
+ * `contentUrl` is read only by the connector's fetch, with the connector's own token, and only when it is under
+ * `serviceUrl`, the inbound activity's (already checked against the connector's allowlist and its token's claim).
+ * Neither is written to a log, an audit line, the transcript or the message's `metadata`.
+ */
+export type ConnectorInboundImage = {
+  contentUrl: string;
+  serviceUrl: string;
+};
+
 export type ConnectorInboundMessage = {
   /** Connector-native message id (for dedup/acks). */
   messageId?: string;
   text: string;
+  /** Files sent with the message (#785). Never stored or logged; see ConnectorInboundFile. */
+  files?: ConnectorInboundFile[];
+  /** Images pasted into the message (#785). Never stored or logged; see ConnectorInboundImage. */
+  images?: ConnectorInboundImage[];
   senderId?: string;
   senderLabel?: string;
   chatId?: string;
@@ -91,6 +120,49 @@ export type ConnectorOutboundMessage = {
   /** Correlates a reply to the inbound message that caused it. */
   inReplyToMessageId?: string;
   metadata?: Record<string, unknown>;
+  /**
+   * #786: an approval card sent with the reply (Teams: an Adaptive Card). Only a connector with `answerCardAction`
+   * gets one; any other sends the text alone.
+   */
+  card?: ConnectorOutboundCard;
+};
+
+/**
+ * An approval card (#786): its id (a capability: the card's buttons carry it, and nothing else may), a title and the
+ * facts shown. Never a secret, and nothing the Console's Approvals list doesn't show.
+ */
+export type ConnectorOutboundCard = {
+  cardId: string;
+  title: string;
+  facts: Array<{ title: string; value: string }>;
+};
+
+/**
+ * A press of a button on an approval card (#786), verified by the connector exactly as an inbound message is. `form`:
+ * "execute" is answered within the request (a card back); "submit" (the fallback of older clients) can't be, and is
+ * answered with a reply. `cardId` is a capability: never logged, audited, stored in a transcript or put in an error.
+ */
+export type ConnectorCardAction = {
+  cardId: string;
+  choice: "approve" | "reject";
+  form: "execute" | "submit";
+  senderId?: string;
+  senderLabel?: string;
+  chatId: string;
+  chatType?: ConnectorInboundMessage["chatType"];
+  messageId?: string;
+  metadata?: Record<string, unknown>;
+};
+
+/** What a card action is answered with (#786): the outcome, as fixed text. */
+export type ConnectorCardAnswer = {
+  outcome: "approved" | "rejected" | "refused" | "expired" | "decided" | "pending";
+  text: string;
+  /**
+   * The card stays as it was, buttons and all (Teams: the answer is a message, not a card in its place): for an answer
+   * the person can act on and press again (a permission to turn on, a failure to retry, a decision still running).
+   */
+  keepCard?: boolean;
 };
 
 export type ConnectorContext = {
@@ -200,6 +272,23 @@ export type MindStoneConnector = {
   startInbound(ctx: ConnectorContext, onMessage: (message: ConnectorInboundMessage) => Promise<void>): Promise<ConnectorInboundHandle>;
   /** Deliver one outbound message (called by the delivery queue worker; throw to retry). */
   sendOutbound(ctx: ConnectorContext, message: ConnectorOutboundMessage): Promise<void>;
+  /**
+   * Optional (#784): a typing indicator in a chat the connector has heard from. Sent directly, never through the
+   * delivery queue and never retried: a late retry would show typing after the reply.
+   */
+  sendTyping?(ctx: ConnectorContext, target: { chatId: string }): Promise<void>;
+  /**
+   * Optional (#786): a connector that posts approval cards gives the host its card actions here, once, before inbound
+   * starts. The connector verifies each as a message and answers with what the handler returns.
+   */
+  answerCardAction?(handler: (ctx: ConnectorContext, action: ConnectorCardAction) => Promise<ConnectorCardAnswer>): void;
+  /** Optional (#786): show a card's outcome to everyone in its chat (Teams: edit the card's activity). Direct, never queued. */
+  editCard?(ctx: ConnectorContext, target: { chatId: string; activityId: string }, answer: ConnectorCardAnswer): Promise<void>;
+  /**
+   * Optional (#785): the token an inbound image is read with (Teams: the Bot Framework token). The caller sends it only
+   * to an image's contentUrl under its activity's serviceUrl, and never across a redirect to another host.
+   */
+  inboundImageToken?(ctx: ConnectorContext): Promise<string>;
   /** Optional connector-specific health probe for doctor/status. */
   probe?(ctx: ConnectorContext): Promise<{ ok: boolean; detail?: string }>;
 };
