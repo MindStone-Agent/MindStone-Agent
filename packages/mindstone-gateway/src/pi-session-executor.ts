@@ -652,15 +652,10 @@ export function piSessionCompactionRuntime(input: {
   };
 }
 
-/** What a turn did to what the model was sent (#510): the sliding window's cuts and Pi's compactions. */
-export type PiSessionTurnContext = { contextPruned: unknown[]; compactions: unknown[] };
-const turnContextOfError = new WeakMap<object, PiSessionTurnContext>();
-/**
- * The context report of a turn that threw (#510): a compaction stays in the session whatever happens to the turn after
- * it, so the gateway records it from the error as it does from a result. Undefined for any other error.
- */
-export function piSessionTurnContextOfError(error: unknown): PiSessionTurnContext | undefined {
-  return error !== null && typeof error === "object" ? turnContextOfError.get(error) : undefined;
+/** Whether a compaction left older messages out with no summary: the gateway's fallback, or the no-key safeguard's. */
+function compactionFallback(result: unknown): boolean {
+  if (compactionRecordOf(result)?.path === "fallback") return true;
+  return (result as { details?: { mindstoneSafeguard?: unknown } } | undefined)?.details?.mindstoneSafeguard === true;
 }
 
 function compactionRecordOf(result: unknown): MindStoneCompactionRecord | undefined {
@@ -1908,8 +1903,9 @@ export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEv
         if (finished) capture.assistantMessages.push({ text: finished, brokeOff: summary.stopReason === "error" || summary.stopReason === "aborted" });
       }
       if (type === "tool_execution_end") capture.toolCalled = true;
-      // fallback: the gateway's compaction wrote it with no summary, the summary having failed (#642).
-      if (type === "compaction_end") capture.compactions.push({ reason: summary.compactionReason, aborted: summary.compactionAborted === true, failed: Boolean(summary.errorMessage), willRetry: summary.compactionWillRetry === true, fallback: compactionRecordOf((event as { result?: unknown }).result)?.path === "fallback" });
+      // fallback: written with no summary, by the gateway's compaction when none could be kept (#642) or by the no-key
+      // safeguard.
+      if (type === "compaction_end") capture.compactions.push({ reason: summary.compactionReason, aborted: summary.compactionAborted === true, failed: Boolean(summary.errorMessage), willRetry: summary.compactionWillRetry === true, fallback: compactionFallback((event as { result?: unknown }).result) });
       if (event.type === "agent_end") {
         rememberAssistantText([...(event.messages ?? [])].reverse().find((message) => message.role === "assistant"));
       }
@@ -2531,10 +2527,6 @@ export class PiSessionExecutor implements MindStoneModelProvider {
             },
           },
         };
-      } catch (error) {
-        // A turn that throws keeps its context report with the error (#510).
-        if (error !== null && typeof error === "object") turnContextOfError.set(error, { contextPruned: windowCuts.slice(), compactions: capture.compactions.slice() });
-        throw error;
       } finally {
         request.signal?.removeEventListener("abort", abortSession);
         unsubscribe?.();

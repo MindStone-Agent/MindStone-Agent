@@ -594,7 +594,8 @@ export function createMindStoneCompactionSafeguardExtension(
           summary,
           firstKeptEntryId: preparation?.firstKeptEntryId,
           tokensBefore: preparation?.tokensBefore,
-          details: { readFiles, modifiedFiles },
+          // mindstoneSafeguard: older messages were left out with no summary (#510 reads it for the transcript event).
+          details: { readFiles, modifiedFiles, mindstoneSafeguard: true },
         },
       };
     });

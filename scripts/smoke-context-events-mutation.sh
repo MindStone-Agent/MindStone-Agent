@@ -48,7 +48,7 @@ the turn drops the cuts it was told|packages/mindstone-gateway/src/pi-session-ex
 the event counts what the window was given, not what it sent|packages/mindstone-gateway/src/index.ts|        keptMessages: last.messagesAfter,|        keptMessages: last.messagesBefore,|the pruned event's counts are what was sent
 Pi's compactions aren't carried to the gateway|packages/mindstone-gateway/src/pi-session-executor.ts|      if (type === "compaction_end") capture.compactions.push(|      if (type === "compaction_end" && false) capture.compactions.push(|a compaction event is written on the turn Pi summarized
 the compaction event doesn't say why|packages/mindstone-gateway/src/index.ts|reason: compaction.reason ?? "unknown", retried|reason: "unknown", retried|the compaction event says why
-a fallback compaction is carried as summarized|packages/mindstone-gateway/src/pi-session-executor.ts|fallback: compactionRecordOf((event as { result?: unknown }).result)?.path === "fallback" });|fallback: false });|a compaction left out without a summary says so
+a fallback compaction is carried as summarized|packages/mindstone-gateway/src/pi-session-executor.ts|  if (compactionRecordOf(result)?.path === "fallback") return true;|  if (false) return true;|a compaction left out without a summary says so
 the compaction event says Pi summarized a fallback|packages/mindstone-gateway/src/index.ts|    const fallback = compaction.fallback === true;|    const fallback = false;|a compaction left out without a summary says so
 EOT
 

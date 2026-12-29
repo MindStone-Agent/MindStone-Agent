@@ -70,7 +70,7 @@ import { skillDescribeForTurn, skillLoadToolsForTurn, skillsCatalogForTurn } fro
 import { offToolsForOwner } from "./off-tools.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { MAX_TURN_IMAGES, turnImagesFromContent, turnImagesMetadata, type TurnImage } from "./turn-images.js";
-import { compactionErrorText, PI_SESSION_MODEL_CALL_FAILED_PREFIX, PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionTurnContextOfError, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
+import { compactionErrorText, PI_SESSION_MODEL_CALL_FAILED_PREFIX, PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
 import { startSkillFilesSync, type SkillFilesSync } from "./skill-files-sync.js";
@@ -1862,11 +1862,11 @@ export function piSessionContextEvents(raw: unknown): Array<{ text: string; meta
     const retried = compaction.willRetry === true;
     const fallback = compaction.fallback === true;
     // What happened to the older messages: summarized, or (the summary couldn't be written) left out without one.
-    const done = fallback ? "older messages were left out without a summary (the summary couldn't be written)" : "Pi summarized older messages";
+    const done = fallback ? "older messages were left out without a summary (none could be kept)" : "Pi summarized older messages";
     out.push({
       text: compaction.reason === "overflow"
         ? retried
-          ? `The model refused the request as too long; ${done}, and the request was retried. Transcript preserved.`
+          ? `The request didn't fit the model's limit; ${done}, and the request was retried. Transcript preserved.`
           : `The request was over the model's limit; ${done}. Transcript preserved.`
         : `The conversation neared the model's limit; ${done}. Transcript preserved.`,
       metadata: { event: "pi_compaction", source: "pi-session", reason: compaction.reason ?? "unknown", retried, ...(fallback ? { fallback: true } : {}) },
@@ -5137,18 +5137,6 @@ async function runConfiguredRouteUncounted(input: {
     };
   } catch (error) {
     runManager.fail(run.id);
-    // A pi-session turn that threw after the window cut or Pi compacted (#510): the session keeps what was done, so
-    // the transcript says it, before the failure is handled. Writing it never changes how the failure is answered.
-    const failedTurnContext = provider.id === "pi-session" ? piSessionTurnContextOfError(error) : undefined;
-    if (failedTurnContext) {
-      try {
-        for (const entry of piSessionContextEvents({ piSession: failedTurnContext })) {
-          appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: entry.text, runId: run.id, source, metadata: entry.metadata }, { paths: agentPaths });
-        }
-      } catch (eventError) {
-        console.warn(`[mindstone] a failed turn's context events were not recorded: ${eventError instanceof Error ? eventError.message : String(eventError)}`);
-      }
-    }
     // A stopped edit or regenerate that showed text keeps its rewind, and the turn ends here (#359): the working
     // note retracts the taken-back messages as a completed turn does. A rewind the session undid never settled.
     if (rewindSettled && retractWorkingNoteForSettledRewind) {
