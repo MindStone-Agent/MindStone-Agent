@@ -94,6 +94,15 @@ t("the running refusal offers another name, says what to do for this install mov
   runningMsg.includes("`$env:MINDSTONE_PROJECT = '<another name>', which leaves that stack alone.") && runningMsg.includes("If that is this install, moved here while it ran, stop its containers and run this again") && !runningMsg.includes("docker rm"));
 t("when docker can not say whether it runs: another name, no removal",
   unsureMsg.includes("`$env:MINDSTONE_PROJECT = '<another name>', which leaves that stack alone. Nothing was changed.") && !unsureMsg.includes("docker rm"));
+t("a different folder refuses, and the same one goes on", /if \(-not \(Test-SamePath \$found\.Path \$here\)\) \{\s*\n\s*Exit-Install "A MindStone stack named \$Name is already installed at \$dir\./.test(body));
+t("a container with no folder label refuses", /if \(-not \$dir\) \{\s*\n\s*Exit-Install "[^"\n]*no folder label/.test(body));
+t("docker ps -a failing refuses, with docker's own error when it gave one", /if \(\$listed\.ExitCode -ne 0\) \{\s*\n\s*\$why = \(\$listed\.Errors \+ ' ' \+ \$listed\.Output\)\.Trim\(\)\s*\n\s*if \(\$why\) \{ \$why = ": \$why" \}\s*\n\s*Exit-Install "The installer couldn't list Docker's containers[^"\n]*exit code \$\(\$listed\.ExitCode\)\$why\)/.test(body));
+t("the name is checked as one compose can use before the check prints it", /\n\s+\$S\.Project = Get-Setting 'COMPOSE_PROJECT_NAME' '' 'MINDSTONE_PROJECT' 'mindstone-stack'\n\s+if \(\$S\.Project -cnotmatch '\\A\[a-z0-9\]\[a-z0-9_-\]\*\\z'\) \{ Exit-Install 'MINDSTONE_PROJECT must be lowercase letters, digits, - and _\.' \}\n(\s+#[^\n]*\n)*\s+Assert-ProjectOwner \$S\.Project\n/.test(s));
+const loop = body.slice(body.indexOf("foreach ($line"));
+t("label lines keep a trailing space (nothing trims them), and a line that isn't a dir= label refuses",
+  loop.length > 0 && !/\$line\.Trim/.test(loop) && /if \(-not \$line\) \{ continue \}\s*\n\s*if \(-not \$line\.StartsWith\('dir=', \[StringComparison\]::Ordinal\)\) \{\s*\n\s*Exit-Install "[^"\n]*holds a line break[^"\n]*"\s*\n\s*\}\s*\n\s*\$dir = \$line\.Substring\(4\)/.test(loop));
+t("this install's own folder, deleted, goes on: the exact path only, before the deleted-folder refusal",
+  /\$found = Resolve-PhysicalDir -Path \$dir -FollowLast\n(\s+#[^\n]*\n)*\s+if \(-not \[IO\.Directory\]::Exists\(\$dir\) -and \(Test-SamePath \$dir \$here\)\) \{ continue \}\n\s+if \(\$found\.Code -ne 0 -or/.test(body));
 const gone = body.indexOf("a folder that no longer exists");
 const lineEnd = body.indexOf("\n", gone);
 const msg = gone < 0 ? "" : body.slice(gone, lineEnd);
@@ -410,7 +419,7 @@ fi
 D3="${TMP_DIR}/d3 folder"
 run_install pipe "${ELSEWHERE}" -- --dir "${D3}" --console-port "${P3}" --gateway-port "${P4}"
 check "(d3) refused, naming the folder and that its stack runs" '[[ "${rc}" != 0 && "${out}" == *"A MindStone stack named mindstone-stack is running in Docker, installed at ${R}/their stack, a folder this installer can'"'"'t open from here"* ]]'
-check "(d3) another name is offered, and no removal (it would stop that live stack)" '[[ "${out}" == *"MINDSTONE_PROJECT=<another name>, which leaves that stack alone. Nothing was changed."* && "${out}" != *"docker rm"* && "${out}" != *"no longer exists"* ]]'
+check "(d3) another name is offered, and no removal (it would stop that live stack)" '[[ "${out}" == *"MINDSTONE_PROJECT=<another name>, which leaves that stack alone. If that is this install,"* && "${out}" != *"docker rm"* && "${out}" != *"no longer exists"* ]]'
 check "(d3) it says what to do for this install, moved here while it ran: stop it, run again, the removal is offered" '[[ "${out}" == *"If that is this install, moved here while it ran, stop its containers and run this again: you'"'"'ll be offered their removal, and its data volumes are used again. Nothing was changed."* ]]'
 check "(d3) nothing ran and no folder was made" 'nothing_ran && [[ ! -e "${D3}" ]]'
 run_install pipe "${ELSEWHERE}" PS_FAIL_RUNNING=1 -- --dir "${D3}" --console-port "${P3}" --gateway-port "${P4}"
