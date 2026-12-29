@@ -6,6 +6,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Changed
+- **TEAMS_SETUP's "What you need" lists the same outbound hosts as its "Outbound access" step.** It said three Microsoft hosts; since #785 the gateway also downloads files from a SharePoint host and follows image and file download redirects. Docs only.
+
 ## [0.3.22-beta] - 2026-12-29
 
 Tested with **MindStone Console 0.2.17-beta**.
