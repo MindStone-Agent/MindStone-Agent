@@ -652,7 +652,7 @@ export function piSessionCompactionRuntime(input: {
   };
 }
 
-/** Whether a compaction left older messages out with no summary: the gateway's fallback, or the no-key safeguard's. */
+/** Whether a compaction left older messages out with no summary: the gateway's fallback, or the compaction safeguard's. */
 function compactionFallback(result: unknown): boolean {
   if (compactionRecordOf(result)?.path === "fallback") return true;
   return (result as { details?: { mindstoneSafeguard?: unknown } } | undefined)?.details?.mindstoneSafeguard === true;
@@ -1903,8 +1903,8 @@ export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEv
         if (finished) capture.assistantMessages.push({ text: finished, brokeOff: summary.stopReason === "error" || summary.stopReason === "aborted" });
       }
       if (type === "tool_execution_end") capture.toolCalled = true;
-      // fallback: written with no summary, by the gateway's compaction when none could be kept (#642) or by the no-key
-      // safeguard.
+      // fallback: written with no summary, by the gateway's compaction when none could be kept (#642) or by the compaction
+      // safeguard (routing.pi.compaction.safeguardFallback).
       if (type === "compaction_end") capture.compactions.push({ reason: summary.compactionReason, aborted: summary.compactionAborted === true, failed: Boolean(summary.errorMessage), willRetry: summary.compactionWillRetry === true, fallback: compactionFallback((event as { result?: unknown }).result) });
       if (event.type === "agent_end") {
         rememberAssistantText([...(event.messages ?? [])].reverse().find((message) => message.role === "assistant"));

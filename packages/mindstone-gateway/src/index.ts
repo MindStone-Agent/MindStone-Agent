@@ -1861,8 +1861,9 @@ export function piSessionContextEvents(raw: unknown): Array<{ text: string; meta
     if (compaction.aborted || compaction.failed) continue;
     const retried = compaction.willRetry === true;
     const fallback = compaction.fallback === true;
-    // What happened to the older messages: summarized, or (the summary couldn't be written) left out without one.
-    const done = fallback ? "older messages were left out without a summary (none could be kept)" : "Pi summarized older messages";
+    // What happened to the older messages: summarized, or left out without one (the gateway's fallback or the compaction
+    // safeguard's).
+    const done = fallback ? "older messages were left out without a summary" : "Pi summarized older messages";
     out.push({
       text: compaction.reason === "overflow"
         ? retried
