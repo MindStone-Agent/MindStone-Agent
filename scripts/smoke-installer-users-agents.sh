@@ -30,6 +30,7 @@
 #      command): it goes ahead, the check answers unchanged, the change doesn't run, the volume is unchanged (no audit
 #      line), the stack starts; the other value there is still refused before anything is built
 #   I14 install-stack.sh --users-agents on, the apply step exits 1 after the entrypoint wrote the config: the run stops,
+#      saying the change didn't finish (not that the image may be older than the option: the check just ran in it) and
 #      naming what the volume now holds (Users' agents read as on), and nothing starts
 #   I15 install-stack.sh --users-agents on, a fresh install where the verifier check can't run (so no Console key): the
 #      run stops with its own sentence before the step, nothing starts, nothing is written to the volume
@@ -403,7 +404,7 @@ rm -f "${CONSOLE_SIGNS}"
 echo "== I14 install-stack.sh --users-agents on, an apply that fails after the entrypoint wrote the config =="
 : >"${CONSOLE_SIGNS}"; : >"${APPLY_FAILS}"
 install "${TMP_DIR}/i14" ua14 --users-agents on
-check I14 "the run stops, naming what the volume now holds (Users' agents read as on) and how the next run starts with it" '[[ "${rc}" == 1 && "${out}" == *"--users-agents on: the MindStone-Agent image just built couldn'"'"'t set Users'"'"' agents"* && "${out}" == *"The gateway'"'"'s data volume may now hold a config, with Users'"'"' agents read as on; a run of the installer without --users-agents starts with it."* ]]'
+check I14 "the run stops, naming what the volume now holds (Users' agents read as on) and how the next run starts with it, in the apply's own sentence (not an older image's)" '[[ "${rc}" == 1 && "${out}" == *"--users-agents on: the change didn'"'"'t finish in the MindStone-Agent image just built (docker compose run gateway exited 1): "* && "${out}" != *"it may be older than this option"* &&"${out}" == *"The gateway'"'"'s data volume may now hold a config, with Users'"'"' agents read as on; a run of the installer without --users-agents starts with it."* ]]'
 check I14 "nothing started" '! started'
 rm -f "${CONSOLE_SIGNS}" "${APPLY_FAILS}"
 

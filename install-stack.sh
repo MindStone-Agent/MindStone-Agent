@@ -85,6 +85,8 @@ Options:
                         that has started before is switched in the Console instead
                         (Settings, Users' agents): there this option is refused, unless
                         it gives the value Users' agents already have (it changes nothing)
+                        and core's checks pass on that config; otherwise run it without
+                        the option
   --uninstall           Stop and remove the stack's containers. Data is kept
   --help                Show this help
 
@@ -436,7 +438,10 @@ users_agents_step() {
       line="${line#USERS_AGENTS_REFUSED }"
       fail "--users-agents $2: ${line#* }${volume_note}" ;;
   esac
-  fail "--users-agents $2: the MindStone-Agent image just built couldn't set Users' agents (docker compose run gateway exited ${rc}; it may be older than this option): $(tail -n 3 <<<"${out}" | tr '\n' ' ')${volume_note}"
+  # An apply with no answer, or one that exited non-zero: the check just ran the same script in the same image, so it
+  # isn't an older image; the change didn't finish.
+  [[ "$1" != apply ]] || fail "--users-agents $2: the change didn't finish in the MindStone-Agent image just built (docker compose run gateway exited ${rc}): $(tail -n 3 <<<"${out}" | tr '\n' ' ')${volume_note}"
+  fail "--users-agents $2: the MindStone-Agent image just built couldn't set Users' agents (docker compose run gateway exited ${rc}; it may be older than this option): $(tail -n 3 <<<"${out}" | tr '\n' ' ')"
 }
 
 # What --users-agents changes, before it is applied (#555): the sentences the check step gave (core's, by what the plan

@@ -187,6 +187,8 @@ Options:
                       that has started before is switched in the Console instead
                       (Settings, Users' agents): there this option is refused, unless
                       it gives the value Users' agents already have (it changes nothing)
+                      and core's checks pass on that config; otherwise run it without
+                      the option
   -Uninstall          Stop and remove the stack's containers. Data is kept
   -Help               Show this help
 
@@ -1223,7 +1225,10 @@ try {
             Exit-Install "-UsersAgents ${Value}: $($rest.Substring($space + 1))$volumeNote"
         }
         $tail = (@($lines | Where-Object { $_ }) | Select-Object -Last 3) -join ' '
-        Exit-Install "-UsersAgents ${Value}: the MindStone-Agent image just built couldn't set Users' agents (docker compose run gateway exited $($step.ExitCode); it may be older than this option): $tail$volumeNote"
+        # An apply with no answer, or one that exited non-zero: the check just ran the same script in the same image, so
+        # it isn't an older image; the change didn't finish.
+        if ($Mode -ceq 'apply') { Exit-Install "-UsersAgents ${Value}: the change didn't finish in the MindStone-Agent image just built (docker compose run gateway exited $($step.ExitCode)): $tail$volumeNote" }
+        Exit-Install "-UsersAgents ${Value}: the MindStone-Agent image just built couldn't set Users' agents (docker compose run gateway exited $($step.ExitCode); it may be older than this option): $tail"
     }
 
     # A run that stops between the start of the build and the stack's start (#394: a refusal, a failed build, a crash,

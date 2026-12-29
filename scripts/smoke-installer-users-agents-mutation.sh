@@ -50,6 +50,8 @@ MI26 on with no key from an unchecked verifier goes to the step|install-stack.sh
 MI27 the check isn't given the key just set up|install-stack.sh|-e "MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS=$3" -T --entrypoint node gateway|-T --entrypoint node gateway|FAIL I7: the install finishes
 MI28 the apply isn't given the key just set up|install-stack.sh|-e "MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS=$3" -T gateway node|-T gateway node|FAIL I7: the install finishes
 MI29 a config that doesn't parse planned as an empty one|scripts/stack-users-agents.mjs|loaded.exists && !loaded.error ? core.planUsersAgentsChange|loaded.exists ? core.planUsersAgentsChange|FAIL I4: a config that isn't JSON, off
+MI30 an apply that fails given the old sentence (an image older than the option)|install-stack.sh|the change didn't finish in the MindStone-Agent image just built (docker compose run gateway exited ${rc}): |the MindStone-Agent image just built couldn't set Users' agents (docker compose run gateway exited ${rc}; it may be older than this option): |FAIL I14: the run stops, naming what the volume now holds
+MI31 Users' agents that are on read as unknown (the early read then refuses a same-value rerun)|install-stack.sh|    on {PIPE} off {PIPE} "unknown: "*) printf '%s' "${out}" ;;|    off {PIPE} "unknown: "*) printf '%s' "${out}" ;;|FAIL I13: a rerun with the same value goes ahead
 EOT
 
 # edit FILE FIND REPLACE: FIND (escaped as above) must be in FILE exactly once; it is replaced. Exit 1 otherwise.

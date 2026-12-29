@@ -5,8 +5,8 @@
 # given, and from a copy without the signer's marker). Run it where Docker is available; the lane runs cover the same
 # step without Docker (scripts/smoke-installer-users-agents.sh).
 #   What changes: D1 says it before the change is made (core's turnOnBeforeFirstStart: turnOn without the restart
-#   sentence, since nothing runs yet); D4 (off on a new install, the default, so the plan does nothing) and D2 and D3
-#   (refused) say none.
+#   sentence, since nothing runs yet); D4 (off on a new install, the default, so the plan does nothing), D2 and D3
+#   (refused) and D5 (a rerun that changes nothing) say none.
 #   D1 a fresh install with --users-agents on: the run finishes; the gateway's config has Users' agents on and the
 #      Console's key; the audit line's source is installer; the gateway's own `mindstone config --dry-run` reads them
 #      on; the migration marker is there
@@ -16,6 +16,9 @@
 #      started; no config in the new volume
 #   D4 a fresh install with --users-agents off: says nothing of a change; the config says off, with no turn-on audit
 #      line
+#   D5 D1's install again with --users-agents on (the value it has; after D2, on D1's ports): the run finishes, saying
+#      Users' agents are already on and nothing was changed, with no "what changes" block and no apply step (still one
+#      turn-on audit line); gateway.env, the volume's config and its migration marker are byte for byte as they were
 # Every container, volume, network and image a project makes is removed on exit (SMOKE_KEEP=1 keeps them). Ports:
 # MINDSTONE_SMOKE_PORT_BASE+21 to +28 on 127.0.0.1, which must be free. Each check prints "ok:" or "FAIL <row>:"; any
 # FAIL exits 1; the last line is "Installer users agents Docker smoke test passed." only when every check passed.
@@ -85,6 +88,16 @@ gw_file() { dcp "$1" exec -T gateway cat "/home/node/.mindstone-agent/data/$2" 2
 vol_state() { docker run --rm --network none -v "$1_gateway-runtime:/v:ro" --entrypoint sh node:24-bookworm-slim -c "if test -e /v/data/$2 || test -L /v/data/$2; then echo present; else echo absent; fi" 2>/dev/null || true; }
 json() { node -e 'const c = JSON.parse(require("fs").readFileSync(0, "utf8")); process.exit(eval(process.argv[1]) ? 0 : 1)' "$1"; }
 lines() { node -e 'const a = require("fs").readFileSync(0, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); process.exit(eval(process.argv[1]) ? 0 : 1)' "$1"; }
+# file_sum FILE: its sha256, or "unread" when it isn't there.
+file_sum() { if [[ -f "$1" ]]; then shasum -a 256 <"$1" | cut -c1-64; else echo unread; fi; }
+# gw_sum PROJECT PATH: the sha256 of a file in the gateway's volume, read in the running gateway as gw_file reads it
+# (into a file, so byte for byte), or "unread" when the read fails or gives nothing: a check comparing two reads that
+# both failed fails closed.
+gw_sum() {
+  local tmp="${WORK}/gw_sum.out"
+  if gw_file "$1" "$2" >"${tmp}" && [[ -s "${tmp}" ]]; then shasum -a 256 <"${tmp}" | cut -c1-64; else echo unread; fi
+  rm -f "${tmp}"
+}
 
 echo "== D1 a fresh install with --users-agents on =="
 P1="ua-docker-on-$$"
@@ -105,6 +118,19 @@ check D2 "the refusal says nothing of a change" '[[ "${out}" != *"What --users-a
 check D2 "before anything is written: no build in this run" '[[ "${out}" != *"Building and starting the stack"* ]]'
 check D2 "the config is unchanged" '[[ "$(gw_file "${P1}" config.json | shasum -a 256 | cut -c1-64)" == "${sum1}" ]]'
 check D2 "the gateway is still running" '[[ -n "$(dcp "${P1}" ps -q gateway 2>/dev/null)" ]]'
+
+echo "== D5 the same install again with --users-agents on (a rerun with the value it has) =="
+# Before: gateway.env in the install folder, and the volume's config and migration marker read in the running gateway,
+# as D1 reads them.
+env5="$(file_sum "${WORK}/${P1}/gateway.env")"
+cfg5="$(gw_sum "${P1}" config.json)"
+marker5="$(gw_sum "${P1}" admin/multi-user-migration.json)"
+install "${P1}" "${CONSOLE}" 21 --users-agents on
+check D5 "the rerun finishes, saying Users' agents are already on and nothing was changed" '[[ "${rc}" == 0 && "${out}" == *"Users'"'"' agents are already on here (--users-agents), so nothing was changed."* ]]'
+check D5 "no What --users-agents on changes block and no apply step (no applied line, still one turn-on audit line)" '[[ "${out}" != *"What --users-agents"* && "${out}" != *"${FIRST_ON}"* && "${out}" != *"Users'"'"' agents: on (--users-agents"* ]] && gw_file "${P1}" admin/audit.jsonl | lines "a.filter((l) => l.action === \"users_agents_turned_on\").length === 1"'
+check D5 "gateway.env is byte for byte as it was" '[[ "${env5}" != unread && "$(file_sum "${WORK}/${P1}/gateway.env")" == "${env5}" ]]'
+check D5 "the volume's config is byte for byte as it was" '[[ "${cfg5}" != unread && "$(gw_sum "${P1}" config.json)" == "${cfg5}" ]]'
+check D5 "the migration marker is byte for byte as it was" '[[ "${marker5}" != unread && "$(gw_sum "${P1}" admin/multi-user-migration.json)" == "${marker5}" ]]'
 
 echo "== D3 a fresh install with --users-agents on and a Console that can't sign =="
 OLD_CONSOLE="${WORK}/console-unsigned"
