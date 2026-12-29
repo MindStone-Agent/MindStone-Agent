@@ -51,6 +51,18 @@
 #   C1  the copy-back written in place (a failure leaves part of a file)
 #   C2  the copy-back stops at the first file that fails     C3  the saved copies deleted after a failure
 #   N1  the entrypoint's empty items dropped (a lone comma read as no key)
+#   PB1 the file rollback never armed at the fetch (#590)   PB2 the EXIT trap's file rollback removed
+#   PB3 a signal (TERM, INT) skips the file rollback        PB4 the file rollback armed only after the secrets count
+#   PB5 the file rollback cleared only when the run ends, not before the stack starts (a later stop puts files back)
+#   PB6 .env put back from text, not its saved bytes
+#   PB7 .env saved at the fetch (after the run's own writes), not before them
+#   PB8 the exit handler doesn't ignore INT, TERM and HUP (a signal there, or during the file rollback, skips it)
+#   PB9 a crash in the window (bash 3.2: status 0) exits 0
+#   PB10 the copy-back drops the files' modes (a stop under umask 077 leaves them 600)
+#   PB11 the file rollback armed only after the downloads    PB12 "as they were" said after a file failed to go back
+#   PB13 the file rollback cleared only after `up` (an up that fails puts files back under a half-started stack)
+#   PB14 the file rollback skipped when the EXIT status is 0 (a bash 3.2 crash)
+#   PB15 the exit handler ignores INT and TERM but not HUP (a HUP at its top skips the file rollback)
 #   E1  the entrypoint's canonical base64 check removed
 #   K27 README B5 step 8's block (the step's fifth) not run      K28 the step's expected block count back to 4
 #   K29 a bash block removed from the README copy's step         K30 a bash block added to the README copy's step
@@ -371,9 +383,13 @@ installer_mutant RB12 fallback '  config_json="$(dc config --format json --no-en
 installer_mutant RB13 crosscheck '    if [[ -n "${listed}" ]] && ! grep -qxF "${image_name}" <<<"${listed}"; then' '    if [[ -n "${listed}" ]] && ! grep -qF "${image_name}" <<<"${listed}"; then'
 installer_mutant RB14 daemon '    image_id_before="$(image_id "${image_name}")" || fail "' '    image_id_before="$(image_id "${image_name}")" || : "'
 installer_mutant RB15 interrupt "  trap '' INT TERM
-" ''
+  ROLLBACK_ARMED=\"\"
+" "  ROLLBACK_ARMED=\"\"
+"
 installer_mutant RB16 interrupt "  trap '' INT TERM
+  ROLLBACK_ARMED=\"\"
 " "  trap '' TERM
+  ROLLBACK_ARMED=\"\"
 "
 installer_mutant NE1 secrets ' config --format json --no-env-resolution 2>/dev/null)' ' config --format json 2>/dev/null)'
 installer_mutant XC1 crosscheck '    if [[ -n "${listed}" ]] && ! grep -qxF "${image_name}" <<<"${listed}"; then' '    if false; then'
@@ -382,12 +398,64 @@ installer_mutant R6 stop '    elif grep -qx "NO_SIGNER" <<<"${derived}"; then' '
 installer_mutant X7 unchecked '  else gateway_built=unchecked
 ' '  else gateway_built=yes
 '
-installer_mutant RB2 rollback '    if (umask 077; if [[ -n "${ROLLBACK_ENV_TEXT}" ]]; then printf '"'"'%s\n'"'"' "${ROLLBACK_ENV_TEXT}" >"${ENV_FILE}.rollback"; else : >"${ENV_FILE}.rollback"; fi) && mv -f "${ENV_FILE}.rollback" "${ENV_FILE}"; then :
+installer_mutant RB2 rollback '    if cp -p "${ROLLBACK_FILES_DIR}/.env" "${ENV_FILE}.rollback" && mv -f "${ENV_FILE}.rollback" "${ENV_FILE}"; then :
     else rm -f "${ENV_FILE}.rollback"; failed+=" .env"; fi
 ' '    :
 '
-installer_mutant X13 unchecked 'else : >"${ENV_FILE}.rollback"; fi)' 'else :; fi)'
-installer_mutant C1 copyback '        if cp "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}.rollback" && mv -f "${INSTALL_DIR}/${file}.rollback" "${INSTALL_DIR}/${file}"; then :' '        if cp "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}"; then :'
+installer_mutant X13 unchecked '&& -f "${ROLLBACK_FILES_DIR}/.env" ]]; then' '&& -s "${ROLLBACK_FILES_DIR}/.env" ]]; then'
+installer_mutant PB1 prebuild '  ROLLBACK_FILES_ARMED=1
+' ''
+installer_mutant PB2 prebuild '  elif [[ -n "${ROLLBACK_FILES_ARMED:-}" ]]; then
+    rollback_fetched_files
+    [[ "${status}" -ne 0 ]] || status=1
+' ''
+installer_mutant PB3 prebuild '  elif [[ -n "${ROLLBACK_FILES_ARMED:-}" ]]; then' '  elif [[ -n "${ROLLBACK_FILES_ARMED:-}" && "${status}" -lt 128 ]]; then'
+installer_mutant PB4 prebuild '  ROLLBACK_FILES_ARMED=1
+' '' '  log "Secrets are in ' '  ROLLBACK_FILES_ARMED=1
+  log "Secrets are in '
+installer_mutant PB5 prebuild '  ROLLBACK_ARMED=""
+  ROLLBACK_FILES_ARMED=""
+  # Nothing is stopped' '  ROLLBACK_ARMED=""
+  # Nothing is stopped' '
+main "$@"
+' '
+main "$@"
+ROLLBACK_FILES_ARMED=""
+'
+installer_mutant PB7 prebuild '  cp -p "${ENV_FILE}" "${ROLLBACK_FILES_DIR}/.env"
+' '' '  ROLLBACK_FILES_ARMED=1
+' '  cp -p "${ENV_FILE}" "${ROLLBACK_FILES_DIR}/.env"
+  ROLLBACK_FILES_ARMED=1
+'
+installer_mutant PB8 prebuild "  local status=\$?
+  trap '' INT TERM HUP
+" "  local status=\$?
+"
+installer_mutant PB9 prebuild '    rollback_fetched_files
+    [[ "${status}" -ne 0 ]] || status=1
+' '    rollback_fetched_files
+'
+installer_mutant PB10 prebuild '        if cp -p "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}.rollback"' '        if cp "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}.rollback"'
+installer_mutant PB11 prebuild '  ROLLBACK_FILES_ARMED=1
+' '' '  download "${console_files}/mindstone/.env.example" "${INSTALL_DIR}/console.env.example"
+' '  download "${console_files}/mindstone/.env.example" "${INSTALL_DIR}/console.env.example"
+  ROLLBACK_FILES_ARMED=1
+'
+installer_mutant PB12 prebuild '  if put_back_files; then
+' '  put_back_files || true
+  if true; then
+'
+installer_mutant PB13 prebuild '  ROLLBACK_FILES_ARMED=""
+  # Nothing is stopped' '  # Nothing is stopped' '  dc up -d --remove-orphans
+' '  dc up -d --remove-orphans
+  ROLLBACK_FILES_ARMED=""
+'
+installer_mutant PB14 prebuild '  elif [[ -n "${ROLLBACK_FILES_ARMED:-}" ]]; then' '  elif [[ -n "${ROLLBACK_FILES_ARMED:-}" && "${status}" -ne 0 ]]; then'
+installer_mutant PB15 prebuild "  trap '' INT TERM HUP
+" "  trap '' INT TERM
+"
+installer_mutant PB6 prebuild '    if cp -p "${ROLLBACK_FILES_DIR}/.env" "${ENV_FILE}.rollback" && mv' '    if (umask 077; text="$(cat "${ROLLBACK_FILES_DIR}/.env")"; if [[ -n "${text}" ]]; then printf '"'"'%s\n'"'"' "${text}" >"${ENV_FILE}.rollback"; else : >"${ENV_FILE}.rollback"; fi) && mv'
+installer_mutant C1 copyback '        if cp -p "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}.rollback" && mv -f "${INSTALL_DIR}/${file}.rollback" "${INSTALL_DIR}/${file}"; then :' '        if cp -p "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}"; then :'
 installer_mutant C2 copyback '        else rm -f "${INSTALL_DIR}/${file}.rollback"; failed+=" ${file}"; fi' '        else rm -f "${INSTALL_DIR}/${file}.rollback"; failed+=" ${file}"; break; fi'
 installer_mutant C3 copyback '    # Kept: on_exit_rollback removes the folder only while this names it.
     ROLLBACK_FILES_DIR=""
@@ -416,7 +484,7 @@ readme_row_mutant K30 "(readme) README B5 step 7 has the 5 bash blocks this grou
 
 if anchors_only; then anchors_finish install-signing-key "exactly once"; fi
 expect="${MUTATION_EXPECT:-}"
-[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=74
+[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=89
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 if [[ -n "${expect}" && "${killed}" -lt "${expect}" ]]; then echo "ERROR: ${killed} mutants killed, ${expect} expected" >&2; exit 1; fi
 echo "Install signing key mutation check passed: ${killed} of ${total} mutants killed by the check named for their case."
