@@ -46,11 +46,16 @@ export const TEAMS_FILE_TYPES: Readonly<Record<string, readonly string[]>> = Obj
 });
 const NEUTRAL_RESPONSE_TYPES = new Set(["", "application/octet-stream", "binary/octet-stream"]);
 
-/** Supplies an app-only file token: `scope` is `<origin>/.default`. Undefined: no token (#480 plugs in here). */
+/**
+ * Supplies an app-only file token: `scope` is `<origin>/.default`. Undefined: no token (#837: the Teams connector's
+ * file token from its certificate; a client-secret install gives none).
+ */
 export type TeamsFileTokenProvider = (scope: string, tenantId: string) => Promise<string | undefined>;
 
 export type TeamsFileRead =
-  | { ok: true; name: string; text: string }
+  // `note` (#837): the file was read, but without a file token (why there was none, or that the host refused it), for
+  // the gateway's log line. Never an address or a secret.
+  | { ok: true; name: string; text: string; note?: string }
   | { ok: false; reason: "unsupported" | "unavailable"; name: string; why: string };
 
 const SHAREPOINT_SUFFIX = ".sharepoint.com";
@@ -94,6 +99,24 @@ export function teamsDownloadUrlProblem(downloadUrl: string): string | undefined
   if (host.split(".").some((label) => label.startsWith("xn--"))) return "not a SharePoint host";
   if (!host.endsWith(SHAREPOINT_SUFFIX) || host.length === SHAREPOINT_SUFFIX.length) return "not a SharePoint host";
   return undefined;
+}
+
+/**
+ * Whether `scope` is one a file token may be asked for (#837): exactly `<origin>/.default`, the origin one whose
+ * address `teamsDownloadUrlProblem` takes (an https SharePoint host, or a named stub origin with the stub flag), as
+ * fetchTeamsAttachment asks for it. Anything else gets no token request.
+ */
+export function teamsFileTokenScopeOk(scope: string): boolean {
+  const suffix = "/.default";
+  if (typeof scope !== "string" || !scope.endsWith(suffix)) return false;
+  const origin = scope.slice(0, -suffix.length);
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  return url.origin === origin && teamsDownloadUrlProblem(`${origin}/`) === undefined;
 }
 
 /** Whether the address is pre-authorized: its query has a `tempauth` parameter (any case). */
@@ -148,28 +171,44 @@ export async function fetchTeamsAttachment(
   const start = new URL(file.downloadUrl);
 
   let bearer: string | undefined;
+  // Why a file token wasn't had (#837), for the log line: the request's fixed wording (an HTTP status and an OAuth error
+  // code, never an address or a secret), or a plain kind.
+  let tokenProblem: string | undefined;
   if (options.token) {
     const tenantId = file.tenantId || options.conversationTenantId;
     if (tenantId) {
       try {
         // The token has its own time limit; one that fails or is late is no token.
         bearer = await untilAborted(options.token(`${start.origin}/.default`, tenantId), AbortSignal.timeout(options.tokenTimeoutMs ?? TEAMS_FILE_TOKEN_TIMEOUT_MS));
-      } catch {
+      } catch (error) {
         bearer = undefined;
+        const message = error instanceof Error ? error.message : "";
+        tokenProblem = /^Teams file token request failed: HTTP \d{3}( \([a-z_]{1,64}\))?$/.test(message)
+          ? message
+          : error instanceof Error && error.name === "TimeoutError" ? "the file token took too long" : "the file token request failed";
       }
     }
   }
   // Only a pre-authorized address works without a token: SharePoint would refuse any other, so it isn't sent.
-  if (!bearer && !preAuthorized(start)) return unavailable("no file token, and its address isn't pre-authorized");
+  if (!bearer && !preAuthorized(start)) return unavailable(tokenProblem ? `no file token (${tokenProblem}), and its address isn't pre-authorized` : "no file token, and its address isn't pre-authorized");
 
-  const read = await checkedDownload(start, {
-    ...(bearer ? { bearer } : {}),
+  const download = {
     maxBytes: TEAMS_FILE_MAX_BYTES,
     timeoutMs: options.timeoutMs ?? TEAMS_FILE_TIMEOUT_MS,
-    acceptsType: (responseType) => NEUTRAL_RESPONSE_TYPES.has(responseType) || responseTypes.includes(responseType),
+    acceptsType: (responseType: string) => NEUTRAL_RESPONSE_TYPES.has(responseType) || responseTypes.includes(responseType),
     typeProblem: "a response type that doesn't match its extension",
-  });
-  if (!read.ok) return { ...read, name };
+  };
+  let read = await checkedDownload(start, { ...(bearer ? { bearer } : {}), ...download });
+  // A pre-authorized address is read without a token until March 1, 2027: when the start host itself (the only one the
+  // token goes to) refuses it with 401 or 403, it is fetched once more without the token, as before #837.
+  let refused = false;
+  if (!read.ok && bearer && preAuthorized(start) && read.startHostRefused) {
+    refused = true;
+    read = await checkedDownload(start, download);
+  }
+  // What happened to the token, for the log line whichever way the file goes.
+  const tokenNote = tokenProblem ? `no file token (${tokenProblem})` : refused ? "the file token was refused" : undefined;
+  if (!read.ok) return { ok: false, reason: read.reason, name, why: tokenNote ? `${read.why}; ${tokenNote}` : read.why };
   const body = read.body;
   if (body.includes(0)) return unsupported("not text");
   let text: string;
@@ -178,10 +217,11 @@ export async function fetchTeamsAttachment(
   } catch {
     return unsupported("not UTF-8 text");
   }
-  return { ok: true, name, text };
+  return { ok: true, name, text, ...(tokenNote ? { note: tokenNote } : {}) };
 }
 
-type CheckedDownload = { ok: true; body: Buffer } | { ok: false; reason: "unsupported" | "unavailable"; why: string };
+// startHostRefused (#837): the start address's own host answered 401 or 403, the one answer a token can cause.
+type CheckedDownload = { ok: true; body: Buffer } | { ok: false; reason: "unsupported" | "unavailable"; why: string; startHostRefused?: boolean };
 
 /**
  * One download and its redirects, the one fetch path for a Teams file or image (#785): every hop https (a named stub
@@ -235,7 +275,8 @@ async function checkedDownload(
     }
     if (status < 200 || status >= 300) {
       response.destroy();
-      return unavailable(`the download answered HTTP ${status}`);
+      const why = `the download answered HTTP ${status}`;
+      return url.host === start.host && (status === 401 || status === 403) ? { ok: false, reason: "unavailable", why, startHostRefused: true } : unavailable(why);
     }
     const length = Number(response.headers["content-length"]);
     if (Number.isFinite(length) && length > options.maxBytes) {

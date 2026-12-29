@@ -13035,17 +13035,23 @@ async function readTeamsFiles(params: { connectorId: string; ctx: ConnectorConte
   if (files.length > TEAMS_FILE_MAX_COUNT) return refuse(TEAMS_FILE_UNSUPPORTED_TEXT, "teams_file_unsupported", undefined, `more than ${TEAMS_FILE_MAX_COUNT} files`);
   const tenant = message.metadata?.teamsTenantId;
   const read: Array<{ name: string; text: string }> = [];
+  const connector = files.length > 0 || images.length > 0 ? getConnector(connectorId as Parameters<typeof getConnector>[0]) : undefined;
+  // #837: a file token from the connector (Teams: from its certificate; a client-secret install has none). It goes only
+  // to the file's own host; without one, only a pre-authorized address is read.
+  const fileToken = connector?.inboundFileToken;
+  const tokenOption = fileToken ? { token: (scope: string, tenantId: string) => fileToken.call(connector, ctx, scope, tenantId) } : {};
   for (const file of files) {
-    const result = await fetchTeamsAttachment(file, { ...(typeof tenant === "string" ? { conversationTenantId: tenant } : {}) });
+    const result = await fetchTeamsAttachment(file, { ...tokenOption, ...(typeof tenant === "string" ? { conversationTenantId: tenant } : {}) });
     if (!result.ok) {
       return result.reason === "unsupported"
         ? refuse(TEAMS_FILE_UNSUPPORTED_TEXT, "teams_file_unsupported", result.name, result.why)
         : refuse(TEAMS_FILE_UNAVAILABLE_TEXT, "teams_file_unavailable", result.name, result.why);
     }
+    // #837: read without a file token (none to be had, or the host refused it): fine until March 1, 2027, so it is said.
+    if (result.note) process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a file was read without a file token (${result.note})\n`);
     read.push({ name: result.name, text: result.text });
   }
   const turnImages: TurnImage[] = [];
-  const connector = images.length > 0 ? getConnector(connectorId as Parameters<typeof getConnector>[0]) : undefined;
   const countNote: TurnImage = { ok: false, reason: `only the first ${MAX_TURN_IMAGES} images in a message are read` };
   for (const image of images) {
     const full = turnImages.filter((entry) => entry.ok).length >= MAX_TURN_IMAGES;
