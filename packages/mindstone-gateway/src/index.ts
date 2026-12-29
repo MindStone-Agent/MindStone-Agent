@@ -69,7 +69,7 @@ import { todoPromptFor, todoToolsForTurn } from "./todo-tool.js";
 import { skillDescribeForTurn, skillLoadToolsForTurn, skillsCatalogForTurn } from "./skill-tool.js";
 import { offToolsForOwner } from "./off-tools.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
-import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
+import { MAX_TURN_IMAGES, turnImagesFromContent, turnImagesMetadata, type TurnImage } from "./turn-images.js";
 import { compactionErrorText, PI_SESSION_MODEL_CALL_FAILED_PREFIX, PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
@@ -91,7 +91,7 @@ import { WEB_SEARCH_KEY_ADDRESS, assertSecretRecordsWritable, bindSecretAddress,
 import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_FIX, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
 import { AGENT_REMOVED_CODE, mayAddressAgent, removedAgentDelegateText, removedAgentNamed, removedAgentRefusal, type RemovedAgentEntry } from "@mindstone-agent/core";
 import { PROVIDER_QUOTA_CODE, PROVIDER_QUOTA_HEADERS, PROVIDER_QUOTA_STATUS, PROVIDER_QUOTA_USER_TEXT, providerQuotaKind, providerQuotaText, type ProviderQuotaKind, type ProviderQuotaRefusal } from "@mindstone-agent/core";
-import { AgentPathsError, DEFAULT_AGENT_ID, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
+import { AgentPathsError, DEFAULT_AGENT_ID, userAgentNameKey, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
 import {
   INSTALL_CALLER,
   NO_USER_AGENT_MODEL_TEXT,
@@ -111,7 +111,7 @@ import {
 } from "./user-agents.js";
 import { finishRemovalsAtStart, handleUserRequest, type UserApiDeps } from "./user-api.js";
 import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, storeLive, testTurnPause } from "./store-work.js";
-import { confirmTeamsLinkCode, discardTeamsLinkCodes, teamsLinkCodesWithin, listTeamsLinks, noteTeamsLinkConversation, removeTeamsLinksOfUser, resolveTeamsLink, teamsConversationPart, teamsDefaultAgentId, teamsLinkCodeIn, TeamsLinksError, type TeamsLink, type TeamsLinkRole } from "./teams-links.js";
+import { confirmTeamsLinkCode, discardTeamsLinkCodes, teamsAgentCommandIn, teamsLinkCodesWithin, setTeamsLinkAgent, refreshTeamsLinkRole, listTeamsLinks, noteTeamsLinkConversation, removeTeamsLinksOfUser, resolveTeamsLink, teamsConversationPart, teamsDefaultAgentId, teamsLinkCodeIn, TeamsLinksError, type TeamsLink, type TeamsLinkRole } from "./teams-links.js";
 import { conversationIdOf, conversationTurnKey, learnedListAnswer, learnedUndoAnswer, memorySettingsAnswer, memoryWeightsAnswer, planAnswer, workingNoteAnswer, type AgentDataStore, type LoadedConfig, type WorkingNoteSettings } from "./agent-data-routes.js";
 import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
 import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
@@ -282,7 +282,11 @@ export {
   verifyBotFrameworkJwt,
   type TeamsActivity,
 } from "./connectors/teams.js";
-import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, TEAMS_FIELD_GROUPS, teamsChannelConfigProblems, teamsHostOnlyChanges, teamsSectionOn, teamsTokenHost } from "./connectors/teams.js";
+import { fetchTeamsAttachment, fetchTeamsImage, TEAMS_FILE_MAX_COUNT, teamsAttachedDocumentsBlock, teamsQuotedFileName } from "./connectors/teams-files.js";
+import { connectorDataDir, type ConnectorCardAction, type ConnectorCardAnswer, type ConnectorOutboundCard } from "@mindstone-agent/core";
+import { createTeamsCard, markTeamsCardUsed, readTeamsCard, teamsCardTtlMs } from "./connectors/teams-cards.js";
+import { acceptTeamsAdminList, TEAMS_ADMIN_LIST_SENDER, TeamsAdminListError, teamsAdminListSays } from "@mindstone-agent/core";
+import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, TEAMS_FIELD_GROUPS, teamsChannelConfigProblems, teamsHostOnlyChanges, teamsSectionOn, teamsStillWorkingAfterMs, teamsTokenHost, TEAMS_DATA_IMAGE } from "./connectors/teams.js";
 import "./connectors/loopback.js";
 import "./connectors/telegram.js";
 import "./connectors/slack.js";
@@ -4906,6 +4910,8 @@ async function runConfiguredRouteUncounted(input: {
         // How many proposal blocks the reply carried: a connector tells a
         // proposal-only reply (deliberately silent) from no answer.
         ...(proposalDiscipline.proposals.length ? { proposals: proposalDiscipline.proposals.length } : {}),
+        // Which they were (#786): a Teams owner turn's reply carries a card for one. Ids and kinds only.
+        ...(proposalDiscipline.proposals.length ? { proposalIds: proposalDiscipline.proposals.map((proposal) => ({ id: proposal.id, kind: proposal.kind })) } : {}),
         provider: provider.id,
         model: model.id,
         usage: route.result.usage,
@@ -5715,9 +5721,10 @@ export async function projectFolderView(): Promise<{ folder: string | null; moun
  * (project: the approved project folder, #613, read-only).
  * PUT /admin/tools/shell `{ mode: "off" | "sandbox" | "server" }` writes sandbox.enabled and
  * routing.pi.gatewayBuiltinTools together (core applyShellToolsMode). Every change needs the
- * advanced-settings permission (so does each of those settings through PATCH /admin/config), and is
- * audited as `shell_tools_changed` with the mode before and after. "sandbox" is refused (409) when this
- * gateway has no usable sandbox. Gateway turns read the config each turn, so no restart is needed.
+ * advanced-settings permission (so does each of those settings through PATCH /admin/config) and, under
+ * the admin API's write rule, names the deciding user (x-mindstone-user-id; 400 with its body otherwise, #588).
+ * It is audited as `shell_tools_changed` with the user and the mode before and after. "sandbox" is refused
+ * (409) when this gateway has no usable sandbox. Gateway turns read the config each turn, so no restart is needed.
  */
 async function handleShellToolsRequest(
   req: IncomingMessage,
@@ -5742,6 +5749,12 @@ async function handleShellToolsRequest(
     appendAdminAudit(where.dataDir, { userId: where.userId ?? null, action: "refused", status, target: "shell_tools", ...audit });
     sendJson(res, status, { ok: false, ...body });
   };
+  // Every write names the deciding user, for the audit: this route is dispatched before the admin API's write rule.
+  if (!where.userId) {
+    refuse(400, { error: ADMIN_WRITE_NEEDS_USER }, { reason: "no_user" });
+    return;
+  }
+  const userId = where.userId;
   const body = await readAdminBody(req, res);
   if (!body) return;
   const keys = Object.keys(body);
@@ -5783,7 +5796,7 @@ async function handleShellToolsRequest(
     const nextText = `${JSON.stringify(next, null, 2)}\n`;
     const configTarget = realConfigPath(where.configPath);
     writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
-    appendAdminAudit(where.dataDir, { userId: where.userId ?? null, action: "shell_tools_changed", from: before, to: mode });
+    appendAdminAudit(where.dataDir, { userId, action: "shell_tools_changed", from: before, to: mode });
     sendJson(res, 200, view(next));
   });
 }
@@ -6031,6 +6044,36 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   }
   if (req.method === "GET" && url.pathname === "/admin/permissions") {
     sendJson(res, 200, { ok: true, permissions: readAdminPermissions(paths.dataDir) });
+    return;
+  }
+  if (req.method === "POST" && url.pathname === "/admin/teams/admins") {
+    // The Console's signed list of current Admins (#786 S1), which Teams approval cards require. Only the Console's own
+    // identity, with a request-scope signature (the method, this target, the body's hash and a nonce are signed).
+    const identity = forwardedIdentityOf(req);
+    const listRefused = (status: number, code: string, extra: Record<string, unknown> = {}) => {
+      appendAdminAudit(paths.dataDir, { action: "refused", target: "teams_admin_list", reason: code, ...extra });
+      sendJson(res, status, { ok: false, code, ...extra });
+    };
+    if (identity.state !== "signed" || identity.scope !== "request" || identity.headers["x-mindstone-user-id"] !== TEAMS_ADMIN_LIST_SENDER) {
+      listRefused(403, "not_the_console");
+      return;
+    }
+    const body = await readAdminBody(req, res);
+    if (!body) return;
+    let accepted: ReturnType<typeof acceptTeamsAdminList>;
+    try {
+      accepted = acceptTeamsAdminList(paths.dataDir, body);
+    } catch (error) {
+      if (!(error instanceof TeamsAdminListError)) throw error;
+      listRefused(503, "admin_list_unavailable");
+      return;
+    }
+    if (!accepted.ok) {
+      if (accepted.reason === "behind") listRefused(409, "behind", { held: accepted.held, sent: accepted.sent });
+      else listRefused(400, accepted.reason);
+      return;
+    }
+    sendJson(res, 200, { ok: true, sequence: accepted.sequence });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/teams/links") {
@@ -6553,7 +6596,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   }
   // Every write names the deciding user, for the audit.
   if (!userId) {
-    sendJson(res, 400, { ok: false, error: "admin writes need x-mindstone-user-id" });
+    sendJson(res, 400, { ok: false, error: ADMIN_WRITE_NEEDS_USER });
     return;
   }
   const refuse = (status: number, body: Record<string, unknown>, audit: Record<string, unknown>) => {
@@ -7432,84 +7475,51 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sendJson(res, 400, { ok: false, error: "note must be a string of at most 2000 characters" });
       return;
     }
-    const store = new ApprovalStore();
-    const onDecision = (action: ProposedAction, decided: "approved" | "rejected", detail: string) => {
-      appendTranscriptEntry({
-        sessionKey: action.sessionKey ?? resolveDefaultSessionKey(gateConfig.config, action.agentId ?? "default"),
-        agentId: action.agentId ?? "default",
-        role: "event",
-        text: `approval ${decided}: ${action.kind} ${action.id} — ${detail} (from the Console)`,
-        metadata: { event: "approval_decided", approvalId: action.id, kind: action.kind, decision: decided, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}) },
-        // Approvals are the Admin's (#391): the note goes to the default store until a User agent's proposals have one (#531).
-      }, { paths: defaultAgentPaths(paths) });
-      // A name change (#543) is audited by ids only, never a name: the agent, and on approve the agent's own update line.
-      const renamed = action.kind === "agent_rename" && action.rename ? action.rename.agentId : undefined;
-      appendAdminAudit(paths.dataDir, { userId, action: `approval_${decided}`, approvalId: action.id, kind: action.kind, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}), ...(renamed ? { agentId: renamed } : {}) });
-      if (renamed && decided === "approved") appendAdminAudit(paths.dataDir, { userId, target: "agents", action: "agent_updated", agentId: renamed, fields: ["name"], approvalId: action.id });
-    };
-    // Installing a skill changes what the agent is told on every turn, so it
-    // needs the advanced-settings permission, as installing from the Skills page does (#104).
-    if (decision === "approve" && store.get(approvalMatch[1]!, (entry) => approvalVisibleTo(entry, undefined))?.kind === "skill_install" && !readAdminPermissions(paths.dataDir).advancedSettings) {
-      refuse(403, { error: "installing a skill needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", approvalId: approvalMatch[1], decision });
-      return;
-    }
-    // Letting the sandbox reach a domain opens it to the internet there, so it needs the
-    // advanced-settings permission too, as editing sandbox.egress.allow in the config does (#220).
-    if (decision === "approve" && store.get(approvalMatch[1]!, (entry) => approvalVisibleTo(entry, undefined))?.kind === "sandbox_egress" && !readAdminPermissions(paths.dataDir).advancedSettings) {
-      refuse(403, { error: "letting the sandbox reach a domain needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", approvalId: approvalMatch[1], decision });
-      return;
-    }
-    try {
-      if (decision === "approve") {
-        const approved = await approveAdminCard({ store, id: approvalMatch[1]!, decidedBy: `console:${userId}`, force: body.force === true, onDecision, configPath, paths });
-        const { result } = approved;
-        // An approved memory file is searchable now, not at the next turn (#317).
-        if (result.kind === "memory_write" && result.outcome === "approved") indexMemoryNow(approved.config, defaultAgentPaths());
-        // An approved domain reaches the egress proxy now, not at the sync's next tick (#220).
-        if (result.kind === "sandbox_egress" && result.outcome === "approved") {
-          try {
-            activeEgressSync?.syncNow();
-          } catch (error) {
-            console.warn(`[mindstone] the sandbox egress allow-list could not be written: ${error instanceof Error ? error.message : String(error)}`);
-          }
-        }
-        if (result.kind === "persona_kb_create" && result.outcome === "approved") {
-          // Approving a proposed private KB writes and ingests it (#125). Text
-          // sources only, so nothing is fetched. A failed ingest leaves the KB
-          // written, and says so, even when the ingest throws (#125 review):
-          // the approval has happened by then.
-          const ingested = !approved.ingestKey
-            ? { ok: false as const, error: "other ingests are running; ingest it from the persona editor when they finish" }
-            : await (async () => {
-                try {
-                  return await ingestApprovedPrivateKnowledgebase(result.kbRoot, result.kbId, {
-                    now: new Date().toISOString(),
-                    embedder: createMemoryEmbeddingProvider(approved.config, process.env, { timeoutMs: KB_EMBED_LIMITS.requestTimeoutMs }),
-                  });
-                } catch (error) {
-                  return { ok: false as const, error: error instanceof Error ? error.message : String(error) };
-                } finally {
-                  PRIVATE_KB_INGESTS.delete(approved.ingestKey!);
-                }
-              })();
-          const { kbRoot: _root, ...shown } = result;
-          sendJson(res, 200, { ok: true, result: { ...shown, ingested: ingested.ok
-            ? { entryCount: ingested.entryCount, vectors: ingested.vectors.state === "ready" ? { state: "ready" } : { state: ingested.vectors.state, reason: ingested.vectors.reason } }
-            : { error: publicKbText(ingested.error, result.kbRoot) } } });
-        } else {
-          sendJson(res, 200, { ok: true, result: result.kind === "memory_write" ? { outcome: result.outcome, kind: result.kind } : result });
-        }
+    // The decision is decideAdminApproval's, the one Teams' approval cards also call (#786): the same checks, the same
+    // apply and the same audit.
+    const outcome = await decideAdminApproval({
+      id: approvalMatch[1]!,
+      decision,
+      userId,
+      force: body.force === true,
+      note: typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined,
+      configPath,
+      paths,
+      config: gateConfig.config,
+    });
+    if (!outcome.ok) {
+      refuse(outcome.status, { error: outcome.error, code: outcome.code }, { reason: outcome.reason, approvalId: approvalMatch[1], decision });
+    } else if (outcome.decision === "approve") {
+      const { approved } = outcome;
+      const { result } = approved;
+      if (result.kind === "persona_kb_create" && result.outcome === "approved") {
+        // Approving a proposed private KB writes and ingests it (#125). Text
+        // sources only, so nothing is fetched. A failed ingest leaves the KB
+        // written, and says so, even when the ingest throws (#125 review):
+        // the approval has happened by then.
+        const ingested = !approved.ingestKey
+          ? { ok: false as const, error: "other ingests are running; ingest it from the persona editor when they finish" }
+          : await (async () => {
+              try {
+                return await ingestApprovedPrivateKnowledgebase(result.kbRoot, result.kbId, {
+                  now: new Date().toISOString(),
+                  embedder: createMemoryEmbeddingProvider(approved.config, process.env, { timeoutMs: KB_EMBED_LIMITS.requestTimeoutMs }),
+                });
+              } catch (error) {
+                return { ok: false as const, error: error instanceof Error ? error.message : String(error) };
+              } finally {
+                PRIVATE_KB_INGESTS.delete(approved.ingestKey!);
+              }
+            })();
+        const { kbRoot: _root, ...shown } = result;
+        sendJson(res, 200, { ok: true, result: { ...shown, ingested: ingested.ok
+          ? { entryCount: ingested.entryCount, vectors: ingested.vectors.state === "ready" ? { state: "ready" } : { state: ingested.vectors.state, reason: ingested.vectors.reason } }
+          : { error: publicKbText(ingested.error, result.kbRoot) } } });
       } else {
-        const rejected = rejectProposedAction(store, approvalMatch[1]!, {
-          decidedBy: `console:${userId}`,
-          note: typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined,
-          onDecision,
-        });
-        sendJson(res, 200, { ok: true, action: approvalSummary(rejected) });
+        sendJson(res, 200, { ok: true, result: result.kind === "memory_write" ? { outcome: result.outcome, kind: result.kind } : result });
       }
-    } catch (error) {
-      if (!(error instanceof ApprovalActionError)) throw error;
-      refuse(error.status, { error: error.publicMessage, code: error.code }, { reason: error.code, approvalId: approvalMatch[1], decision });
+    } else {
+      sendJson(res, 200, { ok: true, action: approvalSummary(outcome.rejected) });
     }
     return;
   }
@@ -9105,6 +9115,8 @@ function normalizeConfirmation(value: unknown): string | undefined {
   return typeof value === "string" ? value.trim().replace(/\s+/g, " ").toLowerCase() : undefined;
 }
 const CONFIG_UNREADABLE = "the config file doesn't load; run mindstone doctor on the gateway host";
+/** The admin API's write rule (every write names the deciding user, for the audit): one body for every route that applies it. */
+const ADMIN_WRITE_NEEDS_USER = "admin writes need x-mindstone-user-id";
 
 /** The config read again under the write lock, for the memory write bodies (agent-data-routes.ts): 503 when it doesn't load. */
 function adminConfigUnderLock(configPath: string): LoadedConfig {
@@ -9214,6 +9226,114 @@ function agentPersonaProblem(config: MindStoneConfig | undefined): (personaId: s
   };
 }
 
+/** #786: the caller's own check, made again just before the decision is applied (under the admin write lock), failed. */
+class ApprovalCallerRefused extends Error {
+  constructor(readonly code: "not_allowed" | "paused" | "unavailable") {
+    super(code === "paused" ? "deciding approvals here is paused" : code === "unavailable" ? "the caller's link couldn't be read" : "the caller may no longer decide approvals");
+    this.name = "ApprovalCallerRefused";
+  }
+}
+
+/** #786: the caller's check again, true or why not. */
+type ApprovalCallerCheck = () => true | "not_allowed" | "paused" | "unavailable";
+
+/** Throws ApprovalCallerRefused unless the check (when there is one) says true. */
+function checkApprovalCaller(check: ApprovalCallerCheck | undefined): void {
+  if (!check) return;
+  const verdict = check();
+  if (verdict !== true) throw new ApprovalCallerRefused(verdict === "paused" || verdict === "unavailable" ? verdict : "not_allowed");
+}
+
+/** One decision on an install approval: what the Console's route and a Teams approval card both run (#786). */
+export type AdminApprovalDecision =
+  | { ok: true; decision: "approve"; approved: Awaited<ReturnType<typeof approveAdminCard>> }
+  | { ok: true; decision: "reject"; rejected: ProposedAction }
+  | { ok: false; status: number; error: string; code: string; reason: string };
+
+/**
+ * Approve or reject one install approval (#84), the one code path for the Console's route
+ * (`POST /admin/approvals/<id>/approve|reject`) and a Teams approval card (#786), so both make the same checks, apply
+ * the same way and write the same audit: the advanced-settings permission for a skill or a sandbox domain, the decision
+ * under the admin write lock (approveAdminCard), then the transcript event and the `approval_<decided>` audit line,
+ * with `via: "teams"` and the conversation added for a card. A refusal says why, for the caller to answer and audit.
+ */
+export async function decideAdminApproval(input: {
+  id: string;
+  decision: "approve" | "reject";
+  userId: string;
+  via?: "teams";
+  /** The Teams conversation a card was used in (#786): audited with `via`. */
+  conversation?: string;
+  force?: boolean;
+  note?: string;
+  /**
+   * #786: whether the caller may still decide, checked again right before the decision is applied: under the admin
+   * write lock for an approve (which can wait for it), just before a reject. Anything but true refuses, with its code.
+   */
+  stillAllowed?: ApprovalCallerCheck;
+  configPath: string;
+  paths: MindStoneRuntimePaths;
+  config: MindStoneConfig | undefined;
+}): Promise<AdminApprovalDecision> {
+  const { id, decision, userId, via, configPath, paths } = input;
+  const store = new ApprovalStore();
+  const viaAudit = via ? { via, ...(input.conversation ? { conversation: input.conversation } : {}) } : {};
+  const onDecision = (action: ProposedAction, decided: "approved" | "rejected", detail: string) => {
+    appendTranscriptEntry({
+      sessionKey: action.sessionKey ?? resolveDefaultSessionKey(input.config, action.agentId ?? "default"),
+      agentId: action.agentId ?? "default",
+      role: "event",
+      text: `approval ${decided}: ${action.kind} ${action.id} \u2014 ${detail} (from ${via === "teams" ? "Teams" : "the Console"})`,
+      metadata: { event: "approval_decided", approvalId: action.id, kind: action.kind, decision: decided, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}) },
+      // Approvals are the Admin's (#391): the note goes to the default store until a User agent's proposals have one (#531).
+    }, { paths: defaultAgentPaths(paths) });
+    // A name change (#543) is audited by ids only, never a name: the agent, and on approve the agent's own update line.
+    const renamed = action.kind === "agent_rename" && action.rename ? action.rename.agentId : undefined;
+    appendAdminAudit(paths.dataDir, { userId, action: `approval_${decided}`, approvalId: action.id, kind: action.kind, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}), ...(renamed ? { agentId: renamed } : {}), ...viaAudit });
+    if (renamed && decided === "approved") appendAdminAudit(paths.dataDir, { userId, target: "agents", action: "agent_updated", agentId: renamed, fields: ["name"], approvalId: action.id, ...viaAudit });
+  };
+  const kind = store.get(id, (entry) => approvalVisibleTo(entry, undefined))?.kind;
+  // Installing a skill changes what the agent is told on every turn, so it
+  // needs the advanced-settings permission, as installing from the Skills page does (#104).
+  if (decision === "approve" && kind === "skill_install" && !readAdminPermissions(paths.dataDir).advancedSettings) {
+    return { ok: false, status: 403, error: "installing a skill needs the advanced-settings permission", code: "advanced", reason: "advanced" };
+  }
+  // Letting the sandbox reach a domain opens it to the internet there, so it needs the
+  // advanced-settings permission too, as editing sandbox.egress.allow in the config does (#220).
+  if (decision === "approve" && kind === "sandbox_egress" && !readAdminPermissions(paths.dataDir).advancedSettings) {
+    return { ok: false, status: 403, error: "letting the sandbox reach a domain needs the advanced-settings permission", code: "advanced", reason: "advanced" };
+  }
+  try {
+    if (decision === "approve") {
+      const approved = await approveAdminCard({ store, id, decidedBy: `console:${userId}`, ...(via ? { decidedVia: via } : {}), ...(input.stillAllowed ? { stillAllowed: input.stillAllowed } : {}), force: input.force === true, onDecision, configPath, paths });
+      const { result } = approved;
+      // An approved memory file is searchable now, not at the next turn (#317).
+      if (result.kind === "memory_write" && result.outcome === "approved") indexMemoryNow(approved.config, defaultAgentPaths());
+      // An approved domain reaches the egress proxy now, not at the sync's next tick (#220).
+      if (result.kind === "sandbox_egress" && result.outcome === "approved") {
+        try {
+          activeEgressSync?.syncNow();
+        } catch (error) {
+          console.warn(`[mindstone] the sandbox egress allow-list could not be written: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      return { ok: true, decision, approved };
+    }
+    checkApprovalCaller(input.stillAllowed);
+    const rejected = rejectProposedAction(store, id, {
+      decidedBy: `console:${userId}`,
+      ...(via ? { decidedVia: via } : {}),
+      note: input.note,
+      onDecision,
+    });
+    return { ok: true, decision, rejected };
+  } catch (error) {
+    if (error instanceof ApprovalCallerRefused) return { ok: false, status: 403, error: error.message, code: error.code, reason: error.code };
+    if (!(error instanceof ApprovalActionError)) throw error;
+    return { ok: false, status: error.status, error: error.publicMessage, code: error.code, reason: error.code };
+  }
+}
+
 /**
  * Approve one card for the Console (`POST /admin/approvals/<id>/approve`, #84), under the admin write lock, like every
  * config-adjacent write. The Agents page's writes take the same lock, so an approved name change (#543) and a rename on
@@ -9226,6 +9346,10 @@ export async function approveAdminCard(input: {
   store: ApprovalStore;
   id: string;
   decidedBy: string;
+  /** #786: recorded on the action when the decision was made in Teams. */
+  decidedVia?: "teams";
+  /** #786: checked first under the lock; anything but true throws ApprovalCallerRefused and nothing is decided. */
+  stillAllowed?: ApprovalCallerCheck;
   force: boolean;
   onDecision: (action: ProposedAction, decided: "approved" | "rejected", detail: string) => void;
   configPath: string;
@@ -9233,9 +9357,11 @@ export async function approveAdminCard(input: {
 }): Promise<{ result: ReturnType<typeof approveProposedAction>; ingestKey: string | undefined; config: MindStoneConfig | undefined; busy?: boolean }> {
   const { store, configPath, paths } = input;
   return withAdminWriteLock(async () => {
+    checkApprovalCaller(input.stillAllowed);
     const current = readGatewayConfigFile(configPath).config;
     const result = approveProposedAction(store, checkApprovable(store, input.id), {
       decidedBy: input.decidedBy,
+      ...(input.decidedVia ? { decidedVia: input.decidedVia } : {}),
       memoryDir: paths.memoryDir,
       skillsDir: skillsDirFromConfig(current, paths),
       force: input.force,
@@ -10105,6 +10231,8 @@ function approvalSummary(action: ProposedAction) {
     decidedBy: action.decidedBy,
     decisionNote: action.decisionNote,
     queueState: action.queueState,
+    // Where it was decided, when not the Console or the CLI (#786: "teams").
+    ...(action.decidedVia ? { decidedVia: action.decidedVia } : {}),
     // A component card's persona card (#125), so the list can group them.
     ...(action.parentApprovalId ? { parentApprovalId: action.parentApprovalId } : {}),
   };
@@ -11165,6 +11293,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   // Who this request's model calls count against: the verified user and conversation (#323). Set here, after the
   // check, never from the raw headers.
   updateUsageAttribution(usageAttributionOf(req));
+  // #786: a Teams link's role is the one the Console signs now, on every signed request (request scope: never a chat
+  // signature, which can be replayed in its window), not only on the link's own routes. Approval cards also need the
+  // Console's signed Admin list; this keeps the link's copy from lagging. The Console's own identity is no person.
+  refreshTeamsLinkRoleFromRequest(req);
 
   if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
     try {
@@ -12569,6 +12701,20 @@ export function connectorHttpRouteOwner(path: string): string | undefined {
   return connectorHttpRoutes.get(path)?.connectorId;
 }
 
+/** #786: the signed caller's Teams link role, refreshed from this request (see the call site). Never fails the request. */
+function refreshTeamsLinkRoleFromRequest(req: IncomingMessage): void {
+  const identity = forwardedIdentityOf(req);
+  if (identity.state !== "signed" || identity.scope !== "request") return;
+  const userId = identity.headers["x-mindstone-user-id"];
+  const role = identity.headers["x-mindstone-user-role"];
+  if (!userId || !role || userId === TEAMS_ADMIN_LIST_SENDER) return;
+  try {
+    refreshTeamsLinkRole(runtimePathsFromEnv().dataDir, userId, role.toLowerCase() === "admin" ? "admin" : "user", identity.ts);
+  } catch {
+    // a links file that can't be read: the link routes say so; approval cards refuse on it
+  }
+}
+
 /** Serve a connector's route, if one owns this path. True when the request was handled. */
 async function handleConnectorHttpRoute(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
   const owned = connectorHttpRoutes.get(url.pathname);
@@ -12804,6 +12950,41 @@ type TeamsUserTurn =
 
 export const TEAMS_LINKED_TEXT =
   "Done: this Teams account is linked to your MindStone account. What you send me in this 1:1 chat now goes to the agent you choose for Teams in MindStone Console (Settings, Account, Microsoft Teams). Group chats and channels are unchanged.";
+/** #784: the one line a Teams turn still running past its threshold posts. Says nothing about when, or who replies. */
+export const TEAMS_STILL_WORKING_TEXT = "Still working on your message.";
+/**
+ * #785: a file or image sent with a Teams message that can't be read for what it is (its type, its size, too many
+ * files): change it. Each limit is its type's own: a message's fifth image and on isn't refused, it is noted as a
+ * Console turn's is (turn-images.ts).
+ */
+export const TEAMS_FILE_UNSUPPORTED_TEXT =
+  "I can't read that file, so I didn't send your message to the agent. I can read text files (.txt, .md, .csv, .json) up to 1 MB each, at most 5 per message, and images (PNG, JPEG, GIF, WebP) up to 5 MB each.";
+/**
+ * #785: the turn's text when a Teams message has files but no text the model can see (only empty files, no message):
+ * the Console's stand-in for an attachment-only turn (packages/api/src/files/context.ts ATTACHMENT_ONLY_TEXT, set by
+ * applyAttachmentOnlyText), so the message is answered as the Console answers it.
+ */
+export const TEAMS_ATTACHMENT_ONLY_TEXT = "Please refer to the attached file(s).";
+/** #785: a file sent with a Teams message that couldn't be downloaded: try again. */
+export const TEAMS_FILE_UNAVAILABLE_TEXT = "I couldn't download that file, so I didn't send your message to the agent. Try sending it again.";
+/** #784: a running Teams turn's typing indicator: the first after this long (a reply that fast needs none), then again. */
+const TEAMS_TYPING_FIRST_MS = 1_000;
+/** Teams drops a typing indicator after a few seconds, so it is sent again this often while the turn runs. */
+const TEAMS_TYPING_EVERY_MS = 4_000;
+/**
+ * The longest the end of a turn waits for progress sends still on their way (typing, the line), so none lands after
+ * the reply: a reply send's own timeout. A send slower than that is given up on, and the reply goes.
+ */
+const TEAMS_PROGRESS_SETTLE_MS = 30_000;
+/** #772: a person's own `/agent` command in a Teams 1:1 chat, answered here, never by a model and never stored. */
+export const TEAMS_AGENT_REVIEWED_TEXT =
+  "While your Admin reviews Teams replies, /agent can't switch agents. Your Teams messages go to the shared agent until that policy is off.";
+export const TEAMS_AGENT_ONLY_DIRECT_TEXT = "Use /agent in a 1:1 chat with me: it can't switch agents in a group chat or a channel.";
+export const TEAMS_AGENT_LINK_FIRST_TEXT =
+  "Link your Teams account first (MindStone Console, Settings, Account, Microsoft Teams). Then /agent lists your agents.";
+export const TEAMS_AGENT_NONE_TEXT = "None of your agents goes by that name. Send /agent to see them.";
+/** What an Admin types to choose the install's agent (it is also listed first). */
+export const TEAMS_AGENT_SHARED_NAME = "shared";
 /** The confirmation while Teams replies wait for the Admin's approval: linked people are answered by the shared agent. */
 export const TEAMS_LINKED_REVIEWED_TEXT =
   "Done: this Teams account is linked to your MindStone account. Your Admin reviews Teams replies before they're sent, so your Teams messages go to the shared agent, not your own.";
@@ -12820,17 +13001,107 @@ export const TEAMS_AGENT_UNAVAILABLE_TEXT =
 /**
  * The only lines sent without review while a connector's replies wait for approval (#491): the gateway's own fixed
  * constants, by id. Never a model's words, never user data, nothing put into them. Each send is audited by id and
- * conversation, never by text. Today there is one: the link confirmation that tells a person their Teams messages
- * go to the shared agent while replies are reviewed.
+ * conversation, never by text. Today there are six: the link confirmation that tells a person their Teams messages
+ * go to the shared agent while replies are reviewed, #772's two fixed /agent lines, #784's "still working" line, and #785's two file refusals.
  */
 const UNREVIEWED_NOTICES: Readonly<Record<string, string>> = Object.freeze({
   teams_linked_reviewed: TEAMS_LINKED_REVIEWED_TEXT,
+  // #772: what /agent answers while replies are reviewed, and in a group chat or a channel. No names, no list.
+  teams_agent_reviewed: TEAMS_AGENT_REVIEWED_TEXT,
+  teams_agent_only_direct: TEAMS_AGENT_ONLY_DIRECT_TEXT,
+  // #784: a turn that runs long says so once. No names, nothing from the turn.
+  teams_still_working: TEAMS_STILL_WORKING_TEXT,
+  // #785: a file that can't be read refuses the turn. The constant alone here: the file's name is added only when
+  // replies aren't reviewed.
+  teams_file_unsupported: TEAMS_FILE_UNSUPPORTED_TEXT,
+  teams_file_unavailable: TEAMS_FILE_UNAVAILABLE_TEXT,
 });
-export type UnreviewedNoticeId = "teams_linked_reviewed";
+export type UnreviewedNoticeId = "teams_linked_reviewed" | "teams_agent_reviewed" | "teams_agent_only_direct" | "teams_still_working" | "teams_file_unsupported" | "teams_file_unavailable";
 
 /** Whether a line may go out without review: it is exactly the allowlisted constant with that id. */
 export function unreviewedNoticeAllowed(id: string | undefined, text: string): boolean {
   return typeof id === "string" && Object.hasOwn(UNREVIEWED_NOTICES, id) && UNREVIEWED_NOTICES[id] === text;
+}
+
+/**
+ * The files of a Teams 1:1 message and the images of a Teams message in any chat, read for the turn (#785), in the
+ * Console's shape: the files' text as the attached-documents block, the images as a Console turn's images. One file or
+ * downloaded image that can't be downloaded or read refuses the turn: the sender gets the matching fixed line (naming a
+ * file, unless replies wait for approval, when only the exact constant may go out; an image has no name) and nothing is
+ * stored or sent to a model. Where the Console has its own answer, it is followed instead: an image past the first
+ * MAX_TURN_IMAGES isn't fetched and gets the Console's note, and an image sent in the message (a data: address) that
+ * the reader can't use gets the reader's note and the turn still runs. A log line says what kind of failure it was,
+ * never a name or an address.
+ */
+async function readTeamsFiles(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined }): Promise<{ ok: true; block?: string; images: TurnImage[] } | { ok: false }> {
+  const { connectorId, ctx, message, channelConfig } = params;
+  const files = message.files ?? [];
+  const images = message.images ?? [];
+  const refuse = async (constant: string, id: UnreviewedNoticeId, name: string | undefined, why: string): Promise<{ ok: false }> => {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a file sent with a message wasn't read (${why}), so the message wasn't sent to the agent\n`);
+    const reviewed = connectorSendPolicy(connectorId, channelConfig) === "approval_required";
+    const replyText = reviewed || name === undefined ? constant : `${constant} ("${teamsQuotedFileName(name)}")`;
+    await sendConnectorNotice({ ...params, replyText, unreviewed: id });
+    return { ok: false };
+  };
+  if (files.length > TEAMS_FILE_MAX_COUNT) return refuse(TEAMS_FILE_UNSUPPORTED_TEXT, "teams_file_unsupported", undefined, `more than ${TEAMS_FILE_MAX_COUNT} files`);
+  const tenant = message.metadata?.teamsTenantId;
+  const read: Array<{ name: string; text: string }> = [];
+  for (const file of files) {
+    const result = await fetchTeamsAttachment(file, { ...(typeof tenant === "string" ? { conversationTenantId: tenant } : {}) });
+    if (!result.ok) {
+      return result.reason === "unsupported"
+        ? refuse(TEAMS_FILE_UNSUPPORTED_TEXT, "teams_file_unsupported", result.name, result.why)
+        : refuse(TEAMS_FILE_UNAVAILABLE_TEXT, "teams_file_unavailable", result.name, result.why);
+    }
+    read.push({ name: result.name, text: result.text });
+  }
+  const turnImages: TurnImage[] = [];
+  const connector = images.length > 0 ? getConnector(connectorId as Parameters<typeof getConnector>[0]) : undefined;
+  const countNote: TurnImage = { ok: false, reason: `only the first ${MAX_TURN_IMAGES} images in a message are read` };
+  for (const image of images) {
+    const full = turnImages.filter((entry) => entry.ok).length >= MAX_TURN_IMAGES;
+    // An image sent in the message itself (a data: address): read exactly as a Console turn's image part is
+    // (turn-images.ts readImagePart: PNG, JPEG, GIF or WebP by its stated type, base64; any other form gets that
+    // reader's note and the turn still runs), with no fetch and no token. It counts toward the same MAX_TURN_IMAGES
+    // and, as in turnImagesFromContent, only one the reader could use gets the count note past it.
+    if (TEAMS_DATA_IMAGE.test(image.contentUrl)) {
+      const [read] = turnImagesFromContent([{ type: "image_url", image_url: { url: image.contentUrl } }]);
+      turnImages.push(read && read.ok && full ? countNote : read ?? countNote);
+      continue;
+    }
+    // A hosted image past the first MAX_TURN_IMAGES is noted, as a Console turn's, and never fetched.
+    if (full) {
+      turnImages.push(countNote);
+      continue;
+    }
+    const imageToken = connector?.inboundImageToken;
+    if (!imageToken) return refuse(TEAMS_FILE_UNAVAILABLE_TEXT, "teams_file_unavailable", undefined, "an image, with no token to read it");
+    const result = await fetchTeamsImage(image, { token: () => imageToken.call(connector, ctx) });
+    if (!result.ok) {
+      return result.reason === "unsupported"
+        ? refuse(TEAMS_FILE_UNSUPPORTED_TEXT, "teams_file_unsupported", undefined, `an image: ${result.why}`)
+        : refuse(TEAMS_FILE_UNAVAILABLE_TEXT, "teams_file_unavailable", undefined, `an image: ${result.why}`);
+    }
+    turnImages.push({ ok: true, mimeType: result.mimeType, data: result.data });
+  }
+  // Files with no text give no block (the Console leaves them out).
+  const block = teamsAttachedDocumentsBlock(read);
+  return block === undefined ? { ok: true, images: turnImages } : { ok: true, block, images: turnImages };
+}
+
+/**
+ * The audit line for a line sent without review while replies wait for approval (#491, #784): written before the
+ * send; false, and nothing may be sent, when it can't be. Ids and the conversation only, never the text.
+ */
+function auditUnreviewedNotice(connectorId: string, id: string | undefined, chatId: string | null | undefined): boolean {
+  try {
+    appendAdminAudit(runtimePathsFromEnv().dataDir, { action: "connector_notice_unreviewed", connector: connectorId, notice: id, conversation: chatId ?? null });
+    return true;
+  } catch (error) {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an unreviewed notice was not sent: its audit line couldn't be written (${error instanceof Error ? error.message : String(error)})\n`);
+    return false;
+  }
 }
 
 /**
@@ -12845,13 +13116,8 @@ async function sendConnectorNotice(params: { connectorId: string; ctx: Connector
       process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a notice was not sent: replies wait for approval\n`);
       return;
     }
-    try {
-      appendAdminAudit(runtimePathsFromEnv().dataDir, { action: "connector_notice_unreviewed", connector: connectorId, notice: params.unreviewed, conversation: message.chatId ?? null });
-    } catch (error) {
-      // No audit line, no unreviewed send.
-      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an unreviewed notice was not sent: its audit line couldn't be written (${error instanceof Error ? error.message : String(error)})\n`);
-      return;
-    }
+    // No audit line, no unreviewed send.
+    if (!auditUnreviewedNotice(connectorId, params.unreviewed, message.chatId)) return;
   }
   const connector = getConnector(connectorId);
   const outbound = {
@@ -12871,6 +13137,84 @@ async function sendConnectorNotice(params: { connectorId: string; ctx: Connector
   await drain(queue);
 }
 
+/**
+ * #784: progress while a Teams turn the bot answers is running: a typing indicator (not in a channel, where Teams
+ * doesn't show one), sent directly and never retried, and one "still working" line past the channel's threshold.
+ * Returns `stop`, which every ending of the turn calls: it clears both, and waits, up to TEAMS_PROGRESS_SETTLE_MS, for
+ * every progress send (typing or the line) still on its way, so none lands after the reply.
+ */
+function startTeamsProgress(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined }): () => Promise<void> {
+  const { connectorId, ctx, message, channelConfig } = params;
+  const connector = getConnector(connectorId as Parameters<typeof getConnector>[0]);
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  let stopped = false;
+  // Every progress send still on its way: the end of the turn waits for all of them, so none lands after the reply.
+  const inFlight = new Set<Promise<void>>();
+  const track = (send: Promise<void>) => {
+    inFlight.add(send);
+    void send.finally(() => inFlight.delete(send));
+  };
+  const failed = (what: string) => (error: unknown) => {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: ${what} wasn't sent (${redactConnectorText(connectorId, error instanceof Error ? error.message : String(error))})\n`);
+  };
+  const chatId = message.chatId;
+  const typeOnce = () => {
+    if (stopped || !chatId || !connector?.sendTyping) return;
+    track(connector.sendTyping(ctx, { chatId }).catch(failed("a typing indicator")));
+  };
+  if (message.chatType !== "channel") {
+    const first = setTimeout(() => {
+      typeOnce();
+      const every = setInterval(typeOnce, TEAMS_TYPING_EVERY_MS);
+      every.unref?.();
+      timers.push(every);
+    }, TEAMS_TYPING_FIRST_MS);
+    first.unref?.();
+    timers.push(first);
+  }
+  // The line: one direct attempt, like typing, never the delivery queue, whose retries could land it after the reply.
+  // While replies wait for approval it goes out only as the allowlisted constant, audited by id, as any unreviewed line.
+  const stillWorking = setTimeout(() => {
+    if (stopped || !chatId || !connector) return;
+    if (connectorSendPolicy(connectorId, channelConfig) === "approval_required") {
+      if (!unreviewedNoticeAllowed("teams_still_working", TEAMS_STILL_WORKING_TEXT)) return;
+      // No audit line, no unreviewed send.
+      if (!auditUnreviewedNotice(connectorId, "teams_still_working", chatId)) return;
+    }
+    const line = { text: TEAMS_STILL_WORKING_TEXT, chatId, threadId: message.threadId, inReplyToMessageId: message.messageId, metadata: { ...(message.chatType ? { chatType: message.chatType } : {}) } };
+    track(sendConnectorOutbound(connectorId, connector, ctx, line).catch(failed('the "still working" line')));
+  }, teamsStillWorkingAfterMs(channelConfig));
+  stillWorking.unref?.();
+  timers.push(stillWorking);
+  return async () => {
+    stopped = true;
+    for (const timer of timers) clearTimeout(timer);
+    if (inFlight.size > 0) {
+      let settle: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([Promise.all([...inFlight]), new Promise<void>((resolve) => { settle = setTimeout(resolve, TEAMS_PROGRESS_SETTLE_MS); settle.unref?.(); })]);
+      clearTimeout(settle);
+    }
+  };
+}
+
+/**
+ * The `/agent` list (#772): the person's own choices only, the current one marked. `stale`: the choice saved for
+ * Teams is an agent that is gone or no longer theirs, so Teams refuses their messages until they choose again.
+ */
+function teamsAgentListText(choices: ReadonlyArray<{ id: string | undefined; name: string }>, current: string | undefined, stale: boolean): string {
+  const lines = choices.map((choice, index) => {
+    const label = choice.id === undefined ? "the shared agent (send /agent shared)" : choice.name;
+    return `${index + 1}. ${label}${choice.id === current ? " (answers you now)" : ""}`;
+  });
+  if (stale) {
+    return choices.length === 0
+      ? "The agent you chose for Teams isn't available, and you have no agents of your own to choose. Make one in MindStone Console."
+      : `The agent you chose for Teams isn't available. Your agents for this chat:\n${lines.join("\n")}\nSend /agent <name> to choose another.`;
+  }
+  if (choices.length === 0) return "You have no agents of your own yet, so the shared agent answers you here. Make one in MindStone Console.";
+  return `Your agents for this chat:\n${lines.join("\n")}\nSend /agent <name> to switch.`;
+}
+
 async function teamsUserTurn(params: {
   connectorId: string;
   ctx: ConnectorContext;
@@ -12884,7 +13228,7 @@ async function teamsUserTurn(params: {
   const config = loadGatewayConfig().config;
   const dataDir = runtimePathsFromEnv().dataDir;
   const direct = message.chatType === "direct";
-  const notice = (replyText: string) => sendConnectorNotice({ connectorId, ctx, message, running, channelConfig, replyText });
+  const notice = (replyText: string, unreviewed?: UnreviewedNoticeId) => sendConnectorNotice({ connectorId, ctx, message, running, channelConfig, replyText, ...(unreviewed ? { unreviewed } : {}) });
   const linkStoreBroken = (error: unknown) => {
     const detail = error instanceof Error ? error.message : String(error);
     process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the Teams links file can't be used: ${detail}\n`);
@@ -12941,6 +13285,96 @@ async function teamsUserTurn(params: {
         return { kind: "handled" };
       }
     }
+  }
+
+  // #772: `/agent`, the person's own agent list and switch. Answered here, never by a model, never stored.
+  const agentCommand = multiUserEnabled(config) ? teamsAgentCommandIn(params.triggerText) ?? teamsAgentCommandIn(message.text) : undefined;
+  if (agentCommand) {
+    const reviewed = connectorSendPolicy(connectorId, channelConfig) === "approval_required";
+    if (!direct) {
+      // Never switches anything here; said only when the bot was @mentioned.
+      if (params.respond) await notice(TEAMS_AGENT_ONLY_DIRECT_TEXT, "teams_agent_only_direct");
+      return { kind: "handled" };
+    }
+    if (reviewed) {
+      await notice(TEAMS_AGENT_REVIEWED_TEXT, "teams_agent_reviewed");
+      return { kind: "handled" };
+    }
+    let agentLink: TeamsLink | undefined;
+    try {
+      agentLink = message.senderId ? resolveTeamsLink(dataDir, message.senderId) : undefined;
+    } catch (error) {
+      linkStoreBroken(error);
+      await notice(TEAMS_LINK_BROKEN_TEXT);
+      return { kind: "handled" };
+    }
+    if (!agentLink) {
+      await notice(TEAMS_AGENT_LINK_FIRST_TEXT);
+      return { kind: "handled" };
+    }
+    const agentCaller = turnCallerOf({ userId: agentLink.userId, userRole: agentLink.role }, true);
+    const owned = ownedUserAgents(config, agentCaller).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const current = agentLink.agentId ?? teamsDefaultAgentId(agentLink.role, owned);
+    // The choices: an Admin's shared agent first, then the person's own agents, oldest first. Nothing else is named.
+    const choices: Array<{ id: string | undefined; name: string }> = [
+      ...(agentLink.role === "admin" ? [{ id: undefined, name: TEAMS_AGENT_SHARED_NAME }] : []),
+      ...owned.map((agent) => ({ id: agent.id as string | undefined, name: agent.name })),
+    ];
+    const stale = agentLink.agentId !== undefined && !owned.some((agent) => agent.id === agentLink.agentId);
+    if (agentCommand.name === undefined) {
+      await notice(teamsAgentListText(choices, current, stale));
+      return { kind: "handled" };
+    }
+    const wanted = userAgentNameKey(agentCommand.name);
+    // An Admin's "shared" always means the install's agent, even beside an agent of their own named Shared.
+    const keyword = agentLink.role === "admin" && wanted === TEAMS_AGENT_SHARED_NAME;
+    const exact = keyword ? choices.filter((choice) => choice.id === undefined) : choices.filter((choice) => userAgentNameKey(choice.name) === wanted);
+    const matches = exact.length > 0 ? exact : choices.filter((choice) => userAgentNameKey(choice.name).startsWith(wanted));
+    if (matches.length === 0) {
+      // Another person's agent, a removed one and a name nobody has: one answer.
+      await notice(TEAMS_AGENT_NONE_TEXT);
+      return { kind: "handled" };
+    }
+    if (matches.length > 1) {
+      await notice(`More than one of your agents matches that: ${matches.map((choice) => (choice.id === undefined ? "the shared agent (/agent shared)" : choice.name)).join(", ")}. Send /agent with the exact name, or choose in MindStone Console.`);
+      return { kind: "handled" };
+    }
+    const chosen = matches[0]!;
+    // The audit line first: no line, no switch. Ids and the role (an Admin's null is the shared agent, a User's their
+    // oldest), never the message.
+    try {
+      appendAdminAudit(dataDir, { action: "teams_agent_switched", userId: agentLink.userId, role: agentLink.role, from: agentLink.agentId ?? null, to: chosen.id ?? null, source: "teams" });
+    } catch (error) {
+      // Not the links file's fault: said in the log only, and nothing switches.
+      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a Teams agent switch was refused: its audit line couldn't be written (${error instanceof Error ? error.message : String(error)})\n`);
+      await notice(TEAMS_LINK_BROKEN_TEXT);
+      return { kind: "handled" };
+    }
+    // The switch was audited but didn't happen: a second line says so (best effort; the reply says it too).
+    const notSaved = (reason: "links_file" | "not_linked") => {
+      try {
+        appendAdminAudit(dataDir, { action: "teams_agent_switch_not_saved", userId: agentLink.userId, reason, source: "teams" });
+      } catch {
+        // the reply and the log still say it
+      }
+    };
+    let saved: boolean;
+    try {
+      saved = setTeamsLinkAgent(dataDir, agentLink.userId, chosen.id);
+    } catch (error) {
+      linkStoreBroken(error);
+      notSaved("links_file");
+      await notice(TEAMS_LINK_BROKEN_TEXT);
+      return { kind: "handled" };
+    }
+    if (!saved) {
+      // The link was removed (by another process) after it was read above: nothing switched.
+      notSaved("not_linked");
+      await notice(TEAMS_AGENT_LINK_FIRST_TEXT);
+      return { kind: "handled" };
+    }
+    await notice(chosen.id ? `Done: ${chosen.name} answers you here now. MindStone Console shows the same choice.` : "Done: the shared agent answers you here now. MindStone Console shows the same choice.");
+    return { kind: "handled" };
   }
 
   // A linked sender's 1:1 message. Group chats and channels, and any sender with no link, are answered as before.
@@ -13123,12 +13557,37 @@ async function handleConnectorInboundTurn(params: {
     }, { paths: store.paths });
   }
 
-  const connectorUserLabel = labelEntry(connectorClassification.policy, { text: trigger.text || message.text });
+  // #785: files sent with a Teams 1:1 message are read before the message is stored, and go in front of it as the
+  // Console puts a chat attachment's text (`${block}\n${message}`): classified, stored and sent as the message is.
+  // Images pasted into a Teams message in any chat are read too, and go to the turn as a Console turn's images do.
+  let userText = trigger.text || message.text;
+  let turnImages: TurnImage[] = [];
+  // Only a 1:1 message has files: the connector reads none from a group chat or a channel (teamsActivityFiles).
+  // Read only for a message the bot answers: one it doesn't (a group message with no mention, where a trigger policy
+  // stores it as context) fetches nothing and refuses nothing; its images are kept as notes only.
+  if (!trigger.respond && connectorId === "teams" && message.images && message.images.length > 0) {
+    userText = [...(userText.trim() ? [userText] : []), ...message.images.map(() => IMAGE_ATTACHED_NOTE)].join("\n");
+  } else if (connectorId === "teams" && ((message.files && message.files.length > 0) || (message.images && message.images.length > 0))) {
+    const files = await readTeamsFiles({ connectorId, ctx, message, running, channelConfig });
+    if (!files.ok) return;
+    if (files.block !== undefined) userText = `${files.block}\n${userText}`;
+    // Only empty files, no image and no text: the Console's stand-in, so the turn is answered (the Console stores ""
+    // and sends the stand-in; here the stand-in is also the stored text).
+    else if (!userText && files.images.length === 0) userText = TEAMS_ATTACHMENT_ONLY_TEXT;
+    // As a Console turn with images is stored (formatVisionMessage, then transcriptTextFromOpenAiContent): the text
+    // when it isn't blank, then one IMAGE_ATTACHED_NOTE per image, joined with a line break. The images themselves go
+    // to the route beside the request (turnImagesMetadata), never into the transcript.
+    if (files.images.length > 0) {
+      userText = [...(userText.trim() ? [userText] : []), ...files.images.map(() => IMAGE_ATTACHED_NOTE)].join("\n");
+      turnImages = files.images;
+    }
+  }
+  const connectorUserLabel = labelEntry(connectorClassification.policy, { text: userText });
   appendTranscriptEntry({
     sessionKey,
     agentId,
     role: "user",
-    text: trigger.text || message.text,
+    text: userText,
     source,
     ...(connectorUserLabel ? { classification: connectorUserLabel } : {}),
     metadata: {
@@ -13182,6 +13641,8 @@ async function handleConnectorInboundTurn(params: {
     // only; every other connector keeps the last non-empty assistant text.
     metadata: {
       connector: connectorId,
+      // #785: a Teams message's images, as a Console turn's are passed (#228): read, described or noted per the model.
+      ...(turnImages.length > 0 ? turnImagesMetadata({ images: turnImages, visionModel: loadedConfig.config?.routing?.visionModel }) : {}),
       ...(answerEveryTrigger ? { [PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY]: true } : {}),
       ...(userTurn ? { [AGENT_OWNER_METADATA_KEY]: new AgentOwnerUser(userTurn.userId) } : {}),
     },
@@ -13192,16 +13653,26 @@ async function handleConnectorInboundTurn(params: {
     (routed) => ({ kind: "routed" as const, routed }),
     (error: unknown) => ({ kind: "threw" as const, error }),
   );
+  // #784: Teams shows progress while the turn runs. It starts once the run is under way (the promise above can't throw:
+  // it catches), so nothing before it can leave progress running; every ending below stops it, in the finally.
+  const stopProgress = connectorId === "teams" ? startTeamsProgress({ connectorId, ctx, message, running, channelConfig }) : undefined;
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-  const outcome = deadlineMs && deadlineMs > 0
-    ? await Promise.race([
-        route,
-        new Promise<{ kind: "timeout" }>((resolve) => {
-          deadlineTimer = setTimeout(() => resolve({ kind: "timeout" }), deadlineMs);
-          deadlineTimer.unref?.();
-        }),
-      ]).finally(() => clearTimeout(deadlineTimer))
-    : await route;
+  let outcome: Awaited<typeof route> | { kind: "timeout" };
+  try {
+    outcome = deadlineMs && deadlineMs > 0
+      ? await Promise.race([
+          route,
+          new Promise<{ kind: "timeout" }>((resolve) => {
+            deadlineTimer = setTimeout(() => resolve({ kind: "timeout" }), deadlineMs);
+            deadlineTimer.unref?.();
+          }),
+        ]).finally(() => clearTimeout(deadlineTimer))
+      : await route;
+  } finally {
+    // The run is over (answered, failed, thrown or past its deadline): no more typing, no "still working" line, and
+    // none of either after the reply that follows, whether it is sent or held for approval.
+    await stopProgress?.();
+  }
 
   const noAnswer = (reason: string): string => {
     process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the turn for message ${message.messageId ?? "(no id)"} ended without an answer (${redactConnectorText(connectorId, reason)}); posting the no-answer reply\n`);
@@ -13236,7 +13707,7 @@ async function handleConnectorInboundTurn(params: {
       // gets the setup line in the conversation, the owner's with where to finish setup, anyone else's without.
       recordFailure("an inbound message was not answered by a model: setup isn't finished (no model or routing configured)");
       // The Admin's line says where setup is, so it goes only to the owner in a direct message; a shared or owner channel is read by others.
-      // A linked person's turn never gets the Admin's line (where setup is): their link's role only picks a default.
+      // A linked person's turn never gets the Admin's line (where setup is): their link's role picks the default agent (and, with the Console's Admin list, whether approval cards work, #786).
       const setupAudience: RouteAudience = !userTurn && ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId)) ? "owner" : "non_owner";
       replyText = setupIncompleteText(setupAudience);
       // recordSetupIncomplete logs the one line for this answer (#593), naming the connector, never the message id.
@@ -13292,7 +13763,243 @@ async function handleConnectorInboundTurn(params: {
     }
   }
 
-  await deliverConnectorReply({ connectorId, ctx, message, running, channelConfig, sessionKey, agentId, source, store, ownerTurn, toolsAllowed, replyText });
+  // #786: an approval card with the reply, for the approval this turn raised, when the sender may decide it in Teams.
+  let card: ConnectorOutboundCard | undefined;
+  if (connectorId === "teams" && outcome.kind === "routed" && outcome.routed.routed && outcome.routed.status === 200 && !userTurn && ownerTurn) {
+    const entryMetadata = (outcome.routed.body as { entry?: { metadata?: Record<string, unknown> } } | undefined)?.entry?.metadata;
+    const posted = teamsApprovalCardFor({ connectorId, message, channelConfig, proposalIds: entryMetadata?.proposalIds });
+    if (posted.card) card = posted.card;
+    if (posted.hint) replyText = `${replyText}\n\n${posted.hint}`;
+  }
+  await deliverConnectorReply({ connectorId, ctx, message, running, channelConfig, sessionKey, agentId, source, store, ownerTurn, toolsAllowed, replyText, ...(card ? { card } : {}) });
+}
+
+/** #786: the approval kinds a Teams card is posted for (#787 adds persona, skill and memory on this path). */
+const TEAMS_CARD_KINDS: ReadonlySet<string> = new Set(["sandbox_egress", "connector_mutation", "agent_rename"]);
+/**
+ * #786: added to a reply whose turn raised more approvals than its one card (any kind): how many more wait in the
+ * Console, so a card never hides the rest. Fixed text with the count.
+ */
+export function teamsCardMoreText(count: number): string {
+  return count === 1 ? "1 more approval is waiting in the Console's Approvals page." : `${count} more approvals are waiting in the Console's Approvals page.`;
+}
+/** #786: added to an owner's reply that raised one of those, when their Teams isn't linked to a MindStone Admin. */
+export const TEAMS_CARD_LINK_HINT_TEXT = "To decide approvals here in Teams, link Teams to your MindStone account with a code from the Console.";
+export const TEAMS_CARD_NOT_YOURS_TEXT = "Only the person this approval was sent to can decide it here. Anyone else can decide it on the Console's Approvals page.";
+export const TEAMS_CARD_UNKNOWN_TEXT = "This card isn't one I can act on. Decide the approval on the Console's Approvals page.";
+export const TEAMS_CARD_EXPIRED_TEXT = "This card has expired. Decide the approval on the Console's Approvals page.";
+export const TEAMS_CARD_ADMIN_ONLY_TEXT = "Deciding approvals here needs your Teams linked to a MindStone Admin. Decide this one on the Console's Approvals page.";
+export const TEAMS_CARD_ADVANCED_TEXT = "Approving this needs the advanced-settings permission. An Admin can turn it on in the Console's advanced settings, for up to an hour, then press Approve again.";
+export const TEAMS_CARD_STILL_DECIDING_TEXT = "Still deciding this. The Console's Approvals page will show the outcome.";
+export const TEAMS_CARD_FAILED_TEXT = "This approval couldn't be decided here. Decide it on the Console's Approvals page.";
+export const TEAMS_CARD_UNAVAILABLE_TEXT = "I can't act on this card right now. Decide it on the Console's Approvals page.";
+/** #786: how far a card's issue time may be ahead of the clock and the card still count. */
+const TEAMS_CARD_CLOCK_SLACK_MS = 5_000;
+/** #786 S1: a press while the gateway holds no fresh Admin list from the Console. */
+export const TEAMS_CARD_PAUSED_TEXT = "Deciding approvals here is paused while the Console can't be reached. Decide it on the Console's Approvals page.";
+/** How long a card's decision is waited for within its request: past it, the card says so and the decision finishes. */
+const TEAMS_CARD_DECIDE_BUDGET_MS = 10_000;
+
+/** The time a card shows: minutes, UTC. */
+function teamsCardTime(at: string | undefined): string {
+  const date = at ? new Date(at) : new Date();
+  return Number.isNaN(date.getTime()) ? "" : `${date.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
+const TEAMS_CARD_TITLES: Record<string, string> = {
+  sandbox_egress: "Let the sandbox reach a domain",
+  connector_mutation: "A connector action",
+  agent_rename: "Rename the agent",
+};
+
+/**
+ * The card a Teams owner turn's reply carries (#786): for the first approval the turn raised of TEAMS_CARD_KINDS, when
+ * the sender's Teams is linked to a MindStone Admin and replies aren't held for approval. An owner whose Teams isn't
+ * linked gets a hint instead. The card shows only what the Console's Approvals list shows: its title, the summary, the
+ * domain for a network request and the agent.
+ */
+function teamsApprovalCardFor(params: { connectorId: string; message: ConnectorInboundMessage; channelConfig: Record<string, unknown> | undefined; proposalIds: unknown }): { card?: ConnectorOutboundCard; hint?: string } {
+  const { connectorId, message, channelConfig } = params;
+  if (connectorSendPolicy(connectorId, channelConfig) === "approval_required") return {};
+  const listed = Array.isArray(params.proposalIds) ? params.proposalIds : [];
+  const first = listed.find((entry): entry is { id: string; kind: string } => typeof entry === "object" && entry !== null && typeof (entry as { id?: unknown }).id === "string" && TEAMS_CARD_KINDS.has(String((entry as { kind?: unknown }).kind)));
+  if (!first || !message.senderId || !message.chatId) return {};
+  // Links are read only with Users' agents on, as for a message (teamsUserTurn); off, there is no card and no link line.
+  if (!multiUserEnabled(loadGatewayConfig().config)) return {};
+  const dataDir = runtimePathsFromEnv().dataDir;
+  let link: TeamsLink | undefined;
+  try {
+    link = resolveTeamsLink(dataDir, message.senderId);
+  } catch {
+    return {};
+  }
+  if (!link) return { hint: TEAMS_CARD_LINK_HINT_TEXT };
+  // A link that isn't an Admin's: no card, and no hint (they have linked; deciding here needs an Admin).
+  if (link.role !== "admin") return {};
+  // #786 S1: the Console's fresh signed Admin list must say so too (both, never either). No fresh list (the Console
+  // unreachable): no card, and the Console line stays.
+  if (teamsAdminListSays(dataDir, link.userId) !== "yes") return {};
+  const action = new ApprovalStore().get(first.id, (entry) => approvalVisibleTo(entry, undefined));
+  if (!action || action.status !== "pending" || action.ownerKey !== undefined) return {};
+  try {
+    const cardId = createTeamsCard(connectorDataDir("teams"), { approvalId: action.id, conversationId: message.chatId, holder: message.senderId });
+    // Outside a 1:1 chat others see the card: a connector action shows what it does, not its data (#786 review).
+    const facts = message.chatType === "direct" || action.kind !== "connector_mutation" || !action.mutation
+      ? [{ title: "Request", value: action.summary }]
+      : [{ title: "Request", value: `${action.mutation.operation} ${/^[aeiou]/i.test(action.mutation.resource) ? "an" : "a"} ${action.mutation.resource} via ${action.mutation.connectorId}` }];
+    if (action.egress) facts.push({ title: "Domain", value: action.egress.domain });
+    if (action.agentId) facts.push({ title: "Agent", value: action.agentId });
+    // One card per reply; the turn's other approvals, of any kind, are counted in the reply so none is hidden.
+    const others = listed.filter((entry) => typeof entry === "object" && entry !== null && (entry as { id?: unknown }).id !== action.id).length;
+    return { card: { cardId, title: TEAMS_CARD_TITLES[action.kind] ?? "An approval", facts }, ...(others > 0 ? { hint: teamsCardMoreText(others) } : {}) };
+  } catch (error) {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an approval card couldn't be made (${error instanceof Error ? error.name : "error"}); the reply goes without it\n`);
+    return {};
+  }
+}
+
+/**
+ * A press of an approval card's button (#786), already verified by the connector as a message is. Checked here: the
+ * allowed senders (as a message), the card (one this gateway posted, in this conversation, to this sender), the
+ * approval (still pending), the card's 24 hours, and the sender's link to a MindStone Admin, re-read now. The decision
+ * is decideAdminApproval's, the Console's own, with via "teams". Nothing here logs, audits or answers with the card's
+ * id. An Action.Submit press gets its answer as a reply; an Action.Execute press within its request.
+ */
+async function answerTeamsCardAction(connectorId: string, ctx: ConnectorContext, action: ConnectorCardAction, running: RunningConnector | undefined): Promise<ConnectorCardAnswer> {
+  const dataDir = runtimePathsFromEnv().dataDir;
+  const refused = (text: string, why: string, keepCard = false): ConnectorCardAnswer => {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an approval card's button wasn't acted on (${why})\n`);
+    // Audited as every refusal is: why, where and who pressed; never the card's id.
+    appendAdminAudit(dataDir, { action: "refused", reason: why, via: "teams", conversation: action.chatId, ...(action.senderId ? { sender: action.senderId } : {}) });
+    return { outcome: "refused", text, ...(keepCard ? { keepCard: true } : {}) };
+  };
+  const message: ConnectorInboundMessage = {
+    text: "",
+    ...(action.senderId ? { senderId: action.senderId } : {}),
+    ...(action.senderLabel ? { senderLabel: action.senderLabel } : {}),
+    chatId: action.chatId,
+    ...(action.chatType ? { chatType: action.chatType } : {}),
+    ...(action.messageId ? { messageId: action.messageId } : {}),
+    ...(action.metadata ? { metadata: action.metadata } : {}),
+  };
+  const answered = async (answer: ConnectorCardAnswer): Promise<ConnectorCardAnswer> => {
+    // Action.Submit can't take a card back: its answer is a reply in the chat, sent without holding up this request.
+    if (action.form === "submit" && running) void sendConnectorNotice({ connectorId, ctx, message, running, channelConfig: ctx.channelConfig, replyText: answer.text }).catch(() => undefined);
+    return answer;
+  };
+  const access = evaluateConnectorAccess(connectorAccessPolicyFromChannelConfig(ctx.channelConfig), message);
+  if (!access.allowed) {
+    if (running) running.deniedCount += 1;
+    // A sender who isn't allowed is never answered in the chat, as for a message.
+    return refused(TEAMS_CARD_NOT_YOURS_TEXT, "a sender who isn't allowed");
+  }
+  if (!multiUserEnabled(loadGatewayConfig().config)) return answered(refused(TEAMS_CARD_ADMIN_ONLY_TEXT, "Users' agents are off, so no Teams link is read"));
+  const teamsDir = connectorDataDir("teams");
+  let card: ReturnType<typeof readTeamsCard>;
+  try {
+    card = readTeamsCard(teamsDir, action.cardId);
+  } catch {
+    return answered(refused(TEAMS_CARD_UNAVAILABLE_TEXT, "the cards file can't be used", true));
+  }
+  if (!card) return answered(refused(TEAMS_CARD_UNKNOWN_TEXT, "a card this gateway didn't post"));
+  if (card.conversationId !== action.chatId || !action.senderId || card.holder !== action.senderId) {
+    return answered(refused(TEAMS_CARD_NOT_YOURS_TEXT, "not the card's holder, or not its conversation"));
+  }
+  const approval = new ApprovalStore().get(card.approvalId, (entry) => approvalVisibleTo(entry, undefined));
+  if (!approval) return answered(refused(TEAMS_CARD_UNKNOWN_TEXT, "its approval is gone"));
+  if (approval.status !== "pending") {
+    return answered({ outcome: "decided", text: `Already ${approval.status} at ${teamsCardTime(approval.decidedAt)}.` });
+  }
+  // Used once: a card that decided is never used again, even if its approval went back to pending.
+  if (card.usedAt) return answered({ outcome: "decided", text: `Already used at ${teamsCardTime(card.usedAt)}. Decide it on the Console's Approvals page.` });
+  // An issue time that can't be read is expired, never forever; so is one ahead of the clock (the clock stepped back).
+  const cardAge = Date.now() - Date.parse(card.issuedAt);
+  if (!(cardAge >= -TEAMS_CARD_CLOCK_SLACK_MS && cardAge <= teamsCardTtlMs())) return answered({ outcome: "expired", text: TEAMS_CARD_EXPIRED_TEXT });
+  let link: TeamsLink | undefined;
+  try {
+    link = resolveTeamsLink(dataDir, action.senderId);
+  } catch {
+    return answered(refused(TEAMS_CARD_UNAVAILABLE_TEXT, "the Teams links file can't be used", true));
+  }
+  if (!link || link.role !== "admin") return answered(refused(TEAMS_CARD_ADMIN_ONLY_TEXT, "the sender isn't linked to an Admin"));
+  // #786 S1: and the Console's fresh signed Admin list says so (both, never either).
+  const listed = teamsAdminListSays(dataDir, link.userId);
+  if (listed === "stale") return answered(refused(TEAMS_CARD_PAUSED_TEXT, "no fresh Admin list from the Console", true));
+  if (listed !== "yes") return answered(refused(TEAMS_CARD_ADMIN_ONLY_TEXT, "the Console's Admin list doesn't hold the sender"));
+  const loaded = loadGatewayConfig();
+  const decision = action.choice === "approve" ? "approve" : "reject";
+  const userId = link.userId;
+  const cardId = action.cardId;
+  const activityId = card.activityId;
+  const finish = (outcome: AdminApprovalDecision): ConnectorCardAnswer => {
+    if (!outcome.ok) {
+      // Audited as the Console's route audits a refusal, with where it was.
+      appendAdminAudit(dataDir, { userId, action: "refused", status: outcome.status, reason: outcome.reason, approvalId: approval.id, decision, via: "teams", conversation: action.chatId });
+      if (outcome.code === "advanced") return { outcome: "refused", text: TEAMS_CARD_ADVANCED_TEXT, keepCard: true };
+      // Demoted, or the list went stale, while the press waited for the admin write lock.
+      if (outcome.code === "not_allowed") return { outcome: "refused", text: TEAMS_CARD_ADMIN_ONLY_TEXT, keepCard: true };
+      if (outcome.code === "paused") return { outcome: "refused", text: TEAMS_CARD_PAUSED_TEXT, keepCard: true };
+      // The links file couldn't be read under the lock: as at the press's start.
+      if (outcome.code === "unavailable") return { outcome: "refused", text: TEAMS_CARD_UNAVAILABLE_TEXT, keepCard: true };
+      if (outcome.code === "already_decided") {
+        const now = new ApprovalStore().get(approval.id, (entry) => approvalVisibleTo(entry, undefined));
+        return { outcome: "decided", text: `Already ${now?.status ?? "decided"} at ${teamsCardTime(now?.decidedAt)}.` };
+      }
+      return { outcome: "refused", text: TEAMS_CARD_FAILED_TEXT, keepCard: true };
+    }
+    try {
+      markTeamsCardUsed(teamsDir, cardId);
+    } catch {
+      // the approval is decided either way; the card's record only notes it
+    }
+    const decided = outcome.decision === "approve" ? outcome.approved.result : outcome.rejected;
+    const status = "outcome" in decided ? decided.outcome : decided.status;
+    const answer: ConnectorCardAnswer = status === "approved"
+      ? { outcome: "approved", text: `Approved at ${teamsCardTime(undefined)}.` }
+      : status === "rejected"
+        ? { outcome: "rejected", text: `Rejected at ${teamsCardTime(undefined)}.` }
+        : { outcome: "refused", text: TEAMS_CARD_FAILED_TEXT };
+    // Everyone in the chat sees the outcome: the card's own activity is edited to it (no summary, which may be stale).
+    const connector = getConnector(connectorId as Parameters<typeof getConnector>[0]);
+    if ((answer.outcome === "approved" || answer.outcome === "rejected") && activityId && connector?.editCard) {
+      void connector.editCard(ctx, { chatId: action.chatId, activityId }, answer).catch((error) => {
+        process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an approval card's outcome wasn't shown on it (${redactConnectorText(connectorId, error instanceof Error ? error.message : String(error))})\n`);
+      });
+    }
+    return answer;
+  };
+  // #786: the same two checks again right before the decision is applied, which can wait behind the admin write lock.
+  const stillAllowed = (): true | "not_allowed" | "paused" | "unavailable" => {
+    try {
+      const now = resolveTeamsLink(dataDir, action.senderId!);
+      if (now?.userId !== userId || now.role !== "admin") return "not_allowed";
+      const listed = teamsAdminListSays(dataDir, userId);
+      return listed === "yes" ? true : listed === "stale" ? "paused" : "not_allowed";
+    } catch {
+      // teamsAdminListSays never throws ("stale" on a read error); this is the links file.
+      return "unavailable";
+    }
+  };
+  const pending = decideAdminApproval({ id: approval.id, decision, userId, via: "teams", conversation: action.chatId, stillAllowed, configPath: loaded.path, paths: runtimePathsFromEnv(), config: loaded.config }).then(finish, (error: unknown): ConnectorCardAnswer => {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an approval card's decision failed (${error instanceof Error ? error.name : "error"})\n`);
+    return { outcome: "refused", text: TEAMS_CARD_FAILED_TEXT, keepCard: true };
+  });
+  let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+  const budget = new Promise<undefined>((resolve) => {
+    budgetTimer = setTimeout(() => resolve(undefined), teamsCardDecideBudgetMs());
+    budgetTimer.unref?.();
+  });
+  const settled = await Promise.race([pending, budget]).finally(() => clearTimeout(budgetTimer));
+  return answered(settled ?? { outcome: "pending", text: TEAMS_CARD_STILL_DECIDING_TEXT, keepCard: true });
+}
+
+/** The decide budget: a smoke may shorten it, only with the stub flag and MINDSTONE_TEAMS_CARD_BUDGET_MS. */
+function teamsCardDecideBudgetMs(): number {
+  if (process.env.MINDSTONE_TEAMS_ALLOW_STUB === "1") {
+    const override = Number(process.env.MINDSTONE_TEAMS_CARD_BUDGET_MS);
+    if (Number.isInteger(override) && override > 0) return override;
+  }
+  return TEAMS_CARD_DECIDE_BUDGET_MS;
 }
 
 /**
@@ -13312,10 +14019,13 @@ async function deliverConnectorReply(params: {
   ownerTurn: boolean;
   toolsAllowed: boolean;
   replyText: string;
+  /** #786: an approval card sent with the reply (never under approval_required: the reply itself is held there). */
+  card?: ConnectorOutboundCard;
 }): Promise<void> {
   const { connectorId, ctx, message, running, channelConfig, sessionKey, agentId, source, store, ownerTurn, toolsAllowed, replyText } = params;
   const outbound = {
     text: replyText,
+    ...(params.card && connectorSendPolicy(connectorId, channelConfig) !== "approval_required" ? { card: params.card } : {}),
     chatId: message.chatId,
     threadId: message.threadId,
     inReplyToMessageId: message.messageId,
@@ -13669,6 +14379,8 @@ async function startOneConnector(
   startingConnectors.add(running);
   connectorStartsInFlight.add(running);
   let handle: ConnectorInboundHandle;
+  // #786: a connector that posts approval cards gets its card actions answered here.
+  connector.answerCardAction?.((cardCtx, action) => answerTeamsCardAction(connectorId, cardCtx, action, running));
   try {
     handle = await connector.startInbound(ctx, (message) =>
       handleConnectorInbound({ connectorId, ctx, message, running }).catch((error) => {

@@ -365,6 +365,25 @@ People can't chat with an Azure bot until it is part of a Teams app.
    1 (in the manifest, `bots[].botId` must be the bot's Microsoft App ID). Choose the scopes you want:
    `personal` (1:1 chats), `groupChat` and `team`. Then either **Publish to org** from the Developer
    Portal, or download the app package (a zip of `manifest.json` and a color and an outline icon).
+   **To let people send files to the bot in a 1:1 chat** (#785), set `"supportsFiles": true` on the bot
+   (`bots[]`). Without it Teams doesn't show the attach control in a 1:1 chat with the bot. Microsoft's dates
+   for file downloads ([Send and receive files](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/bots-filesv4),
+   last updated December 12, 2026):
+   - **From January 15, 2027,** also declare the resource-specific permission `File.ReadSelected.User`
+     under `authorization.permissions.resourceSpecific`:
+     `"authorization": { "permissions": { "resourceSpecific": [ { "name": "File.ReadSelected.User", "type": "Application" } ] } }`.
+     Before that date Teams rejects a manifest that
+     declares it ("users can't install your app, and users who already have it stay on the previous
+     version"), so don't add it earlier. An app set up before January 15 adds it and is published again
+     after that date, and by March 1, 2027 (Microsoft: "Publish the updated manifest worldwide by March 1, 2027").
+   - **From March 1, 2027,** a file download needs a token from a certificate, a federated identity
+     credential or a managed identity: "a token acquired with a client secret gets HTTP 401". The gateway
+     doesn't send a file token yet, even with a certificate set up (#837): today it downloads only
+     pre-authorized addresses, which Microsoft accepts without a token until that date. For any install that
+     will take files, set up the certificate (#480) rather than the client secret now, so #837 needs no
+     credential change.
+   - Microsoft doesn't support files sent to a bot in GCC High, DoD or Teams operated by 21Vianet; there,
+     the bot answers a file with the line that it couldn't be downloaded.
    In GCC the Developer Portal runs only as an app inside Teams, not as a website; it isn't available
    in GCC High, DoD or Teams operated by 21Vianet.
 2. **Allow custom apps (Teams Administrator).** In the [Teams admin center](https://admin.teams.microsoft.com):
@@ -653,18 +672,112 @@ messaging endpoint (step 5), the DNS record and the proxy (step 7).
 
 ## Using it in Teams
 
-- **1:1 chats** get a reply to every text message from an allowed person. A message with only an
-  image or a file gets no reply: the connector reads text only.
+- **1:1 chats** get a reply to every message from an allowed person.
+- **Files in a 1:1 chat reach the agent** (#785, with `supportsFiles` in the manifest, step 8). A text file
+  (.txt, .md, .csv or .json, up to 1 MB, up to 5 in one message) is read, and its text goes in front of the
+  message, as the Console puts a chat attachment's text: the agent, classification and the conversation's
+  history see it as they would from the Console. The file itself isn't kept. An empty file is left out, as the
+  Console leaves it out; a message with only empty files and no text is answered as the Console answers a file with no
+  message ("Please refer to the attached file(s)." is the turn's text). If any file in a message can't
+  be read, the bot says so with one line (naming the file, except while replies wait for approval, when the
+  line is the fixed text alone) and the message isn't sent to the agent:
+  - "I can't read that file, ..." for a type that isn't read (a PDF or an Office file, for one), a file over
+    1 MB, more than 5 files, or a downloaded image over 5 MB or that isn't a PNG, JPEG, GIF or WebP: change the file.
+  - "I couldn't download that file, ..." when the download fails: send it again.
+  Files in group chats and channels aren't read: Microsoft doesn't deliver them to a bot there.
+- **Images pasted into a message reach the agent** (#785), in a 1:1 chat, a group chat or a channel (where the
+  message mentions the bot, as for any message there). A PNG, JPEG, GIF or WebP image up to 5 MB goes to the turn
+  as an image in a Console chat does: a model that reads images sees it; for a model that doesn't, the vision model
+  (the Console's Models page, "Vision model") describes it, or the agent is told it can't see it. Up to 4 images in a
+  message are read; the agent is told that any after the fourth weren't, as in the Console. The image itself isn't
+  stored in the conversation's transcript, which holds a note where it was; a model that reads images keeps it in its
+  Pi session file, as for an image in a Console chat (API_REFERENCE, "Images (#228)"). That holds for images other
+  people paste in a group chat or channel the bot answers in, too. An image that can't be downloaded or read gets the same two lines
+  as a file (one sent inside the message is the exception; see below). Microsoft's page ([Send and receive inline images](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/agents-inline-images))
+  lists receiving them in all three scopes and names no manifest setting for it. Teams can also send an image inside
+  the message (a `data:` address): it is read as an image in a Console chat is, with no download, and counts toward the
+  same 4; one that isn't a base64 PNG, JPEG, GIF or WebP gets a note saying why it wasn't read, and the message still
+  goes to the agent, as in the Console. A message whose whole request is over 256 KB (a large image sent inside it, for one) gets no reply at all
+  today: the gateway refuses the request before it can read it (#793).
+- **How an image is downloaded:** from the Bot Framework service the message came from, only when the image's
+  address is under the message's own service address (which must be on `allowedServiceUrls` and match the message's
+  signed token), with the bot's Bot Framework token, which goes to that host only and never across a redirect to
+  another. Redirects are followed and each host is checked as for a file. The address is never written to a log, the
+  audit log or the conversation.
+- **How a file is downloaded:** only from the address in the attachment, which must be https on a SharePoint
+  host (`*.sharepoint.com`). The gateway sends no file token yet, even with a certificate set up (#837), so
+  only a pre-authorized address (with a `tempauth` parameter) is fetched; Microsoft accepts those without a
+  token until March 1, 2027. Redirects to
+  the host holding the file are followed: at most 5, each https, each host checked so it isn't this machine,
+  a private network or a cloud metadata address, and a token never goes to a host other than the address's
+  own. The address and its query are never written to a log, the audit log or the conversation.
 - **Group chats and channels need an @mention.** Microsoft delivers a message in a group chat or
   channel to a bot only when it is @mentioned, unless the Teams app is given resource-specific consent
   to receive all messages, which step 8 doesn't add
   ([Channel and group conversations](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/conversations/channel-and-group-conversations)).
   By default the gateway also replies there only to a mention. Posting without one gets silence; that
   is expected, not a fault.
-- **Replies are plain text with basic markdown.** The connector sends no Adaptive Cards and no buttons.
-  When a turn puts something up for approval, the owner's reply ends with "(Waiting for your approval:
-  open Approvals in the MindStone Console.)", and the approval is done in the Console. Approvals and
-  proposals as Teams cards are coming ([#429](https://github.com/MindStone-Agent/MindStone-Agent/issues/429), connector parity).
+- **Replies are plain text with basic markdown.** When a turn puts something up for approval, the owner's reply
+  ends with "(Waiting for your approval: open Approvals in the MindStone Console.)".
+- **Approval cards** (#786). When the owner's own turn asks to let the sandbox reach a domain, to run a connector
+  action (a calendar change, for one) or to rename the agent, the reply also carries a card with Approve and Reject:
+  - **Who gets one:** only a sender whose Teams is linked to a MindStone Admin ("Linking Teams to MindStone
+    accounts", below; linking needs Users' agents on), in the turn's own reply. An owner whose Teams isn't linked gets one line saying they can link it to decide here. No card goes out
+    while replies wait for approval (`sendPolicy: approval_required`): those are decided in the Console. Persona,
+    skill and memory proposals come as cards with
+    [#787](https://github.com/MindStone-Agent/MindStone-Agent/issues/787); a held reply isn't decided in Teams.
+  - **Who can use it:** only the person it was posted to, and only while the Console says they may decide approvals,
+    read at each press and again just before the decision is applied. That is who the Console's Approvals page lets
+    decide: an Admin holding `access:admin` and `manage:configs` (an account in a tenant needs `manage:configs` granted
+    to it directly). Two things must agree: their Teams link's role (which each Console request signed in request
+    scope refreshes; one signed before the newest one seen for that account never changes it), and the Console's own list of
+    the people who may decide, which it signs and sends the gateway at start, every 60 seconds and after each change.
+    A list or card dated more than 5 seconds ahead of the gateway's clock, as after the clock is set back, doesn't
+    count. A list is good for 3 minutes. While the gateway holds no fresh list (the Console stopped or can't
+    reach the gateway), no card is posted and a press says deciding is paused. Anyone else, in a group chat or
+    channel too, is told so and nothing changes; they can still decide it on the Console's Approvals page.
+  - **Role changes made outside the Console** (a direct database edit, or a capability taken from the Admin role)
+    reach Teams with the Console's next list, within about 3 minutes: the host operator is trusted that far. A role
+    change, disable, enable or delete in the Console, an automatic ban, and the Console's `ban-user` and `delete-user`
+    scripts reach it at once.
+  - **If the Console's database is restored from a backup, or a new Console is pointed at this gateway,** its lists
+    are refused as behind (`mindstone doctor` says "Teams admin list refused: the Console's sequence is behind the
+    gateway's") and cards stay paused. Run `mindstone channels teams-admins reset` on the gateway's host once; the
+    Console's next list is then taken. The reset is audited.
+  - **The same decision as the Console's.** A press runs the Console's own approve or reject: the same checks
+    (approving a sandbox domain needs the advanced-settings permission, turned on in the Console for up to an hour),
+    the same change, and the same audit line, which adds `via: "teams"` and the conversation. The approval records
+    where it was decided (`decidedVia: "teams"`).
+  - **For 24 hours.** After that the card says it has expired, and the approval stays on the Console's Approvals
+    page. A card whose approval was already decided, in the Console or by an earlier press, says so and changes
+    nothing.
+  - **What it shows:** what the Console's Approvals list shows (the request, the domain for a network request, the
+    agent), never the agent's reasoning or a secret. After a decision, the card in the chat changes to "Approved" or
+    "Rejected" and when, for everyone. A press is answered within about 10 seconds; a decision that takes longer
+    says it is still being decided, and the Approvals page shows the outcome.
+  - **Older Teams clients** that can't answer a card's button in place get the outcome as a reply line.
+  - **One card per reply.** A turn that raised more than one approval gets a card for the first one it can card, and
+    the reply says how many more are waiting on the Console's Approvals page.
+- **A long reply shows progress** (#784). While a turn the bot answers is running, Teams shows the bot
+  typing: the connector sends a typing indicator after the first second and again every 4 seconds
+  (Teams drops one after a few seconds), and stops when the turn ends, whether the reply is sent, held
+  for approval, or the turn fails. Teams doesn't show typing in a channel, so there is none there.
+  A typing indicator is sent directly: never queued and never retried, so a late retry can't show
+  typing after the reply.
+- **A turn still running past a threshold posts one line**, "Still working on your message.", once
+  per turn, in 1:1 chats, group chats and channels. The threshold is `channels.teams.stillWorkingAfterSeconds`
+  in the gateway's config: a whole number of seconds from 10 to 3600, 30 when unset. While replies
+  wait for approval (`sendPolicy: approval_required`), this line is still sent: it is one of the
+  gateway's fixed lines allowed without review, and each send is audited (`connector_notice_unreviewed`,
+  with its id and the conversation, never its text). The line is sent once, directly: if Teams refuses it, it
+  isn't tried again. The reply waits for it (and for a typing indicator on its way), up to 30 seconds, so it doesn't
+  arrive after the reply. Like every Teams setting, a value out of range is refused when it is saved while Teams is
+  on (saved with a warning while it is off); one written by hand on the host runs as 30, with a line in the gateway's
+  log. A change applies after the gateway restarts.
+- **After the line, a turn can still end without a reply.** A turn that fails or ends with no text posts nothing in
+  Teams (the Teams card's status says why), and neither does one that ends with only proposals or whose reply is
+  held for approval (both wait in the Console). Then "Still working on your message." is the last thing the person
+  sees.
 - **It only replies.** It never starts a conversation, so a person has to message the bot first.
 - **With Users' agents on, a person's 1:1 chat can go to their own agent** once they link their Teams
   account: see [Linking Teams to MindStone accounts](#linking-teams-to-mindstone-accounts-users-agents).
@@ -696,6 +809,30 @@ nothing is taken for a code, and every message is answered as before.
    Teams. With no choice made, a User's first agent (the oldest one they made) answers. An Admin's default
    is the connector's agent, as before linking, and their own agents are offered after it.
 
+**Switching agents from Teams (`/agent`):** in their 1:1 chat with the bot, a linked person can send `/agent` to
+list their own agents (oldest first, the one answering marked) and `/agent <name>` to switch (any case). An exact name
+wins; otherwise the start of a name is enough when only one of their agents begins that way. An Admin's list starts
+with the shared agent, which `/agent shared` always chooses (an Admin's own agent named Shared is chosen on the card).
+A switch is the same choice the Console's card shows, and a choice made on the card is the one `/agent` shows.
+`/agent` is answered by MindStone itself: it never reaches a model and isn't stored. It must be the whole message:
+text that only mentions /agent is an ordinary message.
+- Another person's agent, or a name nobody has, gets "None of your agents goes by that name" (unless it is also the
+  start of one of the person's own agents' names: then it matches that agent).
+- A name that matches more than one of the person's agents switches neither: the bot lists those agents and asks
+  for the exact name (or a choice on the Console's card).
+- In a group chat or a channel, `/agent` never switches anything. When the bot is asked to answer (an @mention, or a
+  trigger prefix) it answers "Use /agent in a 1:1 chat with me"; otherwise it's ignored.
+- While Teams replies wait for approval, `/agent` switches nothing and answers "While your Admin reviews Teams
+  replies, /agent can't switch agents...".
+- When the agent chosen for Teams is gone or no longer the person's, Teams refuses their messages, and `/agent` says
+  so and lists the agents they can choose instead.
+- Each switch is audited (`teams_agent_switched`: the account, its role, the agent before and after; never the
+  message). If the audit line can't be written, nothing switches and the bot says Teams linking isn't working. If the
+  choice then can't be saved, a second line (`teams_agent_switch_not_saved`) says so, and the bot says it too.
+- `/agent` is a typed command. Don't add it to the bot's command menu (the manifest's `commandLists`) yet: a menu pick
+  sends the command's title as the message, and that hasn't been tested in a real tenant. A title without the slash
+  would be an ordinary message to the person's agent.
+
 **What stays the same:**
 
 - **`allowedSenders` still applies first.** A Teams account the connector refuses gets no answer, and a
@@ -719,7 +856,7 @@ shared agent), as before linking. People are told: their Console card says "Your
 replies before they're sent, so your Teams messages go to the shared agent, not your own", and so does the
 bot's link confirmation. MindStone's own fixed notices, such as link confirmations, are sent without
 review. Nothing an agent writes is. The gateway keeps an exact list of the notices that may skip review
-(today, only that confirmation), sends nothing else that way, and audits each one it sends
+(today: that confirmation; the two fixed `/agent` lines, sent while replies are reviewed and in a group chat or a channel; the "still working" line of a long reply; and the two lines a file that can't be read gets), sends nothing else that way, and audits each one it sends
 (`connector_notice_unreviewed`, with the notice's id and the conversation, never its text). The Console's
 Teams settings and status panel say the same next to the send policy.
 
