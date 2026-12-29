@@ -13035,6 +13035,8 @@ async function readTeamsFiles(params: { connectorId: string; ctx: ConnectorConte
         ? refuse(TEAMS_FILE_UNSUPPORTED_TEXT, "teams_file_unsupported", result.name, result.why)
         : refuse(TEAMS_FILE_UNAVAILABLE_TEXT, "teams_file_unavailable", result.name, result.why);
     }
+    // #837: read without a file token (none to be had, or the host refused it): fine until March 1, 2027, so it is said.
+    if (result.note) process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a file was read without a file token (${result.note})\n`);
     read.push({ name: result.name, text: result.text });
   }
   const turnImages: TurnImage[] = [];

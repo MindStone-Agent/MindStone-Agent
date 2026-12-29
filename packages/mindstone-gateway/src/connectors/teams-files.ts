@@ -53,7 +53,9 @@ const NEUTRAL_RESPONSE_TYPES = new Set(["", "application/octet-stream", "binary/
 export type TeamsFileTokenProvider = (scope: string, tenantId: string) => Promise<string | undefined>;
 
 export type TeamsFileRead =
-  | { ok: true; name: string; text: string }
+  // `note` (#837): the file was read, but without a file token (why there was none, or that the host refused it), for
+  // the gateway's log line. Never an address or a secret.
+  | { ok: true; name: string; text: string; note?: string }
   | { ok: false; reason: "unsupported" | "unavailable"; name: string; why: string };
 
 const SHAREPOINT_SUFFIX = ".sharepoint.com";
@@ -197,10 +199,16 @@ export async function fetchTeamsAttachment(
     typeProblem: "a response type that doesn't match its extension",
   };
   let read = await checkedDownload(start, { ...(bearer ? { bearer } : {}), ...download });
-  // A pre-authorized address is read without a token until March 1, 2027: one SharePoint refuses (401 or 403) doesn't
-  // block it, so it is fetched once more without the token, as before #837.
-  if (!read.ok && bearer && preAuthorized(start) && /HTTP 40[13]$/.test(read.why)) read = await checkedDownload(start, download);
-  if (!read.ok) return { ...read, name };
+  // A pre-authorized address is read without a token until March 1, 2027: when the start host itself (the only one the
+  // token goes to) refuses it with 401 or 403, it is fetched once more without the token, as before #837.
+  let refused = false;
+  if (!read.ok && bearer && preAuthorized(start) && read.startHostRefused) {
+    refused = true;
+    read = await checkedDownload(start, download);
+  }
+  // What happened to the token, for the log line whichever way the file goes.
+  const tokenNote = tokenProblem ? `no file token (${tokenProblem})` : refused ? "the file token was refused" : undefined;
+  if (!read.ok) return { ok: false, reason: read.reason, name, why: tokenNote ? `${read.why}; ${tokenNote}` : read.why };
   const body = read.body;
   if (body.includes(0)) return unsupported("not text");
   let text: string;
@@ -209,10 +217,11 @@ export async function fetchTeamsAttachment(
   } catch {
     return unsupported("not UTF-8 text");
   }
-  return { ok: true, name, text };
+  return { ok: true, name, text, ...(tokenNote ? { note: tokenNote } : {}) };
 }
 
-type CheckedDownload = { ok: true; body: Buffer } | { ok: false; reason: "unsupported" | "unavailable"; why: string };
+// startHostRefused (#837): the start address's own host answered 401 or 403, the one answer a token can cause.
+type CheckedDownload = { ok: true; body: Buffer } | { ok: false; reason: "unsupported" | "unavailable"; why: string; startHostRefused?: boolean };
 
 /**
  * One download and its redirects, the one fetch path for a Teams file or image (#785): every hop https (a named stub
@@ -266,7 +275,8 @@ async function checkedDownload(
     }
     if (status < 200 || status >= 300) {
       response.destroy();
-      return unavailable(`the download answered HTTP ${status}`);
+      const why = `the download answered HTTP ${status}`;
+      return url.host === start.host && (status === 401 || status === 403) ? { ok: false, reason: "unavailable", why, startHostRefused: true } : unavailable(why);
     }
     const length = Number(response.headers["content-length"]);
     if (Number.isFinite(length) && length > options.maxBytes) {

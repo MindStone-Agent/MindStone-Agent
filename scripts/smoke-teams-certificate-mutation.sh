@@ -91,6 +91,7 @@ the file token sent across a redirect to another host (#837)|packages/mindstone-
 a file token's tenant needn't be a GUID (#837 review)|packages/mindstone-gateway/src/connectors/teams.ts|  if (!GUID.test(tenant)) return undefined;|  void GUID;
 a file token asked for any scope (#837 review)|packages/mindstone-gateway/src/connectors/teams.ts|  if (!teamsFileTokenScopeOk(scope)) return undefined;|  void teamsFileTokenScopeOk;
 the file token not registered for redaction (#837 review)|packages/mindstone-gateway/src/connectors/teams.ts|  ctx.registerSecret?.(token);\n  fileTokens.set(|  fileTokens.set(
+a pre-authorized file whose host refuses the token isn't fetched again (#837 review)|packages/mindstone-gateway/src/connectors/teams-files.ts|  if (!read.ok && bearer && preAuthorized(start) && read.startHostRefused) {|  if (false) {
 EOT
 
 killed=0
@@ -128,7 +129,7 @@ PY
     echo "SURVIVED: ${name}"
   else
     killed=$((killed + 1))
-    # The first check that failed (C1 to C9, CF1 to CF4), from the smoke's own FAIL line or the unit's assertion message.
+    # The first check that failed (C1 to C9, CF0 to CF5), from the smoke's own FAIL line or the unit's assertion message.
     echo "killed: ${name} ($(grep -m1 -E '^FAIL \(C[0-9A-Z]+\)|AssertionError' "${WORK}/smoke.log" | cut -c1-150))"
   fi
 done <<<"${MUTANTS}"

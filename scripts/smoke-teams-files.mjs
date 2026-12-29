@@ -110,11 +110,18 @@ if (PHASE === "units") {
   const before = requests.length;
   same("FU", (await files.fetchTeamsAttachment({ name: "a.txt", downloadUrl: `${spOrigin}/plain`, tenantId: "t" }, { token: async () => { throw new Error("no"); } })).reason, "unavailable", "a token provider that fails");
   same("FU", requests.length, before, "requests after a token provider failed, for a URL that isn't pre-authorized");
+  // #837: the log line says why there was no token, in fixed words: a failure's own text only when it is the token
+  // request's fixed wording, never anything else it says (here an address and a secret).
+  const whyWith = async (provider) => (await files.fetchTeamsAttachment({ name: "a.txt", downloadUrl: `${spOrigin}/plain`, tenantId: "t" }, { token: provider })).why;
+  same("FU", await whyWith(async () => { throw new Error(`https://evil.invalid/?x=${MARK}-SECRET`); }), "no file token (the file token request failed), and its address isn't pre-authorized", "a failed token's reason, with an address in the error");
+  same("FU", await whyWith(async () => { throw new Error("Teams file token request failed: HTTP 401 (invalid_client)"); }), "no file token (Teams file token request failed: HTTP 401 (invalid_client)), and its address isn't pre-authorized", "the token request's own wording");
+  same("FU", await whyWith(async () => { throw new Error("Teams file token request failed: HTTP 401 (invalid_client) https://evil.invalid/"); }), "no file token (the file token request failed), and its address isn't pre-authorized", "the token request's wording with anything after it");
   // A provider that never answers is cut off by the token's own time limit (the race is this test's own guard): no
   // token, so an address that isn't pre-authorized is refused, and a pre-authorized one is still fetched.
   const hung = () => new Promise(() => {});
   const hungPlain = files.fetchTeamsAttachment({ name: "a.txt", downloadUrl: `${spOrigin}/plain`, tenantId: "t" }, { token: hung, tokenTimeoutMs: 1_000 });
   same("FU", await Promise.race([hungPlain.then((r) => r.reason), sleep(6_000).then(() => "still waiting")]), "unavailable", "a token provider that never answers");
+  same("FU", (await hungPlain).why, "no file token (the file token took too long), and its address isn't pre-authorized", "a late token's reason");
   const hungTempauth = files.fetchTeamsAttachment({ name: "a.txt", downloadUrl: `${spOrigin}/plain?tempauth=${MARK}`, tenantId: "t" }, { token: hung, tokenTimeoutMs: 1_000 });
   same("FU", await Promise.race([hungTempauth.then((r) => r.text ?? r.why), sleep(6_000).then(() => "still waiting")]), "SP-BYTES", "a pre-authorized address when the token provider never answers");
   same("FU", requests.at(-1)?.authorization, null, "the Authorization header with no token");

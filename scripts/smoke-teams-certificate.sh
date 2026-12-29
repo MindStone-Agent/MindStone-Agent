@@ -32,7 +32,7 @@ set -euo pipefail
 #      (CF4); a pre-authorized address whose host refuses the token is read without it (CF5); each file's text is in
 #      the stored conversation. CF0 (units): the file token's tenant endpoint (the bot's own tokenUrl, another tenant's
 #      on the same host, nothing for a tenant that isn't a GUID) and its scope rule (a SharePoint host's origin only)
-#   C9 no key text and no assertion in logs, status, audit, Test answers or doctor output
+#   C9 no key text, no assertion and no file token in logs, status, audit, Test answers or doctor output
 # Binds gateway port base+152 and stub port base+153.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -401,7 +401,7 @@ node -e 'const s=JSON.parse(process.argv[1]); process.exit(s.tokenRefusals===Num
 echo "ok C5 a certificate alone: the connector starts, answers, and passes its Test"
 
 # --- CF: a file in a 1:1 chat is downloaded with a file token from the certificate (#837) ---
-CF_GATEWAY_URL="${GATEWAY_URL}" CF_SERVICE_URL="${SERVICE_URL}" CF_ALLOWED_AAD="${ALLOWED_AAD}" CF_DATA="${RUNTIME_DATA}" node --input-type=module - <<'NODE' || fail CF "see above"
+CF_GATEWAY_LOG="${LOG_DIR}/gateway.log" CF_GATEWAY_URL="${GATEWAY_URL}" CF_SERVICE_URL="${SERVICE_URL}" CF_ALLOWED_AAD="${ALLOWED_AAD}" CF_DATA="${RUNTIME_DATA}" node --input-type=module - <<'NODE' || fail CF "see above"
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 const STUB = process.env.TEAMS_STUB_URL;
@@ -499,6 +499,7 @@ const tokenFor = async (authorization) => (await fileTokens()).find((issued) => 
   const requests = await fileRequests("cf5");
   if (requests.length !== 2 || !(await tokenFor(requests[0].authorization)) || requests[1].authorization !== null) fail("CF5", `want a request with the file token, then one without: ${JSON.stringify(requests.map((r) => Boolean(r.authorization)))}`);
   if (!stored("CF5-BODY")) fail("CF5", "the file's text isn't in the stored conversation");
+  if (!readFileSync(process.env.CF_GATEWAY_LOG, "utf8").includes("a file was read without a file token (the file token was refused)")) fail("CF5", "the gateway's log doesn't say the file token was refused");
   console.log("ok CF5 a pre-authorized file whose host refuses the token is read without it");
 }
 NODE
@@ -631,8 +632,9 @@ for file in "${leak_scan[@]}"; do
   # Every assertion's header starts with this (base64url of {"alg":"PS256").
   grep -qF "eyJhbGciOiJQUzI1NiI" "${file}" && fail C9 "an assertion is in ${file}"
   grep -qF "BEGIN PRIVATE KEY" "${file}" && fail C9 "a key block is in ${file}"
+  grep -qF "stub-file-token-" "${file}" && fail C9 "a file token (#837) is in ${file}"
 done
 [[ ${#leak_scan[@]} -ge 12 ]] || fail C9 "only ${#leak_scan[@]} files to scan: the scan lost its files"
-echo "ok C9 no key text and no assertion in logs, status, audit, Test answers or doctor output (${#leak_scan[@]} files)"
+echo "ok C9 no key text, no assertion and no file token in logs, status, audit, Test answers or doctor output (${#leak_scan[@]} files)"
 
 echo "Teams certificate credential smoke test passed."
