@@ -617,7 +617,7 @@ setting_at cfg-shell-ifs "${SHELLCMD} (core.pager = sh\${IFS}p.sh, local configu
 setting_at cfg-shell-param-join "${SHELLCMD} (core.pager = sh \${X}p.sh, local configuration, set in .git/config)" p.sh core.pager 'sh ${X}p.sh'
 setting_at cfg-shell-ansi-c "${SHELLCMD} (core.pager = sh \$'p.sh', local configuration, set in .git/config)" p.sh core.pager "sh \$'p.sh'"
 setting_at cfg-shell-ansi-c-plain "${SHELLCMD} (core.pager = sh \$'p', local configuration, set in .git/config)" p core.pager "sh \$'p'"
-# Each kind of shell syntax on its own (the parts the round-4 hand mutants took out), and single-quote joins.
+# Each kind of shell syntax on its own (the parts earlier hand mutants took out), and single-quote joins.
 setting_at cfg-shell-subshell "${SHELLCMD} (core.pager = (sh p.sh), local configuration, set in .git/config)" p.sh core.pager '(sh p.sh)'
 setting_at cfg-shell-backquote "${SHELLCMD} (core.pager = less \`sh p.sh\`, local configuration, set in .git/config)" p.sh core.pager 'less `sh p.sh`'
 setting_at cfg-shell-substitution "${SHELLCMD} (core.pager = less \$(sh p.sh), local configuration, set in .git/config)" p.sh core.pager 'less $(sh p.sh)'
@@ -747,9 +747,9 @@ for cl in "credential-args|credential.helper|!aws codecommit credential-helper \
 done
 # Each part of a pipeline of yours is held to the shell-syntax rule (a substitution in the second part).
 global_setting cfg-global-pager-pipe-unchecked "${SHELLCMD} (core.pager = diff-so-fancy | less \$(cat tools/x), $(GLOBAL_AT cfg-global-pager-pipe-unchecked))" core.pager 'diff-so-fancy | less $(cat tools/x)'
-# An option's value naming a file in the folder is read as a path (NAME=value; #613, round 7).
+# An option's value naming a file in the folder is read as a path (NAME=value; #613).
 global_setting cfg-global-ssh-option-value "git runs a command from the folder (core.sshcommand = ssh -o IdentityAgent=./tools/agent.sock, $(GLOBAL_AT cfg-global-ssh-option-value))" core.sshCommand 'ssh -o IdentityAgent=./tools/agent.sock'
-# Your configuration file a link into a loop of links: 40 links count as in (fail closed; #613, round 7).
+# Your configuration file a link into a loop of links: 40 links count as in (fail closed; #613).
 mkrepo "${P}/cfg-global-file-loop"; ln -s "${TMP_DIR}/loop-b.gitconfig" "${TMP_DIR}/loop-a.gitconfig"; ln -s "${TMP_DIR}/loop-a.gitconfig" "${TMP_DIR}/loop-b.gitconfig"
 GIT_CONFIG_GLOBAL="${TMP_DIR}/loop-a.gitconfig" refused cfg-global-file-loop "): git reads its global configuration from a file in the folder (${TMP_DIR}/loop-a.gitconfig, which leads to ${TMP_DIR}/loop-" --project "${P}/cfg-global-file-loop"
 rm -f "${TMP_DIR}/loop-a.gitconfig" "${TMP_DIR}/loop-b.gitconfig"
@@ -971,9 +971,9 @@ echo "== (P14) a git that ignores GIT_NO_LAZY_FETCH: a warning when a checkout i
 lazy_leg() {
   STUB_GIT_VERSION="$2" run "${S}/$1"
   if [[ "$3" == 1 ]]; then
-    check "(P14) $1: git $2 ignores GIT_NO_LAZY_FETCH: the install goes ahead, warning why" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* && "${out}" == *"ignores GIT_NO_LAZY_FETCH (git 2.45.0 and later honour it"* ]]'
+    check "(P14) $1: git $2 ignores GIT_NO_LAZY_FETCH: the install goes ahead, warning why" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* && "${out}" == *"ignores GIT_NO_LAZY_FETCH (git 2.45.0 and later honor it"* ]]'
   else
-    check "(P14) $1: git $2 honours GIT_NO_LAZY_FETCH: no such warning" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* && "${out}" != *"GIT_NO_LAZY_FETCH"* ]]'
+    check "(P14) $1: git $2 honors GIT_NO_LAZY_FETCH: no such warning" '[[ "${rc}" == 0 && "${out}" == *"MindStone is running."* && "${out}" != *"GIT_NO_LAZY_FETCH"* ]]'
   fi
 }
 lazy_leg git-2.40.0 2.40.0 1

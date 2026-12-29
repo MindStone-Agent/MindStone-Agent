@@ -590,7 +590,7 @@ valid_clone_ref() {
 # knows, listed there). Sealed against the git settings that run programs: no system or user configuration
 # (GIT_CONFIG_NOSYSTEM, GIT_CONFIG_GLOBAL=/dev/null), none injected through the environment (GIT_CONFIG_PARAMETERS,
 # GIT_CONFIG_COUNT), none of git's location variables (GIT_EXEC_PATH and GIT_COMMON_DIR among them); no fetch of a
-# partial clone's missing objects (GIT_NO_LAZY_FETCH, which git 2.45.0 and later honour, and 2.39.4, 2.40.2, 2.41.1,
+# partial clone's missing objects (GIT_NO_LAZY_FETCH, which git 2.45.0 and later honor, and 2.39.4, 2.40.2, 2.41.1,
 # 2.42.2, 2.43.4 and 2.44.1 and later in their series: git_lazy_fetch_warning); no template folder (GIT_TEMPLATE_DIR
 # empty); no hooks from a hooks folder, no fsmonitor, no credential helper and no SSH command (core.sshCommand empty:
 # git can't start it; GIT_SSH_COMMAND unset), no git:// proxy from the environment (GIT_PROXY_COMMAND unset); no
@@ -664,9 +664,9 @@ describe_source() {
 
 # git_lazy_fetch_warning: warns when the host's git ignores GIT_NO_LAZY_FETCH, which the sealed git sets so that a
 # partial clone's missing objects aren't fetched (fetching runs the program the checkout's configuration names). From
-# git's own source: 2.45.0 and later honour it, and so do the May 2024 maintenance releases and later ones in their
+# git's own source: 2.45.0 and later honor it, and so do the May 2024 maintenance releases and later ones in their
 # series (2.39.4, 2.40.2, 2.41.1, 2.42.2, 2.43.4, 2.44.1); every other release ignores it. A suffix after the patch
-# number (.windows.1, " (Apple Git-154)") doesn't count. A warning, never a refusal.
+# number (.windows.1, " (Apple Git-154)") doesn't count. A warning, not a refusal.
 git_lazy_fetch_warning() {
   local v ma mi pa min
   v="$(sgit --version 2>/dev/null | sed -nE 's/^git version ([0-9]+)\.([0-9]+)\.([0-9]+).*/\1 \2 \3/p')"
@@ -675,7 +675,7 @@ git_lazy_fetch_warning() {
   (( ma < 2 || ( ma == 2 && mi < 45 ) )) || return 0
   case "${ma}.${mi}" in 2.39) min=4 ;; 2.40) min=2 ;; 2.41) min=1 ;; 2.42) min=2 ;; 2.43) min=4 ;; 2.44) min=1 ;; *) min="" ;; esac
   [[ -z "${min}" ]] || (( pa < min )) || return 0
-  warn "git ${ma}.${mi}.${pa} ignores GIT_NO_LAZY_FETCH (git 2.45.0 and later honour it, and so do 2.39.4, 2.40.2, 2.41.1, 2.42.2, 2.43.4 and 2.44.1 and later in their series): a git command the installer runs in a checkout that is a partial clone can then fetch the objects it lacks, running the program the checkout's configuration names for that. Update git, or give a full clone."
+  warn "git ${ma}.${mi}.${pa} ignores GIT_NO_LAZY_FETCH (git 2.45.0 and later honor it, and so do 2.39.4, 2.40.2, 2.41.1, 2.42.2, 2.43.4 and 2.44.1 and later in their series): a git command the installer runs in a checkout that is a partial clone can then fetch the objects it lacks, running the program the checkout's configuration names for that. Update git, or give a full clone."
 }
 
 # Whether a folder is a stack from before the marker file existed: it has the

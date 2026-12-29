@@ -2,7 +2,7 @@
 // listed there). Sealed against the git settings that run programs: no system or user configuration
 // (GIT_CONFIG_NOSYSTEM, GIT_CONFIG_GLOBAL=/dev/null), none injected through the environment (GIT_CONFIG_PARAMETERS,
 // GIT_CONFIG_COUNT), none of git's location variables (GIT_EXEC_PATH and GIT_COMMON_DIR among them); no fetch of a
-// partial clone's missing objects (GIT_NO_LAZY_FETCH, which git 2.45.0 and later honour, and 2.39.4, 2.40.2, 2.41.1,
+// partial clone's missing objects (GIT_NO_LAZY_FETCH, which git 2.45.0 and later honor, and 2.39.4, 2.40.2, 2.41.1,
 // 2.42.2, 2.43.4 and 2.44.1 and later in their series); no template folder (GIT_TEMPLATE_DIR empty); no hooks, no
 // fsmonitor, no credential helper and no SSH command (core.sshCommand empty: git can't start it; GIT_SSH_COMMAND
 // removed); no password program or prompt (GIT_ASKPASS empty, which git takes before core.askPass and SSH_ASKPASS;

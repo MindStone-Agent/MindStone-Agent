@@ -223,13 +223,26 @@ async function projectState() {
   }
   if (!gitInfo.isDirectory()) { state.problem = `${gitPath} is not a folder`; return state; }
   // An entry is .git's mount when it is at .git, or at another spelling that is the same folder as .git (same device and
-  // inode), which only a case-insensitive folder has. On a case-sensitive folder another spelling is another name.
+  // inode), as every spelling is on a case-insensitive folder. On a case-sensitive folder another spelling is another name.
+  // A case-insensitive folder lists .git under one name only, so a spelling the folder's listing names as an entry of its
+  // own (a link or a mount point on a case-sensitive folder, even one that leads to .git) isn't taken as .git's mount.
   let gitMounted = false;
+  let listed;
   for (const mountPath of gitMounts) {
     if (mountPath === gitPath) {
       gitMounted = true;
       break;
     }
+    if (listed === undefined) {
+      try {
+        listed = new Set(await readdir(PROJECT_DIR));
+      } catch (error) {
+        state.gitReadOnly = false;
+        state.problem = `${PROJECT_DIR} can't be listed (${error?.code ?? "error"})`;
+        return state;
+      }
+    }
+    if (listed.has(basename(mountPath))) continue;
     let seen;
     try {
       seen = await stat(mountPath);

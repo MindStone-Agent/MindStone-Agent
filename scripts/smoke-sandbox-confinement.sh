@@ -125,7 +125,14 @@ start_server() {
   pid=$!
   PIDS+=("${pid}")
   for _ in $(seq 1 600); do
-    curl -fs "http://127.0.0.1:${port}/health" >/dev/null 2>&1 && return 0
+    if curl -fs "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+      # Run on the host, the server must not stop the host's processes when a command ends (#848): it logs its decision
+      # once, before it listens. Without "reaping off" there, stop here, before any command is sent.
+      if grep -q '^\[mindstone-sandbox\] reaping off: ' "${TMP_DIR}/server-${port}.log" && ! grep -q '^\[mindstone-sandbox\] reaping on' "${TMP_DIR}/server-${port}.log"; then
+        return 0
+      fi
+      echo "the exec server on ${port} did not log \"reaping off\" before its first command, so nothing was sent to it; its log: $(cat "${TMP_DIR}/server-${port}.log")" >&2; exit 1
+    fi
     if ! kill -0 "${pid}" 2>/dev/null; then
       echo "the exec server on ${port} exited before it answered; its log: $(cat "${TMP_DIR}/server-${port}.log"); listening on ${port}: $(port_holder "${port}")" >&2; exit 1
     fi
@@ -308,6 +315,13 @@ if [[ ! -e "${PROJECT}/.GIT" ]]; then
   mkdir "${PROJECT}/.GIT"
   bad_server git-variant-case-sensitive-folder "${PROJECT}/.git is not mounted on its own" "/ ro" "${WS} rw" "${PROJECT} rw" "${PROJECT}/.GIT ro,relatime"
   rmdir "${PROJECT}/.GIT"
+  # A name of its own that leads to .git (the same device and inode, as on a case-insensitive folder): the folder lists
+  # it, so its read-only entry isn't .git's mount either, while .git itself is reachable through the read-write project
+  # mount (here .git is unwritable by mode only, so the check for a writable spelling can't catch it).
+  ln -s .git "${PROJECT}/.GIT"
+  check "(C12) git-variant-case-sensitive-link setup: .GIT is a link to .git, the same folder" '[[ -L "${PROJECT}/.GIT" && "${PROJECT}/.GIT" -ef "${PROJECT}/.git" ]]'
+  bad_server git-variant-case-sensitive-link "${PROJECT}/.git is not mounted on its own" "/ ro" "${WS} rw" "${PROJECT} rw" "${PROJECT}/.GIT ro,relatime"
+  rm -f "${PROJECT}/.GIT"
 else
   echo "note: this folder is case-insensitive, so the case-sensitive .git-spelling legs run only on a case-sensitive one"
 fi
@@ -551,7 +565,7 @@ setting husky "git runs its hooks from the folder (core.hookspath = .husky/_, lo
 setting hookspath-abs "git runs its hooks from the folder (core.hookspath = ${PROJECT}/tools/hooks, local configuration, set in .git/config)" core.hooksPath "${PROJECT}/tools/hooks"
 setting hookspath-host "git runs its hooks from the folder (core.hookspath = ${HOST_PROJECT}/.githooks, local configuration, set in .git/config)" core.hooksPath "${HOST_PROJECT}/.githooks"
 setting hookspath-tilde "git runs its hooks from the folder (core.hookspath = ~/game/.githooks, local configuration, set in .git/config)" core.hooksPath "~/game/.githooks"
-# The host's name for the project written with "//", "/./" or "x/..", or "~/./": the same folder (#613, round 7).
+# The host's name for the project written with "//", "/./" or "x/..", or "~/./": the same folder (#613).
 HOST_PARENT="${HOST_PROJECT%/*}"; HOST_NAME="${HOST_PROJECT##*/}"
 setting hookspath-host-doubleslash "git runs its hooks from the folder (core.hookspath = ${HOST_PARENT}//${HOST_NAME}/.githooks, local configuration, set in .git/config)" core.hooksPath "${HOST_PARENT}//${HOST_NAME}/.githooks"
 setting hookspath-host-dotslash "git runs its hooks from the folder (core.hookspath = ${HOST_PARENT}/./${HOST_NAME}/.githooks, local configuration, set in .git/config)" core.hooksPath "${HOST_PARENT}/./${HOST_NAME}/.githooks"
@@ -561,11 +575,11 @@ setting hookspath-tilde-dotdot "git runs its hooks from the folder (core.hookspa
 setting include-host-doubleslash "git reads configuration from the folder (include.path = ${HOST_PARENT}//${HOST_NAME}/team.gitconfig, local configuration, set in .git/config)" include.path "${HOST_PARENT}//${HOST_NAME}/team.gitconfig"
 setting fsmonitor-host-doubleslash "git runs a command from the folder (core.fsmonitor = ${HOST_PARENT}//${HOST_NAME}/tools/fsmon.sh, local configuration, set in .git/config)" core.fsmonitor "${HOST_PARENT}//${HOST_NAME}/tools/fsmon.sh"
 # A host path whose ".." follows a link the agent made: the walk's reading (the link, then "..") is in the folder even
-# where the folded text names the folder itself; the stricter reading wins (#613, round 8).
+# where the folded text names the folder itself; the stricter reading wins (#613).
 mkdir -p "${PROJECT}/sub/dir"; ln -s sub/dir "${PROJECT}/L"
 setting include-host-link-dotdot "git reads configuration from the folder (include.path = ${HOST_PROJECT}/L/.., local configuration, set in .git/config)" include.path "${HOST_PROJECT}/L/.."
 rm -f "${PROJECT}/L"; rm -rf "${PROJECT}/sub"
-# An SSH option's value names a file in the folder (NAME=value read by its value; #613, round 7).
+# An SSH option's value names a file in the folder (NAME=value read by its value; #613).
 setting ssh-option-value "git runs a command from the folder (core.sshcommand = ssh -o IdentityAgent=./tools/agent.sock, local configuration, set in .git/config)" core.sshCommand "ssh -o IdentityAgent=./tools/agent.sock"
 ln -s "${PROJECT}" "${OUTSIDE}/plink"
 setting hookspath-link "git runs its hooks from the folder (core.hookspath = ${OUTSIDE}/plink/hooks, local configuration, set in .git/config)" core.hooksPath "${OUTSIDE}/plink/hooks"
@@ -596,7 +610,7 @@ setting_at shell-ifs "${SHELLCMD} (core.pager = sh\${IFS}p.sh, local configurati
 setting_at shell-param-join "${SHELLCMD} (core.pager = sh \${X}p.sh, local configuration, set in .git/config)" p.sh core.pager 'sh ${X}p.sh'
 setting_at shell-ansi-c "${SHELLCMD} (core.pager = sh \$'p.sh', local configuration, set in .git/config)" p.sh core.pager "sh \$'p.sh'"
 setting_at shell-ansi-c-plain "${SHELLCMD} (core.pager = sh \$'p', local configuration, set in .git/config)" p core.pager "sh \$'p'"
-# Each kind of shell syntax on its own (the parts the round-4 hand mutants took out), and single-quote joins.
+# Each kind of shell syntax on its own (the parts earlier hand mutants took out), and single-quote joins.
 setting_at shell-subshell "${SHELLCMD} (core.pager = (sh p.sh), local configuration, set in .git/config)" p.sh core.pager '(sh p.sh)'
 setting_at shell-backquote "${SHELLCMD} (core.pager = less \`sh p.sh\`, local configuration, set in .git/config)" p.sh core.pager 'less `sh p.sh`'
 setting_at shell-substitution "${SHELLCMD} (core.pager = less \$(sh p.sh), local configuration, set in .git/config)" p.sh core.pager 'less $(sh p.sh)'
@@ -796,7 +810,7 @@ expect_unusable "(C21) hooks-link-dangling" "git runs its hooks from the folder 
 chmod -R u+w "${PROJECT}/.git"; rm -f "${PROJECT}/.git/hooks/pre-push"; mv "${PROJECT}/.git/hooks" "${PROJECT}/.git/hooks.real"; mkdir -p "${PROJECT}/githooks"; ln -s ../githooks "${PROJECT}/.git/hooks"; chmod -R a-w "${PROJECT}/.git"
 expect_unusable "(C21) hooks-dir-link" "git runs its hooks from the folder (.git/hooks leads to githooks in the folder), ${HOOK_LINK}"
 chmod -R u+w "${PROJECT}/.git"; rm -f "${PROJECT}/.git/hooks"; mv "${PROJECT}/.git/hooks.real" "${PROJECT}/.git/hooks"; chmod -R a-w "${PROJECT}/.git"; rm -rf "${PROJECT}/githooks" "${PROJECT}/scripts"
-# The host's name for the project in a link's target, written with "//", "/./" or "x/.." (#613, round 7).
+# The host's name for the project in a link's target, written with "//", "/./" or "x/.." (#613).
 for form in doubleslash dotslash dotdot; do
   case "${form}" in doubleslash) t="${HOST_PARENT}//${HOST_NAME}" ;; dotslash) t="${HOST_PARENT}/./${HOST_NAME}" ;; dotdot) t="${HOST_PARENT}/x/../${HOST_NAME}" ;; esac
   chmod -R u+w "${PROJECT}/.git"; ln -s "${t}/scripts/pc" "${PROJECT}/.git/hooks/pre-commit"; chmod -R a-w "${PROJECT}/.git"
@@ -809,7 +823,7 @@ chmod -R u+w "${PROJECT}/.git"; ln -s "~/./${HOST_NAME}/scripts/pc" "${PROJECT}/
 call "${P_PROJECT}" /v1/write "$(printf '{"path":%s,"content":"x"}' "$(jstr "${PROJECT}/src/after.py")")"
 check "(C21) hooks-link-tilde-dot: a link to ~/./... is a relative path outside the folder: usable" '[[ "${status}" == 204 ]]'
 rm -f "${PROJECT}/src/after.py"; chmod -R u+w "${PROJECT}/.git"; rm -f "${PROJECT}/.git/hooks/pre-commit"; chmod -R a-w "${PROJECT}/.git"
-# A hook that is a link into a loop of links: 40 links count as in (fail closed; #613, round 7).
+# A hook that is a link into a loop of links: 40 links count as in (fail closed; #613).
 ln -s "${OUTSIDE}/loop-b" "${OUTSIDE}/loop-a"; ln -s "${OUTSIDE}/loop-a" "${OUTSIDE}/loop-b"
 chmod -R u+w "${PROJECT}/.git"; ln -s "${OUTSIDE}/loop-a" "${PROJECT}/.git/hooks/pre-commit"; chmod -R a-w "${PROJECT}/.git"
 expect_unusable "(C21) hooks-link-loop" "git runs its hooks from the folder (.git/hooks/pre-commit leads to ${OUTSIDE}/loop-"
@@ -850,7 +864,7 @@ check "(C11) without a project HOME is the workspace, as before" '[[ "$(decode <
 call "${P_LEGACY}" /v1/project '{}'
 check "(C11) /v1/project says no project" '[[ "${status}" == 200 && "${body}" == *"\"project\":null"* ]]'
 
-echo "== (C13) never as root =="
+echo "== (C13) not as root =="
 cat >"${TMP_DIR}/as-root.mjs" <<'EOF'
 // Test-only: makes this process report the ids the harness asks for (no product seam).
 const want = process.env.FAKE_IDS ?? "";
