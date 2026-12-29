@@ -63,6 +63,8 @@ json.dump({"version": 2, "agents": [
 open(d + "/agents/ua-e1/IDENTITY.md", "w").write("# ua-e1\n")
 PY
 
+# EC27 asks for a restart: with no supervisor declared it is refused, and nothing exits.
+unset MINDSTONE_AGENT_SUPERVISOR
 ./scripts/start-gateway.sh >>"${LOG_DIR}/gateway.log" 2>&1 &
 gateway_pid=$!
 for _ in $(seq 1 60); do curl -s "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done

@@ -857,7 +857,7 @@ Manual/live validation still pending:
 
 ## Error codes (`/admin/*` and `/user/*`, #845)
 
-Every error answer (status 400 or above) on a path under `/admin` or `/user` is a JSON object with `ok: false`, `error` (a sentence a person can act on) and `code` (a stable value a caller can act on), plus any fields its route adds. The status and `error` are the same as they were before the code was added, so a caller that reads only those sees the same answer. Act on `code`: `error` is written for people and can be reworded.
+Every error answer (status 400 or above) on a path under `/admin` or `/user` is a JSON object with `ok: false`, `error` (a sentence a person can act on) and `code` (a stable value a caller can act on), plus any fields its route adds. The Teams Admin list's refusals (`POST /admin/teams/admins`) carry `code` without `error`. `code` sits beside the route's status and `error` and changes neither, so a caller that reads only those is unaffected. Act on `code`: `error` is written for people and can be reworded.
 
 - A route's own code is kept as it is.
 - An admin write refused for a reason its audit line records (`reason` in `<dataDir>/admin/audit.jsonl`) answers with that reason as its code.
@@ -865,7 +865,7 @@ Every error answer (status 400 or above) on a path under `/admin` or `/user` is 
 - The checks that run before any route (the service token, signed identity, the admin credential and role, Users' agents off) carry their codes on every path under `/admin` and `/user`.
 - Paths outside `/admin` and `/user` are unchanged.
 
-`packages/mindstone-gateway/src/api-error-codes.ts` holds this list, and `npm run check:api-error-codes` keeps the two equal and every code here one a route sends.
+`packages/mindstone-gateway/src/api-error-codes.ts` holds this list. `npm run check:api-error-codes` keeps the two equal, and checks that every code the routes send is listed and every listed code is one a route sends (`scripts/check-api-error-codes.mjs` names the sources it reads).
 
 | Code | Family | Meaning |
 |---|---|---|
@@ -888,7 +888,6 @@ Every error answer (status 400 or above) on a path under `/admin` or `/user` is 
 | `already_queued` | /admin/approvals | The send is already queued, so rejecting it wouldn't stop it. |
 | `already_undone` | /admin/memory, /user/agents/<id>/… | The learned memory was already undone, or an undone copy of it is already kept. |
 | `answers_connectors` | /admin/agents | Connectors answer as this agent, so it can't be removed until another agent is the default. |
-| `approval_not_found` | /admin/approvals | No proposed action has this id. |
 | `approval_unavailable` | /user/agents | No proposed action with that id belongs to this agent and owner. |
 | `approve_running` | /admin/approvals | Another approve of this proposed action is still running. |
 | `auth_json_unreadable` | /admin/providers | Pi's isolated auth.json can't be read on the host. |
@@ -919,7 +918,7 @@ Every error answer (status 400 or above) on a path under `/admin` or `/user` is 
 | `console_key_missing` | /admin/users-agents | The gateway has no usable Console signing key configured. |
 | `console_not_signing` | /admin/users-agents | The request is not signed with a Console key the gateway has configured. |
 | `control_characters` | /admin/user | The text holds control characters that USER.md does not allow. |
-| `conversation_invalid` | /user/agents/<id>/… | The conversation id in the path is not one line of 1 to 256 characters. |
+| `conversation_invalid` | /admin/conversations, /user/agents/<id>/… | The conversation id in the path is not one line of 1 to 256 characters. |
 | `credential_refused` | /admin/connectors | A Teams credential setting names a gateway credential or another connector's token. |
 | `default_skill` | /admin/skill-defaults | The list names qa, which this route never turns off. |
 | `delegate_unknown` | /admin/agents | A pair names an agent id that is not another agent on this install. |
@@ -927,7 +926,7 @@ Every error answer (status 400 or above) on a path under `/admin` or `/user` is 
 | `draft_not_found` | /admin/skills | No skill draft has this id. |
 | `empty_document` | /admin/knowledgebases | The document is empty. |
 | `endpoint_not_found` | /admin/*, /user/* | No route answers this path and method. |
-| `etag` | /admin/config, /admin/user, /admin/users-agents | What the request changes (the config, USER.md, the Users' agents switch) changed since it was read: the If-Match etag doesn't match. |
+| `etag` | /admin/config, /admin/user, /admin/users-agents | What the request changes (the config, USER.md, the Users' agents switch) changed since it was read: the If-Match etag doesn't match. The agent routes and the price table send stale for the same case. |
 | `etag_required` | /admin/agents, /admin/usage, /admin/user, /user/agents | The change needs the strong If-Match etag it was read with, and none was sent (or it was * or weak). |
 | `failed_dependency` | generic | The generic code for a 424 whose route names no code of its own. |
 | `field_invalid` | /admin/agents | A field has the wrong type or value, or the route does not take that field. |
@@ -956,8 +955,9 @@ Every error answer (status 400 or above) on a path under `/admin` or `/user` is 
 | `ingest_failed` | /admin/knowledgebases | Indexing the knowledge base failed. |
 | `ingest_running` | /admin/knowledgebases | This knowledge base is already being ingested. |
 | `install_failed` | /admin/approvals, /admin/skills | The skill can't be installed on the gateway host. |
-| `internal_error` | every /admin and /user route | The gateway hit an internal error. The message never holds its details. Also the generic code for a 500. |
+| `internal_error` | every /admin and /user route | The gateway hit an internal error. Also the generic code for a 500. |
 | `invalid` | /admin/*, /user/agents/<id>/… | A value in the request isn't one the route takes (a field, its type or its form). The message says which. |
+| `invalid_body` | /admin/users-agents | The body isn't { enabled?, maxAgentsPerUser? } with at least one of them, or enabled isn't true or false. |
 | `invalid_config` | /admin/tools/shell, /admin/users-agents | The config with the change doesn't validate, so nothing is written. |
 | `invalid_document` | /admin/knowledgebases | The document isn't one the route takes: an unknown field, a title that isn't a .md or .txt file name, or content that isn't text. |
 | `invalid_files` | /admin/skills | The skill's files are malformed, don't match its manifest, or break the skill file rules. |
@@ -980,7 +980,7 @@ Every error answer (status 400 or above) on a path under `/admin` or `/user` is 
 | `mcp_timeout` | /admin/mcp | The MCP server doesn't answer in time. |
 | `mcp_too_large` | /admin/mcp | The MCP server's answer is larger than the client reads. |
 | `memory_exists` | /admin/approvals, /user/agents | The proposed memory file already exists. Approve with force to overwrite it. |
-| `memory_not_found` | /admin/memory, /user/agents/<id>/… | No memory that can be weighted has this id. |
+| `memory_not_found` | /admin/memory, /user/agents/<id>/… | No memory with this id that the caller can weight or undo. |
 | `method_not_allowed` | /admin/agents, /user/agents, /user/agents/<id>/…, /user/teams/* | The route doesn't take this HTTP method. Also the generic code for a 405. |
 | `model_fixed` | /user/agents | An agent's model cannot be changed after creation. |
 | `model_list_invalid` | /user/agents | The install's routing.availableModels list cannot be read, so no model can be chosen. |
@@ -1012,7 +1012,7 @@ Every error answer (status 400 or above) on a path under `/admin` or `/user` is 
 | `not_api_key` | /admin/auth | The provider is signed in on the host, not with an API key, so it can't be changed here. |
 | `not_checked` | /admin/memory | The model isn't the one the last memory check reported missing. |
 | `not_configured` | /admin/connectors | Teams has no saved settings to test. |
-| `not_found` | /admin/*, /user/* | The thing the request names doesn't exist (a persona, provider, secret, server, tool, document or agent). Also the generic code for a 404. |
+| `not_found` | /admin/*, /user/* | The thing the request names doesn't exist (a proposed action, skill, persona, provider, secret, server, tool, document or agent). Also the generic code for a 404. |
 | `not_latest` | /admin/updates | The version is not the newer release the last update check found. |
 | `not_linked` | /user/teams/* | The caller has no Teams link, so there is no link to change. |
 | `not_on` | /admin/skill-defaults | The list names a skill that is not a built-in skill that is on. |
@@ -1072,9 +1072,8 @@ Every error answer (status 400 or above) on a path under `/admin` or `/user` is 
 | `skill_draft` | /admin/skills | The draft cannot be built: a draft or installed skill with that id exists, or the fields do not compose. |
 | `skill_exists` | /admin/approvals, /admin/skills | A skill with this id is already installed (and force isn't set, or a persona's new skill can't replace it). |
 | `skill_has_files` | /admin/approvals | The installed skill has files, so a chat proposal can't replace it. |
-| `skill_not_found` | /admin/skills | No skill with this id loads from the source asked for. |
 | `source_exists` | /admin/knowledgebases | A source with this name already exists in the knowledge base. |
-| `stale` | /admin/agents, /admin/usage, /user/agents | What the request changes changed since it was read: the etag no longer matches. |
+| `stale` | /admin/agents, /admin/usage, /user/agents | What the request changes changed since it was read: the etag no longer matches. The config, USER.md and the Users' agents switch send etag for the same case. |
 | `state_changed` | /admin/skill-defaults | The skills changed since the note's etag was read. |
 | `store` | /admin/memory, /user/agents/<id>/… | The memory's weight settings cannot be written safely (state unreadable, odd front matter, or a linked file). |
 | `store_failed` | /admin/knowledgebases | The document can't be written on the gateway host. Trying again may work. |

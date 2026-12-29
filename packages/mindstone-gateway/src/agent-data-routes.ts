@@ -510,7 +510,7 @@ export async function learnedUndoAnswer(store: AgentDataStore, input: {
     // User agent's store is its owner's.
     const undoViewer = input.viewerKey;
     const undo = undoLearnedMemory({ config: loaded.config, paths: store.paths, id, include: ({ sessionKey }) => { if (store.store === "user") return true; const owner = learnedMemoryOwnerKey(sessionKey); return owner === INSTALL_OWNER_KEY || owner === undoViewer; } });
-    if (!undo.ok) return refused(undo.status, { error: undo.error }, { reason: undo.status === 404 ? "not_found" : "already_undone", target: "memory_learned", id });
+    if (!undo.ok) return refused(undo.status, { error: undo.error, code: undo.status === 404 ? "memory_not_found" : "already_undone" }, { reason: undo.status === 404 ? "not_found" : "already_undone", target: "memory_learned", id });
     try {
       input.unindexMemoryFiles(loaded.config, [undo.file], store.paths);
     } catch (error) {

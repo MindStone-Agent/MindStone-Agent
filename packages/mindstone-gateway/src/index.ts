@@ -3353,7 +3353,8 @@ function enforceGatewayAuth(req: IncomingMessage, res: ServerResponse): boolean 
   const loadedConfig = readGatewayConfigFile(configPath);
   // No config has loaded yet: refused (503) until one does.
   if (!loadedConfig.config) {
-    sendJson(res, 503, { ok: false, error: NO_CONFIG_LOADED, code: "config_not_loaded" });
+    // #845: the code on /admin and /user only; other paths answer as they always have.
+    sendJson(res, 503, { ok: false, error: NO_CONFIG_LOADED, ...(codedApiResponses.has(res) ? { code: "config_not_loaded" } : {}) });
     return false;
   }
   const requirement = resolveGatewayAuthRequirement({
@@ -3366,8 +3367,9 @@ function enforceGatewayAuth(req: IncomingMessage, res: ServerResponse): boolean 
   sendJson(
     res,
     decision.status,
-    // #845: a credential that is missing or wrong (401), or gateway.auth set in a way that can't be used (500).
-    { ok: false, error: decision.reason, code: decision.status === 401 ? "gateway_auth_required" : "gateway_auth_misconfigured" },
+    // #845, on /admin and /user only: a credential that is missing or wrong (401), or gateway.auth set in a way that
+    // can't be used (500). Other paths answer as they always have.
+    { ok: false, error: decision.reason, ...(codedApiResponses.has(res) ? { code: decision.status === 401 ? "gateway_auth_required" : "gateway_auth_misconfigured" } : {}) },
     decision.challenge ? { "www-authenticate": decision.challenge } : {},
   );
   return false;
@@ -5894,7 +5896,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
       const conversationId = conversationIdOf(planPath[1]!);
       if (!userId || conversationId === undefined) {
-        sendJson(res, 400, { ok: false, error: "a plan needs x-mindstone-user-id and a conversation id", code: "user_id_required" });
+        sendJson(res, 400, { ok: false, error: "a plan needs x-mindstone-user-id and a conversation id", code: userId ? "conversation_invalid" : "user_id_required" });
         return;
       }
       // Keyed as a chat turn is (requestAudience): the owner by role header "admin", or with no role header at all.
@@ -6303,7 +6305,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // A User agent's proposal is the same "no match" as one that doesn't exist (#391), and never makes a prefix ambiguous.
     const action = new ApprovalStore().get(approvalMatch[1]!, (entry) => approvalVisibleTo(entry, undefined));
     if (!action) {
-      sendJson(res, 404, { ok: false, error: `no proposed action matches id "${approvalMatch[1]}"`, code: "approval_not_found" });
+      sendJson(res, 404, { ok: false, error: `no proposed action matches id "${approvalMatch[1]}"`, code: "not_found" });
       return;
     }
     // A persona's listed workflows with their steps (#125 review): what the
@@ -6389,7 +6391,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     if (!loaded.ok) {
-      sendJson(res, 404, { ok: false, error: publicSkillText(loaded.error, skillsDir), code: "skill_not_found" });
+      sendJson(res, 404, { ok: false, error: publicSkillText(loaded.error, skillsDir), code: "not_found" });
       return;
     }
     // `outline`: SKILL.md is only the outline the fields make, so an editor sends no instructions

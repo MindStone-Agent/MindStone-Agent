@@ -34,7 +34,6 @@ export const API_ERROR_CODES: Readonly<Record<string, ApiErrorCodeEntry>> = {
   already_queued: { family: "/admin/approvals", meaning: "The send is already queued, so rejecting it wouldn't stop it." },
   already_undone: { family: "/admin/memory, /user/agents/<id>/…", meaning: "The learned memory was already undone, or an undone copy of it is already kept." },
   answers_connectors: { family: "/admin/agents", meaning: "Connectors answer as this agent, so it can't be removed until another agent is the default." },
-  approval_not_found: { family: "/admin/approvals", meaning: "No proposed action has this id." },
   approval_unavailable: { family: "/user/agents", meaning: "No proposed action with that id belongs to this agent and owner." },
   approve_running: { family: "/admin/approvals", meaning: "Another approve of this proposed action is still running." },
   auth_json_unreadable: { family: "/admin/providers", meaning: "Pi's isolated auth.json can't be read on the host." },
@@ -65,7 +64,7 @@ export const API_ERROR_CODES: Readonly<Record<string, ApiErrorCodeEntry>> = {
   console_key_missing: { family: "/admin/users-agents", meaning: "The gateway has no usable Console signing key configured." },
   console_not_signing: { family: "/admin/users-agents", meaning: "The request is not signed with a Console key the gateway has configured." },
   control_characters: { family: "/admin/user", meaning: "The text holds control characters that USER.md does not allow." },
-  conversation_invalid: { family: "/user/agents/<id>/…", meaning: "The conversation id in the path is not one line of 1 to 256 characters." },
+  conversation_invalid: { family: "/admin/conversations, /user/agents/<id>/…", meaning: "The conversation id in the path is not one line of 1 to 256 characters." },
   credential_refused: { family: "/admin/connectors", meaning: "A Teams credential setting names a gateway credential or another connector's token." },
   default_skill: { family: "/admin/skill-defaults", meaning: "The list names qa, which this route never turns off." },
   delegate_unknown: { family: "/admin/agents", meaning: "A pair names an agent id that is not another agent on this install." },
@@ -73,7 +72,7 @@ export const API_ERROR_CODES: Readonly<Record<string, ApiErrorCodeEntry>> = {
   draft_not_found: { family: "/admin/skills", meaning: "No skill draft has this id." },
   empty_document: { family: "/admin/knowledgebases", meaning: "The document is empty." },
   endpoint_not_found: { family: "/admin/*, /user/*", meaning: "No route answers this path and method." },
-  etag: { family: "/admin/config, /admin/user, /admin/users-agents", meaning: "What the request changes (the config, USER.md, the Users' agents switch) changed since it was read: the If-Match etag doesn't match." },
+  etag: { family: "/admin/config, /admin/user, /admin/users-agents", meaning: "What the request changes (the config, USER.md, the Users' agents switch) changed since it was read: the If-Match etag doesn't match. The agent routes and the price table send stale for the same case." },
   etag_required: { family: "/admin/agents, /admin/usage, /admin/user, /user/agents", meaning: "The change needs the strong If-Match etag it was read with, and none was sent (or it was * or weak)." },
   failed_dependency: { family: "generic", meaning: "The generic code for a 424 whose route names no code of its own." },
   field_invalid: { family: "/admin/agents", meaning: "A field has the wrong type or value, or the route does not take that field." },
@@ -102,8 +101,9 @@ export const API_ERROR_CODES: Readonly<Record<string, ApiErrorCodeEntry>> = {
   ingest_failed: { family: "/admin/knowledgebases", meaning: "Indexing the knowledge base failed." },
   ingest_running: { family: "/admin/knowledgebases", meaning: "This knowledge base is already being ingested." },
   install_failed: { family: "/admin/approvals, /admin/skills", meaning: "The skill can't be installed on the gateway host." },
-  internal_error: { family: "every /admin and /user route", meaning: "The gateway hit an internal error. The message never holds its details. Also the generic code for a 500." },
+  internal_error: { family: "every /admin and /user route", meaning: "The gateway hit an internal error. Also the generic code for a 500." },
   invalid: { family: "/admin/*, /user/agents/<id>/…", meaning: "A value in the request isn't one the route takes (a field, its type or its form). The message says which." },
+  invalid_body: { family: "/admin/users-agents", meaning: "The body isn't { enabled?, maxAgentsPerUser? } with at least one of them, or enabled isn't true or false." },
   invalid_config: { family: "/admin/tools/shell, /admin/users-agents", meaning: "The config with the change doesn't validate, so nothing is written." },
   invalid_document: { family: "/admin/knowledgebases", meaning: "The document isn't one the route takes: an unknown field, a title that isn't a .md or .txt file name, or content that isn't text." },
   invalid_files: { family: "/admin/skills", meaning: "The skill's files are malformed, don't match its manifest, or break the skill file rules." },
@@ -126,7 +126,7 @@ export const API_ERROR_CODES: Readonly<Record<string, ApiErrorCodeEntry>> = {
   mcp_timeout: { family: "/admin/mcp", meaning: "The MCP server doesn't answer in time." },
   mcp_too_large: { family: "/admin/mcp", meaning: "The MCP server's answer is larger than the client reads." },
   memory_exists: { family: "/admin/approvals, /user/agents", meaning: "The proposed memory file already exists. Approve with force to overwrite it." },
-  memory_not_found: { family: "/admin/memory, /user/agents/<id>/…", meaning: "No memory that can be weighted has this id." },
+  memory_not_found: { family: "/admin/memory, /user/agents/<id>/…", meaning: "No memory with this id that the caller can weight or undo." },
   method_not_allowed: { family: "/admin/agents, /user/agents, /user/agents/<id>/…, /user/teams/*", meaning: "The route doesn't take this HTTP method. Also the generic code for a 405." },
   model_fixed: { family: "/user/agents", meaning: "An agent's model cannot be changed after creation." },
   model_list_invalid: { family: "/user/agents", meaning: "The install's routing.availableModels list cannot be read, so no model can be chosen." },
@@ -158,7 +158,7 @@ export const API_ERROR_CODES: Readonly<Record<string, ApiErrorCodeEntry>> = {
   not_api_key: { family: "/admin/auth", meaning: "The provider is signed in on the host, not with an API key, so it can't be changed here." },
   not_checked: { family: "/admin/memory", meaning: "The model isn't the one the last memory check reported missing." },
   not_configured: { family: "/admin/connectors", meaning: "Teams has no saved settings to test." },
-  not_found: { family: "/admin/*, /user/*", meaning: "The thing the request names doesn't exist (a persona, provider, secret, server, tool, document or agent). Also the generic code for a 404." },
+  not_found: { family: "/admin/*, /user/*", meaning: "The thing the request names doesn't exist (a proposed action, skill, persona, provider, secret, server, tool, document or agent). Also the generic code for a 404." },
   not_latest: { family: "/admin/updates", meaning: "The version is not the newer release the last update check found." },
   not_linked: { family: "/user/teams/*", meaning: "The caller has no Teams link, so there is no link to change." },
   not_on: { family: "/admin/skill-defaults", meaning: "The list names a skill that is not a built-in skill that is on." },
@@ -218,9 +218,8 @@ export const API_ERROR_CODES: Readonly<Record<string, ApiErrorCodeEntry>> = {
   skill_draft: { family: "/admin/skills", meaning: "The draft cannot be built: a draft or installed skill with that id exists, or the fields do not compose." },
   skill_exists: { family: "/admin/approvals, /admin/skills", meaning: "A skill with this id is already installed (and force isn't set, or a persona's new skill can't replace it)." },
   skill_has_files: { family: "/admin/approvals", meaning: "The installed skill has files, so a chat proposal can't replace it." },
-  skill_not_found: { family: "/admin/skills", meaning: "No skill with this id loads from the source asked for." },
   source_exists: { family: "/admin/knowledgebases", meaning: "A source with this name already exists in the knowledge base." },
-  stale: { family: "/admin/agents, /admin/usage, /user/agents", meaning: "What the request changes changed since it was read: the etag no longer matches." },
+  stale: { family: "/admin/agents, /admin/usage, /user/agents", meaning: "What the request changes changed since it was read: the etag no longer matches. The config, USER.md and the Users' agents switch send etag for the same case." },
   state_changed: { family: "/admin/skill-defaults", meaning: "The skills changed since the note's etag was read." },
   store: { family: "/admin/memory, /user/agents/<id>/…", meaning: "The memory's weight settings cannot be written safely (state unreadable, odd front matter, or a linked file)." },
   store_failed: { family: "/admin/knowledgebases", meaning: "The document can't be written on the gateway host. Trying again may work." },
@@ -305,7 +304,8 @@ export function refusalCode(body: Record<string, unknown>, reason: unknown): str
 /** The body as sent: a JSON object with no `code` gets its status's generic code; anything else is left as it is. */
 export function withApiErrorCode(status: number, body: unknown): unknown {
   if (!body || typeof body !== "object" || Array.isArray(body)) return body;
-  if (typeof (body as { code?: unknown }).code === "string") return body;
+  const own = (body as { code?: unknown }).code;
+  if (typeof own === "string") return body;
   return { ...(body as Record<string, unknown>), code: genericApiErrorCode(status) };
 }
 

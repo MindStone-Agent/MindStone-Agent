@@ -391,7 +391,8 @@ await group("D0", async () => {
     rows.push({ label, status: r.status, body: masked(r.text) });
     // Always on, with no base build: the exact fields of the answer, so a field added to (or dropped from) an admin
     // memory answer fails here, not only against D0_BASE.
-    const want = r.status >= 400 ? "top=error,ok" : MEMORY_SHAPES[label.replace(/^(on|off) /, "")];
+    // An error answer carries its code beside its message (#845).
+    const want = r.status >= 400 ? "top=code,error,ok" : MEMORY_SHAPES[label.replace(/^(on|off) /, "")];
     const got = shapeOf(r.json);
     if (want === undefined) F("D0", `no expected fields for the admin memory answer "${label}": ${got}`);
     else if (got !== want) F("D0", `the fields of the admin memory answer "${label}" changed: ${got} (wanted ${want})`);

@@ -3,54 +3,76 @@
 //   codes" in docs/gateway/API_REFERENCE.md hold the same rows in the same order: each code with its route family and
 //   meaning, word for word.
 // - Every generic code (GENERIC_CODES) is on the list.
-// - Every code the routes write as a literal is on the list: a `code: "..."` in the files that answer /admin and /user
-//   (index.ts only from the admin handlers to the end of their helpers, and its service-token and body checks), a
-//   refuse helper's code argument, and the audit reason of an admin write's refuse or refused, which is that answer's
-//   code (api-error-codes.ts refusalCode).
-// - No code is listed that nothing sends: each one is written somewhere in the gateway's or core's source as a quoted
-//   literal outside the list itself, or is a generic code.
+// - Every code the routes send is on the list. Read from:
+//   - the files that answer /admin and /user (ROUTE_FILES), whole, and index.ts from the admin handlers to the request
+//     handler (the admin routes, their constants, helpers and body readers), its service-token and identity checks and
+//     the /admin and /user dispatch: each `code: "..."`, each code argument of a refuse helper, each listed code in a
+//     constant map (`"...": "<code>"`), and each audit reason of a refuse or refused whose body names no code of its
+//     own (that reason is the answer's code: api-error-codes.ts refusalCode);
+//   - the core and gateway types whose codes a route passes on as they are (CODE_SOURCES): each error class's code
+//     argument, and the Users' agents switch's refusal codes.
+// - Every listed code is one a route sends: it is found in one of those places (or among the codes of CODE_FILES,
+//   which build the results the routes answer with), or it is a generic code. A word quoted anywhere else in the
+//   source doesn't count.
 //   node scripts/check-api-error-codes.mjs             checks the tree
 //   node scripts/check-api-error-codes.mjs --selftest  also shows each check failing on a broken copy
 // Prints one line per problem; exit 1 when there is one. Ends with "API error codes check passed." only when it
 // reached its end.
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { dirname, join, relative } from "node:path";
+import { dirname, join } from "node:path";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const gw = join(root, "packages/mindstone-gateway/src");
-const read = (path) => readFileSync(path, "utf8");
+const read = (path) => readFileSync(join(root, path), "utf8");
+const GW = "packages/mindstone-gateway/src";
+const CORE = "packages/mindstone-core/src";
 
 /** The files that answer /admin and /user requests, whole. */
-const ROUTE_FILES = ["user-api.ts", "agents-api.ts", "agents-write.ts", "agent-data-routes.ts", "users-agents-api.ts", "usage-ledger.ts", "admin-api.ts", "identity-signature.ts"];
-/** index.ts: the parts that answer /admin and /user, each from a line that starts with the first text to the line before the second. */
+const ROUTE_FILES = ["user-api.ts", "agents-api.ts", "agents-write.ts", "agent-data-routes.ts", "users-agents-api.ts", "usage-ledger.ts", "admin-api.ts", "identity-signature.ts"].map((name) => `${GW}/${name}`);
+/** index.ts: the parts that answer /admin and /user, each from the first text to the second. */
 const INDEX_PARTS = [
   ["function sendJson(", "function sendHtml("],
   ["function sendIdentityRefusal(", "type GatewayRpcRequest = {"],
-  ["async function handlePriceTableRequest(", "function normalizeConfirmation("],
-  ["async function readAdminBody(", "\n}\n"],
+  ["async function handlePriceTableRequest(", "async function handleRequest("],
   ["  if (url.pathname === \"/admin\" || url.pathname.startsWith(\"/admin/\")) {", "  if (req.method === \"GET\" && url.pathname === \"/status\") {"],
 ];
-
-function sourceTree(dirs) {
-  const files = [];
-  const walk = (dir) => {
-    for (const name of readdirSync(dir)) {
-      const path = join(dir, name);
-      if (statSync(path).isDirectory()) { if (name !== "node_modules" && name !== "dist") walk(path); }
-      else if (name.endsWith(".ts") && !name.endsWith(".d.ts")) files.push(path);
-    }
-  };
-  for (const dir of dirs) walk(dir);
-  return files;
-}
+/**
+ * Types whose codes the routes pass on as they are: an error class's code argument (the argument at `arg` of each
+ * `new <name>(`), or a function's (`<name>(<status>, "<code>"`). `unsent` names codes the type can hold that no route
+ * sends, each with why.
+ */
+const CODE_SOURCES = [
+  // Error classes, thrown in core and in index.ts's admin routes: `new <name>(message, "<code>", status)`.
+  { files: [`${CORE}/mcp/registry.ts`, `${GW}/index.ts`], name: "McpRegistryError", arg: 1 },
+  { files: [`${CORE}/persona/compose.ts`, `${GW}/index.ts`], name: "PersonaComposeError", arg: 1 },
+  { files: [`${CORE}/knowledgebase/documents.ts`, `${GW}/index.ts`], name: "KbDocumentError", arg: 1 },
+  { files: [`${CORE}/workflow/validate.ts`, `${GW}/index.ts`], name: "WorkflowWriteError", arg: 1 },
+  {
+    files: [`${CORE}/channels/approval-actions.ts`, `${GW}/index.ts`],
+    name: "ApprovalActionError",
+    arg: 1,
+    // Thrown only when an option is left out, and the gateway's approve (approveAdminCard) always passes them.
+    unsent: ["no_config", "no_personas_dir", "no_persona_references", "no_skills_dir", "no_rename_writer"],
+  },
+  // The Users' agents switch: `refusal(<status>, "<code>", text)`.
+  { files: [`${CORE}/multi-user/switch.ts`], name: "refusal", arg: 1, call: "status" },
+  // The identity check's refusals: every code of its union.
+  { files: [`${GW}/identity-signature.ts`], union: "IdentityRefusalCode" },
+  // A code constant index.ts sends on /user (the agent check).
+  { files: [`${GW}/index.ts`], constant: "AGENT_UNAVAILABLE_CODE" },
+];
+/**
+ * Files whose results the routes answer with, code for code: skills, the disabled list, skill defaults, the
+ * classification reset, updates and the Teams Admin list. Their `code:` and `reason:` values count as sent.
+ */
+const CODE_FILES = [`${CORE}/skills/artifacts.ts`, `${CORE}/skills/disabled.ts`, `${CORE}/skills/defaults-note.ts`, `${GW}/classification-gate.ts`, `${GW}/update-apply.ts`, `${CORE}/channels/teams-admin-list.ts`];
 
 function indexParts(text) {
   return INDEX_PARTS.map(([start, end]) => {
     const from = text.indexOf(start);
-    if (from < 0) return { problem: `index.ts: "${start}" not found` };
+    if (from < 0) return { problem: `index.ts: "${start.trim()}" not found` };
     const to = text.indexOf(end, from + start.length);
-    if (to < 0) return { problem: `index.ts: "${end}" not found after "${start}"` };
+    if (to < 0) return { problem: `index.ts: "${end.trim()}" not found after "${start.trim()}"` };
     return { text: text.slice(from, to) };
   });
 }
@@ -90,17 +112,82 @@ function docRows(text) {
   return { rows };
 }
 
-/** Literal codes a route writes in this text: `code: "x"`, a refuse helper's code argument, an admin refusal's audit reason. */
+const WORD = /^[a-z][a-z0-9_]*$/;
+const quoted = (text) => [...text.matchAll(/"([a-z][a-z0-9_]*)"/g)].map((m) => m[1]);
+
+/** The codes a route writes in this text (see the header). */
 function routeLiterals(text) {
   const out = new Set();
-  for (const m of text.matchAll(/\bcode: "([a-z][a-z0-9_]*)"/g)) out.add(m[1]);
+  // A code in a body (not a type's field: `readonly code: "..."`): a literal, or each literal of a conditional.
+  for (const m of text.matchAll(/(?<!readonly )\bcode: ("[a-z][a-z0-9_]*"|[^,}\n]*\?[^,}\n]*)/g)) for (const word of quoted(m[1])) out.add(word);
   for (const m of text.matchAll(/\b(?:refuse|listRefused)\(\d{3}, "([a-z][a-z0-9_]*)"/g)) out.add(m[1]);
+  // The skill defaults note's refusals: `conflict("<code>", text)`.
+  for (const m of text.matchAll(/\bconflict\("([a-z][a-z0-9_]*)"/g)) out.add(m[1]);
+  // A refusal a helper returns for a route to send (`{ status, error, reason: "<code>" }`), not an audit line.
+  for (const line of text.split("\n")) {
+    if (!/\berror: /.test(line) || /\bcode: /.test(line) || /appendAdminAudit|audit\(/.test(line) || /\brefused?\(/.test(line)) continue;
+    for (const m of line.matchAll(/\breason: ("[a-z][a-z0-9_]*")/g)) for (const word of quoted(m[1])) out.add(word);
+  }
+  // A constant map of codes (MCP_CLIENT_FAILURE_CODES): `  key: "code",` lines inside a `..._CODES` object.
+  for (const m of text.matchAll(/\n(?:export )?const [A-Z_]*_CODES[^=]*= \{\n([\s\S]*?)\n\};/g)) for (const word of [...m[1].matchAll(/: "([a-z][a-z0-9_]*)",/g)].map((x) => x[1])) out.add(word);
   // A refuse or refused call on one line whose body names no code: its audit object's reason is its answer's code.
   for (const line of text.split("\n")) {
     if (!/\brefused?\(/.test(line) || /\bcode: /.test(line)) continue;
-    for (const m of line.matchAll(/\breason: "([a-z][a-z0-9_]*)"/g)) out.add(m[1]);
+    for (const m of line.matchAll(/\breason: ([^,}]*)/g)) for (const word of quoted(m[1])) out.add(word);
   }
   return out;
+}
+
+/** The argument at `index` of the call that opens at `open` (the "("), or undefined: strings, templates and nesting kept whole. */
+function argumentAt(text, open, index) {
+  const args = [];
+  let depth = 0, current = "", i = open + 1, quote = null;
+  const templates = [];
+  for (; i < text.length; i += 1) {
+    const c = text[i];
+    if (quote) {
+      current += c;
+      if (c === "\\") { current += text[i + 1] ?? ""; i += 1; continue; }
+      if (quote === "`" && c === "$" && text[i + 1] === "{") { templates.push(depth); quote = null; depth += 1; current += "{"; i += 1; continue; }
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") { quote = c; current += c; continue; }
+    if (c === "(" || c === "[" || c === "{") { depth += 1; current += c; continue; }
+    if (c === ")" || c === "]" || c === "}") {
+      if (depth === 0) { args.push(current); break; }
+      depth -= 1;
+      current += c;
+      if (c === "}" && templates.length && templates[templates.length - 1] === depth) { templates.pop(); quote = "`"; }
+      continue;
+    }
+    if (c === "," && depth === 0) { args.push(current); current = ""; continue; }
+    current += c;
+  }
+  const arg = args[index]?.trim();
+  return arg;
+}
+
+/** The codes a code source can send: its literal code arguments (or union members, or constant), less its `unsent` ones. */
+function sourceCodes(source, text) {
+  const codes = new Set();
+  if (source.union) {
+    const body = new RegExp(`type ${source.union} =([^;]*);`).exec(text)?.[1] ?? "";
+    for (const word of quoted(body)) codes.add(word);
+  } else if (source.constant) {
+    const value = new RegExp(`const ${source.constant} = "([a-z][a-z0-9_]*)"`).exec(text)?.[1];
+    if (value) codes.add(value);
+  } else {
+    const opener = source.call ? new RegExp(`\\b${source.name}\\(\\d{3}, `, "g") : new RegExp(`\\bnew ${source.name}\\(`, "g");
+    for (const m of text.matchAll(opener)) {
+      const open = m.index + m[0].indexOf("(");
+      const arg = source.call ? `"${/"([a-z][a-z0-9_]*)"/.exec(m[0] + text.slice(m.index + m[0].length, m.index + m[0].length + 80))?.[1] ?? ""}"` : argumentAt(text, open, source.arg);
+      const literal = arg && /^"([a-z][a-z0-9_]*)"$/.exec(arg)?.[1];
+      if (literal) codes.add(literal);
+    }
+  }
+  for (const code of source.unsent ?? []) codes.delete(code);
+  return codes;
 }
 
 export function check(files) {
@@ -125,33 +212,38 @@ export function check(files) {
   }
   for (const code of generic.codes) if (!listed.has(code)) problems.push(`the generic code ${code} isn't on the list`);
 
-  // What the routes write.
-  const written = new Map();
-  const note = (code, where) => { if (!written.has(code)) written.set(code, where); };
+  // What the routes send.
+  const sent = new Map();
+  const note = (code, where) => { if (!sent.has(code)) sent.set(code, where); };
   for (const [name, text] of Object.entries(files.routes)) for (const code of routeLiterals(text)) note(code, name);
   for (const part of indexParts(files.index)) {
     if (part.problem) { problems.push(part.problem); continue; }
     for (const code of routeLiterals(part.text)) note(code, "index.ts");
   }
-  for (const [code, where] of written) if (!listed.has(code)) problems.push(`${where} sends ${code}, which isn't on the list`);
+  for (const source of CODE_SOURCES) {
+    const label = source.name ?? source.union ?? source.constant;
+    const codes = new Set(source.files.flatMap((file) => [...sourceCodes(source, files.sources[file] ?? "")]));
+    if (codes.size === 0) problems.push(`${source.files.join(", ")}: no ${label} code found`);
+    for (const code of codes) note(code, label);
+  }
+  for (const [code, where] of sent) if (!listed.has(code)) problems.push(`${where} sends ${code}, which isn't on the list`);
 
-  // Nothing listed that nothing sends.
-  const elsewhere = files.tree.replace(files.codes, "");
+  // Nothing listed that no route sends: found above, or a code of the results the routes answer with, or generic.
+  const built = new Set(Object.values(files.codeFiles).flatMap((text) => [...text.matchAll(/\b(?:code|reason): ([^,;}\n]*)/g)].flatMap((m) => quoted(m[1]))));
   for (const row of list.rows) {
-    if (generic.codes.includes(row.code)) continue;
-    if (!elsewhere.includes(`"${row.code}"`) && !elsewhere.includes(`\`${row.code}\``)) problems.push(`${row.code} is listed, but no source sends it`);
+    if (!sent.has(row.code) && !built.has(row.code) && !generic.codes.includes(row.code)) problems.push(`${row.code} is listed, but no route sends it`);
   }
   return problems;
 }
 
 function loadFiles() {
-  const tree = sourceTree([gw, join(root, "packages/mindstone-core/src")]);
   return {
-    codes: read(join(gw, "api-error-codes.ts")),
-    doc: read(join(root, "docs/gateway/API_REFERENCE.md")),
-    index: read(join(gw, "index.ts")),
-    routes: Object.fromEntries(ROUTE_FILES.map((name) => [name, read(join(gw, name))])),
-    tree: tree.map((path) => `// ${relative(root, path)}\n${read(path)}`).join("\n"),
+    codes: read(`${GW}/api-error-codes.ts`),
+    doc: read("docs/gateway/API_REFERENCE.md"),
+    index: read(`${GW}/index.ts`),
+    routes: Object.fromEntries(ROUTE_FILES.map((path) => [path.split("/").pop(), read(path)])),
+    sources: Object.fromEntries([...new Set(CODE_SOURCES.flatMap((source) => source.files))].map((file) => [file, read(file)])),
+    codeFiles: Object.fromEntries(CODE_FILES.map((path) => [path, read(path)])),
   };
 }
 
@@ -162,23 +254,40 @@ if (problems.length) {
   console.log(`API error codes check failed: ${problems.length} problem(s).`);
   process.exit(1);
 }
-console.log(`ok: ${listRows(files.codes).rows.length} codes, listed in API_REFERENCE.md in the same order, every code the routes write listed, none unsent`);
+console.log(`ok: ${listRows(files.codes).rows.length} codes, listed in API_REFERENCE.md in the same order; every code the routes send is listed, and every listed code is sent`);
 
 if (process.argv.includes("--selftest")) {
   const firstRow = /\n {2}([a-z][a-z0-9_]*): \{ family: "[^"]+", meaning: "([^"]+)" \},/.exec(files.codes);
+  const addRow = (code) => files.codes.replace("export const API_ERROR_CODES: Readonly<Record<string, ApiErrorCodeEntry>> = {\n", `export const API_ERROR_CODES: Readonly<Record<string, ApiErrorCodeEntry>> = {\n  ${code}: { family: "x", meaning: "x" },\n`);
+  const dropFromRoutes = (code) => {
+    const strip = (text) => text.split(`"${code}"`).join('"selftest_gone"');
+    return {
+      ...files,
+      index: strip(files.index),
+      routes: Object.fromEntries(Object.entries(files.routes).map(([name, text]) => [name, strip(text)])),
+      sources: Object.fromEntries(Object.entries(files.sources).map(([name, text]) => [name, strip(text)])),
+      codeFiles: Object.fromEntries(Object.entries(files.codeFiles).map(([name, text]) => [name, strip(text)])),
+    };
+  };
   const breaks = [
     ["a doc row's meaning reworded", { ...files, doc: files.doc.replace(`| \`${firstRow[1]}\` |`, `| \`${firstRow[1]}\` | x |`) }, "row "],
     ["a doc row missing", { ...files, doc: files.doc.replace(new RegExp(`\\n\\| \`${firstRow[1]}\` \\|[^\\n]*`), "") }, "row "],
     ["a code a route sends, not listed", { ...files, routes: { ...files.routes, "user-api.ts": `${files.routes["user-api.ts"]}\nconst x = { code: "selftest_unlisted" };\n` } }, "selftest_unlisted, which isn't on the list"],
     ["an admin refusal's reason, not listed", { ...files, index: files.index.replace("async function handlePriceTableRequest(", "async function handlePriceTableRequest(\n  refuse(400, { error: \"x\" }, { reason: \"selftest_reason\" });") }, "selftest_reason, which isn't on the list"],
-    ["a listed code that nothing sends", { ...files, codes: files.codes.replace("export const API_ERROR_CODES: Readonly<Record<string, ApiErrorCodeEntry>> = {\n", "export const API_ERROR_CODES: Readonly<Record<string, ApiErrorCodeEntry>> = {\n  selftest_unsent: { family: \"x\", meaning: \"x\" },\n"), doc: files.doc }, "selftest_unsent is listed, but no source sends it"],
+    ["a constant body's code past the admin handlers, not listed", { ...files, index: files.index.replace('error: CONFIG_UNREADABLE, code: "config_unreadable" }', 'error: CONFIG_UNREADABLE, code: "selftest_constant" }') }, "selftest_constant, which isn't on the list"],
+    ["a code map's code, not listed", { ...files, index: files.index.replace('  timeout: "mcp_timeout",', '  timeout: "selftest_mapped",') }, "selftest_mapped, which isn't on the list"],
+    ["a core error class's code, not listed", { ...files, sources: { ...files.sources, [`${CORE}/mcp/registry.ts`]: files.sources[`${CORE}/mcp/registry.ts`] + '\nthrow new McpRegistryError(`x ${"y"}, z`, "selftest_core", 400);\n' } }, "selftest_core, which isn't on the list"],
+    ["an identity refusal code, not listed", { ...files, sources: { ...files.sources, [`${GW}/identity-signature.ts`]: files.sources[`${GW}/identity-signature.ts`].replace("export type IdentityRefusalCode =", 'export type IdentityRefusalCode =\n  | "selftest_identity"') } }, "selftest_identity, which isn't on the list"],
+    ["a Users' agents refusal code, not listed", { ...files, sources: { ...files.sources, [`${CORE}/multi-user/switch.ts`]: `${files.sources[`${CORE}/multi-user/switch.ts`]}\nreturn refusal(409, "selftest_switch", "x");\n` } }, "selftest_switch, which isn't on the list"],
+    ["a listed code that nothing sends", { ...files, codes: addRow("selftest_unsent") }, "selftest_unsent is listed, but no route sends it"],
+    ["a listed common word that no route sends any more", dropFromRoutes("running"), "running is listed, but no route sends it"],
     ["a generic code not listed", { ...files, codes: files.codes.replace('  503: "service_unavailable",', '  503: "selftest_generic",') }, "the generic code selftest_generic isn't on the list"],
   ];
   let bad = 0;
   for (const [name, broken, expect] of breaks) {
     const found = check(broken);
     if (found.some((problem) => problem.includes(expect))) console.log(`ok selftest: ${name} fails`);
-    else { bad += 1; console.log(`FAIL selftest: ${name} passes (${found.join("; ") || "no problem found"})`); }
+    else { bad += 1; console.log(`FAIL selftest: ${name} passes (${found.slice(0, 3).join("; ") || "no problem found"})`); }
   }
   if (bad) {
     console.log(`API error codes check failed: ${bad} selftest break(s) not caught.`);

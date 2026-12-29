@@ -1,8 +1,8 @@
 // The rows of scripts/smoke-api-error-codes.sh (#845): the gateway's /admin/* and /user/* error answers carry the code
 // docs/gateway/API_REFERENCE.md lists, beside the message they always had. Run by the .sh, which starts the gateway.
 //   EC1  the service token: missing or wrong, on /admin and /user (gateway_auth_required)
-//   EC2  the admin gate: the admin credential, the admin role, the admin API off (admin_credential_required,
-//        admin_role_required, admin_api_disabled), on /admin and on /user
+//   EC2  the admin gate: the admin credential and the admin API off (admin_credential_required, admin_api_disabled), on
+//        /admin and on /user; the admin role (admin_role_required), on /admin (/user takes any role)
 //   EC3  /user: Users' agents off (user_api_disabled, with the plain "not found" text; the unlink still answers 200),
 //        a route that doesn't exist on /user and on /admin (endpoint_not_found), no user named (user_required)
 //   EC4  an admin write: no x-mindstone-user-id (user_id_required), a body that isn't JSON or isn't an object
@@ -14,9 +14,28 @@
 //   EC10 /user/agents: a name refused (name_invalid), another User's agent (agent_unavailable)
 //   EC11 /user/agents/<id>/…: an agent's data route refused with an audit reason (invalid), another User's agent
 //   EC12 /admin/usage: a non-admin with no user (user_id_required), the price table for a non-admin (admin_role_required)
-//   EC13 an answer whose route names no code gets its status's generic code (bad_request, method_not_allowed)
-//   EC14 a path outside /admin and /user keeps its answer as it was: no code added
+//   EC13 an answer whose route names no code gets its status's generic code (bad_request, method_not_allowed), on
+//        /admin and on /user
+//   EC14 a path outside /admin and /user has no code added: a route that doesn't exist, and the service token's refusal
 //   EC15 every /admin and /user error answer this run saw has a code from API_REFERENCE.md's list
+//   One row per route family, each refused at a check of the family's own (advanced: the permission is never granted):
+//   EC16 /admin/mcp: a server removed (advanced)
+//   EC17 /admin/agents: a new agent with a field the route doesn't take (field_invalid)
+//   EC18 /admin/providers: an enterprise endpoint kind that doesn't exist (unknown_kind)
+//   EC19 /admin/auth: a provider that takes no API key (unknown_provider)
+//   EC20 /admin/secrets: a secret deleted (advanced)
+//   EC21 /admin/knowledgebases: pasted text into the shared Documents (unsupported_kind)
+//   EC22 /admin/updates: an update request withdrawn when none waits (no_request)
+//   EC23 /admin/connectors: the Teams test (advanced)
+//   EC24 /admin/skill-defaults: a trim naming qa (default_skill)
+//   EC25 /admin/tools/shell: shell tools set (advanced)
+//   EC26 /admin/onboarding: setup finished (advanced)
+//   EC27 /admin/restart: a restart with no supervisor declared (no_supervisor)
+//   EC28 /admin/classification: a conversation's level reset, classification on for the row (advanced); off, no route
+//   EC29 /admin/conversations: a plan for an id that isn't one (conversation_invalid), with no user (user_id_required),
+//        for a conversation with no plan (plan_not_found)
+//   EC30 /admin/memory: an embedding provider checked (advanced)
+//   EC31 /admin/users-agents: the switch with an empty body (invalid_body), and turned on (advanced)
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { IDENTITY_HEADERS, signedHeaders } from "./lib/sign-identity.mjs";
@@ -128,8 +147,8 @@ try {
 // EC7: the admin reads' not found.
 for (const [method, path, error, code] of [
   ["GET", "/admin/files/f-0000000000000000", "no such file, or it has expired", "file_not_found"],
-  ["GET", "/admin/approvals/00000000-0000-4000-8000-000000000000", 'no proposed action matches id "00000000-0000-4000-8000-000000000000"', "approval_not_found"],
-  ["GET", "/admin/skills/no-such-skill", /no-such-skill/, "skill_not_found"],
+  ["GET", "/admin/approvals/00000000-0000-4000-8000-000000000000", 'no proposed action matches id "00000000-0000-4000-8000-000000000000"', "not_found"],
+  ["GET", "/admin/skills/no-such-skill", /no-such-skill/, "not_found"],
   ["GET", "/admin/personas/no-such-persona", 'no persona named "no-such-persona" that loads', "persona_not_found"],
   ["GET", "/admin/workflows/no-such-workflow", 'no workflow named "no-such-workflow" that loads', "workflow_not_found"],
   ["DELETE", "/admin/skills/drafts/no-such-draft", 'no draft named "no-such-draft"', "draft_not_found"],
@@ -159,10 +178,79 @@ refused("EC12", "the price table for a non-admin", await call("GET", "/admin/usa
 refused("EC13", "a log read with a bad line count", await call("GET", "/admin/logs?lines=0", as("user-a")), 400, "lines must be a whole number from 1 to 500", "bad_request");
 refused("EC13", "the usage report with a bad grouping", await call("GET", "/admin/usage/summary?groupBy=nope", as("user-a")), 400, /groupBy is one of/, "bad_request");
 refused("EC13", "the Users' agents switch with POST", await call("POST", "/admin/users-agents", as("user-a"), {}), 405, "Users' agents are read with GET and switched with PUT", "method_not_allowed");
+refused("EC13", "a User agent's learned memories with a bad limit", await call("GET", "/user/agents/ua-e1/memory/learned?limit=0", as("user-e", "user")), 400, "limit is a whole number from 1 to 100; before is a learned memory id", "bad_request");
 
 // EC14: outside /admin and /user, the answer is as it was.
 const outside = await call("GET", "/no-such-route", as("user-a"));
 if (outside.status !== 404 || outside.text !== JSON.stringify({ ok: false, error: "not found" }, null, 2)) F("EC14", `a path outside /admin and /user: ${outside.status} ${outside.text}`);
+for (const path of ["/v1/models", "/status"]) {
+  const noToken = await call("GET", path, {}, undefined, { token: null });
+  if (noToken.status !== 401 || noToken.text !== JSON.stringify({ ok: false, error: "missing or invalid bearer token" }, null, 2)) F("EC14", `no service token on ${path}: ${noToken.status} ${noToken.text}`);
+}
+
+// EC16 to EC31: one row per route family, each refused at a check of that family's own, before anything is changed.
+// The advanced-settings permission is never granted in this run, so a write that needs it is refused with advanced.
+
+// EC16: /admin/mcp.
+refused("EC16", "removing an MCP server without the advanced-settings permission", await call("DELETE", "/admin/mcp/servers/ec-none", as("user-a")), 403, "changing MCP servers needs the advanced-settings permission", "advanced");
+
+// EC17: /admin/agents.
+refused("EC17", "a new agent with a field the route doesn't take", await call("POST", "/admin/agents", as("user-a"), { bogus: 1 }), 422, "bogus isn't a field of this route. It takes: name, purpose, model, persona, access, talks, pairs, askSelf, identity.", "field_invalid");
+
+// EC18: /admin/providers.
+refused("EC18", "an enterprise endpoint kind that doesn't exist", await call("POST", "/admin/providers/enterprise/no-such-kind", as("user-a"), {}), 404, "unknown enterprise endpoint kind: no-such-kind", "unknown_kind");
+
+// EC19: /admin/auth.
+refused("EC19", "a provider that takes no API key", await call("POST", "/admin/auth/no-such-provider", as("user-a"), { secret: "ec-key" }), 404, "not a hosted provider that takes an API key: no-such-provider", "unknown_provider");
+
+// EC20: /admin/secrets.
+refused("EC20", "deleting a secret without the advanced-settings permission", await call("DELETE", "/admin/secrets/ec-no-such-secret", as("user-a")), 403, "deleting a secret needs the advanced-settings permission", "advanced");
+
+// EC21: /admin/knowledgebases.
+refused("EC21", "pasted text into the shared Documents", await call("POST", "/admin/knowledgebases/documents/sources", as("user-a"), { kind: "text", name: "ec", text: "x" }), 400, 'Only documents can be added to this knowledge base: send kind "document" with the file\'s name as title and its text as content.', "unsupported_kind");
+
+// EC22: /admin/updates.
+refused("EC22", "withdrawing an update request when none waits", await call("DELETE", "/admin/updates/request", as("user-a")), 404, "no update request is waiting", "no_request");
+
+// EC23: /admin/connectors.
+refused("EC23", "testing Teams without the advanced-settings permission", await call("POST", "/admin/connectors/teams/test", as("user-a"), {}), 403, "testing the Teams settings needs the advanced-settings permission", "advanced");
+
+// EC24: /admin/skill-defaults (no note is closed on a fresh install, so a trim reaches the list's own checks).
+refused("EC24", "a trim naming qa", await call("POST", "/admin/skill-defaults/trim", as("user-a"), { skills: ["qa"], etag: "ec-etag" }), 400, "qa is on by default and isn't turned off here; use Disable on the Skills page", "default_skill");
+
+// EC25: /admin/tools/shell.
+refused("EC25", "shell tools off without the advanced-settings permission", await call("PUT", "/admin/tools/shell", as("user-a"), { mode: "off" }), 403, "changing shell tools needs the advanced-settings permission", "advanced");
+
+// EC26: /admin/onboarding.
+refused("EC26", "finishing setup without the advanced-settings permission", await call("POST", "/admin/onboarding/complete", as("user-a"), {}), 403, "finishing setup needs the advanced-settings permission", "advanced");
+
+// EC27: /admin/restart. Only with no supervisor declared (the .sh unsets it): a declared one could restart the gateway.
+const statusNow = await call("GET", "/admin/status", as("user-a"));
+if (statusNow.status !== 200 || statusNow.json?.supervisor !== null) F("EC27", `a supervisor is declared (${statusNow.status} ${JSON.stringify(statusNow.json?.supervisor)}), so the restart isn't asked for`);
+else refused("EC27", "a restart with no supervisor", await call("POST", "/admin/restart", as("user-a"), {}), 409, "no supervisor is declared for this gateway, so it can't restart itself; restart it on the gateway host (mindstone gateway restart, or the box's own service command)", "no_supervisor");
+
+// EC28: /admin/classification. The reset route exists only with classification on: on for this row, then as it was.
+const classificationBefore = JSON.parse(readFileSync(CONFIG, "utf8")).classification;
+const resetPath = `/admin/classification/sessions/${"0".repeat(32)}/reset`;
+editConfig((c) => { c.classification = { enabled: true }; });
+try {
+  refused("EC28", "a classification reset without the advanced-settings permission", await call("POST", resetPath, as("user-a"), {}), 403, "resetting a conversation's classification level needs the advanced-settings permission", "advanced");
+} finally {
+  editConfig((c) => { if (classificationBefore === undefined) delete c.classification; else c.classification = classificationBefore; });
+}
+refused("EC28", "control: classification as it was, the reset route doesn't exist", await call("POST", resetPath, as("user-a"), {}), 404, "unknown admin endpoint", "endpoint_not_found");
+
+// EC29: /admin/conversations.
+refused("EC29", "a plan for a conversation id that isn't one", await call("GET", `/admin/conversations/${"a".repeat(300)}/plan`, as("user-a")), 400, "a plan needs x-mindstone-user-id and a conversation id", "conversation_invalid");
+refused("EC29", "a plan with no user id", await call("GET", "/admin/conversations/c1/plan", ADMIN), 400, "a plan needs x-mindstone-user-id and a conversation id", "user_id_required");
+refused("EC29", "a conversation with no plan", await call("GET", "/admin/conversations/c1/plan", as("user-a")), 404, "no plan for that conversation", "plan_not_found");
+
+// EC30: /admin/memory (EC4's checks on /admin/memory/settings are the admin API's, before the route's own).
+refused("EC30", "a memory check without the advanced-settings permission", await call("POST", "/admin/memory/check", as("user-a"), { embeddingProvider: "ollama:nomic-embed-text" }), 403, "checking an embedding provider needs the advanced-settings permission", "advanced");
+
+// EC31: /admin/users-agents (EC13's 405 is the generic code).
+refused("EC31", "the Users' agents switch with an empty body", await call("PUT", "/admin/users-agents", as("user-a"), {}), 400, "the body must be { enabled?: true or false, maxAgentsPerUser?: a whole number from 1 to 1000 }, with at least one", "invalid_body");
+refused("EC31", "the Users' agents switch without the advanced-settings permission", await call("PUT", "/admin/users-agents", as("user-a"), { enabled: true }), 403, "switching Users' agents needs the advanced-settings permission", "advanced");
 
 // EC15: every /admin and /user error answer this run saw has a documented code.
 let checked = 0;
@@ -178,4 +266,4 @@ if (failures.length) {
   for (const failure of failures) console.error(failure);
   process.exit(1);
 }
-console.log(`ok: EC1 to EC15 (${checked} error answers, each with a documented code)`);
+console.log(`ok: EC1 to EC31 (${checked} error answers, each with a documented code)`);

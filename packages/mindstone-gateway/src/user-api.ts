@@ -360,8 +360,8 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
   const configPath = resolveConfigPath(process.env, paths);
   const config = deps.readConfig(configPath).config;
   // Off (or no config has ever loaded): the routes don't exist, the gateway's own "not found" text with code
-  // user_api_disabled (#845). One is kept (#491): a person's unlink, so the Console can end a Teams link made while Users' agents were on (deleting
-  // the account), and the link never routes again when they're turned back on.
+  // user_api_disabled (#845). One is kept (#491): a person's unlink, so the Console can end a Teams link made while
+  // Users' agents were on (deleting the account), and the link never routes again when they're turned back on.
   const unlinkWhileOff = url.pathname === "/user/teams/link" && req.method === "DELETE";
   if (!multiUserEnabled(config) && !unlinkWhileOff) return deps.sendJson(res, 404, USER_API_DISABLED);
   // The role as the identity check recorded it (#394), as the gateway's other any-role routes (usage, a plan) read it.
