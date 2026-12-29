@@ -8,11 +8,12 @@
 // - With STUB_LONG_WINDOW set, a request over that many tokens is refused as a real provider refuses it:
 //   HTTP 400, "This model's maximum context length is N tokens...". With STUB_COUNT_COMPLETION=1 the
 //   request's max_completion_tokens (or max_tokens) counts against the window too, as some providers do.
-// - Each request is recorded to STUB_LONG_RECORD as one JSON line: its kind, the TURN markers and
-//   STUB-SUMMARY sentinels it carried, its message count and size. What the model was sent, not
+// - Each request is recorded to STUB_LONG_RECORD as one JSON line: its kind, when it arrived (at, ms), the TURN
+//   markers and STUB-SUMMARY sentinels it carried, its message count and size. What the model was sent, not
 //   what the caller logged.
+// - With STUB_DELAY_FILE set, while that file exists a turn's reply waits the milliseconds written in it.
 // Prints {"port": N} once listening; runs until killed.
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 
 const RECORD = process.env.STUB_LONG_RECORD;
@@ -26,6 +27,9 @@ const RICH = process.env.STUB_RICH === "1";
 // as a model writing a long answer does; with STUB_LENGTH_EVERY=K, only every K-th turn reply does.
 const LENGTH_BELOW = Number(process.env.STUB_LENGTH_BELOW ?? 0);
 const LENGTH_EVERY = Number(process.env.STUB_LENGTH_EVERY ?? 1);
+// STUB_DELAY_FILE: while that file exists, a turn's reply (not a summary's) waits the milliseconds written in it, so
+// two conversations' turns are in flight at the same time (#510).
+const DELAY_FILE = process.env.STUB_DELAY_FILE;
 let turnReplies = 0;
 /** What a provider counts for an image part (the same 4,800 characters Pi estimates). */
 const IMAGE_CHARS = 4800;
@@ -120,6 +124,7 @@ const server = createServer((req, res) => {
         RECORD,
         `${JSON.stringify({
           kind: isSummary ? "summary" : "turn",
+          at: Date.now(),
           stream: parsed.stream === true,
           messageCount: conversation.length,
           chars: allText.length,
@@ -146,43 +151,48 @@ const server = createServer((req, res) => {
     if (lengthStop) reply = `${reply} ${"and so the long answer goes on ".repeat(Math.ceil((completionBudget * 4) / 31))}`.slice(0, completionBudget * 4);
     const completionTokens = lengthStop ? completionBudget : Math.ceil(reply.length / 4);
     const usage = { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens };
-    if (richCall && parsed.stream) {
-      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
-      const base = { id: "chatcmpl-stub", object: "chat.completion.chunk", created, model };
-      const thinking = `Thinking about ${userMarkers.at(-1) ?? "this"}: ` + "weighing the options carefully ".repeat(40);
-      const call = { index: 0, id: `call_${Date.now()}`, type: "function", function: { name: richTool, arguments: JSON.stringify({ note: `checking ${userMarkers.at(-1) ?? ""}`.trim() }) } };
-      for (const chunk of [
-        { ...base, choices: [{ index: 0, delta: { role: "assistant", reasoning_content: thinking }, finish_reason: null }] },
-        { ...base, choices: [{ index: 0, delta: { tool_calls: [call] }, finish_reason: null }] },
-        { ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
-        { ...base, choices: [], usage },
-      ]) res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-      res.write("data: [DONE]\n\n");
-      res.end();
-      return;
-    }
-    if (parsed.stream) {
-      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
-      const base = { id: "chatcmpl-stub", object: "chat.completion.chunk", created, model };
-      for (const chunk of [
-        { ...base, choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] },
-        { ...base, choices: [{ index: 0, delta: { content: reply }, finish_reason: null }] },
-        { ...base, choices: [{ index: 0, delta: {}, finish_reason: lengthStop ? "length" : "stop" }] },
-        { ...base, choices: [], usage },
-      ]) res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-      res.write("data: [DONE]\n\n");
-      res.end();
-      return;
-    }
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({
-      id: "chatcmpl-stub",
-      object: "chat.completion",
-      created,
-      model,
-      choices: [{ index: 0, message: { role: "assistant", content: reply }, finish_reason: "stop" }],
-      usage,
-    }));
+    const answer = () => {
+      if (richCall && parsed.stream) {
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+        const base = { id: "chatcmpl-stub", object: "chat.completion.chunk", created, model };
+        const thinking = `Thinking about ${userMarkers.at(-1) ?? "this"}: ` + "weighing the options carefully ".repeat(40);
+        const call = { index: 0, id: `call_${Date.now()}`, type: "function", function: { name: richTool, arguments: JSON.stringify({ note: `checking ${userMarkers.at(-1) ?? ""}`.trim() }) } };
+        for (const chunk of [
+          { ...base, choices: [{ index: 0, delta: { role: "assistant", reasoning_content: thinking }, finish_reason: null }] },
+          { ...base, choices: [{ index: 0, delta: { tool_calls: [call] }, finish_reason: null }] },
+          { ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+          { ...base, choices: [], usage },
+        ]) res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      if (parsed.stream) {
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+        const base = { id: "chatcmpl-stub", object: "chat.completion.chunk", created, model };
+        for (const chunk of [
+          { ...base, choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] },
+          { ...base, choices: [{ index: 0, delta: { content: reply }, finish_reason: null }] },
+          { ...base, choices: [{ index: 0, delta: {}, finish_reason: lengthStop ? "length" : "stop" }] },
+          { ...base, choices: [], usage },
+        ]) res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        id: "chatcmpl-stub",
+        object: "chat.completion",
+        created,
+        model,
+        choices: [{ index: 0, message: { role: "assistant", content: reply }, finish_reason: "stop" }],
+        usage,
+      }));
+    };
+    const delayMs = !isSummary && DELAY_FILE && existsSync(DELAY_FILE) ? Number(readFileSync(DELAY_FILE, "utf8")) || 0 : 0;
+    if (delayMs > 0) setTimeout(answer, delayMs);
+    else answer();
   });
 });
 

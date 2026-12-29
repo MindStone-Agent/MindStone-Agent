@@ -6,14 +6,18 @@
 #      "Context window pruned" event is written for exactly the turns whose request left messages out, and its
 #      counts are what was sent.
 #   2. auto_compact: when Pi summarizes, the transcript records it, on the turn it happened, with its reason.
+#   3. Two conversations at once, with the same sliding window: the window's cut is told only to the turn of the
+#      session it cut. "pair-a" is long enough to be cut on every turn; each of its last four turns starts while a turn
+#      of the short "pair-b" is waiting for its reply (the stub holds turn replies 1.5 s, and records when each request
+#      arrived, which shows the overlap). "pair-b" is never cut, so it gets no pruned event.
 # Each check prints "FAIL <name>" when it fails (scripts/smoke-context-events-mutation.sh reads them).
-# Binds gateway port base+133; the stub picks a free port. Synthetic key only, no live model.
+# Binds gateway port base+148; the stub picks a free port. Synthetic key only, no live model.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-context-events.XXXXXX")"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
-GATEWAY_PORT="$((SMOKE_PORT_BASE + 133))"
+GATEWAY_PORT="$((SMOKE_PORT_BASE + 148))"
 cleanup() {
   for pid in ${gateway_pid:-} ${stub_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; done
   if [[ -n "${CONTEXT_EVENTS_KEEP:-}" ]]; then mkdir -p "${CONTEXT_EVENTS_KEEP}" && cp -R "${TEMP_RUNTIME}"/requests.jsonl "${TEMP_RUNTIME}"/gateway.log "${TEMP_RUNTIME}"/mindstone/transcripts "${CONTEXT_EVENTS_KEEP}/" 2>/dev/null || true; fi
@@ -30,7 +34,7 @@ BASE="http://127.0.0.1:${GATEWAY_PORT}"
 WINDOW=128000
 export STUB_LONG_RECORD="${TEMP_RUNTIME}/requests.jsonl"
 : >"${STUB_LONG_RECORD}"
-STUB_LONG_WINDOW="${WINDOW}" node "${PROJECT_ROOT}/scripts/stub-long-conversation.mjs" >"${TEMP_RUNTIME}/stub.json" &
+STUB_DELAY_FILE="${TEMP_RUNTIME}/stub-delay" STUB_LONG_WINDOW="${WINDOW}" node "${PROJECT_ROOT}/scripts/stub-long-conversation.mjs" >"${TEMP_RUNTIME}/stub.json" &
 stub_pid=$!
 for _ in $(seq 1 50); do [[ -s "${TEMP_RUNTIME}/stub.json" ]] && break; sleep 0.1; done
 export STUB_URL="http://127.0.0.1:$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).port)' "${TEMP_RUNTIME}/stub.json")/v1"
@@ -77,6 +81,19 @@ scenario() {
 }
 scenario window 20 '{"mode":"sliding_window","ceilingPercent":60,"floorPercent":40}'
 scenario compact 24 '{"mode":"auto_compact"}'
+# 3. Two conversations at once.
+config '{"mode":"sliding_window","ceilingPercent":60,"floorPercent":40}'
+echo '{"scenario":"pair"}' >>"${STUB_LONG_RECORD}"
+for n in $(seq 1 16); do turn conv-pair-a "${n}"; done
+echo 1500 >"${TEMP_RUNTIME}/stub-delay"
+for n in 1 2 3 4; do
+  turn conv-pair-b "$((100 + n))" &
+  b_pid=$!
+  sleep 0.3
+  turn conv-pair-a "$((16 + n))"
+  wait "${b_pid}"
+done
+rm -f "${TEMP_RUNTIME}/stub-delay"
 
 node - "${STUB_LONG_RECORD}" "${DATA}/transcripts" <<'NODE'
 const fs = require("fs");
@@ -131,6 +148,24 @@ check("Pi summarized on this run (the test's own precondition)", summaryTurns.le
 check("a compaction event is written on the turn Pi summarized", JSON.stringify(compactionEventTurns) === JSON.stringify(summaryTurns), `summaries after turns ${JSON.stringify(summaryTurns)}, compaction events on ${JSON.stringify(compactionEventTurns)}`);
 const compactionEvent = (compactEvents[summaryTurns[0]] ?? []).find((e) => e.metadata?.event === "pi_compaction");
 check("the compaction event says why", compactionEvent?.metadata?.reason === "threshold", JSON.stringify(compactionEvent?.metadata ?? null));
+
+// 3. Two conversations at once. pair-b's turns are marked TURN-101 to TURN-104; pair-a's are TURN-01 to TURN-20.
+const pair = (byScenario.pair ?? []).filter((r) => r.kind === "turn");
+const newest = (r) => Number((r.userMarkers.at(-1) ?? "TURN-0").slice(5));
+const pairA = pair.filter((r) => newest(r) <= 100);
+const pairB = pair.filter((r) => newest(r) > 100);
+const aEvents = eventsByTurn("pair-a");
+const bEvents = eventsByTurn("pair-b");
+// A round overlapped when pair-a's request arrived while pair-b's was still waiting for its reply (held 1.5 s).
+const overlapped = [1, 2, 3, 4].filter((n) => {
+  const b = pairB.find((r) => newest(r) === 100 + n);
+  const a = pairA.find((r) => newest(r) === 16 + n);
+  const cut = (aEvents[16 + n] ?? []).some((e) => e.metadata?.event === "context_window_pruned");
+  return b && a && cut && a.at > b.at && a.at - b.at < 1500;
+});
+check("pair-a was cut while a pair-b turn was in flight (the test's own precondition)", overlapped.length > 0, JSON.stringify({ a: pairA.slice(-4).map((r) => ({ turn: newest(r), at: r.at })), b: pairB.map((r) => ({ turn: newest(r), at: r.at })) }));
+const bPruned = Object.entries(bEvents).filter(([, list]) => list.some((e) => e.metadata?.event === "context_window_pruned")).map(([t]) => Number(t));
+check("no pruned event in a conversation the window never cut, while another conversation was cut", pairB.length === 4 && bPruned.length === 0, `pair-b requests ${pairB.length}, pruned events on its turns ${JSON.stringify(bPruned)}`);
 if (failed > 0) { console.log(`${failed} check(s) failed`); process.exit(1); }
 NODE
 echo "Context events smoke test passed."
