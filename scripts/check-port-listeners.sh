@@ -23,8 +23,8 @@
 #       so and returns 3, never an empty answer
 #   S0  every smoke that looks up a port (lsof, ss, fuser, netstat, /proc/net/tcp or the helper) is on this check's
 #       list, calls port_listeners_require, and runs no lookup tool itself
-#   S0b on a copy of the smokes, one planted smoke that runs lsof itself and one that only calls require_port_free,
-#       neither on the list: S0's comparison fails and names each (#863)
+#   S0b on a copy of the smokes, planted smokes off the list (one runs lsof itself, one runs ss, one only calls
+#       require_port_free): S0's comparison fails and names each (#863)
 #   S1  each smoke on the list, run with lsof and ss hidden: exits 1 within 5 s (before it builds or starts anything)
 #       with the helper's message, and never hangs past CHECK_SMOKE_SECONDS (default 60) or passes
 # The tools are hidden by a PATH of links to every other program on it; the stand-ins are small scripts on a scratch
@@ -68,16 +68,17 @@ done
 mkdir -p "${TEMP}/s0b/scripts"
 cp scripts/smoke-*.sh "${TEMP}/s0b/scripts/"
 printf '%s\n' '#!/usr/bin/env bash' 'for pid in $(lsof -t -nP -iTCP:19999 -sTCP:LISTEN); do kill "${pid}"; done' > "${TEMP}/s0b/scripts/smoke-planted-own-lookup.sh"
+printf '%s\n' '#!/usr/bin/env bash' 'ss -ltnp "sport = :19999"' > "${TEMP}/s0b/scripts/smoke-planted-ss.sh"
 printf '%s\n' '#!/usr/bin/env bash' 'source scripts/lib/port-listeners.sh' 'require_port_free 19999' > "${TEMP}/s0b/scripts/smoke-planted-helper-only.sh"
 s0b=0
-if out="$(s0_list "${TEMP}/s0b")"; then fail "S0b" "S0's comparison passes with two planted smokes that look up a port and aren't on the list"; s0b=1
+if out="$(s0_list "${TEMP}/s0b")"; then fail "S0b" "S0's comparison passes with three planted smokes that look up a port and aren't on the list"; s0b=1
 else
   found="${out#found [}"; found="${found%%]*}"
-  for name in planted-own-lookup planted-helper-only; do
+  for name in planted-own-lookup planted-ss planted-helper-only; do
     [[ " ${found} " == *" ${name} "* ]] || { fail "S0b ${name}" "S0's comparison failed without naming ${name}, which looks up a port: ${out}"; s0b=1; }
   done
 fi
-if [[ "${s0b}" == 0 ]]; then ok "S0b: a smoke off the list that runs lsof itself, or calls only the helper, fails S0's comparison"; fi
+if [[ "${s0b}" == 0 ]]; then ok "S0b: a smoke off the list that runs lsof or ss itself, or calls only the helper, fails S0's comparison"; fi
 
 # A PATH with every program but lsof and ss.
 HIDDEN="${TEMP}/bin"
@@ -196,7 +197,7 @@ limit="${CHECK_SMOKE_SECONDS:-60}"
 for smoke in "${SMOKES[@]}"; do
   started="$(date +%s)"
   rc=0
-  PORT_LISTENERS_TIMEOUT="${limit}" port_listeners_timed env PATH="${HIDDEN}" bash "scripts/smoke-${smoke}.sh" > "${TEMP}/${smoke}.log" 2>&1 || rc=$?
+  PORT_LISTENERS_TIMEOUT="${limit}" port_listeners_timed env PATH="${HIDDEN}" MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}" bash "scripts/smoke-${smoke}.sh" > "${TEMP}/${smoke}.log" 2>&1 || rc=$?
   took=$(( $(date +%s) - started ))
   if [[ "${rc}" == 142 ]]; then fail "S1 ${smoke}" "smoke-${smoke}.sh was still running after ${limit} s with no lsof or ss: it hangs"
   elif [[ "${rc}" == 0 ]]; then fail "S1 ${smoke}" "smoke-${smoke}.sh passed with no lsof or ss"
