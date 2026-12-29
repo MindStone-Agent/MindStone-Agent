@@ -48,7 +48,7 @@
 #       a rename through a folder below it that can't be listed is refused (N/A as root); W19 the agent-<n> ids stop at agent-1000
 #   W20 only the resolver resolves identityPath and userPath (check-agent-file-paths), and the check fires on a copy
 #       with a planted reader of each form; a Promise's resolve and a literal undefined aren't path calls or names, and
-#       node:path's relative under another name is (T1 to T3, #862)
+#       node:path's relative under another name and node:path's join from a destructured await import are (T1 to T4, #862)
 #   W21 a path outside the agent's folder (absolute, or with ..) still loads and the doctor names it; a create never
 #       copies one (it notes the new agent has no owner profile); the raw routes take none
 #   P1-P9 talking to other agents, as plan section 7.5 lists them; P10 and P11 a list emptied by pair changes; P12 the

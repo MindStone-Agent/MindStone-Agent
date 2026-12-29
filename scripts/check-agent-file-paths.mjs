@@ -20,8 +20,10 @@
 //   R3  the setting's name as a string ("identityPath", 'userPath', or in backquotes), as a computed key reads it.
 // It does not follow a value through a local helper, a call split over lines, a ternary, another destructuring shape
 // or a loop; it does not know a node call reached through a namespace or default import under another name
-// (`import * as nodePath`, then `nodePath.join(`); and it does not know the asynchronous, promise or stream fs calls. EXCEPTIONS lists each other line that
-// names a setting as text without reading it, with its reason. Usage: node scripts/check-agent-file-paths.mjs [<root>]
+// (`import * as nodePath`, then `nodePath.join(`); it reads bindings from the whole text, comments and strings
+// included; and it does not know the asynchronous, promise or stream fs calls. EXCEPTIONS lists each other line
+// that names a setting as text without reading it, with its reason.
+// Usage: node scripts/check-agent-file-paths.mjs [<root>]
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,10 +48,10 @@ const SETTING = /\b(identityPath|userPath)\b/;
 const SETTING_STRING = /(["'`])(identityPath|userPath)\1/;
 /** The project's own path calls: a path call wherever they are called. */
 const PROJECT_CALLS = ["resolvePathRelativeToConfig", "resolvePath", "realOrParent", "readText"];
-/** node:path's and node:fs's: a path call as `path.<name>(` or `fs.<name>(`, or by a name the file imports it under. */
+/** node:path's and node:fs's: a path call as `path.<name>(` or `fs.<name>(`, or by a name the file binds it to. */
 const NODE_CALLS = ["resolve", "join", "relative", "dirname", "basename", "isAbsolute", "existsSync", "readFileSync", "writeFileSync", "appendFileSync", "openSync", "lstatSync", "statSync", "realpathSync", "readlinkSync", "mkdirSync", "rmSync", "renameSync", "unlinkSync", "copyFileSync"];
 const NODE_MODULES = new Set(["node:path", "path", "node:path/posix", "path/posix", "node:path/win32", "path/win32", "node:fs", "fs"]);
-/** The local names a file binds NODE_CALLS to from node:path, path, node:fs or fs: a static import (`relative as
+/** The local names a file binds NODE_CALLS to from node:path, path, node:fs or fs (or path's posix and win32 forms): a static import (`relative as
  * relativePath`, a default import before the braces too) or a destructured `await import(...)` or `require(...)`
  * (`join: j`). Each form is its pattern for the braces and module, and its pattern for one name inside them. */
 const BINDINGS = [
@@ -67,7 +69,7 @@ function nodeImports(text) {
   }
   return names;
 }
-/** A file's path calls, as one pattern: its project calls, `path.`/`fs.` calls, and the node calls it imports by name. */
+/** A file's path calls, as one pattern: its project calls, `path.`/`fs.` calls, and the node calls it binds by name. */
 function pathCallPattern(text) {
   const bare = [...new Set([...PROJECT_CALLS, ...nodeImports(text)])].map((name) => (name === "realpathSync" ? "realpathSync(?:\\.native)?" : name)).join("|");
   const node = NODE_CALLS.map((name) => (name === "realpathSync" ? "realpathSync(?:\\.native)?" : name)).join("|");
