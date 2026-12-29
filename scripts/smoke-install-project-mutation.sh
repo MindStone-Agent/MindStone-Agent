@@ -150,7 +150,7 @@ all_mutants() {
   mutant sh b compare-to-dollar0-not-install-dir 'local name="$1" here="${INSTALL_DIR}"' 'local name="$1" here="$(cd "$(dirname "$0")" && pwd -P)"'
   mutant sh b compare-to-current-folder-not-install-dir 'local name="$1" here="${INSTALL_DIR}"' 'local name="$1" here="$(pwd -P)"'
   mutant sh c recorded-folder-not-resolved-physically 'resolved="$(CDPATH='"''"' cd -P -- "${dir}" 2>/dev/null && pwd -P)"' 'resolved="$([[ -d "${dir}" ]] && printf "%s" "${dir}")"'
-  mutant sh b folders-split-on-spaces-for-loop 'while IFS= read -r line; do' 'for line in ${listed}; do' 'done <<<"${listed}"' 'done'
+  mutant sh b folders-split-on-spaces-for-loop $'while IFS= read -r line; do\n    # A line ending (CR) is not part of the folder' $'for line in ${listed}; do\n    # A line ending (CR) is not part of the folder' 'done <<<"${listed}"' 'done'
   mutant sh d deleted-folder-skipped '      fail "A MindStone stack named ${name} is in Docker, installed at ${dir}, a folder that no longer exists' '      continue; : "A MindStone stack named ${name} is in Docker, installed at ${dir}, a folder that no longer exists'
   mutant sh b same-folder-refused 'if [[ "${resolved}" != "${here}" ]]; then' 'if [[ "${resolved}" == "${here}" ]]; then'
   mutant sh a check-runs-after-compose-up "${CALL}" "${NAME_ONLY}" "${UP}" "${UP}"$'  check_project_owner "${COMPOSE_PROJECT_NAME}"\n'
