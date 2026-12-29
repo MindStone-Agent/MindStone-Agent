@@ -358,9 +358,10 @@ console_signs_identity() {
   esac
 }
 
-# The gateway image a read of its volume runs (#842): the one its containers use, else the one this stack builds, by
-# its own name as the build's rollback names it: its image: in the resolved config (compose.override.yml's included),
-# else Compose's own name, <project>-gateway. Only when docker has it; nothing when there is neither.
+# The gateway image a read of its volume runs (#842): the one its containers use; else the image the stack builds by
+# the name the build's rollback gives it, its image: in the resolved config (compose.override.yml's included); else
+# Compose's own name, <project>-gateway (an override not built yet, before this run's build). Only an image docker has;
+# nothing when there is none.
 gateway_read_image() {
   local image="" config_json="" name
   if [[ -f "${INSTALL_DIR}/compose.yml" ]]; then
@@ -369,9 +370,9 @@ gateway_read_image() {
     config_json="$(dc config --format json --no-env-resolution 2>/dev/null)" || config_json=""
   fi
   name="$(service_image gateway <<<"${config_json}")"
-  [[ -n "${name}" ]] || name="${COMPOSE_PROJECT_NAME}-gateway"
-  docker image inspect "${name}" >/dev/null 2>&1 || return 0
-  printf '%s' "${name}"
+  if [[ -n "${name}" ]] && docker image inspect "${name}" >/dev/null 2>&1; then printf '%s' "${name}"; return 0; fi
+  docker image inspect "${COMPOSE_PROJECT_NAME}-gateway" >/dev/null 2>&1 || return 0
+  printf '%s' "${COMPOSE_PROJECT_NAME}-gateway"
 }
 
 # Whether Users' agents are on in this install's gateway: on, off, or "unknown: " and why. Off when it has no data volume

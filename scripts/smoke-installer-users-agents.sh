@@ -439,10 +439,12 @@ check I16 "the trigger holds: the override's image was built, and Compose's own 
 check I16 "Users' agents read as off with the override's image, so the install goes ahead (no key) and starts; never refused as unreadable" '[[ "${rc}" == 0 ]] && grep -qF -- "docker run --rm -i --network none --entrypoint node -v ua16_gateway-runtime:/v:ro ${GW_IMAGE} -" "${CALLS}" && started && [[ "${out}" != *"couldn'"'"'t be read from the gateway'"'"'s config.json"* ]]'
 # The same install with Users' agents on in the volume: read as on with that image, so it is refused with the "on"
 # sentence, not as unreadable.
+# Its own build makes the override's image again (the first install's is removed first), and its own read uses it.
+rm -rf "${VOLROOT}/image-registry.example.com_team_mindstone-gateway_842"
 mkdir -p "${VOLROOT}/ua16b_gateway-runtime/data"; printf '{"multiUser":{"enabled":true}}\n' >"${VOLROOT}/ua16b_gateway-runtime/data/config.json"
 mkdir -p "${TMP_DIR}/i16b"; cp "${TMP_DIR}/i16/compose.override.yml" "${TMP_DIR}/i16b/"
 install "${TMP_DIR}/i16b" ua16b
-check I16 "Users' agents read as on with the override's image: refused with the on sentence, not as unreadable, and nothing starts" '[[ "${rc}" == 1 && "${out}" == *"The MindStone-Agent image just built couldn'"'"'t be checked for signed identity (docker compose run gateway failed; see above), which Users'"'"' agents need."* && "${out}" != *"couldn'"'"'t be read from the gateway'"'"'s config.json"* ]] && ! started'
+check I16 "Users' agents read as on with the override's image: refused with the on sentence, not as unreadable, and nothing starts" '[[ "${rc}" == 1 && "${out}" == *"The MindStone-Agent image just built couldn'"'"'t be checked for signed identity (docker compose run gateway failed; see above), which Users'"'"' agents need."* && "${out}" != *"couldn'"'"'t be read from the gateway'"'"'s config.json"* ]] && grep -qF -- "docker run --rm -i --network none --entrypoint node -v ua16b_gateway-runtime:/v:ro ${GW_IMAGE} -" "${CALLS}" && [[ ! -e "${VOLROOT}/ua16b_gateway-runtime.image" ]] && ! started'
 rm -f "${CONSOLE_SIGNS}" "${UNCHECKED}"
 
 completed=1

@@ -1177,9 +1177,10 @@ console.log(fs.existsSync("packages/mindstone-gateway/dist/identity-signature.js
         return $null
     }
 
-    # The gateway image a read of its volume runs (#842): the one its containers use, else the one this stack builds, by
-    # its own name as the build's rollback names it: its image: in the resolved config (compose.override.yml's
-    # included), else Compose's own name, <project>-gateway. Only when docker has it; '' when there is neither.
+    # The gateway image a read of its volume runs (#842): the one its containers use; else the image the stack builds
+    # by the name the build's rollback gives it, its image: in the resolved config (compose.override.yml's included);
+    # else Compose's own name, <project>-gateway (an override not built yet, before this run's build). Only an image
+    # docker has; '' when there is none.
     function Get-GatewayReadImage {
         $configLines = @()
         if ([IO.File]::Exists([IO.Path]::Combine($S.InstallDir, 'compose.yml'))) {
@@ -1192,9 +1193,12 @@ console.log(fs.existsSync("packages/mindstone-gateway/dist/identity-signature.js
             if ($config.ExitCode -eq 0) { $configLines = @($config.Output -split "`n" | ForEach-Object { $_.TrimEnd("`r") }) }
         }
         $name = Get-ServiceImage $configLines 'gateway'
-        if (-not $name) { $name = "$($S.Project)-gateway" }
-        $named = Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'inspect', $name) -Capture
-        if ($named.ExitCode -eq 0) { return $name }
+        if ($name) {
+            $named = Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'inspect', $name) -Capture
+            if ($named.ExitCode -eq 0) { return $name }
+        }
+        $named = Invoke-Native -FilePath $S.Docker -ArgumentList @('image', 'inspect', "$($S.Project)-gateway") -Capture
+        if ($named.ExitCode -eq 0) { return "$($S.Project)-gateway" }
         return ''
     }
 
