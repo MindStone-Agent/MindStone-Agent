@@ -84,15 +84,12 @@ NONE_LEFT="its cleanup leaves no network, container or volume of its project (th
 DECOY_STAYS="its cleanup leaves another project's network, whose name starts with this one's"
 BY_LABEL=$'  for id in $(project_containers "${project}"); do docker rm -fv "${id}" >/dev/null 2>&1 || true; done\n  for id in $(project_networks "${project}"); do docker network rm "${id}" >/dev/null 2>&1 || true; done\n  for id in $(project_volumes "${project}"); do docker volume rm "${id}" >/dev/null 2>&1 || true; done\n'
 NETWORKS_BY_LABEL='project_networks() { docker network ls -q --filter "label=${LABEL}=$1" | sort -u; }'
-PROBE_VOLUME=' docker volume ls -q | grep -Fx -- "$1_gateway-runtime" || true;'
 
 all_mutants() {
   # The bug itself: only compose down, which a refused install (no compose.yml) never reaches.
   mutant label-cleanup-dropped "${NONE_LEFT}" "${BY_LABEL}" ''
   # Networks chosen by name (Docker's name filter matches a substring), so another project's are removed too.
   mutant networks-by-name-not-label "${DECOY_STAYS}" "${NETWORKS_BY_LABEL}" 'project_networks() { docker network ls -q --filter "name=$1" | sort -u; }'
-  # The probe's unlabeled volume not chosen, so it's left.
-  mutant probe-volume-left "${NONE_LEFT}" "${PROBE_VOLUME}" ''
 }
 
 if anchors_only; then PASS=anchors; all_mutants; SUITE_REACHED_END=1; anchors_finish installer-users-agents-docker "exactly once"; fi

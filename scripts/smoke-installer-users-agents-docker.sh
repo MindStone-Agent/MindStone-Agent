@@ -50,12 +50,14 @@ LABEL=com.docker.compose.project
 # The objects a project made, by Docker's exact match on the project label (#856): one ID per line, sorted.
 project_containers() { docker ps -aq --filter "label=${LABEL}=$1" | sort -u; }
 project_networks() { docker network ls -q --filter "label=${LABEL}=$1" | sort -u; }
-# Its volumes: those with the label, and the one vol_state's probe makes without it (named exactly PROJECT_gateway-runtime).
-project_volumes() { { docker volume ls -q --filter "label=${LABEL}=$1"; docker volume ls -q | grep -Fx -- "$1_gateway-runtime" || true; } | sort -u; }
+# Its volumes. vol_state's probe mounts PROJECT_gateway-runtime, which the installer's docker compose run has already
+# made with the label; D3 also checks that volume by its exact name, so an unlabeled one would fail there, not leak.
+project_volumes() { docker volume ls -q --filter "label=${LABEL}=$1" | sort -u; }
 # remove_project PROJECT: everything Compose project PROJECT made, whether or not its compose.yml is there (#856). A
 # refused install (D3) has run docker compose run, which made the project's networks, and then removed compose.yml, so
 # compose down can't be the only cleanup: the project's containers, networks and volumes are also removed by the label,
-# which Docker matches exactly, so another project's objects are never selected. Its images go by their name prefix.
+# which Docker matches exactly, so another project's objects are never selected. Its images go by their name prefix, as
+# before.
 remove_project() {
   local project="$1" id
   if [[ -f "${WORK}/${project}/compose.yml" ]]; then
