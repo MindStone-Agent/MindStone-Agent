@@ -447,6 +447,41 @@ const approve = (store, id) => gateway.approveAdminCard({ store, id, decidedBy: 
   if (readFileSync(identity, "utf8") !== "# Analyst\n\nKept.\n") bad(`(b) the file is not the page's name: ${JSON.stringify(readFileSync(identity, "utf8"))}`);
   if (store.get(card.id)?.status !== "pending") bad(`(b) the card is ${store.get(card.id)?.status}, not pending`);
 }
+// (c) #308 review: a network domain's advanced-settings permission is read under the lock. Granted when the approve is
+// sent, withdrawn while the approve waits for the lock: refused for the permission, and the card stays pending. The
+// control keeps the permission: the same approve gets past that check.
+{
+  mkdirSync(join(work, "admin"), { recursive: true });
+  const perms = join(work, "admin", "permissions.json");
+  const grant = () => {
+    const now = Date.now();
+    writeFileSync(perms, JSON.stringify({ advancedSettings: true, grantedBy: "smoke", grantedAt: new Date(now - 60_000).toISOString(), expiresAt: new Date(now + 3_600_000).toISOString() }));
+  };
+  const NEEDS = "letting the sandbox reach a domain needs the advanced-settings permission";
+  const egressCard = (store) => store.propose({ kind: "sandbox_egress", connectorId: "smoke", agentId: "default", summary: "egress", egress: { domain: "pypi.org", reason: "install packages" } });
+  const whileLocked = async (store, card, during) => {
+    let release;
+    const held = withAdminWriteLock(() => new Promise((resolve) => { release = resolve; }));
+    for (let n = 0; n < 20 && !release; n += 1) await new Promise((resolve) => setImmediate(resolve));
+    if (!release) bad("(c) the test couldn't take the lock");
+    const approving = approve(store, card.id);
+    for (let n = 0; n < 50; n += 1) await new Promise((resolve) => setImmediate(resolve));
+    during();
+    release();
+    await held;
+    return approving;
+  };
+  reset();
+  grant();
+  const store = new core.ApprovalStore({ path: join(work, `approvals-egress-${Date.now()}.json`) });
+  const card = egressCard(store);
+  const refused = await whileLocked(store, card, () => writeFileSync(perms, JSON.stringify({ advancedSettings: false })));
+  if (refused.ok || !refused.message.includes(NEEDS)) bad(`(c) withdrawn while the approve waited for the lock: ${refused.ok ? "approved" : refused.message}, not refused for the permission: it was read outside the lock`);
+  if (store.get(card.id)?.status !== "pending") bad(`(c) the card is ${store.get(card.id)?.status}, not pending`);
+  grant();
+  const control = await whileLocked(store, egressCard(store), () => {});
+  if (!control.ok && control.message.includes(NEEDS)) bad("(c) the control (the permission kept) was refused for the permission");
+}
 for (const line of fails) console.log(line);
 console.log("CHECKS DONE");
 process.exit(0);
