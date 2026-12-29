@@ -45,13 +45,14 @@ const CODE_SOURCES = [
   // Error classes, thrown in core and in index.ts's admin routes: `new <name>(message, "<code>", status)`.
   { files: [`${CORE}/mcp/registry.ts`, `${GW}/index.ts`], name: "McpRegistryError", arg: 1 },
   { files: [`${CORE}/persona/compose.ts`, `${GW}/index.ts`], name: "PersonaComposeError", arg: 1 },
-  { files: [`${CORE}/knowledgebase/documents.ts`, `${GW}/index.ts`], name: "KbDocumentError", arg: 1 },
+  { files: [`${CORE}/knowledgebase/documents.ts`, `${CORE}/knowledgebase/shared.ts`, `${GW}/index.ts`], name: "KbDocumentError", arg: 1 },
   { files: [`${CORE}/workflow/validate.ts`, `${GW}/index.ts`], name: "WorkflowWriteError", arg: 1 },
   {
     files: [`${CORE}/channels/approval-actions.ts`, `${GW}/index.ts`],
     name: "ApprovalActionError",
     arg: 1,
-    // Thrown only when an option is left out, and the gateway's approve (approveAdminCard) always passes them.
+    // Thrown only when an option is left out. The admin approve (approveAdminCard) always passes them; the /user
+    // approve decides a User agent's memory proposals only, which never reach these checks.
     unsent: ["no_config", "no_personas_dir", "no_persona_references", "no_skills_dir", "no_rename_writer"],
   },
   // The Users' agents switch: `refusal(<status>, "<code>", text)`.
@@ -63,9 +64,23 @@ const CODE_SOURCES = [
 ];
 /**
  * Files whose results the routes answer with, code for code: skills, the disabled list, skill defaults, the
- * classification reset, updates and the Teams Admin list. Their `code:` and `reason:` values count as sent.
+ * classification reset, updates and the Teams Admin list. Their `code:` and `reason:` values are sent, so each must
+ * be listed; `unsent` names a value a route maps to another code before it answers, with why.
  */
-const CODE_FILES = [`${CORE}/skills/artifacts.ts`, `${CORE}/skills/disabled.ts`, `${CORE}/skills/defaults-note.ts`, `${GW}/classification-gate.ts`, `${GW}/update-apply.ts`, `${CORE}/channels/teams-admin-list.ts`];
+const CODE_FILES = [
+  // The uninstall route answers invalid_id as not_found (index.ts, DELETE /admin/skills/<id>).
+  { file: `${CORE}/skills/artifacts.ts`, unsent: ["invalid_id"] },
+  { file: `${CORE}/skills/disabled.ts` },
+  { file: `${CORE}/skills/defaults-note.ts` },
+  { file: `${GW}/classification-gate.ts` },
+  { file: `${GW}/update-apply.ts` },
+  { file: `${CORE}/channels/teams-admin-list.ts` },
+];
+
+/** A result file's codes: each `code:` or `reason:` value's literals (not a type's indexed name, `X["reason"]`). */
+function resultCodes(text) {
+  return [...text.matchAll(/\b(?:code|reason): ([^,;}\n]*)/g)].filter((m) => !m[1].includes('["')).flatMap((m) => quoted(m[1]));
+}
 
 function indexParts(text) {
   return INDEX_PARTS.map(([start, end]) => {
@@ -118,8 +133,9 @@ const quoted = (text) => [...text.matchAll(/"([a-z][a-z0-9_]*)"/g)].map((m) => m
 /** The codes a route writes in this text (see the header). */
 function routeLiterals(text) {
   const out = new Set();
-  // A code in a body (not a type's field: `readonly code: "..."`): a literal, or each literal of a conditional.
-  for (const m of text.matchAll(/(?<!readonly )\bcode: ("[a-z][a-z0-9_]*"|[^,}\n]*\?[^,}\n]*)/g)) for (const word of quoted(m[1])) out.add(word);
+  // A code in a body (not a type's field: `readonly code: "..."` or `code: "a" | "b"`): a literal, or each literal of
+  // a conditional.
+  for (const m of text.matchAll(/(?<!readonly )\bcode: ("[a-z][a-z0-9_]*"(?!\s*\|)|[^,}\n|]*\?[^,}\n]*)/g)) for (const word of quoted(m[1])) out.add(word);
   for (const m of text.matchAll(/\b(?:refuse|listRefused)\(\d{3}, "([a-z][a-z0-9_]*)"/g)) out.add(m[1]);
   // The skill defaults note's refusals: `conflict("<code>", text)`.
   for (const m of text.matchAll(/\bconflict\("([a-z][a-z0-9_]*)"/g)) out.add(m[1]);
@@ -184,6 +200,8 @@ function sourceCodes(source, text) {
       const arg = source.call ? `"${/"([a-z][a-z0-9_]*)"/.exec(m[0] + text.slice(m.index + m[0].length, m.index + m[0].length + 80))?.[1] ?? ""}"` : argumentAt(text, open, source.arg);
       const literal = arg && /^"([a-z][a-z0-9_]*)"$/.exec(arg)?.[1];
       if (literal) codes.add(literal);
+      // A code written as a condition (`a ? "x" : "y"`): each of its literals.
+      else if (arg && arg.includes("?")) for (const word of quoted(arg)) codes.add(word);
     }
   }
   for (const code of source.unsent ?? []) codes.delete(code);
@@ -226,12 +244,14 @@ export function check(files) {
     if (codes.size === 0) problems.push(`${source.files.join(", ")}: no ${label} code found`);
     for (const code of codes) note(code, label);
   }
+  for (const entry of CODE_FILES) {
+    for (const code of resultCodes(files.codeFiles[entry.file] ?? "")) if (!(entry.unsent ?? []).includes(code)) note(code, entry.file.split("/").pop());
+  }
   for (const [code, where] of sent) if (!listed.has(code)) problems.push(`${where} sends ${code}, which isn't on the list`);
 
-  // Nothing listed that no route sends: found above, or a code of the results the routes answer with, or generic.
-  const built = new Set(Object.values(files.codeFiles).flatMap((text) => [...text.matchAll(/\b(?:code|reason): ([^,;}\n]*)/g)].flatMap((m) => quoted(m[1]))));
+  // Nothing listed that no route sends: found above, or generic.
   for (const row of list.rows) {
-    if (!sent.has(row.code) && !built.has(row.code) && !generic.codes.includes(row.code)) problems.push(`${row.code} is listed, but no route sends it`);
+    if (!sent.has(row.code) && !generic.codes.includes(row.code)) problems.push(`${row.code} is listed, but no route sends it`);
   }
   return problems;
 }
@@ -243,7 +263,7 @@ function loadFiles() {
     index: read(`${GW}/index.ts`),
     routes: Object.fromEntries(ROUTE_FILES.map((path) => [path.split("/").pop(), read(path)])),
     sources: Object.fromEntries([...new Set(CODE_SOURCES.flatMap((source) => source.files))].map((file) => [file, read(file)])),
-    codeFiles: Object.fromEntries(CODE_FILES.map((path) => [path, read(path)])),
+    codeFiles: Object.fromEntries(CODE_FILES.map((entry) => [entry.file, read(entry.file)])),
   };
 }
 
@@ -281,6 +301,9 @@ if (process.argv.includes("--selftest")) {
     ["a Users' agents refusal code, not listed", { ...files, sources: { ...files.sources, [`${CORE}/multi-user/switch.ts`]: `${files.sources[`${CORE}/multi-user/switch.ts`]}\nreturn refusal(409, "selftest_switch", "x");\n` } }, "selftest_switch, which isn't on the list"],
     ["a listed code that nothing sends", { ...files, codes: addRow("selftest_unsent") }, "selftest_unsent is listed, but no route sends it"],
     ["a listed common word that no route sends any more", dropFromRoutes("running"), "running is listed, but no route sends it"],
+    ["a listed word no route sends, quoted elsewhere in a route file", (() => { const broken = dropFromRoutes("running"); return { ...broken, index: broken.index.replace("async function handlePriceTableRequest(", 'async function handlePriceTableRequest(\n  // "running" is a word here, not a code\n  const state = "running";') }; })(), "running is listed, but no route sends it"],
+    ["a code a core result sends, not listed", { ...files, codeFiles: { ...files.codeFiles, [`${GW}/classification-gate.ts`]: `${files.codeFiles[`${GW}/classification-gate.ts`]}\nconst r = { ok: false, code: "selftest_result", error: "x" };\n` } }, "selftest_result, which isn't on the list"],
+    ["a core error class's code written as a condition, not listed", { ...files, sources: { ...files.sources, [`${CORE}/mcp/registry.ts`]: files.sources[`${CORE}/mcp/registry.ts`] + '\nthrow new McpRegistryError("x", busy ? "selftest_cond" : "registry_unreadable", 409);\n' } }, "selftest_cond, which isn't on the list"],
     ["a generic code not listed", { ...files, codes: files.codes.replace('  503: "service_unavailable",', '  503: "selftest_generic",') }, "the generic code selftest_generic isn't on the list"],
   ];
   let bad = 0;
