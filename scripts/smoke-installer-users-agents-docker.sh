@@ -111,12 +111,13 @@ check D1 "the gateway's own CLI reads them on, with nothing to change" 'dcp "${P
 check D1 "the migration marker: version 1, with its steps" 'gw_file "${P1}" admin/multi-user-migration.json | json "c.version === 1 && Object.keys(c.steps).join() === \"defaultStore,approvalsOwner\""'
 
 echo "== D2 the same install again with --users-agents off =="
-sum1="$(printf '%s' "${cfg1}" | shasum -a 256 | cut -c1-64)"
+# Read before and after the same way (gw_sum), so a trailing newline can't differ; two failed reads never match.
+sum1="$(gw_sum "${P1}" config.json)"
 install "${P1}" "${CONSOLE}" 21 --users-agents off
 check D2 "refused with the existing-install sentence" '[[ "${rc}" == 1 && "${out}" == *"--users-agents off: ${EXISTING}"* ]]'
 check D2 "the refusal says nothing of a change" '[[ "${out}" != *"What --users-agents"* ]]'
 check D2 "before anything is written: no build in this run" '[[ "${out}" != *"Building and starting the stack"* ]]'
-check D2 "the config is unchanged" '[[ "$(gw_file "${P1}" config.json | shasum -a 256 | cut -c1-64)" == "${sum1}" ]]'
+check D2 "the config is unchanged" '[[ "${sum1}" != unread && "$(gw_sum "${P1}" config.json)" == "${sum1}" ]]'
 check D2 "the gateway is still running" '[[ -n "$(dcp "${P1}" ps -q gateway 2>/dev/null)" ]]'
 
 echo "== D5 the same install again with --users-agents on (a rerun with the value it has) =="
