@@ -37,6 +37,12 @@ anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "
 if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
 anchors_only || echo "unmutated copy: smoke passes"
 
+# Not a mutant, on purpose (#786): "the role isn't refreshed from the Console" (user-api's own refreshTeamsLinkRole on
+# GET /user/teams/link). Every request that reaches that route is signed in request scope: the route answers 404 without
+# Users' agents (multiUser), and with them the gateway enforces the Console's identity (consoleIdentityEnforced). Since
+# #786 the gateway refreshes the role from every such request before any route runs (refreshTeamsLinkRoleFromRequest),
+# so removing the route's own call changes nothing a request can see. The global refresh is pinned by the approval
+# cards suite (rows L9, L10 and L13).
 # name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
@@ -58,6 +64,7 @@ the Admin's revoke removes nothing|packages/mindstone-gateway/src/index.ts|     
 a linked sender is answered as an unlinked one|packages/mindstone-gateway/src/index.ts|  if (!link) return undefined;\n  const caller = turnCallerOf|  if (!link {PIPE}{PIPE} link.userId !== "") return undefined;\n  const caller = turnCallerOf
 a linked sender's group chat goes to their agent|packages/mindstone-gateway/src/index.ts|  if (!direct {PIPE}{PIPE} !message.senderId {PIPE}{PIPE} !multiUserEnabled(config)) return undefined;|  if (!message.senderId {PIPE}{PIPE} !multiUserEnabled(config)) return undefined;
 the default is the newest agent, not the first|packages/mindstone-gateway/src/teams-links.ts|  return [...owned].sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0]?.id;|  return [...owned].sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]?.id;
+the Console's refusal of an agent a User can't use names it, so the answers split|packages/mindstone-gateway/src/index.ts|    if (!store.ok) { // openai chat completions\n      sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT,|    if (!store.ok) { // openai chat completions\n      sendJson(res, 404, openAiError(`${AGENT_UNAVAILABLE_TEXT} (${agentId})`,
 the plan routes keep the conversation's own key after a reset|packages/mindstone-gateway/src/agent-data-routes.ts|      return conversationTurnKey(store.sessionKeyFor(input.conversationId), input.classification, store.paths);|      return store.sessionKeyFor(input.conversationId);
 the plan routes read the old key when the rotations record can't be read|packages/mindstone-gateway/src/agent-data-routes.ts|    } catch {\n      return undefined;\n    }\n  };|    } catch {\n      return store.sessionKeyFor(input.conversationId);\n    }\n  };
 the owner's working note edits keep the conversation's own key after a reset|packages/mindstone-gateway/src/agent-data-routes.ts|    return conversationTurnKey(store.sessionKeyFor(conversationId), classification, store.paths);|    return store.sessionKeyFor(conversationId);
@@ -78,7 +85,6 @@ link codes handled with Users' agents off|packages/mindstone-gateway/src/index.t
 a User's replies held in the install's approval queue|packages/mindstone-gateway/src/index.ts|  if (connectorSendPolicy(connectorId, channelConfig) === "approval_required") return undefined;|  void connectorSendPolicy;
 the Teams name isn't kept|packages/mindstone-gateway/src/index.ts|tenantId, senderLabel: message.senderLabel });|tenantId });
 the audit doesn't name the sender|packages/mindstone-gateway/src/index.ts|relinked: confirmed.relinked, sender: message.senderId,|relinked: confirmed.relinked,
-the role isn't refreshed from the Console|packages/mindstone-gateway/src/user-api.ts|        // The role the Console signed now: the default agent follows a promote or a demote.\n        refreshTeamsLinkRole(paths.dataDir, userId, role);|        // The role the Console signed now: the default agent follows a promote or a demote.\n        void refreshTeamsLinkRole;
 a gone agent shows as available|packages/mindstone-gateway/src/user-api.ts|          agentAvailable: !link?.agentId {PIPE}{PIPE} owned.some((agent) => agent.id === link.agentId),|          agentAvailable: true,
 the unlink refused with Users' agents off|packages/mindstone-gateway/src/user-api.ts|  const unlinkWhileOff = url.pathname === "/user/teams/link" && req.method === "DELETE";|  const unlinkWhileOff = url.pathname === "/never";
 an agent with no model to run on is asked anyway|packages/mindstone-gateway/src/index.ts|  const modelRefusal = await userAgentModelRequestRefusal(config, store.record, agentId, undefined);|  const modelRefusal = (await userAgentModelRequestRefusal(config, store.record, agentId, undefined)) && undefined;
@@ -99,7 +105,7 @@ entities aren't decoded|packages/mindstone-gateway/src/teams-links.ts|      retu
 the text as it came isn't scanned|packages/mindstone-gateway/src/teams-links.ts|  for (const form of [text, plainTextOf(text)]) {|  for (const form of [plainTextOf(text)]) {
 digits typed for letters aren't folded|packages/mindstone-gateway/src/teams-links.ts|  const folded = loose.toUpperCase().replace(/0/g, "O").replace(/8/g, "B");|  const folded = loose.toUpperCase();
 a failed link audit is taken for a broken links file|packages/mindstone-gateway/src/index.ts|          } catch (error) {\n            // The link is made and the code used|          } catch (error) {\n            if (error) throw error;\n            // The link is made and the code used
-the unreviewed notice goes out without its audit line|packages/mindstone-gateway/src/index.ts|      return;\n    }\n  }\n  const connector = getConnector(connectorId);\n  const outbound = {|    }\n  }\n  const connector = getConnector(connectorId);\n  const outbound = {
+the unreviewed notice goes out without its audit line|packages/mindstone-gateway/src/index.ts|    if (!auditUnreviewedNotice(connectorId, params.unreviewed, message.chatId)) return;|    auditUnreviewedNotice(connectorId, params.unreviewed, message.chatId);
 a 1 isn't read as L|packages/mindstone-gateway/src/teams-links.ts|[folded.replace(/1/g, "I"), folded.replace(/1/g, "L")]|[folded.replace(/1/g, "I")]
 the tag strip runs after the entities are decoded|packages/mindstone-gateway/src/teams-links.ts|  return text\n    .replace(/<[^<>]*>/g, " ")\n|  return text\n    .replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")\n    .replace(/<[^<>]*>/g, " ")\n
 every 1 read as I, then every I as L (the round-4 defect)|packages/mindstone-gateway/src/teams-links.ts|[folded.replace(/1/g, "I"), folded.replace(/1/g, "L")]|[folded.replace(/1/g, "I"), folded.replace(/1/g, "I").replace(/I/g, "L")]
@@ -108,13 +114,46 @@ the reset is offered with classification off|packages/mindstone-gateway/src/user
 the reset is offered with no Teams conversation|packages/mindstone-gateway/src/user-api.ts|  if (!link?.lastConversationId {PIPE}{PIPE} !classificationOn) return null;|  if (!link {PIPE}{PIPE} !classificationOn) return null;
 the reset is offered on an agent that isn't the caller's|packages/mindstone-gateway/src/user-api.ts|  return agentId && owned.some((agent) => agent.id === agentId) ? { agentId } : null;|  return agentId ? { agentId } : null;
 the reset is offered while replies are reviewed|packages/mindstone-gateway/src/user-api.ts|          levelReset: deps.teamsRepliesReviewed(config) ? null : teamsLevelResetOf(|          levelReset: teamsLevelResetOf(
+#772 the /agent list names nothing|packages/mindstone-gateway/src/index.ts|      await notice(teamsAgentListText(choices, current, stale));|      await notice(TEAMS_AGENT_NONE_TEXT);
+#772 a switch from Teams isn't saved|packages/mindstone-gateway/src/index.ts|      saved = setTeamsLinkAgent(dataDir, agentLink.userId, chosen.id);|      saved = true;
+#772 another person's agent can be named|packages/mindstone-gateway/src/index.ts|    const owned = ownedUserAgents(config, agentCaller).sort(|    const owned = readUserAgentIndex(runtimePathsFromEnv().dataDir).agents.slice().sort(
+#772 /agent switches in a group chat|packages/mindstone-gateway/src/index.ts|    if (!direct) {\n      // Never switches anything here|    if (!direct && message.text === "") {\n      // Never switches anything here
+#772 /agent shows a choice the Console didn't make|packages/mindstone-gateway/src/index.ts|    const current = agentLink.agentId ?? teamsDefaultAgentId(agentLink.role, owned);|    const current = teamsDefaultAgentId(agentLink.role, owned);
+#772 an ambiguous name switches the first match|packages/mindstone-gateway/src/index.ts|    if (matches.length > 1) {|    if (matches.length > 99) {
+#772 a switch isn't audited|packages/mindstone-gateway/src/index.ts|      appendAdminAudit(dataDir, { action: "teams_agent_switched",|      void ({ action: "teams_agent_switched",
+#772 /agent switches while replies are reviewed|packages/mindstone-gateway/src/index.ts|    if (reviewed) {\n      await notice(TEAMS_AGENT_REVIEWED_TEXT|    if (reviewed && message.text === "") {\n      await notice(TEAMS_AGENT_REVIEWED_TEXT
+#772 the reviewed reply carries the name list|packages/mindstone-gateway/src/index.ts|      await notice(TEAMS_AGENT_REVIEWED_TEXT, "teams_agent_reviewed");|      await notice(teamsAgentListText([{ id: "x", name: "Xavier one" }], undefined, false), "teams_agent_reviewed");
+#772 an unlinked sender's /agent goes to the model|packages/mindstone-gateway/src/index.ts|    if (!agentLink) {\n      await notice(TEAMS_AGENT_LINK_FIRST_TEXT);\n      return { kind: "handled" };|    if (!agentLink) {\n      return undefined;
+#772 /agent works with Users' agents off|packages/mindstone-gateway/src/index.ts|  const agentCommand = multiUserEnabled(config) ?|  const agentCommand = true ?
+#772 an exact name doesn't win over one it begins|packages/mindstone-gateway/src/index.ts|    const matches = exact.length > 0 ? exact :|    const matches = [].length > 0 ? exact :
+#772 /agent inside other text is a command|packages/mindstone-gateway/src/teams-links.ts|  if (!/^\/agent(?:\s{PIPE}$)/i.test(whole)) return undefined;|  if (!/\/agent(?:\s{PIPE}$)/i.test(whole)) return undefined;
+#772 the /agent parse backtracks on a long message|packages/mindstone-gateway/src/teams-links.ts|  if (!/^\/agent(?:\s{PIPE}$)/i.test(whole)) return undefined;|  if (!/^\s*\/agent(?:\s+([^\u000A]+?))?\s*$/i.test(whole)) return undefined;
+#772 a blank name matches every agent|packages/mindstone-gateway/src/teams-links.ts|  const name = whole.slice("/agent".length).trim();|  const name = plain.slice(plain.indexOf("/agent") + "/agent".length);
+#772 a switch not saved has no second audit line|packages/mindstone-gateway/src/index.ts|      linkStoreBroken(error);\n      notSaved("links_file");|      linkStoreBroken(error);
+#772 rich text hides /agent|packages/mindstone-gateway/src/teams-links.ts|  const plain = plainTextOf(text.replace(|  const plain = text.normalize("NFKC").replace(/\p{Cf}/gu, "") || (text.replace(
+#772 a choice that is gone is listed as fine|packages/mindstone-gateway/src/index.ts|    const stale = agentLink.agentId !== undefined &&|    const stale = agentLink.agentId !== undefined && owned.length < 0 &&
+#772 an Admin's shared loses to their own Shared|packages/mindstone-gateway/src/index.ts|    const keyword = agentLink.role === "admin" &&|    const keyword = false &&
+#772 an audit failure is blamed on the links file|packages/mindstone-gateway/src/index.ts|      // Not the links file's fault: said in the log only, and nothing switches.|      linkStoreBroken(error);
+#772 an audit failure still switches|packages/mindstone-gateway/src/index.ts|      return { kind: "handled" };\n    }\n    // The switch was audited but didn't happen|    }\n    // The switch was audited but didn't happen
+#772 the switch's audit line has no role|packages/mindstone-gateway/src/index.ts|userId: agentLink.userId, role: agentLink.role, from:|userId: agentLink.userId, from:
+#772 rich-text paragraphs run together|packages/mindstone-gateway/src/teams-links.ts|  const plain = plainTextOf(text.replace(/<br|  const plain = plainTextOf(text || text.replace(/<br
+#772 an Admin's ambiguity names the shared agent "shared"|packages/mindstone-gateway/src/index.ts|(choice.id === undefined ? "the shared agent (/agent shared)" : choice.name)|(choice.name)
+#772 a gone choice with no agents is listed as no agents|packages/mindstone-gateway/src/index.ts|    return choices.length === 0\n      ? "The agent you chose|    return choices.length < 0\n      ? "The agent you chose
+#772 a User's shared means the shared agent|packages/mindstone-gateway/src/index.ts|    const keyword = agentLink.role === "admin" &&|    const keyword = true &&
 EOT
 
 killed=0
+skipped=0
 survived=()
 broken=()
 while IFS='|' read -r name file find replace; do
   [[ -n "${name}" ]] || continue
+  # TA20 needs macOS's immutable flag (chflags uchg); elsewhere the smoke skips it, so this mutant can't be killed there.
+  if ! anchors_only && [[ "${name}" == "#772 a switch not saved has no second audit line" && "$(uname -s)" != "Darwin" ]]; then
+    echo "skipped: ${name} (TA20 needs macOS: chflags uchg)"
+    skipped=$((skipped + 1))
+    continue
+  fi
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import sys
@@ -146,7 +185,7 @@ PY
   else
     killed=$((killed + 1))
     # Which rows failed, and the first failure.
-    echo "killed: ${name} [$(grep -oE '^FAIL T[LR][0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160))"
+    echo "killed: ${name} [$(grep -oE '^FAIL T[LRA][0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160))"
   fi
 done <<<"${MUTANTS}"
 if anchors_only; then anchors_finish teams-links "exactly once"; fi
@@ -154,7 +193,9 @@ rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_mod
 
 if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
 if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 ]]; then
-  echo "Teams links mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#broken[@]} broken."
+  skip_note=""; [[ ${skipped} -eq 0 ]] || skip_note=", ${skipped} skipped (TA20 needs macOS)"
+  echo "Teams links mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#broken[@]} broken${skip_note}."
   exit 1
 fi
-echo "Teams links mutation check passed: all ${killed} mutants killed."
+skip_note=""; [[ ${skipped} -eq 0 ]] || skip_note=", ${skipped} skipped (TA20 needs macOS)"
+echo "Teams links mutation check passed: all ${killed} mutants killed${skip_note}."
