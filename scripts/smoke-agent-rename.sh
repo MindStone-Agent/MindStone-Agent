@@ -15,7 +15,9 @@
 #       card and say so; a non-Admin approve is 403 with nothing written
 #   R7  an approve changes exactly one file, and in it only the title line (and the forming line on a pending file)
 #   R8  a concurrent page rename: name_changed after a page rename; the old etag is 412 after an approve; the approve runs
-#       under the admin write lock (in process, against the built gateway: a page rename in flight finishes first)
+#       under the admin write lock (in process, against the built gateway: a page rename in flight finishes first); (c) a
+#       sandbox domain's advanced-settings permission is read under the lock (withdrawn while the approve waits: refused
+#       advanced, the card pending; a control keeps it)
 #   R9  `mindstone approvals approve` refuses a name change (no_rename_writer); nothing written, the card still pending
 #   R10 the block is never shown mid-stream (the stream filter, pushed a few characters at a time); R10b the target is
 #       the conversation's own agent: a field naming another is refused, a hand-edited card is 422 rename_mismatch, a

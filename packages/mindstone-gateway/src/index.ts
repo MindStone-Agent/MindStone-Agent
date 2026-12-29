@@ -9203,7 +9203,6 @@ function agentPersonaProblem(config: MindStoneConfig | undefined): (personaId: s
   };
 }
 
-/** #786: the caller's own check, made again just before the decision is applied (under the admin write lock), failed. */
 /**
  * #308 review: a skill or a network domain needs the advanced-settings permission, read under the admin write lock
  * (approveAdminCard), so one that expires while the approve waits for the lock refuses it.
@@ -9215,6 +9214,7 @@ class ApprovalNeedsAdvanced extends Error {
   }
 }
 
+/** #786: the caller's own check, made again just before the decision is applied (under the admin write lock), failed. */
 class ApprovalCallerRefused extends Error {
   constructor(readonly code: "not_allowed" | "paused" | "unavailable") {
     super(code === "paused" ? "deciding approvals here is paused" : code === "unavailable" ? "the caller's link couldn't be read" : "the caller may no longer decide approvals");
@@ -9241,8 +9241,8 @@ export type AdminApprovalDecision =
 /**
  * Approve or reject one install approval (#84), the one code path for the Console's route
  * (`POST /admin/approvals/<id>/approve|reject`) and a Teams approval card (#786), so both make the same checks, apply
- * the same way and write the same audit: the advanced-settings permission for a skill or a sandbox domain, the decision
- * under the admin write lock (approveAdminCard), then the transcript event and the `approval_<decided>` audit line,
+ * the same way and write the same audit: under the admin write lock (approveAdminCard), the caller's re-check, then the
+ * advanced-settings permission for a skill or a sandbox domain, then the decision; then the transcript event and the `approval_<decided>` audit line,
  * with `via: "teams"` and the conversation added for a card. A refusal says why, for the caller to answer and audit.
  */
 export async function decideAdminApproval(input: {
