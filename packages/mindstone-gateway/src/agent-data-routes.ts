@@ -60,6 +60,7 @@ import {
   type WorkingNoteState,
 } from "@mindstone-agent/core";
 import { todoForConsole } from "./todo-tool.js";
+import { refusalCode } from "./api-error-codes.js";
 
 declare const agentDataStoreBrand: unique symbol;
 
@@ -97,10 +98,10 @@ export function conversationIdOf(segment: string): string | undefined {
   return /^[^\u0000-\u001F\u007F]{1,256}$/.test(decoded) ? decoded : undefined;
 }
 
-const NO_PLAN = { ok: false, error: "no plan for that conversation" } as const;
+const NO_PLAN = { ok: false, error: "no plan for that conversation", code: "plan_not_found" } as const;
 
 /** The plan's key can't be worked out (the rotations record can't be read): a 503, audited, never the old key's plan. */
-const PLAN_UNREADABLE: RouteAnswer = { status: 503, body: { ok: false, error: "the plan could not be read" }, audit: { action: "refused", status: 503, reason: "unreadable", target: "plan" } };
+const PLAN_UNREADABLE: RouteAnswer = { status: 503, body: { ok: false, error: "the plan could not be read", code: "plan_unreadable" }, audit: { action: "refused", status: 503, reason: "unreadable", target: "plan" } };
 
 /**
  * A conversation's plan (#342 item 3): GET shows it, DELETE clears it. `hold` keeps the store from being removed while
@@ -186,7 +187,7 @@ export function workingNoteAnswer(store: AgentDataStore, baseSessionKey: string,
     sessionKey = conversationTurnKey(baseSessionKey, classification, store.paths);
     peek = peekWorkingNote(sessionKey, store.paths);
   } catch {
-    return { status: 503, body: { ok: false, error: "the working note could not be read" } };
+    return { status: 503, body: { ok: false, error: "the working note could not be read", code: "working_note_unreadable" } };
   }
   const state = peek.state;
   return {
@@ -211,7 +212,7 @@ export function workingNoteAnswer(store: AgentDataStore, baseSessionKey: string,
 
 /** A refusal of an edit: a fixed message that never quotes what was sent, and an audit event with no content. */
 const noteRefused = (status: number, error: string): RouteAnswer => refused(status, { error }, { reason: "invalid", target: "working_note" });
-const NOTE_UNREADABLE: RouteAnswer = { status: 503, body: { ok: false, error: "the working note could not be read" }, audit: { action: "refused", status: 503, reason: "unreadable", target: "working_note" } };
+const NOTE_UNREADABLE: RouteAnswer = { status: 503, body: { ok: false, error: "the working note could not be read", code: "working_note_unreadable" }, audit: { action: "refused", status: 503, reason: "unreadable", target: "working_note" } };
 /** An owner's item: as important as the agent's own saves, so the cap ages a background item out before it. */
 const OWNER_ITEM_IMPORTANCE = MEMORY_IMPORTANCE_BY_LEVEL[MEMORY_IMPORTANCE_BY_LEVEL.length - 1]!;
 /**
@@ -455,7 +456,7 @@ export function memoryWeightsAnswer(store: AgentDataStore, input: { config: Mind
   if (!id || id.length > 1024 || /[\u0000-\u001f]/.test(id)) return { status: 400, body: { ok: false, error: "id is a memory's or chunk's id" } };
   const memory = resolveWeightableMemories([id], { config: input.config, paths: store.paths }).get(id);
   if (!memory || !mayManage(store, memory, input.viewerKey)) {
-    return { status: 404, body: { ok: false, error: NO_WEIGHABLE_MEMORY } };
+    return { status: 404, body: { ok: false, error: NO_WEIGHABLE_MEMORY, code: "memory_not_found" } };
   }
   const last = readLastRecalled([memory.memoryId], { paths: store.paths }).get(memory.memoryId);
   const fields = { ...readExperientialFields(memory, { paths: store.paths }), ...(last ? { lastRecalled: last } : {}) };
@@ -473,7 +474,11 @@ export function memoryWeightsAnswer(store: AgentDataStore, input: { config: Mind
 }
 
 /** A refusal with its audit event, as the admin routes have always written it. */
-const refused = (status: number, body: Record<string, unknown>, audit: Record<string, unknown>): RouteAnswer => ({ status, body: { ok: false, ...body }, audit: { action: "refused", status, ...audit } });
+// #845: the body's own code, else the audit reason when it is one of the documented codes.
+const refused = (status: number, body: Record<string, unknown>, audit: Record<string, unknown>): RouteAnswer => {
+  const code = refusalCode(body, audit.reason);
+  return { status, body: { ok: false, ...body, ...(code ? { code } : {}) }, audit: { action: "refused", status, ...audit } };
+};
 
 /**
  * Undo a learned memory (#317 phase 2): out of memory and out of recall at once, the file kept under learned/.undone/.
@@ -546,7 +551,7 @@ export async function memorySettingsAnswer(store: AgentDataStore, input: {
     if (!input.hold()) return { status: 404, body: input.unavailable };
     const memory = resolveWeightableMemories([id], { config: loaded.config, paths: store.paths }).get(id);
     if (!memory || !mayManage(store, memory, input.viewerKey)) {
-      return refused(404, { error: NO_WEIGHABLE_MEMORY }, { reason: "not_found", target: "memory_settings" });
+      return refused(404, { error: NO_WEIGHABLE_MEMORY, code: "memory_not_found" }, { reason: "not_found", target: "memory_settings" });
     }
     let result: ReturnType<typeof setMemoryWeightSettings>;
     try {

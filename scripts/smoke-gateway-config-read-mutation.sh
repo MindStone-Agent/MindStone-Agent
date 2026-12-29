@@ -173,7 +173,7 @@ mutate "${LOAD}" '  if (loaded.config) {
   }'
 run_mutant R1p "L a config that loads replaces the last one: the old token is refused" "L a config that loads replaces the last one: the new token is accepted"
 mutate "${GATEWAY}" '  if (!loadedConfig.config) {
-    sendJson(res, 503, { ok: false, error: NO_CONFIG_LOADED });
+    sendJson(res, 503, { ok: false, error: NO_CONFIG_LOADED, code: "config_not_loaded" });
     return false;
   }
 ' ''

@@ -162,7 +162,7 @@ The only admin route that writes `multiUser.enabled` and `multiUser.maxAgentsPer
 | `PUT /admin/users-agents` | Body: exactly `{ enabled?: true or false, maxAgentsPerUser?: number }`, at least one (`400 invalid_body`). Needs the admin gate, the advanced-settings permission (`403 advanced`), and this very request signed by the Console (`request` scope) with a key the gateway has: that signature is the proof that the Console's signing key and the gateway's public key match. `If-Match` is optional; a stale one is `412 etag`. `200 { ok, enabled, maxAgentsPerUser, actions, restartRequired, bootId, migration, overCapOwners, etag }`. |
 
 - **Turning on** checks, in order, with nothing written when one fails: a usable Console key on the gateway (`409 console_key_missing`: "Users' agents need the Console's signing key, and this gateway has none. On the Docker stack, run the installer again with a Console release that signs; it sets up the key. On a native install, follow step B5.7 in the README. Nothing was changed."); this request verified with one of those keys (`409 console_not_signing`); then what the doctor would fail with the flag on: configured agent ids starting `ua-` (`409 reserved_ids`), a migration marker that can't be read (`409 marker_bad`), `MINDSTONE_TEST_TURN_PAUSE_FILE` set (`409 test_pause_set`). The doctor's `multiUser.identity` line says only that a Console key is configured; neither it nor `mindstone config` can tell whether the key is the Console's, which only a request the Console signs (this route) proves. Then, under the admin write lock, the migration runs and writes its marker (`<dataDir>/admin/multi-user-migration.json`, `{ version: 1, steps: { defaultStore, approvalsOwner } }`, written whole, 0600; each step once), and only then the flag is written. A request in between sees the flag off. The answer has `restartRequired: true` and the `bootId` of the process that wrote it: restart the gateway (`POST /admin/restart`), then wait for `GET /admin/status` to give a different `bootId` with `multiUser.enabled` true and `migrationVersion` 1, and read `GET /admin/doctor` only when its `bootId` is the new one.
-- **Turning off** writes the flag off and nothing else: every User agent's folder (memory, Documents, conversations, Pi sessions), the index and pending approvals stay on disk, unread, and come back when it is turned on again. Every `/user/*` path is the plain `404` again, and a turn whose model is exactly a User agent's (`mindstone/ua-...`) gets "Users' agents are off on this install." (code `multi_user_off`; as the assistant's reply for the Console, `404` otherwise), with no model asked and nothing stored. Any other spelling follows the rule above: from the service token or an Admin it is refused as not in the model list (or, written without the exact `mindstone/` prefix, is a provider's model id), and for a User it is refused like an unknown id (#779), without reaching a User agent. Signed identity stays enforced wherever a Console key is set. `restartRequired: true`, as for turning on.
+- **Turning off** writes the flag off and nothing else: every User agent's folder (memory, Documents, conversations, Pi sessions), the index and pending approvals stay on disk, unread, and come back when it is turned on again. Every `/user/*` path is the plain `404` again (code `user_api_disabled`), and a turn whose model is exactly a User agent's (`mindstone/ua-...`) gets "Users' agents are off on this install." (code `multi_user_off`; as the assistant's reply for the Console, `404` otherwise), with no model asked and nothing stored. Any other spelling follows the rule above: from the service token or an Admin it is refused as not in the model list (or, written without the exact `mindstone/` prefix, is a provider's model id), and for a User it is refused like an unknown id (#779), without reaching a User agent. Signed identity stays enforced wherever a Console key is set. `restartRequired: true`, as for turning on.
 - **The cap:** a whole number from 1 to 1000 (`422 cap_invalid`, with the rule); it can be set while the switch is off. A lowered cap removes nothing: owners over it keep every agent, can't create more (`409 limit_reached`), and `overCapOwners` counts them (a number, never names; counted only while the switch is on). The PUT's answer and `GET /admin/users-agents` count with the same rule, so the read shows the count at any time, not only right after a change. While the switch is off, the read sends `overCapOwners: null` (not taken); the PUT's answer keeps `0` there, and its `enabled` says off. No restart is needed. Once the User policy (#395, `admin/user-policy.json`) is written, that policy takes the cap over: this key then only seeds it.
 - **Audit** (`<dataDir>/admin/audit.jsonl`, ids and counts only): `users_agents_turned_on { userId, kid, cap, migration, source }`, `users_agents_turned_off { userId, source }`, `users_agents_cap_changed { userId, from, to, overCapOwners, source }`, and `refused { userId, status, target: "users_agents", reason, source }`. `source` is `console` here, `cli` from `mindstone config`, and `installer` from the stack installer's `--users-agents` (`-UsersAgents`) option (both with `userId` and `kid` null). `mindstone config --section multiUser --dry-run` plans only and writes nothing; turning off from it needs no Console key.
 
@@ -200,7 +200,7 @@ UserAgentView { id, kind: "owned", owner: "you", name, purpose,
 
 #### `/user/teams/*`: a User's Teams link (#491)
 
-With `multiUser.enabled` on, a Console user links their Teams account with a one-time code and chooses which of their agents answers their Teams 1:1 chats. These routes are called like `/user/agents` (the admin credential and a signed user, any role). With `multiUser.enabled` off, only `DELETE /user/teams/link` is served (so the Console can end a link when it deletes an account); the others are the plain `404`. A links file that can't be read is `503 teams_links_unavailable`.
+With `multiUser.enabled` on, a Console user links their Teams account with a one-time code and chooses which of their agents answers their Teams 1:1 chats. These routes are called like `/user/agents` (the admin credential and a signed user, any role). With `multiUser.enabled` off, only `DELETE /user/teams/link` is served (so the Console can end a link when it deletes an account); the others are the plain `404` with code `user_api_disabled`. A links file that can't be read is `503 teams_links_unavailable`.
 
 ```
 POST   /user/teams/link-code   -> 200 { ok, code: "XXXX-XXXX-XXXX-XXXX", expiresAt }   Cache-Control: no-store
@@ -217,7 +217,7 @@ POST   /user/agents/<id>/classification/reset -> 200 { ok, agentId, generation }
 - **A live code anywhere else** (inside other text, in a group chat or a channel, or typed another way: up to 12 other characters between the groups, or none; HTML tags and entities, compatibility forms and invisible format characters folded; 0 read as O, 8 as B, and every 1 as I or every 1 as L) is thrown away, and the message is neither stored nor passed to a model; the bot says why in a 1:1 chat or when @mentioned. Every piece of a message that might be a code is looked up by its hash (there is no limit on this lookup: a hit only ever burns the code, and the bot's reply would show it anyway). Code-shaped text that is not a live code is an ordinary message.
 - **`linkedAs`** is the Teams display name that sent the code. **`agentId`** is the chosen agent, or `null` for the default: a User's oldest agent; for an Admin, the connector's agent (`defaultAgentId: null`, offered first in `choices` as `{ id: null }`). **`agentAvailable`** is `false` when the chosen agent was removed or isn't the caller's any more (Teams then answers that it isn't available). Choosing another user's agent, a removed one or an unknown one gets the same `404 agent_unavailable` as a turn. With no link, `PUT` is `404 not_linked`. `GET` and `PUT` keep the link's role at the caller's signed role, so the default follows a promote or a demote.
 - **The turn.** A linked sender's 1:1 message (after the connector's `allowedSenders` check) runs on the chosen agent as a User turn (audience `agent_owner`), in session `user:<user part>:<agent id>:<conversation part>` in the agent's own store, where the conversation part is `teams:<Teams conversation id>` written as a Console conversation's is (URI-encoded, or hashed when that is over 64 characters), so it is never a Console conversation's, with its model calls attributed to the user. When the chosen agent can't be used, the bot answers with one fixed line and nothing is stored; an agent whose model the install doesn't have is answered in words, as on the Console's routes. Group chats and channels always run on the connector's agent. With the channel's `sendPolicy` at `approval_required`, a linked sender is answered as before linking: held replies go to the install's approval queue, which the Admin reads, and a User agent's replies never do. `GET` then returns `repliesReviewed: true`, and the link confirmation says the person's Teams messages go to the shared agent; it is one of the few notices sent without waiting for approval: the gateway sends without review only constants on its own allowlist (today, this one, two `/agent` lines, #784's "still working" line and #785's two file refusals), never a model's words or user data, and audits each send as `connector_notice_unreviewed` with the notice's id and the conversation, never its text.
-- **The reset** (#531) moves the caller's last Teams 1:1 conversation on their own agent `<id>` to a fresh session. `GET` says when it applies: `levelReset` names the agent (the chosen one, else the default) when classification is on, the link has a Teams 1:1 conversation, that agent is the caller's own, and Teams replies aren't held for approval; the Console's Teams card shows its button from it. It is one of the agent data routes (below): a signed User identity in the `request` scope only, the agent resolved through the gateway's one sink (`agentDataStore`) before anything else, the id's format first, so another user's agent, an unknown one, a removed one and a malformed id all get the same agent `404`. Then, on the caller's own agent: with data classification off, the plain `404`; any method but `POST`, `405`; with no Teams conversation, `404 no_conversation`. The session key is the turn's, built from the caller and their Teams conversation, never one from the request.
+- **The reset** (#531) moves the caller's last Teams 1:1 conversation on their own agent `<id>` to a fresh session. `GET` says when it applies: `levelReset` names the agent (the chosen one, else the default) when classification is on, the link has a Teams 1:1 conversation, that agent is the caller's own, and Teams replies aren't held for approval; the Console's Teams card shows its button from it. It is one of the agent data routes (below): a signed User identity in the `request` scope only, the agent resolved through the gateway's one sink (`agentDataStore`) before anything else, the id's format first, so another user's agent, an unknown one, a removed one and a malformed id all get the same agent `404`. Then, on the caller's own agent: with data classification off, the plain `404` (`endpoint_not_found`); any method but `POST`, `405`; with no Teams conversation, `404 no_conversation`. The session key is the turn's, built from the caller and their Teams conversation, never one from the request.
 - **`/agent` in Teams (#772)** changes the same choice as `PUT`. It is audited as `teams_agent_switched` (`userId`, `role`, `from` and `to` agent ids, `null` for the default, which is the shared agent for an Admin and the oldest agent for a User; `source: "teams"`). No audit line, no switch. When the choice then can't be saved, a second line, `teams_agent_switch_not_saved` (`userId`, `reason`: `links_file` or `not_linked`; `source: "teams"`), says nothing switched. It is answered by the gateway, never stored or passed to a model. Two of its fixed lines are on the unreviewed-notice allowlist (`teams_agent_reviewed`, `teams_agent_only_direct`), so they are sent while replies wait for approval; the agent list never is.
 - **Audit:** `teams_link_code_issued`, `teams_linked` (the user id, role, `relinked`, the Teams `sender` and any `replacedSenders`), `teams_link_refused` (the reason and the sender), `teams_link_code_discarded` (the chat type and the sender), `teams_link_agent_set`, `teams_agent_switched` and `teams_agent_switch_not_saved` (`/agent`, above), `connector_notice_unreviewed`, `teams_unlinked` and `user_classification_session_reset`. Never a code.
 
@@ -855,6 +855,267 @@ Manual/live validation still pending:
 - Prompt pruning and compaction affect live context only, never transcript history.
 - OpenResponses support is non-streaming compatibility, not full API parity.
 
+## Error codes (`/admin/*` and `/user/*`, #845)
+
+Every error answer (status 400 or above) on a path under `/admin` or `/user` is a JSON object with `ok: false`, `error` (a sentence a person can act on) and `code` (a stable value a caller can act on), plus any fields its route adds. The status and `error` are the same as they were before the code was added, so a caller that reads only those sees the same answer. Act on `code`: `error` is written for people and can be reworded.
+
+- A route's own code is kept as it is.
+- An admin write refused for a reason its audit line records (`reason` in `<dataDir>/admin/audit.jsonl`) answers with that reason as its code.
+- An answer whose route names no code gets its status's generic code (family `generic` below): `bad_request` (400), `unauthorized` (401), `forbidden` (403), `not_found` (404), `method_not_allowed` (405), `conflict` (409), `precondition_failed` (412), `payload_too_large` (413), `unprocessable` (422), `failed_dependency` (424), `precondition_required` (428), `too_many_requests` (429), `internal_error` (500), `service_unavailable` (503), and `refused` for any other 4xx (any other 5xx is `internal_error`).
+- The checks that run before any route (the service token, signed identity, the admin credential and role, Users' agents off) carry their codes on every path under `/admin` and `/user`.
+- Paths outside `/admin` and `/user` are unchanged.
+
+`packages/mindstone-gateway/src/api-error-codes.ts` holds this list, and `npm run check:api-error-codes` keeps the two equal and every code here one a route sends.
+
+| Code | Family | Meaning |
+|---|---|---|
+| `abandoned` | /admin/mcp | The request was closed before its tool listing started. |
+| `address` | /admin/mcp | The address (a URL in the body, or the one saved) isn't one the gateway may call. |
+| `admin_api_disabled` | every /admin and /user route | The admin API isn't enabled on this gateway: no usable admin credential is configured. |
+| `admin_credential_required` | every /admin and /user route | The admin credential (x-mindstone-admin-token) is missing or wrong. |
+| `admin_list_unavailable` | /admin/teams/* | The gateway cannot read or write its stored Teams admin list file. |
+| `admin_only` | /user/agents | Only an Admin may confirm a model change. |
+| `admin_role_required` | /admin/* | The route is for Admins, and the forwarded role isn't admin. |
+| `advanced` | /admin/* | The change needs the advanced-settings permission, which is off. |
+| `advanced_masked` | /admin/config | The patch replaces a masked value, which needs the advanced-settings permission. |
+| `agent_files_unavailable` | /user/agents | The agent's IDENTITY.md cannot be written, so the change is not made. |
+| `agent_gone` | /admin/approvals | The agent a name change is for is no longer configured. |
+| `agent_invalid` | /user/teams/* | agentId is neither a string nor null. |
+| `agent_unavailable` | /admin/conversations, /admin/memory, /user/agents, /user/agents/<id>/…, /user/teams/* | There is no agent with that id that this request can use: unknown, malformed, removed, or not the caller's own. One answer for all of them. |
+| `agents_unavailable` | /user/agents | The agents folder or index on the gateway host is unsafe or unreadable. |
+| `already_allowed` | /admin/approvals | The sandbox can already reach the proposed domain. |
+| `already_decided` | /admin/approvals, /user/agents | The proposed action was already approved or rejected. |
+| `already_queued` | /admin/approvals | The send is already queued, so rejecting it wouldn't stop it. |
+| `already_undone` | /admin/memory, /user/agents/<id>/… | The learned memory was already undone, or an undone copy of it is already kept. |
+| `answers_connectors` | /admin/agents | Connectors answer as this agent, so it can't be removed until another agent is the default. |
+| `approval_not_found` | /admin/approvals | No proposed action has this id. |
+| `approval_unavailable` | /user/agents | No proposed action with that id belongs to this agent and owner. |
+| `approve_running` | /admin/approvals | Another approve of this proposed action is still running. |
+| `auth_json_unreadable` | /admin/providers | Pi's isolated auth.json can't be read on the host. |
+| `auth_json_unwritable` | /admin/providers | Pi's isolated auth.json can't be written on the host. |
+| `auth_unreadable` | /admin/auth | Pi's isolated auth.json can't be read on the host. |
+| `auth_unwritable` | /admin/auth | Pi's isolated auth.json is busy or can't be written. |
+| `bad_patch` | /admin/config | The patch can't be merged into the config section. |
+| `bad_request` | generic | The generic code for a 400 whose route names no code of its own: the request holds a value the route doesn't take. The message says which. |
+| `bad_version` | /admin/updates | The version in the body is not a release version. |
+| `behind` | /admin/teams/* | The admin list's sequence number is not newer than the one the gateway holds. |
+| `body_invalid_json` | /admin/*, /user/* | The request body isn't valid JSON. |
+| `body_not_object` | /admin/*, /user/* | The request body isn't a JSON object. |
+| `body_too_large` | /admin/*, /user/* | The request body is larger than the route reads. |
+| `busy` | /admin/memory, /admin/updates, /user/agents | Another operation holds what this one needs (a model download, the agent index lock, or an update being installed). Try again shortly. |
+| `cap_invalid` | /admin/users-agents | maxAgentsPerUser is not a whole number in the allowed range. |
+| `case_twin` | /admin/agents, /admin/approvals | The agent's id differs from another agent's only in letter case, so it can't be renamed or removed here. |
+| `changed` | /admin/approvals, /admin/mcp | What the request acts on changed or was removed while it was in progress. |
+| `classification_invalid` | /admin/config | The classification settings don't validate, so they can't be turned on. |
+| `classification_refused` | /user/agents/<id>/… | Data classification refuses the edit: its settings don't validate, or an item is classified above what memory keeps. |
+| `config_missing` | /admin/users-agents | There is no config file at the gateway's config path. |
+| `config_not_loaded` | every /admin and /user route | No gateway config has loaded since the gateway started, so requests that need its credentials are refused. |
+| `config_section_not_found` | /admin/config | The config section in the path isn't one this route can change. |
+| `config_undo_failed` | /admin/approvals | The domain was added to the config, and taking it out again after a failure also failed. |
+| `config_unreadable` | /admin/* | The gateway's config file doesn't load, so nothing that needs it can be read or changed. mindstone doctor names the problem. |
+| `config_unwritable` | /admin/approvals | The config can't be written to add the proposed domain. |
+| `conflict` | generic | The generic code for a 409 whose route names no code of its own: the change can't be made in the state the install is in. |
+| `connector_secret` | /admin/auth, /admin/mcp, /admin/providers | The stored secret is a connector's token, which can't be used here. |
+| `console_key_missing` | /admin/users-agents | The gateway has no usable Console signing key configured. |
+| `console_not_signing` | /admin/users-agents | The request is not signed with a Console key the gateway has configured. |
+| `control_characters` | /admin/user | The text holds control characters that USER.md does not allow. |
+| `conversation_invalid` | /user/agents/<id>/… | The conversation id in the path is not one line of 1 to 256 characters. |
+| `credential_refused` | /admin/connectors | A Teams credential setting names a gateway credential or another connector's token. |
+| `default_skill` | /admin/skill-defaults | The list names qa, which this route never turns off. |
+| `delegate_unknown` | /admin/agents | A pair names an agent id that is not another agent on this install. |
+| `document_exists` | /admin/knowledgebases | A document with this title is already in the knowledge base. |
+| `draft_not_found` | /admin/skills | No skill draft has this id. |
+| `empty_document` | /admin/knowledgebases | The document is empty. |
+| `endpoint_not_found` | /admin/*, /user/* | No route answers this path and method. |
+| `etag` | /admin/config, /admin/user, /admin/users-agents | What the request changes (the config, USER.md, the Users' agents switch) changed since it was read: the If-Match etag doesn't match. |
+| `etag_required` | /admin/agents, /admin/usage, /admin/user, /user/agents | The change needs the strong If-Match etag it was read with, and none was sent (or it was * or weak). |
+| `failed_dependency` | generic | The generic code for a 424 whose route names no code of its own. |
+| `field_invalid` | /admin/agents | A field has the wrong type or value, or the route does not take that field. |
+| `file_not_found` | /admin/files | No stored file has this id, or it has expired. |
+| `folder_unlisted` | /admin/secrets | The stored secrets folder can't be listed, so the name can't be confirmed. |
+| `forbidden` | generic | The generic code for a 403 whose route names no code of its own. |
+| `force_invalid` | /user/agents | force is sent but is not true or false. |
+| `gateway_auth_misconfigured` | every /admin and /user route | The gateway's own auth setting (gateway.auth) is set but can't be used, so no request is accepted. |
+| `gateway_auth_required` | every /admin and /user route | The gateway's service token or password is missing or wrong. |
+| `host_link` | /admin/secrets | The secret's name is a link made on the host. |
+| `host_login` | /admin/providers | The provider has a sign-in made on the host, so it is changed there. |
+| `host_only` | /admin/* | The setting or stored secret is the gateway's own credential, or holds one, so it is changed only on the gateway host. |
+| `host_settings` | /admin/auth, /admin/providers | The provider has settings made on the gateway host, so it is changed there. |
+| `id_taken` | /admin/agents | The id the name would make is already used by another agent or agents/ folder, or can't be checked or made. |
+| `identity_host_set` | /admin/agents, /admin/approvals | The agent's identity file is set or missing on the gateway host, so it can't be written here. |
+| `identity_invalid` | /admin/agents | The identity field is not a starter text or formation request in the allowed form. |
+| `identity_replay_cache_full` | every /admin and /user route | The gateway's replay cache is full, so it cannot accept another signed request yet. |
+| `identity_signature_before_restart` | every /admin and /user route | The request was signed before the gateway last started, so it cannot be checked for replay. |
+| `identity_signature_expired` | every /admin and /user route | The signature's timestamp is outside the accepted window, often from clock skew. |
+| `identity_signature_invalid` | every /admin and /user route | The identity signature header is malformed, names an unknown key, or does not verify. |
+| `identity_signature_replayed` | every /admin and /user route | The signed request's nonce was already used once. |
+| `identity_signature_required` | every /admin and /user route | The request names a user, or reaches an agent's data, without a verified Console identity signature. |
+| `identity_signature_scope` | every /admin and /user route | The signature's scope is not accepted on this method and path. |
+| `index_failed` | /admin/memory, /user/agents/<id>/… | The recall index could not be updated, so the undo was taken back. |
+| `ingest_busy` | /admin/knowledgebases | Too many knowledge bases are being ingested right now. |
+| `ingest_failed` | /admin/knowledgebases | Indexing the knowledge base failed. |
+| `ingest_running` | /admin/knowledgebases | This knowledge base is already being ingested. |
+| `install_failed` | /admin/approvals, /admin/skills | The skill can't be installed on the gateway host. |
+| `internal_error` | every /admin and /user route | The gateway hit an internal error. The message never holds its details. Also the generic code for a 500. |
+| `invalid` | /admin/*, /user/agents/<id>/… | A value in the request isn't one the route takes (a field, its type or its form). The message says which. |
+| `invalid_config` | /admin/tools/shell, /admin/users-agents | The config with the change doesn't validate, so nothing is written. |
+| `invalid_document` | /admin/knowledgebases | The document isn't one the route takes: an unknown field, a title that isn't a .md or .txt file name, or content that isn't text. |
+| `invalid_files` | /admin/skills | The skill's files are malformed, don't match its manifest, or break the skill file rules. |
+| `invalid_knowledgebase` | /admin/approvals, /admin/knowledgebases | The knowledge base in the request isn't valid: an unknown field, or a malformed id, name or description. |
+| `invalid_persona` | /admin/approvals, /admin/knowledgebases, /admin/personas | The persona in the request isn't valid: an unknown field, or a malformed value. |
+| `invalid_skill` | /admin/approvals, /admin/skills | The skill isn't valid: its id, or a draft that doesn't load. |
+| `invalid_source` | /admin/knowledgebases | The knowledge base source isn't valid: a field its kind doesn't take, or a malformed name, text, url or refresh time. |
+| `invalid_workflow` | /admin/approvals, /admin/workflows | The workflow in the request isn't valid: a missing or invalid id, or a definition that doesn't validate. |
+| `is_default` | /admin/agents | The default agent can't be removed or have its access changed. |
+| `knowledgebase_exists` | /admin/approvals, /admin/knowledgebases | A private knowledge base with this id already exists. |
+| `knowledgebase_full` | /admin/knowledgebases | The document would take the knowledge base past its total size limit. |
+| `limit_reached` | /user/agents | The caller already has the most agents allowed. |
+| `list_unreadable` | /admin/skill-defaults, /admin/skills | The stored list of disabled skills cannot be read. |
+| `marker_bad` | /admin/users-agents | The multi-user migration marker can't be read, so turning on is refused. |
+| `mcp_http` | /admin/mcp | The MCP server answers with an HTTP error status. |
+| `mcp_listings_busy` | /admin/mcp | Too many MCP tool listings are in progress. |
+| `mcp_network` | /admin/mcp | The MCP server can't be reached, or its answer can't be read. |
+| `mcp_protocol` | /admin/mcp | The MCP server's answer doesn't follow the MCP protocol (or it drops the session). |
+| `mcp_rpc` | /admin/mcp | The MCP server answers the request with a JSON-RPC error. |
+| `mcp_timeout` | /admin/mcp | The MCP server doesn't answer in time. |
+| `mcp_too_large` | /admin/mcp | The MCP server's answer is larger than the client reads. |
+| `memory_exists` | /admin/approvals, /user/agents | The proposed memory file already exists. Approve with force to overwrite it. |
+| `memory_not_found` | /admin/memory, /user/agents/<id>/… | No memory that can be weighted has this id. |
+| `method_not_allowed` | /admin/agents, /user/agents, /user/agents/<id>/…, /user/teams/* | The route doesn't take this HTTP method. Also the generic code for a 405. |
+| `model_fixed` | /user/agents | An agent's model cannot be changed after creation. |
+| `model_list_invalid` | /user/agents | The install's routing.availableModels list cannot be read, so no model can be chosen. |
+| `model_locked` | /admin/agents | A model change was sent without confirmModelChange: true. |
+| `model_not_allowed` | /admin/agents, /admin/config, /user/agents | The model isn't one that can be chosen here: not on the install's model list, without a provider key, or an agent's name. |
+| `models_json_busy` | /admin/providers | Another process holds Pi's models.json lock; try again. |
+| `models_json_link` | /admin/providers | Pi's isolated models.json is a link on the host. |
+| `models_json_unreadable` | /admin/providers | Pi's isolated models.json can't be read (or written) on the gateway host. |
+| `models_json_unwritable` | /admin/providers | Pi's isolated models.json can't be written on the host. |
+| `name_changed` | /admin/approvals | The agent was renamed after the name change was proposed, so the proposal is stale. |
+| `name_folded` | /admin/secrets | Another stored secret's name matches this one on the host's filesystem except for case or folding. |
+| `name_invalid` | /admin/agents, /admin/approvals, /user/agents | The agent name breaks the name rule: 1 to 60 characters of plain text on one line, with no hidden characters. |
+| `name_not_allowed` | /admin/secrets | A new secret's name isn't an allowed name. |
+| `name_taken` | /admin/agents, /admin/approvals, /user/agents | Another agent already has that name (in any letter case). |
+| `no_conversation` | /user/agents/<id>/… | The caller has no Teams 1:1 conversation on record to reset. |
+| `no_key` | /admin/providers | The provider needs a key, and the body names neither a stored secret nor a variable. |
+| `no_model` | /admin/providers | The provider has no model with this id, or no models at all. |
+| `no_models` | /user/agents | The install offers no model a new agent may use. |
+| `no_note` | /admin/skill-defaults | This install has no skill defaults note to close. |
+| `no_payload` | /admin/approvals | The action has no payload for its kind. |
+| `no_request` | /admin/updates | There is no waiting update request to withdraw. |
+| `no_sandbox` | /admin/tools/shell | The sandbox mode is asked for but this gateway has no usable sandbox. |
+| `no_secret` | /admin/auth, /admin/mcp, /admin/providers | No stored secret has exactly this name. |
+| `no_such_tool` | /admin/mcp | The server doesn't list a tool with this name. |
+| `no_supervisor` | /admin/restart | No supervisor is declared, so the gateway cannot restart itself. |
+| `no_updater` | /admin/updates | No host updater is running for this install. |
+| `not_a_connector_session` | /admin/classification | The conversation is not a connector conversation, so its level cannot be reset. |
+| `not_a_file` | /admin/secrets | The secret's name on the host isn't a file. |
+| `not_api_key` | /admin/auth | The provider is signed in on the host, not with an API key, so it can't be changed here. |
+| `not_checked` | /admin/memory | The model isn't the one the last memory check reported missing. |
+| `not_configured` | /admin/connectors | Teams has no saved settings to test. |
+| `not_found` | /admin/*, /user/* | The thing the request names doesn't exist (a persona, provider, secret, server, tool, document or agent). Also the generic code for a 404. |
+| `not_latest` | /admin/updates | The version is not the newer release the last update check found. |
+| `not_linked` | /user/teams/* | The caller has no Teams link, so there is no link to change. |
+| `not_on` | /admin/skill-defaults | The list names a skill that is not a built-in skill that is on. |
+| `not_ready` | /admin/onboarding | Setup can't finish until a model provider and a persona are chosen. |
+| `not_service_account` | /admin/providers | The named secret doesn't hold a plain Google service account key. |
+| `not_text` | /admin/knowledgebases | The document isn't valid UTF-8 text (a NUL byte or invalid Unicode). |
+| `not_the_console` | /admin/teams/* | The admin list is not sent by the Console's own identity with a request-scope signature. |
+| `not_uploaded` | /admin/knowledgebases | The document wasn't added by upload, so this route can't remove it. |
+| `note_closed` | /admin/skill-defaults | The note was already closed (kept or trimmed) since it was read. |
+| `note_invalid` | /user/agents | The rejection note is not text of at most 2000 characters. |
+| `nothing_to_change` | /admin/agents, /user/agents | The update names no field to change. |
+| `oauth_token` | /admin/auth | The stored secret is an Anthropic sign-in token, not an API key. |
+| `one_way_confirm` | /admin/agents | The change would make a one-way setting two-way and needs confirmOneWay: true. |
+| `owner_not_recorded` | /admin/secrets | The secret was stored, but its owner couldn't be recorded, so nothing can use it. Store it again. |
+| `pair_needs_switch` | /admin/agents | The pair can't be set because one of the agents has its Talks to other agents switch off. |
+| `pair_set_by_install` | /admin/agents | The install's delegation list limits this pair, so it can't be changed here. |
+| `payload_too_large` | generic | The generic code for a 413 whose route names no code of its own. |
+| `pending` | /admin/updates | An update request is already waiting for the updater. |
+| `persona_exists` | /admin/approvals, /admin/personas | A persona with this id already exists. |
+| `persona_missing` | /admin/approvals | The persona proposal this card belongs to no longer exists. |
+| `persona_not_found` | /admin/personas, /admin/knowledgebases | No persona with this id exists, or it doesn't load. |
+| `persona_pending` | /admin/approvals | The persona this card belongs to must be approved first. |
+| `persona_referenced` | /admin/approvals, /admin/personas | The config already names this persona, or its folder, so creating it would switch it on unasked. |
+| `persona_rejected` | /admin/approvals | The persona this card belongs to was rejected. |
+| `persona_unknown` | /admin/agents | The persona is not a persona id this install can use. |
+| `plan_not_found` | /admin/conversations, /user/agents/<id>/… | The conversation has no plan. |
+| `plan_unreadable` | /admin/conversations, /user/agents/<id>/… | The conversation's plan can't be read on the gateway host. |
+| `precondition_failed` | generic | The generic code for a 412 whose route names no code of its own. |
+| `precondition_required` | generic | The generic code for a 428 whose route names no code of its own. |
+| `probe_failed` | /admin/providers | The endpoint's model list can't be read. Send models to register without listing. |
+| `purpose` | /admin/teams/* | The body is not a Teams admin list (its purpose field is missing or wrong). |
+| `purpose_invalid` | /admin/agents, /user/agents | The purpose breaks the agent description rule (wrong type, a line break, a hidden character, or too long). |
+| `queue_busy` | /admin/approvals | The connector's delivery queue is busy or unreadable. |
+| `ranked_recall_invalid` | /user/agents | rankedRecall is sent but is not true or false. |
+| `rate_limited` | /admin/connectors, /admin/restart, /user/teams/* | Too many of these requests in a short time (Teams tests, link codes, restarts). Try again later. |
+| `record_invalid` | /user/agents | The chosen model cannot be stored as provider/model. |
+| `records_unreadable` | /admin/secrets | The record of secret owners can't be read or written on the host. |
+| `refused` | generic | The generic code for any other 4xx whose route names no code of its own. |
+| `registry_unreadable` | /admin/mcp | The saved MCP server list can't be read on the gateway host, or isn't a list of servers. |
+| `remove_failed` | /admin/knowledgebases | The document can't be removed on the host. |
+| `rename_mismatch` | /admin/approvals | The name-change card names another agent than the conversation it came from. |
+| `request_too_large` | every /admin and /user route | The request body is larger than the route takes (a signed request, a document upload, a skill draft). |
+| `reserved_id` | /admin/agents | The name makes an id that is reserved (starts with ua- or is a route word such as options). |
+| `reserved_ids` | /admin/users-agents | The config has agent ids starting with ua-, which Users' agents need, so turning on is refused. |
+| `reset_failed` | /admin/knowledgebases | The knowledge base's re-embed state can't be cleared on the gateway host. |
+| `restart_pending` | /admin/restart | A restart is already under way. |
+| `running` | /admin/agents, /user/agents | The agent has a turn or run in progress, so it can't be removed now. |
+| `scaffold_failed` | /admin/onboarding | IDENTITY.md or USER.md can't be written on the host. |
+| `schema_invalid` | /admin/mcp | The tool's input schema isn't an object schema, can't be read, or uses something the gateway can't pin. |
+| `schema_too_large` | /admin/mcp | The tool's input schema is too large, once its references are expanded. |
+| `secret_address` | /admin/auth, /admin/mcp, /admin/providers | The stored secret can't be bound to the address this sends to, or is bound to another one. |
+| `secret_address_changed` | /admin/mcp | The address changes while a secret is saved, and the request doesn't name the secret again. |
+| `secret_owner` | /admin/* | The stored secret belongs to another provider, server or key, or the owner given for it isn't valid. |
+| `service_unavailable` | generic | The generic code for a 503 whose route names no code of its own. |
+| `shape` | /admin/teams/* | The admin list's sequence, issue time or admin entries are malformed. |
+| `skew` | /admin/teams/* | The admin list's issue time is too far from the gateway's clock. |
+| `skill_draft` | /admin/skills | The draft cannot be built: a draft or installed skill with that id exists, or the fields do not compose. |
+| `skill_exists` | /admin/approvals, /admin/skills | A skill with this id is already installed (and force isn't set, or a persona's new skill can't replace it). |
+| `skill_has_files` | /admin/approvals | The installed skill has files, so a chat proposal can't replace it. |
+| `skill_not_found` | /admin/skills | No skill with this id loads from the source asked for. |
+| `source_exists` | /admin/knowledgebases | A source with this name already exists in the knowledge base. |
+| `stale` | /admin/agents, /admin/usage, /user/agents | What the request changes changed since it was read: the etag no longer matches. |
+| `state_changed` | /admin/skill-defaults | The skills changed since the note's etag was read. |
+| `store` | /admin/memory, /user/agents/<id>/… | The memory's weight settings cannot be written safely (state unreadable, odd front matter, or a linked file). |
+| `store_failed` | /admin/knowledgebases | The document can't be written on the gateway host. Trying again may work. |
+| `supervisor_mismatch` | /admin/restart | The declared supervisor does not match what the gateway finds on the host. |
+| `teams_invalid` | /admin/config | The Teams settings in the patch don't validate. |
+| `teams_links_unavailable` | /admin/teams/*, /user/agents/<id>/…, /user/teams/* | The gateway can't read or write its Teams links file. |
+| `test_pause_set` | /admin/users-agents | A test-only environment setting is set on the gateway, so turning on is refused. |
+| `too_large` | /admin/knowledgebases, /admin/user | The text is larger than the route allows (a document, or USER.md). |
+| `too_many_documents` | /admin/knowledgebases | The knowledge base already holds the most documents it can. |
+| `too_many_requests` | generic | The generic code for a 429 whose route names no code of its own. |
+| `too_many_servers` | /admin/mcp | The install already has the most MCP servers it can. |
+| `too_many_sources` | /admin/knowledgebases | The knowledge base already holds the most sources it can. |
+| `too_many_tools` | /admin/mcp | The server already has the most allowed tools it can. |
+| `tool_changed` | /admin/mcp | The server describes the tool differently from the listing the admin saw. |
+| `tool_name` | /admin/mcp | The tool's name isn't 1 to 128 visible ASCII characters. |
+| `tool_name_taken` | /admin/mcp | The agent's name for this tool is already used by another allowed tool. |
+| `unauthorized` | generic | The generic code for a 401 whose route names no code of its own. |
+| `uninstall_failed` | /admin/skills | A file system error stops the skill from being fully removed. |
+| `unknown_component` | /admin/approvals, /admin/personas | The persona names a skill, workflow or knowledge base that doesn't exist or doesn't load. |
+| `unknown_kind` | /admin/providers | The enterprise endpoint kind in the path isn't one the gateway knows. |
+| `unknown_preset` | /admin/providers | The provider preset in the path isn't one the gateway knows. |
+| `unknown_provider` | /admin/auth | The provider in the path isn't a hosted provider that takes an API key. |
+| `unprocessable` | generic | The generic code for a 422 whose route names no code of its own: a value doesn't validate. The message says which. |
+| `unsafe_domain` | /admin/approvals | The proposed domain isn't one the sandbox may be allowed to reach. |
+| `unsafe_path` | /admin/approvals, /admin/skills, /user/agents | A path isn't safe: not relative, through a link, or outside the folder it belongs in. |
+| `unsupported_kind` | /admin/knowledgebases | The shared Documents knowledge base takes only documents (kind document). |
+| `unsupported_type` | /admin/knowledgebases | The document's file type isn't supported. |
+| `updates_check_off` | /admin/updates | Update checks are turned off in the gateway config. |
+| `usage_not_found` | /admin/usage | There is no usage for this conversation. |
+| `user_api_disabled` | /user/* | Users' agents are off on this install, so the /user routes don't exist (all but DELETE /user/teams/link). |
+| `user_id_required` | /admin/* | The request doesn't name the user it acts for (x-mindstone-user-id): every admin write, and the reads that are per user. |
+| `user_invalid` | /admin/teams/* | The user id in the path is empty, too long, or holds control characters. |
+| `user_md_unavailable` | /admin/user | USER.md is not set up, is outside the agents folder, or is not a plain readable file. |
+| `user_required` | /user/* | The request names no user and role, so there is no owner to act for. |
+| `vertex_placeholder_key` | /admin/providers | The stored secret is a placeholder, not a Vertex API key. |
+| `workflow_exists` | /admin/approvals, /admin/workflows | A workflow with this id already exists. |
+| `workflow_not_found` | /admin/workflows | No workflow with this id loads. |
+| `workflow_referenced` | /admin/approvals, /admin/workflows | The config or a persona already names this workflow, so creating it would switch it on unasked. |
+| `working_note_unreadable` | /admin/memory, /user/agents/<id>/… | The conversation's working note can't be read on the gateway host. |
+| `write_failed` | /admin/skill-defaults, /admin/skills | The gateway can't write the list of disabled skills, or the skill defaults note's state. |
+
 ## Admin API (MindStone Console, #38 P2)
 
 Server to server: the MindStone Console server calls these with the gateway's service credential **and** a separate admin credential, and forwards the signed-in user's id and role (`x-mindstone-user-id`, `x-mindstone-user-role`). Rules:
@@ -905,11 +1166,11 @@ Server to server: the MindStone Console server calls these with the gateway's se
 | `POST /admin/skills/drafts` | Builds a draft, which does nothing until it is installed. From a built-in: `{ "fromBuiltin": "integration-builder" }`, optionally with `id`, `label`, `description` and `goal` to override it. From scratch: `id` (lowercase letters, digits and hyphens, up to 64), `label`, `description`, and optionally `goal`, `whenToUse`, `outputs` and `safetyNotes` (lists of up to 12) and `instructions` (markdown, up to 16,000 characters; without it the draft gets an outline from the fields). Bad input is a `400`. A draft or installed skill of that id is a `409` unless `{ "force": true }`. A from-scratch draft written over a skill of the same id is a new version of it (#287, the Console's Edit): it keeps that skill's `origin` and `createdAt`, and takes the installed skill's next patch version (`1.3.0` becomes `1.3.1`, and `1.0.0-beta` becomes `1.0.1`, dropping the suffix; a version that doesn't start with `x.y.z`, such as `1.0` or `v1.0.0`, is kept), or, when there is no installed skill that loads, the replaced draft's own version. A new id starts at `0.1.0`, `custom`. **Files (#403):** optional `files: [{ "path", "contentBase64", "sha256"? }]`, a skill's references and scripts (at most 200 files, 2 MiB each, 8 MiB in all; the path rules are in `docs/operations/SKILLS.md`). The base64 must be canonical (it decodes and encodes back to the same text), a given `sha256` must match the content, and no other key is allowed. With `files`, the body may be up to 12 MiB; a longer one is refused as its length or bytes pass that, `413` with `code: "request_too_large"`, and the connection is closed. Without `files` the body keeps the 256 KB limit (`400`, "request body too large"). Files that break a rule are a `400` with `code: "invalid_files"`, the reason, and the offending `path` (at most 100 characters; no host path). `files` absent on a from-scratch draft over a skill that has files carries them forward (read again against that skill's manifest; files that no longer match it are a `400` `invalid_files`, "send files to replace them"); `files: []` means none; a draft from a built-in without `files` has none. The answer's `skill` carries the computed `files` manifest. No advanced-settings permission needed. Audited (`skill_drafted`, with `fileCount` and `fileBytes` for a skill with files). |
 | `DELETE /admin/skills/drafts/<id>` | Discards a draft; `404` if there's none. An installed skill is never touched here. Audited. |
 | `POST /admin/skills/<id>/install` | Installs the draft `<id>`, making it active. Needs the advanced-settings permission (`403`): an installed skill changes what the agent is told on every owner turn. An installed skill of the same id is a `409` (`code: "skill_exists"`) unless `{ "force": true }`; no such draft is a `404` (`not_found`); a draft that doesn't load is a `422` (`invalid_skill`). The draft's files are read again and must be exactly the ones its manifest names (#403): a file changed, added, removed or swapped for a link since the draft was built, or files in a draft with no manifest, is a `422` (`invalid_files`, with the `path`), and the installed skill is left as it was. The answer's `skill.files` lists the installed files (path, size, sha256). Installing writes the whole skill beside the installed one and swaps it in, so a failure part-way leaves the installed skill as it was. A skill with files is in the sandbox's `/skills/<id>/` when the answer arrives (when the gateway has `MINDSTONE_SKILL_FILES_DIR`, as the Docker stack does). Audited (`skill_installed`, with `fileCount` and `fileBytes` for a skill with files). |
-| `DELETE /admin/skills/<id>` | Uninstalls the installed skill `<id>` (#117): its installed folder is deleted, so it is out of the owner's prompt from the next turn and `GET /admin/skills` no longer lists it as installed. Needs no advanced-settings permission (installing a skill does; taking one out of the prompt does not). No body. Answers `{ "ok": true, "id": "<id>" }`. Not installed is a `404` (`code: "not_found"`), also for an id that is only a draft or a built-in, and for `drafts`; a skill folder that is a link is a `409` (`unsafe_path`) and is not removed; files that can't be removed are a `500` (`uninstall_failed`); after it some files may already be gone, so the skill can be out of the prompt and listed as installed with an error. An id that is not a skill id (uppercase, a dot, more than 64 characters) is a plain `404` with no `code`. No answer names a host path. Drafts (one of the same id included), other skills and built-ins are not touched; to install the skill again, install a draft of it. A persona that lists the skill keeps its list: the skill is skipped on its turns. Audited (`skill_uninstalled` with the id). Uninstalling a disabled skill takes it off the list of disabled skills, so a skill installed again under that id starts enabled. A skill with files (#403) has left the sandbox's `/skills` when the answer arrives. |
+| `DELETE /admin/skills/<id>` | Uninstalls the installed skill `<id>` (#117): its installed folder is deleted, so it is out of the owner's prompt from the next turn and `GET /admin/skills` no longer lists it as installed. Needs no advanced-settings permission (installing a skill does; taking one out of the prompt does not). No body. Answers `{ "ok": true, "id": "<id>" }`. Not installed is a `404` (`code: "not_found"`), also for an id that is only a draft or a built-in, and for `drafts`; a skill folder that is a link is a `409` (`unsafe_path`) and is not removed; files that can't be removed are a `500` (`uninstall_failed`); after it some files may already be gone, so the skill can be out of the prompt and listed as installed with an error. An id that is not a skill id (uppercase, a dot, more than 64 characters) is a plain `404` (`endpoint_not_found`). No answer names a host path. Drafts (one of the same id included), other skills and built-ins are not touched; to install the skill again, install a draft of it. A persona that lists the skill keeps its list: the skill is skipped on its turns. Audited (`skill_uninstalled` with the id). Uninstalling a disabled skill takes it off the list of disabled skills, so a skill installed again under that id starts enabled. A skill with files (#403) has left the sandbox's `/skills` when the answer arrives. |
 | `GET /admin/skill-defaults` | The Skills page's note for an install upgraded from a release that turned more built-ins on (#462). Answers `{ "ok": true, "note": { show, state, policyAt?, builtinsOnBefore, usage: { since?, judgeableFrom?, known, unknownReason? }, skills: [{ id, label, lastLoad, listedBy: [{ kind, id, name }], unused, reason? }], etag } }`. `show` is true while the note is open (`state` `open`; `kept` and `trimmed` close it for good), the marker lists built-ins that were on before (`builtinsOnBefore`), and one other than `qa` is on now. `skills` is every built-in other than `qa` that is on. `unused` is the suggestion, and unknown is never unused; `reason` says why a skill isn't: `loaded` (in the last 30 days), `listed` (by a persona the config can make answer, or a workflow), `recently_on` (installed or enabled in the last 30 days, per the audit log), `unknown` (`usage.unknownReason`: `too_soon`, `not_recorded`, `unreadable`, `write_failed` (the usage folder can't be written now, or a record failed in the last 30 days), `full_form`, `listers_unreadable`, `audit_unreadable`). Admin role only. Rules: `docs/operations/SKILLS.md`, "Turning built-ins back to the default". |
 | `POST /admin/skill-defaults/trim` | Turns the listed built-ins back to the default, off by default (#462): `{ "skills": [ids], "etag": "<note.etag>" }`, any of the note's skills. Never disabled or uninstalled: Enable turns each on again, and a persona or workflow that lists it still brings it on. Checked again under the write lock: an empty or repeated list, or no etag, is `400` (`invalid`); `qa` is `400` (`default_skill`); a skill that isn't on or an unknown id is `409` (`not_on`); a note already kept or trimmed is `409` (`note_closed`); a changed note is `409` (`state_changed`; the etag covers the note's state); a list of disabled skills that can't be read is `409` (`list_unreadable`); each `409` carries `note` as it is now. Answers `{ "ok": true, "turnedOff": [{ id, reason }], note }`, where `reason` is `unused_30_days` (in the unused set when checked) or `admin_chose`. Each skill is audited (`skill_turned_off` with the user and the reason). Closes the note. Admin role and the user id; no advanced-settings permission. |
 | `POST /admin/skill-defaults/keep` | Closes the note for good without changing any skill (#462). Body `{}`. Answers `{ "ok": true, note }`; a note already kept or trimmed is `409` (`note_closed`) and stays as it was; with no marker (`defaults-policy.json`), `409` (`no_note`). Each `409` carries the note as it is now. Audited (`skill_defaults_note_kept`). Admin role and the user id. |
-| `POST /admin/skills/<id>/disable` | Disables the installed skill `<id>` (#287). It stays installed (its folder, its files and its row in `GET /admin/skills`, with `disabled: true`), but from the next turn it is out of the Admin's prompt, out of the active persona's and any workflow step's skill list, and out of the ids the agent may name in a persona proposal (one that names it is refused with "… that an admin has disabled"). The prompt lists disabled skills under "Available to turn on" with what they do (by id only with `skills.listAvailable` false), so the agent can say a skill is disabled if asked. A turn whose persona or workflow step lists a disabled skill records `skillsDisabled` and a `skillsDisabledNote` in its `personaComponents`; `GET /admin/personas/<id>` and `GET /admin/workflows/<id>` carry `disabledSkills`. Only installed skills can be disabled (every built-in is installed on a new install, #462). Disabling a skill that is off by default keeps it on that list too, and disabled wins: no persona brings it on. Needs no advanced-settings permission (it only takes a skill out of the prompt, as uninstalling does). No body. Answers `{ "ok": true, "id": "<id>", "disabled": true }`; disabling a disabled skill answers the same and is audited with `unchanged: true`. Not installed is a `404` (`code: "not_found"`), also for an id that is only a draft or a built-in, and for `drafts`; an id that is not a skill id is a plain `404`. A list of disabled skills that can't be read is a `409` (`list_unreadable`) and is not rewritten (rewriting it would bring back every skill it held); one that can't be written is a `500` (`write_failed`). The list is `<skills dir>/disabled.json`, outside the config, so a config patch can't change it. Replacing a disabled skill (installing a draft of the same id with `force`, or approving a proposal over it) keeps it disabled. A skill with files (#403) has left the sandbox's `/skills` when the answer arrives. Audited (`skill_disabled` with the id). |
+| `POST /admin/skills/<id>/disable` | Disables the installed skill `<id>` (#287). It stays installed (its folder, its files and its row in `GET /admin/skills`, with `disabled: true`), but from the next turn it is out of the Admin's prompt, out of the active persona's and any workflow step's skill list, and out of the ids the agent may name in a persona proposal (one that names it is refused with "… that an admin has disabled"). The prompt lists disabled skills under "Available to turn on" with what they do (by id only with `skills.listAvailable` false), so the agent can say a skill is disabled if asked. A turn whose persona or workflow step lists a disabled skill records `skillsDisabled` and a `skillsDisabledNote` in its `personaComponents`; `GET /admin/personas/<id>` and `GET /admin/workflows/<id>` carry `disabledSkills`. Only installed skills can be disabled (every built-in is installed on a new install, #462). Disabling a skill that is off by default keeps it on that list too, and disabled wins: no persona brings it on. Needs no advanced-settings permission (it only takes a skill out of the prompt, as uninstalling does). No body. Answers `{ "ok": true, "id": "<id>", "disabled": true }`; disabling a disabled skill answers the same and is audited with `unchanged: true`. Not installed is a `404` (`code: "not_found"`), also for an id that is only a draft or a built-in, and for `drafts`; an id that is not a skill id is a plain `404` (`endpoint_not_found`). A list of disabled skills that can't be read is a `409` (`list_unreadable`) and is not rewritten (rewriting it would bring back every skill it held); one that can't be written is a `500` (`write_failed`). The list is `<skills dir>/disabled.json`, outside the config, so a config patch can't change it. Replacing a disabled skill (installing a draft of the same id with `force`, or approving a proposal over it) keeps it disabled. A skill with files (#403) has left the sandbox's `/skills` when the answer arrives. Audited (`skill_disabled` with the id). |
 | `POST /admin/skills/<id>/enable` | Enables a disabled skill, or turns on a skill that is off by default (#462): it is back in the Admin's prompt and in the skill lists that name it from the next turn, and off both lists in `disabled.json`. Needs the advanced-settings permission (`403`, `code: "advanced"`), as installing does, since it changes what the agent is told on every one of the Admin's turns. No body. Answers `{ "ok": true, "id": "<id>", "disabled": false }`; enabling a skill that isn't disabled answers the same and is audited with `unchanged: true`. The same `404`, `409` and `500` as disable. A skill with files (#403) is back in the sandbox's `/skills` when the answer arrives. Audited (`skill_enabled` with the id). |
 | `POST /admin/permissions/advanced` | `{ "enabled": true, "confirm": "enable advanced settings" }` grants it for one hour (the phrase is compared after trimming, collapsing whitespace and lowercasing, so capitals and stray spaces are fine; the words must match exactly) (it runs from `grantedAt` for at most an hour, and a `grantedAt` in the future isn't honoured); `{ "enabled": false }` revokes it early. It lives in `<dataDir>/admin/permissions.json`, not in config, so a config patch can't grant it. |
 | `GET /admin/tools/shell`, `PUT /admin/tools/shell` | Shell tools for the agent: Pi's built-in `read`, `bash`, `edit` and `write` on turns the gateway runs. Both need the admin credential and the `admin` role, like every route here; any other method is a `405`. `GET` needs no user id and answers `{ ok: true, mode, tools, terminalTools, carryOver, sandbox: { available, reason? } }`: `mode` is `off`, `sandbox`, `server` or `custom` (a partial list set by hand, left alone until a mode is picked); `tools` is the built-ins gateway turns get; `terminalTools` is the terminal chat's own `routing.pi.builtinTools`; `carryOver` is true when the terminal has built-ins, the gateway setting hasn't been written and the sandbox is off (the doctor says how to turn them on; nothing is widened); `sandbox.available` is false, with a `reason`, on a gateway with no usable sandbox (the Docker stack has one). `503` when the config file doesn't load. `PUT` takes exactly `{ "mode": "off" \| "sandbox" \| "server" }` (`400` otherwise) and writes `sandbox.enabled` and `routing.pi.gatewayBuiltinTools` together: `off` is no built-ins (`false`, `[]`), `sandbox` is all four in the sandbox (`true`, the list removed), `server` is all four on the gateway, unsandboxed (`false`, all four). `routing.pi.builtinTools` is left as it is, and no restart is needed. `PUT` needs `x-mindstone-user-id` under the admin API's write rule (`400` with that rule's body, `{ "ok": false, "error": "admin writes need x-mindstone-user-id" }`, before the body is read) and the advanced-settings permission (`403`, `code: "advanced"`, with `errors: [{ path: "tools.shell", … }]`). `sandbox` on a gateway with no usable sandbox is a `409`, and a result that doesn't validate is a `422`. A refused change writes nothing. A change answers as `GET` does, for the new config, and is audited as `shell_tools_changed` with the user id and the mode before and after (`from`, `to`). A refused change is audited as `refused` with `target: "shell_tools"` and its `reason` (`no_user`, `invalid`, `advanced`, `no_sandbox` or `invalid_config`). Two refusals are not audited yet: a body that isn't JSON, isn't an object or is over 256 KB (`400`), and a config file that doesn't load (`503`). |
