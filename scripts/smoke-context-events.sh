@@ -6,6 +6,8 @@
 #      "Context window pruned" event is written for exactly the turns whose request left messages out, and its
 #      counts are what was sent.
 #   2. auto_compact: when Pi summarizes, the transcript records it, on the turn it happened, with its reason.
+#   In every conversation, each pruned event is the Pi window's own (source "pi-session"), at most one per turn: the
+#   gateway's window over the transcript writes none on this route, before the turn or after it.
 #   3. Two conversations at once, with the same sliding window: the window's cut is told only to the turn of the
 #      session it cut. "pair-a" is long enough to be cut on every turn; each of its last four turns starts while a turn
 #      of the short "pair-b" is waiting for its reply (the stub holds turn replies 1.5 s, and records when each request
@@ -166,6 +168,13 @@ const overlapped = [1, 2, 3, 4].filter((n) => {
 check("pair-a was cut while a pair-b turn was in flight (the test's own precondition)", overlapped.length > 0, JSON.stringify({ a: pairA.slice(-4).map((r) => ({ turn: newest(r), at: r.at })), b: pairB.map((r) => ({ turn: newest(r), at: r.at })) }));
 const bPruned = Object.entries(bEvents).filter(([, list]) => list.some((e) => e.metadata?.event === "context_window_pruned")).map(([t]) => Number(t));
 check("no pruned event in a conversation the window never cut, while another conversation was cut", pairB.length === 4 && bPruned.length === 0, `pair-b requests ${pairB.length}, pruned events on its turns ${JSON.stringify(bPruned)}`);
+// Every conversation: a pruned event on this route is the Pi window's, never the gateway's own window over the
+// transcript (it fires on turns the Pi window also cuts, so the checks above can't tell the two apart).
+const strays = ["window", "compact", "pair-a", "pair-b"].flatMap((scenario) => Object.entries(eventsByTurn(scenario)).flatMap(([t, list]) => {
+  const pruned = list.filter((e) => e.metadata?.event === "context_window_pruned");
+  return pruned.filter((e) => e.metadata?.source !== "pi-session").map(() => `${scenario} turn ${t}: not the Pi window's`).concat(pruned.length > 1 ? [`${scenario} turn ${t}: ${pruned.length} pruned events`] : []);
+}));
+check("every pruned event is the Pi window's own, at most one per turn", strays.length === 0, JSON.stringify(strays.slice(0, 6)));
 if (failed > 0) { console.log(`${failed} check(s) failed`); process.exit(1); }
 NODE
 echo "Context events smoke test passed."
