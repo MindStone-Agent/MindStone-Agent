@@ -402,7 +402,8 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   await close(keyTitle);
   // The gateway passes the delegated-child flag into webToolsForTurn (index.ts's turn tools).
   const gatewaySource = fs.readFileSync("packages/mindstone-gateway/src/index.ts", "utf8");
-  const at = gatewaySource.indexOf("...webToolsForTurn({");
+  // The call, whether or not a User agent's capabilities wrap it (#391).
+  const at = gatewaySource.indexOf("webToolsForTurn({");
   const call = at < 0 ? "" : gatewaySource.slice(at, gatewaySource.indexOf("readSecret", at));
   if (!/\bdelegateChild\b/.test(call)) bad.push("W10 index.ts doesn't pass delegateChild to webToolsForTurn: " + call.replace(/\s+/g, " "));
   await close(keyPage);

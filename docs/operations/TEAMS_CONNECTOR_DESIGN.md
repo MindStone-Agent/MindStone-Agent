@@ -161,6 +161,10 @@ Mapping onto the framework's trigger gating (`shouldTriggerConnectorReply`):
   **reply-only + resumable replies**; proactive-first-contact is explicitly out.
 - **Formatting:** MVP sends plain text/basic markdown. Adaptive Cards are a documented
   post-MVP extension point (they change nothing structural — same activities endpoint).
+  *Update (2026-12-28):* a network, connector-action or rename approval raised by an owner's turn can
+  now get an Adaptive Card with Approve and Reject, for a sender whose Teams is linked to a MindStone
+  Admin, sent right after the reply (#786), and messages' files and images are read (#785); see
+  TEAMS_SETUP.md, "Using it in Teams".
 
 ---
 
@@ -247,6 +251,9 @@ messaging, Adaptive Cards, message editing/reactions, compliance/export integrat
 any behavior of the real Teams service beyond what the Activity protocol documents —
 until a real single-tenant deployment passes the L1 runbook leg, and then the claim is
 exactly "live-validated single-tenant reply-bot," nothing broader.
+*Update (2026-12-28):* approval cards (#786), file and image attachments (#785) and the file token
+from the certificate (#837) now ship, tested against the stubs only; this live-validation boundary
+still applies to them.
 
 ## 9. Implementation notes (#32, I1 + I2)
 
@@ -305,6 +312,10 @@ What shipped, against the stages in §7:
    token, so it shows in `mindstone status` credential presence and the Gateway redacts it from
    every error it stores. The app id and tenant id use `appIdEnv`/`appIdFile` and
    `tenantIdEnv`/`tenantIdFile`, as designed.
+   The certificate §2 left for after the MVP is in (#480): `certificateFile` and `certificateKeyFile`,
+   host-only files, in place of the secret (never both). The token request then carries a client
+   assertion signed PS256 with the key, with `x5t#S256`, instead of `client_secret`; the key never
+   leaves the host (TEAMS_SETUP.md, step 10, Route 3). `smoke:teams-certificate` covers it.
 2. **Tenant id required, as a GUID.** §2 calls it optional-but-recommended; §5.2 says empty tenant
    config allows nobody. The connector refuses to start without a tenant GUID, which is the same
    outcome made visible, and the default token endpoint is that tenant's.

@@ -58,6 +58,9 @@ variable `MINDSTONE_DECKS_MCP_URL`, which `compose.decks.yml` sets to `http://de
 - The server still has to be added by an admin, and its tool allowed with its hash, like any
   other. Nothing is allowed for you.
 - Redirects are not followed, as for every MCP server.
+- The deck service is one stack MCP address. Other add-ons that ship an MCP container the same way
+  are listed in `MINDSTONE_STACK_MCP_URLS`, under the same exact-match rule; the deck service's
+  variable works with or without that list. See [MCP.md](MCP.md#stack-mcp-add-ons).
 - The gateway only connects to the deck service on its own networks: before each call to that
   address it resolves it, and every address must be on one of the gateway's own stack networks (a
   network it is attached to that isn't its default route, and not that network's gateway address

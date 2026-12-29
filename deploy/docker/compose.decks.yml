@@ -10,8 +10,9 @@
 # - a `decks` service: an MCP server with one tool, build_deck, that returns a .pptx;
 # - a network of its own, internal, that only the gateway and the deck service are on: the deck
 #   service has no route to the internet, the host or the stack's other services;
-# - MINDSTONE_DECKS_MCP_URL on the gateway: the one plain-http MCP address the gateway accepts,
-#   and only when a server's address is this exact one;
+# - MINDSTONE_DECKS_MCP_URL on the gateway: a plain-http MCP address the gateway accepts, and
+#   only when a server's address is this exact one (add-ons use MINDSTONE_STACK_MCP_URLS, see
+#   docs/operations/MCP.md);
 # - a pinned DNS search domain on the gateway: the host's search domain is never added to the
 #   stack's service names.
 # The tool is still nothing until an admin adds the server on the Console's MCP page with the

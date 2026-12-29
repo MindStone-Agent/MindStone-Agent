@@ -111,14 +111,18 @@ printf 'version: 1.2.8\n' >"${FIXTURES}/librechat.yaml"
 cat >"${STUB}/curl" <<EOF
 #!/usr/bin/env bash
 # Downloads come from fixtures; health checks answer.
-out=""; url=""
+out=""; url=""; fmt=""
 while [[ \$# -gt 0 ]]; do
-  case "\$1" in -o) out="\$2"; shift 2 ;; --retry|--max-time) shift 2 ;; -*) shift ;; *) url="\$1"; shift ;; esac
+  case "\$1" in -o) out="\$2"; shift 2 ;; -w) fmt="\$2"; shift 2 ;; --retry|--max-time) shift 2 ;; -*) shift ;; *) url="\$1"; shift ;; esac
 done
 echo "curl \${url}" >>"${CALLS}"
 case "\${url}" in
   */deploy/docker/compose.yml) cp "${ROOT}/deploy/docker/compose.yml" "\${out}" ;;
   */deploy/updater/mindstone-updater.sh) cp "${ROOT}/deploy/updater/mindstone-updater.sh" "\${out}" ;;
+  # The release verifies signed identity (#394): the installer checks for its marker.
+  */deploy/markers/signed-identity-v1) cp "${ROOT}/deploy/markers/signed-identity-v1" "\${out}"; [[ -z "\${fmt}" ]] || printf 200 ;;
+  # The fixture Console doesn't sign (#394): no signer's marker at its ref.
+  */packages/api/markers/signed-identity-signer-v1) [[ -z "\${fmt}" ]] || printf 404 ;;
   */mindstone/librechat.yaml) cp "${FIXTURES}/librechat.yaml" "\${out}" ;;
   */mindstone/.env.example) cp "${FIXTURES}/env.example" "\${out}" ;;
   http://127.0.0.1:*) exit 0 ;;
@@ -137,6 +141,12 @@ case "$*" in
     : >"$(dirname "${CALLS}")/started-$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "${d}/.env" | tail -n 1)" ;;
   "volume inspect "*) v="${@: -1}"; [[ -e "$(dirname "${CALLS}")/started-${v%_gateway-runtime}" ]] || exit 1 ;;
   "compose version --short") echo "${STUB_COMPOSE_VERSION:-2.33.1}" ;;
+  # The derive step (#394): the fixture Console has no signer's marker, so its image answers as an older Console does.
+  *" run --rm --no-deps -T --entrypoint node console -") echo NO_SIGNER ;;
+  # The gateway image just built (#394): this checkout's, which carries the verifier.
+  *" run --rm --no-deps -T --entrypoint node gateway -") echo HAS_VERIFIER ;;
+  # The installer's read of multiUser.enabled from the gateway volume (#394): never turned on in these installs.
+  "run --rm -i --network none --entrypoint node "*) echo off ;;
   ps\ *) exit 0 ;;
   *mongosh*"findOne({ email:"*)
     role="$(awk -v e="$(arg email "$*")" '$1 == e { print $3 }' "${USERS_DB}")"
@@ -262,7 +272,7 @@ done
 [[ "${first_out}" != *"$(head -n 1 "${INSTALL}/admin-password")"* ]] || leaks=$((leaks + 1))
 check "no secret in the installer's output (${leaks} found)" '[[ "${leaks}" == 0 ]]'
 check "the install makes data/images for the Console's chat images" '[[ -d "${INSTALL}/data/images" ]]'
-check "the stack was built and started" 'grep -q "up -d --build --remove-orphans" "${CALLS}"'
+check "the stack was built and started: build, then up (#394: the Console's key is read in between)" 'grep -qE " build$" "${CALLS}" && grep -q "up -d --remove-orphans" "${CALLS}" && ! grep -q "up -d --build" "${CALLS}"'
 # #174: the Console is a shallow clone at its ref, in the install folder, and the build context.
 check "the Console is cloned at main, shallow, into console-src" 'grep -q "fetch -q --depth 1 --no-tags https://github.com/MindStone-Agent/mindstone-console.git main" "${CALLS}" && [[ "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" ]]'
 check ".env builds the Console from the clone and records its commit" '[[ "$(value .env CONSOLE_BUILD_CONTEXT)" == "${INSTALL}/console-src" && "$(value .env CONSOLE_COMMIT)" == "${MAIN_SHA}" ]]'
@@ -678,10 +688,14 @@ check "Compose 5.3.1 passes the version check" '[[ "${out}" != *"Docker Compose 
 out="$(STUB_COMPOSE_VERSION=1.29.2 PATH="${STUB}:${PATH}" bash ./install-stack.sh --dir "${TMP_DIR}/c1" --admin-email owner@example.com 2>&1 || true)"
 check "Compose 1.29.2 is refused, and nothing is made" '[[ "${out}" == *"Docker Compose v2 or newer is required"*"found: 1.29.2"* && ! -e "${TMP_DIR}/c1" ]]'
 
-# The gateway's DNS search domain is pinned: read from the file itself, so this runs without Docker.
+# The gateway's and the egress proxy's DNS search domains are pinned (#267, #308): read from the file itself, so this
+# runs without Docker. The compose check below also checks that no other service pins one (#666).
 gateway_block="$(awk '/^  gateway:$/{on=1; next} on && /^  [a-z]/{exit} on' "${ROOT}/deploy/docker/compose.yml")"
 check "the gateway's DNS search domain is pinned (dns_search: [\".\"])" 'grep -qE "^    dns_search: \[\"\.\"\][[:space:]]*$" <<<"${gateway_block}"'
 check "the gateway block was found (the check above reads it)" 'grep -q "MINDSTONE_SANDBOX_URL: http://sandbox:8080" <<<"${gateway_block}"'
+egress_block="$(awk '/^  egress:$/{on=1; next} on && /^  [a-z]/{exit} on' "${ROOT}/deploy/docker/compose.yml")"
+check "the egress proxy's DNS search domain is pinned (dns_search: [\".\"])" 'grep -qE "^    dns_search: \[\"\.\"\][[:space:]]*$" <<<"${egress_block}"'
+check "the egress block was found (the check above reads it)" 'grep -q "MINDSTONE_EGRESS_UPSTREAM:" <<<"${egress_block}"'
 
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
   echo "== compose file =="
@@ -694,11 +708,12 @@ if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; 
   check "the Console's chat images are in a folder the stack's user owns (data/images)" 'grep -q "target: /app/client/public/images" <<<"${cfg}" && grep -q "${CFG_DIR}/data/images" <<<"${cfg}"'
   check "the gateway declares docker as its supervisor" 'grep -q "MINDSTONE_AGENT_SUPERVISOR: docker" <<<"${cfg}"'
   dns="$(docker compose --project-directory "${CFG_DIR}" -f "${ROOT}/deploy/docker/compose.yml" --profile ollama config --format json 2>/dev/null |
-    node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(s);console.log(Object.entries(c.services).filter(([,v])=>v.dns_search).map(([k,v])=>k+":"+JSON.stringify(v.dns_search)).join(" "))})')"
-  check "only the gateway pins its DNS search domain, to \".\" (${dns})" '[[ "${dns}" == "gateway:[\".\"]" ]]'
+    node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(s);console.log(Object.entries(c.services).filter(([,v])=>v.dns_search).map(([k,v])=>k+":"+JSON.stringify(v.dns_search)).sort().join(" "))})')"
+  check "only the gateway and the egress proxy pin their DNS search domain, both to \".\" (${dns})" '[[ "${dns}" == "egress:[\".\"] gateway:[\".\"]" ]]'
   nets="$(docker compose --project-directory "${CFG_DIR}" -f "${ROOT}/deploy/docker/compose.yml" --profile ollama config --format json 2>/dev/null |
     node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(s);console.log(Object.entries(c.services).map(([k,v])=>k+":"+Object.keys(v.networks||{}).sort().join(",")).sort().join(" "))})')"
-  check "MongoDB and the search index share a network with the Console only, and the sandbox one with the gateway only (${nets})" '[[ "${nets}" == "console:app,db gateway:app,sandbox meilisearch:db mongodb:db ollama:app sandbox:sandbox" ]]'
+  # The egress proxy (#308) is on the sandbox network, where the sandbox reaches it, and is alone on outbound (#666).
+  check "MongoDB and the search index share a network with the Console only, the sandbox one with the gateway and the egress proxy only, and only the egress proxy is on outbound (${nets})" '[[ "${nets}" == "console:app,db egress:outbound,sandbox gateway:app,sandbox meilisearch:db mongodb:db ollama:app sandbox:sandbox" ]]'
 fi
 
 echo "Docker stack smoke passed."

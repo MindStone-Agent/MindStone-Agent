@@ -69,7 +69,7 @@ const injected = await call(ws, "1", "chat.inject", { sessionKey, message: "oper
 if (!injected.ok || injected.result.entry.role !== "assistant") process.exit(1);
 
 const sent = await call(ws, "2", "chat.send", { sessionKey, message: "route this over websocket later" });
-if (!sent.ok || sent.result.code !== "not_implemented" || sent.result.persisted !== true) process.exit(1);
+if (sent.ok !== false || sent.error?.code !== "setup_incomplete" || sent.persisted !== true) process.exit(1);
 
 const aborted = await call(ws, "3", "chat.abort", { sessionKey, runId: "ws-run" });
 if (!aborted.ok || aborted.result.aborted !== false || aborted.result.entry.metadata?.event !== "abort_requested") process.exit(1);
@@ -81,7 +81,7 @@ if (sessions.result.sessions[0].entries !== 4) process.exit(1);
 const history = await call(ws, "5", "chat.history", { sessionKey });
 if (!history.ok || !Array.isArray(history.result.entries) || history.result.entries.length !== 4) process.exit(1);
 if (history.result.entries[0].text !== "[ws]\n\noperator note") process.exit(1);
-if (history.result.entries[2].metadata?.event !== "routing_not_implemented") process.exit(1);
+if (history.result.entries[2].metadata?.event !== "setup_incomplete") process.exit(1);
 if (history.result.entries[3].metadata?.event !== "abort_requested") process.exit(1);
 
 const missing = await call(ws, "6", "chat.nope", {});

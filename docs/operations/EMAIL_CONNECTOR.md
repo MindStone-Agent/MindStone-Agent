@@ -41,7 +41,7 @@ is the first implementation. The interface is what keeps the M365 pass a
 transport-swap instead of a rewrite:
 
 - **Gmail (this pass):** Gmail REST API. Auth = OAuth2 with a long-lived
-  refresh token: `clientIdEnv` / `clientSecretEnv` / `refreshTokenEnv` (or
+  refresh token: `clientIdEnv` / `clientSecretEnv` / `tokenEnv` for the refresh token (or
   `*File` variants) — refs only, per #16 credential rules. The connector
   exchanges refresh→access at the token endpoint and retries once on 401.
   `apiBaseUrl` may only be `https://gmail.googleapis.com` and `tokenUrl` only
@@ -92,7 +92,7 @@ runtime-status) by extending the #16 access policy:
   in From and pass both checks. On a shared domain, don't rely on the email
   connector alone to identify you; replies still go only to the From address
   and need approval.
-  Any other message is still answered, in its own session, without autoRecall,
+  Any other message is still answered, in its own session, without Ranked Recall,
   `USER.md` or the memory index.
 
 Outbound trust is structural: **reply-only**. The MVP cannot compose to

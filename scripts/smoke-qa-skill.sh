@@ -121,7 +121,7 @@ assert.equal(prompt.budget, SKILLS_PROMPT_BUDGET);
 assert.equal(SKILLS_PROMPT_BUDGET, 24_000);
 assert.ok(prompt.promptText.includes("not independent, and you must say so"), "the QA safety notes are not in the prompt");
 // The sizes the guide states.
-assert.ok(qaBlock > 9200 && qaBlock < 9400 && ibBlock > 2850 && ibBlock < 2950, `sizes moved: qa ${qaBlock}, integration-builder ${ibBlock}`);
+assert.ok(qaBlock > 9200 && qaBlock < 9400 && ibBlock > 3000 && ibBlock < 3200, `sizes moved: qa ${qaBlock}, integration-builder ${ibBlock}`);
 
 // A third skill of 9,100 characters (a house-style skill is about that size) still leaves all three in full.
 const filler = (id: string, size: number) => {

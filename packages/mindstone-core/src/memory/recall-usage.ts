@@ -26,6 +26,8 @@
 import { appendFileSync, existsSync, mkdirSync, renameSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
+import type { MindStoneRuntimePaths } from "../paths/runtime.js";
+import { agentDataDir, isUserAgentStore } from "../paths/agent.js";
 import type { ScriRankedHit } from "./scri-ranking.js";
 import type { MindStoneConfig } from "../config/index.js";
 
@@ -43,12 +45,17 @@ export type RecallUsagePath = "auto" | "manual";
  * in the memory folder that is indexed and recalled (#106).
  */
 export function recallUsageLogPath(env: NodeJS.ProcessEnv = process.env): string {
-  return join(runtimePathsFromEnv(env).dataDir, "logs", "recall-usage.jsonl");
+  return recallUsageLogPathFor(runtimePathsFromEnv(env));
 }
 
-/** Where earlier versions wrote the log: moved out of the memory folder on first use. */
-function legacyRecallUsageLogPath(env: NodeJS.ProcessEnv = process.env): string {
-  return join(runtimePathsFromEnv(env).memoryDir, "recall-usage.jsonl");
+/** The log for these paths' agent (#391): `<dataDir>/logs` for the default store, the User agent's own `logs` folder for one. */
+export function recallUsageLogPathFor(paths: MindStoneRuntimePaths): string {
+  return join(agentDataDir(paths), "logs", "recall-usage.jsonl");
+}
+
+/** Where earlier versions wrote the log: moved out of the memory folder on first use. A User agent's store never had one. */
+function legacyRecallUsageLogPath(paths: MindStoneRuntimePaths): string | undefined {
+  return isUserAgentStore(paths) ? undefined : join(paths.memoryDir, "recall-usage.jsonl");
 }
 
 export function logRecallUsage(
@@ -56,6 +63,7 @@ export function logRecallUsage(
   query: string,
   hits: ScriRankedHit[],
   injectedChunkIds: ReadonlySet<string>,
+  paths: MindStoneRuntimePaths = runtimePathsFromEnv(),
 ): void {
   try {
     if (hits.length === 0) return;
@@ -80,10 +88,10 @@ export function logRecallUsage(
         injected: injectedChunkIds.has(hit.chunkId),
       });
     });
-    const logPath = recallUsageLogPath();
+    const logPath = recallUsageLogPathFor(paths);
     mkdirSync(dirname(logPath), { recursive: true });
-    const legacy = legacyRecallUsageLogPath();
-    if (existsSync(legacy) && !existsSync(logPath)) renameSync(legacy, logPath);
+    const legacy = legacyRecallUsageLogPath(paths);
+    if (legacy && existsSync(legacy) && !existsSync(logPath)) renameSync(legacy, logPath);
     appendFileSync(logPath, `${lines.join("\n")}\n`);
   } catch {
     // Fail-open: usage logging must never break recall.

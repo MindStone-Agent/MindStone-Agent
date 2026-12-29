@@ -42,6 +42,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { MindStoneConfig } from "../config/index.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
+import { agentDataDir, isUserAgentStore } from "../paths/agent.js";
 import { discoverFileMemoryDocuments, fileMemoryDirectory, parseMarkdown } from "./file-memory.js";
 import { lookupSqliteMemorySource } from "./sqlite-memory.js";
 import type { MemoryDocument, MemoryHit } from "./types.js";
@@ -63,11 +64,11 @@ export type WeightSource = "owner" | "agent" | "auto";
 export type AutoUseReason = "memory_read" | "decision_used_and_depended";
 
 export function experientialStatePath(paths: MindStoneRuntimePaths = runtimePathsFromEnv()): string {
-  return join(paths.dataDir, "memory-weights", "state.json");
+  return join(agentDataDir(paths), "memory-weights", "state.json");
 }
 
 export function experientialLogPath(paths: MindStoneRuntimePaths = runtimePathsFromEnv()): string {
-  return join(paths.dataDir, "logs", "memory-weights.jsonl");
+  return join(agentDataDir(paths), "logs", "memory-weights.jsonl");
 }
 
 // --- Ownership -------------------------------------------------------------------------------------------------
@@ -91,7 +92,8 @@ export const INSTALL_OWNER_KEY = "install-owner";
 
 /**
  * Whose conversation a session key is: `console:<user part>` for a Console conversation, `non-owner:<part>` for a
- * Console user who is not an admin, the install owner otherwise. Undefined with no session key (owner unknown: no one
+ * Console user who is not an admin, the install owner otherwise. In a User agent's store (#391) every session is its
+ * owner's, so its keys (`user:...`) read as the store's own owner, the install owner key, as its turns' caller key does. Undefined with no session key (owner unknown: no one
  * may act on it). A delegated child's key (`<parent>:mindstone-delegate:<id>`) is its parent's.
  */
 export function memoryOwnerKeyOfSession(sessionKey: string | undefined): string | undefined {
@@ -165,7 +167,8 @@ const FILE_PREFIXES = ["memory:", "learned:", "journal:"];
 
 /** The memory and journal folders discovery walks, and the memory index file, as the config sets them (file-memory.ts). */
 function fileStoreDirs(config: MindStoneConfig | undefined, paths: MindStoneRuntimePaths): { memoryDir: string; journalDir: string; indexPath: string } {
-  const files = config?.memory?.files ?? {};
+  // A User agent's store has no path overrides (#391): its files are under its own folder.
+  const files = isUserAgentStore(paths) ? {} : (config?.memory?.files ?? {});
   const at = (fallback: string, value: string | undefined) => resolve(value ? (isAbsolute(value) ? value : resolve(paths.dataDir, value)) : fallback);
   return {
     memoryDir: resolve(fileMemoryDirectory({ config, paths }).dir),
@@ -190,7 +193,8 @@ export function resolveWeightableMemories(ids: readonly string[], options: { con
   const out = new Map<string, WeightableMemory>();
   let files: Map<string, MemoryDocument> | undefined;
   const fileDocs = () => (files ??= new Map((options.documents ?? discoverFileMemoryDocuments({ config: options.config, paths })).map((doc) => [doc.id, doc])));
-  const local = new Map((options.config?.memory?.localDocuments ?? []).map((doc) => [doc.id, doc]));
+  // A User agent's store never resolves the install's local documents (#531): they are the install's, not the store's.
+  const local = new Map((isUserAgentStore(paths) ? [] : (options.config?.memory?.localDocuments ?? [])).map((doc) => [doc.id, doc]));
   const dirs = fileStoreDirs(options.config, paths);
   const real = (path: string) => { try { return realpathSync(path); } catch { return undefined; } };
   const memoryRoot = real(dirs.memoryDir);

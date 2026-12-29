@@ -227,18 +227,28 @@ assert.equal(extractActionProposals(block({ ...base, components: { skills: ["a"]
 {
   const catalog = () => ({ skills: ["real-skill"], workflows: ["real-flow"], knowledgebases: ["real-kb"] });
   const idStore = new ApprovalStore({ path: join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "ids-approvals.json") });
-  for (const [components, why] of [
-    [{ knowledgebases: ["shared-kb"] }, /a shared knowledge base "shared-kb" that doesn't exist/],
-    [{ skills: ["existing-skill"] }, /a skill "existing-skill" that isn't installed/],
-    [{ workflows: ["triage"] }, /a workflow "triage" that doesn't exist/],
-    [{ new: { workflows: [{ id: "wf-x", steps: [route({ skills: ["ghost"] })] }] } }, /new workflow "wf-x" names a skill "ghost"/],
-    [{ new: { workflows: [{ id: "wf-y", steps: [route({ knowledgebases: ["ghost-kb"] })] }] } }, /new workflow "wf-y" names a knowledge base "ghost-kb"/],
+  // A list whose ids are all unknown can't be narrowed (#416): an empty skills or shared-KB list means
+  // every one, so it is refused. A new workflow's step naming an unknown id is refused as before.
+  for (const [components, why, advice] of [
+    [{ knowledgebases: ["shared-kb"] }, /none of the shared knowledge bases it lists exists here \(shared-kb\)/, /list the shared knowledge bases this persona needs/],
+    [{ skills: ["existing-skill"] }, /none of the skills it lists is installed here \(existing-skill\)/, /list the installed skills this persona needs/],
+    [{ new: { workflows: [{ id: "wf-x", steps: [route({ skills: ["ghost"] })] }] } }, /new workflow "wf-x" names a skill "ghost"/, /list only the ids your instructions give/],
+    [{ new: { workflows: [{ id: "wf-y", steps: [route({ knowledgebases: ["ghost-kb"] })] }] } }, /new workflow "wf-y" names a knowledge base "ghost-kb"/, /list only the ids your instructions give/],
   ] as const) {
     const refused = applyActionProposalDiscipline({ replyText: block({ ...base, id: "ids", components }), origin: "unit", allowPersona: true, store: idStore, componentCatalog: catalog, sessionKey: "unit:ids" });
     assert.equal(refused.proposals.length, 0, `no card for ${JSON.stringify(components)}`);
     assert.match(refused.text, why);
-    assert.match(refused.text, /wasn't saved, and nothing was put up for approval: .*list only the ids your instructions give/);
+    assert.match(refused.text, /wasn't saved, and nothing was put up for approval: /);
+    assert.match(refused.text, advice);
     assert.equal(refused.events[0]?.metadata?.reason, "invalid_proposal", "the drop is in the transcript");
+  }
+  // An unknown listed id among known ones, or a workflow list (empty means none), is left out and said (#416).
+  {
+    const narrowedStore = new ApprovalStore({ path: join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "narrowed-approvals.json") });
+    const narrowed = applyActionProposalDiscipline({ replyText: block({ ...base, id: "narrowed", components: { skills: ["real-skill", "existing-skill"], workflows: ["triage"] } }), origin: "unit", allowPersona: true, store: narrowedStore, componentCatalog: catalog, sessionKey: "unit:narrowed" });
+    const card = narrowed.proposals.find((action) => action.kind === "persona_create");
+    assert.deepEqual(card?.components, { skills: ["real-skill"], workflows: [], knowledgebases: [] }, "only the known ids are recorded");
+    assert.match(narrowed.text, /put up for approval without skills that aren't installed: existing-skill; workflows that don't exist: triage\.\)/);
   }
   // Ids it has, and a new workflow naming the persona's own new skill and private KB, are put up.
   const known = applyActionProposalDiscipline({
@@ -430,6 +440,19 @@ if (!found) { console.error("no " + process.env.KIND + " card for " + process.en
 process.stdout.write(found.id);' "${DATA}/approvals/actions.json"
 }
 status_of() { ID="$1" node -e 'const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).actions; process.stdout.write(a.find((x) => x.id === process.env.ID)?.status ?? "none");' "${DATA}/approvals/actions.json"; }
+# tty_record <recording> <command...>: run a command on a pseudo-terminal and record its output (#608). The two
+# `script` flavors take different arguments: BSD/macOS `script -q <file> <command...>`, util-linux
+# `script -q -c "<command>" <file>`.
+tty_record() {
+  local recording="$1"; shift
+  if script --version 2>&1 | grep -qi 'util-linux'; then
+    local command
+    printf -v command '%q ' "$@"
+    script -q -c "${command% }" "${recording}"
+  else
+    script -q "${recording}" "$@"
+  fi
+}
 
 NEW_SKILL='{"id":"beta-new","label":"Beta","description":"A proposed skill.","whenToUse":["when asked"],"outputs":["a note"],"safetyNotes":["none"],"instructions":"# Beta\n\nSkill body SKILLBODY-beta-new."}'
 P2_JSON='{"id":"p2","name":"Proposed Two","voice":"Plain and short.","components":{"skills":["alpha-skill"],"knowledgebases":["g1"],"new":{"skills":['"${NEW_SKILL}"'],"workflows":[{"id":"wf-p2","steps":[{"id":"route-it","kind":"route","when":{"messagePrefix":"p2:"}}]}],"privateKnowledgebases":[{"id":"notes","sources":[{"text":"# Notes\n\nThe private reference code is PPROP-9901 for this collection."}]}]}}}'
@@ -441,8 +464,9 @@ node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));
 PERSONA_CARD="$(card p2 persona_create)"; SKILL_CARD="$(card p2 skill_install)"; WF_CARD="$(card p2 workflow_create)"; KB_CARD="$(card p2 persona_kb_create)"
 # The owner's turn was told this install's ids (#160).
 node -e 'const l=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean); process.stdout.write(JSON.parse(l.pop()).messages.map((m)=>m.text??"").join("\n"))' "${CAPTURE}" > "${TEMP_RUNTIME}/owner.prompt"
-# qa is installed by default (#360), so it is listed with the sentinel skill.
-grep -qF "installed skills: alpha-skill, qa; workflows: none; shared knowledge bases: g1." "${TEMP_RUNTIME}/owner.prompt" || { echo "the owner's turn wasn't told this install's ids: $(grep -o 'On this install.*' "${TEMP_RUNTIME}/owner.prompt")" >&2; exit 1; }
+# qa is installed by default (#360), and the other built-ins too, off by default (#462): a persona can list them (it
+# brings them on), so they are listed with the sentinel skill.
+grep -qF "installed skills: alpha-skill, assessment-plan, calendar-help, control-mapping, deck-builder, deck-review, deliverable-tracker, email-triage, exec-summary, findings-writeup, integration-builder, market-research, meeting-notes, policy-gap-review, proposal-writer, qa; workflows: none; shared knowledge bases: g1." "${TEMP_RUNTIME}/owner.prompt" || { echo "the owner's turn wasn't told this install's ids: $(grep -o 'On this install.*' "${TEMP_RUNTIME}/owner.prompt")" >&2; exit 1; }
 echo "cards ok"
 # The CLI shows everything each card holds before it is approved (#125 review).
 shows() { # shows <card> <text>...
@@ -500,7 +524,7 @@ echo "reject cascade ok"
 # --- 7. Refusals.
 # A listed component this install doesn't have is caught in the turn (#160): no card, and the reply says which.
 say admin conv-p4 "$(proposal '{"id":"p4","name":"Four","voice":"x","components":{"skills":["ghost-skill"]}}')"
-node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const reply=b.choices?.[0]?.message?.content ?? ""; if (!reply.includes("a skill \"ghost-skill\" that isn'"'"'t installed")) { console.error("the reply must say which id: " + reply); process.exit(1); }' "${BODY}"
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const reply=b.choices?.[0]?.message?.content ?? ""; if (!reply.includes("none of the skills it lists is installed here (ghost-skill)")) { console.error("the reply must say which id: " + reply); process.exit(1); }' "${BODY}"
 node -e 'const a=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).actions; if (a.some((x)=>x.persona?.id==="p4")) { console.error("a card was made for a persona listing a missing skill"); process.exit(1); }' "${DATA}/approvals/actions.json"
 # One that goes missing after it was proposed is still refused at approval.
 cp -R "${DATA}/knowledgebases/g1" "${DATA}/knowledgebases/g-gone"
@@ -557,9 +581,11 @@ say admin conv-p11 "$(proposal '{"id":"p11","name":"Eleven","voice":"x","compone
 shows "$(card p11 persona_create)" "wf-p2:" 'route-it: route when {"messagePrefix":"p2:"}'
 expect 200 "the persona card's detail" GET "/admin/approvals/$(card p11 persona_create)"
 node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const w=b.action?.listedWorkflows; if (!(w?.length === 1 && w[0].id === "wf-p2" && w[0].steps?.[0]?.id === "route-it")) { console.error("the detail lacks the listed workflow steps: " + JSON.stringify(b.action)); process.exit(1); }' "${BODY}"
-# A listed workflow in another case isn't one this install has: caught in the turn (#160).
+# A listed workflow in another case isn't one this install has: caught in the turn (#160), and left
+# out of the proposal, which is recorded without it (#416: an empty workflow list means none).
 say admin conv-p12b "$(proposal '{"id":"p12b","name":"Twelve B","voice":"x","components":{"workflows":["WF-P2"]}}')"
-node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const reply=b.choices?.[0]?.message?.content ?? ""; if (!reply.includes("a workflow \"WF-P2\" that doesn'"'"'t exist")) { console.error("the reply must name the workflow: " + reply); process.exit(1); }' "${BODY}"
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const reply=b.choices?.[0]?.message?.content ?? ""; if (!reply.includes("put up for approval without workflows that don'"'"'t exist: WF-P2.)")) { console.error("the reply must name the workflow: " + reply); process.exit(1); }' "${BODY}"
+expect 200 "reject p12b" POST "/admin/approvals/$(card p12b persona_create)/reject" '{}'
 # One removed after it was proposed is shown as the approval finds it: not there.
 cp -R "${DATA}/workflows/wf-p2" "${DATA}/workflows/wf-gone"
 say admin conv-p13 "$(proposal '{"id":"p13","name":"Thirteen","voice":"x","components":{"workflows":["wf-gone"]}}')"
@@ -625,9 +651,15 @@ const fs = require("fs"); const f = process.argv[1]; const store = JSON.parse(fs
 store.actions.push({ id: "00000000-dead-4bee-8000-000000000003", kind: "memory_write", connectorId: "chat", status: "pending", summary: "memory write proposal: notes/x.md",
   memory: { path: "notes/x\u001b[8m.md", content: "Visible line.\n\u001b[8mHIDDEN-MEM\u001b[0m\nTag:\u{E0041}\u{E0042}\nEnd." } });
 fs.writeFileSync(f, JSON.stringify(store));' "${DATA}/approvals/actions.json"
-(sleep 3; printf '\r') | script -q "${TEMP_RUNTIME}/prompt.rec" ./scripts/mindstone approvals approve 00000000-dead-4bee-8000-000000000003 >/dev/null 2>&1 || true
-grep -q 'u{1b}\[8mHIDDEN-MEM' "${TEMP_RUNTIME}/prompt.rec" || { echo "the approve prompt didn't show the memory content: $(cat -v "${TEMP_RUNTIME}/prompt.rec" | head -40)" >&2; exit 1; }
-if grep -q $'\x1b\[8mHIDDEN' "${TEMP_RUNTIME}/prompt.rec" || grep -q $'\xf3\xa0\x81\x81' "${TEMP_RUNTIME}/prompt.rec"; then echo "the approve prompt sent a raw escape or tag character to the terminal" >&2; exit 1; fi
+PROMPT_REC="${TEMP_RUNTIME}/prompt.rec"
+rm -f "${PROMPT_REC}"
+# The prompt is declined (the \r answers no), so the CLI's own status isn't the check: a recording is. Without one,
+# the check below would read a missing file, so say plainly that nothing was recorded.
+prompt_status=0
+(sleep 3; printf '\r') | tty_record "${PROMPT_REC}" ./scripts/mindstone approvals approve 00000000-dead-4bee-8000-000000000003 >"${TEMP_RUNTIME}/prompt.out" 2>&1 || prompt_status=$?
+[[ -s "${PROMPT_REC}" ]] || { echo "the approve prompt was not recorded, or script refused to start (script exited ${prompt_status}): $(cat -v "${TEMP_RUNTIME}/prompt.out" 2>/dev/null | head -20)" >&2; exit 1; }
+grep -q 'u{1b}\[8mHIDDEN-MEM' "${PROMPT_REC}" || { echo "the approve prompt didn't show the memory content: $(cat -v "${PROMPT_REC}" | head -40)" >&2; exit 1; }
+if grep -q $'\x1b\[8mHIDDEN' "${PROMPT_REC}" || grep -q $'\xf3\xa0\x81\x81' "${PROMPT_REC}"; then echo "the approve prompt sent a raw escape or tag character to the terminal" >&2; exit 1; fi
 [[ "$(status_of 00000000-dead-4bee-8000-000000000003)" == pending ]] || { echo "the cancelled prompt decided the card" >&2; exit 1; }
 ./scripts/mindstone approvals show 00000000-dead-4bee-8000-000000000003 > "${TEMP_RUNTIME}/mem-show.txt"
 # (The CLI's own colours are escapes too: only the proposal's own sequence is looked for.)

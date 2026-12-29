@@ -366,7 +366,7 @@ function composeApiKeyAuth(
 			const checked = [...(rawKey === undefined ? [] : [rawKey]), ...Object.values(rawHeaders ?? {})];
 			if (checked.length > 0 && hasConfigValuePolicy()) {
 				const checkedEnv = await configContextEnv(checked, input.ctx, input.credential?.env);
-				if (!checked.every((value) => isConfigValueAllowed(value, checkedEnv))) return undefined;
+				if (!checked.every((value) => isConfigValueAllowed(value, checkedEnv, { providerId }))) return undefined;
 			}
 			if (input.credential) {
 				if (inherited?.check) return inherited.check(input);
@@ -396,7 +396,8 @@ function composeApiKeyAuth(
 						: undefined;
 			} else if (rawKey !== undefined) {
 				const env = await configContextEnv([rawKey], input.ctx);
-				const key = resolveConfigValueOrThrow(rawKey, `API key for provider "${providerId}"`, env);
+				// MindStone patch (provider key sources): the provider is named, for the host policy.
+				const key = resolveConfigValueOrThrow(rawKey, `API key for provider "${providerId}"`, env, { providerId });
 				result = inherited
 					? await inherited.resolve({ ...input, credential: { type: "api_key", key } })
 					: { auth: { apiKey: key }, source: "configured API key" };
@@ -406,7 +407,8 @@ function composeApiKeyAuth(
 			if (!result) return undefined;
 			const explicitEnv = { ...(input.credential?.env ?? {}), ...(result.env ?? {}) };
 			const headerEnv = await configContextEnv(Object.values(rawHeaders ?? {}), input.ctx, explicitEnv);
-			const headers = resolveHeadersOrThrow(rawHeaders, `provider "${providerId}"`, headerEnv);
+			// MindStone patch (provider key sources): the provider is named, for the host policy.
+			const headers = resolveHeadersOrThrow(rawHeaders, `provider "${providerId}"`, headerEnv, { providerId });
 			return { ...result, auth: withConfiguredAuth(result.auth, headers, authHeader) };
 		},
 	};
@@ -431,6 +433,8 @@ function composeOAuthAuth(
 				rawHeaders,
 				`provider "${providerId}"`,
 				typeof env === "object" && env !== null ? (env as Record<string, string>) : undefined,
+				// MindStone patch (provider key sources): the provider is named, for the host policy.
+				{ providerId },
 			);
 			return withConfiguredAuth(auth, headers, authHeader);
 		},
@@ -580,6 +584,8 @@ export function resolveConfiguredModelHeaders(
 		rawModelHeaders(model, config, extension),
 		`model "${model.provider}/${model.id}"`,
 		env,
+		// MindStone patch (provider key sources): the provider is named, for the host policy.
+		{ providerId: model.provider },
 	);
 }
 
@@ -596,6 +602,9 @@ export function resolveCompatibilityRequestConfig(
 	const configured = resolveHeadersOrThrow(
 		{ ...configuredHeaders(config, extension), ...rawModelHeaders(model, config, extension) },
 		`model "${model.provider}/${model.id}"`,
+		// MindStone patch (provider key sources): the provider is named, for the host policy.
+		undefined,
+		{ providerId: model.provider },
 	);
 	return {
 		headers: model.headers || configured ? { ...model.headers, ...configured } : undefined,
@@ -606,11 +615,13 @@ export function resolveCompatibilityRequestConfig(
 export function configuredRequestAuthStatus(
 	config: ModelsJsonProvider | undefined,
 	extension: ProviderConfigInput | undefined,
+	// MindStone patch (provider key sources): the provider, for the host policy.
+	providerId?: string,
 ): AuthStatus | undefined {
 	const value = configuredApiKey(config, extension);
 	if (value === undefined) return undefined;
 	// MindStone patch (provider key sources): a refused key is not configured.
-	if (!isConfigValueAllowed(value)) return { configured: false };
+	if (!isConfigValueAllowed(value, undefined, providerId === undefined ? undefined : { providerId })) return { configured: false };
 	if (isCommandConfigValue(value)) return { configured: true, source: "models_json_command" };
 	const names = getConfigValueEnvVarNames(value);
 	if (names.length > 0) {

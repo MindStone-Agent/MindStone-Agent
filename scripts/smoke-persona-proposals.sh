@@ -199,7 +199,7 @@ assert.ok(lastPrompt.includes("Proposing a persona"), "control: an owner core ch
 assert.match(lastPrompt, /On this install, the existing ids are: installed skills: /, "an owner core chat turn must be told this install's ids");
 const ghost = await runMindStoneChatTurn({ ...chatBase, sessionKey: "unit:owner-ids", message: "Here.\n```mindstone-persona-proposal\n" + JSON.stringify({ ...ok, id: "ghostly", components: { knowledgebases: ["shared-kb"] } }) + "\n```" } as never) as { text?: string; reply?: { text?: string } };
 assert.ok(!new ApprovalStore().pending().some((a) => a.persona?.id === "ghostly"), "a core turn put up a persona naming a KB that doesn't exist");
-assert.match(JSON.stringify(ghost), /shared knowledge base \\"shared-kb\\" that doesn't exist/, "the core reply names the id");
+assert.match(JSON.stringify(ghost), /none of the shared knowledge bases it lists exists here \(shared-kb\)/, "the core reply names the id");
 console.log("persona unit assertions passed");
 TS
 

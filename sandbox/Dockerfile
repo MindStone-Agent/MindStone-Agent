@@ -12,12 +12,16 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/*
 
 # uid/gid 1000 (the image's `node` user, renamed): the gateway image's node user owns the shared
-# token volume with the same ids, so the token file can stay 600.
+# token volume with the same ids, so the token file can stay 600. /skills is where installed skills'
+# files are mounted read-only (#403): an explicit mount point on the read-only root. It belongs to
+# 1000 too, as /run/mindstone-sandbox does: Docker fills a named volume from a container's image each
+# time one mounts it while it is still empty, so the sandbox can decide the skill-files volume's owner
+# before the gateway (uid 1000) has written to it. The sandbox's mount stays read-only.
 RUN usermod -l sandbox -d /workspace node && groupmod -n sandbox node \
-  && mkdir -p /workspace /run/mindstone-sandbox /opt/mindstone-sandbox \
-  && chown 1000:1000 /workspace /run/mindstone-sandbox
+  && mkdir -p /workspace /run/mindstone-sandbox /opt/mindstone-sandbox /skills \
+  && chown 1000:1000 /workspace /run/mindstone-sandbox /skills
 
-COPY sandbox/server.mjs /opt/mindstone-sandbox/server.mjs
+COPY sandbox/server.mjs sandbox/reap.mjs /opt/mindstone-sandbox/
 
 ENV SANDBOX_PORT=8080 \
     SANDBOX_TOKEN_FILE=/run/mindstone-sandbox/token \
@@ -28,4 +32,6 @@ WORKDIR /workspace
 EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=6 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:8080/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+# Exec form, no ENTRYPOINT of its own: the server must be PID 1 (no init) or docker-init's child (the stack's
+# `init: true`), or its reaper stays off (#848, sandbox/reap.mjs rule 0). A shell in between turns it off.
 CMD ["node", "/opt/mindstone-sandbox/server.mjs"]

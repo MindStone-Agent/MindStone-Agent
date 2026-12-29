@@ -112,7 +112,8 @@ export type ClassificationLabel = {
 export type ClassificationFlow = "model_call" | "embed" | "read" | "tool_egress" | "memory_write";
 export type ClassificationDestinationKind = "model" | "embedder" | "tool" | "connector" | "zone" | "memory";
 export type ClassificationDestination = { kind: ClassificationDestinationKind; id: string };
-export type ClassificationAudience = "owner" | "non_owner" | "tenant";
+/** "agent_owner": a User agent's own owner (#391); recorded as such, decided as any other turn. */
+export type ClassificationAudience = "owner" | "non_owner" | "tenant" | "agent_owner";
 
 export type PolicyRequest = {
   flow: ClassificationFlow;

@@ -5,6 +5,22 @@ import { basename, dirname, isAbsolute, join, relative as relativePath, resolve 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import { MockMindStoneProvider } from "./mock-provider.js";
+import { AGENT_NOT_CONFIGURED_TEXT, MODEL_NOT_LISTED_CODE, MODEL_NOT_LISTED_TEXT, UNKNOWN_MODEL_CODE, UNKNOWN_MODEL_STATUS, USER_AGENT_NOT_AVAILABLE, agentIdRefused, namesUnlistedId, requestedAgentId, requestedRpcAgentId, unknownModelRefusal as turnUnknownModelRefusal, userNamesUnlistedId } from "./turn-id-rule.js";
+import {
+  consoleIdentityKeys,
+  forwardedIdentityCheck,
+  forwardedIdentityOf,
+  forwardedUserOf,
+  identityStatusOf,
+  requestAudienceOf,
+  roleHeaderSentOf,
+  signedModelAllowed,
+  stashedRequestBody,
+  usageAttributionOf,
+  type ForwardedUser,
+  type IdentityRefusal,
+} from "./identity-signature.js";
+import { consoleIdentityEnforced, consoleIdentityLockedOut, consoleIdentitySet, namesUserConsoleSession } from "@mindstone-agent/core";
 import {
   maskUrlCredentials,
   resolveAdminDigest,
@@ -13,6 +29,7 @@ import {
   adminStatus,
   changedPaths,
   agentDescriptionErrors,
+  agentPersonaErrors,
   configEtag,
   decideAdminAccess,
   EDITABLE_SECTIONS,
@@ -21,6 +38,7 @@ import {
   effectivePermissions,
   ifMatchSatisfied,
   isAdvancedChange,
+  rawModelErrors,
   jsonDepth,
   MAX_PATCH_DEPTH,
   maskConfig,
@@ -29,11 +47,13 @@ import {
   withoutMemorySkip,
   type AdminPermissions,
 } from "./admin-api.js";
+import { recordMissingOllamaCapabilities } from "./ollama-capabilities.js";
 import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piProviderCredentialType, setPiProviderCredential, type PiProviderCredential } from "./pi-provider.js";
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
-import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";
-import { providerKeySourceHookProblem } from "./provider-key-sources.js";
+import { installEgressGuard } from "./egress-guard.js";
+import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";
+import { keyRefusalIn, keyRefusalText, providerKeySourceHookProblem } from "./provider-key-sources.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
 import { kbSearchToolsForTurn } from "./kb-search-tool.js";
@@ -45,13 +65,15 @@ import { DecisionModelGate } from "./decision-model.js";
 import { recallCheckEventText, recallCheckForTurn } from "./recall-check.js";
 import { ExperientialWeightingQueue, countMemoryRead, memoryFeedbackToolForTurn } from "./experiential-weighting.js";
 import { workingNoteRewindChange } from "./working-note-rewind.js";
-import { todoForConsole, todoPromptFor, todoToolsForTurn } from "./todo-tool.js";
-import { skillLoadToolsForTurn, skillsCatalogForTurn } from "./skill-tool.js";
+import { todoPromptFor, todoToolsForTurn } from "./todo-tool.js";
+import { skillDescribeForTurn, skillLoadToolsForTurn, skillsCatalogForTurn } from "./skill-tool.js";
+import { offToolsForOwner } from "./off-tools.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
-import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
-import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
+import { MAX_TURN_IMAGES, turnImagesFromContent, turnImagesMetadata, type TurnImage } from "./turn-images.js";
+import { compactionErrorText, PI_SESSION_MODEL_CALL_FAILED_PREFIX, PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
+import { startSkillFilesSync, type SkillFilesSync } from "./skill-files-sync.js";
 import { checkForUpdates, gatewayVersion, startUpdateChecks, updatesSettings, updatesView } from "./update-check.js";
 import { auditFinishedUpdate, cancelUpdateRequest, decideApply, readUpdaterView, writeUpdateRequest } from "./update-apply.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
@@ -62,9 +84,41 @@ import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension
 import { GatewayRunManager } from "./run-manager.js";
 import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "./usage-ledger.js";
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
-import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks } from "@mindstone-agent/core";
+import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken, storedKeyResolves } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
-import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
+import { configIdIssues, secretNameAllowed } from "@mindstone-agent/core";
+import { WEB_SEARCH_KEY_ADDRESS, assertSecretRecordsWritable, bindSecretAddress, connectorSecretRefusal, storedSecretNamesOfFile, bindStoredSecretsAtUpgrade, providerSendAddress, storedSecretAddressRefusal, storedSecretOwner, storedSecretNameExact, storedSecretNameState, ownerToRecord, recordSecretOwner, secretOwnerText, storedSecretUseRefusal, webSearchSecretName, type SecretOwner, providerSendAddresses, requestAddress, shownInMessage, readSecretRecords, unbindSecretAddress, rebindVertexUpgradeBindings } from "@mindstone-agent/core";
+import { SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_FIX, SETUP_INCOMPLETE_STATUS, isSetupIncomplete, setupIncompleteText } from "@mindstone-agent/core";
+import { AGENT_REMOVED_CODE, mayAddressAgent, removedAgentDelegateText, removedAgentNamed, removedAgentRefusal, type RemovedAgentEntry } from "@mindstone-agent/core";
+import { PROVIDER_QUOTA_CODE, PROVIDER_QUOTA_HEADERS, PROVIDER_QUOTA_STATUS, PROVIDER_QUOTA_USER_TEXT, providerQuotaKind, providerQuotaText, type ProviderQuotaKind, type ProviderQuotaRefusal } from "@mindstone-agent/core";
+import { AgentPathsError, DEFAULT_AGENT_ID, userAgentNameKey, agentDataDir, agentPathsOf, agentStoreKey, approvalVisibleTo, defaultAgentPaths, isAgentModelAlias, isUserAgentStore, loadUserAgentIdentity, multiUserEnabled, readUserAgentIndex, tryPathsForAgent, userAgentRecord, type AgentPaths, type UserAgentRecord } from "@mindstone-agent/core";
+import {
+  INSTALL_CALLER,
+  NO_USER_AGENT_MODEL_TEXT,
+  userAgentTurnComponents,
+  unavailableUserAgentModelText,
+  RESERVED_SESSION_KEY_CODE,
+  RESERVED_SESSION_KEY_TEXT,
+  callerOwns,
+  capabilitiesForTurn,
+  claimsUserAgent,
+  lockedModelRefusalText,
+  reservedSessionKey,
+  storeSessionKey,
+  turnCallerOf,
+  userAgentSessionKey,
+  type TurnCaller,
+} from "./user-agents.js";
+import { finishRemovalsAtStart, handleUserRequest, type UserApiDeps } from "./user-api.js";
+import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, storeLive, testTurnPause } from "./store-work.js";
+import { confirmTeamsLinkCode, discardTeamsLinkCodes, teamsAgentCommandIn, teamsLinkCodesWithin, setTeamsLinkAgent, refreshTeamsLinkRole, listTeamsLinks, noteTeamsLinkConversation, removeTeamsLinksOfUser, resolveTeamsLink, teamsConversationPart, teamsDefaultAgentId, teamsLinkCodeIn, TeamsLinksError, type TeamsLink, type TeamsLinkRole } from "./teams-links.js";
+import { conversationIdOf, conversationTurnKey, learnedListAnswer, learnedUndoAnswer, memorySettingsAnswer, memoryWeightsAnswer, planAnswer, workingNoteAnswer, type AgentDataStore, type LoadedConfig, type WorkingNoteSettings } from "./agent-data-routes.js";
+import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
+import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
+import { adminAgentsWriteDepsWithLock, withAdminWriteLock } from "./admin-write-lock.js";
+import { handleUsersAgentsRequest } from "./users-agents-api.js";
+import { USERS_AGENTS_OFF_CODE, USERS_AGENTS_OFF_TEXT, readMultiUserMigrationMarker } from "@mindstone-agent/core";
+import { AGENT_RENAME_PROPOSAL_INSTRUCTIONS, renameTargetOf } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -75,7 +129,6 @@ import {
   lowerConversationLevelForRewind,
   noticeSurfaceOf,
   recordTurnClassification,
-  rotatedSessionKey,
   withConversationClassificationLock,
   classificationModelCheck,
   ClassificationModelCheckError,
@@ -162,6 +215,7 @@ export {
   type PiSessionResumeCapOptions,
   type PiSessionResumeCapStats,
 } from "./pi-session-resume-cap.js";
+export { openPiSessionManager, repairPiSessionTreeInMemory, reservePiSessionIds, type PiSessionTreeRepairStats } from "./pi-session-tree-repair.js";
 export { PiSessionMindStoneProvider, buildPiSessionPromptParts, createPiSessionEventCapture, piSessionFileForKey, summarizePiSessionEvent } from "./pi-session-provider.js";
 export { PiSessionAgentRunner } from "./pi-session-runner.js";
 export { SANDBOX_TOOL_NAMES, SANDBOX_WORKSPACE_ROOT, assertSandboxTools, createSandboxOperations, createSandboxToolDefinitions, readSandboxToken, sandboxToolNames, sandboxWorkdirForSession, type PiSessionSandboxOptions } from "./sandbox-tools.js";
@@ -169,6 +223,7 @@ export { GatewayRunManager } from "./run-manager.js";
 export { LOOPBACK_CONNECTOR } from "./connectors/loopback.js";
 export { CONNECTOR_ENDPOINTS, CONNECTOR_STUB_ENV, CONSOLE_TOKEN_FILES, connectorEndpointProblem, connectorWriteProblems } from "./connectors/endpoints.js";
 import { connectorWriteProblems } from "./connectors/endpoints.js";
+import { ConnectorConfigError, classifyConnectorStartFailure, connectorStartRetryDelayMs, formatConnectorRetryWait } from "./connectors/start-retry.js";
 export { TELEGRAM_CONNECTOR, telegramUpdateToInbound } from "./connectors/telegram.js";
 export { SLACK_CONNECTOR, slackEventToInbound } from "./connectors/slack.js";
 export { DISCORD_CONNECTOR, DISCORD_LEAST_PRIVILEGE_INTENTS, discordMessageToInbound } from "./connectors/discord.js";
@@ -227,7 +282,11 @@ export {
   verifyBotFrameworkJwt,
   type TeamsActivity,
 } from "./connectors/teams.js";
-import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, TEAMS_FIELD_GROUPS, teamsChannelConfigProblems, teamsHostOnlyChanges, teamsSectionOn, teamsTokenHost } from "./connectors/teams.js";
+import { fetchTeamsAttachment, fetchTeamsImage, TEAMS_FILE_MAX_COUNT, teamsAttachedDocumentsBlock, teamsQuotedFileName } from "./connectors/teams-files.js";
+import { connectorDataDir, type ConnectorCardAction, type ConnectorCardAnswer, type ConnectorOutboundCard } from "@mindstone-agent/core";
+import { createTeamsCard, markTeamsCardUsed, readTeamsCard, teamsCardTtlMs } from "./connectors/teams-cards.js";
+import { acceptTeamsAdminList, TEAMS_ADMIN_LIST_SENDER, TeamsAdminListError, teamsAdminListSays } from "@mindstone-agent/core";
+import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, TEAMS_FIELD_GROUPS, teamsChannelConfigProblems, teamsHostOnlyChanges, teamsSectionOn, teamsStillWorkingAfterMs, teamsTokenHost, TEAMS_DATA_IMAGE } from "./connectors/teams.js";
 import "./connectors/loopback.js";
 import "./connectors/telegram.js";
 import "./connectors/slack.js";
@@ -243,6 +302,12 @@ import {
   knowledgebasesDirFromConfig,
   personaKnowledgebasesDir,
   reembedStaleKnowledgebase,
+  resetUserAgentKnowledgebaseReembed,
+  userAgentKbJobKey,
+  userAgentKnowledgebaseTargets,
+  type UserAgentKnowledgebaseTarget,
+  type KbVectorsWriteResult,
+  type MemoryEmbeddingProvider,
   knowledgebaseReembedState,
   resetKnowledgebaseReembed,
   waitWhileTurnsRun,
@@ -250,6 +315,10 @@ import {
   personaComponentsSummary,
   privateKnowledgebasesAllowed,
   resolveTurnComponents,
+  capTurnComponents,
+  agentPersonaId,
+  personaFolderCaseMismatch,
+  personaFolderNameForMessage,
   type MindStoneTurnComponents,
   personasDirFromConfig,
   referencedPersonaIds,
@@ -270,39 +339,21 @@ import {
   KB_REEMBED_LIMITS,
   indexSqliteMemoryTurn,
   indexSqliteMemorySources,
-  listLearnedMemories,
-  undoLearnedMemory,
-  restoreLearnedMemory,
-  isLearnedMemoryFileId,
-  LEARNED_LIST_MAX_LIMIT,
   addWorkingNotePending,
   isWorkingNoteSessionKey,
-  peekWorkingNote,
   readWorkingNote,
   revertTodoForRewind,
-  clearTodo,
-  todoSettings,
   renderWorkingNote,
   retractWorkingNoteSources,
   workingNoteSettings,
   memoryLearningSettings,
   experientialWeightingSettings,
-  resolveWeightableMemories,
   mayWeighMemory,
   consoleUserOwnerKey,
   consoleSessionKeyPart,
   weightingCallerKey,
-  adminMayManageMemory,
-  learnedMemoryOwnerKey,
-  INSTALL_OWNER_KEY,
   memoryOwnerKeyOfSession,
-  readExperientialFields,
-  recentWeightChanges,
   recordLastRecalled,
-  readLastRecalled,
-  setMemoryWeightSettings,
-  isHalfLifeDays,
-  ExperientialStoreError,
   implicitLearningOn,
   workingNoteFile,
   DECISION_NOT_CALIBRATED,
@@ -317,6 +368,7 @@ import {
   decideGatewayAuth,
   discoverFileMemoryDocuments,
   createKnowledgebaseRecallProvider,
+  knowledgebasesForTurn,
   recallScopeForMemoryScope,
   scopeFromRequest,
   scopedSessionKey,
@@ -337,17 +389,34 @@ import {
   displayEmbeddingUrl,
   DEFAULT_OLLAMA_EMBEDDING_BASE_URL,
   resolveMemoryEmbeddingProviderConfig,
+  agentFolder,
+  resolveAgentFile,
   buildIdentityFormationPrompt,
+  formingIdentityName,
   isPendingMindStoneIdentity,
   writeOnboardingIdentityScaffold,
   getBuiltInMindStoneProfile,
   type MindStoneIdentityFormationPrompt,
   applyActionProposalDiscipline,
+  assistantPartText,
+  lastPersonaProposalFeedback,
+  lastSkillProposalFeedback,
+  proposalRepairCandidates,
+  proposalRepairMayRun,
+  proposalRepairRequest,
+  proposalRepairUnrecorded,
+  readProposalRepair,
+  replyWithRepairedBlocks,
+  PROPOSAL_REPAIR_MAX_TOKENS,
+  PROPOSAL_REPAIR_TIMEOUT_MS,
+  type ProposalRepairCandidate,
+  type RepairableProposalKind,
   readAgentDescription,
   extractActionProposals,
   stripActionProposalsDeep,
   CONNECTOR_APPROVALS_NOTE,
   CONSOLE_APPROVALS_NOTE,
+  STOPPED_PROPOSAL_NOTE,
   TERMINAL_APPROVALS_NOTE,
   ReplyStreamFilter,
   configuredConnectorIds,
@@ -363,6 +432,8 @@ import {
   resolveConnectorCredential,
   shouldTriggerConnectorReply,
   isConnectorOwnerTurn,
+  isOwnerDirectMessage,
+  connectorOwnerSenders,
   isConnectorToolSender,
   trustConnectorContextForToolTurn,
   formatConnectorContextBlock,
@@ -376,7 +447,11 @@ import {
   getMindStoneSystemStatus,
   listTranscriptSessions,
   loadMindStoneConfig,
+  loadMindStoneConfigKeepingLast,
+  writeFileAtomicSync,
   validateMindStoneConfig,
+  modelAllowlist,
+  modelAllowed,
   loadMindStoneIdentity,
   readTranscriptEntries,
   resolveConfigPath,
@@ -391,7 +466,6 @@ import {
   sanitizeRunnerStreamSubstrateEventPayload,
   writeAutoCompactHandoff,
   type MindStoneConfig,
-  resolvePathRelativeToConfig,
   type AgentRunResult,
   type AgentRunStreamEvent,
   type AgentRunner,
@@ -415,6 +489,8 @@ import {
   parseEnterpriseRegistration,
   parseMcpServerUrl,
   removeIsolatedProvider,
+  MODELS_JSON_BUSY,
+  MODELS_JSON_LINK,
   literalConfigValue,
   MCP_CALL_TIMEOUT_MS,
   MCP_MAX_CALLS_PER_SESSION,
@@ -437,6 +513,11 @@ import {
   type McpTool,
   ollamaChatModelIds,
   probeOpenAiCompatibleModels,
+  probeProviderModels,
+  providerKeyEnvNames,
+  providerKeyFix,
+  providerKeyRule,
+  providerProbeKeyValue,
   readIsolatedModelsConfig,
   upsertIsolatedProvider,
   buildMindStoneSkillDraft,
@@ -446,8 +527,26 @@ import {
   loadMindStoneSkill,
   loadMindStoneSkillArtifact,
   parseSkillProposal,
+  SKILL_FILES_LIMITS,
+  SKILL_FILES_SANDBOX_ROOT,
+  decodeSkillFilesUpload,
+  type SkillFileEntry,
   buildMindStoneSkillsPrompt,
   skillsLoadOnDemand,
+  skillsListAvailable,
+  skillListers,
+  skillComesWith,
+  recordMindStoneSkillLoad,
+  recordMindStoneSkillsFullForm,
+  ensureMindStoneSkillUsageSince,
+  recordSkillDefaultsPolicy,
+  readSkillDefaultsPolicy,
+  skillDefaultsNote,
+  closeSkillDefaultsNote,
+  checkSkillDefaultsTrim,
+  setMindStoneSkillsOffByDefault,
+  type SkillDefaultsNote,
+  builtinRemovedBefore462,
   skillDraftsDir,
   skillsDirFromConfig,
   seedDefaultMindStoneSkills,
@@ -494,6 +593,7 @@ import {
   locateSharedDocumentsKnowledgebase,
   stageSharedDocumentsKnowledgebase,
   SHARED_DOCUMENTS_KB,
+  documentsKbRoot,
   type KbDocument,
   clearKnowledgebaseIndex,
   mindStoneKbStatus,
@@ -532,10 +632,37 @@ function sendHtml(res: ServerResponse, status: number, html: string): void {
   res.end(html);
 }
 
+/**
+ * The one reader every gateway decision reads the config through (status and doctor report the file as it is, through
+ * core): the file as it loads now, or, when it doesn't (removed, unreadable, caught
+ * mid-write, not a JSON object), the last config that loaded from the same path, with `error` set. So a read that fails
+ * never changes what the gateway does, its checks included; a route that writes the config, or reports on it, still
+ * refuses on `error`. Logged once each time the file stops or starts loading, and once before the first load when the
+ * file doesn't load at start (never the file's text). Every gateway decision reads through here, main.ts's included.
+ */
+let configFallbackLogged = false;
+export function readGatewayConfigFile(configPath: string): ReturnType<typeof loadMindStoneConfigKeepingLast> {
+  const loaded = loadMindStoneConfigKeepingLast(configPath);
+  if (loaded.lastGood && !configFallbackLogged) {
+    configFallbackLogged = true;
+    console.error(`[config] ${loaded.path} doesn't load; the gateway keeps the last config that loaded until it does. Run mindstone doctor on the gateway host.`);
+  } else if (!loaded.config && !configFallbackLogged) {
+    configFallbackLogged = true;
+    console.error(`[config] ${loaded.path} doesn't load; requests behind the service-token check answer 503 until it does. Run mindstone doctor on the gateway host.`);
+  } else if (!loaded.lastGood && loaded.config && configFallbackLogged) {
+    configFallbackLogged = false;
+    console.log(`[config] ${loaded.path} loads again`);
+  }
+  return loaded;
+}
+
+/** Answer while no config has ever loaded: nothing behind the service-token check is served. */
+const NO_CONFIG_LOADED = "the gateway's config file doesn't load, so requests that need the gateway's credentials are refused; run mindstone doctor on the gateway host";
+
 function loadGatewayConfig(): ReturnType<typeof loadMindStoneConfig> {
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
-  return loadMindStoneConfig(configPath);
+  return readGatewayConfigFile(configPath);
 }
 
 /**
@@ -580,6 +707,15 @@ export function toolUseNote(name: string, phase: "start" | "end", failed = false
   return failed ? `${shown} returned an error\n` : "";
 }
 
+/** A status `openAiLiveStream.status` sends: "reply_held", text the model has written is being held back (#416). */
+export type ReplyStreamStatus = "reply_held";
+
+/** The line sent with "reply_held" (#416 PM ruling), and how long a hold lasts before it is sent. */
+export const REPLY_HELD_STATUS_TEXT = "Still writing…\n";
+/** The same status while what is held is proposal text: the reply isn't finished, a proposal is still coming. */
+export const REPLY_HELD_PROPOSAL_STATUS_TEXT = "Writing a proposal for your approval…\n";
+export const REPLY_HELD_STATUS_AFTER_MS = 1_000;
+
 /**
  * An OpenAI-style streamed chat completion written as the reply arrives
  * (#209). Nothing is sent until there is text or a tool note to send, so a
@@ -595,6 +731,19 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
    * clients show apart from the answer. Empty text sends nothing.
    */
   note(text: string): void;
+  /**
+   * A status about the reply itself, sent beside it like a note (`reasoning_content`, so any chat client
+   * shows it apart from the answer) and marked for clients that act on it: the chunk carries a top-level
+   * `"mindstone": { "status": <status> }` (#416: "reply_held", the gateway is holding back text).
+   */
+  status(status: ReplyStreamStatus, text: string): void;
+  /**
+   * Ends the stream with an error event instead of a reply (#582): `data: {"error": {...}}`, then [DONE]. A client
+   * reads it as the turn's refusal, with the same code and text the surface answers with when it sends nothing
+   * before the provider answers. Used only once something was already shown, since until then the answer is a
+   * plain error status (nothing is sent until there is text or a note to send).
+   */
+  fail(error: { message: string; type: string; code: string }): void;
   /** The stop chunk and [DONE]. */
   end(): void;
 } {
@@ -624,6 +773,19 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
       start();
       res.write(chunk({ reasoning_content: text }, null));
     },
+    status(status, text) {
+      if (!text || ended || res.writableEnded || res.destroyed) return;
+      start();
+      res.write(chunk({ reasoning_content: text }, null).replace(/\}\n\n$/, `,"mindstone":{"status":${JSON.stringify(status)}}}\n\n`));
+    },
+    fail(error) {
+      if (ended || res.writableEnded || res.destroyed) return;
+      start();
+      ended = true;
+      res.write(`data: ${JSON.stringify({ error })}\n\n`);
+      res.write("data: [DONE]\n\n");
+      res.end();
+    },
     end() {
       if (ended || res.writableEnded || res.destroyed) return;
       start();
@@ -647,6 +809,8 @@ const APPROVALS_NOTE = CONSOLE_APPROVALS_NOTE;
  */
 function approvalsNoteFor(source: { substrate?: string } | undefined, audience: RouteAudience, scope: Record<string, string> | undefined, repliesHeldForApproval?: boolean): string | undefined {
   const substrate = source?.substrate;
+  // A User agent's own turn (#391): the Admin's Approvals page isn't theirs, so nothing points there.
+  if (audience === "agent_owner") return undefined;
   // The Console's surface keeps its own line, whoever the turn is (#272).
   if (substrate === "openai") return APPROVALS_NOTE;
   if (audience !== "owner" || scope) return undefined;
@@ -670,6 +834,41 @@ function modelReturnedNoText(body: unknown): boolean {
   return modelCallFailed(body) && (body as { reason?: unknown }).reason === MODEL_NO_TEXT_REASON;
 }
 
+/**
+ * True when a routed turn's result says its last model call ended in an error (#551):
+ * the text the turn wrote before it is not a finished answer. The Pi session records
+ * it once, on the turn's result, from the same model-call events the streamed reply's
+ * break events come from (#147). A turn a client stopped is not this case: the gateway
+ * stops it itself, and answers a failed turn rather than a cut-off one.
+ */
+function turnResultCutOff(result: { raw?: unknown }): boolean {
+  const piSession = (result.raw as { piSession?: { lastCallBrokeOff?: unknown } } | undefined)?.piSession;
+  return piSession?.lastCallBrokeOff === true;
+}
+
+/**
+ * True when a routed turn was cut off (#551): its last model call failed, so the
+ * text the turn wrote before it is not a finished answer. One signal for both
+ * answer paths, so a streamed reply and a JSON one can't disagree about the same
+ * turn. A route that failed before writing anything says it too: its model never
+ * answered (#147).
+ */
+function routedTurnCutOff(routed: { status: number; body: unknown }): boolean {
+  if ((routed.body as { cutOff?: unknown } | undefined)?.cutOff === true) return true;
+  return modelCallFailed(routed.body);
+}
+
+/**
+ * True when data classification refused a model call mid-turn, after the turn had already
+ * written text (#324, #551): what was shown is not a finished reply, so a streamed answer
+ * stops there as it does after a failed call. A refusal before anything was shown (a
+ * preflight, the model check, a required rewind, a first call the backstop refused) is
+ * answered with the notice, streamed like any other reply.
+ */
+function classificationStoppedTurn(routed: { status: number; body: unknown }, shownText: string): boolean {
+  return classificationRefused(routed.body) && shownText !== "";
+}
+
 /** True when a model's result has no text a reply could be made of. (No provider returns `content`; a reply is its text.) */
 function resultIsEmpty(result: { text?: string }): boolean {
   return !result.text?.trim();
@@ -690,19 +889,94 @@ function resultStopReason(result: { raw?: unknown }): string | undefined {
 function routingFailureMessage(body: unknown, audience: RouteAudience): string {
   if (!modelCallFailed(body)) return "MindStone routing failed";
   const detail = typeof (body as { error?: unknown }).error === "string" ? (body as { error: string }).error : "";
-  return audience === "owner" ? detail.slice(0, 400) : "the model did not answer: its provider returned an error";
+  // A key refusal the gateway built (its rule and fix, names bounded) is shown whole; anything else (a provider's or an
+  // input's words) keeps its cap.
+  return audience === "owner" ? keyRefusalText(detail, 1500) ?? detail.slice(0, 400) : "the model did not answer: its provider returned an error";
+}
+
+/** True for a route result whose model call the provider refused because the account is out of quota (#582). */
+function providerQuotaAnswered(body: unknown): boolean {
+  return (body as { code?: unknown } | undefined)?.code === PROVIDER_QUOTA_CODE;
+}
+
+/** The headers a failed route's answer carries: `x-should-retry: false` on a quota refusal (#582), none otherwise. */
+function failureHeaders(body: unknown): Record<string, string> {
+  return providerQuotaAnswered(body) ? { ...PROVIDER_QUOTA_HEADERS } : {};
+}
+
+/** The refusal a route put on its result (provider, model and which limit it was), when it is a quota refusal. */
+function providerQuotaOf(body: unknown): ProviderQuotaRefusal | undefined {
+  const field = (body as { providerQuota?: { provider?: unknown; model?: unknown; kind?: unknown } } | undefined)?.providerQuota;
+  if (typeof field?.provider !== "string" || typeof field.model !== "string") return undefined;
+  return { provider: field.provider, model: field.model, kind: field.kind === "weekly" || field.kind === "session" ? field.kind : "unknown" };
+}
+
+/**
+ * The provider and model a quota refusal names, read off the model id the turn runs on (`ollama/glm-5.3:cloud`):
+ * the provider is its first part, the model what follows it. An id with no provider keeps the routing mode's own
+ * name, which is all the gateway knows then.
+ */
+function providerQuotaRefusalFor(modelId: string, providerMode: string, kind: ProviderQuotaKind): ProviderQuotaRefusal {
+  const slash = modelId.indexOf("/");
+  if (slash <= 0 || slash === modelId.length - 1) return { provider: providerMode, model: modelId, kind };
+  return { provider: modelId.slice(0, slash), model: modelId.slice(slash + 1), kind };
+}
+
+/**
+ * The one log line a refused turn writes (#582): the surface it came in on, the provider, the model and which limit
+ * it was. Never the user, the message, the account the provider named, or the provider's own words.
+ */
+function providerQuotaLogLine(refusal: ProviderQuotaRefusal & { surface: string }): string {
+  const limit = refusal.kind === "unknown" ? "quota" : `${refusal.kind} limit`;
+  return `[mindstone] provider_quota: a ${refusal.surface} turn was refused by provider ${refusal.provider} for model ${refusal.model} (${limit})`;
+}
+
+/**
+ * The surface a refused turn came in on, for that line: the names #593's setup line uses, and a connector's own
+ * name only when it is registered, so nothing a caller sends can reach the line.
+ */
+function refusalLogSurface(source: TranscriptEntry["source"]): string {
+  const substrate = source?.substrate ?? "";
+  if (substrate.startsWith("connector:")) {
+    const connectorId = substrate.slice("connector:".length);
+    return getConnector(connectorId as Parameters<typeof getConnector>[0]) ? `connector ${connectorId}` : "connector";
+  }
+  if (source?.channel === "openai-chat-completions" || source?.channel === "openai-responses") return source.channel;
+  if (substrate === "gateway-rpc" || substrate === "gateway-rest" || substrate === "gateway-app-engine") return substrate;
+  return "unlisted";
+}
+
+/**
+ * The answer a failed model call gets, by what failed. A quota refusal is its own status, code and text (#582),
+ * written for the asker here rather than copied from the provider's answer; anything else is the routing failure
+ * it was (#147).
+ */
+function modelCallFailureAnswer(status: number, body: unknown, audience: RouteAudience): { status: number; message: string; type: string; code: string } {
+  if (providerQuotaAnswered(body)) {
+    const refusal = providerQuotaOf(body);
+    const message = refusal
+      ? providerQuotaText(audience, refusal)
+      : typeof (body as { error?: unknown }).error === "string" ? (body as { error: string }).error : PROVIDER_QUOTA_USER_TEXT;
+    return { status: PROVIDER_QUOTA_STATUS, message, type: PROVIDER_QUOTA_CODE, code: PROVIDER_QUOTA_CODE };
+  }
+  return { status, message: routingFailureMessage(body, audience), type: "routing_error", code: "routing_error" };
 }
 
 /**
  * A failed route's body for a caller that is not the owner (an app-, tenant-
  * or user-scoped run): the same refusal without the failure's own text or its
- * transcript entry, which can carry a provider's words.
+ * transcript entry, which can carry a provider's words, and without which
+ * provider, model and limit refused it.
  */
 function failureBodyForAudience(body: unknown, audience: RouteAudience): Record<string, unknown> {
   const record = body as Record<string, unknown>;
   if (audience === "owner") return record;
   // `reason` (no_text, #260) says what kind of failure it was: the owner's, like the failure's own text.
-  const { entry: _entry, reason: _reason, ...rest } = record;
+  // `providerQuota` names the provider, the model and the limit (#582), which the Admin's text says and the text a
+  // scoped caller gets must not, so it goes with them.
+  const { entry: _entry, reason: _reason, providerQuota: _providerQuota, ...rest } = record;
+  // A quota refusal's text is written for the asker already (#582): it holds nothing of the provider's answer.
+  if (providerQuotaAnswered(body)) return rest;
   return { ...rest, error: routingFailureMessage(body, audience) };
 }
 
@@ -760,13 +1034,28 @@ async function runDelegateChild(input: {
     configPath?: string;
     source?: TranscriptEntry["source"];
     components: MindStoneTurnComponents;
+    /**
+     * The asking turn's agent store (#391). The child's session is part of the asking conversation, so the child's
+     * task, its turn and the parent's record of it are all in this store, whichever agent the child is.
+     */
+    paths: AgentPaths;
   };
   agentId: string;
   task: string;
   signal: AbortSignal;
 }): Promise<DelegateChildOutcome> {
   const { parent } = input;
+  // A removed agent (#675): checked against the config as it is now, since the asking turn's config was read before
+  // the agent may have been removed (that turn's own copy is used only when the config can't be read). Nothing is
+  // written to the child's session or the parent's.
+  const currentConfig = loadGatewayConfig();
+  const childRemoved = removedAgentFor(currentConfig.error ? parent.config : currentConfig.config, input.agentId);
+  if (childRemoved) {
+    logAgentRemoved("delegate", input.agentId);
+    return { ok: false, code: AGENT_REMOVED_CODE, reason: removedAgentDelegateText(childRemoved) };
+  }
   const childSessionKey = delegateChildSessionKey(parent.sessionKey, input.agentId);
+  const childPersonaId = agentPersonaId(parent.config, input.agentId);
   // The task is written by the parent model: labelled like any message (the parent's floor is PR 7's).
   const taskLabel = labelEntry(classificationPolicyFor(parent.config).policy, { text: input.task });
   appendTranscriptEntry({
@@ -778,7 +1067,7 @@ async function runDelegateChild(input: {
     source: parent.source ?? gatewayTranscriptSource({ substrate: "delegate", channel: "delegate", chatType: "internal", senderId: parent.agentId }),
     metadata: { delegatedBy: parent.agentId, parentRunId: parent.runId, ownerTurn: parent.audience === "owner", ...(parent.scope ? { scope: parent.scope } : {}) },
     ...(taskLabel ? { classification: taskLabel } : {}),
-  });
+  }, { paths: parent.paths });
   let childRunId: string | undefined;
   const abort = (): void => {
     if (childRunId) runManager.abort(childRunId);
@@ -790,16 +1079,20 @@ async function runDelegateChild(input: {
     const routed = await withUsageAttribution({ parentRunId: parent.runId }, () => runConfiguredRoute({
       sessionKey: childSessionKey,
       agentId: input.agentId,
+      agentPaths: parent.paths,
       audience: parent.audience,
       toolsAllowed: parent.toolsAllowed,
       scope: parent.scope,
       recallScope: parent.recallScope,
       config: parent.config,
       configPath: parent.configPath,
-      // The asking turn's persona answers the child (a persona that failed to load fails the child
-      // closed too), and the child has exactly its parent's skills and knowledge bases.
-      ...(parent.components.personaId ? { route: { personaId: parent.components.personaId } } : {}),
-      componentBounds: parent.components,
+      // The child's agent's own persona answers it, with that persona's skills and knowledge bases
+      // capped at the asking turn's (#534). An agent with no persona of its own answers with the
+      // asking turn's persona (a persona that failed to load fails the child closed too), with exactly
+      // its parent's skills and knowledge bases.
+      ...(childPersonaId
+        ? { route: { personaId: childPersonaId }, personaReason: `agent:${input.agentId}`, componentCap: parent.components }
+        : { ...(parent.components.personaId ? { route: { personaId: parent.components.personaId } } : {}), componentBounds: parent.components }),
       metadata: { [DELEGATE_CHILD_METADATA_KEY]: DELEGATE_CHILD_TOKEN },
       onRunStarted: (id) => {
         childRunId = id;
@@ -833,7 +1126,7 @@ async function runDelegateChild(input: {
       source: parent.source,
       runId: parent.runId,
       metadata: { event: "delegated", agent: input.agentId, ...(childRunId ? { childRunId } : {}), answered: outcome.ok, ...(parent.scope ? { scope: parent.scope } : {}) },
-    });
+    }, { paths: parent.paths });
   } catch {
     // The record is for whoever reads the transcript; the turn goes on without it.
   }
@@ -1006,6 +1299,8 @@ function appendRunnerStreamTranscriptEvents(input: {
   streamOptions: RunnerStreamOptions;
   /** The run's App Engine scope, stamped on each event so backfill labels it with its own run (#62). */
   scope?: Record<string, string>;
+  /** The turn's agent store (#391). */
+  paths: AgentPaths;
 }): TranscriptEntry[] {
   if (!input.streamOptions.persistTranscriptEvents || input.streamOptions.maxEvents <= 0) return [];
   const selectedTypes = new Set(input.streamOptions.eventTypes);
@@ -1021,7 +1316,7 @@ function appendRunnerStreamTranscriptEvents(input: {
       runId: input.runId,
       source: input.source,
       metadata: { ...runnerStreamEventMetadata(event), ...(input.scope ? { scope: input.scope } : {}) },
-    }));
+    }, { paths: input.paths }));
 }
 
 function resolveRoutingMode(config: MindStoneConfig | undefined): "placeholder" | "mock" | "pi" | "pi-session" {
@@ -1037,16 +1332,114 @@ function resolveRoutingMode(config: MindStoneConfig | undefined): "placeholder" 
  *   (the per-agent setting wins, #118).
  * A non-owner turn can't choose the model (#118).
  */
-function resolveRouteModel(config: MindStoneConfig | undefined, agentId: string, metadata?: Record<string, unknown>, audience: RouteAudience = "owner"): MindStoneModelInfo {
+function resolveRouteModel(config: MindStoneConfig | undefined, agentId: string, metadata?: Record<string, unknown>, audience: RouteAudience = "owner", lockedModel?: string): MindStoneModelInfo {
   const requested = audience === "owner" && typeof metadata?.model === "string" ? metadata.model : undefined;
   return {
-    id: resolveAgentModelId({ config, agentId, requested }),
+    // A User agent runs on the model it was created with, whatever the request says (#391, #417).
+    id: lockedModel ?? resolveAgentModelId({ config, agentId, requested }),
     provider: resolveRoutingMode(config),
     contextWindowTokens: resolveContextWindowTokens(config, agentId, metadata, audience),
   };
 }
 
-function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelProvider | undefined {
+/**
+ * A User agent's model (#391): the one chosen when it was created, else (a version 1 record, which has none) the
+ * install's routing.defaultModel. Never Pi's own default: undefined when there is neither, and the turn is refused.
+ */
+function userAgentModel(config: MindStoneConfig | undefined, record: UserAgentRecord | undefined): string | undefined {
+  if (record?.model) return record.model;
+  const fallback = config?.routing?.defaultModel;
+  return fallback && !isAgentModelAlias(fallback, config) ? fallback : undefined;
+}
+
+/**
+ * Whether a User agent's model is one Pi knows, on the Pi routes (#391): Pi would run an id it doesn't know on another
+ * model (the install default, or the first it has), and a User agent's model is fixed. Other routes have no model list.
+ */
+async function userAgentModelAvailable(config: MindStoneConfig | undefined, model: string): Promise<boolean> {
+  const mode = resolveRoutingMode(config);
+  if (mode !== "pi" && mode !== "pi-session") return true;
+  try {
+    return await new PiMindStoneProvider({ agentDir: config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir }).hasModel(model);
+  } catch {
+    return false;
+  }
+}
+
+/** What Pi lists about each model (provider, context window), on the Pi routes; empty elsewhere or when Pi can't list them. */
+async function piModelDetails(config: MindStoneConfig | undefined): Promise<ReadonlyMap<string, { provider: string; contextWindowTokens?: number }>> {
+  const mode = resolveRoutingMode(config);
+  if (mode !== "pi" && mode !== "pi-session") return new Map();
+  try {
+    const models = await new PiMindStoneProvider({ agentDir: config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir }).listModels();
+    return new Map(models.map((model) => [model.id, { provider: model.provider, ...(model.contextWindowTokens ? { contextWindowTokens: model.contextWindowTokens } : {}) }]));
+  } catch {
+    return new Map();
+  }
+}
+
+/** What the /user routes (user-api.ts) take from the gateway. Exported for the routes smoke's check of who is asking. */
+export function userApiDeps(): UserApiDeps {
+  return {
+    sendJson,
+    readBody: readAdminBody,
+    readConfig: readGatewayConfigFile,
+    // The owner key comes from the forwarded user exactly as a turn's does (forwardedUser, then turnCallerOf), both read
+    // from the identity check's record (#394), never the raw headers.
+    callerOf: (req) => turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)),
+    userRoleOf: (req) => forwardedUser(req).userRole,
+    audit: appendAdminAudit,
+    agentStore: turnAgentStore,
+    agentUnavailableBody: AGENT_UNAVAILABLE_BODY,
+    modelAvailable: userAgentModelAvailable,
+    modelDetails: piModelDetails,
+    storeBusy: (storeKey) => runManager.listActive(undefined, storeKey).length > 0,
+    drainStore: drainStoreWork,
+    withWriteLock: withAdminWriteLock,
+    indexMemoryNow,
+    classificationOn: (config) => classificationPolicyFor(config).enabled,
+    teamsRepliesReviewed: (config) => connectorSendPolicy("teams", (config?.channels as Record<string, unknown> | undefined)?.teams as Record<string, unknown> | undefined) === "approval_required",
+    agentDataStore,
+    signedRequest: (req) => {
+      const identity = forwardedIdentityOf(req);
+      return identity.state === "signed" && identity.scope === "request";
+    },
+    holdStore: (req, paths) => holdStoreFor(req, paths),
+    classification: classificationPolicyFor,
+    workingNoteSettings: workingNoteSettingsView,
+    loadConfigUnderLock: adminConfigUnderLock,
+    unindexMemoryFiles,
+    decisionModelStatus,
+  };
+}
+
+/**
+ * The answer a User agent's turn gets in place of running (#417): its model is fixed, so a request naming another model
+ * (other than this agent's own alias) is refused readably, and so is an agent with no model, or one whose model the
+ * install no longer has. Undefined: the turn may run.
+ */
+async function userAgentModelRequestRefusal(config: MindStoneConfig | undefined, record: UserAgentRecord | undefined, agentId: string, requested: unknown): Promise<string | undefined> {
+  // The turn's order at the entry points too (#561): an unconfigured install answers with the setup line, never a model refusal.
+  if (isSetupIncomplete(config)) return undefined;
+  const locked = userAgentModel(config, record);
+  if (!locked) return NO_USER_AGENT_MODEL_TEXT;
+  if (typeof requested === "string" && requested.trim() && requested !== locked && requested !== `mindstone/${agentId}`) return lockedModelRefusalText(locked);
+  if (!(await userAgentModelAvailable(config, locked))) return unavailableUserAgentModelText(locked);
+  return undefined;
+}
+
+/** The provider step of the turn id rule (turn-id-rule.ts), with this gateway's model resolution. */
+function unknownModelRefusal(input: {
+  config: MindStoneConfig | undefined;
+  agentId: string;
+  metadata: Record<string, unknown> | undefined;
+  audience: RouteAudience;
+  provider: MindStoneModelProvider | undefined;
+}): Promise<string | undefined> {
+  return turnUnknownModelRefusal({ ...input, routeModelId: () => resolveRouteModel(input.config, input.agentId, input.metadata, input.audience).id });
+}
+
+function resolveProvider(config: MindStoneConfig | undefined, agentPaths?: AgentPaths): MindStoneModelProvider | undefined {
   const mode = resolveRoutingMode(config);
   if (mode === "mock") return new MockMindStoneProvider(config?.routing?.mock);
   if (mode === "pi-session") {
@@ -1054,7 +1447,8 @@ function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelPro
     return new PiSessionMindStoneProvider({
       projectRoot: paths.root,
       agentDir: config?.routing?.pi?.agentDir ?? paths.piAgentDir,
-      sessionDir: paths.piSessionDir,
+      // The turn's agent store keeps its own Pi sessions (#391); the default store's are where they are today.
+      sessionDir: (agentPaths ?? defaultAgentPaths(paths)).piSessionDir,
       cwd: config?.workspace?.root,
       defaultModel: config?.routing?.defaultModel,
       contextManagement: config?.contextManagement,
@@ -1094,14 +1488,23 @@ function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelPro
  * user; it gets the non-owner treatment for the owner's context (no USER.md,
  * memory index, private invariants or handoff) but keeps its scoped recall.
  */
-type RouteAudience = "owner" | "non_owner" | "tenant";
+type RouteAudience = "owner" | "non_owner" | "tenant" | "agent_owner";
+// "agent_owner" (#391): a User agent's own owner, on that agent's own store. Every check written for "owner" is false
+// for it unless the check opens it on purpose (capabilitiesForTurn): a missed check gives a User less, never more.
 
 /** Whose turn a file comes from (#219): kept in the file's meta, so per-user access can come later. */
-export type GatewayTurnInfo = { sessionKey?: string; audience?: RouteAudience; /** An App Engine run with a scope: it can't propose a network domain (#220). */ scoped?: boolean };
+export type GatewayTurnInfo = {
+  sessionKey?: string;
+  audience?: RouteAudience;
+  /** An App Engine run with a scope: it can't propose a network domain (#220). */
+  scoped?: boolean;
+  /** The turn's agent store (#391): its Pi sessions and the files it stores. Absent: the default store. */
+  paths?: AgentPaths;
+};
 
 /** The files.ttlHours the config sets now, read when a file is stored. */
 function fileTtlHours(paths: MindStoneRuntimePaths): unknown {
-  const loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
+  const loaded = readGatewayConfigFile(resolveConfigPath(process.env, paths));
   return loaded.config?.files?.ttlHours;
 }
 
@@ -1115,17 +1518,42 @@ function auditStoredFile(paths: MindStoneRuntimePaths, meta: { id: string; name:
 }
 
 /** The MCP extension for an owner turn: the allowed tools, with each call audited (never its arguments or result). */
+/**
+ * An MCP server's token as each call reads it: the guards of every stored-secret read, owned by the server, and
+ * sent only to the address it was entered for (the stored secret ownership rule). The config is read at each call.
+ */
+export function mcpTokenReader(paths: MindStoneRuntimePaths): (name: string, serverId: string, url: string) => { value: string } | { error: string } {
+  return (name, serverId, url) => {
+    const configPath = resolveConfigPath(process.env, paths);
+    const loaded = readGatewayConfigFile(configPath);
+    if (loaded.error) return { error: "the config can't be read" };
+    const read = readProviderSecret(name, loaded.config, configPath, paths, { kind: "mcp", id: serverId }, { address: url, requireBound: true });
+    return "error" in read ? { error: String(read.error) } : { value: read.value };
+  };
+}
+
+/**
+ * The web search key as each search and the doctor's probe read it: the guards of every stored-secret read, owned by
+ * the web search tool, and sent only to Brave's address (the stored secret ownership rule). The config is read each time.
+ */
+export function webSearchKeyReader(paths: MindStoneRuntimePaths): (name: string) => { value: string } | { error: string } {
+  return (name) => {
+    const configPath = resolveConfigPath(process.env, paths);
+    const loaded = readGatewayConfigFile(configPath);
+    if (loaded.error) return { error: "the config can't be read" };
+    const read = readProviderSecret(name, loaded.config, configPath, paths, { kind: "web-search" }, { address: WEB_SEARCH_KEY_ADDRESS, requireBound: true });
+    return "error" in read ? { error: String(read.error) } : { value: read.value };
+  };
+}
+
 export function mcpOwnerExtension(paths: MindStoneRuntimePaths, turn?: GatewayTurnInfo): MindStonePiExtensionFactory {
   return mcpExtensionFactory({
     paths,
     allowPrivateHosts: process.env.MINDSTONE_ENTERPRISE_PRIVATE_HOSTS === "1",
     // The same guards as when the admin named the secret, applied again at each call:
     // the config may have changed since, so it is read now.
-    readSecret: (name) => {
-      const configPath = resolveConfigPath(process.env, paths);
-      const loaded = loadMindStoneConfig(configPath);
-      if (loaded.error) return undefined;
-      const read = readProviderSecret(name, loaded.config, configPath, paths);
+    readSecret: (name, serverId, url) => {
+      const read = mcpTokenReader(paths)(name, serverId, url);
       return "error" in read ? undefined : read.value;
     },
     onCall: (event) => {
@@ -1140,7 +1568,7 @@ export function mcpOwnerExtension(paths: MindStoneRuntimePaths, turn?: GatewayTu
       let storedId: string | undefined;
       try {
         const meta = storeFileBytes({
-          dataDir: paths.dataDir,
+          dataDir: agentDataDir(paths),
           name: file.name,
           bytes: file.bytes,
           source: { kind: "mcp", server: from.server, tool: from.tool, ...(file.declaredType ? { declaredType: file.declaredType } : {}) },
@@ -1155,7 +1583,7 @@ export function mcpOwnerExtension(paths: MindStoneRuntimePaths, turn?: GatewayTu
         return { ok: true, line };
       } catch (error) {
         // Nothing stays stored that the model wasn't told about.
-        if (storedId) removeStoredFile(paths.dataDir, storedId);
+        if (storedId) removeStoredFile(agentDataDir(paths), storedId);
         return { ok: false, reason: error instanceof Error ? error.message : "it could not be stored" };
       }
     },
@@ -1192,7 +1620,7 @@ function sandboxShareFile(paths: MindStoneRuntimePaths, sharedBy: GatewayTurnInf
   const turn: GatewayTurnInfo = { ...sharedBy, ...(sharedBy.sessionKey ? { sessionKey: delegateParentSessionKey(sharedBy.sessionKey) } : {}) };
   return async ({ path, stream }) => {
     const meta = await storeFileStream({
-      dataDir: paths.dataDir,
+      dataDir: agentDataDir(paths),
       name: path,
       stream,
       source: { kind: "sandbox", path },
@@ -1205,7 +1633,7 @@ function sandboxShareFile(paths: MindStoneRuntimePaths, sharedBy: GatewayTurnInf
     try {
       line = `Stored. Put this Markdown link in your reply exactly as written, not inside code or backticks: ${fileMarkdownLink(meta)} (${formatSize(meta.size)}; the user downloads it from the MindStone Console; it expires ${meta.expiresAt})`;
     } catch (error) {
-      removeStoredFile(paths.dataDir, meta.id);
+      removeStoredFile(agentDataDir(paths), meta.id);
       throw error;
     }
     auditStoredFile(paths, meta, { source: "sandbox" }, turn);
@@ -1224,7 +1652,22 @@ export function gatewaySandboxOptions(config: MindStoneConfig | undefined, env: 
     commandTimeoutSeconds: typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0 ? timeout : 300,
     // The stack's egress proxy (#220), present when the gateway writes its allow-list.
     ...(env.MINDSTONE_EGRESS_ALLOW_FILE ? { egress: { allow: sandboxEgressAllowList(config).allow } } : {}),
+    // Installed skills' files (#403), read-only at /skills, when the gateway mirrors them.
+    ...(env.MINDSTONE_SKILL_FILES_DIR ? { skillFiles: true } : {}),
   };
+}
+
+/**
+ * Where a turn's skill_load may point at skills' files (#403): the sandbox's /skills, on an owner's turn
+ * in sandbox mode, with the mirror configured, and a sandbox tool that can read (read or bash). Only a
+ * version the mirror holds now is pointed at (isPublished).
+ */
+export function skillFilesAccessForTurn(config: MindStoneConfig | undefined, audience: RouteAudience, env: NodeJS.ProcessEnv = process.env): { root?: string; isPublished?: (id: string, fingerprint: string) => boolean } {
+  if (audience !== "owner" || config?.sandbox?.enabled !== true || !env.MINDSTONE_SKILL_FILES_DIR) return {};
+  const tools = gatewaySandboxOptions(config, env).tools;
+  if (!tools.includes("read") && !tools.includes("bash")) return {};
+  const sync = activeSkillFilesSync;
+  return { root: SKILL_FILES_SANDBOX_ROOT, isPublished: (id, fingerprint) => sync?.isPublished(id, fingerprint) === true };
 }
 
 export function piSessionRunnerOptions(
@@ -1233,7 +1676,9 @@ export function piSessionRunnerOptions(
   toolsAllowed = false,
   turn?: GatewayTurnInfo,
 ): ConstructorParameters<typeof PiSessionAgentRunner>[0] {
-  const paths = runtimePathsFromEnv();
+  // The turn's agent store (#391): its Pi sessions and stored files. Install settings (the Pi agent dir, config,
+  // secrets, the audit) are the same for every store.
+  const paths: AgentPaths = turn?.paths ?? defaultAgentPaths(runtimePathsFromEnv());
   const options: ConstructorParameters<typeof PiSessionAgentRunner>[0] = {
     projectRoot: paths.root,
     agentDir: config?.routing?.pi?.agentDir ?? paths.piAgentDir,
@@ -1275,6 +1720,8 @@ export function piSessionRunnerOptions(
   }
   // The owner's turns get the MCP tools an admin has allowed; no other turn does.
   // routing.pi.noExtensions switches them off with every other extension's tools.
+  // What is off, and where it is turned on (#462): named in the owner's tools statement.
+  if (audience === "owner") options.offTools = offToolsForOwner(config);
   if (audience === "owner") return config?.routing?.pi?.noExtensions ? options : { ...options, extensionFactories: [mcpOwnerExtension(paths, { ...turn, audience })] };
   return {
     ...options,
@@ -1316,7 +1763,10 @@ async function appendAutoCompactTranscriptEvent(input: {
   signal?: AbortSignal;
   /** The session's classification level, recorded in the handoff when classification is on (#324 PR 2). */
   classificationLevel?: string;
+  /** The turn's agent store (#391): the handoff and the event. Absent: the default store. */
+  paths?: AgentPaths;
 }): Promise<TranscriptEntry> {
+  const paths = input.paths ?? defaultAgentPaths();
   const metadata: Record<string, unknown> = { ...input.event };
   let text = input.event.event === "auto_compact_required"
     ? `Auto-compact threshold reached at ${input.event.utilizationPercent.toFixed(1)}% utilization. Checkpoint/handoff/compact should run.`
@@ -1332,7 +1782,7 @@ async function appendAutoCompactTranscriptEvent(input: {
         source: input.source,
         runId: input.runId,
         ...(input.classificationLevel ? { classificationLevel: input.classificationLevel } : {}),
-      });
+      }, { paths });
       const compaction = resolveRoutingMode(input.config) === "pi-session" && input.runner?.compact && input.model
         ? await input.runner.compact({
             sessionKey: input.sessionKey,
@@ -1372,13 +1822,14 @@ async function appendAutoCompactTranscriptEvent(input: {
     runId: input.runId,
     source: input.source,
     metadata,
-  });
+  }, { paths });
 }
 
 /**
  * The context events of a pi-session turn (#510), from what the executor reports in the result: the sliding
  * window's cut (the last model call it cut, with how many calls it cut) and each compaction Pi finished. A
- * compaction that was cancelled or failed isn't one.
+ * compaction that was cancelled or failed isn't one. The window's token counts are its own estimate of the whole
+ * request (system prompt, tool schemas, messages and the reply's reservation, with its margin; #519).
  */
 export function piSessionContextEvents(raw: unknown): Array<{ text: string; metadata: Record<string, unknown> }> {
   const piSession = raw && typeof raw === "object" ? (raw as { piSession?: { contextPruned?: unknown; compactions?: unknown } }).piSession : undefined;
@@ -1388,13 +1839,13 @@ export function piSessionContextEvents(raw: unknown): Array<{ text: string; meta
   if (last) {
     const left = last.messagesBefore - last.messagesAfter;
     out.push({
-      text: `Context window pruned: ${left} of ${last.messagesBefore} messages left out of what the model was sent (${last.tokensBefore} to ${last.tokensAfter} estimated tokens). Transcript preserved.`,
+      text: `Context window pruned: ${left} of ${last.messagesBefore} messages left out of what the model was sent (${last.usedBefore} to ${last.usedAfter} estimated tokens of ${last.contextWindowTokens}). Transcript preserved.`,
       metadata: {
         event: "context_window_pruned",
         mode: "sliding_window",
         source: "pi-session",
-        tokensBefore: last.tokensBefore,
-        tokensAfter: last.tokensAfter,
+        tokensBefore: last.usedBefore,
+        tokensAfter: last.usedAfter,
         contextWindowTokens: last.contextWindowTokens,
         ceilingPercent: last.ceilingPercent,
         floorPercent: last.floorPercent,
@@ -1426,8 +1877,10 @@ function maybeRecordPromptWindowEvent(input: {
   entries?: TranscriptEntry[];
   model?: MindStoneModelInfo;
   audience: RouteAudience;
+  /** The request's agent store (#391). */
+  paths: AgentPaths;
 }): ReturnType<typeof buildPromptWindow> {
-  const entries = input.entries ?? readTranscriptEntries(input.sessionKey);
+  const entries = input.entries ?? readTranscriptEntries(input.sessionKey, { paths: input.paths });
   const source = [...entries].reverse().find((entry) => entry.source)?.source;
   const result = buildPromptWindow({
     entries,
@@ -1446,7 +1899,7 @@ function maybeRecordPromptWindowEvent(input: {
       text: `Context window pruned from ${result.tokensBefore} to ${result.tokensAfter} estimated tokens. Transcript preserved.`,
       source,
       metadata: result.pruneEvent,
-    });
+    }, { paths: input.paths });
   }
   if (result.autoCompactEvent) {
     void appendAutoCompactTranscriptEvent({
@@ -1456,6 +1909,7 @@ function maybeRecordPromptWindowEvent(input: {
       entries,
       source,
       config: input.config,
+      paths: input.paths,
     }).catch(() => undefined);
   }
 
@@ -1465,7 +1919,7 @@ function maybeRecordPromptWindowEvent(input: {
 /** Personas as models: one entry per configured agent, `mindstone/<agentId>`, so an OpenAI-compatible
  *  client's model picker is the persona selector. An agent's `defaultModel` and `routing.defaultModel`
  *  are listed too when they differ, for clients that were configured against them. */
-function openAiModels(config: MindStoneConfig | undefined, audience: RouteAudience = "owner"): unknown {
+function openAiModels(config: MindStoneConfig | undefined, audience: RouteAudience = "owner", caller: TurnCaller = INSTALL_CALLER): unknown {
   // A regular user's list holds the agents they may address (#137).
   const agents = Object.fromEntries(Object.entries(config?.agents ?? {}).filter(([agentId]) => mayAddressAgent(config, agentId, audience)));
   const ids: string[] = [];
@@ -1473,7 +1927,29 @@ function openAiModels(config: MindStoneConfig | undefined, audience: RouteAudien
   for (const [agentId, agent] of Object.entries(agents)) { push(`mindstone/${agentId}`); push(agent.defaultModel); }
   push(config?.routing?.defaultModel);
   if (ids.length === 0) ids.push("mindstone/default");
-  return { object: "list", data: ids.map((id) => ({ id, object: "model", created: 0, owned_by: "mindstone-agent" })) };
+  const data: Array<Record<string, unknown> & { id: string }> = ids.map((id) => ({ id, object: "model", created: 0, owned_by: "mindstone-agent" }));
+  // The caller's own User agents, with their names (#391): never anyone else's, and none for the install's own client.
+  for (const agent of ownedUserAgents(config, caller)) {
+    const created = Date.parse(agent.createdAt);
+    data.push({ id: `mindstone/${agent.id}`, object: "model", created: Number.isFinite(created) ? Math.floor(created / 1000) : 0, owned_by: "mindstone-agent", name: agent.name });
+  }
+  return { object: "list", data };
+}
+
+/**
+ * Whether a conversation title or summary reads the named conversation's stored level (#324 PR 3). A brief names no
+ * agent (#391): for someone who owns a User agent, the conversation may be in that agent's store, so its stored level
+ * can't be read here, and the brief is taken to be at the top level (as with no conversation named) until the briefs
+ * read the agent's store (#531).
+ */
+export function briefReadsStoredLevel(config: MindStoneConfig | undefined, caller: TurnCaller, conversationId: string | undefined): boolean {
+  return Boolean(conversationId) && ownedUserAgents(config, caller).length === 0;
+}
+
+/** The User agents this caller owns and can use (#391): none with Users' agents off or for a caller with no user id. */
+function ownedUserAgents(config: MindStoneConfig | undefined, caller: TurnCaller): UserAgentRecord[] {
+  if (!multiUserEnabled(config) || !caller.ownerKey) return [];
+  return readUserAgentIndex(runtimePathsFromEnv().dataDir).agents.filter((agent) => callerOwns(caller, agent) && tryPathsForAgent(agent.id, { config }).ok);
 }
 
 /**
@@ -1494,8 +1970,8 @@ export const CLIENT_CONTEXT_TOKENS = 1_000_000;
  * builds its token budget from these two only when every model has both; without them the Console
  * guessed 32,000 tokens.
  */
-export function openAiModelsWithContext(config: MindStoneConfig | undefined, audience: RouteAudience): unknown {
-  const list = openAiModels(config, audience) as { object: string; data: Array<Record<string, unknown> & { id: string }> };
+export function openAiModelsWithContext(config: MindStoneConfig | undefined, audience: RouteAudience, caller: TurnCaller = INSTALL_CALLER): unknown {
+  const list = openAiModels(config, audience, caller) as { object: string; data: Array<Record<string, unknown> & { id: string }> };
   for (const entry of list.data) {
     entry.context_length = CLIENT_CONTEXT_TOKENS;
     entry.pricing = { prompt: "0", completion: "0" };
@@ -1662,27 +2138,96 @@ async function conversationSummary(config: MindStoneConfig | undefined, agentId:
   return { text: answer.text.trim(), usage: answer.usage };
 }
 
+/**
+ * The same-turn repair call for an invalid proposal block (#448): one brief call on the turn's own (cleared) model,
+ * counted as `proposal_repair` usage, bounded by PROPOSAL_REPAIR_TIMEOUT_MS and the turn's abort signal. It carries
+ * only what `proposalRepairRequest` builds (the refused blocks, their errors and shapes, a persona's id catalog):
+ * no conversation, no tool results, no secrets. Nothing it returns is trusted: the reply it rebuilds goes through
+ * applyActionProposalDiscipline like any other.
+ */
+async function proposalRepairAnswer(config: MindStoneConfig | undefined, modelId: string, request: { system: string; user: string }, signal: AbortSignal): Promise<string> {
+  const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
+  const answer = await withUsagePurpose("proposal_repair", () => new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).completeBrief({
+    modelId,
+    system: request.system,
+    user: request.user,
+    maxTokens: PROPOSAL_REPAIR_MAX_TOKENS,
+    timeoutMs: PROPOSAL_REPAIR_TIMEOUT_MS,
+    signal,
+  }));
+  return answer.text;
+}
+
 /** `mindstone/<agentId>` names a configured agent; anything else falls back to the metadata or the default. */
 export function agentIdFromModel(config: MindStoneConfig | undefined, model: string, metadataAgentId: unknown, audience: RouteAudience = "owner"): string {
   if (typeof metadataAgentId === "string" && metadataAgentId) return metadataAgentId;
   const m = /^mindstone\/([A-Za-z0-9_.-]+)$/.exec(model);
+  // Exact identity (#555): only a `mindstone/<id>` written exactly names an agent. Users' agents on (#391): an exact
+  // "ua-" id names that User agent, never "default"; its owner is checked where its store is resolved (turnAgentStore).
+  // Any other spelling is not an agent: it resolves to "default" here, and the turn id rule (turn-id-rule.ts) decides
+  // in consoleTurnCaller: a User's id outside their list is refused (#779); from the service token or an Admin, a
+  // `mindstone/` model that isn't exactly in the caller's list is refused, and a model written without exactly that
+  // prefix is a provider's model id, answered only when the turn's provider has it.
+  if (m && multiUserEnabled(config) && m[1].startsWith("ua-")) return m[1];
   if (m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]) && mayAddressAgent(config, m[1], audience)) return m[1];
+  // Users' agents off (#555): an exact User agent model is refused (consoleTurnCaller answers that they are off), never
+  // answered by the default agent. A configured agent whose id takes the prefix keeps working while off.
+  if (m && !multiUserEnabled(config) && m[1].startsWith("ua-") && !(config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]))) return NOT_A_USER_AGENT_ID;
   return "default";
 }
 
+/** A refused stand-in for an exact User agent model while Users' agents are off (#555): never a valid id. */
+const NOT_A_USER_AGENT_ID = "ua-";
+
+/** The model ids a caller's own model list holds (openAiModels): the list the turn id rule checks (turn-id-rule.ts). */
+function listedModelIds(config: MindStoneConfig | undefined, audience: RouteAudience, caller: TurnCaller): string[] {
+  return (openAiModels(config, audience, caller) as { data: Array<{ id: string }> }).data.map((entry) => entry.id);
+}
+
+// mayAddressAgent (#137) is core's (config/removed-agents.ts): the Agents page records with it whether Users could use
+// an agent when it is removed (#675). An App Engine run is not asked: its agent is the one in its URL, chosen by the
+// app that holds the service token.
+
 /**
- * Whether a turn of this audience may address this agent by name (#137). The
- * owner may address any. A Console user who is not an admin may address every
- * agent until an admin sets `routing.nonOwnerAgents`; then only the agents it
- * lists, and the agent with the id `default`. A value that is not a list of
- * names limits them to `default`. An App Engine run is not asked here: its
- * agent is the one in its URL, chosen by the app that holds the service token.
+ * Removed agents (#675): a turn that names an agent the Admin removed gets one answer on every entry point, code
+ * `agent_removed` and the text "<Name> was removed. Start a new chat with another agent.", with nothing stored and no
+ * model asked. A configured id is never refused (an id made again, or re-added by hand). A record that can't be read
+ * is read as no record (the turn goes on as for an unknown id), with one warning line per distinct reason.
  */
-function mayAddressAgent(config: MindStoneConfig | undefined, agentId: string, audience: RouteAudience): boolean {
-  if (audience === "owner" || agentId === "default") return true;
-  const allowed: unknown = config?.routing?.nonOwnerAgents;
-  if (allowed === undefined) return true;
-  return Array.isArray(allowed) && allowed.every((id) => typeof id === "string") && allowed.includes(agentId);
+const AGENT_REMOVED_STATUS = 410;
+const AGENT_REMOVED_HEADERS = { "x-should-retry": "false" };
+const removedRecordWarned = new Set<string>();
+function removedAgentFor(config: MindStoneConfig | undefined, namedId: string | undefined): RemovedAgentEntry | undefined {
+  const dataDir = runtimePathsFromEnv().dataDir;
+  const found = removedAgentNamed(config, namedId, dataDir);
+  if (found.state === "unreadable") {
+    if (!removedRecordWarned.has(found.error)) {
+      removedRecordWarned.add(found.error);
+      console.warn(`[mindstone] the record of removed agents (admin/removed-agents.json) can't be read: ${found.error}; removed agents answer as unknown ones until it is fixed`);
+    }
+    return undefined;
+  }
+  return found.state === "removed" ? found.entry : undefined;
+}
+
+/**
+ * The one log line for a refused turn (#675, in the #593 form): the surface (and the connector) and the removed id,
+ * never the user, sender, session or message.
+ */
+const AGENT_REMOVED_LOG_SURFACES: ReadonlySet<string> = new Set(["openai-chat-completions", "openai-responses", "gateway-rpc", "gateway-rest", "gateway-app-engine", "connector", "delegate"]);
+function logAgentRemoved(surface: string, agentId: string, connectorId?: string, hold?: "reply not sent: approval_required", code?: string): void {
+  const listed = AGENT_REMOVED_LOG_SURFACES.has(surface) ? surface : "unlisted";
+  // Users' agents off (#555): the same answer, its own line (no id: the model named one only by its spelling).
+  if (code === MODEL_NOT_LISTED_CODE) {
+    console.warn(`[mindstone] model_not_found: a ${listed} turn named an id that isn't in its caller's model list and was refused; nothing was stored.`);
+    return;
+  }
+  if (code === USERS_AGENTS_OFF_CODE) {
+    console.warn(`[mindstone] multi_user_off: a ${listed} turn named a User agent while Users' agents are off and was refused; nothing was stored.`);
+    return;
+  }
+  const connector = listed === "connector" && connectorId && getConnector(connectorId as Parameters<typeof getConnector>[0]) ? ` ${connectorId}` : "";
+  console.warn(`[mindstone] agent_removed: a ${listed}${connector} turn${hold ? ` (${hold})` : ""} named a removed agent (${shownInMessage(agentId, 64)}) and was refused; nothing was stored.`);
 }
 
 /**
@@ -1698,18 +2243,38 @@ function mayAddressAgent(config: MindStoneConfig | undefined, agentId: string, a
  * - After the reply, never ahead of it: the update starts on a later tick.
  * - Without a session key, memory files only (a memory file the gateway wrote, indexMemoryNow).
  */
-let recallIndexTail: Promise<void> = Promise.resolve();
-let recallIndexFailedAt = 0;
+/**
+ * One queue per agent store (#391): an update for one agent's index never waits behind, or waits for, another's. The
+ * default store's key is "default", whichever configured agent the turn ran as.
+ */
+const recallIndexQueues = new Map<string, { tail: Promise<void>; failedAt: number }>();
+
+/** The recall index queue of these paths' store, made on first use. */
+export function recallIndexQueueOf(paths: AgentPaths): { tail: Promise<void>; failedAt: number } {
+  const key = agentStoreKey(paths);
+  let queue = recallIndexQueues.get(key);
+  if (!queue) {
+    queue = { tail: Promise.resolve(), failedAt: 0 };
+    recallIndexQueues.set(key, queue);
+  }
+  return queue;
+}
+
+/** The stores with a recall index queue, by key (the agent-paths smoke reads it). */
+export function recallIndexQueueKeys(): string[] {
+  return [...recallIndexQueues.keys()];
+}
 
 /** Waits before retrying a turn update that found the index locked (a rebuild running), in milliseconds (1, 3 and 10 s). */
 const RECALL_INDEX_BUSY_RETRY_DELAYS_MS = [1_000, 3_000, 10_000];
 const isDatabaseBusy = (error: unknown) => /database is locked|SQLITE_BUSY/i.test(error instanceof Error ? error.message : String(error));
 
-function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey?: string): void {
+function queueRecallIndex(config: MindStoneConfig | undefined, paths: AgentPaths, sessionKey?: string): void {
   if (config?.memory?.vectorStore !== "sqlite-vec") return;
-  const transcriptFile = sessionKey === undefined ? undefined : transcriptPathForSession(sessionKey);
-  recallIndexTail = recallIndexTail
-    .then(async () => {
+  const transcriptFile = sessionKey === undefined ? undefined : transcriptPathForSession(sessionKey, { paths });
+  const queue = recallIndexQueueOf(paths);
+  queue.tail = queue.tail
+    .then(() => inLiveStore(paths, async () => { // recall index job
       await new Promise<void>((resolve) => setImmediate(resolve));
       // Only the turn's own chunks here: this is what the next turn waits for (#157).
       // A short lock wait: the update runs on the gateway's thread (#317 review). If the index is
@@ -1718,7 +2283,7 @@ function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey?: stri
       let indexed: Awaited<ReturnType<typeof indexSqliteMemoryTurn>>;
       for (let attempt = 0; ; attempt += 1) {
         try {
-          indexed = await indexSqliteMemoryTurn({ transcriptFile, config, otherModelLimit: 0, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
+          indexed = await indexSqliteMemoryTurn({ transcriptFile, config, paths, otherModelLimit: 0, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
           break;
         } catch (error) {
           const delay = RECALL_INDEX_BUSY_RETRY_DELAYS_MS[attempt];
@@ -1729,11 +2294,11 @@ function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey?: stri
       if (indexed.chunksRejected > 0) {
         console.warn(`[mindstone] the embedding model refused ${indexed.chunksRejected} memory chunks in this turn's index update; they are found by their words until embedded, and after ${MEMORY_EMBED_SKIP_AFTER} refusals at least 10 minutes apart one is skipped, and tried again a day later (see mindstone memory status) (#170)`);
       }
-      recallIndexFailedAt = 0;
-      queueMemoryReembed(config);
-    })
+      queue.failedAt = 0;
+      queueMemoryReembed(config, paths);
+    }))
     .catch((error: unknown) => {
-      recallIndexFailedAt = Date.now();
+      queue.failedAt = Date.now();
       console.warn(`[mindstone] recall index update failed: ${error instanceof Error ? error.message : String(error)}`);
     });
 }
@@ -1747,23 +2312,23 @@ function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey?: stri
  * doctor` counts what isn't (`mindstone memory rebuild` builds it all again).
  * Never fails the write it follows: a failure is logged.
  */
-function indexMemoryNow(config: MindStoneConfig | undefined): void {
+function indexMemoryNow(config: MindStoneConfig | undefined, paths: AgentPaths): void {
   if (config?.memory?.vectorStore !== "sqlite-vec") return;
   try {
-    indexSqliteMemorySources({ config, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
+    indexSqliteMemorySources({ config, paths, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
   } catch (error) {
     console.warn(`[mindstone] indexing a memory file failed; the next turn's update indexes it: ${error instanceof Error ? error.message : String(error)}`);
   }
-  queueRecallIndex(config);
+  queueRecallIndex(config, paths);
 }
 
 /**
  * A learned memory just undone (#317 phase 2) leaves the recall index at once, through the same
  * entry point that indexed it. Throws: the undo is taken back when this fails.
  */
-function unindexMemoryFiles(config: MindStoneConfig | undefined, files: string[]): void {
+function unindexMemoryFiles(config: MindStoneConfig | undefined, files: string[], paths: AgentPaths): void {
   if (config?.memory?.vectorStore !== "sqlite-vec") return;
-  const result = indexSqliteMemorySources({ config, removedFiles: files, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
+  const result = indexSqliteMemorySources({ config, paths, removedFiles: files, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
   // Nothing removed means the index still holds it under some other id: a failure, not an undo.
   if (result.sourcesRemoved === 0) throw new Error("the index held no source for the undone memory");
 }
@@ -1828,6 +2393,11 @@ function workingNotePlacementOn(config: MindStoneConfig | undefined): boolean {
   return config?.memory?.workingNote?.enabled !== false;
 }
 
+/** The install's working-note settings as the working note routes show them (agent-data-routes.ts). */
+function workingNoteSettingsView(config: MindStoneConfig | undefined): WorkingNoteSettings {
+  return { enabled: workingNotePlacementOn(config), backgroundUpdates: workingNoteOn(config), implicitLearning: implicitLearningOn(config), decisionModel: decisionModelStatus(config) };
+}
+
 /**
  * Learning from the owner's turns (#317 phase 2, memory-learning.ts): after the reply, one queue for
  * the gateway. The decision goes to the decision model (decisionGate); the writer is called by exact
@@ -1840,11 +2410,13 @@ const memoryLearning = new MemoryLearningQueue({
     return new PiMindStoneProvider({ agentDir }).completeExact(input);
   },
   appendEvent: (input) => {
-    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata });
+    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata }, { paths: input.paths ?? defaultAgentPaths() });
   },
-  indexWritten: (config) => indexMemoryNow(config),
+  indexWritten: (config, paths) => indexMemoryNow(config, paths ? agentPathsOf(paths) : defaultAgentPaths()),
   // The config as it is now: learning turned off since the turn was queued makes no call.
   liveConfig: () => loadGatewayConfig().config,
+  // Never into a User agent's store once it is removed; a removal waits for a job already running (store-work.ts).
+  inStore: inLiveStore,
 });
 
 /**
@@ -1854,21 +2426,11 @@ const memoryLearning = new MemoryLearningQueue({
 const experientialWeighting = new ExperientialWeightingQueue({
   decide: decisionGate.decide,
   appendEvent: (input) => {
-    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata });
+    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata }, { paths: input.paths ?? defaultAgentPaths() });
   },
   liveConfig: () => loadGatewayConfig().config,
+  inStore: inLiveStore,
 });
-
-/** How many of a memory's latest weight changes the admin read routes show. */
-const WEIGHT_CHANGES_SHOWN = 10;
-/** One answer for a memory that doesn't exist and one the asking admin may not weight, so neither says the other exists. */
-const NO_WEIGHABLE_MEMORY = "no memory you can weight has that id (it may not exist, it may not be weighable, or it may come from someone else's conversations)";
-
-/** A weight-log entry as the admin routes show it: source, changes (deltas or values), time, reason. Never text. */
-function weightChangeView(entry: { ts: string; source: string; changes: Record<string, unknown>; reason?: string }): Record<string, unknown> {
-  // No turn id: it names a turn of a conversation; the log file keeps it.
-  return { at: entry.ts, source: entry.source, changes: entry.changes, ...(entry.reason ? { reason: entry.reason } : {}) };
-}
 
 /**
  * Records each memory auto-recall injected into a completed turn, its rank, similarity and score (#188 follow-up), on a
@@ -1879,14 +2441,14 @@ function weightChangeView(entry: { ts: string; source: string; changes: Record<s
  */
 function scheduleLastRecalled(
   hits: ReadonlyArray<{ id: string; sourceId?: string; kind: string; score: number; metadata?: Record<string, unknown> }>,
-  turn: { config?: MindStoneConfig; callerKey: string; audience: RouteAudience; scoped: boolean; delegateChild: boolean },
+  turn: { config?: MindStoneConfig; paths: AgentPaths; callerKey: string; audience: RouteAudience; scoped: boolean; delegateChild: boolean },
 ): void {
-  if (turn.audience !== "owner" || turn.scoped || turn.delegateChild) return;
+  if ((turn.audience !== "owner" && turn.audience !== "agent_owner") || turn.scoped || turn.delegateChild) return;
   // Every chunk goes on: recordLastRecalled keeps one per memory, the best rank.
   const recalled = hits.map((hit) => ({ memoryId: hit.sourceId || hit.id, kind: hit.kind, rank: hit.metadata?.scriRank, similarity: hit.metadata?.providerScore, score: hit.score }));
   setImmediate(() => {
     try {
-      recordLastRecalled(recalled, { callerKey: turn.callerKey, config: turn.config });
+      recordLastRecalled(recalled, { callerKey: turn.callerKey, config: turn.config, paths: turn.paths });
     } catch (error) {
       console.warn(`[mindstone] the memories' last recall was not recorded: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1934,21 +2496,22 @@ const workingNoteMaintainer = new WorkingNoteMaintainer({
     return new PiMindStoneProvider({ agentDir }).completeExact(input);
   },
   appendEvent: (input) => {
-    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata });
+    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata }, { paths: input.paths ?? defaultAgentPaths() });
   },
-  readEntries: (sessionKey) => readTranscriptEntries(sessionKey),
+  readEntries: (sessionKey, paths) => readTranscriptEntries(sessionKey, { paths: paths ?? defaultAgentPaths() }),
   // The config as it is now: a note or learning turned off since the turn queued its update makes no call.
   liveConfig: () => loadGatewayConfig().config,
+  inStore: inLiveStore,
 });
 
 /**
  * The conversation's working note as placed in the prompt, on the owner's own unscoped pi-session turn
  * with the note on. Fails open: a note that can't be read is left out and logged, never the turn.
  */
-function workingNotePromptFor(config: MindStoneConfig | undefined, sessionKey: string, eligible: boolean): { promptText: string } | undefined {
+function workingNotePromptFor(config: MindStoneConfig | undefined, sessionKey: string, eligible: boolean, paths: AgentPaths): { promptText: string } | undefined {
   if (!eligible || !workingNotePlacementOn(config)) return undefined;
   try {
-    const text = renderWorkingNote(readWorkingNote(sessionKey));
+    const text = renderWorkingNote(readWorkingNote(sessionKey, paths));
     return text ? { promptText: text } : undefined;
   } catch (error) {
     console.warn(`[mindstone] the working note was left out of this turn: ${error instanceof Error ? error.message : String(error)}`);
@@ -1969,19 +2532,22 @@ function workingNotePromptFor(config: MindStoneConfig | undefined, sessionKey: s
  * recall no longer counts: memory is embedded with it off too, #317), and chunks removed or rewritten meanwhile aren't sent (#157 review). A failed run is logged and left for
  * a minute (the chunks keep word match meanwhile).
  */
-let memoryReembedRunning = false;
-let memoryReembedFailedAt = 0;
+/** The re-embed run's state per agent store (#391), by agentStoreKey. */
+const memoryReembedStates = new Map<string, { running: boolean; failedAt: number }>();
 
 class MemoryReembedStopped extends Error {}
 
 /** The usage attribution of background work no turn owns (#323). */
 const SYSTEM_USAGE: UsageAttribution = { userId: "system", audience: "system" };
 
-function queueMemoryReembed(config: MindStoneConfig | undefined): void {
-  if (memoryReembedRunning || (memoryReembedFailedAt && Date.now() - memoryReembedFailedAt < 60_000)) return;
-  memoryReembedRunning = true;
+function queueMemoryReembed(config: MindStoneConfig | undefined, paths: AgentPaths): void {
+  const storeKey = agentStoreKey(paths);
+  const state = memoryReembedStates.get(storeKey) ?? { running: false, failedAt: 0 };
+  memoryReembedStates.set(storeKey, state);
+  if (state.running || (state.failedAt && Date.now() - state.failedAt < 60_000)) return;
+  state.running = true;
   // Background work for no one turn: counted as the system's, never the turn that started it (#323).
-  void withUsageAttribution(SYSTEM_USAGE, () => (async () => {
+  void withUsageAttribution(SYSTEM_USAGE, () => inLiveStore(paths, async () => { // re-embed job
     const provider = createMemoryEmbeddingProvider(config);
     if (!provider) return;
     // The embedder as resolved, address and key included: a registered endpoint
@@ -1989,6 +2555,7 @@ function queueMemoryReembed(config: MindStoneConfig | undefined): void {
     const embedderAtStart = JSON.stringify(resolveMemoryEmbeddingProviderConfig(config) ?? null);
     const result = await reembedSqliteMemoryOtherModel({
       config,
+      paths,
       provider,
       busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS,
       beforeBatch: async () => {
@@ -2005,16 +2572,16 @@ function queueMemoryReembed(config: MindStoneConfig | undefined): void {
     if (result.chunksRejected > 0) {
       console.warn(`[mindstone] the embedding model refused ${result.chunksRejected} memory chunks while embedding them again; after ${MEMORY_EMBED_SKIP_AFTER} refusals at least 10 minutes apart a chunk is skipped, and tried again a day later (see mindstone memory status) (#170)`);
     }
-    memoryReembedFailedAt = 0;
-  })(), { replace: true })
+    state.failedAt = 0;
+  }), { replace: true })
     .catch((error: unknown) => {
       // A run the config overtook isn't a failure: the next turn starts one for the new config.
       if (error instanceof MemoryReembedStopped) return;
-      memoryReembedFailedAt = Date.now();
+      state.failedAt = Date.now();
       console.warn(`[mindstone] memory re-embed after a model switch failed: ${error instanceof Error ? error.message : String(error)}`);
     })
     .finally(() => {
-      memoryReembedRunning = false;
+      state.running = false;
     });
 }
 
@@ -2039,59 +2606,238 @@ function decodedKnowledgebaseFolderName(segment: string): string | undefined {
 /**
  * After an owner's turn, a KB whose vectors another embedding model made is
  * embedded again in the background from its index (#151), as memory's chunks
- * are by the backfill (#140). One KB at a time, off the turn (nothing here can
+ * are by the backfill (#140). One KB a job, off the turn (nothing here can
  * fail or slow the reply); a private KB being ingested is left for later. A KB
  * over KB_REEMBED_LIMITS.maxEntries keeps word match until `kb ingest`. Once a
- * scan finds nothing stale or waiting for this model, scans pause for
+ * job finds nothing stale or waiting for this model, that scope's jobs pause for
  * KB_REEMBED_LIMITS.retryAfterMs or until the model changes: a KB made stale
  * later (a CLI ingest with another embedder, a restored file) is still found.
+ *
+ * One job per scope (#767): the install's (its own and the personas' KBs, with the install's Auto Recall on) is one,
+ * and each User agent's own Documents is its own, keyed by its in-flight key (userAgentKbJobKey). An owner's turn
+ * starts the install's job and every listed User agent's job, each unless that scope's job is already queued or
+ * running; a User agent's own turn starts its own store's job only. A User store's job runs whatever the install's
+ * Auto Recall says (a User agent's recall is its own Ranked Recall), with its own target
+ * (userAgentKnowledgebaseTargets), as background work in that store (inLiveStore), and stops when its agent is removed.
+ * At most KB_REEMBED_MAX_JOBS jobs run at once; the others wait in a first-in, first-out queue, never dropped. A job's
+ * checks (the config, the pause, its store's listing and folder checks) run when it starts, not when it was queued.
+ * Before each batch (one entry a request) a job reads the config again and stops when the embedder's destination
+ * (provider, model, address and key, as resolved) changes; a User store's job also stops when Users' agents are turned
+ * off or its store is no longer listed, and the install's job when its Auto Recall or knowledge base recall is turned
+ * off. At most one entry in flight per running job (so at most two) reaches the old destination after a change. A stopped job records nothing for that
+ * knowledge base and sets no pause, so a chat after it stops queues it again. The queue is in memory: a restart loses it, and
+ * the next chat scans again. Each scope has its own pause after a
+ * clean job; the install's also ends when its Auto Recall is turned on. Log and audit lines name a User agent's
+ * knowledge base by its kind only, never the agent: the Admin reads them.
  */
-let kbReembedRunning = false;
-let kbReembedClean: { spec: string; at: number } | undefined;
-/** Admin resets so far (#166): a scan that began before one doesn't set the pause again. */
+const KB_REEMBED_MAX_JOBS = 2;
+/** The install's scope: its own and the personas' knowledge bases. No User store's key is this (they start "ua-"). */
+const KB_REEMBED_INSTALL_SCOPE = ":install";
+type KbReembedJob = { scope: string; agentId?: string };
+/** The scopes whose job is queued or running: one job per scope at a time (#767). */
+const kbReembedScheduled = new Set<string>();
+const kbReembedQueue: KbReembedJob[] = [];
+let kbReembedJobsRunning = 0;
+/** Each scope's pause after a clean job, by its scope. */
+const kbReembedClean = new Map<string, { spec: string; fingerprint: string; at: number }>();
+class KbReembedStoreGone extends Error {}
+/** A job's check before a batch found the embedder's destination changed, its store not listed, or the install's recall off (#767). */
+class KbReembedStopped extends Error {}
+/** Admin resets so far (#166): a job that began before one doesn't set the pause again. */
 let kbReembedResets = 0;
 
 /** After an admin reset (#158 review, #166): the next owner chat scans again, whatever a running scan finds. */
 function noteKbReembedReset(): void {
-  kbReembedClean = undefined;
+  kbReembedClean.clear();
   kbReembedResets += 1;
 }
 
-function queueKnowledgebaseReembed(config: MindStoneConfig | undefined): void {
-  if (kbReembedRunning) return;
-  kbReembedRunning = true;
+/** A User agent's store's scope: its Documents KB's in-flight key (#767). */
+function userAgentKbReembedScope(agentId: string): string {
+  return userAgentKbJobKey(agentId, SHARED_DOCUMENTS_KB.id);
+}
+
+/**
+ * One User agent's own Documents scanned, in its store: undefined when its agent is gone (#767). `job` is the job's own
+ * check before each batch (it throws to stop the job) and whether that check has stopped it: a stopped job records
+ * nothing for the knowledge base.
+ */
+function reembedUserAgentStore(target: UserAgentKnowledgebaseTarget, embedder: MemoryEmbeddingProvider, now: string, job: { check: () => void; stopped: () => boolean }) {
+  return inLiveStore(target.paths, () => reembedStaleKnowledgebase({
+    kbDirs: [{ dir: target.dir, store: target }],
+    embedder,
+    now,
+    // Its own store's key only: an ingest of another store or of the install never holds it back (#767).
+    claim: ({ kbId }) => (PRIVATE_KB_INGESTS.has(userAgentKbJobKey(target.storeKey, kbId)) ? undefined : () => undefined),
+    live: () => storeLive(target.paths) && !job.stopped(),
+    beforeBatch: async () => {
+      await waitWhileTurnsRun(() => turnsInFlight.values());
+      // A removal marked meanwhile: stop, so the removal doesn't wait out the run.
+      if (!storeLive(target.paths)) throw new KbReembedStoreGone();
+      job.check();
+    },
+  }));
+}
+
+/** Queues a scope's job, unless that scope's job is already queued or running (#767). */
+function scheduleKbReembed(job: KbReembedJob): void {
+  if (kbReembedScheduled.has(job.scope)) return;
+  kbReembedScheduled.add(job.scope);
+  kbReembedQueue.push(job);
+}
+
+/** Starts queued jobs, first in first out, while fewer than KB_REEMBED_MAX_JOBS run; again as each one ends. */
+function pumpKbReembedJobs(): void {
+  while (kbReembedJobsRunning < KB_REEMBED_MAX_JOBS) {
+    const job = kbReembedQueue.shift();
+    if (!job) return;
+    kbReembedJobsRunning += 1;
+    runKbReembedJob(job)
+      .catch((error: unknown) => {
+        console.warn(`[mindstone] knowledge base re-embed failed: ${error instanceof Error ? error.message : String(error)}`);
+      })
+      .finally(() => {
+        kbReembedJobsRunning -= 1;
+        kbReembedScheduled.delete(job.scope);
+        pumpKbReembedJobs();
+      });
+  }
+}
+
+/**
+ * `agentPaths`: a User agent's own turn (agent_owner), which starts its own store's job only (#767). Absent: an
+ * owner's turn, which starts the install's job and every listed User agent's.
+ */
+function queueKnowledgebaseReembed(config: MindStoneConfig | undefined, agentPaths?: AgentPaths): void {
+  const ownStore = agentPaths && isUserAgentStore(agentPaths) ? agentPaths : undefined;
+  setImmediate(() => {
+    try {
+      if (ownStore) {
+        scheduleKbReembed({ scope: userAgentKbReembedScope(ownStore.agentId), agentId: ownStore.agentId });
+      } else {
+        scheduleKbReembed({ scope: KB_REEMBED_INSTALL_SCOPE });
+        for (const target of userAgentKnowledgebaseTargets(config, { paths: runtimePathsFromEnv() }).targets) {
+          scheduleKbReembed({ scope: userAgentKbReembedScope(target.storeKey), agentId: target.storeKey });
+        }
+      }
+    } catch (error) {
+      console.warn(`[mindstone] knowledge base re-embed failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    pumpKbReembedJobs();
+  });
+}
+
+/** One scope's job, when it starts: the install's (no `agentId`) or one User agent's own Documents. */
+function runKbReembedJob(job: KbReembedJob): Promise<void> {
   // Background work for no one turn: counted as the system's, never the turn that started it (#323).
-  void withUsageAttribution(SYSTEM_USAGE, () => (async () => {
+  return withUsageAttribution(SYSTEM_USAGE, () => (async () => {
     await new Promise<void>((resolve) => setImmediate(resolve));
-    if (config?.knowledgebases?.recall?.enabled === false || !isAutoRecallEnabled(config)) return;
+    // The config as it is when the job starts, as the memory re-embed reads it, never a chat's from before: every
+    // setting below (the embedder and its key, Auto Recall, the knowledge base folders, the switch) comes from it.
+    const config = loadGatewayConfig().config;
+    if (config?.knowledgebases?.recall?.enabled === false) return;
+    // The embedder as resolved (its provider, model, address and key), the identity the memory re-embed compares. Taken
+    // before the embedder is built, so a change between the two stops the job at its first batch.
+    const embedderAtStart = JSON.stringify(resolveMemoryEmbeddingProviderConfig(config) ?? null);
     const embedder = createMemoryEmbeddingProvider(config, process.env, { timeoutMs: KB_EMBED_LIMITS.requestTimeoutMs });
     if (!embedder) return;
     const spec = memoryEmbeddingSpec(embedder);
-    if (kbReembedClean?.spec === spec && Date.now() - kbReembedClean.at < KB_REEMBED_LIMITS.retryAfterMs) return;
-    const resetsAtStart = kbReembedResets;
     const paths = runtimePathsFromEnv();
-    const personasDir = personasDirFromConfig(config, paths);
-    const kbDirs = [
-      { dir: knowledgebasesDirFromConfig(config, paths) },
-      ...discoverMindStonePersonas(personasDir).flatMap((persona) => {
-        const dir = readablePersonaKnowledgebasesDir(persona.dir);
-        return dir ? [{ dir, personaId: persona.id }] : [];
-      }),
-    ];
-    const result = await reembedStaleKnowledgebase({
-      kbDirs,
-      embedder,
-      now: new Date().toISOString(),
-      // A KB being ingested is skipped, never held: the owner's own ingest
-      // always goes ahead, and writeKbVectors keeps the newer ingest's vectors
-      // if they overlap (#156 review).
-      claim: ({ personaId, kbId }) => (PRIVATE_KB_INGESTS.has(personaId ? `${personaId}/${kbId}` : sharedKbKey(kbId)) ? undefined : () => undefined),
-      beforeBatch: async () => {
-        await waitWhileTurnsRun(() => turnsInFlight.values());
-      },
-    });
-    const done = result.reembedded;
-    if (done) {
+    // Before each batch, after any wait for turns, the config is read again: the job stops when the embedder's
+    // destination changed, for a User store's job when its store is no longer listed (Users' agents turned off
+    // included), and for the install's job when its Auto Recall or knowledge base recall is turned off. At most one
+    // entry in flight per running job (so at most two) reaches the old destination after a change; the stopped job records nothing, sets no pause, and
+    // a chat after it stops queues its scope again.
+    let stopped = false;
+    const check = () => {
+      const current = loadGatewayConfig().config;
+      if (
+        JSON.stringify(resolveMemoryEmbeddingProviderConfig(current) ?? null) !== embedderAtStart
+        || (job.agentId !== undefined && !userAgentKnowledgebaseTargets(current, { paths, agentId: job.agentId }).targets.some((listed) => listed.storeKey === job.agentId))
+        || (job.agentId === undefined && (!isAutoRecallEnabled(current) || current?.knowledgebases?.recall?.enabled === false))
+      ) {
+        stopped = true;
+        throw new KbReembedStopped();
+      }
+    };
+    const jobChecks = { check, stopped: () => stopped };
+    // The install's Auto Recall is in the install's pause: a job while it was off looked at no install KB, so turning
+    // it on ends the pause.
+    const fingerprint = job.agentId === undefined ? JSON.stringify([isAutoRecallEnabled(config)]) : "";
+    const clean = kbReembedClean.get(job.scope);
+    if (clean?.spec === spec && clean.fingerprint === fingerprint && Date.now() - clean.at < KB_REEMBED_LIMITS.retryAfterMs) return;
+    const resetsAtStart = kbReembedResets;
+    const now = new Date().toISOString();
+    let done: { kbId: string; personaId?: string; storeKey?: string; vectors: KbVectorsWriteResult; gaveUp?: true } | undefined;
+    let deferred = 0;
+    if (job.agentId === undefined) {
+      // The install's and personas' KBs, with the install's Auto Recall on.
+      const kbDirs = !isAutoRecallEnabled(config) ? [] : [
+        { dir: knowledgebasesDirFromConfig(config, paths) },
+        ...discoverMindStonePersonas(personasDirFromConfig(config, paths)).flatMap((persona) => {
+          const dir = readablePersonaKnowledgebasesDir(persona.dir);
+          return dir ? [{ dir, personaId: persona.id }] : [];
+        }),
+      ];
+      const result = kbDirs.length === 0 ? { deferred: 0 } : await reembedStaleKnowledgebase({
+        kbDirs,
+        embedder,
+        now,
+        // A KB being ingested is skipped, never held: the owner's own ingest
+        // always goes ahead, and writeKbVectors keeps the newer ingest's vectors
+        // if they overlap (#156 review).
+        claim: ({ personaId, kbId }) => (PRIVATE_KB_INGESTS.has(personaId ? `${personaId}/${kbId}` : sharedKbKey(kbId)) ? undefined : () => undefined),
+        live: () => !stopped,
+        beforeBatch: async () => {
+          await waitWhileTurnsRun(() => turnsInFlight.values());
+          check();
+        },
+      });
+      done = result.reembedded;
+      deferred = result.deferred;
+    }
+    // A User agent's own Documents: its store listed again now, as the switch, the agent index and its store's checks
+    // are when the job starts. A store that can't be read is counted and skipped; its error names its path, with its
+    // agent's id, so only the count is logged.
+    const stores = job.agentId === undefined ? [] : userAgentKnowledgebaseTargets(config, { paths, agentId: job.agentId }).targets;
+    let unreadable = 0;
+    for (const target of stores) {
+      let store: Awaited<ReturnType<typeof reembedUserAgentStore>>;
+      try {
+        store = await reembedUserAgentStore(target, embedder, now, jobChecks);
+      } catch {
+        unreadable += 1;
+        continue;
+      }
+      if (!store) continue;
+      deferred += store.deferred;
+      if (store.reembedded) {
+        done = store.reembedded;
+        break;
+      }
+    }
+    // Stopped by its check before a batch: nothing recorded, no pause, no audit or log line (as the memory re-embed).
+    if (stopped) return;
+    if (unreadable > 0) console.warn(`[mindstone] ${unreadable} User agent Documents knowledge base(s) couldn't be read this scan; tried again later`);
+    if (done?.storeKey) {
+      // A User agent's knowledge base: named by its kind only, in the log and the audit, never by its agent.
+      appendAdminAudit(paths.dataDir, {
+        userId: "gateway",
+        action: "kb_reembedded",
+        scope: "user_agent",
+        knowledgebase: done.kbId,
+        embeddingProvider: spec,
+        vectors: done.vectors.state,
+        ...(done.vectors.state === "missing" ? { reason: done.vectors.reason } : {}),
+        ...(done.gaveUp ? { gaveUp: true } : {}),
+        ...(done.vectors.state === "missing" && done.vectors.superseded ? { superseded: true } : {}),
+        ...(done.vectors.state === "missing" && done.vectors.cause ? { cause: done.vectors.cause } : {}),
+      });
+      if (done.vectors.state === "ready") console.info(`[mindstone] a User agent's Documents knowledge base embedded again for ${spec}`);
+      else if (done.gaveUp) console.warn(`[mindstone] stopped embedding a User agent's Documents knowledge base again for ${spec} after ${KB_REEMBED_LIMITS.maxFailures} failures; it uses word match until the Admin's retry for User agents' knowledge bases`);
+      else if (done.vectors.superseded) console.info("[mindstone] a User agent's Documents knowledge base was indexed while it was embedded again; the newer vectors are kept");
+      else console.warn(`[mindstone] a User agent's Documents knowledge base not embedded again for ${spec} (word match meanwhile; retried later): ${done.vectors.reason}`);
+    } else if (done) {
       const where = `${done.personaId ? `${done.personaId}/` : ""}${done.kbId}`;
       appendAdminAudit(paths.dataDir, {
         userId: "gateway",
@@ -2110,16 +2856,11 @@ function queueKnowledgebaseReembed(config: MindStoneConfig | undefined): void {
       else if (done.gaveUp) console.warn(`[mindstone] stopped embedding knowledge base ${where} again for ${spec} after ${KB_REEMBED_LIMITS.maxFailures} failures; it uses word match until it is tried again (the Console's Try again, or the reembed route) or ingested again`);
       else if (done.vectors.superseded) console.info(`[mindstone] knowledge base ${where} was ingested while it was embedded again; any vectors the ingest wrote are kept`);
       else console.warn(`[mindstone] knowledge base ${where} not embedded again for ${spec} (word match meanwhile; retried later): ${done.vectors.reason}`);
-    } else if (result.deferred === 0 && kbReembedResets === resetsAtStart) {
-      kbReembedClean = { spec, at: Date.now() };
+    } else if (deferred === 0 && kbReembedResets === resetsAtStart && (job.agentId === undefined || stores.length > 0)) {
+      // A store job that found its store not listed (Users' agents off, the agent index unreadable) looked at nothing.
+      kbReembedClean.set(job.scope, { spec, fingerprint, at: Date.now() });
     }
-  })(), { replace: true })
-    .catch((error: unknown) => {
-      console.warn(`[mindstone] knowledge base re-embed failed: ${error instanceof Error ? error.message : String(error)}`);
-    })
-    .finally(() => {
-      kbReembedRunning = false;
-    });
+  })(), { replace: true });
 }
 
 /**
@@ -2128,11 +2869,12 @@ function queueKnowledgebaseReembed(config: MindStoneConfig | undefined): void {
  * a down embedder would otherwise add the wait to every turn (#106 review).
  * Chunks not embedded yet are still found by their words.
  */
-async function awaitRecallIndex(ms = 5_000): Promise<void> {
-  if (recallIndexFailedAt && Date.now() - recallIndexFailedAt < 60_000) return;
+async function awaitRecallIndex(paths: AgentPaths, ms = 5_000): Promise<void> {
+  const queue = recallIndexQueueOf(paths);
+  if (queue.failedAt && Date.now() - queue.failedAt < 60_000) return;
   let timer: NodeJS.Timeout | undefined;
   await Promise.race([
-    recallIndexTail,
+    queue.tail,
     new Promise<void>((resolve) => {
       timer = setTimeout(resolve, ms);
     }),
@@ -2140,11 +2882,12 @@ async function awaitRecallIndex(ms = 5_000): Promise<void> {
   if (timer) clearTimeout(timer);
 }
 
-/** Whose request this is, by the role the Console forwards: no role header is the owner's own client; an empty or unknown role is not the owner. */
+/**
+ * Whose request this is, by the role the Console forwards: no role header is the owner's own client; an empty or unknown
+ * role is not the owner. Read from the identity check's record (#394), never the raw headers.
+ */
 function requestAudience(req: IncomingMessage): "owner" | "non_owner" {
-  const forwarded = forwardedUser(req);
-  if (forwarded.userRole) return forwarded.userRole.toLowerCase() === "admin" ? "owner" : "non_owner";
-  return req.headers["x-mindstone-user-role"] !== undefined ? "non_owner" : "owner";
+  return requestAudienceOf(req);
 }
 
 /** Identity a front end forwards on behalf of its logged-in user (LibreChat can set these from
@@ -2177,9 +2920,25 @@ function isFirstMessage(forwarded: { history?: string; parentMessageId?: string 
   return sendsWholeConversation(forwarded.history) && forwarded.parentMessageId === CONSOLE_FIRST_MESSAGE_PARENT;
 }
 
-function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: string; conversationId?: string; history?: string; parentMessageId?: string } {
-  const h = (name: string): string | undefined => { const v = req.headers[name]; const s = Array.isArray(v) ? v[0] : v; return s && s.trim() ? s.trim() : undefined; };
-  return { userId: h("x-mindstone-user-id"), userRole: h("x-mindstone-user-role"), conversationId: h("x-mindstone-conversation-id"), history: h("x-mindstone-history"), parentMessageId: h("x-mindstone-parent-message-id") };
+/** The forwarded user, from the identity check's record (#394): signed where it is enforced, never the raw headers. */
+function forwardedUser(req: IncomingMessage): ForwardedUser {
+  return forwardedUserOf(req);
+}
+
+/**
+ * Admin surfaces must not serve Users' chats (#394). Where signed identity is enforced, a session key a caller names (or
+ * the key it resolves to) that opens a User's Console conversation is refused. `namesUserConsoleSession` reads it as a
+ * disk that ignores letter case would.
+ */
+function refusesUserSession(config: MindStoneConfig | undefined, ...sessionKeys: unknown[]): boolean {
+  return consoleIdentityEnforced(config) && sessionKeys.some((key) => namesUserConsoleSession(key));
+}
+
+const USER_SESSION_REFUSED = { ok: false, error: "that session isn't available here", code: "session_not_available" } as const;
+
+/** A session list without Users' Console conversations, where signed identity is enforced. */
+function sessionsForInstallCaller<T extends { sessionKey: string }>(config: MindStoneConfig | undefined, sessions: T[]): T[] {
+  return consoleIdentityEnforced(config) ? sessions.filter((session) => !namesUserConsoleSession(session.sessionKey)) : sessions;
 }
 
 /**
@@ -2217,15 +2976,36 @@ class ConsoleOwnerUser {
   constructor(readonly userId: string) {}
 }
 
-/** Who a turn is for, for experiential weighting: the Console admin it was sent for, else the install owner. */
+/**
+ * Marks a User agent's own turn (#391, design §4.1 row 3): the forwarded user owns the agent, as the gateway checked
+ * it. An instance of a class only this module makes, so a request's JSON metadata can't name it. The save tools and
+ * experiential weighting read who the turn is for from it.
+ */
+const AGENT_OWNER_METADATA_KEY = "mindstoneAgentOwner";
+class AgentOwnerUser {
+  constructor(readonly userId: string) {}
+}
+
+function agentOwnerOfTurn(metadata: Record<string, unknown> | undefined): AgentOwnerUser | undefined {
+  const owner = metadata?.[AGENT_OWNER_METADATA_KEY];
+  return owner instanceof AgentOwnerUser ? owner : undefined;
+}
+
+/**
+ * Who a turn is for, for experiential weighting: the Console admin it was sent for, else the install owner. A User
+ * agent's owner (#391) carries no Console admin marker, so theirs is the install owner key: in their agent's store
+ * every session is theirs, and its memories read as that store's own owner (memoryOwnerKeyOfSession), the same key.
+ */
 function weightingCallerKeyOfTurn(metadata: Record<string, unknown> | undefined): string {
   const user = metadata?.[CONSOLE_OWNER_USER_METADATA_KEY];
   return weightingCallerKey(isConsoleOwnerTurn(metadata) && user instanceof ConsoleOwnerUser ? user.userId : undefined);
 }
 
 function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>, config: MindStoneConfig | undefined, channel: string):
-  | { error: string }
+  | { error: string; status?: number; code?: string }
   | {
+      /** Who asked (#391): the store check and a User agent's session use it. */
+      caller: TurnCaller;
       forwarded: ReturnType<typeof forwardedUser>;
       roleHeaderSent: boolean;
       audience: RouteAudience;
@@ -2234,16 +3014,28 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
       agentId: string;
       senderId: string;
       sessionKey: string;
+      /** The request names an agent the Admin removed (#675): the entry point refuses it before anything is stored or asked. */
+      removed?: { id: string; code: string; text: string; status?: number };
     } {
   const forwarded = forwardedUser(req);
-  const roleHeaderSent = req.headers["x-mindstone-user-role"] !== undefined;
+  const roleHeaderSent = roleHeaderSentOf(req);
   const audience: RouteAudience = requestAudience(req);
+  const identity = forwardedIdentityOf(req);
+  // The model rule (#394): a chat signature names the model it was made for, and on a turn the body must name the same
+  // one. The gateway's own title and summary requests are the exception (the Console signs them with the chat's model);
+  // a signature with no model is for the model list only.
+  if (!signedModelAllowed(identity, input.model, isTitleRequest(config, input.model) || isSummaryRequest(config, input.model))) {
+    if (identity.state === "signed") forwardedIdentityCheck.logRefusal("identity_signature_invalid", req, identity.kid, identity.headers["x-mindstone-user-id"]);
+    return { error: "The request's identity signature isn't valid.", status: 401, code: "identity_signature_invalid" };
+  }
   const requestMetadata = withoutClientClassification(requestBodyMetadata(input.metadata), classificationPolicyFor(config).enabled) ?? {};
-  const metadata0 = audience === "owner"
+  // A signed request's agent and session come from what was signed (#394): its model and conversation. The body's
+  // metadata.agentId and metadata.sessionKey are dropped for every role, so a captured signature can't be moved.
+  const metadata0 = audience === "owner" && identity.state !== "signed"
     ? requestMetadata
     : Object.fromEntries(Object.entries(requestMetadata).filter(([key]) => key !== "sessionKey" && key !== "agentId"));
   const metadata: Record<string, unknown> = {
-    ...Object.fromEntries(Object.entries(metadata0).filter(([key]) => key !== CONSOLE_OWNER_METADATA_KEY && key !== CONSOLE_OWNER_USER_METADATA_KEY)),
+    ...Object.fromEntries(Object.entries(metadata0).filter(([key]) => key !== CONSOLE_OWNER_METADATA_KEY && key !== CONSOLE_OWNER_USER_METADATA_KEY && key !== AGENT_OWNER_METADATA_KEY)),
     ...(forwarded.userRole ? { userRole: forwarded.userRole } : {}),
     ...(forwarded.conversationId ? { conversationId: forwarded.conversationId } : {}),
     // The Console's logged-in admin (#342 PR B): both headers, never the body.
@@ -2252,6 +3044,58 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   const model = typeof input.model === "string" ? input.model : "mindstone/default";
   const agentId = agentIdFromModel(config, model, metadata.agentId, audience);
   if (audience !== "owner" && !forwarded.userId) return { error: "a Console user's turn needs x-mindstone-user-id" };
+  // A session key kept for Users' agents can't be named (#391): only the gateway makes one, for the agent's owner.
+  if (reservedSessionKey(config, metadata.sessionKey)) return { error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE };
+  // A removed agent (#675), beside the model-to-agent resolution above: the id the request names (an unsigned owner's
+  // metadata.agentId, else the model's `mindstone/<id>`), never the resolved one, which is already `default`. Not for
+  // the gateway's own title and summary requests. A User is told only about an agent Users could use when it was
+  // removed; for any other, the request goes on to the User's rule below, as an id the User can't use.
+  let removed: { id: string; code: string; text: string; status?: number } | undefined;
+  if (!isTitleRequest(config, input.model) && !isSummaryRequest(config, input.model)) {
+    const namedAgentId = typeof metadata.agentId === "string" && metadata.agentId ? metadata.agentId : /^mindstone\/([A-Za-z0-9_.-]+)$/.exec(model)?.[1];
+    const removedEntry = removedAgentFor(config, namedAgentId);
+    if (removedEntry && (audience === "owner" || removedEntry.usersCouldAsk === true)) removed = { id: removedEntry.id, ...removedAgentRefusal(removedEntry) };
+  }
+  // Users' agents off (#555): a turn naming a User agent's model gets "Users' agents are off on this install", with
+  // nothing stored and no model asked (the removed agent's answer), never the default agent.
+  if (agentId === NOT_A_USER_AGENT_ID && !multiUserEnabled(config)) removed = { id: agentId, code: USERS_AGENTS_OFF_CODE, text: USERS_AGENTS_OFF_TEXT, status: 404 };
+  const caller = turnCallerOf(forwarded, roleHeaderSent);
+  // The turn id rule (turn-id-rule.ts), the list step. Rule A (#555): from the install's service token or an Admin (the
+  // owner audience), a metadata.agentId or a model that isn't exactly an id of this caller's model list is refused, with
+  // nothing stored and no model asked (the removed agent's answer); both are checked (#779). A User (#779): a model
+  // that isn't exactly in their own list gets one answer, "That agent isn't available to you.", the same for an
+  // unknown id, a hidden one, one removed while only Admins could use it and a misspelling, so the answer tells them
+  // nothing about which ids exist.
+  // The gateway's own title and summary requests exist on chat completions only, where they run no agent turn, so their
+  // model is no id to check; their metadata.agentId still names the usage row's agent, so it gets the same check
+  // ("mindstone/default" has no model branch). On /v1/responses these two ids are ordinary models and get the model check.
+  const titleOrSummary = channel === "openai-chat-completions" && (isTitleRequest(config, input.model) || isSummaryRequest(config, input.model));
+  if (audience === "owner" && !removed && namesUnlistedId(config, listedModelIds(config, "owner", caller), titleOrSummary ? "mindstone/default" : model, metadata.agentId)) removed = { id: model, code: MODEL_NOT_LISTED_CODE, text: MODEL_NOT_LISTED_TEXT, status: 404 };
+  if (audience !== "owner" && !removed && userNamesUnlistedId(listedModelIds(config, audience, caller), model, titleOrSummary)) removed = { id: model, ...USER_AGENT_NOT_AVAILABLE };
+  // A User agent (#391), with Users' agents on: its owner's own turn runs as "agent_owner" in a session of its own,
+  // `user:<user>:<agent>:<conversation>`, whatever the request's metadata says. Anyone else's request for it goes on to
+  // the entry point's store check, which refuses it before anything is stored.
+  if (multiUserEnabled(config) && claimsUserAgent(agentId) && caller.userId) {
+    const owned = turnAgentStore(agentId, config, caller);
+    if (owned.ok && owned.paths.store === "user") {
+      const ownerMetadata: Record<string, unknown> = {
+        ...Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== "sessionKey" && key !== "agentId" && key !== CONSOLE_OWNER_METADATA_KEY && key !== CONSOLE_OWNER_USER_METADATA_KEY)),
+        [AGENT_OWNER_METADATA_KEY]: new AgentOwnerUser(caller.userId),
+      };
+      return {
+        caller,
+        forwarded,
+        roleHeaderSent,
+        audience: "agent_owner",
+        metadata: ownerMetadata,
+        model,
+        agentId,
+        senderId: caller.userId,
+        // The key the turn runs under comes from conversationTurnKey, as the working-note routes take it (#782).
+        sessionKey: conversationTurnKey(userAgentSessionKey(caller, agentId, forwarded.conversationId), classificationPolicyFor(config), owned.paths),
+      };
+    }
+  }
   const senderId = audience === "owner"
     ? forwarded.userId ?? (typeof input.user === "string" ? input.user : model)
     : `non-owner:${forwarded.userId}`;
@@ -2269,7 +3113,9 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
     chatType: "internal",
     senderId,
   });
-  return { forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey };
+  // The install caller's and an owner's session (a User's own turn builds its key here, never names it).
+  if (audience === "owner" && refusesUserSession(config, metadata.sessionKey, sessionKey)) return { error: USER_SESSION_REFUSED.error, status: 403, code: USER_SESSION_REFUSED.code };
+  return { caller, forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey, ...(removed ? { removed } : {}) };
 }
 
 /**
@@ -2327,11 +3173,20 @@ function entryForScopedRun(entry: TranscriptEntry | undefined): TranscriptEntry 
 /**
  * Provider diagnostics as they are stored and sent: every error text in them
  * (what a provider said when a model call failed) with credentials masked, as
- * a failed turn's own error is (#258).
+ * a failed turn's own error is (#258). A provider's quota refusal is not kept at
+ * all (#582): its answer names the account, which is no credential and so is not
+ * masked, and it can carry a URL. It is stored as a line that names only the
+ * limit. That is how a turn cut off by a refusal after text (#551) keeps its
+ * diagnostics without the provider's words.
  */
 function maskDiagnosticErrors<T>(value: T): T {
   const walk = (node: unknown, key?: string): unknown => {
-    if (typeof node === "string") return key !== undefined && /error/i.test(key) ? maskInlineSecrets(node) : node;
+    if (typeof node === "string") {
+      if (key === undefined || !/error/i.test(key)) return node;
+      const quota = providerQuotaKind(node);
+      if (quota !== undefined) return `429 ${PROVIDER_QUOTA_CODE}: the provider refused the call, the account is out of quota${quota === "unknown" ? "" : ` (${quota} limit)`}; its own answer is not kept`;
+      return maskInlineSecrets(node);
+    }
     if (Array.isArray(node)) return node.map((item) => walk(item, key));
     if (node && typeof node === "object") return Object.fromEntries(Object.entries(node).map(([name, item]) => [name, walk(item, name)]));
     return node;
@@ -2485,6 +3340,13 @@ function openResponsesInputToTranscriptInputs(input: unknown): OpenResponsesTran
 export const CHAT_COMPLETIONS_BODY_MAX_BYTES = 32 * 1024 * 1024;
 
 async function readJsonBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<unknown> {
+  // A body the identity check already read (#394), under this route's own limit.
+  const stashed = stashedRequestBody(req);
+  if (stashed) {
+    if (stashed.byteLength > maxBytes) throw new Error("request body too large");
+    const text = stashed.toString("utf-8");
+    return text.trim().length > 0 ? JSON.parse(text) : {};
+  }
   const chunks: Buffer[] = [];
   let bytes = 0;
   let tooLarge = false;
@@ -2505,12 +3367,35 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promi
   return text.trim().length > 0 ? JSON.parse(text) : {};
 }
 
+/** Says at start whether signed forwarded identity is enforced (#394), and when it can't verify anything. */
+function logConsoleIdentityAtStart(config: MindStoneConfig | undefined): void {
+  if (!consoleIdentityEnforced(config)) return;
+  const usable = consoleIdentityKeys(config).size;
+  if (usable === 0 && !consoleIdentitySet(config)) {
+    console.error("[identity] Users' agents are on (multiUser.enabled) but no Console public key is configured: every Console request that names a user is refused. Update the Console to a release that signs and configure its key (the stack installer does both), or turn multiUser.enabled off. See the doctor.");
+  } else if (usable === 0) {
+    console.error("[identity] gateway.consoleIdentity is set but holds no usable ed25519 public key: every Console request that names a user is refused. See the doctor.");
+  } else {
+    console.log(`[identity] Console identity is enforced with ${usable} key(s)`);
+  }
+}
+
+/** An identity check's refusal (#394), in the service-token check's shape with a code. */
+function sendIdentityRefusal(res: ServerResponse, refusal: IdentityRefusal): void {
+  sendJson(res, refusal.status, { ok: false, error: refusal.error, code: refusal.code }, refusal.status === 413 ? { connection: "close" } : {});
+}
+
 function enforceGatewayAuth(req: IncomingMessage, res: ServerResponse): boolean {
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
-  const loadedConfig = loadMindStoneConfig(configPath);
+  const loadedConfig = readGatewayConfigFile(configPath);
+  // No config has loaded yet: refused (503) until one does.
+  if (!loadedConfig.config) {
+    sendJson(res, 503, { ok: false, error: NO_CONFIG_LOADED });
+    return false;
+  }
   const requirement = resolveGatewayAuthRequirement({
-    config: loadedConfig.config?.gateway?.auth,
+    config: loadedConfig.config.gateway?.auth,
     configPath,
   });
   const decision = decideGatewayAuth(requirement, req.headers);
@@ -2544,7 +3429,7 @@ function labelMessage(label: unknown, message: string): string {
   return typeof label === "string" && label.trim() ? `[${label.trim()}]\n\n${message}` : message;
 }
 
-const runManager = new GatewayRunManager();
+export const runManager = new GatewayRunManager();
 
 /** The MCP tool listings in progress, as a queue of one (see the admin route's listLive). */
 let mcpListingQueue: Promise<void> = Promise.resolve();
@@ -2555,10 +3440,16 @@ const MCP_MAX_LISTINGS_HELD = 8;
 /** A request keeps its place in the queue until its answer is sent, and never longer than this. */
 const MCP_LISTING_HOLD_MS = 60_000;
 
-function abortGatewayRuns(sessionKey: string, runId: unknown): { aborted: boolean; reason: string; runs: unknown[] } {
+/**
+ * Stops a session's runs, or one run by id, in one agent store only (#391): a run in another store (a User agent's) is
+ * "not found" here, and isn't echoed back.
+ */
+export function abortGatewayRuns(paths: AgentPaths, sessionKey: string, runId: unknown): { aborted: boolean; reason: string; runs: unknown[] } {
+  const storeKey = agentStoreKey(paths);
+  const byId = typeof runId === "string" && runId.trim() ? runManager.get(runId.trim()) : undefined;
   const results = typeof runId === "string" && runId.trim()
-    ? [runManager.abort(runId.trim())]
-    : runManager.abortSession(sessionKey);
+    ? [byId && byId.storeKey !== storeKey ? { aborted: false as const, reason: "not_found" as const } : runManager.abort(runId.trim())]
+    : runManager.abortSession(sessionKey, storeKey);
   const aborted = results.some((result) => result.aborted);
   const firstMiss = results.find((result) => !result.aborted);
   return {
@@ -2634,12 +3525,37 @@ function loadRouteIdentityContext(input: {
   };
 }
 
-/** A non-owner turn keeps the agent's IDENTITY.md but not the owner's USER.md (#61). */
+/**
+ * The agent a turn's name change (#543) is for, with its name now by the Agents page's own rule (agents-api.ts nameOf),
+ * or undefined when the turn's agent isn't one the page can rename (core's renameTargetOf picks it).
+ */
+function gatewayRenameTarget(config: MindStoneConfig | undefined, configPath: string | undefined, agentId: string): { agentId: string; name: string; isPlaceholder: boolean } | undefined {
+  if (!configPath) return undefined;
+  const target = renameTargetOf(config, agentId);
+  if (!target) return undefined;
+  const shown = nameOf(config, configPath, target);
+  return { agentId: target, name: shown.name, isPlaceholder: shown.nameIsPlaceholder };
+}
+
+/** A User agent's identity context (#391): its own IDENTITY.md and USER.md, read without following links. */
+function loadUserAgentIdentityContext(agentId: string, paths: AgentPaths, record: UserAgentRecord): ReturnType<typeof loadRouteIdentityContext> {
+  const loaded = loadUserAgentIdentity(agentId, paths.agentRoot, record.name);
+  if (!loaded.identity) return undefined;
+  return {
+    name: loaded.identity.name,
+    identityMarkdown: loaded.identity.identityMarkdown,
+    userMarkdown: loaded.identity.userMarkdown,
+    identityPath: loaded.identityPath,
+    userPath: loaded.userPath,
+  };
+}
+
+/** A non-owner turn keeps the agent's IDENTITY.md but not the owner's USER.md (#61). A User agent's owner keeps their own. */
 function withoutOwnerProfile(
   context: ReturnType<typeof loadRouteIdentityContext>,
   audience: RouteAudience,
 ): ReturnType<typeof loadRouteIdentityContext> {
-  if (!context || audience === "owner") return context;
+  if (!context || audience === "owner" || audience === "agent_owner") return context;
   return { ...context, userMarkdown: undefined, userPath: undefined };
 }
 
@@ -2656,33 +3572,50 @@ function identityFormationMarker(agentId: string): string {
 }
 
 /**
+ * The agent's formation record by its exact name (#674, agentFolder): encodeURIComponent keeps ASCII letter case, so
+ * on a disk that ignores case `Helper.json` answers for `helper.json`. "ok": this agent's own record is there;
+ * "missing": none; "twin": an entry stored under another spelling (or one that can't be listed), another agent's.
+ */
+function identityFormationMarkerState(agentId: string): "ok" | "missing" | "twin" {
+  const marker = identityFormationMarker(agentId);
+  const found = agentFolder(dirname(marker), basename(marker));
+  return found.ok ? "ok" : found.reason === "missing" ? "missing" : "twin";
+}
+
+/**
  * The identity-formation prompt for this turn (#102), when: setup has
  * finished (onboarding.identity is set), the agent is a configured one, its
  * IDENTITY.md is still the pending scaffold (or the initializer placeholder,
  * or missing), this is the session's first turn, and the agent's formation
  * hasn't started. The caller claims the marker before the turn runs.
  */
-function pendingIdentityFormation(config: MindStoneConfig | undefined, configPath: string | undefined, agentId: string, sessionKey: string): MindStoneIdentityFormationPrompt | undefined {
+function pendingIdentityFormation(config: MindStoneConfig | undefined, configPath: string | undefined, agentId: string, sessionKey: string, paths: AgentPaths): MindStoneIdentityFormationPrompt | undefined {
   if (!config?.onboarding?.identity) return undefined;
   if (!config.agents || !Object.hasOwn(config.agents, agentId)) return undefined;
-  if (existsSync(identityFormationMarker(agentId))) return undefined;
+  // Formation runs only with no record of it in any spelling: another agent's record (a twin) leaves this one unformed.
+  if (identityFormationMarkerState(agentId) !== "missing") return undefined;
   // An agent that already has a real identity isn't sent back to formation
   // (an install onboarded before this gateway recorded the marker).
   // Read the file where the scaffold writer puts it (the default path when
-  // identityPath is unset), not through the identity loader, which needs both
-  // files configured.
+  // identityPath is unset), through the one resolver (#674, core's
+  // resolveAgentFile), not the identity loader, which needs both files configured.
   // The default file is built from the agent's id: only one folder name is read that way (GHSA-95v5-rhf2-g45c).
-  if (!config.agents[agentId]?.identityPath && !isConfigId(agentId)) return undefined;
-  const identityPath = config.agents[agentId]?.identityPath ?? `agents/${agentId}/IDENTITY.md`;
-  const resolvedIdentity = isAbsolute(identityPath) ? identityPath : resolvePath(dirname(configPath ?? join(runtimePathsFromEnv().dataDir, "config.json")), identityPath);
+  // Every folder the path names in agents/ is found by its exact name: on a disk that folds names, `agents/<id>/` (or
+  // a configured `agents/Assistant/...`) can open another agent's folder, whose pending identity this agent must never
+  // read. Such an agent forms nothing and claims no record; a folder not there yet reads as pending.
+  const identityFile = resolveAgentFile({ configPath: configPath ?? join(runtimePathsFromEnv().dataDir, "config.json"), agentId, agent: config.agents[agentId], kind: "identity", fallback: true });
+  if (!identityFile.ok) return undefined;
   let identity: string | undefined;
   try {
-    identity = readFileSync(resolvedIdentity, "utf-8");
+    identity = readFileSync(identityFile.path, "utf-8");
   } catch {
     // Missing or unreadable: treated as pending.
   }
   if (identity?.trim() && !isPendingMindStoneIdentity(identity)) return undefined;
-  return buildIdentityFormationPrompt({ agentId, entries: readTranscriptEntries(sessionKey), config });
+  // An agent given a name on the Agents page (#534) forms around that name and its purpose.
+  const givenName = identity ? formingIdentityName(identity) : undefined;
+  const purpose = givenName ? readAgentDescription(config.agents[agentId]?.description).description : undefined;
+  return buildIdentityFormationPrompt({ agentId, entries: readTranscriptEntries(sessionKey, { paths }), config, ...(givenName ? { givenName, purpose } : {}) });
 }
 
 /**
@@ -2700,8 +3633,9 @@ function claimIdentityFormation(agentId: string, sessionKey: string): boolean {
   }
 }
 
-/** A formation turn that didn't complete gives the claim back, so the next conversation starts it. */
+/** A formation turn that didn't complete gives the claim back, so the next conversation starts it. Only its own record. */
 function releaseIdentityFormation(agentId: string): void {
+  if (identityFormationMarkerState(agentId) !== "ok") return;
   try {
     unlinkSync(identityFormationMarker(agentId));
   } catch {
@@ -2724,10 +3658,12 @@ function refuseClassifiedTurn(params: {
   provider: string;
   surface: string;
   runId?: string;
+  /** The turn's agent store (#391). */
+  paths: AgentPaths;
 }): { routed: true; status: number; body: unknown } {
   const { input, classified, outcome } = params;
-  recordTurnClassification({ classified, entries: params.entries, sessionKey: input.sessionKey, ...(params.runId ? { runId: params.runId } : {}), surface: params.surface, ...(params.source?.senderId ? { senderId: params.source.senderId } : {}), ...(input.rotationBase ? { rotationBase: input.rotationBase } : {}) });
-  recordClassifiedContent(classified, params.entries, params.source);
+  recordTurnClassification({ paths: params.paths, classified, entries: params.entries, sessionKey: input.sessionKey, ...(params.runId ? { runId: params.runId } : {}), surface: params.surface, ...(params.source?.senderId ? { senderId: params.source.senderId } : {}), ...(input.rotationBase ? { rotationBase: input.rotationBase } : {}) });
+  recordClassifiedContent(classified, params.entries, params.source, params.paths);
   const field = classificationResponseField(outcome);
   const entry = appendTranscriptEntry({
     sessionKey: input.sessionKey,
@@ -2738,7 +3674,7 @@ function refuseClassifiedTurn(params: {
     ...(params.runId ? { runId: params.runId } : {}),
     metadata: { event: "classification_decision", ...field, why: outcome.why, ...(input.scope ? { scope: input.scope } : {}) },
     classification: { level: outcome.level, by: "inherited", ...(outcome.reasons.length ? { reasons: [...outcome.reasons] } : {}) },
-  });
+  }, { paths: params.paths });
   return {
     routed: true,
     status: 200,
@@ -2751,14 +3687,14 @@ function refuseClassifiedTurn(params: {
  * a title or summary request that resends these messages under another session key is judged at the
  * level they were stored at. Never fails the turn.
  */
-function recordClassifiedContent(classified: TurnClassification, entries: readonly TranscriptEntry[], source: TranscriptEntry["source"], extra: readonly { text: string; level: string }[] = []): void {
+function recordClassifiedContent(classified: TurnClassification, entries: readonly TranscriptEntry[], source: TranscriptEntry["source"], paths: AgentPaths, extra: readonly { text: string; level: string }[] = []): void {
   try {
     const policy = classified.loaded.policy;
     const items = [
       ...entries.filter((entry) => entry.role !== "event" && entry.classification && typeof entry.text === "string" && entry.text.trim()).map((entry) => ({ hash: conversationTextHash(entry.text!), level: entry.classification!.level })),
       ...extra.filter((item) => item.text.trim()).map((item) => ({ hash: conversationTextHash(item.text), level: item.level })),
     ];
-    recordContentLevels(policy, source?.senderId ?? "owner", items);
+    recordContentLevels(policy, source?.senderId ?? "owner", items, { paths });
   } catch (error) {
     console.warn(`[mindstone] the classified content index could not be updated: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -2807,13 +3743,140 @@ function classificationRefused(body: unknown): boolean {
   return field?.outcome === "refuse";
 }
 
+/** A turn the gateway answered itself with the setup-incomplete line (#561): no model was asked, so it never reaches the session. */
+function setupIncompleteAnswered(body: unknown): boolean {
+  return (body as { setupIncomplete?: unknown } | undefined)?.setupIncomplete === true;
+}
+
+/** A turn the route refused for naming a model the gateway doesn't have (#638): no model was asked. */
+function unknownModelRefused(body: unknown): boolean {
+  return (body as { code?: unknown } | undefined)?.code === UNKNOWN_MODEL_CODE;
+}
+
+/** A Console turn answered with that refusal as the assistant's reply (#638): no model was asked, so it never reaches the session. */
+function unknownModelAnswered(body: unknown): boolean {
+  return (body as { unknownModel?: unknown } | undefined)?.unknownModel === true;
+}
+
+/**
+ * A turn that asked no model and wrote nothing into the session: classification refused it, setup isn't finished, or
+ * it named a model the gateway doesn't have.
+ */
+export function turnNotAsked(body: unknown): boolean {
+  return classificationRefused(body) || setupIncompleteAnswered(body) || unknownModelAnswered(body);
+}
+
+/**
+ * The backstop for the Console's unknown model (#638, #779). The entry point refuses such a request before anything is
+ * stored; this answers one the route refused anyway, when the model registry changed, or couldn't be read, between the
+ * entry point's lookup and the route's. The refusal is the assistant's reply in the chat, and what the turn stores is an
+ * event that holds it, not a reply; nothing is added to the session (the route refused it before any model was asked),
+ * and the conversation's path isn't moved on (turnNotAsked). Any other answer is returned as it is.
+ */
+export function consoleUnknownModelBackstop<R extends { routed: boolean; status: number; body: unknown }>(
+  routed: R,
+  roleHeaderSent: boolean,
+  turn: { sessionKey: string; agentId: string; source: ReturnType<typeof gatewayTranscriptSource>; model: string; paths: AgentPaths },
+): R | { routed: true; status: number; body: { ok: true; unknownModel: true; entry: TranscriptEntry } } {
+  if (!(routed.routed && roleHeaderSent && unknownModelRefused(routed.body))) return routed;
+  const refusalText = (routed.body as { error?: unknown }).error;
+  const entry = appendTranscriptEntry({
+    sessionKey: turn.sessionKey,
+    agentId: turn.agentId,
+    role: "event",
+    text: typeof refusalText === "string" ? refusalText : "The model isn't available.",
+    source: turn.source,
+    metadata: { event: UNKNOWN_MODEL_CODE, source: "openai-chat-completions", model: turn.model },
+  }, { paths: turn.paths });
+  return { routed: true, status: 200, body: { ok: true, unknownModel: true, entry } };
+}
+
+/**
+ * The answer on an install with no model or routing set up (#561), for a caller that is not the Console's chat:
+ * a 503 `setup_incomplete`, never a 501 or anything a provider could have said. `x-should-retry: false` keeps an
+ * OpenAI client from retrying it. The text is the same on every surface; a regular User's never names where setup is.
+ */
+const SETUP_INCOMPLETE_HEADERS = { "x-should-retry": "false" };
+
+/**
+ * The log line for a chat answered with the setup line (#593): without it, a turn the gateway answered this way
+ * left nothing in the log, so "no error in the log" couldn't tell an answered turn from one that never arrived.
+ * It names the surface (and the connector), never the user or the message. Only a listed surface and a registered
+ * connector's id reach the line, so nothing a caller sends can, whatever else rides in the event's metadata.
+ */
+const SETUP_LOG_SURFACES: ReadonlySet<string> = new Set(["openai-chat-completions", "openai-responses", "gateway-rpc", "gateway-rest", "gateway-app-engine", "connector"]);
+function setupIncompleteLogLine(metadata: Record<string, unknown>): string {
+  const surface = typeof metadata.source === "string" && SETUP_LOG_SURFACES.has(metadata.source) ? metadata.source : "unlisted";
+  const connector = surface === "connector" && typeof metadata.connector === "string" && getConnector(metadata.connector as Parameters<typeof getConnector>[0]) ? ` ${metadata.connector}` : "";
+  return `[mindstone] setup_incomplete: a ${surface}${connector} turn was answered with the setup line, not a model reply: no model or routing is set up. Fix: ${SETUP_INCOMPLETE_FIX}`;
+}
+
+/**
+ * Records the setup-incomplete line as a transcript event, logs it (#593), and returns it (its text is what a chat shows).
+ * The line is logged only after the event is written: a write that throws fails the answer, and leaves no line saying
+ * the chat was answered.
+ */
+function recordSetupIncomplete(params: { sessionKey: string; agentId: string; audience: RouteAudience; source: TranscriptEntry["source"]; parentId?: string; paths?: AgentPaths; metadata: Record<string, unknown> }): TranscriptEntry {
+  const entry = appendTranscriptEntry({
+    sessionKey: params.sessionKey,
+    agentId: params.agentId,
+    role: "event",
+    text: setupIncompleteText(params.audience === "owner" ? "owner" : "non_owner"),
+    ...(params.parentId ? { parentId: params.parentId } : {}),
+    source: params.source,
+    metadata: { event: "setup_incomplete", ...params.metadata },
+  }, params.paths ? { paths: params.paths } : undefined);
+  console.warn(setupIncompleteLogLine(params.metadata));
+  return entry;
+}
+
 /**
  * When each turn being answered now started: a background KB re-embed waits
  * while any runs (#156 review), unless it has run so long it may never end (#158).
  */
 const turnsInFlight = new Map<symbol, number>();
 
-async function runConfiguredRoute(input: Parameters<typeof runConfiguredRouteUncounted>[0]): ReturnType<typeof runConfiguredRouteUncounted> {
+/**
+ * A turn the provider refused because the account is out of quota (#582): a 429 with code `provider_quota`, a text
+ * written for the asker, and a transcript event that holds that text, never the provider's answer (it names the
+ * account, and can carry a URL and a key). The log line is written once per refused turn, after the event is stored.
+ */
+function refuseQuotaTurn(params: {
+  input: Parameters<typeof runConfiguredRouteUncounted>[0];
+  agentPaths?: AgentPaths;
+  source: TranscriptEntry["source"];
+  runId: string;
+  providerId: string;
+  modelId: string;
+  kind: ProviderQuotaKind;
+}): { routed: true; status: number; body: Record<string, unknown> } {
+  const refusal = providerQuotaRefusalFor(params.modelId, params.providerId, params.kind);
+  const entry = appendTranscriptEntry({
+    sessionKey: params.input.sessionKey,
+    agentId: params.input.agentId,
+    role: "event",
+    text: providerQuotaText(params.input.audience, refusal),
+    source: params.source,
+    runId: params.runId,
+    metadata: { event: PROVIDER_QUOTA_CODE, provider: refusal.provider, model: refusal.model, quotaKind: refusal.kind, ...(params.input.scope ? { scope: params.input.scope } : {}) },
+  }, { paths: params.agentPaths });
+  console.warn(providerQuotaLogLine({ ...refusal, surface: refusalLogSurface(params.source) }));
+  return {
+    routed: true,
+    status: PROVIDER_QUOTA_STATUS,
+    body: {
+      ok: false,
+      runId: params.runId,
+      error: entry.text,
+      type: PROVIDER_QUOTA_CODE,
+      code: PROVIDER_QUOTA_CODE,
+      providerQuota: refusal,
+      entry,
+    },
+  };
+}
+
+export async function runConfiguredRoute(input: Parameters<typeof runConfiguredRouteUncounted>[0]): ReturnType<typeof runConfiguredRouteUncounted> {
   const turn = Symbol("turn");
   turnsInFlight.set(turn, Date.now());
   try {
@@ -2834,9 +3897,81 @@ async function runConfiguredRoute(input: Parameters<typeof runConfiguredRouteUnc
   }
 }
 
+/** The one answer a turn gets for an agent id with no store it may use (#391): it never says whether a User agent exists. */
+export const AGENT_UNAVAILABLE_TEXT = "there is no agent with that id that this request can use";
+export const AGENT_UNAVAILABLE_CODE = "agent_unavailable";
+
+/**
+ * The store a turn for this agent runs in (#391): the default store for "default", a configured agent or any other id
+ * without the "ua-" prefix, exactly as today. A User agent's store only for its owner (the caller's owner key is the
+ * record's). Every other "ua-" id is refused here with a typed error the caller turns into a 404, never a throw that
+ * ends the request: a bad id, an unlisted one, any while multiUser is off, and someone else's (the install's own
+ * client owns none). The answer never says which.
+ */
+export function turnAgentStore(agentId: string, config: MindStoneConfig | undefined, caller: TurnCaller): { ok: true; paths: AgentPaths; record?: UserAgentRecord } | { ok: false; error: AgentPathsError } {
+  const resolved = tryPathsForAgent(agentId, { config });
+  if (!resolved.ok) return resolved;
+  if (resolved.paths.store !== "user") return resolved;
+  const record = userAgentRecord(resolved.paths.dataDir, agentId);
+  if (!callerOwns(caller, record)) return { ok: false, error: new AgentPathsError("not_allowed", agentId) };
+  return { ok: true, paths: resolved.paths, record };
+}
+
+/** The refusal body (REST and the turn): the same bytes for every reason. */
+const AGENT_UNAVAILABLE_BODY = { ok: false, error: AGENT_UNAVAILABLE_TEXT, code: AGENT_UNAVAILABLE_CODE } as const;
+
+/** A User agent id as a route takes it from a path: the id's own pattern, at most 64 characters. Checked before any lookup. */
+const ROUTE_USER_AGENT_ID = /^ua-[a-z0-9]{1,61}$/;
+export function routeUserAgentIdOk(agentId: string): boolean {
+  return ROUTE_USER_AGENT_ID.test(agentId);
+}
+
+/**
+ * The store a route outside the turn acts on (#531): the one sink every per-agent data route resolves its store
+ * through, first, before it reads its parameters. It is the turn's own owner check (turnAgentStore), never a second one.
+ *
+ * - "admin": the admin routes. Always the default store, whatever the caller: it never resolves a User agent's store,
+ *   so no admin route reads a User agent's private data (design §4.4). The admin gate still runs before it.
+ * - "owner": the `/user/agents/<ua-id>/…` routes. A User agent's store, for its owner only (ownership is by owner key,
+ *   never role, so an Admin reaches only their own). The id's format is checked before any lookup. Every refusal is
+ *   `{ ok: false }`, which the route answers with AGENT_UNAVAILABLE_BODY: someone else's agent, an unknown id, a removed
+ *   one and a malformed one get the same 404 bytes, and the reason is never said.
+ *
+ * The answer is the only way to get an AgentDataStore (agent-data-routes.ts), which the route bodies take.
+ */
+export function agentDataStore(input:
+  | { surface: "admin"; agentId: string; config: MindStoneConfig | undefined; caller: TurnCaller; consoleUser: { userId: string | undefined; owner: boolean } }
+  | { surface: "owner"; agentId: string; config: MindStoneConfig | undefined; caller: TurnCaller }): { ok: true; store: AgentDataStore } | { ok: false } {
+  const { caller } = input;
+  if (input.surface === "owner" && !routeUserAgentIdOk(input.agentId)) return { ok: false };
+  const agentId = input.surface === "admin" ? DEFAULT_AGENT_ID : input.agentId;
+  const resolved = turnAgentStore(agentId, input.config, caller);
+  if (!resolved.ok) return { ok: false };
+  const user = resolved.paths.store === "user";
+  if (input.surface === "owner" && (!user || !resolved.record)) return { ok: false };
+  if (input.surface === "admin" && user) return { ok: false };
+  const consoleUser = input.surface === "admin" ? input.consoleUser : undefined;
+  const sessionKeyFor = user
+    ? (conversationId: string) => userAgentSessionKey(caller, agentId, conversationId)
+    : (conversationId: string) => {
+      // Today's Console key for the forwarded user, as the chat turn builds it (requestAudience): the owner (role
+      // "admin", or no role header at all) by their id, anyone else as `non-owner:<id>`.
+      if (!consoleUser?.userId) throw new Error("a conversation's key needs the forwarded user id");
+      return consoleConversationSessionKey(consoleUser.owner ? consoleUser.userId : `non-owner:${consoleUser.userId}`, conversationId);
+    };
+  const store = Object.freeze({ paths: resolved.paths, agentId, store: user ? "user" : "default", ...(resolved.record ? { record: resolved.record } : {}), sessionKeyFor }) as unknown as AgentDataStore;
+  return { ok: true, store };
+}
+
 async function runConfiguredRouteUncounted(input: {
   sessionKey: string;
   agentId: string;
+  /**
+   * The store the entry point already resolved for this agent (turnAgentStore, #391): the turn uses it and doesn't
+   * resolve again, so the message the entry point stored and the turn's reads and writes are in one store. A delegated
+   * child gets its parent's. Absent: the turn resolves it from `agentId`.
+   */
+  agentPaths?: AgentPaths;
   /**
    * The reply is held for the owner's approval before it is sent (a connector
    * whose send policy is approval_required, #21): no line saying where a
@@ -2887,6 +4022,13 @@ async function runConfiguredRouteUncounted(input: {
    */
   componentBounds?: MindStoneTurnComponents;
   /**
+   * A delegated child whose agent has a persona of its own (#534): its own persona's skills and
+   * knowledge bases, capped at these (the asking turn's). Set only by the gateway, for a child.
+   */
+  componentCap?: MindStoneTurnComponents;
+  /** Why `route.personaId` answers, when the gateway set it for a child (#534); else "forced:request". */
+  personaReason?: string;
+  /**
    * A connector conversation's session key before a classification level reset rotated it (#324 PR 2):
    * recorded with the conversation's level, so a reset knows which conversation to move.
    */
@@ -2898,18 +4040,45 @@ async function runConfiguredRouteUncounted(input: {
   status: number;
   body: unknown;
 }> {
-  const provider = resolveProvider(input.config);
-  if (!provider) return { routed: false, status: 501, body: undefined };
+  // The turn's agent store (#391), before anything is read or written: every per-agent file below is read through it.
+  const store = input.agentPaths ? { ok: true as const, paths: input.agentPaths } : turnAgentStore(input.agentId, input.config, INSTALL_CALLER);
+  if (!store.ok) return { routed: true, status: 404, body: { ...AGENT_UNAVAILABLE_BODY } };
+  const agentPaths = store.paths;
+  // A User agent's store holds only its owner's own turns, and "agent_owner" is only ever such a turn (#391): anything
+  // else is refused as an agent this request can't use.
+  if (isUserAgentStore(agentPaths) !== (input.audience === "agent_owner")) return { routed: true, status: 404, body: { ...AGENT_UNAVAILABLE_BODY } };
+  // A User agent's store is that agent's only: its identity, record and files are read for the agent the turn names.
+  if (isUserAgentStore(agentPaths) && agentPaths.agentId !== input.agentId) return { routed: true, status: 404, body: { ...AGENT_UNAVAILABLE_BODY } };
+  // Order (#391, #561): the 404s first, so a caller who doesn't own the agent learns nothing, not even "not set up"; then
+  // setup-incomplete, so an unconfigured install answers with the setup line, never a model-lock 409.
+  // No model or routing set up (#561): the placeholder path. isSetupIncomplete names exactly the modes resolveProvider has no provider for.
+  if (isSetupIncomplete(input.config)) return { routed: false, status: SETUP_INCOMPLETE_STATUS, body: undefined };
+  // What a User agent's turn may use (design §5.3); undefined for every other turn, which nothing below changes.
+  const agentRecord = isUserAgentStore(agentPaths) ? userAgentRecord(agentPaths.dataDir, input.agentId) : undefined;
+  const capabilities = capabilitiesForTurn(input.config, agentPaths, agentRecord);
+  const lockedModel = capabilities ? userAgentModel(input.config, agentRecord) : undefined;
+  if (capabilities && !lockedModel) return { routed: true, status: 409, body: { ok: false, error: NO_USER_AGENT_MODEL_TEXT, code: "no_model" } };
+  // The entry points check this before anything is stored; the turn checks it again for any caller that reaches it
+  // another way, since Pi would run a model id it doesn't know on another model.
+  if (capabilities && lockedModel && !(await userAgentModelAvailable(input.config, lockedModel))) return { routed: true, status: 409, body: { ok: false, error: unavailableUserAgentModelText(lockedModel), code: "model_unavailable" } };
+  const provider = resolveProvider(input.config, agentPaths);
+  if (!provider) return { routed: false, status: SETUP_INCOMPLETE_STATUS, body: undefined };
+  // A model the owner names that the gateway doesn't have (#638): refused before anything is read or any model is
+  // asked. The chat completions and Responses entry points check it before anything is stored; this covers every
+  // other caller that names one (`/chat/send`, an App Engine run).
+  const unknownModel = await unknownModelRefusal({ config: input.config, agentId: input.agentId, metadata: input.metadata, audience: input.audience, provider });
+  if (unknownModel) return { routed: true, status: UNKNOWN_MODEL_STATUS, body: { ok: false, error: unknownModel, code: UNKNOWN_MODEL_CODE } };
 
-  let model = resolveRouteModel(input.config, input.agentId, input.metadata, input.audience);
-  const entries = readTranscriptEntries(input.sessionKey);
-  const currentHandoff = readCurrentHandoff();
+  let model = resolveRouteModel(input.config, input.agentId, input.metadata, input.audience, lockedModel);
+  const entries = readTranscriptEntries(input.sessionKey, { paths: agentPaths });
+  const currentHandoff = readCurrentHandoff(agentPaths);
   // The handoff is the verbatim tail of an owner session: never replayed into
   // a non-owner turn (#61) or a scoped App Engine / tenant run (#62).
   // A handoff is replayed only into the session that wrote it (#38): with a
   // session per Console conversation, a runtime-wide replay would hand one
   // conversation's tail to every new one.
-  const handoffReplay = input.audience === "owner" && !input.scope && currentHandoff
+  // A User agent's own handoff, in its own store, for its owner (#391, design §4.1 row 15).
+  const handoffReplay = (input.audience === "owner" || input.audience === "agent_owner") && !input.scope && currentHandoff
     && handoffSessionKey(currentHandoff.text) === input.sessionKey
     && !hasReplayedHandoff(entries, currentHandoff.sha256)
     ? {
@@ -2955,8 +4124,8 @@ async function runConfiguredRouteUncounted(input: {
   // One turn at a time per conversation decides and records its level, so a concurrent turn never
   // reads a level that is about to rise. A level that can't be recorded throws: nothing is sent.
   // Off, none of this runs.
-  const classified: TurnClassification | undefined = !classification.enabled ? undefined : await withConversationClassificationLock(input.sessionKey, async () => {
-    const decided = await classifyTurn({
+  const classified: TurnClassification | undefined = !classification.enabled ? undefined : await withConversationClassificationLock(storeSessionKey(agentPaths, input.sessionKey), async () => {
+    const decided = await classifyTurn({ paths: agentPaths,
       loaded: classification,
       sessionKey: input.sessionKey,
       history: resolveRoutingMode(input.config) === "pi-session" ? "session" : "transcript",
@@ -2971,7 +4140,7 @@ async function runConfiguredRouteUncounted(input: {
     });
     // Recorded before the model is asked: a turn that fails part-way may already be in the session.
     if (decided && decided.outcome.outcome !== "refuse") {
-      recordTurnClassification({
+      recordTurnClassification({ paths: agentPaths,
         classified: decided,
         entries,
         sessionKey: input.sessionKey,
@@ -2985,7 +4154,7 @@ async function runConfiguredRouteUncounted(input: {
     return decided;
   });
   if (classified?.outcome.outcome === "refuse") {
-    return refuseClassifiedTurn({ input, classified, outcome: classified.outcome, entries, source, provider: provider.id, surface: classificationSurface });
+    return refuseClassifiedTurn({ input, classified, outcome: classified.outcome, entries, source, provider: provider.id, surface: classificationSurface, paths: agentPaths });
   }
   // A route runs this turn on the cleared model; the agent's model setting is left as it is (§3.2).
   const requestedModelId = model.id;
@@ -2996,6 +4165,7 @@ async function runConfiguredRouteUncounted(input: {
   const run = runManager.start({
     sessionKey: input.sessionKey,
     agentId: input.agentId,
+    storeKey: agentStoreKey(agentPaths),
     metadata: { provider: provider.id, model: model.id },
   });
   input.onRunStarted?.(run.id);
@@ -3007,6 +4177,7 @@ async function runConfiguredRouteUncounted(input: {
     workflowId: input.route?.workflowId,
     personaId: input.route?.personaId,
     turn: {
+      agentId: input.agentId,
       sessionKey: input.sessionKey,
       sourceChannel: source?.channel,
       sourceSubstrate: source?.substrate,
@@ -3021,7 +4192,7 @@ async function runConfiguredRouteUncounted(input: {
       text: workflowEvent.text,
       source,
       metadata: workflowEvent.metadata,
-    });
+    }, { paths: agentPaths });
   }
 
   // This turn's user message (the newest user entry): the plan's snapshots name it, and a rewind takes them back with it.
@@ -3042,7 +4213,7 @@ async function runConfiguredRouteUncounted(input: {
           // A turn cleared only by its rewind runs once the session has moved (or not at all): the
           // taken-back messages' raises, not yet dropped (that happens as the rewind settles), don't count.
           const takenBack = classified.rewindRequired ? rewindHashes(rewindRequest) : undefined;
-          const now = classified.history === "session" ? sidecarLevel(classification.policy, readConversationSidecar(input.sessionKey), takenBack) : undefined;
+          const now = classified.history === "session" ? sidecarLevel(classification.policy, readConversationSidecar(input.sessionKey, { paths: agentPaths }), takenBack) : undefined;
           return maxLevel(classification.policy.order, [classified.ledger.level, ...(now ? [now.level] : [])], classification.policy.defaultLevel);
         },
         reasons: classified.ledger.reasons,
@@ -3064,7 +4235,7 @@ async function runConfiguredRouteUncounted(input: {
           ...(classified.rewindRequired ? { mustRewind: true } : {}),
           onRewound: (droppedUserTurns) => {
             try {
-              lowerConversationLevelForRewind({ sessionKey: input.sessionKey, takenBack: hashes.takenBack, kept: hashes.kept, runId: raiseToken });
+              lowerConversationLevelForRewind({ sessionKey: input.sessionKey, takenBack: hashes.takenBack, kept: hashes.kept, runId: raiseToken }, { paths: agentPaths });
             } catch (error) {
               // Not lowered: the conversation stays at the higher level, which is safe.
               console.warn(`[mindstone] the conversation's classification level was not lowered after a rewind: ${error instanceof Error ? error.message : String(error)}`);
@@ -3075,7 +4246,7 @@ async function runConfiguredRouteUncounted(input: {
         turnMetadata = { ...input.metadata, [PI_SESSION_REWIND_METADATA_KEY]: wrapped };
       }
       // The last check, made by the Pi provider with the model it actually resolved, just before it sends.
-      turnMetadata = { ...turnMetadata, [CLASSIFICATION_MODEL_CHECK_METADATA_KEY]: classificationModelCheck({ classified, sessionKey: input.sessionKey, ...(hashes ? { rewind: hashes } : {}) }) };
+      turnMetadata = { ...turnMetadata, [CLASSIFICATION_MODEL_CHECK_METADATA_KEY]: classificationModelCheck({ paths: agentPaths, classified, sessionKey: input.sessionKey, ...(hashes ? { rewind: hashes } : {}) }) };
       // A route is said before the reply starts, beside it, as a tool line is (§4.3).
       if (classified.outcome.outcome === "route" && routeNotice && !delegateChildTurn) input.onReplyStream?.({ type: "status", text: routeNotice });
     }
@@ -3092,8 +4263,8 @@ async function runConfiguredRouteUncounted(input: {
             ...asked,
             onRewound: (droppedUserTurns: number) => {
               try {
-                const removed = revertTodoForRewind({ sessionKey: input.sessionKey, takenBack, runId: run.id });
-                if (removed > 0) appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: `Plan: ${removed} earlier version(s) taken back with the messages.`, runId: run.id, source, metadata: { event: "todo_update", outcome: "rewound", removed } });
+                const removed = revertTodoForRewind({ sessionKey: input.sessionKey, takenBack, runId: run.id }, agentPaths);
+                if (removed > 0) appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: `Plan: ${removed} earlier version(s) taken back with the messages.`, runId: run.id, source, metadata: { event: "todo_update", outcome: "rewound", removed } }, { paths: agentPaths });
               } catch (error) {
                 console.warn(`[mindstone] the plan was not taken back after a rewind: ${error instanceof Error ? error.message : String(error)}`);
               }
@@ -3105,23 +4276,25 @@ async function runConfiguredRouteUncounted(input: {
     }
     // A turn indexed a moment ago is findable now: recall waits (briefly) for
     // the index updates already queued (#106).
-    if ((input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config)) {
-      await awaitRecallIndex();
+    if (((input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config)) || capabilities?.rankedRecall) {
+      await awaitRecallIndex(agentPaths);
     }
     // Walked once and shared: the recall provider and the invariant tier both
     // read the same files, and the tier must not depend on the vector store.
-    const fileMemoryDocuments = discoverFileMemoryDocuments({ config: input.config });
+    const fileMemoryDocuments = discoverFileMemoryDocuments({ paths: agentPaths, config: input.config });
     // One decision for every tool surface this turn: the Pi runner's built-in
     // tools and skills, and the installed-skills prompt.
     const toolsAllowed = input.audience === "owner" || input.toolsAllowed === true;
-    const runner = resolveRunner(input.config, provider, input.audience, toolsAllowed, { sessionKey: input.sessionKey, scoped: Boolean(input.scope) });
+    const runner = resolveRunner(input.config, provider, input.audience, toolsAllowed, { sessionKey: input.sessionKey, scoped: Boolean(input.scope), paths: agentPaths });
     const streamOptions = resolveRunnerStreamOptions(input.config);
-    // Deterministic routing authority (App Engine): request > workflow decision > config rules/active.
-    const personaResult = input.route?.personaId
+    // Deterministic routing authority (App Engine): request > workflow decision > the agent's own persona
+    // (#534) > config rules/active.
+    // A User agent's turn has no persona (#391, design §5.3: none available until the Admin makes one so, #395).
+    const personaResult: ReturnType<typeof resolveRoutePersonaContext> = capabilities ? {} : input.route?.personaId
       ? loadRoutePersonaContextById({
           config: input.config,
           personaId: input.route.personaId,
-          reason: "forced:request",
+          reason: input.personaReason ?? "forced:request",
         })
       : workflowOutcome?.decision?.personaId
       ? loadRoutePersonaContextById({
@@ -3131,23 +4304,45 @@ async function runConfiguredRouteUncounted(input: {
         })
       : resolveRoutePersonaContext({
           config: input.config,
+          agentId: input.agentId,
           sessionKey: input.sessionKey,
           sourceChannel: source?.channel,
           sourceSubstrate: source?.substrate,
         });
     if (!personaResult.error && personaResult.resolution?.personaId) updateUsageAttribution({ personaId: personaResult.resolution.personaId });
     // The answering persona's skills and knowledge bases (#125).
-    // A delegated child uses its parent's components exactly (#177): its own workflow could pick another
-    // step from the task's words, so nothing is worked out again for it.
-    const turnComponents = input.componentBounds ?? resolveTurnComponents({
-      persona: personaResult.persona,
-      failedPersonaId: personaResult.error ? personaResult.resolution?.personaId : undefined,
-      decision: decisionForAnsweringPersona(workflowOutcome?.decision, input.route?.personaId),
-      privateAllowed: privateKnowledgebasesAllowed(input.audience),
+    // A delegated child of an agent with no persona of its own uses its parent's components exactly
+    // (#177): its own workflow could pick another step from the task's words, so nothing is worked out
+    // again for it. A child whose agent has its own persona (#534) gets that persona's, with no workflow
+    // step of its own, capped at its parent's: never more than the asking turn had.
+    // A User agent's turn: no skills and no knowledge base lists at all (an absent list means "every one"), so no
+    // consumer can reach the install's skills or KBs through a gate it forgets (#391).
+    const turnComponents = capabilities ? userAgentTurnComponents() : input.componentBounds ?? (input.componentCap
+      ? capTurnComponents(resolveTurnComponents({
+          persona: personaResult.persona,
+          failedPersonaId: personaResult.error ? personaResult.resolution?.personaId : undefined,
+          privateAllowed: privateKnowledgebasesAllowed(input.audience),
+        }), input.componentCap)
+      : resolveTurnComponents({
+          persona: personaResult.persona,
+          failedPersonaId: personaResult.error ? personaResult.resolution?.personaId : undefined,
+          decision: decisionForAnsweringPersona(workflowOutcome?.decision, input.route?.personaId),
+          privateAllowed: privateKnowledgebasesAllowed(input.audience),
+        }));
+    // The knowledge bases this turn reads (#530), decided once from its store: recall, kb_search and the step ids below
+    // read only this. A User agent's turn reads its own Documents and what its grants name, never the persona lists.
+    const turnKnowledgebases = knowledgebasesForTurn({
+      config: input.config,
+      paths: agentPaths,
+      audience: input.audience,
+      components: turnComponents,
+      ...(capabilities ? { grants: capabilities.knowledgebases } : {}),
     });
     // Delegation (#177): this turn's delegate tool, unless this run is itself a child (depth 1).
     const delegateChild = isDelegateChildRun(input.metadata);
-    const delegateAgents = delegateChild ? [] : delegateAgentsForTurn(input.config, input.audience, input.agentId, mayAddressAgent);
+    // No delegation from a User agent's turn (#391, design §5.3: delegation among a User's own agents is later work),
+    // whatever routing.delegation says: the install's agents are the Admin's, and a child loads its agent's identity.
+    const delegateAgents = delegateChild || capabilities?.delegate === false ? [] : delegateAgentsForTurn(input.config, input.audience, input.agentId, mayAddressAgent);
     const delegateTool = delegateAgents.length > 0
       ? createDelegateTool({
           agents: delegateAgents,
@@ -3158,7 +4353,7 @@ async function runConfiguredRouteUncounted(input: {
           // sender's built-in tools when the sandbox is off (in sandbox mode only the owner has file tools).
           sharedFolder: turnHasFileTools(input.config, input.audience, toolsAllowed),
           runChild: (agentId, task, signal) => runDelegateChild({
-            parent: { sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, audience: input.audience, toolsAllowed: input.toolsAllowed, scope: input.scope, recallScope: input.recallScope, config: input.config, configPath: input.configPath, source, components: turnComponents },
+            parent: { sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, audience: input.audience, toolsAllowed: input.toolsAllowed, scope: input.scope, recallScope: input.recallScope, config: input.config, configPath: input.configPath, source, components: turnComponents, paths: agentPaths },
             agentId,
             task,
             signal,
@@ -3179,14 +4374,14 @@ async function runConfiguredRouteUncounted(input: {
           if (!rewindSettled || workingNoteRetractionRan) return false;
           workingNoteRetractionRan = true;
           // The note is touched only when it is on in the config or already has a file (as on the reply path).
-          if (!workingNoteConfiguredOn(input.config) && !existsSync(workingNoteFile(input.sessionKey))) return false;
+          if (!workingNoteConfiguredOn(input.config) && !existsSync(workingNoteFile(input.sessionKey, agentPaths))) return false;
           const userEntry = [...entries].reverse().find((entry) => entry.role === "user");
           if (!userEntry) return false;
           const ownerWordsOnly = learningSourceAllowed(userEntry.source) && !learningTurnHasOutsideText(entries, userEntry);
-          const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readWorkingNote(input.sessionKey).retracted, ownerWordsOnly });
+          const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readWorkingNote(input.sessionKey, agentPaths).retracted, ownerWordsOnly });
           const droppedIds = change.retracted;
           if (!droppedIds.length && !change.moved) return false;
-          const retracted = retractWorkingNoteSources(input.sessionKey, change);
+          const retracted = retractWorkingNoteSources(input.sessionKey, change, agentPaths);
           if (retracted.removedPending || retracted.closed.length || retracted.movedSources || droppedIds.length || change.moved) {
             appendTranscriptEntry({
               sessionKey: input.sessionKey,
@@ -3196,7 +4391,7 @@ async function runConfiguredRouteUncounted(input: {
               runId: run.id,
               source,
               metadata: { event: "working_note_update", outcome: "retracted", calibration: DECISION_NOT_CALIBRATED, ops: { closed: retracted.closed, removedPending: retracted.removedPending, movedSources: retracted.movedSources }, takenBackEntryIds: droppedIds, ...(change.moved ? { movedFrom: change.moved.from, movedTo: change.moved.to } : {}), ...(change.legacyPath ? { legacyPath: true } : {}), itemIds: retracted.state.items.map((item) => item.id) },
-            });
+            }, { paths: agentPaths });
           }
           // Not queued again only when the old copy was waiting (its place is taken) or already read into an item.
           return retracted.movedSources > 0;
@@ -3205,6 +4400,11 @@ async function runConfiguredRouteUncounted(input: {
     // Skills on demand (#342 item 5): one decision for the skills block's form and the skill_load tool.
     const skillsDir = skillsDirFromConfig(input.config);
     const skillsCatalog = skillsCatalogForTurn({ config: input.config, toolsAllowed });
+    // The "Available to turn on" block (#462): which personas and workflows bring each off skill on, read only for a
+    // turn that gets skills and the block.
+    const skillsComesWith = toolsAllowed && skillsListAvailable(input.config)
+      ? skillComesWith(skillListers({ personasDir: personasDirFromConfig(input.config), workflowsDir: workflowsDirFromConfig(input.config) }))
+      : undefined;
     const turnTools = [
       ...(delegateTool ? [delegateTool] : []),
       ...memoryToolsForTurn({
@@ -3212,39 +4412,36 @@ async function runConfiguredRouteUncounted(input: {
         audience: input.audience,
         scope: input.scope,
         agentId: input.agentId,
+        paths: agentPaths,
         // Experiential weighting (#188): a memory the agent reads is a use (hits +1, last_applied), capped, owner rule.
         onRead: (documentId) => {
-          countMemoryRead({ config: input.config, sessionKey: input.sessionKey, callerKey: weightingCallerKeyOfTurn(input.metadata), documentId, ...(currentTurnOwnerEntryId(entries) ? { turnId: currentTurnOwnerEntryId(entries)! } : {}) });
+          countMemoryRead({ config: input.config, paths: agentPaths, sessionKey: input.sessionKey, callerKey: weightingCallerKeyOfTurn(input.metadata), documentId, ...(currentTurnOwnerEntryId(entries) ? { turnId: currentTurnOwnerEntryId(entries)! } : {}) });
         },
       }),
       // kb_search (#342 item 7): the knowledge bases this turn's recall would use, for the audiences KB recall serves.
       ...kbSearchToolsForTurn({
         config: input.config,
+        paths: agentPaths,
         audience: input.audience,
         ...((input.recallScope ?? input.scope) ? { scope: input.recallScope ?? input.scope } : {}),
-        components: turnComponents,
+        knowledgebases: turnKnowledgebases,
         ...(classified ? { classified } : {}),
       }),
       // web_search and web_fetch (#342 item 2): the owner's by default, gated by the classification ceiling.
-      ...webToolsForTurn({
+      // Off for a User agent's turn (design §5.3), whatever tools.web.audiences says; #395 makes it a grant.
+      ...(capabilities?.web === false ? [] : webToolsForTurn({
         config: input.config,
         audience: input.audience,
         scope: input.scope,
         ...(classified ? { classified } : {}),
         sessionKey: input.sessionKey,
+        paths: agentPaths,
         surface: classificationSurface,
         runId: run.id,
         delegateChild,
-        readSecret: (name) => {
-          // Read at call time with the same guards as a provider key: the config may have changed since.
-          const paths = runtimePathsFromEnv();
-          const configPath = resolveConfigPath(process.env, paths);
-          const loaded = loadMindStoneConfig(configPath);
-          if (loaded.error) return { error: "the config can't be read" };
-          const read = readProviderSecret(name, loaded.config, configPath, paths);
-          return "error" in read ? { error: String(read.error) } : { value: read.value };
-        },
-      }),
+        // Read at call time with the same guards as a provider key: the config may have changed since.
+        readSecret: (name) => webSearchKeyReader(runtimePathsFromEnv())(name),
+      })),
       // The agent saves what it is told (#342 PR B): the owner's own trusted turn only (agent-saves.ts).
       ...agentSaveToolsForTurn({
         config: input.config,
@@ -3254,14 +4451,17 @@ async function runConfiguredRouteUncounted(input: {
         delegateChild,
         entries,
         rewindRequested: rewindRequest !== undefined,
-        consoleOwner: isConsoleOwnerTurn(input.metadata),
+        rewind: rewindRequest,
+        // The Console's admin, or a User agent's own owner (#391) as the gateway marked the turn.
+        consoleOwner: isConsoleOwnerTurn(input.metadata) || (input.audience === "agent_owner" && agentOwnerOfTurn(input.metadata) !== undefined),
         sessionKey: input.sessionKey,
         agentId: input.agentId,
         runId: run.id,
         source,
       }, {
-        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
-        indexWritten: (config) => indexMemoryNow(config),
+        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }, { paths: agentPaths }),
+        indexWritten: (config) => indexMemoryNow(config, agentPaths),
+        paths: agentPaths,
       }),
       // The agent's memory_feedback (#188): the same turns as the save tools (experiential-weighting.ts).
       ...memoryFeedbackToolForTurn({
@@ -3272,14 +4472,15 @@ async function runConfiguredRouteUncounted(input: {
         delegateChild,
         entries,
         rewindRequested: rewindRequest !== undefined,
-        consoleOwner: isConsoleOwnerTurn(input.metadata),
+        consoleOwner: isConsoleOwnerTurn(input.metadata) || (input.audience === "agent_owner" && agentOwnerOfTurn(input.metadata) !== undefined),
         sessionKey: input.sessionKey,
         agentId: input.agentId,
         runId: run.id,
         source,
       }, {
         callerKey: weightingCallerKeyOfTurn(input.metadata),
-        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
+        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }, { paths: agentPaths }),
+        paths: agentPaths,
       }),
       // The conversation's plan (#342 item 3): the todo tool (todo-tool.ts).
       ...todoToolsForTurn({
@@ -3294,10 +4495,12 @@ async function runConfiguredRouteUncounted(input: {
         ...(turnUserEntryId ? { entryId: turnUserEntryId } : {}),
         source,
       }, {
-        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
+        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }, { paths: agentPaths }),
+        paths: agentPaths,
       }),
       // skill_load (#342 item 5): the turns whose skills block is the catalog, while they have a skill to load (skill-tool.ts).
-      ...skillLoadToolsForTurn({ config: input.config, toolsAllowed, skillsDir, only: turnComponents.skills }),
+      // skill_describe (#462) with it, while the turn has a skill to describe; each load is recorded for "not used in 30 days".
+      ...skillLoadToolsForTurn({ config: input.config, toolsAllowed, skillsDir, only: turnComponents.skills, files: skillFilesAccessForTurn(input.config, input.audience), onLoaded: (id) => noteSkillUsageWrite(recordMindStoneSkillLoad(skillsDir, id)) }),
     ];
     const { route, streamEvents } = await inCallScope(() => runGatewayRunner({
       runner,
@@ -3309,8 +4512,9 @@ async function runConfiguredRouteUncounted(input: {
         entries,
         model,
         provider,
+        // A User agent's own IDENTITY.md and USER.md, from its folder (#391, design §4.1 rows 13-14).
         identityContext: withoutOwnerProfile(
-          loadRouteIdentityContext({ agentId: input.agentId, config: input.config, configPath: input.configPath }),
+          agentRecord ? loadUserAgentIdentityContext(input.agentId, agentPaths, agentRecord) : loadRouteIdentityContext({ agentId: input.agentId, config: input.config, configPath: input.configPath }),
           input.audience,
         ),
         personaContext: personaResult.context,
@@ -3320,51 +4524,65 @@ async function runConfiguredRouteUncounted(input: {
         connectorContext: input.connectorContext ? { promptText: input.connectorContext } : undefined,
         identityFormation: input.audience === "owner" ? input.identityFormation : undefined,
         // With this install's ids, so a proposal never copies the example's (#160).
-        ownerInstructions: input.audience === "owner" && !input.scope ? personaProposalInstructions(personaComponentCatalogFromConfig(input.config)) : undefined,
+        // A name change (#543): only where this turn may propose one, for an agent the Agents page can rename.
+        ownerInstructions: input.audience === "owner" && !input.scope
+          ? [personaProposalInstructions(personaComponentCatalogFromConfig(input.config), lastPersonaProposalFeedback(entries)), ...(!delegateChild && gatewayRenameTarget(input.config, input.configPath, input.agentId) ? [AGENT_RENAME_PROPOSAL_INSTRUCTIONS] : [])].join("\n\n")
+          : undefined,
         memoryRecall: {
-          enabled: (input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config),
+          // A User agent's Ranked Recall is its record's (#391): on unless its owner turned it off.
+          enabled: capabilities ? capabilities.rankedRecall : (input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config),
           // One query embedding for memory and KB recall (#125 §5).
           provider: ((embedder) => selectMemoryRecallProvider({
-            sqlite: input.config?.memory?.vectorStore === "sqlite-vec" ? createSqliteMemoryRecallProvider({ config: input.config, embeddingProvider: embedder }) : undefined,
-            localDocuments: input.config?.memory?.localDocuments,
+            sqlite: input.config?.memory?.vectorStore === "sqlite-vec" ? createSqliteMemoryRecallProvider({ paths: agentPaths, config: input.config, embeddingProvider: embedder }) : undefined,
+            // The install's own documents are the Admin's: never a User agent's (#391).
+            localDocuments: capabilities ? undefined : input.config?.memory?.localDocuments,
             fileMemory: fileMemoryDocuments,
-            knowledgebases: createKnowledgebaseRecallProvider({
-              config: input.config,
-              only: turnComponents.globalKnowledgebases,
-              step: turnComponents.stepKnowledgebases,
-              private: turnComponents.privateKnowledgebases,
-              embedder,
-            }),
+            knowledgebases: createKnowledgebaseRecallProvider(turnKnowledgebases, { paths: agentPaths, embedder }),
           }))(sharedQueryEmbedder(createMemoryEmbeddingProvider(input.config))),
           config: input.config?.memory?.recall,
           scope: input.recallScope ?? input.scope,
           // A tenant run never gets the owner's chats, whatever its scope holds (#106 review).
-          excludeOwnerTranscripts: input.audience !== "owner",
+          // A User agent's owner recalls their own chats with it, in its own store (#391).
+          excludeOwnerTranscripts: input.audience !== "owner" && input.audience !== "agent_owner",
           // The recall check (#317 PR C): off unless opted into; the owner's own turn only, never a delegated child's.
           check: recallCheckForTurn({ config: input.config, audience: input.audience, delegateChild }, { gate: decisionGate }),
+          paths: agentPaths,
         },
         invariants: {
           enabled: input.config?.memory?.invariants?.enabled !== false,
           // Owner-authored rules reach a non-owner turn only when marked
           // `invariant_audience: all` (#61).
-          documents: [...(input.config?.memory?.localDocuments ?? []), ...fileMemoryDocuments].filter(
-            (document) => input.audience === "owner" || document.metadata?.invariantAudience === "all",
+          // A User agent's own memory files are its owner's; the install's local documents never reach it (#391).
+          documents: [...(capabilities ? [] : input.config?.memory?.localDocuments ?? []), ...fileMemoryDocuments].filter(
+            (document) => input.audience === "owner" || input.audience === "agent_owner" || document.metadata?.invariantAudience === "all",
           ),
           maxPromptTokens: input.config?.memory?.invariants?.maxPromptTokens,
         },
         memoryIndex: {
-          enabled: input.audience === "owner" && input.config?.memory?.index?.enabled !== false,
+          enabled: (input.audience === "owner" || input.audience === "agent_owner") && input.config?.memory?.index?.enabled !== false,
           documents: fileMemoryDocuments,
           maxPromptTokens: input.config?.memory?.index?.maxPromptTokens,
         },
         // Installed skills (#104): the owner's turns, and toolSenders' turns.
         // Proposing a skill stays the owner's (allowSkill below).
         // With skills on demand (#342 item 5), a catalog the agent loads from with skill_load.
-        skills: { enabled: toolsAllowed, skillsDir, only: turnComponents.skills, loadOnDemand: skillsCatalog },
+        // What happened to the skill proposal in the agent's last reply (#448), on a turn that may propose one.
+        // The "Available to turn on" block (#462); a turn with skills in full is recorded, since nothing it uses is loaded.
+        skills: {
+          enabled: toolsAllowed,
+          skillsDir,
+          only: turnComponents.skills,
+          loadOnDemand: skillsCatalog,
+          listAvailable: skillsListAvailable(input.config),
+          describeTool: skillDescribeForTurn({ config: input.config, toolsAllowed, skillsDir, only: turnComponents.skills }),
+          ...(skillsComesWith ? { comesWith: skillsComesWith } : {}),
+          onFullForm: () => noteSkillUsageWrite(recordMindStoneSkillsFullForm(skillsDir)),
+          ...(input.audience === "owner" ? { lastProposalFeedback: lastSkillProposalFeedback(entries) } : {}),
+        },
         // The conversation's working note (#201), after the stable prefix and before recall.
-        workingNote: workingNotePromptFor(input.config, input.sessionKey, ownerLearningTurn),
+        workingNote: workingNotePromptFor(input.config, input.sessionKey, ownerLearningTurn, agentPaths),
         // The conversation's plan (#342 item 3), the agent's own todo list, beside the working note.
-        todoPlan: todoPromptFor({ config: input.config, mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild, sessionKey: input.sessionKey }, todoTakenBack),
+        todoPlan: todoPromptFor({ config: input.config, mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild, sessionKey: input.sessionKey }, todoTakenBack, agentPaths),
         signal: run.abortController.signal,
         // The tools are a function in the metadata: the executor adds them; metadata written as JSON leaves it out.
         metadata: turnTools.length > 0 ? { ...turnMetadata, [DELEGATE_TOOLS_METADATA_KEY]: () => turnTools } : turnMetadata,
@@ -3394,7 +4612,7 @@ async function runConfiguredRouteUncounted(input: {
         runId: run.id,
         source,
         metadata: { event: "persona_load_failed", personaId: personaResult.resolution?.personaId, reason: personaResult.resolution?.reason },
-      });
+      }, { paths: agentPaths });
     }
     if (route.identityFormation?.enabled) {
       appendTranscriptEntry({
@@ -3405,7 +4623,7 @@ async function runConfiguredRouteUncounted(input: {
         runId: run.id,
         source,
         metadata: { event: "identity_formation_prompted", mode: route.identityFormation.mode, durable: false },
-      });
+      }, { paths: agentPaths });
     }
     if (route.handoffReplay) {
       appendTranscriptEntry({
@@ -3425,7 +4643,7 @@ async function runConfiguredRouteUncounted(input: {
           },
           durable: false,
         },
-      });
+      }, { paths: agentPaths });
       const maintenance = planPostCompactMaintenance({
         sessionKey: input.sessionKey,
         agentId: input.agentId,
@@ -3441,7 +4659,7 @@ async function runConfiguredRouteUncounted(input: {
         runId: run.id,
         source,
         metadata: maintenance,
-      });
+      }, { paths: agentPaths });
     }
 
     // The context events say what happened to what the model was sent (#510). On the pi-session route the model
@@ -3449,7 +4667,7 @@ async function runConfiguredRouteUncounted(input: {
     // window above measures the MindStone transcript, which isn't what was sent, so it records nothing there.
     if (provider.id === "pi-session") {
       for (const entry of piSessionContextEvents(route.result.raw)) {
-        appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: entry.text, runId: run.id, source, metadata: entry.metadata });
+        appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: entry.text, runId: run.id, source, metadata: entry.metadata }, { paths: agentPaths });
       }
     } else if (route.promptWindow.pruneEvent) {
       appendTranscriptEntry({
@@ -3460,15 +4678,15 @@ async function runConfiguredRouteUncounted(input: {
         runId: run.id,
         source,
         metadata: route.promptWindow.pruneEvent,
-      });
+      }, { paths: agentPaths });
     }
     const autoCompactEvent = route.promptWindow.autoCompactEvent;
     if (autoCompactEvent) {
       await inCallScope(() => appendAutoCompactTranscriptEvent({
         sessionKey: input.sessionKey,
         agentId: input.agentId,
-        // A non-owner session never writes the shared handoff file (#61).
-        event: input.audience === "owner"
+        // A non-owner session never writes the shared handoff file (#61). A User agent's owner writes its own (#391).
+        event: input.audience === "owner" || input.audience === "agent_owner"
           ? autoCompactEvent
           : { ...autoCompactEvent, emergencyAutoHandoff: false },
         entries: route.promptWindow.entries,
@@ -3480,6 +4698,7 @@ async function runConfiguredRouteUncounted(input: {
         signal: run.abortController.signal,
         // The handoff's tail is copied from the transcript (refused and taken-back messages included): its level covers them.
         ...(classified ? { classificationLevel: handoffLevelFor(classified.loaded.policy, classified.fullLedger.level, route.promptWindow.entries) } : {}),
+        paths: agentPaths,
       }));
     }
 
@@ -3501,7 +4720,7 @@ async function runConfiguredRouteUncounted(input: {
           promptTokens: route.invariants.tokens,
           admissions: route.invariants.admissions,
         },
-      });
+      }, { paths: agentPaths });
     }
 
     if (route.memoryIndex && route.memoryIndex.total > 0) {
@@ -3521,7 +4740,7 @@ async function runConfiguredRouteUncounted(input: {
           total,
           promptTokens: route.memoryIndex.tokens,
         },
-      });
+      }, { paths: agentPaths });
     }
 
     if (route.memoryRecall?.hits.length) {
@@ -3553,11 +4772,11 @@ async function runConfiguredRouteUncounted(input: {
             source: typeof hit.metadata?.sessionKey === "string" ? hit.metadata.sessionKey : hit.kind,
           })),
         },
-      });
+      }, { paths: agentPaths });
     }
     // Each injected memory's latest recall (#188 follow-up): after this turn's own work, never in its way.
     if (route.memoryRecall?.hits.length) {
-      scheduleLastRecalled(route.memoryRecall.hits, { config: input.config, callerKey: weightingCallerKeyOfTurn(input.metadata), audience: input.audience, scoped: Boolean(input.scope), delegateChild });
+      scheduleLastRecalled(route.memoryRecall.hits, { config: input.config, paths: agentPaths, callerKey: weightingCallerKeyOfTurn(input.metadata), audience: input.audience, scoped: Boolean(input.scope), delegateChild });
     }
 
     if (route.memoryRecall?.check) {
@@ -3571,7 +4790,7 @@ async function runConfiguredRouteUncounted(input: {
         runId: run.id,
         source,
         metadata: { event: "memory_recall_check", purpose: "recall_relevance", ...check },
-      });
+      }, { paths: agentPaths });
     }
 
     const runnerStreamTranscriptEvents = appendRunnerStreamTranscriptEvents({
@@ -3582,34 +4801,124 @@ async function runConfiguredRouteUncounted(input: {
       streamEvents,
       streamOptions,
       scope: input.scope,
+      paths: agentPaths,
     });
+
+    // What this turn may propose: the same flags for the repair and the discipline below.
+    // Only the owner's turns may propose a persona (#105).
+    const allowPersona = input.audience === "owner" && !input.scope;
+    const allowSkill = input.audience === "owner";
+    // A domain for the sandbox (#220): the owner's turns, when their tools run in the sandbox.
+    // ... and only when the stack has the egress proxy (the gateway writes its allow-list).
+    const allowNetwork = input.audience === "owner" && !input.scope && input.config?.sandbox?.enabled === true && Boolean(process.env.MINDSTONE_EGRESS_ALLOW_FILE);
+    // The agent's own name change (#543): the owner's chat turns only (a delegated child's reply proposes nothing, below).
+    // Never a User agent's turn (agent_owner): its owner has no route to decide one yet, so the block is refused there.
+    const allowRename = input.audience === "owner" && !input.scope;
+    const repeatedBlocksOnce = input.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true;
+    const componentCatalog = () => personaComponentCatalogFromConfig(input.config);
+
+    // Same-turn repair of an invalid proposal block (#448): a block refused for what it holds gets one corrected
+    // try, through an isolated brief call, before the reply is stored. Never on a delegated child's turn, a
+    // non-owner's turn, a stopped turn, or a reply cut at the length limit (its block may simply be unfinished); never
+    // when every block is valid; and only where the model is a Pi provider.
+    let replyText = route.result.text;
+    const repairCandidates: ProposalRepairCandidate[] = proposalRepairMayRun({
+      delegateChild,
+      audience: input.audience,
+      routingMode: resolveRoutingMode(input.config),
+      stopped: run.abortController.signal.aborted,
+      stopReason: resultStopReason(route.result),
+    })
+      ? proposalRepairCandidates(replyText, { allowPersona, allowSkill, allowNetwork, repeatedBlocksOnce, componentCatalog })
+      : [];
+    // What the repair did, for the audit and the journey's measure (the kinds, the outcome, how long, why an
+    // answer was refused; no block text). Written after the discipline: `repaired` only when a card was made.
+    type RepairOutcome = "repaired" | "still_invalid" | "refused" | "no_block" | "failed";
+    let repairReport: { started: number; kinds: RepairableProposalKind[]; outcome: RepairOutcome; refusals: string[]; failure?: string } | undefined;
+    const writeRepairEvent = (report: NonNullable<typeof repairReport>, outcome: RepairOutcome, stillInvalid: readonly string[]) => {
+      appendTranscriptEntry({
+        sessionKey: input.sessionKey,
+        agentId: input.agentId,
+        role: "event",
+        text: `Proposal repair: ${outcome} (${report.kinds.join(", ")})`,
+        runId: run.id,
+        source,
+        metadata: {
+          event: "proposal_repair",
+          outcome,
+          kinds: report.kinds,
+          stillInvalid,
+          ms: Date.now() - report.started,
+          ...(report.refusals.length ? { refusals: report.refusals.map((line) => line.slice(0, 200)) } : {}),
+          ...(report.failure ? { failure: report.failure.slice(0, 200) } : {}),
+        },
+      }, { paths: agentPaths });
+      console.info(`[mindstone] proposal repair ${outcome} (${report.kinds.join(", ")}) in run ${run.id}`);
+    };
+    if (repairCandidates.length > 0) {
+      const report: NonNullable<typeof repairReport> = { started: Date.now(), kinds: repairCandidates.map((candidate) => candidate.kind), outcome: "failed", refusals: [] };
+      repairReport = report;
+      try {
+        const answer = await proposalRepairAnswer(input.config, model.id, proposalRepairRequest(repairCandidates, report.kinds.includes("persona") ? componentCatalog() : undefined), run.abortController.signal);
+        const read = readProposalRepair(answer, repairCandidates);
+        report.refusals = read.refused.map((refused) => `${refused.kind}: ${refused.reason}`);
+        const rebuilt = replyWithRepairedBlocks(replyText, repairCandidates, read.repaired);
+        if (rebuilt && "reply" in rebuilt) {
+          replyText = rebuilt.reply;
+          // Settled after the discipline: `repaired` when every kind made its card.
+          report.outcome = "still_invalid";
+        } else {
+          if (rebuilt) report.refusals.push(rebuilt.refusal);
+          report.outcome = report.refusals.length ? "refused" : "no_block";
+        }
+      } catch (repairError) {
+        report.failure = repairError instanceof Error ? repairError.message : String(repairError);
+      }
+      // Stopped while the repair ran: the turn is a stopped turn, and nothing in it is put up for approval. The
+      // event is still written, so the measure counts the repair (#536 review).
+      if (run.abortController.signal.aborted) {
+        writeRepairEvent({ ...report, failure: "stopped" }, "failed", report.kinds);
+        throw new Error("the turn was stopped while a proposal was being repaired");
+      }
+    }
 
     // Action-proposal discipline (issues #21/#22) — same shared step as the
     // core chat turn: proposal blocks become pending ProposedActions + audit
     // events; the assistant entry gets the stripped text.
     // A delegated agent's reply proposes nothing (#177): its blocks are taken out and nothing is
     // recorded. The asking agent is told, and proposes them itself if they should be done.
-    const proposalDiscipline = delegateChild ? stripChildProposals(route.result.text, route.result.content, input.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true) : applyActionProposalDiscipline({
-      replyText: route.result.text,
+    const proposalDiscipline = delegateChild ? stripChildProposals(route.result.text, route.result.content, repeatedBlocksOnce) : applyActionProposalDiscipline({
+      paths: agentPaths,
+      replyText,
       content: route.result.content,
       // A streamed turn's reply is every part the model wrote, a broken-off call's text and its retry's included.
-      repeatedBlocksOnce: input.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true,
+      repeatedBlocksOnce,
       sessionKey: input.sessionKey,
       agentId: input.agentId,
+      // A User agent's proposals are its owner's alone (#391, design §4.1 row 19).
+      ...(input.audience === "agent_owner" ? { ownerKey: consoleUserOwnerKey(agentOwnerOfTurn(input.metadata)?.userId ?? "") } : {}),
+      // A User agent's owner can't act through the install's connectors (#391).
+      allowConnectorMutations: input.audience !== "agent_owner",
       origin: source?.substrate ?? "gateway",
       source,
       runId: run.id,
-      // Only the owner's turns may propose a persona (#105).
-      allowPersona: input.audience === "owner" && !input.scope,
-      allowSkill: input.audience === "owner",
-      // A domain for the sandbox (#220): the owner's turns, when their tools run in the sandbox.
-      // ... and only when the stack has the egress proxy (the gateway writes its allow-list).
-      allowNetwork: input.audience === "owner" && !input.scope && input.config?.sandbox?.enabled === true && Boolean(process.env.MINDSTONE_EGRESS_ALLOW_FILE),
+      allowPersona,
+      allowSkill,
+      allowNetwork,
       egressAllowed: () => sandboxEgressAllowList(input.config).allow,
-      componentCatalog: () => personaComponentCatalogFromConfig(input.config),
+      allowRename,
+      currentName: () => gatewayRenameTarget(input.config, input.configPath, input.agentId),
+      componentCatalog,
       // Where to decide a recorded proposal, said by the surface (#272, #298).
       approvalsNote: approvalsNoteFor(source, input.audience, input.scope, input.repliesHeldForApproval),
+      // A refused persona proposal is in the gateway's log too, not only the transcript (#416).
+      logProposal: (line) => console.info(line),
     });
+
+    if (repairReport) {
+      const stillInvalid = proposalRepairUnrecorded(repairReport.kinds, route.result.text, proposalDiscipline.proposals, repeatedBlocksOnce);
+      writeRepairEvent(repairReport, repairReport.outcome === "still_invalid" && stillInvalid.length === 0 ? "repaired" : repairReport.outcome, stillInvalid);
+    }
 
     // Which of the answering persona's components were in play (#125). A
     // step's KB ids that match nothing are named; on a turn without recall
@@ -3620,7 +4929,7 @@ async function runConfiguredRouteUncounted(input: {
           route.skills,
           privateKnowledgebasesAllowed(input.audience)
             ? unknownKnowledgebaseIds(turnComponents.stepKnowledgebases, [
-                knowledgebasesDirFromConfig(input.config),
+                turnKnowledgebases.installDir,
                 // The persona's own folder, even when its private KBs weren't
                 // searched (a link): an id that exists isn't a typo.
                 personaResult.persona ? personaKnowledgebasesDir(personaResult.persona.dir) : undefined,
@@ -3648,6 +4957,8 @@ async function runConfiguredRouteUncounted(input: {
         // How many proposal blocks the reply carried: a connector tells a
         // proposal-only reply (deliberately silent) from no answer.
         ...(proposalDiscipline.proposals.length ? { proposals: proposalDiscipline.proposals.length } : {}),
+        // Which they were (#786): a Teams owner turn's reply carries a card for one. Ids and kinds only.
+        ...(proposalDiscipline.proposals.length ? { proposalIds: proposalDiscipline.proposals.map((proposal) => ({ id: proposal.id, kind: proposal.kind })) } : {}),
         provider: provider.id,
         model: model.id,
         usage: route.result.usage,
@@ -3669,11 +4980,13 @@ async function runConfiguredRouteUncounted(input: {
         ...(input.scope ? { scope: input.scope } : {}),
         providerDiagnostics: maskDiagnosticErrors(providerDiagnosticsFromChatResult(route.result)),
       },
-    });
+    }, { paths: agentPaths });
     runManager.complete(run.id);
-    if (classified) recordClassifiedContent(classified, entries, source, [{ text: assistantEntry.text ?? "", level: classified.ledger.level }]);
-    queueRecallIndex(input.config, input.sessionKey);
+    if (classified) recordClassifiedContent(classified, entries, source, agentPaths, [{ text: assistantEntry.text ?? "", level: classified.ledger.level }]);
+    queueRecallIndex(input.config, agentPaths, input.sessionKey);
     if (input.audience === "owner") queueKnowledgebaseReembed(input.config);
+    // A User agent's own turn: its own store's Documents only (#767).
+    else if (input.audience === "agent_owner" && isUserAgentStore(agentPaths)) queueKnowledgebaseReembed(input.config, agentPaths);
     // Learning from the turn (#317 phase 2): the owner's own unscoped pi-session turn, after its reply.
     if (ownerLearningTurn) {
       const userEntry = [...entries].reverse().find((entry) => entry.role === "user");
@@ -3686,7 +4999,7 @@ async function runConfiguredRouteUncounted(input: {
       // runs whenever the note is on in the config or a note file exists (a refused decision model never skips it);
       // only asking the decision model waits for a refusal to lift.
       const noteConfigured = workingNoteConfiguredOn(input.config);
-      if (noteConfigured || existsSync(workingNoteFile(input.sessionKey))) {
+      if (noteConfigured || existsSync(workingNoteFile(input.sessionKey, agentPaths))) {
         try {
           // An edit or a regenerate that settled: the taken-back owner messages (named by entry id in the
           // conversation's path; by hash for a path from before ids) leave the note's queue, and an item made only
@@ -3699,16 +5012,16 @@ async function runConfiguredRouteUncounted(input: {
           // clear with no config change (models.json fixed, the provider added), and they are read once it does.
           // While nothing reads them the queue is capped at its ceiling, and that is logged once per conversation.
           if (!noteConfigured) {
-            noteState = readWorkingNote(input.sessionKey);
+            noteState = readWorkingNote(input.sessionKey, agentPaths);
           } else if (ownerWordsOnly && userEntry && !movedToThisTurn) {
-            const added = addWorkingNotePending(input.sessionKey, userEntry.id);
+            const added = addWorkingNotePending(input.sessionKey, userEntry.id, agentPaths);
             noteState = added.state;
-            if (added.dropped && !workingNoteCeilingLogged.has(input.sessionKey)) {
-              workingNoteCeilingLogged.add(input.sessionKey);
+            if (added.dropped && !workingNoteCeilingLogged.has(storeSessionKey(agentPaths, input.sessionKey))) {
+              workingNoteCeilingLogged.add(storeSessionKey(agentPaths, input.sessionKey));
               console.warn(`[mindstone] the working note's queue passed its ceiling: the oldest unread owner messages are dropped as new ones arrive (they stay recallable; logged once per conversation)`);
             }
           } else {
-            noteState = readWorkingNote(input.sessionKey);
+            noteState = readWorkingNote(input.sessionKey, agentPaths);
           }
           const due = workingNoteUpdateDue({
             pending: noteState.pending,
@@ -3718,7 +5031,7 @@ async function runConfiguredRouteUncounted(input: {
             // Data classification (#324 PR 3, M11): the decision model and the writer must be cleared for the conversation.
             const noteSettings = workingNoteSettings(input.config);
             const noteClassification = classified ? backgroundClassification({ classified, models: [noteSettings.decisionModel, noteSettings.writerModel ?? route.result.model?.id], purpose: "working_note", sessionKey: input.sessionKey, memoryCap: true }) : undefined;
-            workingNoteMaintainer.enqueue({ config: input.config, sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, source, chatModel: route.result.model?.id, ...(noteClassification ? { classification: noteClassification } : {}) });
+            workingNoteMaintainer.enqueue({ config: input.config, paths: agentPaths, sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, source, chatModel: route.result.model?.id, ...(noteClassification ? { classification: noteClassification } : {}) });
           }
         } catch (error) {
           console.warn(`[mindstone] the working note was not updated after this turn: ${error instanceof Error ? error.message : String(error)}`);
@@ -3727,6 +5040,7 @@ async function runConfiguredRouteUncounted(input: {
       if (userEntry && trustedOwnerMessage) {
         memoryLearning.enqueue({
           config: input.config,
+          paths: agentPaths,
           sessionKey: input.sessionKey,
           agentId: input.agentId,
           runId: run.id,
@@ -3743,12 +5057,13 @@ async function runConfiguredRouteUncounted(input: {
     }
     // The automatic use check (#199 part 1, opt-in): the owner's own unscoped turn from the Console or the chat APIs,
     // not a delegated child's, with memories injected; queued after the reply (experiential-weighting.ts).
-    if (input.audience === "owner" && !input.scope && !delegateChild && route.memoryRecall?.hits.length) {
+    if ((input.audience === "owner" || input.audience === "agent_owner") && !input.scope && !delegateChild && route.memoryRecall?.hits.length) {
       const weighUser = [...entries].reverse().find((entry) => entry.role === "user");
       if (weighUser && learningSourceAllowed(weighUser.source) && !learningTurnHasOutsideText(entries, weighUser)) {
         const weighSettings = experientialWeightingSettings(input.config);
         experientialWeighting.enqueue({
           config: input.config,
+          paths: agentPaths,
           sessionKey: input.sessionKey,
           agentId: input.agentId,
           runId: run.id,
@@ -3771,6 +5086,9 @@ async function runConfiguredRouteUncounted(input: {
         provider: provider.id,
         model: model.id,
         runner: route.runner,
+        // The turn's last model call broke off (#551): what it wrote before that is not a finished answer,
+        // and neither answer path may say it was. Said here once, so the two read one signal.
+        ...(turnResultCutOff(route.result) ? { cutOff: true } : {}),
         ...(classified ? { classification: classificationResponseField(classified.outcome) } : {}),
         ...(delegateChild && "dropped" in proposalDiscipline && proposalDiscipline.dropped ? { delegateProposalsDropped: true } : {}),
         // The identity files' paths on the host are the owner's to see; anyone else gets the rest.
@@ -3835,29 +5153,48 @@ async function runConfiguredRouteUncounted(input: {
     if (classified && callScope?.refused && isClassificationRefusal(error) && !(error instanceof PiSessionRewindRequiredError) && !(error instanceof ClassificationModelCheckError)) {
       const stopped = callScope.refused;
       try {
-        if (stopped.why === "payload") raiseConversationLevel(classification.policy, { sessionKey: input.sessionKey, level: stopped.level, reasons: stopped.reasons, surface: classificationSurface, ...(input.rotationBase ? { rotationBase: input.rotationBase } : {}) });
+        if (stopped.why === "payload") raiseConversationLevel(classification.policy, { sessionKey: input.sessionKey, level: stopped.level, reasons: stopped.reasons, surface: classificationSurface, ...(input.rotationBase ? { rotationBase: input.rotationBase } : {}) }, { paths: agentPaths });
       } catch (raiseError) {
         console.warn(`[mindstone] the conversation's classification level could not be raised after a stopped call: ${raiseError instanceof Error ? raiseError.message : String(raiseError)}`);
       }
       const refusal: PreflightOutcome = { outcome: "refuse", requestedModel: stopped.model, why: "uncleared", level: stopped.level, reasons: stopped.reasons.length ? stopped.reasons : [...classified.fullLedger.reasons], ruleId: stopped.why === "payload" ? "backstop.payload" : `runtime.${stopped.why}` };
-      return refuseClassifiedTurn({ input, classified: { ...classified, outcome: refusal }, outcome: refusal, entries, source, provider: provider.id, surface: classificationSurface, runId: run.id });
+      return refuseClassifiedTurn({ input, classified: { ...classified, outcome: refusal }, outcome: refusal, entries, source, provider: provider.id, surface: classificationSurface, runId: run.id, paths: agentPaths });
     }
     if (classified && (error instanceof PiSessionRewindRequiredError || error instanceof ClassificationModelCheckError)) {
       // The model check names the model the turn would actually have reached and the level it found.
       const checked = error instanceof ClassificationModelCheckError ? error : undefined;
       // Nothing was sent: the raise this turn recorded before the run goes too.
       try {
-        dropConversationRaise({ sessionKey: input.sessionKey, runId: raiseToken });
+        dropConversationRaise({ sessionKey: input.sessionKey, runId: raiseToken }, { paths: agentPaths });
       } catch (dropError) {
         console.warn(`[mindstone] a refused turn's classification raise could not be removed: ${dropError instanceof Error ? dropError.message : String(dropError)}`);
       }
       const refusal: PreflightOutcome = { outcome: "refuse", requestedModel: checked?.model ?? requestedModelId, why: "uncleared", level: checked?.level ?? classified.fullLedger.level, reasons: classified.fullLedger.reasons, ruleId: checked ? "model_check" : classified.outcome.ruleId };
-      return refuseClassifiedTurn({ input, classified: { ...classified, outcome: refusal }, outcome: refusal, entries, source, provider: provider.id, surface: classificationSurface, runId: run.id });
+      return refuseClassifiedTurn({ input, classified: { ...classified, outcome: refusal }, outcome: refusal, entries, source, provider: provider.id, surface: classificationSurface, runId: run.id, paths: agentPaths });
     }
     // A model that never answered (#147): the provider's words are kept with credentials masked, then cut.
     const modelFailed = error instanceof PiSessionModelCallFailedError;
-    const text = modelFailed ? maskInlineSecrets(error.message).slice(0, 520) : error instanceof Error ? error.message : String(error);
-    if (modelFailed) console.warn(`[mindstone] [route] run ${run.id} failed (${provider.id}/${model.id}): ${text}`);
+    // A provider refusing the turn because the account is out of quota (#582) is its own answer: recognized from the
+    // failure's own text, before that text is masked, and nothing of it is stored, logged or sent. It answers a 429
+    // with code provider_quota and a text written for the asker, and it is never retried (the session stops the retry
+    // Pi would otherwise make, in pi-session-executor.ts).
+    const quotaKind = modelFailed ? providerQuotaKind(error.message) : undefined;
+    if (quotaKind) {
+      return refuseQuotaTurn({ input, agentPaths, source, runId: run.id, providerId: provider.id, modelId: model.id, kind: quotaKind });
+    }
+    // A key refusal the gateway built is kept whole (routingFailureMessage gives the owner up to 1500 characters of
+    // it); a provider's words keep their cap.
+    const text = modelFailed ? keyRefusalText(error.message, 1520) ?? maskInlineSecrets(error.message).slice(0, 520) : error instanceof Error ? error.message : String(error);
+    // The log never carries a provider's words (#642). A refusal this process built is logged after the gateway's own
+    // prefix, as the failure says it: the refusal is taken from the failure alone, because what is around it can be
+    // Pi's or a provider's text (a refusal inside Pi's error). Otherwise the gateway's own words for a model that wrote
+    // nothing, or the failure's HTTP status, a known error code and its length (compactionErrorText). The transcript
+    // entry below keeps the masked text.
+    if (modelFailed) {
+      const builtRefusal = keyRefusalIn(error.message);
+      const logged = builtRefusal !== undefined ? `${PI_SESSION_MODEL_CALL_FAILED_PREFIX}${builtRefusal}`.slice(0, 1520) : compactionErrorText(error.message);
+      console.warn(`[mindstone] [route] run ${run.id} failed (${provider.id}/${model.id}): ${logged}`);
+    }
     const entry = appendTranscriptEntry({
       sessionKey: input.sessionKey,
       agentId: input.agentId,
@@ -3866,7 +5203,7 @@ async function runConfiguredRouteUncounted(input: {
       source,
       runId: run.id,
       metadata: { event: "routing_failed", provider: provider.id, model: model.id, ...(input.scope ? { scope: input.scope } : {}) },
-    });
+    }, { paths: agentPaths });
     const noText = error instanceof PiSessionModelNoTextError;
     return { routed: true, status: 500, body: { ok: false, runId: run.id, error: entry.text, ...(modelFailed ? { code: MODEL_CALL_FAILED_CODE } : {}), ...(noText ? { reason: MODEL_NO_TEXT_REASON } : {}), entry } };
   } finally {
@@ -3878,6 +5215,8 @@ async function runConfiguredRouteUncounted(input: {
 type GatewayRpcExecution = {
   status: number;
   body: unknown;
+  /** Extra response headers (HTTP only; a WebSocket frame has none). */
+  headers?: Record<string, string>;
 };
 
 async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExecution> {
@@ -3888,8 +5227,12 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     return { status: 400, body: rpcError(id, "invalid_request", "method is required") };
   }
 
+  // Admin surfaces must not serve Users' chats (#394): where signed identity is enforced, these methods never name or
+  // list a User's Console conversation, by the key the caller names or the key it resolves to.
+  const sessionRefused = () => ({ status: 403, body: rpcError(id, USER_SESSION_REFUSED.code, USER_SESSION_REFUSED.error) });
   if (method === "chat.sessions") {
-    return { status: 200, body: rpcSuccess(id, { sessions: listTranscriptSessions() }) };
+    // The default store's sessions (#391): a User agent's are listed once its owner can be checked (#531).
+    return { status: 200, body: rpcSuccess(id, { sessions: sessionsForInstallCaller(loadGatewayConfig().config, listTranscriptSessions({ paths: defaultAgentPaths() })) }) };
   }
 
   if (method === "chat.history") {
@@ -3905,10 +5248,16 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       senderId: params.senderId,
       threadId: params.threadId,
     });
+    if (refusesUserSession(loadedConfig.config, params.sessionKey, sessionKey)) return sessionRefused();
+    // An agent with no store this request may use (#391): refused, and nothing is read.
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, params.sessionKey)) return { status: 400, body: rpcError(id, RESERVED_SESSION_KEY_CODE, RESERVED_SESSION_KEY_TEXT) };
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
+    if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.history
     const limit = typeof params.limit === "number" ? params.limit : undefined;
     return {
       status: 200,
-      body: rpcSuccess(id, { sessionKey, entries: readTranscriptEntries(sessionKey, limit ? { limit } : {}) }),
+      body: rpcSuccess(id, { sessionKey, entries: readTranscriptEntries(sessionKey, { ...(limit ? { limit } : {}), paths: store.paths }) }),
     };
   }
 
@@ -3917,10 +5266,16 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     const agentId = typeof params.agentId === "string" ? params.agentId.trim() : "default";
     const source = gatewayTranscriptSource({ substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: params.sessionKey, agentId, substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
+    if (refusesUserSession(loadedConfig.config, params.sessionKey, sessionKey)) return sessionRefused();
     const message = typeof params.message === "string" ? params.message : typeof params.text === "string" ? params.text : "";
     if (!message.trim()) {
       return { status: 400, body: rpcError(id, "invalid_request", "message is required") };
     }
+    // An agent with no store this request may use (#391): refused before anything is stored.
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, params.sessionKey)) return { status: 400, body: rpcError(id, RESERVED_SESSION_KEY_CODE, RESERVED_SESSION_KEY_TEXT) };
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
+    if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.inject
     // An injected entry is at `injectLevel`, raised by detectors (§2.3).
     const injectedLabel = labelEntry(classificationPolicyFor(loadedConfig.config).policy, { text: labelMessage(params.label, message), floor: classificationPolicyFor(loadedConfig.config).policy.injectLevel });
     const entry = appendTranscriptEntry({
@@ -3931,18 +5286,38 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       source,
       metadata: { source: "gateway-rpc", method: "chat.inject", threadId: stringParam(params.threadId) },
       ...(injectedLabel ? { classification: injectedLabel } : {}),
-    });
+    }, { paths: store.paths });
     return { status: 200, body: rpcSuccess(id, { ok: true, entry }) };
   }
 
   if (method === "chat.send") {
     const loadedConfig = loadGatewayConfig();
-    const agentId = typeof params.agentId === "string" ? params.agentId.trim() : "default";
+    // The agent id as sent (#779): absent is `default`; a blank string and any other id are not trimmed (the turn id rule below).
+    const agentId = requestedRpcAgentId(params.agentId);
     const source = gatewayTranscriptSource({ substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: params.sessionKey, agentId, substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
+    if (refusesUserSession(loadedConfig.config, params.sessionKey, sessionKey)) return sessionRefused();
     const message = typeof params.message === "string" ? params.message : typeof params.text === "string" ? params.text : "";
     if (!message.trim()) {
       return { status: 400, body: rpcError(id, "invalid_request", "message is required") };
+    }
+    // An agent with no store this request may use (#391): refused before anything is stored. Resolved once: every
+    // read and write below, and the turn, use this store.
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, params.sessionKey)) return { status: 400, body: rpcError(id, RESERVED_SESSION_KEY_CODE, RESERVED_SESSION_KEY_TEXT) };
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
+    if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.send
+    // A removed agent (#675): refused before anything is stored, the same body over HTTP and the WebSocket.
+    const rpcRemoved = removedAgentFor(loadedConfig.config, agentId);
+    if (rpcRemoved) {
+      logAgentRemoved("gateway-rpc", agentId);
+      const refusal = removedAgentRefusal(rpcRemoved);
+      return { status: AGENT_REMOVED_STATUS, headers: AGENT_REMOVED_HEADERS, body: rpcError(id, refusal.code, refusal.text) };
+    }
+    // The turn id rule (#779, turn-id-rule.ts): the same rule as /chat/send, the same body over HTTP and the WebSocket.
+    if (agentIdRefused(loadedConfig.config, agentId)) { // rpc chat.send id rule
+      logAgentRemoved("gateway-rpc", agentId, undefined, undefined, MODEL_NOT_LISTED_CODE);
+      return { status: 404, body: rpcError(id, MODEL_NOT_LISTED_CODE, AGENT_NOT_CONFIGURED_TEXT) };
     }
     const userLabel = labelEntry(classificationPolicyFor(loadedConfig.config).policy, { text: message });
     const userEntry = appendTranscriptEntry({
@@ -3953,26 +5328,34 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       source,
       metadata: { source: "gateway-rpc", method: "chat.send", threadId: stringParam(params.threadId) },
       ...(userLabel ? { classification: userLabel } : {}),
-    });
-    const routed = await runConfiguredRoute({ sessionKey, agentId, audience: "owner", config: loadedConfig.config, configPath: loadedConfig.path });
+    }, { paths: store.paths });
+    const routed = await runConfiguredRoute({ sessionKey, agentId, agentPaths: store.paths, audience: "owner", config: loadedConfig.config, configPath: loadedConfig.path });
+    if (routed.routed && providerQuotaAnswered(routed.body)) {
+      // The provider refused the turn because the account is out of quota (#582): a 429 `provider_quota`, as the setup
+      // answer above is a 503, so a client reads the code and the text rather than a routing failure. The entries are
+      // the message and the turn's own event, whose text is the refusal written for this asker.
+      const failure = modelCallFailureAnswer(routed.status, routed.body, "owner");
+      const quotaEntry = (routed.body as { entry?: TranscriptEntry }).entry;
+      return {
+        status: failure.status,
+        headers: failureHeaders(routed.body),
+        body: {
+          ...(rpcError(id, failure.code, failure.message) as Record<string, unknown>),
+          persisted: true,
+          entries: [...(quotaEntry ? [userEntry, quotaEntry] : [userEntry])],
+        },
+      };
+    }
     if (routed.routed) {
       return { status: routed.status, body: rpcSuccess(id, { persisted: true, userEntry, ...routed.body as Record<string, unknown> }) };
     }
-    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, audience: "owner" });
-    const eventEntry = appendTranscriptEntry({
-      sessionKey,
-      agentId,
-      role: "event",
-      text: "MindStone routing is not implemented yet; message persisted but no assistant run was started.",
-      parentId: userEntry.id,
-      source,
-      metadata: { event: "routing_not_implemented", source: "gateway-rpc", method: "chat.send", threadId: stringParam(params.threadId) },
-    });
+    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, audience: "owner", paths: store.paths });
+    const eventEntry = recordSetupIncomplete({ sessionKey, agentId, audience: "owner", source, parentId: userEntry.id, paths: store.paths, metadata: { source: "gateway-rpc", method: "chat.send", threadId: stringParam(params.threadId) } });
     return {
-      status: 200,
-      body: rpcSuccess(id, {
-        ok: false,
-        code: "not_implemented",
+      status: SETUP_INCOMPLETE_STATUS,
+      headers: SETUP_INCOMPLETE_HEADERS,
+      body: {
+        ...(rpcError(id, SETUP_INCOMPLETE_CODE, setupIncompleteText("owner")) as Record<string, unknown>),
         persisted: true,
         promptWindow: {
           mode: promptWindow.policy.mode,
@@ -3984,7 +5367,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
           autoCompact: promptWindow.autoCompactEvent,
         },
         entries: [userEntry, eventEntry],
-      }),
+      },
     };
   }
 
@@ -3993,7 +5376,13 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     const agentId = typeof params.agentId === "string" ? params.agentId.trim() : "default";
     const source = gatewayTranscriptSource({ substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: params.sessionKey, agentId, substrate: "gateway-rpc", channel: "webchat", chatType: "internal", senderId: params.senderId, threadId: params.threadId });
-    const abort = abortGatewayRuns(sessionKey, params.runId);
+    if (refusesUserSession(loadedConfig.config, params.sessionKey, sessionKey)) return sessionRefused();
+    // An agent with no store this request may use (#391): refused before anything is stopped or stored.
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, params.sessionKey)) return { status: 400, body: rpcError(id, RESERVED_SESSION_KEY_CODE, RESERVED_SESSION_KEY_TEXT) };
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
+    if (!store.ok) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) }; // rpc chat.abort
+    const abort = abortGatewayRuns(store.paths, sessionKey, params.runId);
     const entry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -4007,7 +5396,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
         runId: typeof params.runId === "string" ? params.runId : undefined,
         abortReason: abort.reason,
       },
-    });
+    }, { paths: store.paths });
     return { status: 200, body: rpcSuccess(id, { ok: true, aborted: abort.aborted, reason: abort.reason, runs: abort.runs, entry }) };
   }
 
@@ -4024,7 +5413,7 @@ async function handleGatewayRpc(req: IncomingMessage, res: ServerResponse): Prom
   }
 
   const result = await executeGatewayRpc(body as GatewayRpcRequest);
-  sendJson(res, result.status, result.body);
+  sendJson(res, result.status, result.body, result.headers ?? {});
 }
 
 function writeWebSocketFrame(socket: Socket, opcode: number, payload: Buffer): void {
@@ -4096,9 +5485,14 @@ function rejectWebSocket(socket: Socket, status: number, message: string): void 
 function authorizeGatewayUpgrade(req: IncomingMessage, socket: Socket): boolean {
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
-  const loadedConfig = loadMindStoneConfig(configPath);
+  const loadedConfig = readGatewayConfigFile(configPath);
+  // No config has loaded yet: refused (503) until one does.
+  if (!loadedConfig.config) {
+    rejectWebSocket(socket, 503, "the gateway's config file doesn't load");
+    return false;
+  }
   const requirement = resolveGatewayAuthRequirement({
-    config: loadedConfig.config?.gateway?.auth,
+    config: loadedConfig.config.gateway?.auth,
     configPath,
   });
   const decision = decideGatewayAuth(requirement, req.headers);
@@ -4188,11 +5582,18 @@ function handleGatewayUpgrade(req: IncomingMessage, socket: Socket): void {
     return;
   }
   if (!authorizeGatewayUpgrade(req, socket)) return;
-  if (!acceptWebSocket(req, socket)) {
-    rejectWebSocket(socket, 400, "bad websocket request");
-    return;
-  }
-  attachGatewayRpcWebSocket(socket);
+  // Signed forwarded identity (#394): an upgrade carrying identity is checked like any request, and refused the same way.
+  void forwardedIdentityCheck.checkUpgrade(req, loadGatewayConfig().config).then((refusal) => {
+    if (refusal) {
+      rejectWebSocket(socket, refusal.status, refusal.code);
+      return;
+    }
+    if (!acceptWebSocket(req, socket)) {
+      rejectWebSocket(socket, 400, "bad websocket request");
+      return;
+    }
+    attachGatewayRpcWebSocket(socket);
+  }, () => rejectWebSocket(socket, 500, "internal error"));
 }
 
 /**
@@ -4257,7 +5658,7 @@ async function handlePriceTableRequest(
   where: { configPath: string; dataDir: string; userId: string | undefined },
 ): Promise<void> {
   if (req.method === "GET") {
-    const loaded = loadMindStoneConfig(where.configPath);
+    const loaded = readGatewayConfigFile(where.configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -4292,7 +5693,7 @@ async function handlePriceTableRequest(
   }
   const nextPrices = body.prices as unknown[];
   await withAdminWriteLock(() => {
-    const loaded = loadMindStoneConfig(where.configPath);
+    const loaded = readGatewayConfigFile(where.configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -4351,9 +5752,10 @@ function sandboxAvailability(): { available: boolean; reason?: string } {
  * answers `{ ok, mode, tools, terminalTools, carryOver, sandbox: { available, reason? } }`.
  * PUT /admin/tools/shell `{ mode: "off" | "sandbox" | "server" }` writes sandbox.enabled and
  * routing.pi.gatewayBuiltinTools together (core applyShellToolsMode). Every change needs the
- * advanced-settings permission (so does each of those settings through PATCH /admin/config), and is
- * audited as `shell_tools_changed` with the mode before and after. "sandbox" is refused (409) when this
- * gateway has no usable sandbox. Gateway turns read the config each turn, so no restart is needed.
+ * advanced-settings permission (so does each of those settings through PATCH /admin/config) and, under
+ * the admin API's write rule, names the deciding user (x-mindstone-user-id; 400 with its body otherwise, #588).
+ * It is audited as `shell_tools_changed` with the user and the mode before and after. "sandbox" is refused
+ * (409) when this gateway has no usable sandbox. Gateway turns read the config each turn, so no restart is needed.
  */
 async function handleShellToolsRequest(
   req: IncomingMessage,
@@ -4362,7 +5764,7 @@ async function handleShellToolsRequest(
 ): Promise<void> {
   const view = (config: MindStoneConfig | undefined) => ({ ok: true, ...shellToolsView(config), sandbox: sandboxAvailability() });
   if (req.method === "GET") {
-    const loaded = loadMindStoneConfig(where.configPath);
+    const loaded = readGatewayConfigFile(where.configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -4378,6 +5780,12 @@ async function handleShellToolsRequest(
     appendAdminAudit(where.dataDir, { userId: where.userId ?? null, action: "refused", status, target: "shell_tools", ...audit });
     sendJson(res, status, { ok: false, ...body });
   };
+  // Every write names the deciding user, for the audit: this route is dispatched before the admin API's write rule.
+  if (!where.userId) {
+    refuse(400, { error: ADMIN_WRITE_NEEDS_USER }, { reason: "no_user" });
+    return;
+  }
+  const userId = where.userId;
   const body = await readAdminBody(req, res);
   if (!body) return;
   const keys = Object.keys(body);
@@ -4391,7 +5799,7 @@ async function handleShellToolsRequest(
       refuse(403, { error: "changing shell tools needs the advanced-settings permission", code: "advanced", errors: [{ path: "tools.shell", error: "needs the advanced-settings permission" }] }, { reason: "advanced", mode });
       return;
     }
-    const loaded = loadMindStoneConfig(where.configPath);
+    const loaded = readGatewayConfigFile(where.configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -4419,8 +5827,89 @@ async function handleShellToolsRequest(
     const nextText = `${JSON.stringify(next, null, 2)}\n`;
     const configTarget = realConfigPath(where.configPath);
     writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
-    appendAdminAudit(where.dataDir, { userId: where.userId ?? null, action: "shell_tools_changed", from: before, to: mode });
+    appendAdminAudit(where.dataDir, { userId, action: "shell_tools_changed", from: before, to: mode });
     sendJson(res, 200, view(next));
+  });
+}
+
+/**
+ * Pi's models and providers as the admin routes show them (#38 P2): `GET /admin/models`, and the agents API's models
+ * (#534). Each model with what it takes (#297) and whether `routing.availableModels` allows it (#538); each provider with
+ * whether it is configured (has its key). When Pi can't list them, both lists are empty and `error` says so.
+ */
+async function adminModelListing(config: MindStoneConfig | undefined, agentDir: string): Promise<AdminModelListing> {
+  // routing.availableModels (#538): unset, or a list that can't be read, allows every model.
+  const allowlist = modelAllowlist(config);
+  try {
+    const pi = new PiMindStoneProvider({ agentDir });
+    const [piModels, piProviders] = await Promise.all([pi.listModels(), pi.listProviders()]);
+    // What each model takes (#297): ["text", "image"] reads images. A model in the isolated
+    // models.json says only what was recorded for it (Pi fills ["text"] in for a model that records
+    // nothing), so a model registered without `input` is left out as unknown.
+    // Only a model listed in its provider's models[] there takes the recorded answer; a provider entry
+    // that just overrides a Pi built-in's settings leaves Pi's own `input` in place.
+    const isolated = readIsolatedModelsConfig(agentDir).config.providers;
+    const models = piModels.map((model) => {
+      const listed: unknown = isolated[model.provider]?.models;
+      const stored = Array.isArray(listed)
+        ? (listed as unknown[]).find((entry): entry is { id: string; input?: unknown } =>
+          Boolean(entry) && typeof entry === "object" && `${model.provider}/${(entry as { id?: unknown }).id}` === model.id)
+        : undefined;
+      const raw: unknown = stored ? stored.input : model.input;
+      const input = Array.isArray(raw) ? [...new Set(raw.filter((item): item is "text" | "image" => item === "text" || item === "image"))] : [];
+      return { id: model.id, provider: model.provider, name: model.name, contextWindowTokens: model.contextWindowTokens, ...(input.length > 0 ? { input } : {}), allowed: modelAllowed(allowlist, model.id) };
+    });
+    const providers = piProviders.map((provider) => ({
+      id: provider.id,
+      name: provider.name,
+      configured: provider.authStatus?.configured === true,
+      modelCount: provider.modelCount,
+      availableModelCount: provider.availableModelCount,
+      // Refused under the stored secret ownership rule or at the network: unavailable, with the reason (Admins only).
+      ...(provider.refused ? { refused: provider.refused } : {}),
+    }));
+    return { models, providers };
+  } catch {
+    return { models: [], providers: [], error: "could not list Pi's models" };
+  }
+}
+
+/** What the agents API (agents-api.ts) takes from the gateway, so that module never imports this one. */
+function adminAgentsDeps(): AdminAgentsDeps {
+  return {
+    sendJson,
+    modelListing: (config, agentDir) => adminModelListing(config, agentDir),
+    // Best effort, as a removal is: a turn of this agent, or a delegated child of it, running now.
+    running: (agentId) => runManager.listActive().some((run) => run.agentId === agentId),
+    configUnreadableText: CONFIG_UNREADABLE,
+    refused: (req, event) => appendAdminAudit(runtimePathsFromEnv().dataDir, { userId: forwardedUser(req).userId ?? null, target: "agents", action: "refused", ...event }),
+    // The write routes (#674), with the admin API's lock, config writer, permission and audit, for this request's user.
+    write: (req, res, url, context) => handleAdminAgentsWrite(req, res, url, context, adminAgentsWriteDeps(req, context)),
+  };
+}
+
+// The admin write lock is bound in admin-write-lock.ts, never here, so the write smoke holds the lock these routes run under.
+function adminAgentsWriteDeps(req: IncomingMessage, context: AdminAgentsContext): AdminAgentsWriteDeps {
+  const userId = forwardedUser(req).userId;
+  return adminAgentsWriteDepsWithLock({
+    sendJson,
+    modelListing: (config, agentDir) => adminModelListing(config, agentDir),
+    running: (agentId) => runManager.listActive().some((run) => run.agentId === agentId),
+    configUnreadableText: CONFIG_UNREADABLE,
+    readBody: readAdminBody,
+    readConfig: () => {
+      const loaded = readGatewayConfigFile(context.configPath);
+      return { config: loaded.config, ...(loaded.error ? { error: loaded.error } : {}) };
+    },
+    writeConfig: (next) => {
+      // Through a symlinked config to its target, as every admin write (#75 review).
+      const target = realConfigPath(context.configPath);
+      writeFileAtomic(target, `${JSON.stringify(next, null, 2)}\n`, fileMode(target, 0o600));
+    },
+    advancedSettings: () => readAdminPermissions(context.paths.dataDir).advancedSettings,
+    audit: (event) => appendAdminAudit(context.paths.dataDir, { userId: userId ?? null, target: "agents", ...event }),
+    personaProblem: agentPersonaProblem,
+    formationMarkerPath: identityFormationMarker,
   });
 }
 
@@ -4428,7 +5917,7 @@ async function handleShellToolsRequest(
 async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
-  const gateConfig = loadMindStoneConfig(configPath);
+  const gateConfig = readGatewayConfigFile(configPath);
   const userId = forwardedUser(req).userId;
   // A conversation's plan (#342 item 3): every Console user reads and clears their own conversation's plan only.
   // The admin credential is still required (the Console server holds it and forwards who asks); any role passes.
@@ -4437,40 +5926,23 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   {
     const planPath = /^\/admin\/conversations\/([^/]+)\/plan$/.exec(url.pathname);
     if (planPath) {
-      const planGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, anyRole: true });
+      const planGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, userRole: forwardedUser(req).userRole, anyRole: true });
       if (!planGate.allowed) {
         sendJson(res, planGate.status, { ok: false, error: planGate.error });
         return;
       }
-      let conversationId: string;
-      try {
-        conversationId = decodeURIComponent(planPath[1]!);
-      } catch {
-        conversationId = "";
-      }
-      if (!userId || !/^[^\u0000-\u001F\u007F]{1,256}$/.test(conversationId)) {
+      // The default store, through the one sink (#531): never a User agent's, whoever asks. Their plans are on
+      // /user/agents/<ua-id>/conversations/<id>/plan.
+      const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
+      if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
+      const conversationId = conversationIdOf(planPath[1]!);
+      if (!userId || conversationId === undefined) {
         sendJson(res, 400, { ok: false, error: "a plan needs x-mindstone-user-id and a conversation id" });
         return;
       }
       // Keyed as a chat turn is (requestAudience): the owner by role header "admin", or with no role header at all.
-      const sessionKey = consoleConversationSessionKey(requestAudience(req) === "owner" ? userId : `non-owner:${userId}`, conversationId);
-      const notFound = () => sendJson(res, 404, { ok: false, error: "no plan for that conversation" });
-      if (req.method === "GET") {
-        // Off (tools.todo.enabled false), no plan is shown, as none is placed in a prompt.
-        if (!todoSettings(gateConfig.config).enabled) return notFound();
-        const plan = todoForConsole(gateConfig.config, sessionKey, paths);
-        if (!plan.exists || plan.corrupt || plan.items.length === 0) return notFound();
-        sendJson(res, 200, { ok: true, items: plan.items, counts: plan.counts, ...(plan.updatedAt ? { updatedAt: plan.updatedAt } : {}) });
-        return;
-      }
-      if (req.method === "DELETE") {
-        // Clearing always clears what there is, the tool on or off, so a Clear never looks done while a plan stays.
-        // Nothing to clear (no file) is the same 404 as GET's.
-        if (!clearTodo(sessionKey, paths)) return notFound();
-        sendJson(res, 200, { ok: true, cleared: true });
-        return;
-      }
-      sendJson(res, 405, { ok: false, error: "GET or DELETE" });
+      const answer = planAnswer(data.store, { method: req.method, conversationId, config: gateConfig.config, classification: classificationPolicyFor(gateConfig.config), hold: () => true, unavailable: AGENT_UNAVAILABLE_BODY });
+      sendJson(res, answer.status, answer.body);
       return;
     }
   }
@@ -4478,7 +5950,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   // The admin credential is still required (the Console server holds it and forwards who asks); any
   // role passes the gate, and a non-admin is held to their own rows server side.
   if (url.pathname === "/admin/usage" || url.pathname.startsWith("/admin/usage/")) {
-    const usageGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, anyRole: true });
+    const usageGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, userRole: forwardedUser(req).userRole, anyRole: true });
     if (!usageGate.allowed) {
       sendJson(res, usageGate.status, { ok: false, error: usageGate.error });
       return;
@@ -4508,7 +5980,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     });
     return;
   }
-  const gate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers });
+  const gate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, userRole: forwardedUser(req).userRole });
   if (!gate.allowed) {
     // Only callers past the admin credential are audited: a 404 means there is
     // no admin API, and auditing 401s would let any service-token holder grow
@@ -4519,6 +5991,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   }
   if (url.pathname === "/admin/tools/shell") {
     await handleShellToolsRequest(req, res, { configPath, dataDir: paths.dataDir, userId });
+    return;
+  }
+  if (url.pathname === "/admin/users-agents") return handleUsersAgentsRequest(req, res, { configPath, dataDir: paths.dataDir, userId }, usersAgentsDeps(paths.dataDir));
+  // The Agents page's routes (#534): every agent the config defines, and what the form offers. Admins only (the gate
+  // above); Users' own agents are never here (design §4.4).
+  if (url.pathname === "/admin/agents" || url.pathname.startsWith("/admin/agents/")) {
+    await handleAdminAgentsRequest(req, res, url, { config: gateConfig.config, configError: Boolean(gateConfig.error), configPath, paths }, adminAgentsDeps());
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/updates") {
@@ -4538,7 +6017,12 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       supervisor: supervisor ?? null,
       ...(evidence ? { supervisorConfirmed: evidence.ok, supervisorDetail: evidence.detail } : {}),
       startedAt: GATEWAY_STARTED_AT,
+      bootId: GATEWAY_BOOT_ID,
+      // Users' agents as this process reads them (#555), for a caller waiting for a restart after switching them.
+      multiUser: { enabled: multiUserEnabled(gateConfig.config), migrationVersion: (() => { const marker = readMultiUserMigrationMarker(paths.dataDir); return marker.state === "ok" ? marker.marker.version : null; })() },
       recentStarts: recentGatewayStarts(paths).length,
+      // Signed forwarded identity (#394): whether this request's signature verified, and with which key.
+      identity: identityStatusOf(req),
     });
     return;
   }
@@ -4549,7 +6033,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const etag = configEtag(readConfigText(configPath));
     res.setHeader("ETag", etag);
-    sendJson(res, 200, { ok: true, etag, config: withoutPriceTable(maskConfig(gateConfig.config ?? {})) });
+    // The Console's key ids beside the config (#394): which keys verify, without the config having to carry them.
+    sendJson(res, 200, { ok: true, etag, config: withoutPriceTable(maskConfig(gateConfig.config ?? {})), consoleIdentity: { keyIds: [...consoleIdentityKeys(gateConfig.config).keys()] } });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/config/classification") {
@@ -4592,114 +6077,97 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     sendJson(res, 200, { ok: true, permissions: readAdminPermissions(paths.dataDir) });
     return;
   }
+  if (req.method === "POST" && url.pathname === "/admin/teams/admins") {
+    // The Console's signed list of current Admins (#786 S1), which Teams approval cards require. Only the Console's own
+    // identity, with a request-scope signature (the method, this target, the body's hash and a nonce are signed).
+    const identity = forwardedIdentityOf(req);
+    const listRefused = (status: number, code: string, extra: Record<string, unknown> = {}) => {
+      appendAdminAudit(paths.dataDir, { action: "refused", target: "teams_admin_list", reason: code, ...extra });
+      sendJson(res, status, { ok: false, code, ...extra });
+    };
+    if (identity.state !== "signed" || identity.scope !== "request" || identity.headers["x-mindstone-user-id"] !== TEAMS_ADMIN_LIST_SENDER) {
+      listRefused(403, "not_the_console");
+      return;
+    }
+    const body = await readAdminBody(req, res);
+    if (!body) return;
+    let accepted: ReturnType<typeof acceptTeamsAdminList>;
+    try {
+      accepted = acceptTeamsAdminList(paths.dataDir, body);
+    } catch (error) {
+      if (!(error instanceof TeamsAdminListError)) throw error;
+      listRefused(503, "admin_list_unavailable");
+      return;
+    }
+    if (!accepted.ok) {
+      if (accepted.reason === "behind") listRefused(409, "behind", { held: accepted.held, sent: accepted.sent });
+      else listRefused(400, accepted.reason);
+      return;
+    }
+    sendJson(res, 200, { ok: true, sequence: accepted.sequence });
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/admin/teams/links") {
+    // Who is linked to a Teams account (#491): the account, how and when, and the agent chosen. Never a message.
+    try {
+      sendJson(res, 200, { ok: true, links: listTeamsLinks(paths.dataDir) });
+    } catch (error) {
+      if (!(error instanceof TeamsLinksError)) throw error;
+      sendJson(res, 503, { ok: false, error: TEAMS_LINKS_UNAVAILABLE_TEXT, code: "teams_links_unavailable" });
+    }
+    return;
+  }
   if (req.method === "GET" && url.pathname === "/admin/memory/learned") {
     // "What I learned" (#317 phase 2): memories learned from the owner's chats and still in memory,
     // newest first. ?limit= (1 to 100, default 20) and ?before=<the previous page's last id>.
+    // The default store only, through the one sink (#531): a User agent's memories are on its owner's
+    // /user/agents/<ua-id>/memory/learned.
+    const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
+    if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
     if (gateConfig.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
     }
-    const limitParam = url.searchParams.get("limit");
-    const before = url.searchParams.get("before") ?? undefined;
-    const limit = limitParam === null ? undefined : Number(limitParam);
-    if ((limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > LEARNED_LIST_MAX_LIMIT)) || (before !== undefined && !isLearnedMemoryFileId(before))) {
-      sendJson(res, 400, { ok: false, error: `limit is a whole number from 1 to ${LEARNED_LIST_MAX_LIMIT}; before is a learned memory id` });
-      return;
-    }
-    // The owner rule (#188): a learned memory comes from one person's conversations, so each admin lists only their own.
-    // The install's own (the install owner's sessions, or no session recorded) are every admin's; a Console user's
-    // own conversations are theirs alone.
-    const viewerKey = userId ? consoleUserOwnerKey(userId) : undefined;
-    const ownerOf = new Map<string, "you" | "install">();
-    const page = listLearnedMemories({
-      config: gateConfig.config,
-      paths,
-      limit,
-      before,
-      include: ({ sessionKey, id }) => {
-        const owner = learnedMemoryOwnerKey(sessionKey);
-        if (owner === INSTALL_OWNER_KEY) ownerOf.set(id, "install");
-        else if (viewerKey !== undefined && owner === viewerKey) ownerOf.set(id, "you");
-        else return false;
-        return true;
-      },
-    });
-    // Experiential weighting, read-only (#188): each item's ranker fields (from its front matter) and its latest weight changes.
-    const changes = recentWeightChanges(page.items.map((item) => item.memoryId), { limit: WEIGHT_CHANGES_SHOWN, paths });
-    const lastRecalled = readLastRecalled(page.items.map((item) => item.memoryId), { paths });
-    const items = page.items.map((item) => ({
-      ...item,
-      owner: ownerOf.get(item.id) ?? "install",
-      weights: { ...item.weights, ...(lastRecalled.has(item.memoryId) ? { lastRecalled: lastRecalled.get(item.memoryId) } : {}) },
-      recentWeightChanges: (changes.get(item.memoryId) ?? []).map(weightChangeView),
-    }));
-    sendJson(res, 200, { ok: true, items, ...(page.next ? { next: page.next } : {}), decisionModel: decisionModelStatus(gateConfig.config) });
+    const answer = learnedListAnswer(data.store, { config: gateConfig.config, viewerKey: userId ? consoleUserOwnerKey(userId) : undefined, limit: url.searchParams.get("limit"), before: url.searchParams.get("before"), decisionModel: decisionModelStatus(gateConfig.config) });
+    sendJson(res, answer.status, answer.body);
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/memory/weights") {
     // One memory's experiential weighting (#188), read-only: the fields SCRI ranking reads and its latest weight changes.
     // ?id=<memory or chunk id>. Only a memory the asking admin may weight: a shared memory file or local document, or a
     // chat-derived memory from their own conversations. Anything else is the same 404 as no such memory.
+    // The default store only, through the one sink (#531).
+    const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
+    if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
     if (gateConfig.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
     }
-    const id = url.searchParams.get("id") ?? "";
     if (!userId) {
       sendJson(res, 400, { ok: false, error: "reading a memory's weights needs x-mindstone-user-id" });
       return;
     }
-    if (!id || id.length > 1024 || /[\u0000-\u001f]/.test(id)) {
-      sendJson(res, 400, { ok: false, error: "id is a memory's or chunk's id" });
-      return;
-    }
-    const memory = resolveWeightableMemories([id], { config: gateConfig.config, paths }).get(id);
-    if (!memory || !adminMayManageMemory(memory, consoleUserOwnerKey(userId))) {
-      sendJson(res, 404, { ok: false, error: NO_WEIGHABLE_MEMORY });
-      return;
-    }
-    const last = readLastRecalled([memory.memoryId], { paths }).get(memory.memoryId);
-    const fields = { ...readExperientialFields(memory, { paths }), ...(last ? { lastRecalled: last } : {}) };
-    sendJson(res, 200, {
-      ok: true,
-      memoryId: memory.memoryId,
-      class: memory.class,
-      store: memory.store,
-      weights: fields,
-      recentWeightChanges: (recentWeightChanges([memory.memoryId], { limit: WEIGHT_CHANGES_SHOWN, paths }).get(memory.memoryId) ?? []).map(weightChangeView),
-    });
+    const answer = memoryWeightsAnswer(data.store, { config: gateConfig.config, viewerKey: consoleUserOwnerKey(userId), id: url.searchParams.get("id") ?? "" });
+    sendJson(res, answer.status, answer.body);
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/memory/working-note") {
     // The working note of one conversation (#317 phase 2, PR 2; #201), by its session key: the items
     // with their citations, and how many owner messages wait for the next update.
+    // The default store only, through the one sink (#531): a User agent's note is read on its owner's route, by
+    // conversation (/user/agents/<ua-id>/conversations/<id>/working-note), so a key naming one finds nothing here.
+    const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
+    if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
     const sessionKey = url.searchParams.get("sessionKey");
     if (!isWorkingNoteSessionKey(sessionKey)) {
       sendJson(res, 400, { ok: false, error: "sessionKey is a conversation's session key (one line, at most 512 characters)" });
       return;
     }
-    // Read only: a corrupt file is reported, never moved (the turn and maintainer paths set it aside).
-    let peek: ReturnType<typeof peekWorkingNote>;
-    try {
-      peek = peekWorkingNote(sessionKey, paths);
-    } catch {
-      sendJson(res, 503, { ok: false, error: "the working note could not be read" });
-      return;
-    }
-    const state = peek.state;
-    sendJson(res, 200, {
-      ok: true,
-      sessionKey,
-      exists: peek.exists,
-      ...(peek.corrupt ? { corrupt: true } : {}),
-      enabled: workingNotePlacementOn(gateConfig.config),
-      backgroundUpdates: workingNoteOn(gateConfig.config),
-      implicitLearning: implicitLearningOn(gateConfig.config),
-      decisionModel: decisionModelStatus(gateConfig.config),
-      items: state.items,
-      pending: state.pending.length,
-      ...(state.updatedAt ? { updatedAt: state.updatedAt } : {}),
-    });
+    // Read only: a corrupt file is reported, never moved (the turn and maintainer paths set it aside). The note is read
+    // under the key the conversation's turns run under (conversationTurnKey): after a connector conversation's reset,
+    // the rotated one.
+    const answer = workingNoteAnswer(data.store, sessionKey, workingNoteSettingsView(gateConfig.config), classificationPolicyFor(gateConfig.config));
+    sendJson(res, answer.status, answer.body);
     return;
   }
   // Files out (#219): a file the agent stored, as an attachment, never shown inline. Admins only for
@@ -4707,7 +6175,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   const fileMatch = /^\/admin\/files\/([^/]+)$/.exec(url.pathname);
   if (req.method === "GET" && fileMatch) {
     const id = fileMatch[1]!;
-    const stored = FILE_ID.test(id) ? readStoredFile(paths.dataDir, id) : undefined;
+    // The default store's files (#391): a User agent's files are served once its owner can be checked.
+    const stored = FILE_ID.test(id) ? readStoredFile(agentDataDir(defaultAgentPaths(paths)), id) : undefined;
     if (!stored) {
       sendJson(res, 404, { ok: false, error: "no such file, or it has expired" });
       return;
@@ -4748,38 +6217,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // (auth summarised, never a key), and Pi's providers and models (#38, P2).
     const agentDir = gateConfig.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
     const registered = registeredProviders(agentDir);
-    let models: Array<{ id: string; provider: string; name?: string; contextWindowTokens?: number; input?: Array<"text" | "image"> }> = [];
-    let providers: Array<{ id: string; name: string; configured: boolean; modelCount: number; availableModelCount: number }> = [];
-    let listError: string | undefined;
-    try {
-      const pi = new PiMindStoneProvider({ agentDir });
-      const [piModels, piProviders] = await Promise.all([pi.listModels(), pi.listProviders()]);
-      // What each model takes (#297): ["text", "image"] reads images. A model in the isolated
-      // models.json says only what was recorded for it (Pi fills ["text"] in for a model that records
-      // nothing), so a model registered without `input` is left out as unknown.
-      // Only a model listed in its provider's models[] there takes the recorded answer; a provider entry
-      // that just overrides a Pi built-in's settings leaves Pi's own `input` in place.
-      const isolated = readIsolatedModelsConfig(agentDir).config.providers;
-      models = piModels.map((model) => {
-        const listed: unknown = isolated[model.provider]?.models;
-        const stored = Array.isArray(listed)
-          ? (listed as unknown[]).find((entry): entry is { id: string; input?: unknown } =>
-            Boolean(entry) && typeof entry === "object" && `${model.provider}/${(entry as { id?: unknown }).id}` === model.id)
-          : undefined;
-        const raw: unknown = stored ? stored.input : model.input;
-        const input = Array.isArray(raw) ? [...new Set(raw.filter((item): item is "text" | "image" => item === "text" || item === "image"))] : [];
-        return { id: model.id, provider: model.provider, name: model.name, contextWindowTokens: model.contextWindowTokens, ...(input.length > 0 ? { input } : {}) };
-      });
-      providers = piProviders.map((provider) => ({
-        id: provider.id,
-        name: provider.name,
-        configured: provider.authStatus?.configured === true,
-        modelCount: provider.modelCount,
-        availableModelCount: provider.availableModelCount,
-      }));
-    } catch {
-      listError = "could not list Pi's models";
-    }
+    const { models, providers, error: listError } = await adminModelListing(gateConfig.config, agentDir);
     sendJson(res, 200, {
       ok: true,
       presets: Object.values(LOCAL_PROVIDER_PRESETS).map((preset) => ({
@@ -4836,22 +6274,32 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // gateway's own validation state (validated, or a refusal it holds), else "not checked yet".
       withTimeout(probeLearningDecisionModel(gateConfig.config, { agentDir, timeoutMs: DOCTOR_PROBE_MS }), DOCTOR_PROBE_MS, decisionGateDoctorState(gateConfig.config)),
       // The web search provider (#342), capped like the others.
-      withTimeout(probeWebSearch(gateConfig.config, (name) => {
-        const configPath = resolveConfigPath(process.env, paths);
-        const loaded = loadMindStoneConfig(configPath);
-        if (loaded.error) return { error: "the config can't be read" };
-        const read = readProviderSecret(name, loaded.config, configPath, paths);
-        return "error" in read ? { error: String(read.error) } : { value: read.value };
-      }), DOCTOR_PROBE_MS, { ok: false, error: timedOut }),
+      withTimeout(probeWebSearch(gateConfig.config, webSearchKeyReader(paths)), DOCTOR_PROBE_MS, { ok: false, error: timedOut }),
     ]);
     const stackAddressResults = Object.fromEntries(await stackAddressChecks);
     // Provider key sources (GHSA-95v5-rhf2-g45c): a provider value reading a variable that holds a gateway credential is flagged too.
     const credentialConfigPath = resolveConfigPath(process.env, paths);
-    const credentialConfig = loadMindStoneConfig(credentialConfigPath).config;
+    const credentialConfig = readGatewayConfigFile(credentialConfigPath).config;
     const holdsCredential = (value: string): boolean => carriesGatewayCredential(value, credentialConfig, credentialConfigPath);
-    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential });
+    // MCP servers whose stored token holds a gateway credential (saved before such values were refused).
+    // A list that can't be read is reported by GET /admin/mcp; the rest of the doctor still answers.
+    let mcpStoredSecretRefusals: string[] = [];
+    try {
+      mcpStoredSecretRefusals = readMcpRegistry(paths).servers
+        .filter((server) => typeof server.secret === "string" && server.secret.length > 0)
+        .filter((server) => {
+          const read = readProviderSecret(server.secret!, credentialConfig, credentialConfigPath, paths, { kind: "mcp", id: server.id });
+          return "error" in read && read.reason === "host_only";
+        })
+        .map((server) => server.id);
+    } catch (error) {
+      if (!(error instanceof McpRegistryError)) throw error;
+    }
+    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals });
     sendJson(res, 200, {
       ok: true,
+      // The process that made this report (#555): a caller after a restart keeps only a report from the new one.
+      bootId: GATEWAY_BOOT_ID,
       report: {
         ...report,
         checks: report.checks.map((entry) => ({
@@ -4885,13 +6333,17 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // Proposed actions (#84): pending by default, every one with ?all=1. The
     // list carries no draft text; GET /admin/approvals/<id> does.
     const store = new ApprovalStore();
-    const actions = url.searchParams.get("all") === "1" ? store.list() : store.pending();
-    sendJson(res, 200, { ok: true, status: store.status(), actions: actions.map(approvalSummary) });
+    // A User agent's proposals are its owner's (#391, design §4.4): never listed or counted here.
+    const visible = store.list().filter((action) => approvalVisibleTo(action, undefined));
+    const actions = url.searchParams.get("all") === "1" ? visible : visible.filter((action) => action.status === "pending");
+    const status = { pending: visible.filter((action) => action.status === "pending").length, approved: visible.filter((action) => action.status === "approved").length, rejected: visible.filter((action) => action.status === "rejected").length };
+    sendJson(res, 200, { ok: true, status, actions: actions.map(approvalSummary) });
     return;
   }
   const approvalMatch = APPROVAL_PATH.exec(url.pathname);
   if (req.method === "GET" && approvalMatch && !approvalMatch[2]) {
-    const action = new ApprovalStore().get(approvalMatch[1]!);
+    // A User agent's proposal is the same "no match" as one that doesn't exist (#391), and never makes a prefix ambiguous.
+    const action = new ApprovalStore().get(approvalMatch[1]!, (entry) => approvalVisibleTo(entry, undefined));
     if (!action) {
       sendJson(res, 404, { ok: false, error: `no proposed action matches id "${approvalMatch[1]}"` });
       return;
@@ -4900,7 +6352,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // persona would run, as the CLI shows it; a missing one is null.
     const listedWorkflows = action.components?.workflows.length
       ? (() => {
-          const workflowsDir = workflowsDirFromConfig(loadMindStoneConfig(configPath).config, paths);
+          const workflowsDir = workflowsDirFromConfig(readGatewayConfigFile(configPath).config, paths);
           return action.components!.workflows.map((id) => {
             // As the approval finds it: that exact folder name only (#125 review).
             const loaded = isRealWorkflowDir(workflowsDir, id) ? loadMindStoneWorkflow(workflowsDir, id) : undefined;
@@ -4908,7 +6360,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           });
         })()
       : undefined;
-    sendJson(res, 200, { ok: true, action: { ...approvalSummary(action), send: action.send, memory: action.memory, mutation: action.mutation, persona: action.persona, skill: action.skill, components: action.components, ...(listedWorkflows ? { listedWorkflows } : {}), workflow: action.workflow, knowledgebase: action.knowledgebase, egress: action.egress } });
+    sendJson(res, 200, { ok: true, action: { ...approvalSummary(action), send: action.send, memory: action.memory, mutation: action.mutation, persona: action.persona, skill: action.skill, components: action.components, ...(listedWorkflows ? { listedWorkflows } : {}), workflow: action.workflow, knowledgebase: action.knowledgebase, egress: action.egress, rename: action.rename } });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/skills") {
@@ -4930,6 +6382,12 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // Disabled skills (#287) stay installed and listed, marked, and are never in the prompt.
     // A list of them that can't be read counts every installed skill as disabled (fail closed).
     const disabledList = readDisabledMindStoneSkills(skillsDir);
+    // Off by default (#462): `offByDefault` says so, and `onWithPersona` names the active persona that brings it on
+    // now. Off now, it also reads `disabled: true`, so a Console from before #462 shows it off, with Enable.
+    const offByDefault = (id: string) => disabledList.ok && disabledList.offByDefault.has(id) && !disabledList.ids.has(id);
+    const onWithPersona = (id: string) => offByDefault(id) && personaSkills?.includes(id) === true;
+    // The personas and workflows whose lists name each skill (#462): the Skills page says "on with" them.
+    const listers = skillListers({ personasDir: personasDirFromConfig(gateConfig.config, paths), workflowsDir: workflowsDirFromConfig(gateConfig.config, paths) });
     const skills = discoverMindStoneSkills(skillsDir).map((skill) => ({
       id: skill.id,
       label: skill.label,
@@ -4938,10 +6396,21 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       source: skill.source,
       ...(skill.source === "installed" && !skill.error ? { inPrompt: inPrompt.has(skill.id) } : {}),
       ...(skill.source === "installed" && !skill.error && overBudget.has(skill.id) ? { overBudget: true } : {}),
-      ...(skill.source === "installed" && (!disabledList.ok || disabledList.ids.has(skill.id)) ? { disabled: true } : {}),
+      ...(skill.source === "installed" && (!disabledList.ok || disabledList.ids.has(skill.id) || (offByDefault(skill.id) && !onWithPersona(skill.id))) ? { disabled: true } : {}),
+      ...(skill.source === "installed" && offByDefault(skill.id) ? { offByDefault: true } : {}),
+      ...(skill.source === "installed" && onWithPersona(skill.id) && activePersona?.ok ? { onWithPersona: activePersona.persona.name || activePersona.persona.id } : {}),
+      ...(skill.source === "installed" && listers.bySkill[skill.id]?.length ? { listedBy: listers.bySkill[skill.id]!.map(({ kind, id, name }) => ({ kind, id, name })) } : {}),
+      // A skill with files (#403): how many and their bytes; GET /admin/skills/<id> has the manifest.
+      ...(skill.fileCount ? { fileCount: skill.fileCount, fileBytes: skill.fileBytes } : {}),
       ...(skill.error ? { error: publicSkillText(skill.error, skillsDir) } : {}),
     }));
     sendJson(res, 200, { ok: true, skills, loadOnDemand, ...(disabledList.ok ? {} : { disabledListError: publicSkillText(disabledList.error, skillsDir) }) });
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/admin/skill-defaults") {
+    // The Skills page's note for an upgraded install (#462): the built-ins on here, when each was last loaded, what
+    // lists it, and the automatic "unused for 30 days" suggestion. Admins only (the gate above), read only.
+    sendJson(res, 200, { ok: true, note: skillDefaultsNoteNow(gateConfig.config, paths) });
     return;
   }
   const skillReadMatch = /^\/admin\/skills\/([a-z0-9][a-z0-9-]{0,63})$/.exec(url.pathname);
@@ -4970,8 +6439,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const skillMarkdown = loaded.skill.skillMarkdown ?? "";
     const outline = skillMarkdown.trim() === skillOutlineMarkdown(loaded.skill.artifact).trim();
     const disabledList = loaded.skill.source === "installed" ? readDisabledMindStoneSkills(skillsDir) : undefined;
-    const disabled = disabledList ? !disabledList.ok || disabledList.ids.has(id) : false;
-    sendJson(res, 200, { ok: true, skill: { ...loaded.skill.artifact, source: loaded.skill.source, skillMarkdown, outline, ...(disabled ? { disabled: true } : {}) } });
+    // Off by default (#462) reads as disabled unless the active persona lists it, as in the list above.
+    const activeId = gateConfig.config?.personas?.active;
+    const active = activeId ? loadMindStonePersona(personasDirFromConfig(gateConfig.config, paths), activeId) : undefined;
+    const offByDefault = disabledList?.ok === true && disabledList.offByDefault.has(id) && !disabledList.ids.has(id);
+    const listedByActive = active?.ok === true && active.persona.skills.includes(id);
+    const disabled = disabledList ? !disabledList.ok || disabledList.ids.has(id) || (offByDefault && !listedByActive) : false;
+    sendJson(res, 200, { ok: true, skill: { ...loaded.skill.artifact, source: loaded.skill.source, skillMarkdown, outline, ...(disabled ? { disabled: true } : {}), ...(offByDefault ? { offByDefault: true } : {}) } });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/personas") {
@@ -5151,13 +6625,40 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   }
   // Every write names the deciding user, for the audit.
   if (!userId) {
-    sendJson(res, 400, { ok: false, error: "admin writes need x-mindstone-user-id" });
+    sendJson(res, 400, { ok: false, error: ADMIN_WRITE_NEEDS_USER });
     return;
   }
   const refuse = (status: number, body: Record<string, unknown>, audit: Record<string, unknown>) => {
     appendAdminAudit(paths.dataDir, { userId, action: "refused", status, ...audit });
     sendJson(res, status, { ok: false, ...body });
   };
+
+  // Revoke an account's Teams link (#491): the Admin on the Users page, and the Console when it disables or deletes
+  // the account. The next message from that Teams account is answered as an unlinked sender's.
+  const teamsLinkRevoke = /^\/admin\/teams\/links\/([^/]+)$/.exec(url.pathname);
+  if (req.method === "DELETE" && teamsLinkRevoke) {
+    let target: string;
+    try {
+      target = decodeURIComponent(teamsLinkRevoke[1]!);
+    } catch {
+      target = "";
+    }
+    if (!/^[^\u0000-\u001F\u007F]{1,256}$/.test(target)) {
+      refuse(400, { error: "name the account by its user id", code: "user_invalid" }, { reason: "user_invalid", action: "teams_link_revoked" });
+      return;
+    }
+    let removed: boolean;
+    try {
+      removed = removeTeamsLinksOfUser(paths.dataDir, target);
+    } catch (error) {
+      if (!(error instanceof TeamsLinksError)) throw error;
+      refuse(503, { error: TEAMS_LINKS_UNAVAILABLE_TEXT, code: "teams_links_unavailable" }, { reason: "teams_links_unavailable", action: "teams_link_revoked" });
+      return;
+    }
+    appendAdminAudit(paths.dataDir, { userId, action: "teams_link_revoked", target, removed });
+    sendJson(res, 200, { ok: true, removed });
+    return;
+  }
 
   // Reset a connector conversation's classification level (#324 PR 2, §3.3): advanced settings, audited.
   // The conversation moves to a fresh session, so its history isn't sent again; nothing is relabelled.
@@ -5262,7 +6763,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(403, { error: "changing USER.md needs the advanced-settings permission" }, { reason: "advanced", target: "user_md" });
         return;
       }
-      const loaded = loadMindStoneConfig(configPath);
+      const loaded = readGatewayConfigFile(configPath);
       if (loaded.error) {
         sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
         return;
@@ -5286,7 +6787,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       writeFileAtomic(file.path, markdown, mode);
       appendAdminAudit(paths.dataDir, { userId, action: "user_md_replaced", bytes: Buffer.byteLength(markdown, "utf-8") });
       // Indexed now when it lies where memory files are found (#317); identity files elsewhere are read every turn instead.
-      indexMemoryNow(loaded.config);
+      indexMemoryNow(loaded.config, defaultAgentPaths());
       sendJson(res, 200, { ok: true, bytes: Buffer.byteLength(markdown, "utf-8"), etag: userMarkdownEtag(Buffer.from(markdown, "utf-8")) });
     });
     return;
@@ -5340,7 +6841,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     recordRestart(paths, recent);
     restartRequested = true;
     appendAdminAudit(paths.dataDir, { userId, action: "restart_requested", supervisor });
-    sendJson(res, 202, { ok: true, restarting: true, supervisor, startedAt: GATEWAY_STARTED_AT });
+    sendJson(res, 202, { ok: true, restarting: true, supervisor, startedAt: GATEWAY_STARTED_AT, bootId: GATEWAY_BOOT_ID });
     res.once("finish", () => {
       if (supervisor === "managed") spawnRestartHelper(managedRestartPlan(paths) as ManagedRestartPlan, paths);
       // The gateway's own shutdown (main.ts): stop listening, stop the
@@ -5355,7 +6856,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   if (req.method === "POST" && url.pathname === "/admin/skills/drafts") {
     // Build a skill draft (#104): from a built-in, or from scratch with an id,
     // label, description and goal. A draft does nothing until it is installed.
-    const body = await readAdminBody(req, res);
+    // A skill with files (#403) sends them as `files: [{ path, contentBase64, sha256? }]`, in a body of up
+    // to 12 MiB; without `files` the body keeps the admin API's 256 KB. Absent `files` on a from-scratch
+    // draft carries forward the files of the skill it replaces; `files: []` means none.
+    const body = await readSkillDraftBody(req, res);
     if (!body) return;
     const skillsDir = skillsDirFromConfig(gateConfig.config, paths);
     const fromBuiltin = typeof body.fromBuiltin === "string" && body.fromBuiltin ? body.fromBuiltin : undefined;
@@ -5413,13 +6917,29 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         now: new Date().toISOString(),
       };
     }
+    // The files, decoded and checked before the lock (core skills/code.ts, the one module that checks skill files).
+    let files: SkillFileEntry[] | undefined;
+    if (body.files !== undefined) {
+      const decoded = decodeSkillFilesUpload(body.files);
+      if (!decoded.ok) {
+        refuse(400, { error: publicSkillText(decoded.error, skillsDir), code: "invalid_files", ...(decoded.path !== undefined ? { path: publicSkillText(decoded.path.slice(0, 100), skillsDir) } : {}) }, { reason: "invalid_files", skill: draftInput.id ?? fromBuiltin });
+        return;
+      }
+      files = decoded.entries;
+    }
     await withAdminWriteLock(() => {
-      const result = buildMindStoneSkillDraft(draftInput);
+      const result = buildMindStoneSkillDraft({ ...draftInput, ...(files !== undefined ? { files } : {}) });
       if (!result.ok) {
+        if (result.code === "invalid_files") {
+          refuse(400, { error: publicSkillText(result.error, skillsDir), code: "invalid_files", ...(result.path !== undefined ? { path: publicSkillText(result.path.slice(0, 100), skillsDir) } : {}) }, { reason: "invalid_files", skill: draftInput.id ?? fromBuiltin });
+          return;
+        }
         refuse(409, { error: publicSkillText(result.error, skillsDir) }, { reason: "skill_draft", skill: draftInput.id ?? fromBuiltin });
         return;
       }
-      appendAdminAudit(paths.dataDir, { userId, action: "skill_drafted", skill: result.skillId, origin: result.artifact.origin });
+      const fileCount = result.artifact.files?.length ?? 0;
+      const fileBytes = (result.artifact.files ?? []).reduce((sum, entry) => sum + entry.size, 0);
+      appendAdminAudit(paths.dataDir, { userId, action: "skill_drafted", skill: result.skillId, origin: result.artifact.origin, ...(fileCount ? { fileCount, fileBytes } : {}) });
       sendJson(res, 200, { ok: true, skill: { ...result.artifact, source: "draft" } });
     });
     return;
@@ -5458,17 +6978,93 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     await withAdminWriteLock(() => {
-      const result = installMindStoneSkill(skillsDir, id, { force: body.force === true });
-      if (!result.ok) {
-        // Already installed: 409. No draft: 404. A draft that doesn't load (bad JSON, no SKILL.md): 422.
-        const exists = /already installed/.test(result.error);
-        const missing = !existsSync(join(skillDraftsDir(skillsDir), id, "skill.json"));
-        const [status, code] = exists ? [409, "skill_exists"] : missing ? [404, "not_found"] : [422, "invalid_skill"];
-        refuse(status, { error: publicSkillText(result.error, skillsDir), code }, { reason: code, skill: id });
+      let result: ReturnType<typeof installMindStoneSkill>;
+      try {
+        result = installMindStoneSkill(skillsDir, id, { force: body.force === true });
+      } catch {
+        // A file-system error names a host path: neither the answer nor the audit repeats it.
+        refuse(500, { error: `skill "${id}" could not be installed; check the skills directory on the gateway host`, code: "install_failed" }, { reason: "install_failed", skill: id });
         return;
       }
-      appendAdminAudit(paths.dataDir, { userId, action: "skill_installed", skill: id });
-      sendJson(res, 200, { ok: true, skill: { id, source: "installed" } });
+      if (!result.ok) {
+        // Already installed: 409. No draft: 404. A draft that doesn't load (bad JSON, no SKILL.md): 422. A
+        // draft whose files don't match its manifest, or break the rules (#403): 422 invalid_files.
+        const status = result.code === "skill_exists" ? 409 : result.code === "not_found" ? 404 : 422;
+        refuse(status, { error: publicSkillText(result.error, skillsDir), code: result.code, ...(result.path !== undefined ? { path: result.path.slice(0, 100) } : {}) }, { reason: result.code, skill: id });
+        return;
+      }
+      appendAdminAudit(paths.dataDir, { userId, action: "skill_installed", skill: id, ...(result.fileCount ? { fileCount: result.fileCount, fileBytes: result.fileBytes } : {}) });
+      // Its files reach the sandbox's /skills before the answer does.
+      syncSkillFilesNow();
+      // What was approved: each file's path, size and sha256, so the caller can show it (#403).
+      sendJson(res, 200, { ok: true, skill: { id, source: "installed", ...(result.files.length ? { files: result.files } : {}) } });
+    });
+    return;
+  }
+  if (req.method === "POST" && (url.pathname === "/admin/skill-defaults/trim" || url.pathname === "/admin/skill-defaults/keep")) {
+    // The upgraded install's note (#462). Trim turns the chosen built-ins (never qa) back to the default, off by
+    // default: nothing is uninstalled, and Enable turns each on again. Keep leaves them as they are. Either closes the
+    // note for good. Admins only (the gate above), with the signed user id every write carries; no advanced-settings
+    // permission (turning skills off, as Disable). Checked again under the write lock against the note the Admin read
+    // (its etag): anything changed since is a 409 with the note as it is now.
+    const body = await readAdminBody(req, res);
+    if (!body) return;
+    const skillsDir = skillsDirFromConfig(gateConfig.config, paths);
+    const keep = url.pathname.endsWith("/keep");
+    await withAdminWriteLock(() => {
+      const config = readGatewayConfigFile(configPath).config;
+      const note = skillDefaultsNoteNow(config, paths);
+      // Every 409 here carries the note as it is now, so the Skills page shows what changed.
+      const conflict = (code: string, error: string, now = note) => refuse(409, { error, code, note: now }, { reason: code, target: "skill_defaults" });
+      if (keep) {
+        if (!readSkillDefaultsPolicy(skillsDir)) {
+          conflict("no_note", "there is no note to close on this install");
+          return;
+        }
+        if (note.state !== "open") {
+          // Closed elsewhere (trimmed or kept): Keep never reopens or rewrites it.
+          conflict("note_closed", `the note was closed (${note.state}) since it was read; nothing changed`);
+          return;
+        }
+        try {
+          closeSkillDefaultsNote(skillsDir, "kept");
+        } catch {
+          refuse(500, { error: "the note's state could not be written; check the skills directory on the gateway host", code: "write_failed" }, { reason: "write_failed", target: "skill_defaults" });
+          return;
+        }
+        appendAdminAudit(paths.dataDir, { userId, action: "skill_defaults_note_kept", skills: note.skills.map((skill) => skill.id) });
+        sendJson(res, 200, { ok: true, note: skillDefaultsNoteNow(config, paths) });
+        return;
+      }
+      const checked = checkSkillDefaultsTrim(note, body);
+      if (!checked.ok) {
+        if (checked.status === 409) conflict(checked.code, checked.error);
+        else refuse(checked.status, { error: checked.error, code: checked.code }, { reason: checked.code, target: "skill_defaults" });
+        return;
+      }
+      let listed: ReturnType<typeof setMindStoneSkillsOffByDefault>;
+      try {
+        listed = setMindStoneSkillsOffByDefault(skillsDir, checked.skills.map((skill) => skill.id));
+      } catch {
+        refuse(500, { error: "the list of skills off by default could not be written; nothing was turned off", code: "write_failed" }, { reason: "write_failed", target: "skill_defaults" });
+        return;
+      }
+      if (!listed.ok) {
+        // The note as it is now (the list can't be read, so it shows no skill on).
+        conflict(listed.code, listed.error, skillDefaultsNoteNow(config, paths));
+        return;
+      }
+      // Each skill on its own line, with why: the Admin chose it, or it was in the unused set when checked.
+      for (const skill of checked.skills) {
+        appendAdminAudit(paths.dataDir, { userId, action: "skill_turned_off", skill: skill.id, reason: skill.unused ? "unused_30_days" : "admin_chose", offByDefault: true });
+      }
+      try {
+        if (readSkillDefaultsPolicy(skillsDir)) closeSkillDefaultsNote(skillsDir, "trimmed");
+      } catch {
+        // The skills are off already; the note may show again, with the rest.
+      }
+      syncSkillFilesNow();
+      sendJson(res, 200, { ok: true, turnedOff: checked.skills.map((skill) => ({ id: skill.id, reason: skill.unused ? "unused_30_days" : "admin_chose" })), note: skillDefaultsNoteNow(config, paths) });
     });
     return;
   }
@@ -5502,6 +7098,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       appendAdminAudit(paths.dataDir, { userId, action: enable ? "skill_enabled" : "skill_disabled", skill: id, ...(result.changed ? {} : { unchanged: true }) });
+      // A disabled skill's files leave the sandbox's /skills; enabled, they come back (#403).
+      syncSkillFilesNow();
       sendJson(res, 200, { ok: true, id, disabled: result.disabled });
     });
     return;
@@ -5531,6 +7129,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       appendAdminAudit(paths.dataDir, { userId, action: "skill_uninstalled", skill: id });
+      // Its files leave the sandbox's /skills too (#403).
+      syncSkillFilesNow();
       sendJson(res, 200, { ok: true, id });
     });
     return;
@@ -5597,7 +7197,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     await withAdminWriteLock(() => {
       try {
         const input = parseOwnerPersonaInput(body, "create");
-        const current = loadMindStoneConfig(configPath).config;
+        const current = readGatewayConfigFile(configPath).config;
         const created = createOwnerPersona({
           ...composeDirs(),
           input,
@@ -5626,7 +7226,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         updateOwnerPersona({ ...dirs, id, input, updatedBy: userId, now: new Date().toISOString() });
         appendAdminAudit(paths.dataDir, { userId, action: "persona_edited", persona: id, fields: Object.keys(body).sort() });
         // An edit to the active persona applies from its next turn.
-        sendJson(res, 200, { ok: true, persona: { id, active: loadMindStoneConfig(configPath).config?.personas?.active === id } });
+        sendJson(res, 200, { ok: true, persona: { id, active: readGatewayConfigFile(configPath).config?.personas?.active === id } });
       } catch (error) {
         if (!composeRefusal(error, { persona: id })) throw error;
       }
@@ -5646,7 +7246,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         }
         // An id the config already runs (workflows.active, a route rule), or a
         // persona already lists, would take effect on save.
-        if (workflowIdsInUse(loadMindStoneConfig(configPath).config, paths).has(id)) {
+        if (workflowIdsInUse(readGatewayConfigFile(configPath).config, paths).has(id)) {
           throw new WorkflowWriteError(`the config or a persona already names a workflow "${id}", so creating it would take effect with no switch; choose another id`, "workflow_referenced", 409);
         }
         const personasDir = personasDirFromConfig(gateConfig.config, paths);
@@ -5699,6 +7299,28 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         if (!composeRefusal(error, { persona: id })) throw error;
       }
     });
+    return;
+  }
+  // The Admin's retry for User agents' Documents knowledge bases (#767): clears the re-embed state of every listed User
+  // agent's own Documents, so the next chat embeds them again. No agent is named, in the request or in the answer: the
+  // Admin sees counts, never whose (design 4.4). It enqueues nothing itself, as the install's retry doesn't.
+  if (req.method === "POST" && url.pathname === "/admin/user-agents/knowledgebases/reembed") {
+    const body = await readAdminBody(req, res);
+    if (!body) return;
+    if (Object.keys(body).length > 0) {
+      refuse(400, { error: "this route takes no fields", code: "invalid" }, { reason: "invalid" });
+      return;
+    }
+    let reset = 0;
+    let failed = 0;
+    for (const target of userAgentKnowledgebaseTargets(gateConfig.config, { paths }).targets) {
+      const outcome = resetUserAgentKnowledgebaseReembed(target);
+      if (outcome === "reset") reset += 1;
+      else if (outcome === "not_cleared") failed += 1;
+    }
+    noteKbReembedReset();
+    appendAdminAudit(paths.dataDir, { userId, action: "kb_reembed_reset", scope: "user_agents", reset, failed });
+    sendJson(res, 200, { ok: true, reset, failed });
     return;
   }
   // A shared KB's id is its folder's name (#158 review, #166): any name the KB list shows,
@@ -5869,8 +7491,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
 
   if (req.method === "POST" && approvalMatch && approvalMatch[2]) {
     // Approve or reject a proposed action (#84), with the same guards as
-    // `mindstone approvals` (core's approval actions). No advanced-settings
-    // gate: approving is the normal path for an approval_required connector.
+    // `mindstone approvals` (core's approval actions). A send or a mutation needs no
+    // advanced-settings permission (approving is the normal path for an approval_required
+    // connector); a skill or a network domain does, checked under the lock below.
     const decision = approvalMatch[2] as "approve" | "reject";
     const body = await readAdminBody(req, res);
     if (!body) return;
@@ -5882,104 +7505,51 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sendJson(res, 400, { ok: false, error: "note must be a string of at most 2000 characters" });
       return;
     }
-    const store = new ApprovalStore();
-    const onDecision = (action: ProposedAction, decided: "approved" | "rejected", detail: string) => {
-      appendTranscriptEntry({
-        sessionKey: action.sessionKey ?? resolveDefaultSessionKey(gateConfig.config, action.agentId ?? "default"),
-        agentId: action.agentId ?? "default",
-        role: "event",
-        text: `approval ${decided}: ${action.kind} ${action.id} — ${detail} (from the Console)`,
-        metadata: { event: "approval_decided", approvalId: action.id, kind: action.kind, decision: decided, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}) },
-      });
-      appendAdminAudit(paths.dataDir, { userId, action: `approval_${decided}`, approvalId: action.id, kind: action.kind, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}) });
-    };
-    // Installing a skill changes what the agent is told on every turn, so it
-    // needs the advanced-settings permission, as installing from the Skills page does (#104).
-    if (decision === "approve" && store.get(approvalMatch[1]!)?.kind === "skill_install" && !readAdminPermissions(paths.dataDir).advancedSettings) {
-      refuse(403, { error: "installing a skill needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", approvalId: approvalMatch[1], decision });
-      return;
-    }
-    // Letting the sandbox reach a domain opens it to the internet there, so it needs the
-    // advanced-settings permission too, as editing sandbox.egress.allow in the config does (#220).
-    if (decision === "approve" && store.get(approvalMatch[1]!)?.kind === "sandbox_egress" && !readAdminPermissions(paths.dataDir).advancedSettings) {
-      refuse(403, { error: "letting the sandbox reach a domain needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", approvalId: approvalMatch[1], decision });
-      return;
-    }
-    try {
-      if (decision === "approve") {
-        // Under the admin write lock, like every config-adjacent write. A
-        // proposed private KB's ingest runs after it (#125 §5 review): it
-        // embeds, which can take minutes, and must not hold up other writes.
-        // Its key is taken under the lock, so no admin ingest of it overlaps.
-        const approved = await withAdminWriteLock(async () => {
-          const current = loadMindStoneConfig(configPath).config;
-          const result = approveProposedAction(store, checkApprovable(store, approvalMatch[1]!), {
-            decidedBy: `console:${userId}`,
-            memoryDir: paths.memoryDir,
-            skillsDir: skillsDirFromConfig(current, paths),
-            force: body.force === true,
-            onDecision,
-            personasDir: personasDirFromConfig(current, paths),
-            referencedPersonaIds: referencedPersonaIds(current, paths),
-            workflowsDir: workflowsDirFromConfig(current, paths),
-            knowledgebasesDir: knowledgebasesDirFromConfig(current, paths),
-            referencedWorkflowIds: workflowIdsInUse(current, paths),
-            configPath,
-          });
-          if (result.kind !== "persona_kb_create" || result.outcome !== "approved") return { result, ingestKey: undefined, config: current };
-          const ingestKey = `${result.personaId}/${result.kbId}`;
-          if (PRIVATE_KB_INGESTS.has(ingestKey) || PRIVATE_KB_INGESTS.size >= MAX_PRIVATE_KB_INGESTS) return { result, ingestKey: undefined, config: current, busy: true };
-          PRIVATE_KB_INGESTS.add(ingestKey);
-          return { result, ingestKey, config: current };
-        });
-        const { result } = approved;
-        // An approved memory file is searchable now, not at the next turn (#317).
-        if (result.kind === "memory_write" && result.outcome === "approved") indexMemoryNow(approved.config);
-        // An approved domain reaches the egress proxy now, not at the sync's next tick (#220).
-        if (result.kind === "sandbox_egress" && result.outcome === "approved") {
-          try {
-            activeEgressSync?.syncNow();
-          } catch (error) {
-            console.warn(`[mindstone] the sandbox egress allow-list could not be written: ${error instanceof Error ? error.message : String(error)}`);
-          }
-        }
-        if (result.kind === "persona_kb_create" && result.outcome === "approved") {
-          // Approving a proposed private KB writes and ingests it (#125). Text
-          // sources only, so nothing is fetched. A failed ingest leaves the KB
-          // written, and says so, even when the ingest throws (#125 review):
-          // the approval has happened by then.
-          const ingested = !approved.ingestKey
-            ? { ok: false as const, error: "other ingests are running; ingest it from the persona editor when they finish" }
-            : await (async () => {
-                try {
-                  return await ingestApprovedPrivateKnowledgebase(result.kbRoot, result.kbId, {
-                    now: new Date().toISOString(),
-                    embedder: createMemoryEmbeddingProvider(approved.config, process.env, { timeoutMs: KB_EMBED_LIMITS.requestTimeoutMs }),
-                  });
-                } catch (error) {
-                  return { ok: false as const, error: error instanceof Error ? error.message : String(error) };
-                } finally {
-                  PRIVATE_KB_INGESTS.delete(approved.ingestKey!);
-                }
-              })();
-          const { kbRoot: _root, ...shown } = result;
-          sendJson(res, 200, { ok: true, result: { ...shown, ingested: ingested.ok
-            ? { entryCount: ingested.entryCount, vectors: ingested.vectors.state === "ready" ? { state: "ready" } : { state: ingested.vectors.state, reason: ingested.vectors.reason } }
-            : { error: publicKbText(ingested.error, result.kbRoot) } } });
-        } else {
-          sendJson(res, 200, { ok: true, result: result.kind === "memory_write" ? { outcome: result.outcome, kind: result.kind } : result });
-        }
+    // The decision is decideAdminApproval's, the one Teams' approval cards also call (#786): the same checks, the same
+    // apply and the same audit.
+    const outcome = await decideAdminApproval({
+      id: approvalMatch[1]!,
+      decision,
+      userId,
+      force: body.force === true,
+      note: typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined,
+      configPath,
+      paths,
+      config: gateConfig.config,
+    });
+    if (!outcome.ok) {
+      refuse(outcome.status, { error: outcome.error, code: outcome.code }, { reason: outcome.reason, approvalId: approvalMatch[1], decision });
+    } else if (outcome.decision === "approve") {
+      const { approved } = outcome;
+      const { result } = approved;
+      if (result.kind === "persona_kb_create" && result.outcome === "approved") {
+        // Approving a proposed private KB writes and ingests it (#125). Text
+        // sources only, so nothing is fetched. A failed ingest leaves the KB
+        // written, and says so, even when the ingest throws (#125 review):
+        // the approval has happened by then.
+        const ingested = !approved.ingestKey
+          ? { ok: false as const, error: "other ingests are running; ingest it from the persona editor when they finish" }
+          : await (async () => {
+              try {
+                return await ingestApprovedPrivateKnowledgebase(result.kbRoot, result.kbId, {
+                  now: new Date().toISOString(),
+                  embedder: createMemoryEmbeddingProvider(approved.config, process.env, { timeoutMs: KB_EMBED_LIMITS.requestTimeoutMs }),
+                });
+              } catch (error) {
+                return { ok: false as const, error: error instanceof Error ? error.message : String(error) };
+              } finally {
+                PRIVATE_KB_INGESTS.delete(approved.ingestKey!);
+              }
+            })();
+        const { kbRoot: _root, ...shown } = result;
+        sendJson(res, 200, { ok: true, result: { ...shown, ingested: ingested.ok
+          ? { entryCount: ingested.entryCount, vectors: ingested.vectors.state === "ready" ? { state: "ready" } : { state: ingested.vectors.state, reason: ingested.vectors.reason } }
+          : { error: publicKbText(ingested.error, result.kbRoot) } } });
       } else {
-        const rejected = rejectProposedAction(store, approvalMatch[1]!, {
-          decidedBy: `console:${userId}`,
-          note: typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined,
-          onDecision,
-        });
-        sendJson(res, 200, { ok: true, action: approvalSummary(rejected) });
+        sendJson(res, 200, { ok: true, result: result.kind === "memory_write" ? { outcome: result.outcome, kind: result.kind } : result });
       }
-    } catch (error) {
-      if (!(error instanceof ApprovalActionError)) throw error;
-      refuse(error.status, { error: error.publicMessage, code: error.code }, { reason: error.code, approvalId: approvalMatch[1], decision });
+    } else {
+      sendJson(res, 200, { ok: true, action: approvalSummary(outcome.rejected) });
     }
     return;
   }
@@ -5998,7 +7568,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const body = req.method === "POST" ? await readAdminBody(req, res) : {};
     if (!body) return;
     await withAdminWriteLock(async () => {
-      const loaded = loadMindStoneConfig(configPath);
+      const loaded = readGatewayConfigFile(configPath);
       if (loaded.error || !loaded.config) {
         refuse(503, { error: CONFIG_UNREADABLE }, { reason: "config_unreadable", provider: providerId });
         return;
@@ -6042,38 +7612,28 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(400, { error: 'send { "secret": "<stored secret name>" }; the key itself is never sent here' }, { reason: "invalid", provider: providerId });
         return;
       }
-      const refuseHostCredential = () =>
-        refuse(422, { error: "that is a gateway credential and can't be used as a provider key" }, { reason: "host_only", provider: providerId });
       const refuseConnectorToken = () =>
         refuse(422, { error: "that secret is a connector's token and can't be used as a provider key" }, { reason: "connector_secret", provider: providerId });
-      const secretPath = resolvePath(`${paths.dataDir}/secrets`, secret);
-      if (hostCredentialFiles(loaded.config, configPath).some((file) => pointsAtSameFile(file, secretPath))) {
-        refuseHostCredential();
+      // The key is bound to the one address the provider sends to (the stored secret ownership rule). A provider whose
+      // models send to several (a model's own baseUrl set on the gateway host) is refused: it is changed there.
+      const sendAddresses = providerSendAddresses(agentDir, providerId);
+      if (sendAddresses.length !== 1) {
+        refuse(409, { error: `${providerId} sends to more than one address (${sendAddresses.map((address) => shownInMessage(address)).join(", ")}), set on the gateway host; change it there` }, { reason: "host_settings", provider: providerId });
         return;
       }
+      // Every stored-secret read goes through readProviderSecret's guards (a regular file, not a gateway credential,
+      // not a connector's token file).
+      const read = readProviderSecret(secret, loaded.config, configPath, paths, { kind: "provider", id: providerId }, { address: providerSendAddress(agentDir, providerId), requireBound: false });
+      if ("error" in read) {
+        refuse(read.status, { error: read.error }, { reason: read.reason, provider: providerId });
+        return;
+      }
+      const value = read.value;
       const connectorFiles = connectorTokenFiles(loaded.config, configPath, paths);
-      if (connectorFiles.all.some((file) => pointsAtSameFile(file, secretPath))) {
-        refuseConnectorToken();
-        return;
-      }
-      let value = "";
-      try {
-        if (lstatSync(secretPath).isFile()) value = readFileSync(secretPath, "utf-8").trim();
-      } catch {
-        // Missing: refused below.
-      }
-      if (!value) {
-        refuse(400, { error: `no stored secret named ${secret}; store it with POST /admin/secrets/${secret} first` }, { reason: "no_secret", provider: providerId });
-        return;
-      }
-      if (holdsGatewayCredential(value, loaded.config, configPath)) {
-        refuseHostCredential();
-        return;
-      }
       // A sign-in token is not an API key: Pi would use it as a subscription's bearer token.
       // (The runtime looks for this in any provider's key that speaks Anthropic's API, so it is refused for all.)
       if (value.includes("sk-ant-oat")) {
-        refuse(422, { error: "that is an Anthropic sign-in (OAuth) token, not an API key; sign in on the gateway host with mindstone auth login, or store an API key" }, { reason: "oauth_token", provider: providerId });
+        refuse(422, { error: "that is an Anthropic sign-in (OAuth) token, not an API key; store an Anthropic API key instead" }, { reason: "oauth_token", provider: providerId });
         return;
       }
       // A copy of a connector's token under another name is still that connector's token.
@@ -6090,14 +7650,38 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       // Pi resolves auth.json keys as templates ("!cmd" runs a command,
       // "$VAR" reads the environment), so the key is stored escaped (#80).
+      // A Claude subscription sign-in (#497) may be replaced by an Anthropic key, after every check above
+      // and in the same single locked write; no other provider's sign-in, and never a removal.
+      // A sign-in token Pi was using before this key (from the environment, or stored as the key) is read
+      // here only to word the answer and the audit; the write below doesn't depend on it.
+      const signInTokenBefore = providerId === "anthropic" && (() => {
+        const before = readPiAuth(`${agentDir}/auth.json`);
+        return !before.error && hostedAuthSummary(Object.hasOwn(before.data, providerId) ? before.data[providerId] : undefined, info.env) === "signed in (OAuth)";
+      })();
+      // The stored secret is bound to the provider's address (the stored secret ownership rule), before it is written.
+      const bindRefusal = bindForRegistration(paths.dataDir, secret, { kind: "provider", id: providerId }, providerSendAddress(agentDir, providerId));
+      if (bindRefusal) {
+        refuse(422, { error: bindRefusal }, { reason: "secret_address", provider: providerId, secret });
+        return;
+      }
       let change: Awaited<ReturnType<typeof changePiProviderApiKey>>;
       try {
-        change = await changePiProviderApiKey(agentDir, providerId, literalConfigValue(value));
+        change = await changePiProviderApiKey(agentDir, providerId, literalConfigValue(value), undefined, undefined, { replaceSignIn: providerId === "anthropic" });
       } catch {
         failed();
         return;
       }
       if (answered(change)) return;
+      if (change === "replaced_sign_in") {
+        appendAdminAudit(paths.dataDir, { userId, action: "provider_sign_in_replaced", provider: providerId, keySource: `secret:${secret}`, note: "anthropic oauth replaced by api key" });
+        sendJson(res, 200, { ok: true, providerId, auth: "stored key", replacedSignIn: true });
+        return;
+      }
+      if (signInTokenBefore) {
+        appendAdminAudit(paths.dataDir, { userId, action: "provider_sign_in_replaced", provider: providerId, keySource: `secret:${secret}`, note: "anthropic sign-in token replaced by api key" });
+        sendJson(res, 200, { ok: true, providerId, auth: "stored key", replacedSignIn: true });
+        return;
+      }
       appendAdminAudit(paths.dataDir, { userId, action: "provider_key_stored", provider: providerId, keySource: `secret:${secret}` });
       sendJson(res, 200, { ok: true, providerId, auth: "stored key" });
     });
@@ -6112,7 +7696,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const action = req.method === "DELETE" ? "remove" : mcpMatch[2] ?? "save";
     const body = req.method === "DELETE" ? {} : await readAdminBody(req, res);
     if (!body) return;
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -6147,7 +7731,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       let bearer: string | undefined;
       if (server.secret) {
-        const read = readProviderSecret(server.secret, loaded.config, configPath, paths);
+        const read = readProviderSecret(server.secret, loaded.config, configPath, paths, { kind: "mcp", id: server.id }, { address: server.url, requireBound: true });
         if ("error" in read) {
           refuse(read.status, { error: read.error }, { reason: read.reason, mcpServer: serverId, secret: server.secret });
           return undefined;
@@ -6198,9 +7782,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         if (unknown.length) throw new McpRegistryError(`unknown field: ${unknown[0]} (a token is given as "secret", the name of a stored secret, never as a value)`, "invalid");
         const address = parseMcpServerUrl(body.url, "url", { allowPrivateHosts });
         if ("error" in address) throw new McpRegistryError(address.error, "address");
-        if (body.secret !== undefined && (typeof body.secret !== "string" || !MCP_SECRET_NAME.test(body.secret))) throw new McpRegistryError("secret must be the name of a stored secret", "invalid");
+        // `secret`: a stored secret's name replaces the saved one, null removes it, and left out the saved one is kept (#643).
+        if (body.secret !== undefined && body.secret !== null && (typeof body.secret !== "string" || !MCP_SECRET_NAME.test(body.secret))) throw new McpRegistryError("secret must be the name of a stored secret, or null to remove it", "invalid");
         if (typeof body.secret === "string") {
-          const read = readProviderSecret(body.secret, loaded.config, configPath, paths);
+          const read = readProviderSecret(body.secret, loaded.config, configPath, paths, { kind: "mcp", id: serverId }, { address: address.toString(), requireBound: false });
           if ("error" in read) {
             refuse(read.status, { error: read.error }, { reason: read.reason, mcpServer: serverId, secret: body.secret });
             return;
@@ -6213,16 +7798,39 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           if (!existing && registry.servers.length >= MCP_MAX_SERVERS) throw new McpRegistryError(`at most ${MCP_MAX_SERVERS} MCP servers`, "too_many_servers", 409);
           // A new address is a different server: what was allowed at the old one doesn't follow it.
           const sameAddress = existing?.url === address.toString();
+          // A saved secret is kept only at the address it was saved for: its token goes to that address
+          // alone. A new address with a saved secret and no `secret` is refused, never sent the old token
+          // and never silently left without one: the admin names the secret again, or null.
+          if (body.secret === undefined && existing?.secret && !sameAddress) {
+            throw new McpRegistryError(`${serverId} has the stored secret ${existing.secret}, which is sent to its current address only; to change the address, send "secret" again: the stored secret's name, or null for none`, "secret_address_changed");
+          }
+          const secret = typeof body.secret === "string" ? body.secret : body.secret === null ? undefined : existing?.secret;
+          // A kept secret gets the checks a named one gets, and the same refusal: it may have been deleted
+          // since, or now hold a gateway credential.
+          const kept = body.secret === undefined ? secret : undefined;
+          if (kept) {
+            const read = readProviderSecret(kept, loaded.config, configPath, paths, { kind: "mcp", id: serverId }, { address: address.toString(), requireBound: false });
+            if ("error" in read) {
+              refuse(read.status, { error: read.error }, { reason: read.reason, mcpServer: serverId, secret: kept });
+              return;
+            }
+          }
           const entry: McpServerEntry = {
             id: serverId,
             url: address.toString(),
-            ...(typeof body.secret === "string" ? { secret: body.secret } : {}),
+            ...(secret ? { secret } : {}),
             addedAt: existing?.addedAt ?? new Date().toISOString(),
             addedBy: existing?.addedBy ?? userId,
             tools: sameAddress ? existing!.tools : [],
           };
+          // Its token is bound to this address (the stored secret ownership rule), before the server is written. The
+          // name is checked again here, inside the lock: it was read under its exact name before the lock was taken,
+          // and the folder may have changed since.
+          if (typeof body.secret === "string" && storedSecretNameState(paths.dataDir, body.secret) !== "exact") throw new McpRegistryError(`no stored secret named ${body.secret}`, "no_secret", 400);
+          const bindRefusal = typeof body.secret === "string" ? bindForRegistration(paths.dataDir, body.secret, { kind: "mcp", id: serverId }, address.toString()) : undefined;
+          if (bindRefusal) throw new McpRegistryError(bindRefusal, "secret_address", 422);
           writeMcpRegistry(paths, { servers: [...registry.servers.filter((server) => server.id !== serverId), entry] });
-          appendAdminAudit(paths.dataDir, { userId, action: existing ? "mcp_server_changed" : "mcp_server_added", mcpServer: serverId, host: address.host, ...(entry.secret ? { secret: entry.secret } : {}), toolsKept: entry.tools.length });
+          appendAdminAudit(paths.dataDir, { userId, action: existing ? "mcp_server_changed" : "mcp_server_added", mcpServer: serverId, host: address.host, ...(entry.secret ? { secret: entry.secret } : {}), ...(existing?.secret && !entry.secret ? { secretRemoved: existing.secret } : {}), toolsKept: entry.tools.length });
           sendJson(res, 200, { ok: true, server: mcpAdminView({ servers: [entry] }).servers[0] });
         });
         return;
@@ -6345,7 +7953,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(400, { error: parsed.error }, { reason: "invalid", provider: info.providerId });
       return;
     }
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -6354,11 +7962,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(403, { error: "registering a model provider needs the advanced-settings permission" }, { reason: "advanced", provider: info.providerId });
       return;
     }
+    // Where this registration sends its secrets, as the provider will be written (the stored secret ownership rule).
+    const enterpriseAddress = requestAddress(info.providerId, info.api, parsed.baseUrl, Object.fromEntries(Object.entries(parsed.env).filter(([, value]) => typeof value === "string")), "secret" in parsed.key ? "(a stored key)" : parsed.key.placeholder);
     // Every secret is read now, with the same guards as a local provider's
     // key: never a gateway credential, never a connector's token, never a link.
     const secretValues = new Map<string, { value: string; path: string }>();
     for (const name of enterpriseSecretNames(parsed)) {
-      const read = readProviderSecret(name, loaded.config, configPath, paths);
+      const read = readProviderSecret(name, loaded.config, configPath, paths, { kind: "provider", id: info.providerId }, { address: enterpriseAddress, requireBound: false });
       if ("error" in read) {
         refuse(read.status, { error: read.error }, { reason: read.reason, provider: info.providerId, secret: name });
         return;
@@ -6396,101 +8006,135 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       ? Object.fromEntries(Object.entries(parsed.headers).map(([name, value]) => [name, literalConfigValue(typeof value === "string" ? value : secretValue(value.secret))]))
       : undefined;
     const keySources = enterpriseSecretNames(parsed).map((name) => `secret:${name}`);
-    let models = parsed.models;
-    if (!models) {
-      const probe = await probeOpenAiCompatibleModels({
-        baseUrl: parsed.baseUrl,
-        apiKey: secretValue((parsed.key as { secret: string }).secret),
-        headers: parsed.headers ? Object.fromEntries(Object.entries(parsed.headers).map(([name, value]) => [name, typeof value === "string" ? value : secretValue(value.secret)])) : undefined,
-        followRedirects: false,
-        timeoutMs: 5_000,
-      });
-      if (!probe.ok) {
-        refuse(422, { error: `couldn't list models: ${probe.error}. Send "models": ["<id>", …] to register without listing.` }, { reason: "probe_failed", provider: info.providerId, host: parsed.host, keySources });
-        return;
-      }
-      models = probe.models.slice(0, 500).map((model) => model.id);
+    // Its stored secrets are bound to this address before anything is sent, the model listing included.
+    const preBound = await bindBeforeSending(paths.dataDir, enterpriseSecretNames(parsed), { kind: "provider", id: info.providerId }, enterpriseAddress);
+    if ("refusal" in preBound) {
+      refuse(422, { error: preBound.refusal }, { reason: "secret_address", provider: info.providerId, secret: preBound.name, host: parsed.host, listed: false });
+      return;
     }
-    const registeredModels = models;
-    await withAdminWriteLock(async () => {
-      if (!readAdminPermissions(paths.dataDir).advancedSettings) {
-        refuse(403, { error: "registering a model provider needs the advanced-settings permission" }, { reason: "advanced", provider: info.providerId });
-        return;
-      }
-      const current = readIsolatedModelsConfig(agentDir);
-      if (current.error) {
-        refuse(409, { error: "the isolated models.json can't be read; fix or remove it on the gateway host" }, { reason: "models_json_unreadable", provider: info.providerId });
-        return;
-      }
-      const existing = Object.hasOwn(current.config.providers, info.providerId) ? current.config.providers[info.providerId] : undefined;
-      if (existing && (existing.authHeader !== undefined || existing.modelOverrides)) {
-        refuse(409, { error: `${info.name} has settings made on the gateway host (overrides); change it there` }, { reason: "host_settings", provider: info.providerId });
-        return;
-      }
-      let previous: Awaited<ReturnType<typeof piProviderCredential>>;
-      try {
-        previous = await piProviderCredential(agentDir, info.providerId);
-      } catch {
-        refuse(409, { error: "the isolated auth.json can't be read; fix or remove it on the gateway host" }, { reason: "auth_json_unreadable", provider: info.providerId });
-        return;
-      }
-      if (previous && previous.type !== "api_key") {
-        refuse(409, { error: `${info.name} has a sign-in made on the gateway host; change it there` }, { reason: "host_login", provider: info.providerId });
-        return;
-      }
-      // The key file in place of the previous one, which a failed write puts back.
-      const keyFilePath = vertexServiceAccountPath(agentDir);
-      const previousKeyFile = serviceAccountKey && existsSync(keyFilePath) ? readFileSync(keyFilePath, "utf-8") : undefined;
-      const restoreKeyFile = () => {
-        if (!serviceAccountKey) return;
-        if (previousKeyFile !== undefined) writePrivateFile(keyFilePath, previousKeyFile);
-        else rmSync(keyFilePath, { force: true });
-      };
-      if (serviceAccountKey) writePrivateFile(keyFilePath, serviceAccountKey);
-      invalidateEnterpriseOrigins();
-      // auth.json first: without its entry the provider isn't written, so it
-      // never runs on the gateway host's own cloud credentials.
-      try {
-        await setPiProviderCredential(agentDir, info.providerId, { type: "api_key", key, ...(Object.keys(env).length ? { env } : {}) });
-      } catch {
-        restoreKeyFile();
-        refuse(409, { error: "the isolated auth.json can't be written; fix it on the gateway host" }, { reason: "auth_json_unwritable", provider: info.providerId });
-        return;
-      }
-      let result: ReturnType<typeof upsertIsolatedProvider> | undefined;
-      try {
-        result = upsertIsolatedProvider(agentDir, info.providerId, {
-          name: info.name,
+    // The bindings this registration made, released once if it ends without completing, however it ends (#704).
+    const boundHere = preBound.bound.map((entry) => ({ ...entry }));
+    const release = registrationRelease(paths.dataDir, boundHere, enterpriseAddress);
+    try {
+      let models = parsed.models;
+      let listingFailed: string | undefined;
+      if (!models) {
+        // The listing sends a key or header value only when it isn't another owner's stored secret (probeProviderModels).
+        const probe = await probeProviderModels({
+          providerId: info.providerId,
           baseUrl: parsed.baseUrl,
-          api: info.api,
-          // The key is in auth.json. This one only makes the provider valid for
-          // Pi and is never a placeholder Google reads as "use this machine's login".
-          apiKey: "configured-in-auth-json",
-          ...(headers ? { headers } : {}),
-          models: registeredModels.map((id) => ({ id })),
-        }, { replace: true });
-      } catch {
-        result = undefined;
+          key: { secret: secretValue((parsed.key as { secret: string }).secret) },
+          ...(parsed.headers ? { headers: Object.fromEntries(Object.entries(parsed.headers).map(([name, value]) => [name, typeof value === "string" ? value : secretValue(value.secret)])) } : {}),
+          followRedirects: false,
+          dataDir: paths.dataDir,
+          timeoutMs: 5_000,
+        });
+        // Refused under the lock below, so its release runs before anything else is let in.
+        if (!probe.ok) listingFailed = probe.error;
+        else models = probe.models.slice(0, 500).map((model) => model.id);
       }
-      if (!result || result.error) {
-        // The new key must not stay next to the old address: auth.json and the key file go back to what they were.
-        restoreKeyFile();
-        const rolledBack = await setPiProviderCredential(agentDir, info.providerId, previous as PiProviderCredential | undefined).then(() => true, () => false);
-        invalidateEnterpriseOrigins();
-        if (!rolledBack) {
-          appendAdminAudit(paths.dataDir, { userId, action: "refused", status: 500, reason: "models_json_unwritable", provider: info.providerId, partial: "auth_json" });
-          sendJson(res, 500, { ok: false, error: "models.json can't be written, and the isolated auth.json still holds this registration's key and settings; remove them on the gateway host" });
-          return;
+      const registeredModels = models ?? [];
+      await withAdminWriteLock(async () => {
+        try {
+          if (listingFailed !== undefined) {
+            refuse(422, { error: `couldn't list models: ${listingFailed}. Send "models": ["<id>", …] to register without listing.` }, { reason: "probe_failed", provider: info.providerId, host: parsed.host, keySources });
+            return;
+          }
+          if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+            refuse(403, { error: "registering a model provider needs the advanced-settings permission" }, { reason: "advanced", provider: info.providerId });
+            return;
+          }
+          const current = readIsolatedModelsConfig(agentDir);
+          if (current.error) {
+            refuse(409, { error: "the isolated models.json can't be read; fix or remove it on the gateway host" }, { reason: "models_json_unreadable", provider: info.providerId });
+            return;
+          }
+          const existing = Object.hasOwn(current.config.providers, info.providerId) ? current.config.providers[info.providerId] : undefined;
+          if (existing && (existing.authHeader !== undefined || existing.modelOverrides || existing.models?.some((model) => typeof (model as { baseUrl?: unknown }).baseUrl === "string"))) {
+            refuse(409, { error: `${info.name} has settings made on the gateway host (overrides or a model's own address); change it there` }, { reason: "host_settings", provider: info.providerId });
+            return;
+          }
+          let previous: Awaited<ReturnType<typeof piProviderCredential>>;
+          try {
+            previous = await piProviderCredential(agentDir, info.providerId);
+          } catch {
+            refuse(409, { error: "the isolated auth.json can't be read; fix or remove it on the gateway host" }, { reason: "auth_json_unreadable", provider: info.providerId });
+            return;
+          }
+          if (previous && previous.type !== "api_key") {
+            refuse(409, { error: `${info.name} has a sign-in made on the gateway host; change it there` }, { reason: "host_login", provider: info.providerId });
+            return;
+          }
+          // The key file in place of the previous one, which a failed write puts back.
+          const keyFilePath = vertexServiceAccountPath(agentDir);
+          const previousKeyFile = serviceAccountKey && existsSync(keyFilePath) ? readFileSync(keyFilePath, "utf-8") : undefined;
+          const restoreKeyFile = () => {
+            if (!serviceAccountKey) return;
+            if (previousKeyFile !== undefined) writePrivateFile(keyFilePath, previousKeyFile);
+            else rmSync(keyFilePath, { force: true });
+          };
+          if (serviceAccountKey) writePrivateFile(keyFilePath, serviceAccountKey);
+          invalidateEnterpriseOrigins();
+          // Its stored secrets are bound to this address, before anything is written.
+          for (const name of enterpriseSecretNames(parsed)) {
+            const bindRefusal = bindHeldForRegistration(paths.dataDir, boundHere, name, { kind: "provider", id: info.providerId }, enterpriseAddress);
+            if (bindRefusal) {
+              refuse(422, { error: bindRefusal }, { reason: "secret_address", provider: info.providerId, secret: name, host: parsed.host, listed: !parsed.models });
+              return;
+            }
+          }
+          // auth.json first: without its entry the provider isn't written, so it
+          // never runs on the gateway host's own cloud credentials.
+          try {
+            await setPiProviderCredential(agentDir, info.providerId, { type: "api_key", key, ...(Object.keys(env).length ? { env } : {}) });
+          } catch {
+            restoreKeyFile();
+            refuse(409, { error: "the isolated auth.json can't be written; fix it on the gateway host" }, { reason: "auth_json_unwritable", provider: info.providerId });
+            return;
+          }
+          let result: ReturnType<typeof upsertIsolatedProvider> | undefined;
+          try {
+            result = upsertIsolatedProvider(agentDir, info.providerId, {
+              name: info.name,
+              baseUrl: parsed.baseUrl,
+              api: info.api,
+              // The key is in auth.json. This one only makes the provider valid for
+              // Pi and is never a placeholder Google reads as "use this machine's login".
+              apiKey: "configured-in-auth-json",
+              ...(headers ? { headers } : {}),
+              models: registeredModels.map((id) => ({ id })),
+            }, { replace: true });
+          } catch {
+            result = undefined;
+          }
+          if (!result || result.error) {
+            // The new key must not stay next to the old address: auth.json and the key file go back to what they were.
+            restoreKeyFile();
+            const rolledBack = await setPiProviderCredential(agentDir, info.providerId, previous as PiProviderCredential | undefined).then(() => true, () => false);
+            invalidateEnterpriseOrigins();
+            if (!rolledBack) {
+              appendAdminAudit(paths.dataDir, { userId, action: "refused", status: 500, reason: "models_json_unwritable", provider: info.providerId, partial: "auth_json" });
+              sendJson(res, 500, { ok: false, error: "models.json can't be written, and the isolated auth.json still holds this registration's key and settings; remove them on the gateway host" });
+              return;
+            }
+            const refusal = modelsJsonRefusal(result?.error ?? "", { error: "the isolated models.json can't be written; fix or remove it on the gateway host", reason: "models_json_unwritable" });
+            refuse(409, { error: refusal.error }, { reason: refusal.reason, provider: info.providerId });
+            return;
+          }
+          release.complete();
+          invalidateEnterpriseOrigins();
+          // An API key registration leaves no service account key behind.
+          if (kind === "vertex" && !serviceAccountKey) rmSync(vertexServiceAccountPath(agentDir), { force: true });
+          appendAdminAudit(paths.dataDir, { userId, action: "provider_registered", provider: info.providerId, kind, host: parsed.host, keySources, models: registeredModels.length });
+          sendJson(res, 200, { ok: true, providerId: info.providerId, kind, host: parsed.host, modelCount: result.modelCount, models: registeredModels.map((id) => `${info.providerId}/${id}`) });
+        } finally {
+          release.releaseUnlessCompleted();
         }
-        refuse(409, { error: "the isolated models.json can't be written; fix or remove it on the gateway host" }, { reason: "models_json_unwritable", provider: info.providerId });
-        return;
-      }
-      invalidateEnterpriseOrigins();
-      // An API key registration leaves no service account key behind.
-      if (kind === "vertex" && !serviceAccountKey) rmSync(vertexServiceAccountPath(agentDir), { force: true });
-      appendAdminAudit(paths.dataDir, { userId, action: "provider_registered", provider: info.providerId, kind, host: parsed.host, keySources, models: registeredModels.length });
-      sendJson(res, 200, { ok: true, providerId: info.providerId, kind, host: parsed.host, modelCount: result.modelCount, models: registeredModels.map((id) => `${info.providerId}/${id}`) });
-    });
+      });
+    } finally {
+      // Only when something threw before the lock section above ran (the listing, say): the same release, under the lock.
+      if (release.pending()) await withAdminWriteLock(() => release.releaseUnlessCompleted());
+    }
     return;
   }
 
@@ -6506,7 +8150,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(400, { error: "send { model?: \"<model id>\" }" }, { reason: "invalid", provider: providerId });
       return;
     }
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -6535,7 +8179,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     if (result.ok) {
       sendJson(res, 200, { ok: true, providerId, model: result.model, latencyMs: result.latencyMs, reply: maskInlineSecrets(result.reply) });
     } else {
-      sendJson(res, 200, { ok: false, providerId, model: result.model ?? `${providerId}/${modelId}`, ...(result.latencyMs !== undefined ? { latencyMs: result.latencyMs } : {}), error: maskInlineSecrets(result.error).slice(0, 500) });
+      sendJson(res, 200, { ok: false, providerId, model: result.model ?? `${providerId}/${modelId}`, ...(result.latencyMs !== undefined ? { latencyMs: result.latencyMs } : {}), error: keyRefusalText(result.error, 1500) ?? maskInlineSecrets(result.error).slice(0, 500) });
     }
     return;
   }
@@ -6548,7 +8192,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(404, { error: `no enterprise provider named ${providerId}` }, { reason: "not_found", provider: providerId });
       return;
     }
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -6561,7 +8205,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     await withAdminWriteLock(async () => {
       const removed = removeIsolatedProvider(agentDir, providerId);
       if (removed.error) {
-        refuse(409, { error: "the isolated models.json can't be read; fix or remove it on the gateway host" }, { reason: "models_json_unreadable", provider: providerId });
+        const refusal = modelsJsonRefusal(removed.error, { error: "the isolated models.json can't be read; fix or remove it on the gateway host", reason: "models_json_unreadable" });
+        refuse(409, { error: refusal.error }, { reason: refusal.reason, provider: providerId });
         return;
       }
       if (providerId === "enterprise-vertex") rmSync(vertexServiceAccountPath(agentDir), { force: true });
@@ -6590,12 +8235,12 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const body = await readAdminBody(req, res);
     if (!body) return;
-    const parsed = parseProviderRegistration(body, preset.baseUrl, !preset.placeholderApiKey);
+    const parsed = parseProviderRegistration(body, preset.baseUrl, !preset.placeholderApiKey, preset.providerId);
     if ("error" in parsed) {
       refuse(400, { error: parsed.error }, { reason: "invalid", provider: presetId });
       return;
     }
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -6610,39 +8255,23 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // from this body. The gateway's own credentials are host-only: they must
     // never be sent to a provider URL (#38, P2).
     let apiKey: string | undefined;
-    let probeKey: string | undefined;
+    let probeKey: { secret: string } | { env: string } | undefined;
     let keySource: string;
     const refuseHostCredential = () =>
       refuse(422, { error: "that is a gateway credential and can't be used as a provider key" }, { reason: "host_only", provider: presetId });
     if (parsed.secret) {
-      const secretPath = resolvePath(`${paths.dataDir}/secrets`, parsed.secret);
-      if (hostCredentialFiles(loaded.config, configPath).some((file) => sameFile(file, secretPath))) {
-        refuseHostCredential();
+      // Every stored-secret read goes through readProviderSecret's guards (a regular file, not a gateway credential,
+      // not a connector's token).
+      const read = readProviderSecret(parsed.secret, loaded.config, configPath, paths, { kind: "provider", id: preset.providerId }, { address: parsed.baseUrl, requireBound: false });
+      if ("error" in read) {
+        refuse(read.status, { error: read.error }, { reason: read.reason, provider: presetId });
         return;
       }
-      // A connector's token belongs to that connector, not to a model provider.
-      if (connectorTokenFiles(loaded.config, configPath, paths).all.some((file) => pointsAtSameFile(file, secretPath))) {
-        refuse(422, { error: "that secret is a connector's token and can't be used as a provider key" }, { reason: "connector_secret", provider: presetId });
-        return;
-      }
-      let value = "";
-      try {
-        if (lstatSync(secretPath).isFile()) value = readFileSync(secretPath, "utf-8").trim();
-      } catch {
-        // Missing: handled below.
-      }
-      if (!value) {
-        refuse(400, { error: `no stored secret named ${parsed.secret}; store it with POST /admin/secrets/${parsed.secret} first` }, { reason: "no_secret", provider: presetId });
-        return;
-      }
-      if (holdsGatewayCredential(value, loaded.config, configPath)) {
-        refuseHostCredential();
-        return;
-      }
+      const value = read.value;
       // Pi reads apiKey as a template ("!cmd" runs a command, "$VAR" reads the
       // environment), so the stored value is escaped to stay a literal key.
       apiKey = literalConfigValue(value);
-      probeKey = value;
+      probeKey = { secret: value };
       keySource = `secret:${parsed.secret}`;
     } else if (parsed.env) {
       const envValue = process.env[parsed.env];
@@ -6652,7 +8281,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       apiKey = `$${parsed.env}`;
-      probeKey = process.env[parsed.env];
+      // The probe reads the variable itself, once the variable has passed the provider's rule.
+      probeKey = { env: parsed.env };
       keySource = `env:${parsed.env}`;
     } else if (preset.placeholderApiKey) {
       apiKey = preset.placeholderApiKey;
@@ -6665,58 +8295,100 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // re-registration; they must not follow it to a URL chosen here.
     const agentDirForCheck = loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
     const existing = readIsolatedModelsConfig(agentDirForCheck).config.providers[preset.providerId];
-    if (existing && (existing.headers || existing.authHeader !== undefined || existing.modelOverrides)) {
-      refuse(409, { error: `${preset.name} has settings made on the gateway host (headers or overrides); change it there` }, { reason: "host_settings", provider: presetId });
+    if (existing && (existing.headers || existing.authHeader !== undefined || existing.modelOverrides || existing.models?.some((model) => typeof (model as { baseUrl?: unknown }).baseUrl === "string"))) {
+      refuse(409, { error: `${preset.name} has settings made on the gateway host (headers, overrides or a model's own address); change it there` }, { reason: "host_settings", provider: presetId });
       return;
     }
-    let models = parsed.models;
-    let notChatModels: string[] = [];
-    // What Ollama says each model does with images (#228): with vision, registered with image input, so
-    // a turn's images reach it; answered without vision, text only. No answer: what was stored stays.
-    let visionModels = new Set<string>();
-    let textOnlyModels = new Set<string>();
-    if (!models) {
-      const probe = await probeOpenAiCompatibleModels({ baseUrl: parsed.baseUrl, apiKey: probeKey, timeoutMs: 5_000 });
-      if (!probe.ok) {
-        // The key was sent to the URL, so the attempt is audited too.
-        refuse(422, { error: `couldn't list models: ${probe.error}. Send "models": ["<id>", …] to register without listing.` }, { reason: "probe_failed", provider: presetId, baseUrl: maskUrlCredentials(parsed.baseUrl), keySource });
-        return;
-      }
-      models = probe.models.slice(0, 500).map((model) => model.id);
-      // A local Ollama lists its embedding models too; they aren't chat models
-      // (#205 follow-up). Only a listed set is filtered: ids the caller named are kept.
-      if (presetId === "ollama") {
-        const chat = await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models });
-        models = chat.ids;
-        notChatModels = chat.dropped;
-        visionModels = new Set(chat.vision);
-        textOnlyModels = new Set(chat.noVision);
-      }
+    // The stored secret is bound to this address before anything is sent, the model listing included.
+    const preBound = parsed.secret ? await bindBeforeSending(paths.dataDir, [parsed.secret], { kind: "provider", id: preset.providerId }, parsed.baseUrl) : { bound: [] as Array<{ name: string; boundAt: string }> };
+    if ("refusal" in preBound) {
+      refuse(422, { error: preBound.refusal }, { reason: "secret_address", provider: presetId, secret: parsed.secret, baseUrl: maskUrlCredentials(parsed.baseUrl), listed: false });
+      return;
     }
-    const registeredModels = models;
-    await withAdminWriteLock(() => {
-      // The permission is read again at write time: it may have been revoked while the probe ran.
-      if (!readAdminPermissions(paths.dataDir).advancedSettings) {
-        refuse(403, { error: "registering a model provider needs the advanced-settings permission" }, { reason: "advanced", provider: presetId });
-        return;
+    // The binding this registration made, released once if it ends without completing, however it ends (#704).
+    const boundHere = preBound.bound.map((entry) => ({ ...entry }));
+    const release = registrationRelease(paths.dataDir, boundHere, parsed.baseUrl);
+    try {
+      let models = parsed.models;
+      let listingFailed: string | undefined;
+      let notChatModels: string[] = [];
+      // What Ollama says each model does with images (#228): with vision, registered with image input, so
+      // a turn's images reach it; answered without vision, text only. No answer: what was stored stays.
+      let visionModels = new Set<string>();
+      let textOnlyModels = new Set<string>();
+      if (!models) {
+        // A local provider's or Ollama Cloud's key is read and sent only from a source its rule allows (probeProviderModels).
+        const probe = await probeProviderModels({ providerId: preset.providerId, baseUrl: parsed.baseUrl, ...(probeKey ? { key: probeKey } : {}), dataDir: paths.dataDir, timeoutMs: 5_000 });
+        // Refused under the lock below, so its release runs before anything else is let in.
+        if (!probe.ok) {
+          listingFailed = probe.error;
+        } else {
+          models = probe.models.slice(0, 500).map((model) => model.id);
+          // A local Ollama lists its embedding models too; they aren't chat models
+          // (#205 follow-up). Only a listed set is filtered: ids the caller named are kept.
+          // Ollama Cloud answers the same lookup at its fixed address with no key (#498). Only a model
+          // that answers 401 or 403 is asked once more, with the key that just listed the models.
+          if (presetId === "ollama" || presetId === "ollama-cloud") {
+            // Read through the same guard as the listing: a variable Ollama Cloud's rule refuses is never read.
+            const cloudRead = presetId === "ollama-cloud" ? providerProbeKeyValue(preset.providerId, probeKey) : undefined;
+            const cloudKey = cloudRead && "apiKey" in cloudRead ? cloudRead.apiKey : undefined;
+            const chat = await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models, ...(cloudKey ? { retryKey: async () => cloudKey } : {}) });
+            models = chat.ids;
+            notChatModels = chat.dropped;
+            visionModels = new Set(chat.vision);
+            textOnlyModels = new Set(chat.noVision);
+          }
+        }
       }
-      const agentDir = loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
-      const result = upsertIsolatedProvider(agentDir, preset.providerId, {
-        name: preset.name,
-        baseUrl: parsed.baseUrl,
-        api: preset.api,
-        apiKey,
-        models: registeredModels.map((id) => (visionModels.has(id) ? { id, input: ["text", "image"] as Array<"text" | "image"> } : textOnlyModels.has(id) ? { id, input: ["text"] as Array<"text" | "image"> } : { id })),
-        // An earlier registration may have stored the models left out now; they go too.
-      }, { removeModelIds: notChatModels });
-      if (result.error) {
-        refuse(409, { error: "the isolated models.json can't be read; fix or remove it on the gateway host" }, { reason: "models_json_unreadable", provider: presetId });
-        return;
-      }
-      appendAdminAudit(paths.dataDir, { userId, action: "provider_registered", provider: preset.providerId, baseUrl: parsed.baseUrl, keySource, models: registeredModels.length, ...(notChatModels.length ? { notChatModels } : {}) });
-      // The key is never echoed.
-      sendJson(res, 200, { ok: true, providerId: preset.providerId, modelCount: result.modelCount, models: registeredModels.map((id) => `${preset.providerId}/${id}`) });
-    });
+      const registeredModels = models ?? [];
+      await withAdminWriteLock(() => {
+        try {
+          if (listingFailed !== undefined) {
+            // The key was sent to the URL, so the attempt is audited too.
+            refuse(422, { error: `couldn't list models: ${listingFailed}. Send "models": ["<id>", …] to register without listing.` }, { reason: "probe_failed", provider: presetId, baseUrl: maskUrlCredentials(parsed.baseUrl), keySource });
+            return;
+          }
+          // The permission is read again at write time: it may have been revoked while the probe ran.
+          if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+            refuse(403, { error: "registering a model provider needs the advanced-settings permission" }, { reason: "advanced", provider: presetId });
+            return;
+          }
+          const agentDir = loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
+          // The stored secret is bound to this address (the stored secret ownership rule), before anything is written.
+          const bindRefusal = parsed.secret ? bindHeldForRegistration(paths.dataDir, boundHere, parsed.secret, { kind: "provider", id: preset.providerId }, parsed.baseUrl) : undefined;
+          if (bindRefusal) {
+            refuse(422, { error: bindRefusal }, { reason: "secret_address", provider: presetId, secret: parsed.secret, baseUrl: maskUrlCredentials(parsed.baseUrl), listed: !parsed.models });
+            return;
+          }
+          const result = upsertIsolatedProvider(agentDir, preset.providerId, {
+            name: preset.name,
+            baseUrl: parsed.baseUrl,
+            api: preset.api,
+            apiKey,
+            models: registeredModels.map((id) => (visionModels.has(id) ? { id, input: ["text", "image"] as Array<"text" | "image"> } : textOnlyModels.has(id) ? { id, input: ["text"] as Array<"text" | "image"> } : { id })),
+            // An earlier registration may have stored the models left out now; they go too.
+          }, { removeModelIds: notChatModels });
+          if (result.error) {
+            const refusal = modelsJsonRefusal(result.error, { error: "the isolated models.json can't be read; fix or remove it on the gateway host", reason: "models_json_unreadable" });
+            refuse(409, { error: refusal.error }, { reason: refusal.reason, provider: presetId });
+            return;
+          }
+          release.complete();
+          appendAdminAudit(paths.dataDir, { userId, action: "provider_registered", provider: preset.providerId, baseUrl: parsed.baseUrl, keySource, models: registeredModels.length, ...(notChatModels.length ? { notChatModels } : {}) });
+          // Only whether the variable has a value is read here, never the value. Its turns say the same until it is set.
+          if (parsed.env && !(process.env[parsed.env] ?? "").trim()) {
+            console.warn(`[mindstone] provider ${preset.providerId} registered, but ${parsed.env} is unset or empty in the gateway's environment: its turns fail until the variable is set and the gateway restarts`);
+          }
+          // The key is never echoed.
+          sendJson(res, 200, { ok: true, providerId: preset.providerId, modelCount: result.modelCount, models: registeredModels.map((id) => `${preset.providerId}/${id}`) });
+        } finally {
+          release.releaseUnlessCompleted();
+        }
+      });
+    } finally {
+      // Only when something threw before the lock section above ran (the listing, say): the same release, under the lock.
+      if (release.pending()) await withAdminWriteLock(() => release.releaseUnlessCompleted());
+    }
     return;
   }
 
@@ -6738,7 +8410,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       answers[key] = typeof value === "string" && value.trim() ? value.trim() : undefined;
     }
     await withAdminWriteLock(() => {
-      const loaded = loadMindStoneConfig(configPath);
+      const loaded = readGatewayConfigFile(configPath);
       if (loaded.error) {
         sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
         return;
@@ -6788,7 +8460,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       writeFileAtomic(configTarget, `${JSON.stringify(next, null, 2)}\n`, fileMode(configTarget, 0o600));
       appendAdminAudit(paths.dataDir, { userId, action: "onboarding_completed", identityCreated: scaffold.identityCreated, userCreated: scaffold.userCreated });
       // As USER.md above: indexed now when the scaffold lies where memory files are found (#317).
-      indexMemoryNow(next);
+      indexMemoryNow(next, defaultAgentPaths());
       sendJson(res, 200, { ok: true, identity: scaffold.identityCreated ? "created" : "kept", user: scaffold.userCreated ? "created" : "kept" });
     });
     return;
@@ -6797,92 +8469,27 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   const learnedUndo = /^\/admin\/memory\/learned\/([^/]+)\/undo$/.exec(url.pathname);
   if (req.method === "POST" && learnedUndo) {
     // Undo a learned memory (#317 phase 2): out of memory and out of recall at once, the file kept
-    // under learned/.undone/. Removing is free: no advanced permission. Only a learned memory's id,
-    // which names its file exactly (no path in it), is accepted.
-    let id = "";
-    try {
-      id = decodeURIComponent(learnedUndo[1]!);
-    } catch {
-      // Not a valid id: refused below.
-    }
-    if (!isLearnedMemoryFileId(id)) {
-      refuse(400, { error: "not a learned memory id" }, { reason: "invalid", target: "memory_learned", id: learnedUndo[1]!.slice(0, 80) });
-      return;
-    }
-    await withAdminWriteLock(() => {
-      const loaded = loadMindStoneConfig(configPath);
-      if (loaded.error) {
-        sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
-        return;
-      }
-      // The owner rule (#188): the install's learned memories are every admin's; a Console user's are theirs alone.
-      const undoViewer = consoleUserOwnerKey(userId);
-      const undo = undoLearnedMemory({ config: loaded.config, paths, id, include: ({ sessionKey }) => { const owner = learnedMemoryOwnerKey(sessionKey); return owner === INSTALL_OWNER_KEY || owner === undoViewer; } });
-      if (!undo.ok) {
-        refuse(undo.status, { error: undo.error }, { reason: undo.status === 404 ? "not_found" : "already_undone", target: "memory_learned", id });
-        return;
-      }
-      try {
-        unindexMemoryFiles(loaded.config, [undo.file]);
-      } catch (error) {
-        // Still recallable: the undo is taken back whole, so the list and recall agree.
-        restoreLearnedMemory(undo);
-        console.warn(`[mindstone] undoing a learned memory failed at the index: ${error instanceof Error ? error.message : String(error)}`);
-        refuse(503, { error: "the memory index couldn't be updated; nothing was undone, try again" }, { reason: "index_failed", target: "memory_learned", id });
-        return;
-      }
-      appendAdminAudit(paths.dataDir, { userId, action: "memory_learned_undone", id, kind: undo.kind });
-      sendJson(res, 200, { ok: true, id, undone: true });
-    });
+    // under learned/.undone/. Removing is free: no advanced permission. The default store only, through
+    // the one sink (#531): a User agent's are undone on its owner's /user/agents/<ua-id>/memory/learned/<id>/undo.
+    const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
+    if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
+    const answer = await learnedUndoAnswer(data.store, { segment: learnedUndo[1]!, viewerKey: consoleUserOwnerKey(userId), withLock: withAdminWriteLock, loadConfig: () => adminConfigUnderLock(configPath), hold: () => true, unavailable: AGENT_UNAVAILABLE_BODY, unindexMemoryFiles });
+    if (answer.audit) appendAdminAudit(paths.dataDir, { userId, ...answer.audit });
+    sendJson(res, answer.status, answer.body);
     return;
   }
 
   if (req.method === "POST" && url.pathname === "/admin/memory/settings") {
     // The owner's weighting settings on one of their memories (#188): critical, evergreen, halfLifeDays (null clears it).
     // The same owner rule and the same 404 as GET /admin/memory/weights. Free (no advanced permission): it is the owner
-    // editing their own memory, as they could in its file. A memory file's front matter is rewritten (body untouched);
-    // a transcript chunk's or local document's settings go to the weights sidecar. Every change is in the weight log.
+    // editing their own memory, as they could in its file. The default store only, through the one sink (#531).
+    const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
+    if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
     const body = await readAdminBody(req, res);
     if (!body) return;
-    const allowed = new Set(["memoryId", "chunkId", "critical", "evergreen", "halfLifeDays"]);
-    const id = typeof body.memoryId === "string" ? body.memoryId.trim() : typeof body.chunkId === "string" ? body.chunkId.trim() : "";
-    const settingKeys = ["critical", "evergreen", "halfLifeDays"].filter((key) => key in body);
-    if (Object.keys(body).some((key) => !allowed.has(key)) || ("memoryId" in body) === ("chunkId" in body) || !id || id.length > 1024 || /[\u0000-\u001f]/.test(id)
-      || settingKeys.length === 0
-      || ("critical" in body && typeof body.critical !== "boolean") || ("evergreen" in body && typeof body.evergreen !== "boolean") || ("halfLifeDays" in body && !isHalfLifeDays(body.halfLifeDays))) {
-      refuse(400, { error: 'send { "memoryId" (or "chunkId"), and any of "critical" (true or false), "evergreen" (true or false), "halfLifeDays" (a whole number from 1 to 3650, or null to clear) }' }, { reason: "invalid", target: "memory_settings" });
-      return;
-    }
-    await withAdminWriteLock(() => {
-      const loaded = loadMindStoneConfig(configPath);
-      if (loaded.error) {
-        sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
-        return;
-      }
-      const memory = resolveWeightableMemories([id], { config: loaded.config, paths }).get(id);
-      if (!memory || !adminMayManageMemory(memory, consoleUserOwnerKey(userId))) {
-        refuse(404, { error: NO_WEIGHABLE_MEMORY }, { reason: "not_found", target: "memory_settings" });
-        return;
-      }
-      let result: ReturnType<typeof setMemoryWeightSettings>;
-      try {
-        result = setMemoryWeightSettings({
-          memory,
-          paths,
-          ...("critical" in body ? { critical: body.critical as boolean } : {}),
-          ...("evergreen" in body ? { evergreen: body.evergreen as boolean } : {}),
-          ...("halfLifeDays" in body ? { halfLifeDays: body.halfLifeDays as number | null } : {}),
-        });
-      } catch (error) {
-        if (error instanceof ExperientialStoreError) {
-          refuse(409, { error: error.message }, { reason: "store", target: "memory_settings" });
-          return;
-        }
-        throw error;
-      }
-      appendAdminAudit(paths.dataDir, { userId, action: "memory_settings_changed", memoryId: memory.memoryId, settings: settingKeys });
-      sendJson(res, 200, { ok: true, memoryId: memory.memoryId, weights: result.fields });
-    });
+    const answer = await memorySettingsAnswer(data.store, { body, viewerKey: consoleUserOwnerKey(userId), withLock: withAdminWriteLock, loadConfig: () => adminConfigUnderLock(configPath), hold: () => true, unavailable: AGENT_UNAVAILABLE_BODY });
+    if (answer.audit) appendAdminAudit(paths.dataDir, { userId, ...answer.audit });
+    sendJson(res, answer.status, answer.body);
     return;
   }
 
@@ -6900,7 +8507,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(403, { error: "checking an embedding provider needs the advanced-settings permission" }, { reason: "advanced" });
       return;
     }
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -6958,7 +8565,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     // The embedding address the check used (#411): with the saved config, so a registered Ollama provider is
     // read from the agent directory the gateway uses (routing.pi.agentDir when it is set).
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -7044,7 +8651,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(403, { error: "testing the Teams settings needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", target: "teams_test" });
       return;
     }
-    const loaded = loadMindStoneConfig(configPath);
+    const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
       sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
       return;
@@ -7058,7 +8665,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // The client secret's reference may not name a gateway credential or another connector's token (#415 review).
     const credentialProblem = connectorCredentialProblem("teams", teamsConfig, loaded.config, configPath, paths);
     if (credentialProblem) {
-      refuse(422, { error: `the Teams client secret reference names ${credentialProblem}, which Teams can't use; set it on the gateway host to the Teams secret` }, { reason: "credential_refused", target: "teams_test" });
+      refuse(422, { error: `a Teams credential setting (the client secret's or the certificate's) names ${credentialProblem}, which Teams can't use; set it on the gateway host to the Teams secret or certificate` }, { reason: "credential_refused", target: "teams_test" });
       return;
     }
     // At most TEAMS_TEST_LIMIT tests a minute: repeated invalid_client answers can get the app throttled by Entra.
@@ -7071,7 +8678,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     teamsTestTimes.push(now);
     const secrets = new Set<string>();
     const ref = connectorCredentialRefFromChannelConfig(teamsConfig);
-    const resolved = ref ? resolveConnectorCredential(ref) : undefined;
+    const resolved = ref ? resolveConnectorCredential(ref, { connectorId: "teams" }) : undefined;
     if (resolved?.present) secrets.add(resolved.value);
     const ctx: ConnectorContext = {
       config: loaded.config,
@@ -7118,7 +8725,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // Read the config and the permission only now, after the body, under the
     // write lock: a slow body can't write back a stale copy (#38 review).
     await withAdminWriteLock(() => {
-      const loadedConfig = loadMindStoneConfig(configPath);
+      const loadedConfig = readGatewayConfigFile(configPath);
       if (loadedConfig.error) {
         sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
         return;
@@ -7163,6 +8770,18 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         }, { section, reason: "host_only", paths: hostOnly });
         return;
       }
+      // The web search key (tools.web.search.tokenFile) is a stored secret the web search tool owns (the stored
+      // secret ownership rule), checked whenever the search settings change.
+      if (section === "tools" && changed.some((path) => path === "tools" || path === "tools.web" || path.startsWith("tools.web.search"))) {
+        const webSecret = webSearchSecretName((next.tools as { web?: { search?: { tokenFile?: string } } } | undefined)?.web?.search?.tokenFile);
+        // Bound only under a name the folder lists exactly: a spelling no file has binds nothing (its use is refused).
+        const webSecretExact = webSecret !== undefined && storedSecretNameState(paths.dataDir, webSecret) === "exact";
+        const ownerRefusal = webSecret ? storedSecretUseRefusal(paths.dataDir, webSecret, { kind: "web-search" }) ?? (webSecretExact ? bindForRegistration(paths.dataDir, webSecret, { kind: "web-search" }, WEB_SEARCH_KEY_ADDRESS) : undefined) : undefined;
+        if (webSecret && ownerRefusal) {
+          refuse(422, { error: ownerRefusal, errors: [{ path: "tools.web.search.tokenFile", error: ownerRefusal }] }, { section, reason: "secret_owner", secret: webSecret });
+          return;
+        }
+      }
       // Data classification (#324): every change needs the advanced-settings permission, checked
       // first so the validator below answers only those who may write. The block is then checked as
       // the gateway will read it: one that doesn't validate is refused while it would be on, so an
@@ -7193,6 +8812,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           refuse(422, { error: descriptionErrors[0]!.error, errors: descriptionErrors }, { section, reason: "invalid", paths: descriptionErrors.map((entry) => entry.path) });
           return;
         }
+        // An agent's own persona (#534) must be one on the gateway that loads; one already in the file
+        // never blocks an unrelated change.
+        const personaErrors = agentPersonaErrors(current.agents, merged, agentPersonaProblem(current as MindStoneConfig));
+        if (personaErrors.length > 0) {
+          refuse(422, { error: personaErrors[0]!.error, errors: personaErrors }, { section, reason: "invalid", paths: personaErrors.map((entry) => entry.path) });
+          return;
+        }
       }
       let issues: string[];
       try {
@@ -7203,6 +8829,15 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       if (issues.length > 0) {
         refuse(422, { error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) }, { section, reason: "invalid" });
         return;
+      }
+      // An agent runs only on a model from the Admin's list (#534): a model change here is checked as on the Agents
+      // page, with or without the advanced-settings permission. A model already stored isn't checked again.
+      if (section === "agents" || section === "routing") {
+        const modelErrors = rawModelErrors(current as MindStoneConfig, next);
+        if (modelErrors.length > 0) {
+          refuse(422, { error: modelErrors[0]!.error, code: "model_not_allowed", errors: modelErrors }, { section, reason: "model_not_allowed", paths: modelErrors.map((entry) => entry.path) });
+          return;
+        }
       }
       // Microsoft Teams (#405): a change to channels.teams is checked as the connector reads it (GUIDs, lower-case
       // object ids, documented Bot Connector hosts, the tenant's Entra token endpoint).
@@ -7275,6 +8910,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const configTarget = realConfigPath(configPath);
       writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
       appendAdminAudit(paths.dataDir, { userId, action: "config_patched", section, changed, advanced });
+      // A saved connector setting cancels its pending start retry (#486 review):
+      // the settings apply at the next boot, so a connector waiting to start
+      // again stands down now rather than coming up with the old ones.
+      for (const path of changed) {
+        const connectorId = /^channels\.([^.]+)(\.|$)/.exec(path)?.[1];
+        if (connectorId) cancelConnectorStartRetryForSettings(connectorId);
+      }
       const restartRequired = changed.some((path) => path.startsWith("channels.") || path === "channels" || /^gateway\.(host|port|auth|admin)/.test(path));
       // A patch is one section, so classification's and Teams' warnings never meet; an id note can join either.
       const warnings = [...classificationWarnings, ...teamsWarnings, ...storedIdNote];
@@ -7304,7 +8946,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const target = resolvePath(secretsDir, name);
       // Fail closed: without the config, the gateway's own credential files
       // aren't known, so nothing is deleted (#92).
-      const loadedConfig = loadMindStoneConfig(configPath);
+      const loadedConfig = readGatewayConfigFile(configPath);
       if (loadedConfig.error || !loadedConfig.config) {
         refuse(503, { error: CONFIG_UNREADABLE }, { reason: "config_unreadable", secret: name });
         return;
@@ -7316,6 +8958,14 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       if (!readAdminPermissions(paths.dataDir).advancedSettings) {
         refuse(403, { error: "deleting a secret needs the advanced-settings permission" }, { reason: "advanced", secret: name });
+        return;
+      }
+      // Only a name the folder lists exactly is removed: one the filesystem folds onto another stored secret's name
+      // would remove that secret's file, and one that can't be confirmed (the folder can't be listed) isn't removed.
+      const deleteNameState = storedSecretNameState(paths.dataDir, name);
+      if (deleteNameState === "folded" || deleteNameState === "unlisted") {
+        const folded = deleteNameState === "folded";
+        refuse(409, { error: folded ? `no stored secret is named exactly ${name}; another one's name differs from it only in case or in letters the gateway host's filesystem treats as the same, and it is left as it is` : "the stored secrets folder can't be listed or searched, so this name can't be confirmed; make the folder listable and searchable by the gateway on the gateway host" }, { reason: folded ? "name_folded" : "folder_unlisted", secret: name });
         return;
       }
       let entry: ReturnType<typeof lstatSync>;
@@ -7333,8 +8983,15 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(422, { error: "this secret name isn't a file; change it on the gateway host" }, { reason: "not_a_file", secret: name });
         return;
       }
+      try {
+        assertSecretRecordsWritable(paths.dataDir);
+      } catch (error) {
+        refuse(409, { error: error instanceof Error ? error.message : "the recorded secret owners can't be read" }, { reason: "records_unreadable", secret: name });
+        return;
+      }
       const usedBy = connectorsReading(config, configPath, paths, target);
       unlinkSync(target);
+      recordSecretOwner(paths.dataDir, name, undefined);
       appendAdminAudit(paths.dataDir, { userId, action: "secret_deleted", secret: name, usedBy });
       sendJson(res, 200, { ok: true, name, usedBy });
     });
@@ -7359,13 +9016,20 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     const value = body.value;
+    // The stored secret ownership rule: the owner recorded with the value this request supplies. A name that gives
+    // an owner (secretOwnerFromName) takes only that one; any other name takes `owner` if given, else none.
+    const ownerChoice = ownerToRecord(name, body.owner);
+    if ("error" in ownerChoice) {
+      refuse(422, { error: ownerChoice.error }, { reason: "secret_owner", secret: name });
+      return;
+    }
     await withAdminWriteLock(() => {
       const secretsDir = `${paths.dataDir}/secrets`;
       const target = resolvePath(secretsDir, name);
       // The gateway's own credentials are set on the host, never from the Console.
       // Fail closed: without the config, the gateway's own credential files
       // and the connectors' token files aren't known, so nothing is written (#92).
-      const loadedSecrets = loadMindStoneConfig(configPath);
+      const loadedSecrets = readGatewayConfigFile(configPath);
       if (loadedSecrets.error || !loadedSecrets.config) {
         refuse(503, { error: CONFIG_UNREADABLE }, { reason: "config_unreadable", secret: name });
         return;
@@ -7376,6 +9040,15 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(422, { error: "this secret is a gateway credential and can only be changed on the gateway host" }, { reason: "host_only", secret: name });
         return;
       }
+      // Only a name the folder lists exactly, or one nothing is stored under, is written. A name the filesystem folds
+      // onto another stored secret's would write that secret's file while recording this name, and one that can't be
+      // confirmed (the folder can't be listed) isn't written. Refused before anything is written, for every caller.
+      const writeNameState = storedSecretNameState(paths.dataDir, name);
+      if (writeNameState === "folded" || writeNameState === "unlisted") {
+        const folded = writeNameState === "folded";
+        refuse(409, { error: folded ? `another stored secret's name differs from ${name} only in case or in letters the gateway host's filesystem treats as the same; remove or rename that one on the gateway host, then store this one` : "the stored secrets folder can't be listed or searched, so this name can't be confirmed; make the folder listable and searchable by the gateway on the gateway host" }, { reason: folded ? "name_folded" : "folder_unlisted", secret: name });
+        return;
+      }
       // Replacing a secret, or writing one a connector is configured to read
       // (its token file), needs the permission: either one changes who the
       // agent talks to (#75 review).
@@ -7384,6 +9057,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const targetExists = pathEntryExists(target);
       if ((targetExists || connectorFiles.all.some((file) => pointsAtSameFile(file, target))) && !permitted) {
         refuse(403, { error: "replacing a secret or setting a connector's token needs the advanced-settings permission" }, { reason: "advanced", secret: name });
+        return;
+      }
+      // A records file that can't be read is never overwritten: nothing is stored until it is fixed on the host.
+      try {
+        assertSecretRecordsWritable(paths.dataDir);
+      } catch (error) {
+        refuse(409, { error: error instanceof Error ? error.message : "the recorded secret owners can't be read" }, { reason: "records_unreadable", secret: name });
         return;
       }
       mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
@@ -7433,9 +9113,22 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           return;
         }
       }
-      appendAdminAudit(paths.dataDir, { userId, action: "secret_stored", secret: name });
+      // The record for the value this request supplies: its owner (a replaced secret keeps its recorded owner unless
+      // one is given or its name gives one), and no address, so the next registration binds it afresh.
+      try {
+        recordSecretOwner(paths.dataDir, name, ownerChoice.owner ?? (targetExists ? "keep" : "none"));
+      } catch {
+        appendAdminAudit(paths.dataDir, { userId, action: "failed", status: 500, reason: "owner_not_recorded", secret: name });
+        sendJson(res, 500, { ok: false, error: "the secret was stored, but its owner couldn't be recorded, so nothing can use it; store it again" });
+        return;
+      }
+      // The web search key has one address (Brave's), so it is bound to it as it is stored.
+      const recordedOwner = ownerChoice.owner ?? (targetExists ? storedSecretOwner(paths.dataDir, name) : undefined);
+      if (recordedOwner?.kind === "web-search") bindForRegistration(paths.dataDir, name, recordedOwner, WEB_SEARCH_KEY_ADDRESS);
+      const ownerText = ownerChoice.owner ? secretOwnerText(ownerChoice.owner) : undefined;
+      appendAdminAudit(paths.dataDir, { userId, action: "secret_stored", secret: name, ...(ownerText ? { owner: ownerText } : {}) });
       // The value is never echoed. Reference it from config as tokenFile: "secrets/<name>".
-      sendJson(res, 200, { ok: true, name, tokenFile: `secrets/${name}` });
+      sendJson(res, 200, { ok: true, name, tokenFile: `secrets/${name}`, ...(ownerText ? { owner: ownerText } : {}) });
     });
     return;
   }
@@ -7452,6 +9145,15 @@ function normalizeConfirmation(value: unknown): string | undefined {
   return typeof value === "string" ? value.trim().replace(/\s+/g, " ").toLowerCase() : undefined;
 }
 const CONFIG_UNREADABLE = "the config file doesn't load; run mindstone doctor on the gateway host";
+/** The admin API's write rule (every write names the deciding user, for the audit): one body for every route that applies it. */
+const ADMIN_WRITE_NEEDS_USER = "admin writes need x-mindstone-user-id";
+
+/** The config read again under the write lock, for the memory write bodies (agent-data-routes.ts): 503 when it doesn't load. */
+function adminConfigUnderLock(configPath: string): LoadedConfig {
+  const loaded = readGatewayConfigFile(configPath);
+  if (loaded.error) return { ok: false, answer: { status: 503, body: { ok: false, error: CONFIG_UNREADABLE } } };
+  return { ok: true, config: loaded.config };
+}
 /** Said on a save when the host's config already holds an agent, persona or workflow id that isn't one folder name. */
 const STORED_ID_NOTE = "an agent, persona or workflow id already in the gateway host's config isn't one folder name; it is left as it is and not used to build a file path. Fix it in the config file on the gateway host (mindstone doctor: config.ids)";
 
@@ -7465,7 +9167,10 @@ const STORED_ID_NOTE = "an agent, persona or workflow id already in the gateway 
  *   host-only too, so one added later is host-only until ADMIN_PATH_SETTINGS lists it with its reason.
  */
 const HOST_ONLY_CONFIG_PATH = new RegExp([
-  /^gateway\.(auth|admin)(\.|$)/,
+  /^gateway\.(auth|admin|consoleIdentity)(\.|$)/,
+  // Users' agents (#555): switched only through PUT /admin/users-agents, never by a generic config write, and never
+  // carried inside another section (nothing else has a multiUser key).
+  /^(.+\.)?multiUser(\.|$)/,
   /^routing\.pi\.(agentDir|additionalExtensionPaths|additionalSkillPaths|additionalPromptTemplatePaths|additionalThemePaths)(\.|$)/,
   /^routing\.mock\.captureFile(\.|$)/,
   /^workspace\.root(\.|$)/,
@@ -7532,12 +9237,223 @@ function hostOnlyConfigChange(path: string, current: unknown, next: unknown): bo
   return location(configValueAt(current, path)) || location(configValueAt(next, path));
 }
 
-/** Admin writes run one at a time, so each reads the config and permission it writes against. */
-let adminWriteChain: Promise<void> = Promise.resolve();
-function withAdminWriteLock<T>(work: () => T | Promise<T>): Promise<T> {
-  const run = adminWriteChain.then(work);
-  adminWriteChain = run.then(() => undefined, () => undefined);
-  return run;
+/**
+ * Why an agent's own persona (#534) can't be used, or undefined when it can: one on the gateway that loads, named
+ * exactly as its folder is. Shared by the raw agents save and the Agents page.
+ */
+function agentPersonaProblem(config: MindStoneConfig | undefined): (personaId: string) => string | undefined {
+  const personasDir = personasDirFromConfig(config);
+  return (personaId) => {
+    const loaded = loadMindStonePersona(personasDir, personaId);
+    // The folder's own name, letter case included, so macOS and Linux read the same persona.
+    const onDisk = loaded.ok ? personaFolderCaseMismatch(personasDir, personaId) : undefined;
+    if (onDisk) return `the persona's folder is named ${personaFolderNameForMessage(onDisk)}, not exactly "${personaId}"; set the id to the folder's own name (rename the folder if it isn't plain ASCII)`;
+    if (loaded.ok) return undefined;
+    // The id is checked before it is joined to a path: a stat is never made outside the personas folder.
+    return /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(personaId) && existsSync(join(personasDir, personaId, "PERSONA.md"))
+      ? "it doesn't load (the Personas page shows why)"
+      : "there is no persona with that id";
+  };
+}
+
+/**
+ * #308 review: a skill or a network domain needs the advanced-settings permission, read under the admin write lock
+ * (approveAdminCard), so one that expires while the approve waits for the lock refuses it.
+ */
+class ApprovalNeedsAdvanced extends Error {
+  constructor(readonly kind: "skill_install" | "sandbox_egress") {
+    super(kind === "skill_install" ? "installing a skill needs the advanced-settings permission" : "letting the sandbox reach a domain needs the advanced-settings permission");
+    this.name = "ApprovalNeedsAdvanced";
+  }
+}
+
+/** #786: the caller's own check, made again just before the decision is applied (under the admin write lock), failed. */
+class ApprovalCallerRefused extends Error {
+  constructor(readonly code: "not_allowed" | "paused" | "unavailable") {
+    super(code === "paused" ? "deciding approvals here is paused" : code === "unavailable" ? "the caller's link couldn't be read" : "the caller may no longer decide approvals");
+    this.name = "ApprovalCallerRefused";
+  }
+}
+
+/** #786: the caller's check again, true or why not. */
+type ApprovalCallerCheck = () => true | "not_allowed" | "paused" | "unavailable";
+
+/** Throws ApprovalCallerRefused unless the check (when there is one) says true. */
+function checkApprovalCaller(check: ApprovalCallerCheck | undefined): void {
+  if (!check) return;
+  const verdict = check();
+  if (verdict !== true) throw new ApprovalCallerRefused(verdict === "paused" || verdict === "unavailable" ? verdict : "not_allowed");
+}
+
+/** One decision on an install approval: what the Console's route and a Teams approval card both run (#786). */
+export type AdminApprovalDecision =
+  | { ok: true; decision: "approve"; approved: Awaited<ReturnType<typeof approveAdminCard>> }
+  | { ok: true; decision: "reject"; rejected: ProposedAction }
+  | { ok: false; status: number; error: string; code: string; reason: string };
+
+/**
+ * Approve or reject one install approval (#84), the one code path for the Console's route
+ * (`POST /admin/approvals/<id>/approve|reject`) and a Teams approval card (#786), so both make the same checks, apply
+ * the same way and write the same audit: under the admin write lock (approveAdminCard), the caller's re-check, then the
+ * advanced-settings permission for a skill or a sandbox domain, then the decision; then the transcript event and the `approval_<decided>` audit line,
+ * with `via: "teams"` and the conversation added for a card. A refusal says why, for the caller to answer and audit.
+ */
+export async function decideAdminApproval(input: {
+  id: string;
+  decision: "approve" | "reject";
+  userId: string;
+  via?: "teams";
+  /** The Teams conversation a card was used in (#786): audited with `via`. */
+  conversation?: string;
+  force?: boolean;
+  note?: string;
+  /**
+   * #786: whether the caller may still decide, checked again right before the decision is applied: under the admin
+   * write lock for an approve (which can wait for it), just before a reject. Anything but true refuses, with its code.
+   */
+  stillAllowed?: ApprovalCallerCheck;
+  configPath: string;
+  paths: MindStoneRuntimePaths;
+  config: MindStoneConfig | undefined;
+}): Promise<AdminApprovalDecision> {
+  const { id, decision, userId, via, configPath, paths } = input;
+  const store = new ApprovalStore();
+  const viaAudit = via ? { via, ...(input.conversation ? { conversation: input.conversation } : {}) } : {};
+  const onDecision = (action: ProposedAction, decided: "approved" | "rejected", detail: string) => {
+    appendTranscriptEntry({
+      sessionKey: action.sessionKey ?? resolveDefaultSessionKey(input.config, action.agentId ?? "default"),
+      agentId: action.agentId ?? "default",
+      role: "event",
+      text: `approval ${decided}: ${action.kind} ${action.id} \u2014 ${detail} (from ${via === "teams" ? "Teams" : "the Console"})`,
+      metadata: { event: "approval_decided", approvalId: action.id, kind: action.kind, decision: decided, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}) },
+      // Approvals are the Admin's (#391): the note goes to the default store until a User agent's proposals have one (#531).
+    }, { paths: defaultAgentPaths(paths) });
+    // A name change (#543) is audited by ids only, never a name: the agent, and on approve the agent's own update line.
+    const renamed = action.kind === "agent_rename" && action.rename ? action.rename.agentId : undefined;
+    appendAdminAudit(paths.dataDir, { userId, action: `approval_${decided}`, approvalId: action.id, kind: action.kind, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}), ...(renamed ? { agentId: renamed } : {}), ...viaAudit });
+    if (renamed && decided === "approved") appendAdminAudit(paths.dataDir, { userId, target: "agents", action: "agent_updated", agentId: renamed, fields: ["name"], approvalId: action.id, ...viaAudit });
+  };
+  // A skill or a network domain needs the advanced-settings permission: approveAdminCard reads it under the admin write
+  // lock (#308 review), for the Console's route and Teams' cards alike, and refuses with ApprovalNeedsAdvanced.
+  try {
+    if (decision === "approve") {
+      const approved = await approveAdminCard({ store, id, decidedBy: `console:${userId}`, ...(via ? { decidedVia: via } : {}), ...(input.stillAllowed ? { stillAllowed: input.stillAllowed } : {}), force: input.force === true, onDecision, configPath, paths });
+      const { result } = approved;
+      // An approved memory file is searchable now, not at the next turn (#317).
+      if (result.kind === "memory_write" && result.outcome === "approved") indexMemoryNow(approved.config, defaultAgentPaths());
+      // An approved domain reaches the egress proxy now, not at the sync's next tick (#220).
+      if (result.kind === "sandbox_egress" && result.outcome === "approved") {
+        try {
+          activeEgressSync?.syncNow();
+        } catch (error) {
+          console.warn(`[mindstone] the sandbox egress allow-list could not be written: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      return { ok: true, decision, approved };
+    }
+    checkApprovalCaller(input.stillAllowed);
+    const rejected = rejectProposedAction(store, id, {
+      decidedBy: `console:${userId}`,
+      ...(via ? { decidedVia: via } : {}),
+      note: input.note,
+      onDecision,
+    });
+    return { ok: true, decision, rejected };
+  } catch (error) {
+    if (error instanceof ApprovalCallerRefused) return { ok: false, status: 403, error: error.message, code: error.code, reason: error.code };
+    if (error instanceof ApprovalNeedsAdvanced) return { ok: false, status: 403, error: error.message, code: "advanced", reason: "advanced" };
+    if (!(error instanceof ApprovalActionError)) throw error;
+    return { ok: false, status: error.status, error: error.publicMessage, code: error.code, reason: error.code };
+  }
+}
+
+/**
+ * Approve one card for the Console (`POST /admin/approvals/<id>/approve`, #84), under the admin write lock, like every
+ * config-adjacent write. The Agents page's writes take the same lock, so an approved name change (#543) and a rename on
+ * the page never interleave: the name change is checked (its name, and that the agent's name is still the one it was
+ * proposed against) and written while the lock is held. A proposed private KB's ingest runs after it (#125 §5 review):
+ * it embeds, which can take minutes, and must not hold up other writes. Its key is taken under the lock, so no admin
+ * ingest of it overlaps. Exported for the in-process lock check (scripts/smoke-agent-rename.sh).
+ */
+export async function approveAdminCard(input: {
+  store: ApprovalStore;
+  id: string;
+  decidedBy: string;
+  /** #786: recorded on the action when the decision was made in Teams. */
+  decidedVia?: "teams";
+  /** #786: checked first under the lock; anything but true throws ApprovalCallerRefused and nothing is decided. */
+  stillAllowed?: ApprovalCallerCheck;
+  force: boolean;
+  onDecision: (action: ProposedAction, decided: "approved" | "rejected", detail: string) => void;
+  configPath: string;
+  paths: MindStoneRuntimePaths;
+}): Promise<{ result: ReturnType<typeof approveProposedAction>; ingestKey: string | undefined; config: MindStoneConfig | undefined; busy?: boolean }> {
+  const { store, configPath, paths } = input;
+  return withAdminWriteLock(async () => {
+    checkApprovalCaller(input.stillAllowed);
+    const current = readGatewayConfigFile(configPath).config;
+    // Installing a skill changes what the agent is told on every turn (#104), and letting the sandbox reach a domain
+    // opens it to the internet there (#220): both need the advanced-settings permission, as their settings pages do.
+    // Read here, under the lock, as the config PATCH reads it, so one that expires while the approve waits refuses it
+    // (#308 review). Nothing is decided on a refusal.
+    const kindNow = store.get(input.id, (entry) => approvalVisibleTo(entry, undefined))?.kind;
+    if ((kindNow === "skill_install" || kindNow === "sandbox_egress") && !readAdminPermissions(paths.dataDir).advancedSettings) {
+      throw new ApprovalNeedsAdvanced(kindNow);
+    }
+    const result = approveProposedAction(store, checkApprovable(store, input.id), {
+      decidedBy: input.decidedBy,
+      ...(input.decidedVia ? { decidedVia: input.decidedVia } : {}),
+      memoryDir: paths.memoryDir,
+      skillsDir: skillsDirFromConfig(current, paths),
+      force: input.force,
+      onDecision: input.onDecision,
+      personasDir: personasDirFromConfig(current, paths),
+      referencedPersonaIds: referencedPersonaIds(current, paths),
+      workflowsDir: workflowsDirFromConfig(current, paths),
+      knowledgebasesDir: knowledgebasesDirFromConfig(current, paths),
+      referencedWorkflowIds: workflowIdsInUse(current, paths),
+      configPath,
+      // A name change (#543): the Agents page's rename, for the card's own agent, inside this lock.
+      renameAgent: (action) => approvedRename(action, current, configPath, paths),
+    });
+    if (result.kind !== "persona_kb_create" || result.outcome !== "approved") return { result, ingestKey: undefined, config: current };
+    const ingestKey = `${result.personaId}/${result.kbId}`;
+    if (PRIVATE_KB_INGESTS.has(ingestKey) || PRIVATE_KB_INGESTS.size >= MAX_PRIVATE_KB_INGESTS) return { result, ingestKey: undefined, config: current, busy: true };
+    PRIVATE_KB_INGESTS.add(ingestKey);
+    return { result, ingestKey, config: current };
+  });
+}
+
+/**
+ * An approved name change's write (#543): the agent the card was proposed for (`rename.agentId`, set by the gateway at
+ * propose time, `default`'s alias resolved then), and only that agent. The approve never resolves the alias again: the
+ * page's rename (renameConfiguredAgent) checks the agent is still listed (`agent_gone`) and binds it to the name, and
+ * whether that was the stand-in, it was proposed against (`name_changed`). Nothing else is written.
+ * One static check: a card on another agent's turn (not `default`) must name that agent, else `rename_mismatch` (a card
+ * edited by hand). A card on a `default` turn may name any agent, since the alias it resolved to then isn't read again.
+ */
+function approvedRename(action: ProposedAction, config: MindStoneConfig | undefined, configPath: string, paths: MindStoneRuntimePaths): { undo: () => void } {
+  const rename = action.rename!;
+  const turnAgent = action.agentId ?? "default";
+  if (turnAgent !== "default" && rename.agentId !== turnAgent) throw new ApprovalActionError("This card names another agent than the conversation it came from. Reject this card.", "rename_mismatch", 422);
+  const renamed = rename.agentId;
+  try {
+    return renameConfiguredAgent({ config, configError: false, configPath, paths }, config ?? {}, renamed, rename.to, { expectedName: rename.from, expectedIsPlaceholder: rename.fromIsPlaceholder === true });
+  } catch (error) {
+    const refusal = refusalOf(error);
+    if (!refusal) throw error;
+    throw new ApprovalActionError(refusal.error, refusal.code as ApprovalActionError["code"], refusal.status);
+  }
+}
+
+/**
+ * An admin route's 409 when a core models.json writer refuses (#500 plan 3.5): another process held the models.json
+ * lock past the wait ("models.json is busy; try again"), models.json is a link, or else `otherwise`.
+ */
+function modelsJsonRefusal(error: string, otherwise: { error: string; reason: string }): { error: string; reason: string } {
+  if (error === MODELS_JSON_BUSY) return { error: MODELS_JSON_BUSY, reason: "models_json_busy" };
+  if (error === MODELS_JSON_LINK) return { error: "the isolated models.json is a link; replace it with a file on the gateway host", reason: "models_json_link" };
+  return otherwise;
 }
 
 function realConfigPath(configPath: string): string {
@@ -7725,7 +9641,7 @@ const SHARED_CREDENTIAL_GROUPS: ReadonlyArray<ReadonlySet<string>> = [new Set(["
 
 /**
  * Why a connector's credential settings are refused at startup, or undefined (GHSA-95v5-rhf2-g45c): any of its `…Env` or `…File` settings names one of the gateway's own credentials
- * (readProviderSecret's guards: gatewayCredentialEnvNames, hostCredentialFiles, holdsGatewayCredential), or its
+ * (readProviderSecret's guards: gatewayCredentialEnvNames, hostCredentialFiles, carriesGatewayCredential), or its
  * token (tokenEnv / tokenFile) is another connector's, except within a group that may share one. Names a kind only,
  * never a value.
  */
@@ -7744,7 +9660,7 @@ function connectorCredentialProblem(
     if (/Env$/.test(key)) {
       if (gatewayEnvs.includes(value)) return "a gateway credential";
       const held = process.env[value]?.trim();
-      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";
+      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";
     } else if (/File$/.test(key)) {
       const file = resolveConnectorSecretPath(value, paths);
       if (hostFiles.some((hostFile) => pointsAtSameFile(hostFile, file))) return "a gateway credential";
@@ -7754,7 +9670,7 @@ function connectorCredentialProblem(
       } catch {
         // Missing: the connector reports it as unresolved.
       }
-      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";
+      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";
     }
   }
   const env = typeof channelConfig.tokenEnv === "string" ? channelConfig.tokenEnv.trim() : "";
@@ -7776,18 +9692,117 @@ const TEAMS_TEST_LIMIT = 5;
 const TEAMS_TEST_WINDOW_MS = 60_000;
 
 /**
- * A stored secret for a model provider, with the guards every provider key
- * gets: a regular file (not a link), not a gateway credential, and not a
- * connector's token.
+ * Binds a stored secret to the address a registration sends it to (the stored secret ownership rule), under the
+ * admin write lock and before anything is written: the refusal text when it is bound elsewhere, or the records can't
+ * be written. A secret not yet bound is bound to this address; one bound to it already stays as it is.
+ */
+/**
+ * Binds a registration's stored secrets to the address it sends them to, under the admin write lock, before anything
+ * is sent (its model listing included) or written (the stored secret ownership rule): of two registrations at once,
+ * the second is refused before it sends anything. Gives the refusal and the secret it names, or the names this call
+ * bound, which unbindRegistration takes back when the registration doesn't complete.
+ */
+async function bindBeforeSending(dataDir: string, names: readonly string[], user: SecretOwner, address: string): Promise<{ refusal: string; name: string } | { bound: Array<{ name: string; boundAt: string }> }> {
+  return withAdminWriteLock(() => {
+    const before = readSecretRecords(dataDir).records;
+    const bound: Array<{ name: string; boundAt: string }> = [];
+    for (const name of names) {
+      const refusal = bindForRegistration(dataDir, name, user, address);
+      if (refusal) {
+        unbindRegistration(dataDir, bound, address);
+        return { refusal, name };
+      }
+      // Only a binding this call made is taken back, and only while it carries this call's stamp.
+      const boundAt = readSecretRecords(dataDir).records.get(name)?.boundAt;
+      if (!before.get(name)?.address && boundAt) bound.push({ name, boundAt });
+    }
+    return { bound };
+  });
+}
+
+/**
+ * A registration's one release (#704): when it ends without completing, however it ends, the bindings it made are
+ * taken back once, each only while it still carries this registration's stamp (unbindSecretAddress). The registration
+ * calls releaseUnlessCompleted from a finally in its lock section, so the release runs under the admin write lock
+ * before anything else is let in, and calls it again under the lock only if it threw before that section ran.
+ */
+function registrationRelease(dataDir: string, bound: ReadonlyArray<{ name: string; boundAt: string }>, address: string): { complete(): void; pending(): boolean; releaseUnlessCompleted(): void } {
+  let completed = false;
+  let released = false;
+  return {
+    complete: () => { completed = true; },
+    pending: () => !completed && !released,
+    // The caller holds the admin write lock.
+    releaseUnlessCompleted: () => {
+      if (completed || released) return;
+      released = true;
+      unbindRegistration(dataDir, bound, address);
+    },
+  };
+}
+
+/**
+ * A registration's bind under the lock (bindForRegistration), for a secret it may hold (#704). bindSecretAddress stamps
+ * every binding afresh, so a binding this registration made and still holds is released by the new stamp. One that
+ * another registration has relied on since (its stamp isn't this registration's any more) is no longer this
+ * registration's to release: its held stamp is cleared, so its release matches nothing. The caller holds the admin
+ * write lock.
+ */
+function bindHeldForRegistration(dataDir: string, bound: Array<{ name: string; boundAt: string }>, name: string, user: SecretOwner, address: string): string | undefined {
+  const held = bound.find((entry) => entry.name === name);
+  const before = held ? readSecretRecords(dataDir).records.get(name) : undefined;
+  const refusal = bindForRegistration(dataDir, name, user, address);
+  if (refusal || !held) return refusal;
+  if (before?.address && before.boundAt !== held.boundAt) {
+    held.boundAt = "";
+    return undefined;
+  }
+  held.boundAt = readSecretRecords(dataDir).records.get(name)?.boundAt ?? "";
+  return undefined;
+}
+
+/** Takes back the bindings bindBeforeSending made, for a registration that didn't complete. The caller holds the admin write lock. */
+function unbindRegistration(dataDir: string, bound: ReadonlyArray<{ name: string; boundAt: string }>, address: string): void {
+  for (const { name, boundAt } of bound) {
+    // A cleared stamp (a binding another registration relied on since) is not this registration's to release.
+    if (!boundAt) continue;
+    try {
+      unbindSecretAddress(dataDir, name, address, boundAt);
+    } catch {
+      // The records can't be read: the binding stays, and the next registration's answer says why.
+    }
+  }
+}
+
+function bindForRegistration(dataDir: string, name: string, user: SecretOwner, address: string): string | undefined {
+  const refusal = storedSecretAddressRefusal(dataDir, name, user, address, { requireBound: false });
+  if (refusal) return refusal;
+  try {
+    bindSecretAddress(dataDir, name, address, "registration");
+    return undefined;
+  } catch (error) {
+    return error instanceof Error ? error.message : "the stored secret couldn't be bound to this address";
+  }
+}
+
+/**
+ * A stored secret for a model provider, an MCP server or the web search key,
+ * with the guards every such read gets: a regular file (not a link), not a
+ * gateway credential (its file, or a value carrying one), not a connector's
+ * token file, and owned by `user`, the one that will send it (the stored secret
+ * ownership rule, secret-owners.ts). Every route that reads a stored secret as a
+ * key goes through it.
  */
 function readProviderSecret(
   name: string,
   config: MindStoneConfig | undefined,
   configPath: string,
   paths: MindStoneRuntimePaths,
+  user: SecretOwner,
+  binding?: { address: string; requireBound: boolean },
 ): { value: string; path: string } | { status: number; error: string; reason: string } {
   const secretPath = resolvePath(`${paths.dataDir}/secrets`, name);
-  if (hostCredentialFiles(config, configPath).some((file) => sameFile(file, secretPath))) {
+  if (hostCredentialFiles(config, configPath).some((file) => pointsAtSameFile(file, secretPath))) {
     return { status: 422, error: "that is a gateway credential and can't be used as a provider key", reason: "host_only" };
   }
   if (connectorTokenFiles(config, configPath, paths).all.some((file) => pointsAtSameFile(file, secretPath))) {
@@ -7795,14 +9810,21 @@ function readProviderSecret(
   }
   let value = "";
   try {
-    if (lstatSync(secretPath).isFile()) value = readFileSync(secretPath, "utf-8").trim();
+    // Exactly this name, case included: on a case-insensitive filesystem another name could open a different file.
+    if (storedSecretNameExact(paths.dataDir, name) && lstatSync(secretPath).isFile()) value = readFileSync(secretPath, "utf-8").trim();
   } catch {
     // Missing: handled below.
   }
-  if (!value) return { status: 400, error: `no stored secret named ${name}; store it with POST /admin/secrets/${name} first`, reason: "no_secret" };
-  if (holdsGatewayCredential(value, config, configPath)) {
+  if (!value) return { status: 400, error: `no stored secret named ${name}; store it with POST /admin/secrets/${name} first (names are matched exactly, case included)`, reason: "no_secret" };
+  if (carriesGatewayCredential(value, config, configPath)) {
     return { status: 422, error: "that is a gateway credential and can't be used as a provider key", reason: "host_only" };
   }
+  // The stored secret ownership rule, after the guards above (their refusals answer first): only its owner uses it.
+  const ownerRefusal = storedSecretUseRefusal(paths.dataDir, name, user);
+  if (ownerRefusal) return { status: 422, error: ownerRefusal, reason: "secret_owner" };
+  // ...and sent only to the address it was entered for (at a use, also refused while it is bound to none).
+  const addressRefusal = binding ? storedSecretAddressRefusal(paths.dataDir, name, user, binding.address, { requireBound: binding.requireBound }) : undefined;
+  if (addressRefusal) return { status: 422, error: addressRefusal, reason: "secret_address" };
   return { value, path: secretPath };
 }
 
@@ -7829,6 +9851,7 @@ function parseProviderRegistration(
   body: Record<string, unknown>,
   defaultBaseUrl: string,
   remote: boolean,
+  providerId: string,
 ): { error: string } | { secret?: string; env?: string; baseUrl: string; models?: string[] } {
   const allowed = new Set(["secret", "env", "baseUrl", "models"]);
   const unknown = Object.keys(body).filter((key) => !allowed.has(key));
@@ -7836,6 +9859,12 @@ function parseProviderRegistration(
   if (body.secret !== undefined && body.env !== undefined) return { error: "send either secret or env, not both" };
   if (body.secret !== undefined && (typeof body.secret !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(body.secret) || body.secret.includes(".."))) {
     return { error: "secret must be the name of a stored secret" };
+  }
+  // A local provider's key comes only from a stored secret or its own variable, MINDSTONE_LOCAL_<ID>_API_KEY;
+  // Ollama Cloud's only from a stored secret, OLLAMA_API_KEY or MINDSTONE_OLLAMA_CLOUD_API_KEY.
+  const keyEnvNames = providerKeyEnvNames(providerId);
+  if (body.env !== undefined && keyEnvNames && !keyEnvNames.includes(body.env as string)) {
+    return { error: `env must be ${keyEnvNames.join(" or ")}: ${providerKeyRule(providerId)}; ${providerKeyFix(providerId)}` };
   }
   // Only variables named for an API key: a provider key must not be any
   // variable of the gateway process (HOME, a connector's token, …).
@@ -7885,6 +9914,12 @@ function parseProviderRegistration(
 /** A JSON object body, or an error response (then undefined). */
 /** When this gateway process started, so the Console can see a restart happen (#90). */
 const GATEWAY_STARTED_AT = new Date().toISOString();
+/**
+ * This process's boot id (#555): random, made once at start, so a caller waiting for a restart can tell the new
+ * process from the old one (startedAt has millisecond resolution and a clock can step back). Returned by
+ * GET /admin/status, PUT /admin/users-agents, POST /admin/restart and GET /admin/doctor; never on /health.
+ */
+const GATEWAY_BOOT_ID = randomUUID();
 
 const SUPERVISORS = ["launchd", "managed", "systemd", "docker"] as const;
 type Supervisor = (typeof SUPERVISORS)[number];
@@ -8192,6 +10227,18 @@ function readLogTail(path: string, count: number): string[] | undefined {
 /** The running gateway's egress allow-list sync (#220), so an approved domain is written at once. */
 let activeEgressSync: EgressAllowSync | undefined;
 
+/** The running gateway's skill-files mirror for the sandbox (#403), so an admin's install shows at once. */
+let activeSkillFilesSync: SkillFilesSync | undefined;
+
+/** Bring the sandbox's /skills up to date after an admin change (#403). Never fails the request around it. */
+function syncSkillFilesNow(): void {
+  try {
+    activeSkillFilesSync?.syncNow();
+  } catch {
+    // syncNow logs its own failures; the next tick tries again.
+  }
+}
+
 /** /admin/approvals/<id> and /admin/approvals/<id>/(approve|reject): ids are UUIDs, or a unique prefix of at least 8. */
 const APPROVAL_PATH = /^\/admin\/approvals\/([0-9a-f-]{8,36})(?:\/(approve|reject))?$/;
 
@@ -8225,6 +10272,8 @@ function approvalSummary(action: ProposedAction) {
     decidedBy: action.decidedBy,
     decisionNote: action.decisionNote,
     queueState: action.queueState,
+    // Where it was decided, when not the Console or the CLI (#786: "teams").
+    ...(action.decidedVia ? { decidedVia: action.decidedVia } : {}),
     // A component card's persona card (#125), so the list can group them.
     ...(action.parentApprovalId ? { parentApprovalId: action.parentApprovalId } : {}),
   };
@@ -8275,7 +10324,8 @@ function kbRefusal(error: unknown): { message: string; code: string; status: num
  * document makes it, and refused when it is not made of its own files.
  */
 function locateKbTarget(target: KbTarget, config: MindStoneConfig | undefined, paths: MindStoneRuntimePaths): { root: string; dir: string; readsOutside: boolean } | undefined {
-  if (target.kind === "shared") return locateSharedDocumentsKnowledgebase(knowledgebasesDirFromConfig(config, paths));
+  // The Documents KB of the default store (#391): a User agent's comes with its owner check.
+  if (target.kind === "shared") return locateSharedDocumentsKnowledgebase(documentsKbRoot(config, defaultAgentPaths(paths)));
   return { ...privateKnowledgebaseLocation(join(personasDirFromConfig(config, paths), target.personaId), target.kbId), readsOutside: false };
 }
 
@@ -8289,7 +10339,7 @@ function storeKbTargetDocument(target: KbTarget, config: MindStoneConfig | undef
     return storeKbDocument(located.dir, input);
   }
   // Staged beside its place and moved in with the document in it: a refused upload leaves nothing.
-  const staged = stageSharedDocumentsKnowledgebase(knowledgebasesDirFromConfig(config, paths));
+  const staged = stageSharedDocumentsKnowledgebase(documentsKbRoot(config, defaultAgentPaths(paths)));
   try {
     const added = storeKbDocument(staged.dir, input);
     staged.commit();
@@ -8417,7 +10467,7 @@ function kbIndexRunDue(target: KbTarget, pending: string[], documents: KbDocumen
 function queueSharedDocumentsIndexAtStart(): void {
   try {
     const paths = runtimePathsFromEnv();
-    const config = loadMindStoneConfig(resolveConfigPath(process.env, paths)).config;
+    const config = readGatewayConfigFile(resolveConfigPath(process.env, paths)).config;
     const located = locateKbTarget(SHARED_DOCUMENTS_TARGET, config, paths);
     if (!located || located.readsOutside) return;
     const documents = listKbDocuments(located.dir);
@@ -8448,7 +10498,7 @@ async function runKbReindex(target: KbTarget, job: KbReindexJob): Promise<void> 
     PRIVATE_KB_INGESTS.add(key);
     try {
       // Read now, not when the document came in: the config or the permission may have changed since.
-      const config = loadMindStoneConfig(resolveConfigPath(process.env, paths)).config;
+      const config = readGatewayConfigFile(resolveConfigPath(process.env, paths)).config;
       if (target.kind === "private" && !adminPersonaOnDisk(personasDirFromConfig(config, paths), target.personaId)) throw new PersonaComposeError("The persona is no longer there.", "not_found", 404);
       const located = locateKbTarget(target, config, paths);
       if (!located) throw new PersonaComposeError("The knowledge base is no longer there.", "not_found", 404);
@@ -8728,9 +10778,22 @@ function hostedAuthSummary(entry: unknown, env: string): string | null {
   const credential = entry as { type?: unknown; key?: unknown } | undefined;
   if (credential?.type === "oauth") return "signed in (OAuth)";
   if (credential?.type === "api_key") {
-    const reference = typeof credential.key === "string" ? /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(credential.key) : null;
-    return reference ? `env: ${reference[1]}` : "stored key";
+    // A Claude sign-in token stored as the Anthropic key (#497), or a reference to one: shown as the sign-in it is.
+    if (env === "ANTHROPIC_API_KEY" && typeof credential.key === "string" && apiKeyIsSignInToken(credential.key)) return "signed in (OAuth)";
+    // An Anthropic key that resolves to nothing here (empty, or naming an unset variable): Pi then reads the
+    // environment as if nothing were stored, so the checks below say what it uses.
+    if (!(env === "ANTHROPIC_API_KEY" && !storedKeyResolves(credential.key, process.env, (credential as { env?: unknown }).env))) {
+      const reference = typeof credential.key === "string" ? /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(credential.key) : null;
+      return reference ? `env: ${reference[1]}` : "stored key";
+    }
+  } else if (credential && typeof credential === "object") {
+    // An entry of any other type: Pi uses no credential for it (and never the environment), so nothing is shown.
+    return null;
   }
+  // With nothing stored, Pi reads ANTHROPIC_AUTH_TOKEN (as a Bearer header), then ANTHROPIC_OAUTH_TOKEN, ahead of
+  // ANTHROPIC_API_KEY (#497): shown as what Pi uses, the sign-in token as a sign-in, so the Console warns.
+  if (env === "ANTHROPIC_API_KEY" && process.env.ANTHROPIC_AUTH_TOKEN?.trim()) return "env: ANTHROPIC_AUTH_TOKEN";
+  if (env === "ANTHROPIC_API_KEY" && anthropicSignInTokenInEnv()) return "signed in (OAuth)";
   if (process.env[env]) return `env: ${env}`;
   return null;
 }
@@ -8794,8 +10857,53 @@ async function readKbSourceBody(req: IncomingMessage, res: ServerResponse): Prom
   return record;
 }
 
+/**
+ * The body of POST /admin/skills/drafts (#403). A draft with files is one JSON object of up to
+ * SKILL_FILES_LIMITS.maxRequestBytes (the files as base64); a longer body is refused (413
+ * request_too_large) as soon as its declared length or the bytes read pass that, and nothing past the
+ * limit is kept. A body without `files` keeps the admin API's 256 KB.
+ */
+async function readSkillDraftBody(req: IncomingMessage, res: ServerResponse): Promise<Record<string, unknown> | undefined> {
+  let raw: Buffer | "too_large";
+  try {
+    raw = await readBodyCapped(req, SKILL_FILES_LIMITS.maxRequestBytes);
+  } catch {
+    return undefined;
+  }
+  if (raw === "too_large") {
+    // The rest of the upload is read and dropped for a moment, so the answer reaches the sender, then the connection goes.
+    req.on("data", () => undefined);
+    req.resume();
+    setTimeout(() => req.destroy(), 2000).unref();
+    sendJson(res, 413, { ok: false, error: `This skill is too large to send: a draft with files is at most ${Math.round(SKILL_FILES_LIMITS.maxRequestBytes / 1024 / 1024)} MiB as JSON (its files at most ${Math.round(SKILL_FILES_LIMITS.maxTotalBytes / 1024 / 1024)} MiB).`, code: "request_too_large" }, { connection: "close" });
+    return undefined;
+  }
+  let body: unknown;
+  try {
+    const text = raw.toString("utf-8");
+    body = text.trim().length > 0 ? JSON.parse(text.replace(/^\uFEFF/, "")) : {};
+  } catch {
+    // Never the parser's own message: it quotes a piece of the body back.
+    sendJson(res, 400, { ok: false, error: "invalid JSON body" });
+    return undefined;
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    sendJson(res, 400, { ok: false, error: "the body must be a JSON object" });
+    return undefined;
+  }
+  const record = body as Record<string, unknown>;
+  if (record.files === undefined && raw.byteLength > 256 * 1024) {
+    sendJson(res, 400, { ok: false, error: "request body too large" });
+    return undefined;
+  }
+  return record;
+}
+
 /** A request body of at most `maxBytes`, or "too_large": decided from the declared length, then while reading. */
 function readBodyCapped(req: IncomingMessage, maxBytes: number): Promise<Buffer | "too_large"> {
+  // A body the identity check already read (#394), under this route's own limit.
+  const stashed = stashedRequestBody(req);
+  if (stashed) return Promise.resolve(stashed.byteLength > maxBytes ? "too_large" : stashed);
   const declared = Number(req.headers["content-length"]);
   if (Number.isFinite(declared) && declared > maxBytes) return Promise.resolve("too_large");
   return new Promise((resolve, reject) => {
@@ -8941,18 +11049,22 @@ function adminUserFile(
   configPath: string,
 ): { ok: true; path: string; exists: boolean } | { ok: false; status: number; error: string } {
   const agentId = config?.routing?.defaultAgentId ?? "default";
-  const userPath = config?.agents?.[agentId]?.userPath;
-  if (!userPath) return { ok: false, status: 409, error: "the default agent has no USER.md set up yet; finish guided setup first" };
+  // Through the one resolver (#674, core's resolveAgentFile): a folder in agents/ it refuses is another's.
+  const userFile = resolveAgentFile({ configPath, agentId, agent: config?.agents?.[agentId], kind: "user" });
+  if (!userFile.ok && userFile.reason === "unset") return { ok: false, status: 409, error: "the default agent has no USER.md set up yet; finish guided setup first" };
   const outside = { ok: false as const, status: 409, error: "USER.md isn't a plain USER.md file in the agents folder next to the gateway's config, so it can't be read or changed here" };
-  const target = resolvePathRelativeToConfig(userPath, configPath);
+  if (!userFile.ok) return outside;
+  const target = userFile.path;
   if (basename(target) !== "USER.md") return outside;
   let root: string;
   let parent: string;
   try {
-    root = realpathSync(join(dirname(configPath), "agents"));
-    parent = realpathSync(dirname(target));
+    // Real paths, links followed (realpathSync.native). A folder spelled in another letter case or form is the
+    // resolver's to refuse (above): Linux's realpath(3) keeps the case a name is given in, even in a casefold folder.
+    root = realpathSync.native(join(dirname(configPath), "agents"));
+    parent = realpathSync.native(dirname(target));
     // The agents folder itself is a real folder next to the config, not a link to one elsewhere.
-    if (root !== join(realpathSync(dirname(configPath)), "agents")) return outside;
+    if (root !== join(realpathSync.native(dirname(configPath)), "agents")) return outside;
   } catch {
     return { ok: false, status: 409, error: "USER.md's folder doesn't exist yet; finish guided setup first" };
   }
@@ -8968,22 +11080,62 @@ function adminUserFile(
   }
 }
 
+/** Written whole (core's writeFileAtomicSync: a temporary file, flushed, renamed); the temporary file never outlives a failure (#78). */
 function writeFileAtomic(path: string, content: string, mode: number): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const temp = `${path}.tmp-${randomUUID().slice(0, 8)}`;
+  writeFileAtomicSync(path, content, mode);
+}
+
+/**
+ * When a usage record last failed to be written in this process (#462): from then on the Skills page can't tell
+ * which skills went unused, so it doesn't say any did. Kept in memory: the gateway runs as one process.
+ */
+let skillUsageWriteFailedAt: number | undefined;
+function noteSkillUsageWrite(ok: boolean): void {
+  if (!ok) skillUsageWriteFailedAt = Date.now();
+}
+/** When this process last failed to record skill usage (#462), if it did. */
+export function skillUsageWriteFailure(): number | undefined {
+  return skillUsageWriteFailedAt;
+}
+
+/**
+ * When each skill was last installed or turned on, from the admin audit log (#462): a skill turned on in the last 30
+ * days isn't counted as unused. A log that can't be read is unknown (undefined); no log yet is none.
+ */
+function skillsTurnedOnAt(dataDir: string): Map<string, string> | undefined {
+  let text: string;
   try {
-    writeFileSync(temp, content, { mode });
-    chmodSync(temp, mode);
-    renameSync(temp, path);
+    text = readFileSync(`${dataDir}/admin/audit.jsonl`, "utf8");
   } catch (error) {
-    // Don't leave the content (a secret, for the secrets endpoint) behind (#78).
-    try {
-      unlinkSync(temp);
-    } catch {
-      // Never written, or already gone.
-    }
-    throw error;
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? new Map() : undefined;
   }
+  const at = new Map<string, string>();
+  for (const line of text.split("\n")) {
+    if (!line.includes("skill_installed") && !line.includes("skill_enabled")) continue;
+    try {
+      const event = JSON.parse(line) as { action?: unknown; skill?: unknown; at?: unknown; unchanged?: unknown };
+      if ((event.action !== "skill_installed" && event.action !== "skill_enabled") || event.unchanged === true) continue;
+      if (typeof event.skill !== "string" || typeof event.at !== "string") continue;
+      // Installed off by default isn't turned on.
+      if ((event as { offByDefault?: unknown }).offByDefault === true) continue;
+      const previous = at.get(event.skill);
+      if (!previous || previous < event.at) at.set(event.skill, event.at);
+    } catch {
+      // A line cut short: the rest still count.
+    }
+  }
+  return at;
+}
+
+/** The Skills page's note (#462), as it is now: core's skillDefaultsNote over this install's folders and audit log. */
+function skillDefaultsNoteNow(config: MindStoneConfig | undefined, paths: MindStoneRuntimePaths): SkillDefaultsNote {
+  return skillDefaultsNote({
+    skillsDir: skillsDirFromConfig(config, paths),
+    listers: skillListers({ personasDir: personasDirFromConfig(config, paths), workflowsDir: workflowsDirFromConfig(config, paths) }),
+    referencedPersonaIds: referencedPersonaIds(config, paths),
+    turnedOnAt: skillsTurnedOnAt(paths.dataDir),
+    ...(skillUsageWriteFailedAt !== undefined ? { writeFailedAt: skillUsageWriteFailedAt } : {}),
+  });
 }
 
 /** True when the admin audit log records this skill being uninstalled (an install from before defaults-seeded.json). */
@@ -9018,14 +11170,34 @@ async function seedDefaultSkillsAtStart(): Promise<void> {
     return;
   }
   await withAdminWriteLock(() => {
+    const skillsDir = skillsDirFromConfig(loaded.config, paths);
+    // Which built-ins were on before this release's defaults (#462), once, before anything is seeded: a fresh
+    // install records none, an upgraded one the skills an earlier release turned on.
     try {
-      const result = seedDefaultMindStoneSkills(skillsDirFromConfig(loaded.config, paths), {
-        uninstalledBefore: (id) => skillUninstalledBefore(paths.dataDir, id),
+      const marker = recordSkillDefaultsPolicy(skillsDir, { personasDir: personasDirFromConfig(loaded.config, paths) });
+      if (marker.created) {
+        console.log(`[mindstone] skills default: only qa is on by default${marker.policy.builtinsOnBefore.length ? `; ${marker.policy.builtinsOnBefore.length} built-in skill(s) on here stay on` : ""}`);
+      }
+    } catch (error) {
+      console.warn(`[mindstone] the skills default marker was not written: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    // When recording which skills are used starts (#462): a skill counts as unused only after 30 days of record. A
+    // folder that can't be written now is noted, so nothing is suggested while it can't.
+    noteSkillUsageWrite(ensureMindStoneSkillUsageSince(skillsDir).ok);
+    // A default built-in of the earlier releases that was installed in this folder (on evidence) and is gone now was
+    // removed by an Admin: never installed again.
+    const removedBefore462 = builtinRemovedBefore462(skillsDir, { personasDir: personasDirFromConfig(loaded.config, paths), dataDir: paths.dataDir });
+    try {
+      const result = seedDefaultMindStoneSkills(skillsDir, {
+        uninstalledBefore: (id) => removedBefore462(id) || skillUninstalledBefore(paths.dataDir, id),
         // Measured in the form this install's turns use (#342 item 5): with skills on demand, one catalog line.
         loadOnDemand: skillsLoadOnDemand(loaded.config),
       });
       for (const id of result.installed) appendAdminAudit(paths.dataDir, { userId: "system", action: "skill_installed", skill: id, reason: "default_skill" });
       if (result.installed.length > 0) console.log(`[mindstone] installed the default skill(s): ${result.installed.join(", ")}`);
+      // The other built-ins, installed off (#462): available to turn on, on with a persona that lists them.
+      for (const id of result.installedOff) appendAdminAudit(paths.dataDir, { userId: "system", action: "skill_installed", skill: id, reason: "default_skill_off", offByDefault: true });
+      if (result.installedOff.length > 0) console.log(`[mindstone] installed the built-in skill(s), off by default: ${result.installedOff.join(", ")}`);
       for (const skip of result.skipped) {
         console.warn(`[mindstone] the default skill "${skip.id}" was not installed: it would push an installed skill out of the skills prompt budget`);
       }
@@ -9049,10 +11221,14 @@ async function seedDefaultPersonasAtStart(): Promise<void> {
       return;
     }
     try {
-      const result = seedDefaultMindStonePersonas(personasDirFromConfig(loaded.config, paths), {
-        skillsDir: skillsDirFromConfig(loaded.config, paths),
+      const personasDir = personasDirFromConfig(loaded.config, paths);
+      const skillsDir = skillsDirFromConfig(loaded.config, paths);
+      // The same rule as the skills (#462): a default built-in removed from an install that predates it stays removed.
+      const removedBefore462 = builtinRemovedBefore462(skillsDir, { personasDir, dataDir: paths.dataDir });
+      const result = seedDefaultMindStonePersonas(personasDir, {
+        skillsDir,
         referencedPersonaIds: referencedPersonaIds(loaded.config, paths),
-        uninstalledBefore: (id) => skillUninstalledBefore(paths.dataDir, id),
+        uninstalledBefore: (id) => removedBefore462(id) || skillUninstalledBefore(paths.dataDir, id),
         // Measured in the form this install's gateway turns use. Before setup (the placeholder route) that is the form
         // the setting asks for, since guided setup sets pi-session: measured in the placeholder's full form, a fresh
         // install would leave a persona out until some later restart.
@@ -9060,7 +11236,7 @@ async function seedDefaultPersonasAtStart(): Promise<void> {
           ? loaded.config?.skills?.loadOnDemand !== false
           : skillsLoadOnDemand(loaded.config),
       });
-      for (const id of result.skillsInstalled) appendAdminAudit(paths.dataDir, { userId: "system", action: "skill_installed", skill: id, reason: "default_persona" });
+      for (const id of result.skillsInstalled) appendAdminAudit(paths.dataDir, { userId: "system", action: "skill_installed", skill: id, reason: "default_persona", offByDefault: true });
       for (const id of result.installed) appendAdminAudit(paths.dataDir, { userId: "system", action: "persona_created", persona: id, reason: "default_persona" });
       if (result.installed.length > 0) console.log(`[mindstone] added the built-in persona(s), inactive: ${result.installed.join(", ")}`);
       for (const skip of result.skipped) {
@@ -9090,6 +11266,22 @@ function auditFinishedUpdateRun(dataDir: string, status: Record<string, unknown>
   } catch {
     // The status or the key file couldn't be read or written: the next read tries again.
   }
+}
+
+/** The switch route's deps (#555): the admin write lock, the audit log, and the key id this request verified with. */
+function usersAgentsDeps(dataDir: string): Parameters<typeof handleUsersAgentsRequest>[3] {
+  return {
+    sendJson,
+    readBody: readAdminBody,
+    readConfig: readGatewayConfigFile,
+    configEtagOf: (configPath) => configEtag(readConfigText(configPath)),
+    ifMatchSatisfied,
+    advancedSettings: () => readAdminPermissions(dataDir).advancedSettings,
+    audit: (event) => appendAdminAudit(dataDir, event),
+    adminLock: withAdminWriteLock,
+    bootId: GATEWAY_BOOT_ID,
+    verifiedKid: (req) => { const identity = forwardedIdentityOf(req); return identity.state === "signed" && identity.scope === "request" ? identity.kid : undefined; },
+  };
 }
 
 function appendAdminAudit(dataDir: string, event: Record<string, unknown>): void {
@@ -9133,6 +11325,20 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
+  // Signed forwarded identity (#394): checked once, right after the service token, and recorded for every reader below.
+  const identityRefusal = await forwardedIdentityCheck.check(req, loadGatewayConfig().config);
+  if (identityRefusal) {
+    sendIdentityRefusal(res, identityRefusal);
+    return;
+  }
+  // Who this request's model calls count against: the verified user and conversation (#323). Set here, after the
+  // check, never from the raw headers.
+  updateUsageAttribution(usageAttributionOf(req));
+  // #786: a Teams link's role is the one the Console signs now, on every signed request (request scope: never a chat
+  // signature, which can be replayed in its window), not only on the link's own routes. Approval cards also need the
+  // Console's signed Admin list; this keeps the link's copy from lagging. The Console's own identity is no person.
+  refreshTeamsLinkRoleFromRequest(req);
+
   if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
     try {
       await handleAdminRequest(req, res, url);
@@ -9151,6 +11357,21 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       }
       // Never echo internal error text from the admin API.
       if (!res.headersSent) sendJson(res, 500, { ok: false, error: "the admin API hit an internal error" });
+    }
+    return;
+  }
+
+  // A User's own agents (#391 part b): behind multiUser.enabled; off, every /user path is this gateway's "not found".
+  if (url.pathname === "/user" || url.pathname.startsWith("/user/")) {
+    try {
+      await handleUserRequest(req, res, url, userApiDeps());
+    } catch (error) {
+      try {
+        appendAdminAudit(runtimePathsFromEnv().dataDir, { userId: forwardedUser(req).userId ?? null, action: "failed", status: 500, method: req.method, path: url.pathname.slice(0, 200), error: String(error).slice(0, 200) });
+      } catch {
+        // The audit itself failed; the response still goes out.
+      }
+      if (!res.headersSent) sendJson(res, 500, { ok: false, error: "the user API hit an internal error" });
     }
     return;
   }
@@ -9176,7 +11397,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   if (req.method === "GET" && url.pathname === "/chat/sessions") {
     sendJson(res, 200, {
       ok: true,
-      sessions: listTranscriptSessions(),
+      // Admin surfaces must not serve Users' chats (#394).
+      // The default store's sessions (#391): a User agent's are listed once its owner can be checked (#531).
+      sessions: sessionsForInstallCaller(loadGatewayConfig().config, listTranscriptSessions({ paths: defaultAgentPaths() })),
     });
     return;
   }
@@ -9194,12 +11417,27 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       senderId: url.searchParams.get("senderId"),
       threadId: url.searchParams.get("threadId"),
     });
+    if (refusesUserSession(loadedConfig.config, url.searchParams.get("sessionKey"), sessionKey)) {
+      sendJson(res, 403, USER_SESSION_REFUSED);
+      return;
+    }
+    // An agent with no store this request may use (#391): refused, and nothing is read.
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, url.searchParams.get("sessionKey"))) {
+      sendJson(res, 400, { ok: false, error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE });
+      return;
+    }
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
+    if (!store.ok) { // rest chat/history
+      sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
+      return;
+    }
     const limitText = url.searchParams.get("limit");
     const limit = limitText ? Number(limitText) : undefined;
     sendJson(res, 200, {
       ok: true,
       sessionKey,
-      entries: readTranscriptEntries(sessionKey, Number.isFinite(limit) ? { limit } : {}),
+      entries: readTranscriptEntries(sessionKey, { ...(Number.isFinite(limit) ? { limit } : {}), paths: store.paths }),
     });
     return;
   }
@@ -9242,6 +11480,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       agentId,
     });
     const sessionKey = stringParam(input.sessionKey)?.trim() || scopedSessionKey(scope);
+    if (refusesUserSession(loadGatewayConfig().config, input.sessionKey, sessionKey)) {
+      sendJson(res, 403, USER_SESSION_REFUSED);
+      return;
+    }
     if (!scopeSessionKeyAllowed(scope, sessionKey)) {
       // A scoped run may not read or write the owner's or another tenant's session (#70).
       sendJson(res, 403, { ok: false, error: `sessionKey ${sessionKey} is outside this run's scope` });
@@ -9255,6 +11497,27 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const appClassification = classificationPolicyFor(config);
     const metadata = withoutClientClassification(requestBodyMetadata(input.metadata), appClassification.enabled);
     const source = gatewayTranscriptSource({ substrate: "gateway-app-engine", channel: "api", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
+    // An agent with no store this request may use (#391): refused before anything is stored. Resolved once: the
+    // message and the turn use this store.
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(config, input.sessionKey)) {
+      sendJson(res, 400, { ok: false, error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE });
+      return;
+    }
+    const store = turnAgentStore(agentId, config, INSTALL_CALLER);
+    if (!store.ok) { // app engine run
+      sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
+      return;
+    }
+    // A removed agent (#675): refused before anything is stored, scoped runs and unscoped alike. App Engine ids share
+    // the configured agents' names, so a run naming a removed agent's id is refused until an agent with it is made again.
+    const appRemoved = removedAgentFor(loadedConfig.config, agentId);
+    if (appRemoved) {
+      logAgentRemoved("gateway-app-engine", agentId);
+      const refusal = removedAgentRefusal(appRemoved);
+      sendJson(res, AGENT_REMOVED_STATUS, { ok: false, code: refusal.code, error: refusal.text }, AGENT_REMOVED_HEADERS);
+      return;
+    }
     const appUserLabel = labelEntry(appClassification.policy, { text });
     const userEntry = appendTranscriptEntry({
       sessionKey,
@@ -9264,12 +11527,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       source,
       metadata: { ...(metadata ?? {}), event: "user_message", appEngine: true, memoryScope, scope },
       ...(appUserLabel ? { classification: appUserLabel } : {}),
-    });
+    }, { paths: store.paths });
     const personaId = stringParam(input.personaId);
     const workflowId = stringParam(input.workflowId);
     const routed = await runConfiguredRoute({
       sessionKey,
       agentId,
+      agentPaths: store.paths,
       // An app-, tenant- or user-scoped run isn't the owner (#70): no owner
       // profile, memory index, private invariants or handoff; scoped recall stays.
       audience: scope.appId || scope.tenantId || scope.userId ? "tenant" : "owner",
@@ -9287,19 +11551,20 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       const routedBody = routed.status !== 200
         ? failureBodyForAudience(routed.body, runAudience)
         : runAudience === "owner" ? answered : { ...answered, entry: entryForScopedRun(answered.entry) };
-      sendJson(res, routed.status, { persisted: true, scope, memoryScope, sessionKey, userEntry, ...routedBody });
+      sendJson(res, routed.status, { persisted: true, scope, memoryScope, sessionKey, userEntry, ...routedBody }, failureHeaders(routed.body));
       return;
     }
-    sendJson(res, 501, {
+    const runEventEntry = recordSetupIncomplete({ sessionKey, agentId, audience: scope.appId || scope.tenantId || scope.userId ? "tenant" : "owner", source, parentId: userEntry.id, paths: store.paths, metadata: { source: "gateway-app-engine", memoryScope } });
+    sendJson(res, SETUP_INCOMPLETE_STATUS, {
       ok: false,
-      error: "No routable provider configured for App Engine runs (routing.mode placeholder)",
-      code: "not_implemented",
+      error: setupIncompleteText(scope.appId || scope.tenantId || scope.userId ? "non_owner" : "owner"),
+      code: SETUP_INCOMPLETE_CODE,
       persisted: true,
       scope,
       memoryScope,
       sessionKey,
-      entries: [userEntry],
-    });
+      entries: [userEntry, runEventEntry],
+    }, SETUP_INCOMPLETE_HEADERS);
     return;
   }
 
@@ -9313,9 +11578,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     const input = body as Record<string, unknown>;
     const loadedConfig = loadGatewayConfig();
-    const agentId = typeof input.agentId === "string" && input.agentId.trim() ? input.agentId.trim() : "default";
+    // The agent id as sent (#779): absent or blank is `default`; any other id is not trimmed (the turn id rule below).
+    const agentId = requestedAgentId(input.agentId);
     const source = gatewayTranscriptSource({ substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: input.sessionKey, agentId, substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
+    if (refusesUserSession(loadedConfig.config, input.sessionKey, sessionKey)) {
+      sendJson(res, 403, USER_SESSION_REFUSED);
+      return;
+    }
     const text = typeof input.text === "string" ? input.text : "";
     if (!text.trim()) {
       sendJson(res, 400, { ok: false, error: "text is required" });
@@ -9329,7 +11599,34 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     const metadata = withoutClientClassification(requestBodyMetadata(input.metadata), restClassification.enabled);
+    // An agent with no store this request may use (#391): refused before anything is stored. Resolved once: every
+    // read and write below, and the turn, use this store.
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, input.sessionKey)) {
+      sendJson(res, 400, { ok: false, error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE });
+      return;
+    }
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
+    if (!store.ok) { // rest chat/send
+      sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
+      return;
+    }
     const restLabel = labelEntry(restClassification.policy, { text, ...(restPick ? { floor: restPick, by: "user" as const } : {}) });
+    // A removed agent (#675): refused before anything is stored.
+    const restRemoved = removedAgentFor(loadedConfig.config, agentId);
+    if (restRemoved) {
+      logAgentRemoved("gateway-rest", agentId);
+      const refusal = removedAgentRefusal(restRemoved);
+      sendJson(res, AGENT_REMOVED_STATUS, { ok: false, code: refusal.code, error: refusal.text }, AGENT_REMOVED_HEADERS);
+      return;
+    }
+    // The turn id rule (#779, turn-id-rule.ts): an agent id that isn't `default`, a configured agent's or a "ua-" one is
+    // refused before anything is stored, with no model asked.
+    if (agentIdRefused(loadedConfig.config, agentId)) { // rest chat/send id rule
+      logAgentRemoved("gateway-rest", agentId, undefined, undefined, MODEL_NOT_LISTED_CODE);
+      sendJson(res, 404, { ok: false, code: MODEL_NOT_LISTED_CODE, error: AGENT_NOT_CONFIGURED_TEXT });
+      return;
+    }
     const userEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -9338,26 +11635,18 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       source,
       metadata: { ...(metadata ?? {}), threadId: stringParam(input.threadId) },
       ...(restLabel ? { classification: restLabel } : {}),
-    });
-    const routed = await runConfiguredRoute({ sessionKey, agentId, audience: "owner", config: loadedConfig.config, configPath: loadedConfig.path, metadata });
+    }, { paths: store.paths });
+    const routed = await runConfiguredRoute({ sessionKey, agentId, agentPaths: store.paths, audience: "owner", config: loadedConfig.config, configPath: loadedConfig.path, metadata });
     if (routed.routed) {
-      sendJson(res, routed.status, { persisted: true, userEntry, ...(routed.body as Record<string, unknown>) });
+      sendJson(res, routed.status, { persisted: true, userEntry, ...(routed.body as Record<string, unknown>) }, failureHeaders(routed.body));
       return;
     }
-    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience: "owner" });
-    const eventEntry = appendTranscriptEntry({
-      sessionKey,
-      agentId,
-      role: "event",
-      text: "MindStone routing is not implemented yet; message persisted but no assistant run was started.",
-      parentId: userEntry.id,
-      source,
-      metadata: { event: "routing_not_implemented", source: "gateway-rest", threadId: stringParam(input.threadId) },
-    });
-    sendJson(res, 501, {
+    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience: "owner", paths: store.paths });
+    const eventEntry = recordSetupIncomplete({ sessionKey, agentId, audience: "owner", source, parentId: userEntry.id, paths: store.paths, metadata: { source: "gateway-rest", threadId: stringParam(input.threadId) } });
+    sendJson(res, SETUP_INCOMPLETE_STATUS, {
       ok: false,
-      error: "MindStone routing is not implemented yet",
-      code: "not_implemented",
+      error: setupIncompleteText("owner"),
+      code: SETUP_INCOMPLETE_CODE,
       persisted: true,
       promptWindow: {
         mode: promptWindow.policy.mode,
@@ -9369,7 +11658,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         autoCompact: promptWindow.autoCompactEvent,
       },
       entries: [userEntry, eventEntry],
-    });
+    }, SETUP_INCOMPLETE_HEADERS);
     return;
   }
 
@@ -9386,7 +11675,22 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const agentId = typeof input.agentId === "string" && input.agentId.trim() ? input.agentId.trim() : "default";
     const source = gatewayTranscriptSource({ substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: input.sessionKey, agentId, substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
-    const abort = abortGatewayRuns(sessionKey, input.runId);
+    if (refusesUserSession(loadedConfig.config, input.sessionKey, sessionKey)) {
+      sendJson(res, 403, USER_SESSION_REFUSED);
+      return;
+    }
+    // An agent with no store this request may use (#391): refused before anything is stopped or stored.
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, input.sessionKey)) {
+      sendJson(res, 400, { ok: false, error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE });
+      return;
+    }
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
+    if (!store.ok) { // rest chat/abort
+      sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
+      return;
+    }
+    const abort = abortGatewayRuns(store.paths, sessionKey, input.runId);
     const entry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -9400,7 +11704,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         runId: typeof input.runId === "string" ? input.runId : undefined,
         abortReason: abort.reason,
       },
-    });
+    }, { paths: store.paths });
     sendJson(res, 202, {
       ok: true,
       aborted: abort.aborted,
@@ -9424,9 +11728,24 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const agentId = typeof input.agentId === "string" && input.agentId.trim() ? input.agentId.trim() : "default";
     const source = gatewayTranscriptSource({ substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     const sessionKey = gatewaySessionKey({ config: loadedConfig.config, explicitSessionKey: input.sessionKey, agentId, substrate: "gateway-rest", channel: "webchat", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
+    if (refusesUserSession(loadedConfig.config, input.sessionKey, sessionKey)) {
+      sendJson(res, 403, USER_SESSION_REFUSED);
+      return;
+    }
     const role = input.role;
     if (!isTranscriptRole(role)) {
       sendJson(res, 400, { ok: false, error: "valid role is required" });
+      return;
+    }
+    // An agent with no store this request may use (#391): refused before anything is stored.
+    // The install's own surface (#391): it owns no User agent, and can't name a User agent's session key.
+    if (reservedSessionKey(loadedConfig.config, input.sessionKey)) {
+      sendJson(res, 400, { ok: false, error: RESERVED_SESSION_KEY_TEXT, code: RESERVED_SESSION_KEY_CODE });
+      return;
+    }
+    const store = turnAgentStore(agentId, loadedConfig.config, INSTALL_CALLER);
+    if (!store.ok) { // rest chat/inject
+      sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
       return;
     }
     // Any role, caller-chosen: at `injectLevel`, raised by detectors over its text (§2.3).
@@ -9442,7 +11761,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       source,
       metadata: { ...(withoutClientClassification(requestBodyMetadata(input.metadata), injectClassification.enabled) ?? {}), threadId: stringParam(input.threadId) },
       ...(injectLabel ? { classification: injectLabel } : {}),
-    });
+    }, { paths: store.paths });
     sendJson(res, 201, { ok: true, entry });
     return;
   }
@@ -9457,7 +11776,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 404, openAiError("OpenAI-compatible HTTP surfaces are disabled", "disabled", "disabled"));
       return;
     }
-    sendJson(res, 200, openAiModelsWithContext(loadedConfig.config, requestAudience(req)));
+    sendJson(res, 200, openAiModelsWithContext(loadedConfig.config, requestAudience(req), turnCallerOf(forwardedUser(req), roleHeaderSentOf(req))));
     return;
   }
 
@@ -9490,12 +11809,58 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // The same audience and session rules as chat completions (#112 review).
     const caller = consoleTurnCaller(req, input, loadedConfig.config, "openai-responses");
     if ("error" in caller) {
-      sendJson(res, 400, openAiError(caller.error, "invalid_request_error", "missing_user"));
+      if (caller.status) sendJson(res, caller.status, { ok: false, error: caller.error, code: caller.code });
+      else sendJson(res, 400, openAiError(caller.error, "invalid_request_error", caller.code ?? "missing_user"));
+      return;
+    }
+    // A removed agent (#675): a 410 `agent_removed` for every caller (this route's rule, as for #561 and #638), with
+    // nothing stored and no model asked.
+    if (caller.removed) {
+      logAgentRemoved("openai-responses", caller.removed.id, undefined, undefined, caller.removed.code);
+      sendJson(res, caller.removed.status ?? AGENT_REMOVED_STATUS, openAiError(caller.removed.text, "invalid_request_error", caller.removed.code), AGENT_REMOVED_HEADERS);
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
     updateUsageAttribution(consoleUsageAttribution(caller));
     const { audience, metadata, model, agentId, senderId, sessionKey } = caller;
+    // An agent with no store this request may use (#391): refused before anything is stored. Resolved once: every
+    // read and write below, and the turn, use this store.
+    const store = turnAgentStore(agentId, loadedConfig.config, caller.caller);
+    if (!store.ok) { // openai responses
+      sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
+      return;
+    }
+    // A User agent's store is held until this request ends (#391 part b): a removal waits for this turn, and one that
+    // already marked the agent removed gives the same 404.
+    if (isUserAgentStore(store.paths)) {
+      if (!holdStoreFor(req, store.paths)) { // hold openai responses
+        sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
+        return;
+      }
+      await testTurnPause();
+    }
+    // A User agent's model is fixed (#391, #417): a request naming another model, or an agent with none to run on, is
+    // answered in words, with nothing stored and no model asked.
+    const responsesModelRefusal = audience === "agent_owner" ? await userAgentModelRequestRefusal(loadedConfig.config, store.record, agentId, metadata.model) : undefined;
+    if (responsesModelRefusal) {
+      sendJson(res, 200, {
+        id: `resp_notice_${Date.now().toString(36)}`,
+        object: "response",
+        created_at: Math.floor(Date.now() / 1000),
+        status: "completed",
+        model,
+        output: [{ id: `msg_notice_${Date.now().toString(36)}`, type: "message", role: "assistant", content: [{ type: "output_text", text: responsesModelRefusal }] }],
+        output_text: responsesModelRefusal,
+        mindstone: { persisted: false },
+      });
+      return;
+    }
+    // A model the owner names that the gateway doesn't have (#638): refused with nothing stored and no model asked.
+    const responsesUnknownModel = await unknownModelRefusal({ config: loadedConfig.config, agentId, metadata: { ...metadata, model }, audience, provider: resolveProvider(loadedConfig.config, store.paths) });
+    if (responsesUnknownModel) {
+      sendJson(res, UNKNOWN_MODEL_STATUS, openAiError(responsesUnknownModel, "invalid_request_error", UNKNOWN_MODEL_CODE));
+      return;
+    }
     // A Console user's input is their own words only: assistant, system and
     // tool items would be stored as if the agent or runtime had said them
     // (#106 review), as chat completions already drops their system prompts.
@@ -9526,21 +11891,25 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           model,
           ...withoutClientClassification(entry.metadata, responsesClassification.enabled),
           // Whose turn it was (#106), after the input's own metadata so it can't be set by the caller.
-          ownerTurn: audience === "owner",
+          ownerTurn: audience === "owner" || audience === "agent_owner",
         },
         ...(entryLabel ? { classification: entryLabel } : {}),
-      });
+      }, { paths: store.paths });
     });
 
-    const routed = await runConfiguredRoute({ sessionKey, agentId, audience, config: loadedConfig.config, configPath: loadedConfig.path, metadata: { ...metadata, model } });
+    const routed = await runConfiguredRoute({ sessionKey, agentId, agentPaths: store.paths, audience, config: loadedConfig.config, configPath: loadedConfig.path, metadata: { ...metadata, model } });
     if (routed.routed && routed.status === 200) {
       const routedBody = routed.body as { entry?: TranscriptEntry; identityContext?: unknown; promptWindow?: unknown; runId?: string; classification?: unknown };
       const outputText = routedBody.entry?.text ?? "";
+      // The turn's last model call broke off (#551): the text stops where the turn did, so the response is
+      // incomplete, and mindstone.cutOff says so in the same words as chat completions.
+      const cutOff = routedTurnCutOff(routed);
       sendJson(res, 200, {
         id: `resp_${routedBody.runId ?? Date.now().toString(36)}`,
         object: "response",
         created_at: Math.floor(Date.now() / 1000),
-        status: "completed",
+        status: cutOff ? "incomplete" : "completed",
+        ...(cutOff ? { incomplete_details: { reason: "error" } } : {}),
         model,
         output: [
           {
@@ -9559,31 +11928,24 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           entries: [...persistedEntries, entryForAudience(routedBody.entry, audience)].filter(Boolean),
           // What data classification decided (§4.3), only when it is on.
           ...(routedBody.classification ? { classification: routedBody.classification } : {}),
+          // The turn was cut off (#551): only present on a turn that was.
+          ...(cutOff ? { cutOff: { reason: "model_call_failed" } } : {}),
         },
       });
       return;
     }
     if (routed.routed) {
-      sendJson(res, routed.status, openAiError(routingFailureMessage(routed.body, audience), "routing_error", "routing_error"));
+      // A failed model call (#147): a quota refusal answers 429 `provider_quota` with its own text (#582).
+      const failure = modelCallFailureAnswer(routed.status, routed.body, audience);
+      sendJson(res, failure.status, openAiError(failure.message, failure.type, failure.code), failureHeaders(routed.body));
       return;
     }
 
-    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience });
-    const eventEntry = appendTranscriptEntry({
-      sessionKey,
-      agentId,
-      role: "event",
-      text: "OpenResponses-compatible responses are not connected to MindStone routing yet.",
-      source,
-      metadata: { event: "routing_not_implemented", source: "openai-responses", model },
-    });
+    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience, paths: store.paths });
+    const eventEntry = recordSetupIncomplete({ sessionKey, agentId, audience, source, paths: store.paths, metadata: { source: "openai-responses", model } });
 
-    sendJson(res, 501, {
-      ...openAiError(
-        "OpenResponses-compatible responses are scaffolded but not connected to MindStone routing yet",
-        "not_implemented",
-        "not_implemented",
-      ),
+    sendJson(res, SETUP_INCOMPLETE_STATUS, {
+      ...openAiError(setupIncompleteText(audience === "owner" ? "owner" : "non_owner"), SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_CODE),
       mindstone: {
         persisted: true,
         sessionKey,
@@ -9598,7 +11960,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         },
         entries: [...persistedEntries, eventEntry],
       },
-    });
+    }, SETUP_INCOMPLETE_HEADERS);
     return;
   }
 
@@ -9637,12 +11999,74 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
     const caller = consoleTurnCaller(req, input, loadedConfig.config, "openai-chat-completions");
     if ("error" in caller) {
-      sendJson(res, 400, openAiError(caller.error, "invalid_request_error", "missing_user"));
+      if (caller.status) sendJson(res, caller.status, { ok: false, error: caller.error, code: caller.code });
+      else sendJson(res, 400, openAiError(caller.error, "invalid_request_error", caller.code ?? "missing_user"));
+      return;
+    }
+    // A removed agent (#675): nothing stored and no model asked. The Console's request (it forwards a role) gets the
+    // text as the assistant's reply, streamed when asked, since the Console shows any non-2xx answer as a provider
+    // failure; any other caller gets a 410 `agent_removed`.
+    if (caller.removed) {
+      logAgentRemoved("openai-chat-completions", caller.removed.id, undefined, undefined, caller.removed.code);
+      if (roleHeaderSentOf(req)) {
+        const noticeId = `chatcmpl-notice-${Date.now().toString(36)}`;
+        const noticeModel = typeof input.model === "string" ? input.model : "mindstone/default";
+        if (input.stream === true) {
+          sendOpenAiStream(res, { id: noticeId, model: noticeModel, content: caller.removed.text });
+          return;
+        }
+        sendJson(res, 200, {
+          id: noticeId,
+          object: "chat.completion",
+          created: Math.floor(Date.now() / 1000),
+          model: noticeModel,
+          choices: [{ index: 0, message: { role: "assistant", content: caller.removed.text }, finish_reason: "stop" }],
+          mindstone: { persisted: false, code: caller.removed.code },
+        });
+        return;
+      }
+      sendJson(res, caller.removed.status ?? AGENT_REMOVED_STATUS, openAiError(caller.removed.text, "invalid_request_error", caller.removed.code), AGENT_REMOVED_HEADERS);
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
     updateUsageAttribution(consoleUsageAttribution(caller));
     const { forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey } = caller;
+    // An agent with no store this request may use (#391): refused before anything is stored, a title request included.
+    // Resolved once: every read and write below, the conversation path and the turn use this store.
+    const store = turnAgentStore(agentId, loadedConfig.config, caller.caller);
+    if (!store.ok) { // openai chat completions
+      sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
+      return;
+    }
+    // A User agent's store is held until this request ends (#391 part b): a removal waits for this turn, and one that
+    // already marked the agent removed gives the same 404.
+    if (isUserAgentStore(store.paths)) {
+      if (!holdStoreFor(req, store.paths)) { // hold openai chat completions
+        sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
+        return;
+      }
+      await testTurnPause();
+    }
+    // A User agent's model is fixed (#391, #417): a request naming another model, or an agent with none to run on, is
+    // answered in words, with nothing stored and no model asked.
+    const chatModelRefusal = audience === "agent_owner" ? await userAgentModelRequestRefusal(loadedConfig.config, store.record, agentId, metadata.model) : undefined;
+    if (chatModelRefusal) {
+      const id = `chatcmpl-notice-${Date.now().toString(36)}`;
+      if (input.stream === true) {
+        sendOpenAiStream(res, { id, model, content: chatModelRefusal });
+        return;
+      }
+      sendJson(res, 200, {
+        id,
+        object: "chat.completion",
+        created: Math.floor(Date.now() / 1000),
+        model,
+        choices: [{ index: 0, message: { role: "assistant", content: chatModelRefusal }, finish_reason: "stop" }],
+        mindstone: { persisted: false },
+      });
+      return;
+    }
+    const briefConversationNamed = briefReadsStoredLevel(loadedConfig.config, caller.caller, forwarded.conversationId);
 
     // A conversation title (#205): answered here, before anything is stored or run.
     if (isTitleRequest(loadedConfig.config, input.model)) {
@@ -9657,7 +12081,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         loaded: classificationPolicyFor(loadedConfig.config),
         config: loadedConfig.config,
         sessionKey,
-        conversationNamed: Boolean(forwarded.conversationId),
+        conversationNamed: briefConversationNamed,
         userKey: senderId,
         sourceText: titleSource,
         messageTexts: messages.map((message) => transcriptTextFromOpenAiContent((message as { content?: unknown } | null)?.content) ?? ""),
@@ -9728,7 +12152,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         loaded: classificationPolicyFor(loadedConfig.config),
         config: loadedConfig.config,
         sessionKey,
-        conversationNamed: Boolean(forwarded.conversationId),
+        conversationNamed: briefConversationNamed,
         userKey: senderId,
         sourceText: summarySource,
         messageTexts: messages.map((message) => transcriptTextFromOpenAiContent((message as { content?: unknown } | null)?.content) ?? ""),
@@ -9780,6 +12204,32 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
 
+    // A model the owner names that the gateway doesn't have (#638): refused with nothing stored and no model asked,
+    // as JSON also for a streamed request, since no stream has started. A request that forwards a role (the Console's)
+    // is refused here too (#779), before anything is stored: the Console shows any non-2xx answer as a model provider
+    // failure, so it gets the refusal as the assistant's reply, streamed when asked (the removed agent's form).
+    const chatUnknownModel = await unknownModelRefusal({ config: loadedConfig.config, agentId, metadata: { ...metadata, model }, audience, provider: resolveProvider(loadedConfig.config, store.paths) });
+    if (chatUnknownModel) {
+      if (roleHeaderSent) {
+        const unknownNoticeId = `chatcmpl-notice-${Date.now().toString(36)}`;
+        if (input.stream === true) {
+          sendOpenAiStream(res, { id: unknownNoticeId, model, content: chatUnknownModel });
+          return;
+        }
+        sendJson(res, 200, {
+          id: unknownNoticeId,
+          object: "chat.completion",
+          created: Math.floor(Date.now() / 1000),
+          model,
+          choices: [{ index: 0, message: { role: "assistant", content: chatUnknownModel }, finish_reason: "stop" }],
+          mindstone: { persisted: false, code: UNKNOWN_MODEL_CODE },
+        });
+        return;
+      }
+      sendJson(res, UNKNOWN_MODEL_STATUS, openAiError(chatUnknownModel, "invalid_request_error", UNKNOWN_MODEL_CODE));
+      return;
+    }
+
     const chatClassification = classificationPolicyFor(loadedConfig.config);
     // The user's level pick (§2.2 step 5): `mindstone.classification`, a floor, never the label.
     const chatPick = chatClassification.enabled ? pickedLevel(chatClassification.policy, (input.mindstone as { classification?: unknown } | undefined)?.classification) : undefined;
@@ -9807,12 +12257,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       source: "openai-chat-completions",
       model,
       // Whose turn it was (#106): the recall index leaves out turns that weren't the owner's.
-      ownerTurn: audience === "owner",
+      ownerTurn: audience === "owner" || audience === "agent_owner",
       ...(forwarded.userRole ? { userRole: forwarded.userRole } : {}),
       ...(forwarded.conversationId ? { conversationId: forwarded.conversationId } : {}),
     };
     if (newTurnStart < messages.length && clientSystemTexts.length > 0) {
-      const existing = readTranscriptEntries(sessionKey);
+      const existing = readTranscriptEntries(sessionKey, { paths: store.paths });
       const stored = new Set(existing.filter((entry) => entry.role === "system").map((entry) => entry.text?.trim()));
       const ignored = new Set(
         existing.filter((entry) => entry.metadata?.event === "client_system_prompt_ignored").map((entry) => entry.metadata?.promptHash),
@@ -9823,7 +12273,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         if (!keepClientSystem && ignored.has(promptHash)) continue;
         if (keepClientSystem) {
           const systemLabel = labelEntry(chatClassification.policy, { text });
-          keptSystemEntries.push(appendTranscriptEntry({ sessionKey, agentId, role: "system", text, source, metadata: { ...commonMetadata, clientSystemPrompt: "kept" }, ...(systemLabel ? { classification: systemLabel } : {}) }));
+          keptSystemEntries.push(appendTranscriptEntry({ sessionKey, agentId, role: "system", text, source, metadata: { ...commonMetadata, clientSystemPrompt: "kept" }, ...(systemLabel ? { classification: systemLabel } : {}) }, { paths: store.paths }));
           stored.add(text);
         } else {
           appendTranscriptEntry({
@@ -9833,7 +12283,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
             text: `A client system prompt (${text.length} characters) was ignored: the ${forwarded.userRole} role can't set one.`,
             source,
             metadata: { ...commonMetadata, event: "client_system_prompt_ignored", length: text.length, promptHash },
-          });
+          }, { paths: store.paths });
           ignored.add(promptHash);
         }
       }
@@ -9860,7 +12310,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           ...(offset === 0 && resentSkipped > 0 ? { resentMessagesSkipped: resentSkipped } : {}),
         },
         ...(messageLabel ? { classification: messageLabel } : {}),
-      });
+      }, { paths: store.paths });
     });
     const persistedEntries = [...keptSystemEntries, ...turnEntries];
     // The newest user message's images go to the model route beside the request, never into the
@@ -9876,14 +12326,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // Console conversation: a script calling with the service token doesn't
     // use it up.
     const pending = audience === "owner" && forwarded.conversationId
-      ? pendingIdentityFormation(loadedConfig.config, loadedConfig.path, agentId, sessionKey)
+      ? pendingIdentityFormation(loadedConfig.config, loadedConfig.path, agentId, sessionKey, store.paths)
       : undefined;
     const identityFormation = pending && claimIdentityFormation(agentId, sessionKey) ? pending : undefined;
     // A Console conversation is sent whole every turn (#210). The gateway keeps the path it last
     // answered, replies included; when this request's history is that path's exact start and stops
     // short of its end, the later turns were taken back (a regenerated reply, an edited message), and
     // the session is told which user messages to leave behind. Anything else leaves the session alone.
-    const conversationPaths = forwarded.conversationId ? runtimePathsFromEnv().dataDir : undefined;
+    // The conversation's path is kept in the turn's agent store (#391): today's `<dataDir>/console/paths` for the default store.
+    const conversationPaths = forwarded.conversationId ? agentDataDir(store.paths) : undefined;
     const pathHistory = conversationPaths ? conversationEntries(records.slice(0, newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const pathNewTurn = conversationPaths ? conversationEntries(records.slice(newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const storedPath = conversationPaths ? readConversationPath(conversationPaths, sessionKey) : undefined;
@@ -9910,7 +12361,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
                 text: `The conversation was taken back ${droppedUserTurns} turn${droppedUserTurns === 1 ? "" : "s"}: a reply was regenerated or an earlier message was edited. The agent continues from before ${droppedUserTurns === 1 ? "it" : "them"}.`,
                 source,
                 metadata: { ...commonMetadata, event: "conversation_rewound", droppedUserTurns },
-              });
+              }, { paths: store.paths });
             } catch {
               // The note is for whoever reads the transcript; the turn goes on without it.
             }
@@ -9946,15 +12397,50 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // (text before a tool call included), not only its last message.
     const live = input.stream === true ? openAiLiveStream(res, { id: `chatcmpl-${randomUUID()}`, model }) : undefined;
     const shown = new ReplyStreamFilter();
-    // The model's latest message broke off and nothing has been written since: the turn ended on a failed model call.
-    let endedOnFailure = false;
-    const failStream = (failure?: unknown): void => {
-      if (!shown.shown && modelCallFailed(failure)) {
+    // A hold (a proposal block not yet decided, or the filter's limits, #416): after a second of it the
+    // client is told, once per hold, so it doesn't look like a stall. A timer, so it is said even while the
+    // model writes nothing; it is cleared when the hold ends and when the run does.
+    let heldTimer: ReturnType<typeof setTimeout> | undefined;
+    let heldSaid = false;
+    const stopHeld = (): void => {
+      if (heldTimer) clearTimeout(heldTimer);
+      heldTimer = undefined;
+      heldSaid = false;
+    };
+    // When this turn began: an approval this session recorded since then is this turn's (failStream's note).
+    const turnStartedAt = new Date().toISOString();
+    const recordedApprovalThisTurn = (): boolean => {
+      try {
+        return new ApprovalStore().pending().some((action) => action.sessionKey === sessionKey && (action.createdAt ?? "") >= turnStartedAt);
+      } catch {
+        // Unreadable: never claim that nothing was put up.
+        return true;
+      }
+    };
+    // `stored`: the stored reply, when the route ran the proposal discipline on it (it finished, but its last
+    // model call broke off); undefined when nothing stored the reply.
+    const failStream = (failure?: unknown, stored?: string): void => {
+      const heldProposal = shown.heldProposalText;
+      let wrote = shown.shown !== "";
+      if (heldProposal && stored !== undefined) {
+        // Proposal text was held back, and the stored reply decided it (recorded, or refused): what it decided is
+        // shown with it, never "nothing was put up" when something was.
+        const rest = shown.finish(stored);
+        live!.write(rest);
+        wrote ||= rest !== "";
+      } else if (heldProposal && !recordedApprovalThisTurn()) {
+        // Nothing stored the reply (the turn was aborted, or failed after streaming), so its proposal wasn't put up
+        // for approval: said, not left unsaid. Not when this turn recorded an approval before it failed (a fault
+        // after the discipline ran): the line would be false there.
+        live!.write(`${wrote ? "\n\n" : ""}${STOPPED_PROPOSAL_NOTE}`);
+        wrote = true;
+      }
+      if (!wrote && modelCallFailed(failure)) {
         // Nothing was shown and the model never answered (#147): the line says so, to the owner with what the provider said.
         live!.write(`[The model did not answer: ${audience === "owner" ? routingFailureMessage(failure, audience) : "its provider returned an error"}]`);
       } else {
         // Some of the reply is already on the client's screen: it stays, and a line says it isn't the whole answer.
-        live!.write(`${shown.shown ? "\n\n" : ""}${STREAM_STOPPED_NOTE}`);
+        live!.write(`${wrote ? "\n\n" : ""}${STREAM_STOPPED_NOTE}`);
       }
       live!.end();
     };
@@ -9976,7 +12462,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // A streamed turn that is stopped keeps what was shown (the client still shows it). Messages the
     // model had finished are in the session already; only what was shown of the model call that was
     // cut is added to it, and the filter knows which part of the shown text that is.
-    const stoppedShown = (): string => (clientGone && live ? shown.shown.trim() : "");
+    // Trimmed as the shown text is (assistantPartText): a leading code indent the client showed stays (#416 review).
+    // A stopped reply that held proposal text back ends with STOPPED_PROPOSAL_NOTE: nothing in it is put up for
+    // approval (the discipline never runs on a stopped reply), and it says so rather than ending mid-sentence.
+    const stoppedShown = (): string => {
+      if (!clientGone || !live) return "";
+      const text = assistantPartText(shown.shown);
+      // Not when this turn recorded an approval before it stopped (a fault after the discipline ran): the note would be false.
+      return shown.heldProposalText && !recordedApprovalThisTurn() ? (text ? `${text}\n\n${STOPPED_PROPOSAL_NOTE}` : STOPPED_PROPOSAL_NOTE) : text;
+    };
     const keepStoppedReply = (): void => {
       const text = stoppedShown();
       if (!text) return;
@@ -9985,7 +12479,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         // A reply is at its turn's level, raised by detectors, with the model it ran on.
         const detected = labelEntry(chatClassification.policy, { text, ...(decidedTurn ? { floor: decidedTurn.level, by: "inherited" as const, reasons: decidedTurn.reasons } : {}) });
         const stoppedLabel = detected && decidedTurn ? { ...detected, model: decidedTurn.model, ...(decidedTurn.model !== decidedTurn.requestedModel ? { requestedModel: decidedTurn.requestedModel } : {}) } : detected;
-        appendTranscriptEntry({ sessionKey, agentId, role: "assistant", text, source, metadata: { ...commonMetadata, stopped: true }, ...(stoppedLabel ? { classification: stoppedLabel } : {}) });
+        appendTranscriptEntry({ sessionKey, agentId, role: "assistant", text, source, metadata: { ...commonMetadata, stopped: true }, ...(stoppedLabel ? { classification: stoppedLabel } : {}) }, { paths: store.paths });
       } catch {
         // The transcript line is for whoever reads it later; the stop goes on without it.
       }
@@ -9995,6 +12489,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       routed = await runConfiguredRoute({
         sessionKey,
         agentId,
+        agentPaths: store.paths,
         audience,
         config: loadedConfig.config,
         configPath: loadedConfig.path,
@@ -10023,16 +12518,29 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
                   live.note(event.text);
                 } else if (event.type === "break") {
                   shown.segmentBreak({ failed: event.failed });
-                  endedOnFailure = event.failed;
                 } else {
-                  endedOnFailure = false;
-                  live.write(shown.push(event.text));
+                  const more = shown.push(event.text);
+                  live.write(more);
+                  // Held: the read holds (#416), or the line being written hides proposal text. A hold is timed
+                  // from the end of the push that left the stream held, also when that push showed text first.
+                  const held = shown.holding || shown.holdingProposalLine;
+                  if (more || !held) stopHeld();
+                  if (held && !heldTimer && !heldSaid) {
+                    heldTimer = setTimeout(() => {
+                      heldTimer = undefined;
+                      if (!(shown.holding || shown.holdingProposalLine) || clientGone || res.writableEnded) return;
+                      heldSaid = true;
+                      live.status("reply_held", shown.heldProposalText ? REPLY_HELD_PROPOSAL_STATUS_TEXT : REPLY_HELD_STATUS_TEXT);
+                    }, REPLY_HELD_STATUS_AFTER_MS);
+                    heldTimer.unref?.();
+                  }
                 }
               },
             }
           : {}),
       });
     } catch (error) {
+      stopHeld();
       res.off("close", onClientClose);
       if (identityFormation) releaseIdentityFormation(agentId);
       // Nobody is there to be told: the stop is already in the log.
@@ -10047,9 +12555,30 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       }
       throw error;
     }
+    if (!routed.routed && roleHeaderSent) {
+      // No model or routing set up (#561), asked by the Console (it forwards the user's role): the Console shows
+      // any non-2xx answer as a model provider failure, so this one is the assistant's reply, in the chat itself.
+      routed = {
+        routed: true,
+        status: 200,
+        body: { ok: true, setupIncomplete: true, provider: "placeholder", model, entry: recordSetupIncomplete({ sessionKey, agentId, audience, source, paths: store.paths, metadata: { source: "openai-chat-completions", model } }) },
+      };
+    }
+    if (routed.routed && roleHeaderSent && providerQuotaAnswered(routed.body)) {
+      // The provider refused the turn because the account is out of quota (#582), asked by the Console: the same rule
+      // as the setup line above. The Console shows any non-2xx answer as a model provider failure, so the refusal is
+      // the assistant's reply in the chat, and what the turn stored stays an event, never a reply, and is not added
+      // to the session (the model never answered). A route answers provider_quota only when the turn wrote no text: a
+      // refusal after text is #551's cut-off, so this holds also when a tool note already started the stream.
+      const refusal = routed.body as { entry?: TranscriptEntry };
+      routed = { routed: true, status: 200, body: { ok: true, providerQuota: true, entry: refusal.entry } };
+    }
+    // A model the owner named that the gateway doesn't have (#638), asked by the Console: the backstop (#779).
+    routed = consoleUnknownModelBackstop(routed, roleHeaderSent, { sessionKey, agentId, source, model, paths: store.paths });
+    stopHeld();
     res.off("close", onClientClose);
     // A turn data classification refused asked no model: the first-activation prompt is kept for the next one.
-    if (identityFormation && !(routed.routed && routed.status === 200 && !classificationRefused(routed.body))) releaseIdentityFormation(agentId);
+    if (identityFormation && !(routed.routed && routed.status === 200 && !turnNotAsked(routed.body))) releaseIdentityFormation(agentId);
     // (A route that came back whole stored its own reply: nothing is kept on top of it.)
     if (stoppedShown() && !(routed.routed && routed.status === 200)) {
       keepStoppedReply();
@@ -10057,13 +12586,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     // A turn data classification refused never reached the session: the path isn't moved on, so it
     // keeps agreeing with the session (an edit afterwards then matches what the session holds).
-    if (!classificationRefused(routed.body)) recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
+    if (!turnNotAsked(routed.body)) recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
     if (clientGone) return;
-    if (live && routed.routed && (endedOnFailure || modelReturnedNoText(routed.body))) {
+    if (live && routed.routed && (routedTurnCutOff(routed) || modelReturnedNoText(routed.body) || classificationStoppedTurn(routed, shown.shown))) {
       // The route finished, or failed because its model never answered (#147), and its last model call
       // broke off: what was shown is not the whole answer, and when nothing was shown the line alone
-      // says why the reply is empty. The same line when the model finished and wrote nothing (#260).
-      failStream(routed.status === 200 ? undefined : routed.body);
+      // says why the reply is empty. The same line when the model finished and wrote nothing (#260), and
+      // when data classification refused a call after the turn had written text (#324, #551): the refusal
+      // notice replaces a whole reply, but it can't replace text the client already has.
+      failStream(routed.status === 200 ? undefined : routed.body, routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : undefined);
       return;
     }
     if (live && routed.routed && routed.status === 200) {
@@ -10074,12 +12605,31 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       live.end();
       return;
     }
-    if (live?.started) {
+    if (live && routed.routed && providerQuotaAnswered(routed.body)) {
+      // A provider's quota refusal (#582) on a streamed request from a client other than the Console. A route answers
+      // provider_quota only when the turn wrote no text (after text it is #551's cut-off). The stream's headers go out
+      // with its first byte, so a turn that showed nothing is answered with the same 429 a request without `stream`
+      // gets. If only a tool note was shown, the headers are gone: the stream ends with an SSE error event carrying the
+      // same code and text, the one place left for them.
+      const failure = modelCallFailureAnswer(routed.status, routed.body, audience);
+      if (live.started) live.fail({ message: failure.message, type: failure.type, code: failure.code });
+      else sendJson(res, failure.status, openAiError(failure.message, failure.type, failure.code), failureHeaders(routed.body));
+      return;
+    }
+    if (live && routed.routed) {
+      // The streamed turn ended without a reply, and not on a broken-off call: it was stopped from another
+      // surface (`chat.abort`), or it failed before anything was written (a session lock that timed out,
+      // say). The client asked for a stream, so it gets one that ends with the stopped line; before #551
+      // only a stopped turn did, and a failure was answered with its error status.
       failStream();
       return;
     }
     if (routed.routed && routed.status === 200) {
       const routedBody = routed.body as { entry?: TranscriptEntry; identityContext?: unknown; promptWindow?: unknown; runId?: string; classification?: unknown };
+      // The turn's last model call broke off (#551): the text is what it wrote before that, not a finished
+      // answer, so it isn't answered as one. The finish reason says so to a reader who knows only the
+      // OpenAI shape, and mindstone.cutOff says it again, in the same words the streamed reply's line uses.
+      const cutOff = routedTurnCutOff(routed);
       sendJson(res, 200, {
         id: `chatcmpl-${routedBody.runId ?? Date.now().toString(36)}`,
         object: "chat.completion",
@@ -10089,7 +12639,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           {
             index: 0,
             message: { role: "assistant", content: routedBody.entry?.text ?? "" },
-            finish_reason: "stop",
+            finish_reason: cutOff ? "error" : "stop",
           },
         ],
         mindstone: {
@@ -10100,31 +12650,25 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           entries: [...persistedEntries, entryForAudience(routedBody.entry, audience)].filter(Boolean),
           // What data classification decided (§4.3), only when it is on.
           ...(routedBody.classification ? { classification: routedBody.classification } : {}),
+          // The turn was cut off (#551): the reply stops where the turn did, and the reason is the same one
+          // the streamed reply gives. Only present on a turn that was.
+          ...(cutOff ? { cutOff: { reason: "model_call_failed" } } : {}),
         },
       });
       return;
     }
     if (routed.routed) {
-      sendJson(res, routed.status, openAiError(routingFailureMessage(routed.body, audience), "routing_error", "routing_error"));
+      // A failed model call (#147): a quota refusal answers 429 `provider_quota` with its own text (#582).
+      const failure = modelCallFailureAnswer(routed.status, routed.body, audience);
+      sendJson(res, failure.status, openAiError(failure.message, failure.type, failure.code), failureHeaders(routed.body));
       return;
     }
 
-    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience });
-    const eventEntry = appendTranscriptEntry({
-      sessionKey,
-      agentId,
-      role: "event",
-      text: "OpenAI-compatible chat completions are not connected to MindStone routing yet.",
-      source,
-      metadata: { event: "routing_not_implemented", source: "openai-chat-completions", model },
-    });
+    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience, paths: store.paths });
+    const eventEntry = recordSetupIncomplete({ sessionKey, agentId, audience, source, paths: store.paths, metadata: { source: "openai-chat-completions", model } });
 
-    sendJson(res, 501, {
-      ...openAiError(
-        "OpenAI-compatible chat completions are scaffolded but not connected to MindStone routing yet",
-        "not_implemented",
-        "not_implemented",
-      ),
+    sendJson(res, SETUP_INCOMPLETE_STATUS, {
+      ...openAiError(setupIncompleteText(audience === "owner" ? "owner" : "non_owner"), SETUP_INCOMPLETE_CODE, SETUP_INCOMPLETE_CODE),
       mindstone: {
         persisted: true,
         sessionKey,
@@ -10139,7 +12683,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         },
         entries: [...persistedEntries, eventEntry],
       },
-    });
+    }, SETUP_INCOMPLETE_HEADERS);
     return;
   }
 
@@ -10184,6 +12728,31 @@ function sendConnectorRouteResponse(res: ServerResponse, response: { status: num
     res.end();
   } else {
     sendJson(res, response.status, response.body, headers);
+  }
+}
+
+/**
+ * Which connector serves an HTTP route on this gateway, or undefined (#486). A
+ * start a stop or a later boot cut off takes down only its own routes, so the
+ * smoke that checks that reads the path's owner here rather than binding a port.
+ *
+ * @internal Read by the start-retry smoke; not an extension point.
+ */
+export function connectorHttpRouteOwner(path: string): string | undefined {
+  return connectorHttpRoutes.get(path)?.connectorId;
+}
+
+/** #786: the signed caller's Teams link role, refreshed from this request (see the call site). Never fails the request. */
+function refreshTeamsLinkRoleFromRequest(req: IncomingMessage): void {
+  const identity = forwardedIdentityOf(req);
+  if (identity.state !== "signed" || identity.scope !== "request") return;
+  const userId = identity.headers["x-mindstone-user-id"];
+  const role = identity.headers["x-mindstone-user-role"];
+  if (!userId || !role || userId === TEAMS_ADMIN_LIST_SENDER) return;
+  try {
+    refreshTeamsLinkRole(runtimePathsFromEnv().dataDir, userId, role.toLowerCase() === "admin" ? "admin" : "user", identity.ts);
+  } catch {
+    // a links file that can't be read: the link routes say so; approval cards refuse on it
   }
 }
 
@@ -10273,6 +12842,25 @@ function writeConnectorRuntimeStatus(status: Parameters<typeof writeConnectorRun
   return writeConnectorRuntimeStatusUnredacted(status.lastError ? { ...status, lastError: redactConnectorText(status.connectorId, status.lastError) } : status);
 }
 
+/**
+ * A status write is for the operator to read, never a way to fail the caller
+ * (#486 review). A retry fires hours after boot, with no caller to catch
+ * anything, and the runtime directory can be full or read-only by then: a throw
+ * there would be an unhandled rejection (fatal on this Node) that takes down
+ * every connector and every in-flight turn. It is reported on stderr instead,
+ * and whatever the caller does next, including scheduling the next retry,
+ * still happens.
+ */
+function recordConnectorStatus(status: Parameters<typeof writeConnectorRuntimeStatus>[0]): void {
+  try {
+    writeConnectorRuntimeStatus(status);
+  } catch (error) {
+    process.stderr.write(
+      `[mindstone-gateway] connector ${status.connectorId}: could not record its status (${error instanceof Error ? error.message : String(error)})\n`,
+    );
+  }
+}
+
 /** A connector's send, whose error is stored on the queue entry: never with the credential in it (#95). */
 function sendConnectorOutbound(connectorId: string, connector: { sendOutbound(ctx: ConnectorContext, message: ConnectorOutboundMessage): Promise<void> }, ctx: ConnectorContext, message: ConnectorOutboundMessage): Promise<void> {
   return connector.sendOutbound(ctx, message).catch((error: unknown) => {
@@ -10287,7 +12875,7 @@ function reportConnectorQueueError(
   options: { repeating?: boolean; info?: boolean } = {},
 ): void {
   // Only a report that repeats on a timer (the drain timer) is de-duplicated;
-  // each reply's own failures are always logged (#77 round 3).
+  // each reply's own failures are always logged (#77).
   if (options.repeating) {
     const last = lastQueueReport.get(connectorId);
     const now = Date.now();
@@ -10355,7 +12943,7 @@ export function enqueueConnectorReply(
     }
   };
   if (attempt(1)) return queue;
-  // Held in memory until queued; a gateway stop logs it as lost (#77 round 3).
+  // Held in memory until queued; a gateway stop logs it as lost (#77).
   const pending = { connectorId, chatId: outbound.chatId, running, timer: undefined as ReturnType<typeof setTimeout> | undefined, stopped: false };
   pendingReplyRetries.add(pending);
   void (async () => {
@@ -10391,7 +12979,511 @@ function connectorSendPolicy(connectorId: string, channelConfig: Record<string, 
   return resolveConnectorSendPolicy({ connectorDefault: getConnector(connectorId)?.defaultSendPolicy, channelConfig });
 }
 
+/**
+ * What a Teams message is for #491, before anything is stored: a link code (answered here with a fixed line, never
+ * stored, never given to a model), a 1:1 message from a sender linked to a Console account (their own agent answers
+ * it, as a User turn), or neither (undefined: the connector's agent, as before). Group chats and channels always go
+ * to the connector's agent; only a code posted there is caught, and thrown away.
+ */
+type TeamsUserTurn =
+  | { kind: "handled" }
+  | { kind: "user"; userId: string; role: TeamsLinkRole; agentId: string; store: { ok: true; paths: AgentPaths; record?: UserAgentRecord }; sessionKey: string };
+
+export const TEAMS_LINKED_TEXT =
+  "Done: this Teams account is linked to your MindStone account. What you send me in this 1:1 chat now goes to the agent you choose for Teams in MindStone Console (Settings, Account, Microsoft Teams). Group chats and channels are unchanged.";
+/** #784: the one line a Teams turn still running past its threshold posts. Says nothing about when, or who replies. */
+export const TEAMS_STILL_WORKING_TEXT = "Still working on your message.";
+/**
+ * #785: a file or image sent with a Teams message that can't be read for what it is (its type, its size, too many
+ * files): change it. Each limit is its type's own: a message's fifth image and on isn't refused, it is noted as a
+ * Console turn's is (turn-images.ts).
+ */
+export const TEAMS_FILE_UNSUPPORTED_TEXT =
+  "I can't read that file, so I didn't send your message to the agent. I can read text files (.txt, .md, .csv, .json) up to 1 MB each, at most 5 per message, and images (PNG, JPEG, GIF, WebP) up to 5 MB each.";
+/**
+ * #785: the turn's text when a Teams message has files but no text the model can see (only empty files, no message):
+ * the Console's stand-in for an attachment-only turn (packages/api/src/files/context.ts ATTACHMENT_ONLY_TEXT, set by
+ * applyAttachmentOnlyText), so the message is answered as the Console answers it.
+ */
+export const TEAMS_ATTACHMENT_ONLY_TEXT = "Please refer to the attached file(s).";
+/** #785: a file sent with a Teams message that couldn't be downloaded: try again. */
+export const TEAMS_FILE_UNAVAILABLE_TEXT = "I couldn't download that file, so I didn't send your message to the agent. Try sending it again.";
+/** #784: a running Teams turn's typing indicator: the first after this long (a reply that fast needs none), then again. */
+const TEAMS_TYPING_FIRST_MS = 1_000;
+/** Teams drops a typing indicator after a few seconds, so it is sent again this often while the turn runs. */
+const TEAMS_TYPING_EVERY_MS = 4_000;
+/**
+ * The longest the end of a turn waits for progress sends still on their way (typing, the line), so none lands after
+ * the reply: a reply send's own timeout. A send slower than that is given up on, and the reply goes.
+ */
+const TEAMS_PROGRESS_SETTLE_MS = 30_000;
+/** #772: a person's own `/agent` command in a Teams 1:1 chat, answered here, never by a model and never stored. */
+export const TEAMS_AGENT_REVIEWED_TEXT =
+  "While your Admin reviews Teams replies, /agent can't switch agents. Your Teams messages go to the shared agent until that policy is off.";
+export const TEAMS_AGENT_ONLY_DIRECT_TEXT = "Use /agent in a 1:1 chat with me: it can't switch agents in a group chat or a channel.";
+export const TEAMS_AGENT_LINK_FIRST_TEXT =
+  "Link your Teams account first (MindStone Console, Settings, Account, Microsoft Teams). Then /agent lists your agents.";
+export const TEAMS_AGENT_NONE_TEXT = "None of your agents goes by that name. Send /agent to see them.";
+/** What an Admin types to choose the install's agent (it is also listed first). */
+export const TEAMS_AGENT_SHARED_NAME = "shared";
+/** The confirmation while Teams replies wait for the Admin's approval: linked people are answered by the shared agent. */
+export const TEAMS_LINKED_REVIEWED_TEXT =
+  "Done: this Teams account is linked to your MindStone account. Your Admin reviews Teams replies before they're sent, so your Teams messages go to the shared agent, not your own.";
+export const TEAMS_LINK_INVALID_TEXT = "That code isn't valid or has expired. Get a new one in MindStone Console (Settings, Account, Microsoft Teams) and send it here within 10 minutes.";
+export const TEAMS_LINK_RATE_LIMITED_TEXT = "Too many link attempts from this Teams account. Wait 10 minutes, then send a new code.";
+export const TEAMS_LINK_GROUP_TEXT =
+  "Send a link code to me in a 1:1 chat, never here. Others can read this chat, so that code no longer works: get a new one in MindStone Console (Settings, Account, Microsoft Teams).";
+export const TEAMS_LINK_ALONE_TEXT =
+  "That message had a link code in it, with other text or not typed exactly as shown, so I didn't read it, and the code no longer works. Get a new one in MindStone Console (Settings, Account, Microsoft Teams) and send it to me on its own, exactly as shown, with its dashes.";
+export const TEAMS_LINKS_UNAVAILABLE_TEXT = "Teams links can't be read on the gateway host right now. Ask your administrator to check it.";
+export const TEAMS_LINK_BROKEN_TEXT = "Teams linking isn't working on this install right now. Tell your MindStone Admin.";
+export const TEAMS_AGENT_UNAVAILABLE_TEXT =
+  "The agent you chose for Teams isn't available. Choose one in MindStone Console (Settings, Account, Microsoft Teams), then send your message again.";
+/**
+ * The only lines sent without review while a connector's replies wait for approval (#491): the gateway's own fixed
+ * constants, by id. Never a model's words, never user data, nothing put into them. Each send is audited by id and
+ * conversation, never by text. Today there are six: the link confirmation that tells a person their Teams messages
+ * go to the shared agent while replies are reviewed, #772's two fixed /agent lines, #784's "still working" line, and #785's two file refusals.
+ */
+const UNREVIEWED_NOTICES: Readonly<Record<string, string>> = Object.freeze({
+  teams_linked_reviewed: TEAMS_LINKED_REVIEWED_TEXT,
+  // #772: what /agent answers while replies are reviewed, and in a group chat or a channel. No names, no list.
+  teams_agent_reviewed: TEAMS_AGENT_REVIEWED_TEXT,
+  teams_agent_only_direct: TEAMS_AGENT_ONLY_DIRECT_TEXT,
+  // #784: a turn that runs long says so once. No names, nothing from the turn.
+  teams_still_working: TEAMS_STILL_WORKING_TEXT,
+  // #785: a file that can't be read refuses the turn. The constant alone here: the file's name is added only when
+  // replies aren't reviewed.
+  teams_file_unsupported: TEAMS_FILE_UNSUPPORTED_TEXT,
+  teams_file_unavailable: TEAMS_FILE_UNAVAILABLE_TEXT,
+});
+export type UnreviewedNoticeId = "teams_linked_reviewed" | "teams_agent_reviewed" | "teams_agent_only_direct" | "teams_still_working" | "teams_file_unsupported" | "teams_file_unavailable";
+
+/** Whether a line may go out without review: it is exactly the allowlisted constant with that id. */
+export function unreviewedNoticeAllowed(id: string | undefined, text: string): boolean {
+  return typeof id === "string" && Object.hasOwn(UNREVIEWED_NOTICES, id) && UNREVIEWED_NOTICES[id] === text;
+}
+
+/**
+ * The files of a Teams 1:1 message and the images of a Teams message in any chat, read for the turn (#785), in the
+ * Console's shape: the files' text as the attached-documents block, the images as a Console turn's images. One file or
+ * downloaded image that can't be downloaded or read refuses the turn: the sender gets the matching fixed line (naming a
+ * file, unless replies wait for approval, when only the exact constant may go out; an image has no name) and nothing is
+ * stored or sent to a model. Where the Console has its own answer, it is followed instead: an image past the first
+ * MAX_TURN_IMAGES isn't fetched and gets the Console's note, and an image sent in the message (a data: address) that
+ * the reader can't use gets the reader's note and the turn still runs. A log line says what kind of failure it was,
+ * never a name or an address.
+ */
+async function readTeamsFiles(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined }): Promise<{ ok: true; block?: string; images: TurnImage[] } | { ok: false }> {
+  const { connectorId, ctx, message, channelConfig } = params;
+  const files = message.files ?? [];
+  const images = message.images ?? [];
+  const refuse = async (constant: string, id: UnreviewedNoticeId, name: string | undefined, why: string): Promise<{ ok: false }> => {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a file sent with a message wasn't read (${why}), so the message wasn't sent to the agent\n`);
+    const reviewed = connectorSendPolicy(connectorId, channelConfig) === "approval_required";
+    const replyText = reviewed || name === undefined ? constant : `${constant} ("${teamsQuotedFileName(name)}")`;
+    await sendConnectorNotice({ ...params, replyText, unreviewed: id });
+    return { ok: false };
+  };
+  if (files.length > TEAMS_FILE_MAX_COUNT) return refuse(TEAMS_FILE_UNSUPPORTED_TEXT, "teams_file_unsupported", undefined, `more than ${TEAMS_FILE_MAX_COUNT} files`);
+  const tenant = message.metadata?.teamsTenantId;
+  const read: Array<{ name: string; text: string }> = [];
+  const connector = files.length > 0 || images.length > 0 ? getConnector(connectorId as Parameters<typeof getConnector>[0]) : undefined;
+  // #837: a file token from the connector (Teams: from its certificate; a client-secret install has none). It goes only
+  // to the file's own host; without one, only a pre-authorized address is read.
+  const fileToken = connector?.inboundFileToken;
+  const tokenOption = fileToken ? { token: (scope: string, tenantId: string) => fileToken.call(connector, ctx, scope, tenantId) } : {};
+  for (const file of files) {
+    const result = await fetchTeamsAttachment(file, { ...tokenOption, ...(typeof tenant === "string" ? { conversationTenantId: tenant } : {}) });
+    if (!result.ok) {
+      return result.reason === "unsupported"
+        ? refuse(TEAMS_FILE_UNSUPPORTED_TEXT, "teams_file_unsupported", result.name, result.why)
+        : refuse(TEAMS_FILE_UNAVAILABLE_TEXT, "teams_file_unavailable", result.name, result.why);
+    }
+    // #837: read without a file token (none to be had, or the host refused it): fine until March 1, 2027, so it is said.
+    if (result.note) process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a file was read without a file token (${result.note})\n`);
+    read.push({ name: result.name, text: result.text });
+  }
+  const turnImages: TurnImage[] = [];
+  const countNote: TurnImage = { ok: false, reason: `only the first ${MAX_TURN_IMAGES} images in a message are read` };
+  for (const image of images) {
+    const full = turnImages.filter((entry) => entry.ok).length >= MAX_TURN_IMAGES;
+    // An image sent in the message itself (a data: address): read exactly as a Console turn's image part is
+    // (turn-images.ts readImagePart: PNG, JPEG, GIF or WebP by its stated type, base64; any other form gets that
+    // reader's note and the turn still runs), with no fetch and no token. It counts toward the same MAX_TURN_IMAGES
+    // and, as in turnImagesFromContent, only one the reader could use gets the count note past it.
+    if (TEAMS_DATA_IMAGE.test(image.contentUrl)) {
+      const [read] = turnImagesFromContent([{ type: "image_url", image_url: { url: image.contentUrl } }]);
+      turnImages.push(read && read.ok && full ? countNote : read ?? countNote);
+      continue;
+    }
+    // A hosted image past the first MAX_TURN_IMAGES is noted, as a Console turn's, and never fetched.
+    if (full) {
+      turnImages.push(countNote);
+      continue;
+    }
+    const imageToken = connector?.inboundImageToken;
+    if (!imageToken) return refuse(TEAMS_FILE_UNAVAILABLE_TEXT, "teams_file_unavailable", undefined, "an image, with no token to read it");
+    const result = await fetchTeamsImage(image, { token: () => imageToken.call(connector, ctx) });
+    if (!result.ok) {
+      return result.reason === "unsupported"
+        ? refuse(TEAMS_FILE_UNSUPPORTED_TEXT, "teams_file_unsupported", undefined, `an image: ${result.why}`)
+        : refuse(TEAMS_FILE_UNAVAILABLE_TEXT, "teams_file_unavailable", undefined, `an image: ${result.why}`);
+    }
+    turnImages.push({ ok: true, mimeType: result.mimeType, data: result.data });
+  }
+  // Files with no text give no block (the Console leaves them out).
+  const block = teamsAttachedDocumentsBlock(read);
+  return block === undefined ? { ok: true, images: turnImages } : { ok: true, block, images: turnImages };
+}
+
+/**
+ * The audit line for a line sent without review while replies wait for approval (#491, #784): written before the
+ * send; false, and nothing may be sent, when it can't be. Ids and the conversation only, never the text.
+ */
+function auditUnreviewedNotice(connectorId: string, id: string | undefined, chatId: string | null | undefined): boolean {
+  try {
+    appendAdminAudit(runtimePathsFromEnv().dataDir, { action: "connector_notice_unreviewed", connector: connectorId, notice: id, conversation: chatId ?? null });
+    return true;
+  } catch (error) {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an unreviewed notice was not sent: its audit line couldn't be written (${error instanceof Error ? error.message : String(error)})\n`);
+    return false;
+  }
+}
+
+/**
+ * The gateway's own line in a conversation: no turn ran and nothing is stored. A connector whose replies wait for
+ * approval sends nothing (a draft would be written to the approval queue); the Console shows a link's state itself.
+ * The one exception is `unreviewed`: an allowlisted constant (UNREVIEWED_NOTICES), sent as it is and audited.
+ */
+async function sendConnectorNotice(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined; replyText: string; unreviewed?: UnreviewedNoticeId }): Promise<void> {
+  const { connectorId, ctx, message, running, channelConfig, replyText } = params;
+  if (connectorSendPolicy(connectorId, channelConfig) === "approval_required") {
+    if (!unreviewedNoticeAllowed(params.unreviewed, replyText)) {
+      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a notice was not sent: replies wait for approval\n`);
+      return;
+    }
+    // No audit line, no unreviewed send.
+    if (!auditUnreviewedNotice(connectorId, params.unreviewed, message.chatId)) return;
+  }
+  const connector = getConnector(connectorId);
+  const outbound = {
+    text: replyText,
+    chatId: message.chatId,
+    threadId: message.threadId,
+    inReplyToMessageId: message.messageId,
+    metadata: { ...(message.chatType ? { chatType: message.chatType } : {}) },
+  };
+  const drain = (queue: ConnectorDeliveryQueue) =>
+    connector ? queue.drain((entry) => sendConnectorOutbound(connectorId, connector, ctx, entry.message), { now: new Date().toISOString() }) : Promise.resolve();
+  const queue = enqueueConnectorReply(connectorId, outbound, running, drain);
+  if (!queue) {
+    if (params.unreviewed) process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an unreviewed notice was audited but not queued (the connector isn't running)\n`);
+    return;
+  }
+  await drain(queue);
+}
+
+/**
+ * #784: progress while a Teams turn the bot answers is running: a typing indicator (not in a channel, where Teams
+ * doesn't show one), sent directly and never retried, and one "still working" line past the channel's threshold.
+ * Returns `stop`, which every ending of the turn calls: it clears both, and waits, up to TEAMS_PROGRESS_SETTLE_MS, for
+ * every progress send (typing or the line) still on its way, so none lands after the reply.
+ */
+function startTeamsProgress(params: { connectorId: string; ctx: ConnectorContext; message: ConnectorInboundMessage; running: RunningConnector; channelConfig: Record<string, unknown> | undefined }): () => Promise<void> {
+  const { connectorId, ctx, message, channelConfig } = params;
+  const connector = getConnector(connectorId as Parameters<typeof getConnector>[0]);
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  let stopped = false;
+  // Every progress send still on its way: the end of the turn waits for all of them, so none lands after the reply.
+  const inFlight = new Set<Promise<void>>();
+  const track = (send: Promise<void>) => {
+    inFlight.add(send);
+    void send.finally(() => inFlight.delete(send));
+  };
+  const failed = (what: string) => (error: unknown) => {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: ${what} wasn't sent (${redactConnectorText(connectorId, error instanceof Error ? error.message : String(error))})\n`);
+  };
+  const chatId = message.chatId;
+  const typeOnce = () => {
+    if (stopped || !chatId || !connector?.sendTyping) return;
+    track(connector.sendTyping(ctx, { chatId }).catch(failed("a typing indicator")));
+  };
+  if (message.chatType !== "channel") {
+    const first = setTimeout(() => {
+      typeOnce();
+      const every = setInterval(typeOnce, TEAMS_TYPING_EVERY_MS);
+      every.unref?.();
+      timers.push(every);
+    }, TEAMS_TYPING_FIRST_MS);
+    first.unref?.();
+    timers.push(first);
+  }
+  // The line: one direct attempt, like typing, never the delivery queue, whose retries could land it after the reply.
+  // While replies wait for approval it goes out only as the allowlisted constant, audited by id, as any unreviewed line.
+  const stillWorking = setTimeout(() => {
+    if (stopped || !chatId || !connector) return;
+    if (connectorSendPolicy(connectorId, channelConfig) === "approval_required") {
+      if (!unreviewedNoticeAllowed("teams_still_working", TEAMS_STILL_WORKING_TEXT)) return;
+      // No audit line, no unreviewed send.
+      if (!auditUnreviewedNotice(connectorId, "teams_still_working", chatId)) return;
+    }
+    const line = { text: TEAMS_STILL_WORKING_TEXT, chatId, threadId: message.threadId, inReplyToMessageId: message.messageId, metadata: { ...(message.chatType ? { chatType: message.chatType } : {}) } };
+    track(sendConnectorOutbound(connectorId, connector, ctx, line).catch(failed('the "still working" line')));
+  }, teamsStillWorkingAfterMs(channelConfig));
+  stillWorking.unref?.();
+  timers.push(stillWorking);
+  return async () => {
+    stopped = true;
+    for (const timer of timers) clearTimeout(timer);
+    if (inFlight.size > 0) {
+      let settle: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([Promise.all([...inFlight]), new Promise<void>((resolve) => { settle = setTimeout(resolve, TEAMS_PROGRESS_SETTLE_MS); settle.unref?.(); })]);
+      clearTimeout(settle);
+    }
+  };
+}
+
+/**
+ * The `/agent` list (#772): the person's own choices only, the current one marked. `stale`: the choice saved for
+ * Teams is an agent that is gone or no longer theirs, so Teams refuses their messages until they choose again.
+ */
+function teamsAgentListText(choices: ReadonlyArray<{ id: string | undefined; name: string }>, current: string | undefined, stale: boolean): string {
+  const lines = choices.map((choice, index) => {
+    const label = choice.id === undefined ? "the shared agent (send /agent shared)" : choice.name;
+    return `${index + 1}. ${label}${choice.id === current ? " (answers you now)" : ""}`;
+  });
+  if (stale) {
+    return choices.length === 0
+      ? "The agent you chose for Teams isn't available, and you have no agents of your own to choose. Make one in MindStone Console."
+      : `The agent you chose for Teams isn't available. Your agents for this chat:\n${lines.join("\n")}\nSend /agent <name> to choose another.`;
+  }
+  if (choices.length === 0) return "You have no agents of your own yet, so the shared agent answers you here. Make one in MindStone Console.";
+  return `Your agents for this chat:\n${lines.join("\n")}\nSend /agent <name> to switch.`;
+}
+
+async function teamsUserTurn(params: {
+  connectorId: string;
+  ctx: ConnectorContext;
+  message: ConnectorInboundMessage;
+  running: RunningConnector;
+  channelConfig: Record<string, unknown> | undefined;
+  triggerText: string;
+  respond: boolean;
+}): Promise<TeamsUserTurn | undefined> {
+  const { connectorId, ctx, message, running, channelConfig } = params;
+  const config = loadGatewayConfig().config;
+  const dataDir = runtimePathsFromEnv().dataDir;
+  const direct = message.chatType === "direct";
+  const notice = (replyText: string, unreviewed?: UnreviewedNoticeId) => sendConnectorNotice({ connectorId, ctx, message, running, channelConfig, replyText, ...(unreviewed ? { unreviewed } : {}) });
+  const linkStoreBroken = (error: unknown) => {
+    const detail = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the Teams links file can't be used: ${detail}\n`);
+    writeConnectorRuntimeStatus({ connectorId, state: "running", lastError: `the Teams links file can't be used: ${detail}`, inboundCount: running.inboundCount, deniedCount: running.deniedCount, updatedAt: new Date().toISOString() });
+  };
+
+  // Link codes exist only with Users' agents on. Off, every message is answered as it always was.
+  if (multiUserEnabled(config)) {
+    // A code sent alone in a 1:1 chat: the confirm. Never stored, never logged, never given to a model.
+    const code = direct ? teamsLinkCodeIn(params.triggerText) ?? teamsLinkCodeIn(message.text) : undefined;
+    if (code) {
+      try {
+        const tenantId = typeof message.metadata?.teamsTenantId === "string" ? message.metadata.teamsTenantId : undefined;
+        if (!message.senderId || !tenantId) {
+          await notice(TEAMS_LINK_INVALID_TEXT);
+          return { kind: "handled" };
+        }
+        const confirmed = confirmTeamsLinkCode(dataDir, { canonicalCode: code, senderAadObjectId: message.senderId, tenantId, senderLabel: message.senderLabel });
+        if (confirmed.ok) {
+          try {
+            appendAdminAudit(dataDir, { action: "teams_linked", userId: confirmed.userId, role: confirmed.role, source: "code", relinked: confirmed.relinked, sender: message.senderId, ...(confirmed.replacedSenders.length ? { replacedSenders: confirmed.replacedSenders } : {}) });
+          } catch (error) {
+            // The link is made and the code used: the audit's failure is said in the log, not as a links-file failure.
+            process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a Teams link was made but its audit line couldn't be written (${error instanceof Error ? error.message : String(error)})\n`);
+          }
+          // While replies are reviewed, linked people are answered by the shared agent: they're told so, at once.
+          const reviewed = connectorSendPolicy(connectorId, channelConfig) === "approval_required";
+          await sendConnectorNotice({ connectorId, ctx, message, running, channelConfig, replyText: reviewed ? TEAMS_LINKED_REVIEWED_TEXT : TEAMS_LINKED_TEXT, ...(reviewed ? { unreviewed: "teams_linked_reviewed" as const } : {}) });
+        } else {
+          appendAdminAudit(dataDir, { action: "teams_link_refused", reason: confirmed.reason, sender: message.senderId });
+          await notice(confirmed.reason === "rate_limited" ? TEAMS_LINK_RATE_LIMITED_TEXT : TEAMS_LINK_INVALID_TEXT);
+        }
+      } catch (error) {
+        linkStoreBroken(error);
+        await notice(TEAMS_LINK_BROKEN_TEXT);
+      }
+      return { kind: "handled" };
+    }
+    // A live code anywhere else (inside other text, or in a group chat or a channel, where others read it): thrown
+    // away, and the message isn't stored or answered by a model. Code-shaped text that isn't a live code is ordinary.
+    const within = [...new Set([...teamsLinkCodesWithin(params.triggerText), ...teamsLinkCodesWithin(message.text)])];
+    if (within.length > 0) {
+      let discarded = 0;
+      try {
+        discarded = discardTeamsLinkCodes(dataDir, within);
+      } catch (error) {
+        linkStoreBroken(error);
+        if (params.respond) await notice(TEAMS_LINK_BROKEN_TEXT);
+        return { kind: "handled" };
+      }
+      if (discarded > 0) {
+        appendAdminAudit(dataDir, { action: "teams_link_code_discarded", connector: connectorId, chatType: message.chatType ?? "unknown", ...(message.senderId ? { sender: message.senderId } : {}) });
+        if (params.respond) await notice(direct ? TEAMS_LINK_ALONE_TEXT : TEAMS_LINK_GROUP_TEXT);
+        return { kind: "handled" };
+      }
+    }
+  }
+
+  // #772: `/agent`, the person's own agent list and switch. Answered here, never by a model, never stored.
+  const agentCommand = multiUserEnabled(config) ? teamsAgentCommandIn(params.triggerText) ?? teamsAgentCommandIn(message.text) : undefined;
+  if (agentCommand) {
+    const reviewed = connectorSendPolicy(connectorId, channelConfig) === "approval_required";
+    if (!direct) {
+      // Never switches anything here; said only when the bot was @mentioned.
+      if (params.respond) await notice(TEAMS_AGENT_ONLY_DIRECT_TEXT, "teams_agent_only_direct");
+      return { kind: "handled" };
+    }
+    if (reviewed) {
+      await notice(TEAMS_AGENT_REVIEWED_TEXT, "teams_agent_reviewed");
+      return { kind: "handled" };
+    }
+    let agentLink: TeamsLink | undefined;
+    try {
+      agentLink = message.senderId ? resolveTeamsLink(dataDir, message.senderId) : undefined;
+    } catch (error) {
+      linkStoreBroken(error);
+      await notice(TEAMS_LINK_BROKEN_TEXT);
+      return { kind: "handled" };
+    }
+    if (!agentLink) {
+      await notice(TEAMS_AGENT_LINK_FIRST_TEXT);
+      return { kind: "handled" };
+    }
+    const agentCaller = turnCallerOf({ userId: agentLink.userId, userRole: agentLink.role }, true);
+    const owned = ownedUserAgents(config, agentCaller).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const current = agentLink.agentId ?? teamsDefaultAgentId(agentLink.role, owned);
+    // The choices: an Admin's shared agent first, then the person's own agents, oldest first. Nothing else is named.
+    const choices: Array<{ id: string | undefined; name: string }> = [
+      ...(agentLink.role === "admin" ? [{ id: undefined, name: TEAMS_AGENT_SHARED_NAME }] : []),
+      ...owned.map((agent) => ({ id: agent.id as string | undefined, name: agent.name })),
+    ];
+    const stale = agentLink.agentId !== undefined && !owned.some((agent) => agent.id === agentLink.agentId);
+    if (agentCommand.name === undefined) {
+      await notice(teamsAgentListText(choices, current, stale));
+      return { kind: "handled" };
+    }
+    const wanted = userAgentNameKey(agentCommand.name);
+    // An Admin's "shared" always means the install's agent, even beside an agent of their own named Shared.
+    const keyword = agentLink.role === "admin" && wanted === TEAMS_AGENT_SHARED_NAME;
+    const exact = keyword ? choices.filter((choice) => choice.id === undefined) : choices.filter((choice) => userAgentNameKey(choice.name) === wanted);
+    const matches = exact.length > 0 ? exact : choices.filter((choice) => userAgentNameKey(choice.name).startsWith(wanted));
+    if (matches.length === 0) {
+      // Another person's agent, a removed one and a name nobody has: one answer.
+      await notice(TEAMS_AGENT_NONE_TEXT);
+      return { kind: "handled" };
+    }
+    if (matches.length > 1) {
+      await notice(`More than one of your agents matches that: ${matches.map((choice) => (choice.id === undefined ? "the shared agent (/agent shared)" : choice.name)).join(", ")}. Send /agent with the exact name, or choose in MindStone Console.`);
+      return { kind: "handled" };
+    }
+    const chosen = matches[0]!;
+    // The audit line first: no line, no switch. Ids and the role (an Admin's null is the shared agent, a User's their
+    // oldest), never the message.
+    try {
+      appendAdminAudit(dataDir, { action: "teams_agent_switched", userId: agentLink.userId, role: agentLink.role, from: agentLink.agentId ?? null, to: chosen.id ?? null, source: "teams" });
+    } catch (error) {
+      // Not the links file's fault: said in the log only, and nothing switches.
+      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: a Teams agent switch was refused: its audit line couldn't be written (${error instanceof Error ? error.message : String(error)})\n`);
+      await notice(TEAMS_LINK_BROKEN_TEXT);
+      return { kind: "handled" };
+    }
+    // The switch was audited but didn't happen: a second line says so (best effort; the reply says it too).
+    const notSaved = (reason: "links_file" | "not_linked") => {
+      try {
+        appendAdminAudit(dataDir, { action: "teams_agent_switch_not_saved", userId: agentLink.userId, reason, source: "teams" });
+      } catch {
+        // the reply and the log still say it
+      }
+    };
+    let saved: boolean;
+    try {
+      saved = setTeamsLinkAgent(dataDir, agentLink.userId, chosen.id);
+    } catch (error) {
+      linkStoreBroken(error);
+      notSaved("links_file");
+      await notice(TEAMS_LINK_BROKEN_TEXT);
+      return { kind: "handled" };
+    }
+    if (!saved) {
+      // The link was removed (by another process) after it was read above: nothing switched.
+      notSaved("not_linked");
+      await notice(TEAMS_AGENT_LINK_FIRST_TEXT);
+      return { kind: "handled" };
+    }
+    await notice(chosen.id ? `Done: ${chosen.name} answers you here now. MindStone Console shows the same choice.` : "Done: the shared agent answers you here now. MindStone Console shows the same choice.");
+    return { kind: "handled" };
+  }
+
+  // A linked sender's 1:1 message. Group chats and channels, and any sender with no link, are answered as before.
+  if (!direct || !message.senderId || !multiUserEnabled(config)) return undefined;
+  // Replies that wait for approval are decided in the install's queue, which the Admin reads: a User's own agent's
+  // replies never go there. With approval_required, a linked sender is answered as before linking.
+  if (connectorSendPolicy(connectorId, channelConfig) === "approval_required") return undefined;
+  let link: TeamsLink | undefined;
+  try {
+    link = resolveTeamsLink(dataDir, message.senderId);
+  } catch (error) {
+    // Never answered as an unlinked sender's: that would send a User's words to the connector's agent.
+    linkStoreBroken(error);
+    if (params.respond) await notice(TEAMS_LINK_BROKEN_TEXT);
+    return { kind: "handled" };
+  }
+  if (!link) return undefined;
+  const caller = turnCallerOf({ userId: link.userId, userRole: link.role }, true);
+  // The agent chosen in the Console, else the User's first agent. An Admin's default is the connector's agent, and a
+  // User with no agent of their own keeps it too: answered as before linking.
+  const agentId = link.agentId ?? teamsDefaultAgentId(link.role, ownedUserAgents(config, caller));
+  if (!agentId) return undefined;
+  // One answer for an agent that is missing, removed, or no longer this User's.
+  const store = claimsUserAgent(agentId) ? turnAgentStore(agentId, config, caller) : undefined;
+  if (!store?.ok || !isUserAgentStore(store.paths) || !holdStoreFor(message, store.paths)) {
+    if (params.respond) await notice(TEAMS_AGENT_UNAVAILABLE_TEXT);
+    return { kind: "handled" };
+  }
+  // A User agent's model is fixed (#391, #417): an agent with none to run on is answered in words, nothing stored.
+  const modelRefusal = await userAgentModelRequestRefusal(config, store.record, agentId, undefined);
+  if (modelRefusal) {
+    if (params.respond) await notice(modelRefusal);
+    return { kind: "handled" };
+  }
+  try {
+    if (message.chatId) noteTeamsLinkConversation(dataDir, message.senderId, message.chatId);
+  } catch {
+    // only the reset route reads it
+  }
+  return { kind: "user", userId: link.userId, role: link.role, agentId, store, sessionKey: userAgentSessionKey(caller, agentId, teamsConversationPart(message.chatId)) };
+}
+
+/** A Teams User turn's model calls count against its User (#323): the route takes the user from here. */
+function inTeamsUserAttribution<T>(userTurn: { userId: string } | undefined, agentId: string, run: () => Promise<T>): Promise<T> {
+  return userTurn ? withUsageAttribution({ userId: userTurn.userId, audience: "agent_owner", agentId }, run) : run();
+}
+
 async function handleConnectorInbound(params: {
+  connectorId: string;
+  ctx: ConnectorContext;
+  message: ConnectorInboundMessage;
+  running: RunningConnector;
+}): Promise<void> {
+  try {
+    await handleConnectorInboundTurn(params);
+  } finally {
+    // A User agent's store held for this message (#491) is let go whatever happened.
+    releaseHolds(params.message);
+  }
+}
+
+async function handleConnectorInboundTurn(params: {
   connectorId: string;
   ctx: ConnectorContext;
   message: ConnectorInboundMessage;
@@ -10415,22 +13507,72 @@ async function handleConnectorInbound(params: {
   }
 
   const trigger = shouldTriggerConnectorReply(connectorTriggerPolicyFromChannelConfig(channelConfig), message);
-  const agentId = ctx.config?.routing?.defaultAgentId ?? "default";
+  // Teams (#491): a link code is answered here and goes no further; a linked sender's 1:1 message goes to their agent.
+  const teamsTurn = connectorId === "teams" ? await teamsUserTurn({ connectorId, ctx, message, running, channelConfig, triggerText: trigger.text, respond: trigger.respond }) : undefined;
+  if (teamsTurn?.kind === "handled") return;
+  const userTurn = teamsTurn?.kind === "user" ? teamsTurn : undefined;
+  const agentId = userTurn?.agentId ?? ctx.config?.routing?.defaultAgentId ?? "default";
+  // The agent's store, resolved once (#391): the message, its context and the turn are all in it. A default agent id
+  // with no store a connector may use (a "ua-" id) takes nothing: the message is not stored or answered.
+  // A connector has no User: it owns no User agent (#391).
+  const store = userTurn ? userTurn.store : turnAgentStore(agentId, ctx.config, INSTALL_CALLER);
+  if (!store.ok) {
+    console.warn(`[mindstone] connector ${connectorId}: a message was not stored or answered: routing.defaultAgentId names an agent a connector can't use`);
+    return;
+  }
+  // A removed agent (#675), read against the config as it is now: nothing is stored. A message that triggers a reply
+  // gets the notice, posted as any reply is, to every sender the access policy admits (the connector's agent is the
+  // Admin's choice for the channel); the runtime status says what to fix.
+  const connectorRemoved = userTurn ? undefined : removedAgentFor(loadGatewayConfig().config, agentId);
+  if (connectorRemoved) {
+    writeConnectorRuntimeStatus({
+      connectorId,
+      state: "running",
+      lastError: `routing.defaultAgentId names an agent that was removed (${shownInMessage(agentId, 64)}); make another agent the default`,
+      inboundCount: running.inboundCount,
+      deniedCount: running.deniedCount,
+      updatedAt: new Date().toISOString(),
+    });
+    if (!trigger.respond) return;
+    // Nothing is stored for a refused turn: a connector whose replies wait for approval sends no notice and holds no
+    // draft, since a draft would be written to the approval queue and the removed agent's session.
+    const heldForApproval = connectorSendPolicy(connectorId, channelConfig) === "approval_required";
+    logAgentRemoved("connector", agentId, connectorId, heldForApproval ? "reply not sent: approval_required" : undefined);
+    if (heldForApproval) return;
+    await deliverConnectorReply({
+      connectorId,
+      ctx,
+      message,
+      running,
+      channelConfig,
+      sessionKey: connectorSessionKey({ config: ctx.config, connectorId, agentId, message }),
+      agentId,
+      source: connectorTranscriptSource({ connectorId, message }),
+      store,
+      // The gateway's own notice, never a tool turn's post (a connector may trust those as context later).
+      ownerTurn: false,
+      toolsAllowed: false,
+      replyText: removedAgentRefusal(connectorRemoved).text,
+    });
+    return;
+  }
   // The config as it is now (as the route will read it), not as it was when the connector started.
   const connectorClassification = classificationPolicyFor(loadGatewayConfig().config);
-  const baseSessionKey = connectorSessionKey({ config: ctx.config, connectorId, agentId, message });
+  const baseSessionKey = userTurn ? userTurn.sessionKey : connectorSessionKey({ config: ctx.config, connectorId, agentId, message });
   // A conversation whose classification level was reset runs in a fresh session (§3.3). Only while
-  // classification is on: off, the key is the connector's own, as before.
-  const sessionKey = connectorClassification.enabled ? rotatedSessionKey(baseSessionKey) : baseSessionKey;
+  // classification is on: off, the key is the connector's own, as before. The key comes from conversationTurnKey, the
+  // one the working-note routes take, so the note they show and edit is the one this turn reads and writes.
+  const sessionKey = conversationTurnKey(baseSessionKey, connectorClassification, store.paths);
   const source = connectorTranscriptSource({ connectorId, message });
   // One decision for the transcript's ownerTurn and the run's audience: the
   // owner's DM, or the owner's turn in an ownerChannels channel. The session
   // key above collapses on DMs only, so a channel owner turn keeps its own.
-  const ownerTurn = isConnectorOwnerTurn({ config: ctx.config, connectorId, message });
+  // A linked sender's turn on their own agent is that agent's owner's (#491).
+  const ownerTurn = userTurn ? true : isConnectorOwnerTurn({ config: ctx.config, connectorId, message });
 
   // toolSenders keep tools on a non-owner turn (in toolChannels, when set);
   // the audience above is unchanged.
-  const toolsAllowed = isConnectorToolSender({ config: ctx.config, connectorId, message });
+  const toolsAllowed = userTurn ? false : isConnectorToolSender({ config: ctx.config, connectorId, message });
   // Earlier messages the connector fetched (Synapse contextMessages): their
   // own transcript event, kept out of recall, so channel history is never
   // stored as the sender's words; the prompt gets the same framed block. On
@@ -10459,15 +13601,40 @@ async function handleConnectorInbound(params: {
         partial: context?.partial === true,
         ownerTurn,
       },
-    });
+    }, { paths: store.paths });
   }
 
-  const connectorUserLabel = labelEntry(connectorClassification.policy, { text: trigger.text || message.text });
+  // #785: files sent with a Teams 1:1 message are read before the message is stored, and go in front of it as the
+  // Console puts a chat attachment's text (`${block}\n${message}`): classified, stored and sent as the message is.
+  // Images pasted into a Teams message in any chat are read too, and go to the turn as a Console turn's images do.
+  let userText = trigger.text || message.text;
+  let turnImages: TurnImage[] = [];
+  // Only a 1:1 message has files: the connector reads none from a group chat or a channel (teamsActivityFiles).
+  // Read only for a message the bot answers: one it doesn't (a group message with no mention, where a trigger policy
+  // stores it as context) fetches nothing and refuses nothing; its images are kept as notes only.
+  if (!trigger.respond && connectorId === "teams" && message.images && message.images.length > 0) {
+    userText = [...(userText.trim() ? [userText] : []), ...message.images.map(() => IMAGE_ATTACHED_NOTE)].join("\n");
+  } else if (connectorId === "teams" && ((message.files && message.files.length > 0) || (message.images && message.images.length > 0))) {
+    const files = await readTeamsFiles({ connectorId, ctx, message, running, channelConfig });
+    if (!files.ok) return;
+    if (files.block !== undefined) userText = `${files.block}\n${userText}`;
+    // Only empty files, no image and no text: the Console's stand-in, so the turn is answered (the Console stores ""
+    // and sends the stand-in; here the stand-in is also the stored text).
+    else if (!userText && files.images.length === 0) userText = TEAMS_ATTACHMENT_ONLY_TEXT;
+    // As a Console turn with images is stored (formatVisionMessage, then transcriptTextFromOpenAiContent): the text
+    // when it isn't blank, then one IMAGE_ATTACHED_NOTE per image, joined with a line break. The images themselves go
+    // to the route beside the request (turnImagesMetadata), never into the transcript.
+    if (files.images.length > 0) {
+      userText = [...(userText.trim() ? [userText] : []), ...files.images.map(() => IMAGE_ATTACHED_NOTE)].join("\n");
+      turnImages = files.images;
+    }
+  }
+  const connectorUserLabel = labelEntry(connectorClassification.policy, { text: userText });
   appendTranscriptEntry({
     sessionKey,
     agentId,
     role: "user",
-    text: trigger.text || message.text,
+    text: userText,
     source,
     ...(connectorUserLabel ? { classification: connectorUserLabel } : {}),
     metadata: {
@@ -10483,7 +13650,7 @@ async function handleConnectorInbound(params: {
       // Read by the memory backfill: non-owner turns stay out of the owner's recall (#62).
       ownerTurn,
     },
-  });
+  }, { paths: store.paths });
   writeConnectorRuntimeStatus({
     connectorId,
     state: "running",
@@ -10504,10 +13671,12 @@ async function handleConnectorInbound(params: {
   const answerEveryTrigger = connectorImpl?.answerEveryTrigger === true;
   const deadlineMs = answerEveryTrigger ? connectorImpl?.answerDeadlineMs?.(channelConfig) : undefined;
   let runId: string | undefined;
-  const route = runConfiguredRoute({
+  const route = inTeamsUserAttribution(userTurn, agentId, () => runConfiguredRoute({
     sessionKey,
     agentId,
-    audience: ownerTurn ? "owner" : "non_owner",
+    agentPaths: store.paths,
+    // A linked sender on their own agent runs as a User turn (#491), as in the Console.
+    audience: userTurn ? "agent_owner" : ownerTurn ? "owner" : "non_owner",
     // Read again below, when the reply is sent or held (#298).
     repliesHeldForApproval: connectorSendPolicy(connectorId, channelConfig) === "approval_required",
     toolsAllowed,
@@ -10517,24 +13686,40 @@ async function handleConnectorInbound(params: {
     ...(connectorClassification.enabled ? { rotationBase: baseSessionKey } : {}),
     // A connector that answers every trigger posts the turn's final text
     // only; every other connector keeps the last non-empty assistant text.
-    metadata: { connector: connectorId, ...(answerEveryTrigger ? { [PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY]: true } : {}) },
+    metadata: {
+      connector: connectorId,
+      // #785: a Teams message's images, as a Console turn's are passed (#228): read, described or noted per the model.
+      ...(turnImages.length > 0 ? turnImagesMetadata({ images: turnImages, visionModel: loadedConfig.config?.routing?.visionModel }) : {}),
+      ...(answerEveryTrigger ? { [PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY]: true } : {}),
+      ...(userTurn ? { [AGENT_OWNER_METADATA_KEY]: new AgentOwnerUser(userTurn.userId) } : {}),
+    },
     onRunStarted: (id) => {
       runId = id;
     },
-  }).then(
+  })).then(
     (routed) => ({ kind: "routed" as const, routed }),
     (error: unknown) => ({ kind: "threw" as const, error }),
   );
+  // #784: Teams shows progress while the turn runs. It starts once the run is under way (the promise above can't throw:
+  // it catches), so nothing before it can leave progress running; every ending below stops it, in the finally.
+  const stopProgress = connectorId === "teams" ? startTeamsProgress({ connectorId, ctx, message, running, channelConfig }) : undefined;
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-  const outcome = deadlineMs && deadlineMs > 0
-    ? await Promise.race([
-        route,
-        new Promise<{ kind: "timeout" }>((resolve) => {
-          deadlineTimer = setTimeout(() => resolve({ kind: "timeout" }), deadlineMs);
-          deadlineTimer.unref?.();
-        }),
-      ]).finally(() => clearTimeout(deadlineTimer))
-    : await route;
+  let outcome: Awaited<typeof route> | { kind: "timeout" };
+  try {
+    outcome = deadlineMs && deadlineMs > 0
+      ? await Promise.race([
+          route,
+          new Promise<{ kind: "timeout" }>((resolve) => {
+            deadlineTimer = setTimeout(() => resolve({ kind: "timeout" }), deadlineMs);
+            deadlineTimer.unref?.();
+          }),
+        ]).finally(() => clearTimeout(deadlineTimer))
+      : await route;
+  } finally {
+    // The run is over (answered, failed, thrown or past its deadline): no more typing, no "still working" line, and
+    // none of either after the reply that follows, whether it is sent or held for approval.
+    await stopProgress?.();
+  }
 
   const noAnswer = (reason: string): string => {
     process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the turn for message ${message.messageId ?? "(no id)"} ended without an answer (${redactConnectorText(connectorId, reason)}); posting the no-answer reply\n`);
@@ -10565,10 +13750,15 @@ async function handleConnectorInbound(params: {
   } else {
     const routed = outcome.routed;
     if (!routed.routed) {
-      // No model provider is configured, so nothing ran.
-      recordFailure("an inbound message was not answered: no model provider is configured");
-      if (!answerEveryTrigger) return;
-      replyText = noAnswer("no model provider is configured");
+      // No model or routing is set up, so nothing ran (#561). Never silence, never a provider error: the sender
+      // gets the setup line in the conversation, the owner's with where to finish setup, anyone else's without.
+      recordFailure("an inbound message was not answered by a model: setup isn't finished (no model or routing configured)");
+      // The Admin's line says where setup is, so it goes only to the owner in a direct message; a shared or owner channel is read by others.
+      // A linked person's turn never gets the Admin's line (where setup is): their link's role picks the default agent (and, with the Console's Admin list, whether approval cards work, #786).
+      const setupAudience: RouteAudience = !userTurn && ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId)) ? "owner" : "non_owner";
+      replyText = setupIncompleteText(setupAudience);
+      // recordSetupIncomplete logs the one line for this answer (#593), naming the connector, never the message id.
+      recordSetupIncomplete({ sessionKey, agentId, audience: setupAudience, source, paths: store.paths, metadata: { source: "connector", connector: connectorId, messageId: message.messageId } });
     } else if (modelReturnedNoText(routed.body)) {
       // The model finished and wrote nothing (#260): no reply was stored, and the sender gets what a
       // turn with no text always got here: nothing, or the fixed reply of a connector that always answers.
@@ -10578,6 +13768,16 @@ async function handleConnectorInbound(params: {
         return;
       }
       replyText = noAnswer("no final text");
+    } else if (providerQuotaAnswered(routed.body)) {
+      // The provider refused the turn because the account is out of quota (#582): the sender is told, in the
+      // conversation, instead of the turn ending without an answer, and never with the provider's own words (they
+      // name the account and can carry a URL and a key). The Admin's line, which says what can be done about it, goes
+      // only to the owner in a direct message; a shared or owner channel is read by others. The turn's log line and
+      // transcript event are the route's, one each, so this adds neither.
+      recordFailure("an inbound message was not answered by a model: the provider refused it because the account is out of quota");
+      const quotaAudience: RouteAudience = !userTurn && ownerTurn && isOwnerDirectMessage(message, connectorOwnerSenders(ctx.config, connectorId)) ? "owner" : "non_owner";
+      const refusal = providerQuotaOf(routed.body);
+      replyText = refusal ? providerQuotaText(quotaAudience, refusal) : PROVIDER_QUOTA_USER_TEXT;
     } else if (routed.status !== 200) {
       // A failed run's text is an internal error, never a reply: it goes to the
       // runtime status (and the transcript already holds routing_failed), not
@@ -10610,8 +13810,269 @@ async function handleConnectorInbound(params: {
     }
   }
 
+  // #786: an approval card with the reply, for the approval this turn raised, when the sender may decide it in Teams.
+  let card: ConnectorOutboundCard | undefined;
+  if (connectorId === "teams" && outcome.kind === "routed" && outcome.routed.routed && outcome.routed.status === 200 && !userTurn && ownerTurn) {
+    const entryMetadata = (outcome.routed.body as { entry?: { metadata?: Record<string, unknown> } } | undefined)?.entry?.metadata;
+    const posted = teamsApprovalCardFor({ connectorId, message, channelConfig, proposalIds: entryMetadata?.proposalIds });
+    if (posted.card) card = posted.card;
+    if (posted.hint) replyText = `${replyText}\n\n${posted.hint}`;
+  }
+  await deliverConnectorReply({ connectorId, ctx, message, running, channelConfig, sessionKey, agentId, source, store, ownerTurn, toolsAllowed, replyText, ...(card ? { card } : {}) });
+}
+
+/** #786: the approval kinds a Teams card is posted for (#787 adds persona, skill and memory on this path). */
+const TEAMS_CARD_KINDS: ReadonlySet<string> = new Set(["sandbox_egress", "connector_mutation", "agent_rename"]);
+/**
+ * #786: added to a reply whose turn raised more approvals than its one card (any kind): how many more wait in the
+ * Console, so a card never hides the rest. Fixed text with the count.
+ */
+export function teamsCardMoreText(count: number): string {
+  return count === 1 ? "1 more approval is waiting in the Console's Approvals page." : `${count} more approvals are waiting in the Console's Approvals page.`;
+}
+/** #786: added to an owner's reply that raised one of those, when their Teams isn't linked to a MindStone Admin. */
+export const TEAMS_CARD_LINK_HINT_TEXT = "To decide approvals here in Teams, link Teams to your MindStone account with a code from the Console.";
+export const TEAMS_CARD_NOT_YOURS_TEXT = "Only the person this approval was sent to can decide it here. Anyone else can decide it on the Console's Approvals page.";
+export const TEAMS_CARD_UNKNOWN_TEXT = "This card isn't one I can act on. Decide the approval on the Console's Approvals page.";
+export const TEAMS_CARD_EXPIRED_TEXT = "This card has expired. Decide the approval on the Console's Approvals page.";
+export const TEAMS_CARD_ADMIN_ONLY_TEXT = "Deciding approvals here needs your Teams linked to a MindStone Admin. Decide this one on the Console's Approvals page.";
+export const TEAMS_CARD_ADVANCED_TEXT = "Approving this needs the advanced-settings permission. An Admin can turn it on in the Console's advanced settings, for up to an hour, then press Approve again.";
+export const TEAMS_CARD_STILL_DECIDING_TEXT = "Still deciding this. The Console's Approvals page will show the outcome.";
+export const TEAMS_CARD_FAILED_TEXT = "This approval couldn't be decided here. Decide it on the Console's Approvals page.";
+export const TEAMS_CARD_UNAVAILABLE_TEXT = "I can't act on this card right now. Decide it on the Console's Approvals page.";
+/** #786: how far a card's issue time may be ahead of the clock and the card still count. */
+const TEAMS_CARD_CLOCK_SLACK_MS = 5_000;
+/** #786 S1: a press while the gateway holds no fresh Admin list from the Console. */
+export const TEAMS_CARD_PAUSED_TEXT = "Deciding approvals here is paused while the Console can't be reached. Decide it on the Console's Approvals page.";
+/** How long a card's decision is waited for within its request: past it, the card says so and the decision finishes. */
+const TEAMS_CARD_DECIDE_BUDGET_MS = 10_000;
+
+/** The time a card shows: minutes, UTC. */
+function teamsCardTime(at: string | undefined): string {
+  const date = at ? new Date(at) : new Date();
+  return Number.isNaN(date.getTime()) ? "" : `${date.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
+const TEAMS_CARD_TITLES: Record<string, string> = {
+  sandbox_egress: "Let the sandbox reach a domain",
+  connector_mutation: "A connector action",
+  agent_rename: "Rename the agent",
+};
+
+/**
+ * The card a Teams owner turn's reply carries (#786): for the first approval the turn raised of TEAMS_CARD_KINDS, when
+ * the sender's Teams is linked to a MindStone Admin and replies aren't held for approval. An owner whose Teams isn't
+ * linked gets a hint instead. The card shows only what the Console's Approvals list shows: its title, the summary, the
+ * domain for a network request and the agent.
+ */
+function teamsApprovalCardFor(params: { connectorId: string; message: ConnectorInboundMessage; channelConfig: Record<string, unknown> | undefined; proposalIds: unknown }): { card?: ConnectorOutboundCard; hint?: string } {
+  const { connectorId, message, channelConfig } = params;
+  if (connectorSendPolicy(connectorId, channelConfig) === "approval_required") return {};
+  const listed = Array.isArray(params.proposalIds) ? params.proposalIds : [];
+  const first = listed.find((entry): entry is { id: string; kind: string } => typeof entry === "object" && entry !== null && typeof (entry as { id?: unknown }).id === "string" && TEAMS_CARD_KINDS.has(String((entry as { kind?: unknown }).kind)));
+  if (!first || !message.senderId || !message.chatId) return {};
+  // Links are read only with Users' agents on, as for a message (teamsUserTurn); off, there is no card and no link line.
+  if (!multiUserEnabled(loadGatewayConfig().config)) return {};
+  const dataDir = runtimePathsFromEnv().dataDir;
+  let link: TeamsLink | undefined;
+  try {
+    link = resolveTeamsLink(dataDir, message.senderId);
+  } catch {
+    return {};
+  }
+  if (!link) return { hint: TEAMS_CARD_LINK_HINT_TEXT };
+  // A link that isn't an Admin's: no card, and no hint (they have linked; deciding here needs an Admin).
+  if (link.role !== "admin") return {};
+  // #786 S1: the Console's fresh signed Admin list must say so too (both, never either). No fresh list (the Console
+  // unreachable): no card, and the Console line stays.
+  if (teamsAdminListSays(dataDir, link.userId) !== "yes") return {};
+  const action = new ApprovalStore().get(first.id, (entry) => approvalVisibleTo(entry, undefined));
+  if (!action || action.status !== "pending" || action.ownerKey !== undefined) return {};
+  try {
+    const cardId = createTeamsCard(connectorDataDir("teams"), { approvalId: action.id, conversationId: message.chatId, holder: message.senderId });
+    // Outside a 1:1 chat others see the card: a connector action shows what it does, not its data (#786 review).
+    const facts = message.chatType === "direct" || action.kind !== "connector_mutation" || !action.mutation
+      ? [{ title: "Request", value: action.summary }]
+      : [{ title: "Request", value: `${action.mutation.operation} ${/^[aeiou]/i.test(action.mutation.resource) ? "an" : "a"} ${action.mutation.resource} via ${action.mutation.connectorId}` }];
+    if (action.egress) facts.push({ title: "Domain", value: action.egress.domain });
+    if (action.agentId) facts.push({ title: "Agent", value: action.agentId });
+    // One card per reply; the turn's other approvals, of any kind, are counted in the reply so none is hidden.
+    const others = listed.filter((entry) => typeof entry === "object" && entry !== null && (entry as { id?: unknown }).id !== action.id).length;
+    return { card: { cardId, title: TEAMS_CARD_TITLES[action.kind] ?? "An approval", facts }, ...(others > 0 ? { hint: teamsCardMoreText(others) } : {}) };
+  } catch (error) {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an approval card couldn't be made (${error instanceof Error ? error.name : "error"}); the reply goes without it\n`);
+    return {};
+  }
+}
+
+/**
+ * A press of an approval card's button (#786), already verified by the connector as a message is. Checked here: the
+ * allowed senders (as a message), the card (one this gateway posted, in this conversation, to this sender), the
+ * approval (still pending), the card's 24 hours, and the sender's link to a MindStone Admin, re-read now. The decision
+ * is decideAdminApproval's, the Console's own, with via "teams". Nothing here logs, audits or answers with the card's
+ * id. An Action.Submit press gets its answer as a reply; an Action.Execute press within its request.
+ */
+async function answerTeamsCardAction(connectorId: string, ctx: ConnectorContext, action: ConnectorCardAction, running: RunningConnector | undefined): Promise<ConnectorCardAnswer> {
+  const dataDir = runtimePathsFromEnv().dataDir;
+  const refused = (text: string, why: string, keepCard = false): ConnectorCardAnswer => {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an approval card's button wasn't acted on (${why})\n`);
+    // Audited as every refusal is: why, where and who pressed; never the card's id.
+    appendAdminAudit(dataDir, { action: "refused", reason: why, via: "teams", conversation: action.chatId, ...(action.senderId ? { sender: action.senderId } : {}) });
+    return { outcome: "refused", text, ...(keepCard ? { keepCard: true } : {}) };
+  };
+  const message: ConnectorInboundMessage = {
+    text: "",
+    ...(action.senderId ? { senderId: action.senderId } : {}),
+    ...(action.senderLabel ? { senderLabel: action.senderLabel } : {}),
+    chatId: action.chatId,
+    ...(action.chatType ? { chatType: action.chatType } : {}),
+    ...(action.messageId ? { messageId: action.messageId } : {}),
+    ...(action.metadata ? { metadata: action.metadata } : {}),
+  };
+  const answered = async (answer: ConnectorCardAnswer): Promise<ConnectorCardAnswer> => {
+    // Action.Submit can't take a card back: its answer is a reply in the chat, sent without holding up this request.
+    if (action.form === "submit" && running) void sendConnectorNotice({ connectorId, ctx, message, running, channelConfig: ctx.channelConfig, replyText: answer.text }).catch(() => undefined);
+    return answer;
+  };
+  const access = evaluateConnectorAccess(connectorAccessPolicyFromChannelConfig(ctx.channelConfig), message);
+  if (!access.allowed) {
+    if (running) running.deniedCount += 1;
+    // A sender who isn't allowed is never answered in the chat, as for a message.
+    return refused(TEAMS_CARD_NOT_YOURS_TEXT, "a sender who isn't allowed");
+  }
+  if (!multiUserEnabled(loadGatewayConfig().config)) return answered(refused(TEAMS_CARD_ADMIN_ONLY_TEXT, "Users' agents are off, so no Teams link is read"));
+  const teamsDir = connectorDataDir("teams");
+  let card: ReturnType<typeof readTeamsCard>;
+  try {
+    card = readTeamsCard(teamsDir, action.cardId);
+  } catch {
+    return answered(refused(TEAMS_CARD_UNAVAILABLE_TEXT, "the cards file can't be used", true));
+  }
+  if (!card) return answered(refused(TEAMS_CARD_UNKNOWN_TEXT, "a card this gateway didn't post"));
+  if (card.conversationId !== action.chatId || !action.senderId || card.holder !== action.senderId) {
+    return answered(refused(TEAMS_CARD_NOT_YOURS_TEXT, "not the card's holder, or not its conversation"));
+  }
+  const approval = new ApprovalStore().get(card.approvalId, (entry) => approvalVisibleTo(entry, undefined));
+  if (!approval) return answered(refused(TEAMS_CARD_UNKNOWN_TEXT, "its approval is gone"));
+  if (approval.status !== "pending") {
+    return answered({ outcome: "decided", text: `Already ${approval.status} at ${teamsCardTime(approval.decidedAt)}.` });
+  }
+  // Used once: a card that decided is never used again, even if its approval went back to pending.
+  if (card.usedAt) return answered({ outcome: "decided", text: `Already used at ${teamsCardTime(card.usedAt)}. Decide it on the Console's Approvals page.` });
+  // An issue time that can't be read is expired, never forever; so is one ahead of the clock (the clock stepped back).
+  const cardAge = Date.now() - Date.parse(card.issuedAt);
+  if (!(cardAge >= -TEAMS_CARD_CLOCK_SLACK_MS && cardAge <= teamsCardTtlMs())) return answered({ outcome: "expired", text: TEAMS_CARD_EXPIRED_TEXT });
+  let link: TeamsLink | undefined;
+  try {
+    link = resolveTeamsLink(dataDir, action.senderId);
+  } catch {
+    return answered(refused(TEAMS_CARD_UNAVAILABLE_TEXT, "the Teams links file can't be used", true));
+  }
+  if (!link || link.role !== "admin") return answered(refused(TEAMS_CARD_ADMIN_ONLY_TEXT, "the sender isn't linked to an Admin"));
+  // #786 S1: and the Console's fresh signed Admin list says so (both, never either).
+  const listed = teamsAdminListSays(dataDir, link.userId);
+  if (listed === "stale") return answered(refused(TEAMS_CARD_PAUSED_TEXT, "no fresh Admin list from the Console", true));
+  if (listed !== "yes") return answered(refused(TEAMS_CARD_ADMIN_ONLY_TEXT, "the Console's Admin list doesn't hold the sender"));
+  const loaded = loadGatewayConfig();
+  const decision = action.choice === "approve" ? "approve" : "reject";
+  const userId = link.userId;
+  const cardId = action.cardId;
+  const activityId = card.activityId;
+  const finish = (outcome: AdminApprovalDecision): ConnectorCardAnswer => {
+    if (!outcome.ok) {
+      // Audited as the Console's route audits a refusal, with where it was.
+      appendAdminAudit(dataDir, { userId, action: "refused", status: outcome.status, reason: outcome.reason, approvalId: approval.id, decision, via: "teams", conversation: action.chatId });
+      if (outcome.code === "advanced") return { outcome: "refused", text: TEAMS_CARD_ADVANCED_TEXT, keepCard: true };
+      // Demoted, or the list went stale, while the press waited for the admin write lock.
+      if (outcome.code === "not_allowed") return { outcome: "refused", text: TEAMS_CARD_ADMIN_ONLY_TEXT, keepCard: true };
+      if (outcome.code === "paused") return { outcome: "refused", text: TEAMS_CARD_PAUSED_TEXT, keepCard: true };
+      // The links file couldn't be read under the lock: as at the press's start.
+      if (outcome.code === "unavailable") return { outcome: "refused", text: TEAMS_CARD_UNAVAILABLE_TEXT, keepCard: true };
+      if (outcome.code === "already_decided") {
+        const now = new ApprovalStore().get(approval.id, (entry) => approvalVisibleTo(entry, undefined));
+        return { outcome: "decided", text: `Already ${now?.status ?? "decided"} at ${teamsCardTime(now?.decidedAt)}.` };
+      }
+      return { outcome: "refused", text: TEAMS_CARD_FAILED_TEXT, keepCard: true };
+    }
+    try {
+      markTeamsCardUsed(teamsDir, cardId);
+    } catch {
+      // the approval is decided either way; the card's record only notes it
+    }
+    const decided = outcome.decision === "approve" ? outcome.approved.result : outcome.rejected;
+    const status = "outcome" in decided ? decided.outcome : decided.status;
+    const answer: ConnectorCardAnswer = status === "approved"
+      ? { outcome: "approved", text: `Approved at ${teamsCardTime(undefined)}.` }
+      : status === "rejected"
+        ? { outcome: "rejected", text: `Rejected at ${teamsCardTime(undefined)}.` }
+        : { outcome: "refused", text: TEAMS_CARD_FAILED_TEXT };
+    // Everyone in the chat sees the outcome: the card's own activity is edited to it (no summary, which may be stale).
+    const connector = getConnector(connectorId as Parameters<typeof getConnector>[0]);
+    if ((answer.outcome === "approved" || answer.outcome === "rejected") && activityId && connector?.editCard) {
+      void connector.editCard(ctx, { chatId: action.chatId, activityId }, answer).catch((error) => {
+        process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an approval card's outcome wasn't shown on it (${redactConnectorText(connectorId, error instanceof Error ? error.message : String(error))})\n`);
+      });
+    }
+    return answer;
+  };
+  // #786: the same two checks again right before the decision is applied, which can wait behind the admin write lock.
+  const stillAllowed = (): true | "not_allowed" | "paused" | "unavailable" => {
+    try {
+      const now = resolveTeamsLink(dataDir, action.senderId!);
+      if (now?.userId !== userId || now.role !== "admin") return "not_allowed";
+      const listed = teamsAdminListSays(dataDir, userId);
+      return listed === "yes" ? true : listed === "stale" ? "paused" : "not_allowed";
+    } catch {
+      // teamsAdminListSays never throws ("stale" on a read error); this is the links file.
+      return "unavailable";
+    }
+  };
+  const pending = decideAdminApproval({ id: approval.id, decision, userId, via: "teams", conversation: action.chatId, stillAllowed, configPath: loaded.path, paths: runtimePathsFromEnv(), config: loaded.config }).then(finish, (error: unknown): ConnectorCardAnswer => {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: an approval card's decision failed (${error instanceof Error ? error.name : "error"})\n`);
+    return { outcome: "refused", text: TEAMS_CARD_FAILED_TEXT, keepCard: true };
+  });
+  let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+  const budget = new Promise<undefined>((resolve) => {
+    budgetTimer = setTimeout(() => resolve(undefined), teamsCardDecideBudgetMs());
+    budgetTimer.unref?.();
+  });
+  const settled = await Promise.race([pending, budget]).finally(() => clearTimeout(budgetTimer));
+  return answered(settled ?? { outcome: "pending", text: TEAMS_CARD_STILL_DECIDING_TEXT, keepCard: true });
+}
+
+/** The decide budget: a smoke may shorten it, only with the stub flag and MINDSTONE_TEAMS_CARD_BUDGET_MS. */
+function teamsCardDecideBudgetMs(): number {
+  if (process.env.MINDSTONE_TEAMS_ALLOW_STUB === "1") {
+    const override = Number(process.env.MINDSTONE_TEAMS_CARD_BUDGET_MS);
+    if (Number.isInteger(override) && override > 0) return override;
+  }
+  return TEAMS_CARD_DECIDE_BUDGET_MS;
+}
+
+/**
+ * A connector reply on its way out: held for approval when the send policy says so, otherwise queued and sent. A
+ * turn's reply comes here, and so does the notice for a removed agent (#675).
+ */
+async function deliverConnectorReply(params: {
+  connectorId: string;
+  ctx: ConnectorContext;
+  message: ConnectorInboundMessage;
+  running: RunningConnector;
+  channelConfig: Record<string, unknown> | undefined;
+  sessionKey: string;
+  agentId: string;
+  source: TranscriptEntry["source"];
+  store: { paths: AgentPaths };
+  ownerTurn: boolean;
+  toolsAllowed: boolean;
+  replyText: string;
+  /** #786: an approval card sent with the reply (never under approval_required: the reply itself is held there). */
+  card?: ConnectorOutboundCard;
+}): Promise<void> {
+  const { connectorId, ctx, message, running, channelConfig, sessionKey, agentId, source, store, ownerTurn, toolsAllowed, replyText } = params;
   const outbound = {
     text: replyText,
+    ...(params.card && connectorSendPolicy(connectorId, channelConfig) !== "approval_required" ? { card: params.card } : {}),
     chatId: message.chatId,
     threadId: message.threadId,
     inReplyToMessageId: message.messageId,
@@ -10644,7 +14105,7 @@ async function handleConnectorInbound(params: {
       text: `approval proposed: connector_send ${proposal.id} via ${connectorId} (draft held, not sent)`,
       source,
       metadata: { event: "approval_proposed", approvalId: proposal.id, kind: "connector_send", connector: connectorId },
-    });
+    }, { paths: store.paths });
     return;
   }
 
@@ -10655,165 +14116,433 @@ async function handleConnectorInbound(params: {
   await drain(queue);
 }
 
+/**
+ * Pending start retries (#486), by connector: a timer and nothing else, so a
+ * connector waiting to start again holds neither the gateway's own start,
+ * `/health`, nor another connector.
+ */
+const connectorStartRetries = new Map<string, ReturnType<typeof setTimeout>>();
+/** Bumped at every boot and every stop: a retry scheduled before then never runs. */
+let connectorStartGeneration = 0;
+/**
+ * Start attempts under way (#486 review): an attempt awaits the connector's own
+ * start, so a stop can land while it does and has no handle to take down yet.
+ */
+const connectorStartsInFlight = new Set<RunningConnector>();
+
+/**
+ * Said in the status of a connector whose pending retry became a connector that is
+ * no longer configured or is turned off (#486 review).
+ */
+const CONNECTOR_RETRY_TURNED_OFF = "turned off while a start retry was waiting or under way";
+/**
+ * Said in the status of a connector whose pending retry met new settings while it
+ * stayed configured and enabled (#486 review): the settings apply at the next boot.
+ */
+const CONNECTOR_RETRY_SETTINGS_CHANGED =
+  "settings changed while a start retry was waiting or under way; it starts again when the gateway restarts with the new settings";
+
+/**
+ * Why a retry stood down (#486 review): a connector that is gone, turned off or
+ * disabled says so and names no return; one that is still configured and enabled
+ * but was given other settings says when it comes back.
+ */
+function connectorStartStandDownReason(connectorId: string): string {
+  const current = loadGatewayConfig();
+  const section = ((current.config?.channels ?? {}) as Record<string, unknown>)[connectorId];
+  const stillOn = Boolean(section) && typeof section === "object" && (section as Record<string, unknown>).enabled !== false;
+  return stillOn ? CONNECTOR_RETRY_SETTINGS_CHANGED : CONNECTOR_RETRY_TURNED_OFF;
+}
+
+/** Cancel a connector's pending start retry, if it has one. */
+function forgetConnectorStartRetry(connectorId: string): void {
+  const timer = connectorStartRetries.get(connectorId);
+  if (!timer) return;
+  clearTimeout(timer);
+  connectorStartRetries.delete(connectorId);
+}
+
+/** Record that a connector waiting to start again is stopped, keeping no retry to show. */
+function recordConnectorRetryStopped(connectorId: string, lastError?: string): void {
+  const previous = readConnectorRuntimeStatus(connectorId);
+  recordConnectorStatus({
+    ...previous,
+    connectorId,
+    state: "stopped",
+    stoppedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    retryAttempt: undefined,
+    nextRetryAt: undefined,
+    ...(lastError ? { lastError } : {}),
+  });
+}
+
+/**
+ * A saved setting cancels a pending retry (#486 review): the settings only apply
+ * at the next boot, so a connector that was waiting to start stands down now
+ * instead of coming up with the settings it was armed with.
+ */
+function cancelConnectorStartRetryForSettings(connectorId: string): void {
+  if (!connectorStartRetries.has(connectorId)) return;
+  forgetConnectorStartRetry(connectorId);
+  recordConnectorRetryStopped(connectorId, connectorStartStandDownReason(connectorId));
+}
+
+/**
+ * A value as text with its keys sorted, so a config written back with its keys in
+ * another order reads as the same settings.
+ */
+function canonicalChannelJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalChannelJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalChannelJson(record[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+/**
+ * Whether a pending retry still matches the settings it was armed with (#486
+ * review): a retry fires with nobody watching, and a saved setting applies after
+ * a restart, so a connector since turned off, removed or re-configured stands down.
+ */
+function connectorStartRetryStillWanted(connectorId: string, armed: ReturnType<typeof loadGatewayConfig>): boolean {
+  const current = loadGatewayConfig();
+  const armedSection = ((armed.config?.channels ?? {}) as Record<string, unknown>)[connectorId];
+  const currentSection = ((current.config?.channels ?? {}) as Record<string, unknown>)[connectorId];
+  // Gone, or turned off, as configuredConnectorIds reads it.
+  if (!currentSection || typeof currentSection !== "object") return false;
+  if ((currentSection as Record<string, unknown>).enabled === false) return false;
+  return canonicalChannelJson(armedSection ?? null) === canonicalChannelJson(currentSection);
+}
+
+function scheduleConnectorStartRetry(connectorId: string, loadedConfig: ReturnType<typeof loadGatewayConfig>, failedAttempts: number, waitMs: number): void {
+  forgetConnectorStartRetry(connectorId);
+  const generation = connectorStartGeneration;
+  const timer = setTimeout(() => {
+    // Only this timer's own entry: a timer a later schedule replaced is inert but
+    // still fires, and must not take the live one's place in the map with it.
+    if (connectorStartRetries.get(connectorId) === timer) connectorStartRetries.delete(connectorId);
+    if (generation !== connectorStartGeneration) return;
+    // The settings may have changed while this retry waited: they apply at the
+    // next boot, so the attempt is dropped rather than run with the old ones.
+    if (!connectorStartRetryStillWanted(connectorId, loadedConfig)) {
+      recordConnectorRetryStopped(connectorId, connectorStartStandDownReason(connectorId));
+      return;
+    }
+    // A retry runs outside every caller's await: a rejection here would be
+    // unhandled, which is fatal, so it is reported and the loop continues (#486 review).
+    void attemptConnectorStart(connectorId, loadedConfig, failedAttempts).catch((error) => {
+      process.stderr.write(
+        `[mindstone-gateway] connector ${connectorId}: retry attempt ended unexpectedly: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    });
+  }, waitMs);
+  // A pending retry never keeps the gateway's process alive by itself.
+  timer.unref?.();
+  connectorStartRetries.set(connectorId, timer);
+}
+
 export async function startConfiguredConnectors(): Promise<void> {
   const loadedConfig = loadGatewayConfig();
-  const channels = (loadedConfig.config?.channels ?? {}) as Record<string, Record<string, unknown>>;
+  // A new boot owns every connector from here on: a retry armed by an earlier boot
+  // is dropped by its own timer's generation check. That check is the guard, and a
+  // second boot is what shows it (the stop below clears its timers outright).
+  connectorStartRetries.clear();
+  connectorStartGeneration += 1;
   for (const connectorId of configuredConnectorIds(loadedConfig.config)) {
-    const connector = getConnector(connectorId);
-    if (!connector) {
-      writeConnectorRuntimeStatus({
-        connectorId,
-        state: "error",
-        lastError: `no registered connector implementation for "${connectorId}"`,
-        updatedAt: new Date().toISOString(),
-      });
-      continue;
-    }
-    try {
-      const channelConfig = channels[connectorId] ?? {};
-      {
-        // Every connector, Microsoft Teams included.
-        const paths = runtimePathsFromEnv();
-        const problem = connectorCredentialProblem(connectorId, channelConfig, loadedConfig.config, resolveConfigPath(process.env, paths), paths);
-        if (problem) {
-          writeConnectorRuntimeStatus({ connectorId, state: "error", lastError: `credential refused: a credential setting names ${problem}`, updatedAt: new Date().toISOString() });
-          continue;
-        }
-      }
-      const ref = connectorCredentialRefFromChannelConfig(channelConfig);
-      let credential: string | undefined;
-      if (ref) {
-        const resolved = resolveConnectorCredential(ref);
-        if (!resolved.present) {
-          writeConnectorRuntimeStatus({
-            connectorId,
-            state: "error",
-            lastError: `credential unresolved: ${resolved.error}`,
-            updatedAt: new Date().toISOString(),
-          });
-          continue;
-        }
-        credential = resolved.value;
-      }
-      const secrets = new Set<string>(credential ? [credential] : []);
-      connectorCredentials.set(connectorId, secrets);
-      const running: RunningConnector = { connectorId, handle: { stop: () => undefined }, inboundCount: 0, deniedCount: 0 };
-      connectorRejectedCounts.set(connectorId, 0);
-      connectorRejectReasons.delete(connectorId);
-      let lastRejectWriteAt = 0;
-      let rejectWriteTimer: ReturnType<typeof setTimeout> | undefined;
-      const ctx: ConnectorContext = {
-        config: loadedConfig.config,
-        channelConfig,
-        credential,
-        registerSecret: (value) => {
-          if (value) secrets.add(value);
-        },
-        registerHttpRoute: (route) => {
-          // Connector routes live under /api/ only, so none can shadow a Gateway route and take it outside Gateway auth.
-          if (!/^\/api\/[A-Za-z0-9._~-]+(\/[A-Za-z0-9._~-]+)*$/.test(route.path)) {
-            throw new Error(`connector route ${route.path} is not allowed (connector routes live under /api/)`);
-          }
-          const existing = connectorHttpRoutes.get(route.path);
-          if (existing) throw new Error(`HTTP route ${route.path} is already served by connector ${existing.connectorId}`);
-          const entry = { connectorId, route };
-          connectorHttpRoutes.set(route.path, entry);
-          return () => {
-            if (connectorHttpRoutes.get(route.path) === entry) connectorHttpRoutes.delete(route.path);
-          };
-        },
-        recordRejected: (reason) => {
-          connectorRejectedCounts.set(connectorId, (connectorRejectedCounts.get(connectorId) ?? 0) + 1);
-          connectorRejectReasons.set(connectorId, reason.slice(0, 120));
-          // Anyone on the internet can send refused requests: the status file is
-          // written at most once a second, with the latest count and reason.
-          if (rejectWriteTimer) return;
-          const write = () => {
-            // Only while this connector is the running one: a refusal finishing after a stop keeps the stopped status.
-            if (runningConnectors.get(connectorId) !== running && !startingConnectors.has(running)) return;
-            // Keeps the last real error: refused traffic is counted, never put in lastError.
-            const previous = readConnectorRuntimeStatus(connectorId);
-            writeConnectorRuntimeStatus({
-              ...previous,
-              connectorId,
-              state: "running",
-              inboundCount: running.inboundCount,
-              deniedCount: running.deniedCount,
-              rejectedCount: connectorRejectedCounts.get(connectorId) ?? 0,
-              lastRejectReason: connectorRejectReasons.get(connectorId),
-              updatedAt: new Date().toISOString(),
-            });
-          };
-          const since = Date.now() - lastRejectWriteAt;
-          if (since >= 1000) {
-            lastRejectWriteAt = Date.now();
-            write();
-            return;
-          }
-          rejectWriteTimer = setTimeout(() => {
-            rejectWriteTimer = undefined;
-            lastRejectWriteAt = Date.now();
-            write();
-          }, 1000 - since);
-          rejectWriteTimer.unref?.();
-        },
-      };
-      startingConnectors.add(running);
-      running.handle = await connector.startInbound(ctx, (message) =>
-        handleConnectorInbound({ connectorId, ctx, message, running }).catch((error) => {
-          writeConnectorRuntimeStatus({
-            connectorId,
-            state: "running",
-            lastError: `inbound handling failed: ${error instanceof Error ? error.message : String(error)}`,
-            inboundCount: running.inboundCount,
-            deniedCount: running.deniedCount,
-            updatedAt: new Date().toISOString(),
-          });
-        }),
-      ).finally(() => startingConnectors.delete(running));
-      runningConnectors.set(connectorId, running);
-      const drainMs = typeof channelConfig.queueDrainMs === "number" && channelConfig.queueDrainMs > 0 ? channelConfig.queueDrainMs : 5000;
-      running.drainTimer = setInterval(() => {
-        const queue = new ConnectorDeliveryQueue(connectorId);
-        let pending: number;
-        try {
-          pending = queue.pending().length;
-        } catch (error) {
-          // An unreadable queue is reported, never read as empty (#77 review).
-          reportConnectorQueueError(connectorId, `delivery queue: ${error instanceof Error ? error.message : String(error)}`, running, { repeating: true });
-          return;
-        }
-        if (pending === 0) return;
-        void queue
-          .drain((entry) => sendConnectorOutbound(connectorId, connector, ctx, entry.message), { now: new Date().toISOString() })
-          .catch((error) => reportConnectorQueueError(connectorId, `delivery drain failed: ${error instanceof Error ? error.message : String(error)}`, running));
-      }, drainMs);
-      running.drainTimer.unref?.();
-      writeConnectorRuntimeStatus({
-        connectorId,
-        state: "running",
-        startedAt: new Date().toISOString(),
-        inboundCount: 0,
-        deniedCount: 0,
-        updatedAt: new Date().toISOString(),
-      });
-    } catch (error) {
-      // A connector that failed to start serves nothing.
-      for (const [path, owned] of connectorHttpRoutes) if (owned.connectorId === connectorId) connectorHttpRoutes.delete(path);
-      const text = error instanceof Error ? error.message : String(error);
-      // Said in the log too: a connector that does not start was only visible in its status file.
-      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: failed to start: ${redactConnectorText(connectorId, text)}\n`);
-      writeConnectorRuntimeStatus({
-        connectorId,
-        state: "error",
-        lastError: text,
-        updatedAt: new Date().toISOString(),
-      });
-    }
+    await attemptConnectorStart(connectorId, loadedConfig, 0);
   }
 }
 
+/**
+ * One start attempt for one connector (#486). A transient failure (a network
+ * error, a timeout, HTTP 5xx/429/408) is retried with backoff, so a short
+ * outage at boot no longer leaves the connector down until the next restart.
+ * Every other failure (a configuration problem, an `invalid_client` answer,
+ * any other 4xx) fails fast, as before. Never throws: nothing waits on a
+ * retrying connector, and a scheduled retry never holds the gateway's start.
+ */
+async function attemptConnectorStart(connectorId: string, loadedConfig: ReturnType<typeof loadGatewayConfig>, failedAttempts: number): Promise<void> {
+  const generation = connectorStartGeneration;
+  try {
+    const started = await startOneConnector(connectorId, loadedConfig, generation, failedAttempts > 0);
+    // false: the gateway stopped (or another boot began) while this attempt was
+    // starting, and that stop owns the connector now: it is stopped and untracked.
+    if (!started) return;
+    forgetConnectorStartRetry(connectorId);
+    if (failedAttempts > 0) process.stderr.write(`[mindstone-gateway] connector ${connectorId}: started after ${failedAttempts} failed attempt(s)\n`);
+  } catch (error) {
+    // A stop, or another boot, since this attempt began owns this connector now:
+    // it cleared the routes, the retry and the status, and nothing here may touch them.
+    if (generation !== connectorStartGeneration) return;
+    // A connector that failed to start serves nothing.
+    for (const [path, owned] of connectorHttpRoutes) if (owned.connectorId === connectorId) connectorHttpRoutes.delete(path);
+    forgetConnectorStartRetry(connectorId);
+    const failure = classifyConnectorStartFailure(error);
+    // Every reason an operator reads (the log and the status file) is redacted (#95),
+    // and only then capped (#486 review): redaction matches whole credentials, so a
+    // cap applied first keeps the part of one that crossed the cut.
+    const reason = redactConnectorText(connectorId, failure.reason).slice(0, 300);
+    if (!failure.retry) {
+      // Said in the log too: a connector that does not start was only visible in its status file.
+      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: start failed (not retried: ${failure.label}): ${reason}\n`);
+      // The status says so too (#486 review): a reader of the file alone can tell a
+      // failure nobody will retry from one that is about to be tried again.
+      recordConnectorStatus({
+        connectorId,
+        state: "error",
+        lastError: `${reason} (not retried: ${failure.label})`,
+        updatedAt: new Date().toISOString(),
+      });
+      return;
+    }
+    const attempt = failedAttempts + 1;
+    const waitMs = connectorStartRetryDelayMs(attempt);
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: start failed (attempt ${attempt}): ${reason}; retrying in ${formatConnectorRetryWait(waitMs)}\n`);
+    recordConnectorStatus({
+      connectorId,
+      state: "retrying",
+      retryAttempt: attempt,
+      nextRetryAt: new Date(Date.now() + waitMs).toISOString(),
+      lastError: reason,
+      updatedAt: new Date().toISOString(),
+    });
+    scheduleConnectorStartRetry(connectorId, loadedConfig, attempt, waitMs);
+  }
+}
+
+/**
+ * The start itself: everything one connector does to come up, throwing on any
+ * failure. Returns false when the gateway stopped while the start was awaiting,
+ * in which case the connector was taken down and nothing was registered.
+ *
+ * `isRetry` marks an attempt a scheduled start retry made (#486 review): a retry
+ * fires with nobody awaiting it, so nobody is left to notice that its settings
+ * were replaced while it ran. Such an attempt checks the settings again once the
+ * connector's own start returns, and a connector turned off meanwhile (or given
+ * new settings) stands down instead of coming up.
+ */
+async function startOneConnector(
+  connectorId: string,
+  loadedConfig: ReturnType<typeof loadGatewayConfig>,
+  generation: number,
+  isRetry = false,
+): Promise<boolean> {
+  const channels = (loadedConfig.config?.channels ?? {}) as Record<string, Record<string, unknown>>;
+  const connector = getConnector(connectorId);
+  // Configuration problems are typed, so the retry rule can tell them from a network gap.
+  if (!connector) throw new ConnectorConfigError(`no registered connector implementation for "${connectorId}"`);
+  const channelConfig = channels[connectorId] ?? {};
+  {
+    // Every connector, Microsoft Teams included.
+    const paths = runtimePathsFromEnv();
+    const problem = connectorCredentialProblem(connectorId, channelConfig, loadedConfig.config, resolveConfigPath(process.env, paths), paths);
+    if (problem) throw new ConnectorConfigError(`credential refused: a credential setting names ${problem}`);
+    if (connectorId === "synapse") await bindSynapseTokenAtStart(channelConfig, paths);
+  }
+  const ref = connectorCredentialRefFromChannelConfig(channelConfig);
+  let credential: string | undefined;
+  if (ref) {
+    const resolved = resolveConnectorCredential(ref, { connectorId });
+    if (!resolved.present) throw new ConnectorConfigError(`credential unresolved: ${resolved.error}`);
+    credential = resolved.value;
+  }
+  const secrets = new Set<string>(credential ? [credential] : []);
+  connectorCredentials.set(connectorId, secrets);
+  const running: RunningConnector = { connectorId, handle: { stop: () => undefined }, inboundCount: 0, deniedCount: 0 };
+  connectorRejectedCounts.set(connectorId, 0);
+  connectorRejectReasons.delete(connectorId);
+  let lastRejectWriteAt = 0;
+  let rejectWriteTimer: ReturnType<typeof setTimeout> | undefined;
+  // The routes this start registered: a start a stop cut off removes only these,
+  // never a route a later boot registered for the same connector.
+  const ownRoutes = new Set<{ connectorId: string; route: ConnectorHttpRoute }>();
+  const ctx: ConnectorContext = {
+    config: loadedConfig.config,
+    channelConfig,
+    credential,
+    registerSecret: (value) => {
+      if (value) secrets.add(value);
+    },
+    registerHttpRoute: (route) => {
+      // A start a stop or another boot cut off registers nothing (#486 review): the
+      // connector's own start may return after the gateway moved on, and a route
+      // registered then would keep the path from the boot that owns it, or serve
+      // requests behind a stopped gateway's back.
+      if (generation !== connectorStartGeneration) throw new Error(`connector ${connectorId}: start superseded by a stop or a new boot`);
+      // Connector routes live under /api/ only, so none can shadow a Gateway route and take it outside Gateway auth.
+      if (!/^\/api\/[A-Za-z0-9._~-]+(\/[A-Za-z0-9._~-]+)*$/.test(route.path)) {
+        throw new Error(`connector route ${route.path} is not allowed (connector routes live under /api/)`);
+      }
+      const existing = connectorHttpRoutes.get(route.path);
+      if (existing) throw new Error(`HTTP route ${route.path} is already served by connector ${existing.connectorId}`);
+      const entry = { connectorId, route };
+      connectorHttpRoutes.set(route.path, entry);
+      ownRoutes.add(entry);
+      return () => {
+        if (connectorHttpRoutes.get(route.path) === entry) connectorHttpRoutes.delete(route.path);
+      };
+    },
+    recordRejected: (reason) => {
+      connectorRejectedCounts.set(connectorId, (connectorRejectedCounts.get(connectorId) ?? 0) + 1);
+      connectorRejectReasons.set(connectorId, reason.slice(0, 120));
+      // Anyone on the internet can send refused requests: the status file is
+      // written at most once a second, with the latest count and reason.
+      if (rejectWriteTimer) return;
+      const write = () => {
+        // Only while this connector is the running one: a refusal finishing after a stop keeps the stopped status.
+        if (runningConnectors.get(connectorId) !== running && !startingConnectors.has(running)) return;
+        // Keeps the last real error: refused traffic is counted, never put in lastError.
+        const previous = readConnectorRuntimeStatus(connectorId);
+        writeConnectorRuntimeStatus({
+          ...previous,
+          connectorId,
+          state: "running",
+          inboundCount: running.inboundCount,
+          deniedCount: running.deniedCount,
+          rejectedCount: connectorRejectedCounts.get(connectorId) ?? 0,
+          lastRejectReason: connectorRejectReasons.get(connectorId),
+          updatedAt: new Date().toISOString(),
+        });
+      };
+      const since = Date.now() - lastRejectWriteAt;
+      if (since >= 1000) {
+        lastRejectWriteAt = Date.now();
+        write();
+        return;
+      }
+      rejectWriteTimer = setTimeout(() => {
+        rejectWriteTimer = undefined;
+        lastRejectWriteAt = Date.now();
+        write();
+      }, 1000 - since);
+      rejectWriteTimer.unref?.();
+    },
+  };
+  startingConnectors.add(running);
+  connectorStartsInFlight.add(running);
+  let handle: ConnectorInboundHandle;
+  // #786: a connector that posts approval cards gets its card actions answered here.
+  connector.answerCardAction?.((cardCtx, action) => answerTeamsCardAction(connectorId, cardCtx, action, running));
+  try {
+    handle = await connector.startInbound(ctx, (message) =>
+      handleConnectorInbound({ connectorId, ctx, message, running }).catch((error) => {
+        writeConnectorRuntimeStatus({
+          connectorId,
+          state: "running",
+          lastError: `inbound handling failed: ${error instanceof Error ? error.message : String(error)}`,
+          inboundCount: running.inboundCount,
+          deniedCount: running.deniedCount,
+          updatedAt: new Date().toISOString(),
+        });
+      }),
+    ).finally(() => startingConnectors.delete(running));
+  } finally {
+    connectorStartsInFlight.delete(running);
+  }
+  // A stop (or another boot) while this start was awaiting owns the connector
+  // now: it is stopped, so registering it, starting its drain timer or writing
+  // `running` here would hand a stopped gateway a live connector (#486 review).
+  if (generation !== connectorStartGeneration) {
+    for (const entry of ownRoutes) if (connectorHttpRoutes.get(entry.route.path) === entry) connectorHttpRoutes.delete(entry.route.path);
+    await Promise.resolve(handle.stop()).catch(() => undefined);
+    return false;
+  }
+  // A retry whose settings were replaced while it was starting (#486 review): the
+  // admin save and the retry timer's own re-read only cover a retry still waiting,
+  // so an attempt already awaiting the connector's start would otherwise finish and
+  // register. It stands down the way a waiting one does, and only its own routes go.
+  if (isRetry && !connectorStartRetryStillWanted(connectorId, loadedConfig)) {
+    for (const entry of ownRoutes) if (connectorHttpRoutes.get(entry.route.path) === entry) connectorHttpRoutes.delete(entry.route.path);
+    await Promise.resolve(handle.stop()).catch(() => undefined);
+    recordConnectorRetryStopped(connectorId, connectorStartStandDownReason(connectorId));
+    return false;
+  }
+  running.handle = handle;
+  runningConnectors.set(connectorId, running);
+  const drainMs = typeof channelConfig.queueDrainMs === "number" && channelConfig.queueDrainMs > 0 ? channelConfig.queueDrainMs : 5000;
+  running.drainTimer = setInterval(() => {
+    const queue = new ConnectorDeliveryQueue(connectorId);
+    let pending: number;
+    try {
+      pending = queue.pending().length;
+    } catch (error) {
+      // An unreadable queue is reported, never read as empty (#77 review).
+      reportConnectorQueueError(connectorId, `delivery queue: ${error instanceof Error ? error.message : String(error)}`, running, { repeating: true });
+      return;
+    }
+    if (pending === 0) return;
+    void queue
+      .drain((entry) => sendConnectorOutbound(connectorId, connector, ctx, entry.message), { now: new Date().toISOString() })
+      .catch((error) => reportConnectorQueueError(connectorId, `delivery drain failed: ${error instanceof Error ? error.message : String(error)}`, running));
+  }, drainMs);
+  running.drainTimer.unref?.();
+  // The connector is running and registered by now: a status write that fails
+  // must not make the start look failed, or leave a running connector marked as
+  // an error with its routes gone (#486 review).
+  recordConnectorStatus({
+    connectorId,
+    state: "running",
+    startedAt: new Date().toISOString(),
+    inboundCount: 0,
+    deniedCount: 0,
+    updatedAt: new Date().toISOString(),
+  });
+  return true;
+}
+
 export async function stopConfiguredConnectors(): Promise<void> {
+  // Pending start retries go with the gateway (#486): turning a connector off,
+  // and a restart (how a saved setting applies), cancels them all.
+  connectorStartGeneration += 1;
+  for (const [connectorId, timer] of connectorStartRetries) {
+    clearTimeout(timer);
+    connectorStartRetries.delete(connectorId);
+    try {
+      const previous = readConnectorRuntimeStatus(connectorId);
+      if (previous.state !== "retrying") continue;
+      writeConnectorRuntimeStatus({
+        ...previous,
+        connectorId,
+        state: "stopped",
+        stoppedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        retryAttempt: undefined,
+        nextRetryAt: undefined,
+      });
+    } catch (error) {
+      // Shutting down is not the moment to fail on a write; the retry is canceled either way.
+      process.stderr.write(
+        `[mindstone-gateway] connector ${connectorId}: could not record that its retry was canceled (${error instanceof Error ? error.message : String(error)})\n`,
+      );
+    }
+  }
+  connectorStartRetries.clear();
+  // An attempt under way has no handle yet, and the check it makes when it
+  // returns leaves it down: write its stopped status now, so a connector whose
+  // start the stop cut off neither stays `retrying` nor turns up `running` (#486 review).
+  for (const attempt of connectorStartsInFlight) {
+    try {
+      const previous = readConnectorRuntimeStatus(attempt.connectorId);
+      writeConnectorRuntimeStatus({
+        ...previous,
+        connectorId: attempt.connectorId,
+        state: "stopped",
+        stoppedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        retryAttempt: undefined,
+        nextRetryAt: undefined,
+      });
+    } catch (error) {
+      process.stderr.write(
+        `[mindstone-gateway] connector ${attempt.connectorId}: could not record that it stopped while starting (${error instanceof Error ? error.message : String(error)})\n`,
+      );
+    }
+  }
   // A reply still waiting to be queued is held only in memory: say it's lost.
   for (const pending of pendingReplyRetries) {
     pending.stopped = true;
@@ -10848,15 +14577,125 @@ export async function stopConfiguredConnectors(): Promise<void> {
   runningConnectors.clear();
 }
 
+/**
+ * Whether resolving a provider's key or headers would run a command: a `!` value
+ * (allowed only by MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES) for its key or a header in
+ * models.json, or its stored key in auth.json. Pi runs those synchronously.
+ */
+async function providerKeyRunsCommand(agentDir: string, providerId: string): Promise<boolean> {
+  const provider = readIsolatedModelsConfig(agentDir).config.providers[providerId] as (IsolatedProviderConfigShape | undefined);
+  const values: unknown[] = [provider?.apiKey, ...Object.values(provider?.headers ?? {})];
+  for (const model of Array.isArray(provider?.models) ? provider.models : []) values.push(...Object.values((model as { headers?: Record<string, unknown> })?.headers ?? {}));
+  for (const override of Object.values(provider?.modelOverrides ?? {})) values.push(...Object.values((override as { headers?: Record<string, unknown> } | undefined)?.headers ?? {}));
+  const stored = await piProviderCredential(agentDir, providerId);
+  if (stored?.type === "api_key") values.push(stored.key);
+  return values.some((value) => typeof value === "string" && value.startsWith("!"));
+}
+type IsolatedProviderConfigShape = { apiKey?: unknown; headers?: Record<string, unknown>; models?: unknown[]; modelOverrides?: Record<string, unknown> };
+
+/**
+ * The stored secret ownership rule's upgrade step (bindStoredSecretsAtUpgrade in core), once per install, under the
+ * admin write lock: the secrets in use when the rule arrives are bound to the addresses they are sent to then. A
+ * failure is logged and leaves them unbound, so their uses are refused until each is registered again.
+ */
+async function bindStoredSecretsInUseAtStart(): Promise<void> {
+  try {
+    const paths = runtimePathsFromEnv();
+    const configPath = resolveConfigPath(process.env, paths);
+    const loaded = readGatewayConfigFile(configPath);
+    if (loaded.error) return;
+    const agentDir = loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
+    let mcpServers: Array<{ id: string; url: string; secret?: string }> = [];
+    try {
+      mcpServers = readMcpRegistry(paths).servers;
+    } catch {
+      mcpServers = [];
+    }
+    const webSecret = webSearchSecretName((loaded.config?.tools as { web?: { search?: { tokenFile?: string } } } | undefined)?.web?.search?.tokenFile);
+    const connectors = connectorFilesForUpgrade(loaded.config, paths);
+    const bound = await withAdminWriteLock(() => bindStoredSecretsAtUpgrade({ dataDir: paths.dataDir, agentDirs: [agentDir], mcpServers, ...(webSecret ? { webSearchSecret: webSecret } : {}), connectors, skip: hostCredentialFiles(loaded.config, configPath) }));
+    if (bound.length) console.warn(`[mindstone] stored secrets bound or adopted by the stored secret ownership rule's upgrade step: ${bound.map((entry) => `${entry.name}${entry.adoptedBy ? ` (adopted by connector ${entry.adoptedBy})` : ""}${entry.address ? ` -> ${entry.address}` : ""}`).join(", ")}`);
+    // At every start, separately from the one-time step: a Vertex service account provider's secret that 0.3.14-beta's
+    // upgrade step bound to Google's global host moves to the location's host Pi sends to (#717).
+    try {
+      const moved = await withAdminWriteLock(() => rebindVertexUpgradeBindings({ dataDir: paths.dataDir, agentDirs: [agentDir], skip: hostCredentialFiles(loaded.config, configPath) }));
+      if (moved.length) console.warn(`[mindstone] stored secrets moved to the address their Vertex provider sends to: ${moved.map((entry) => `${entry.name} ${entry.from} -> ${entry.to}`).join(", ")}`);
+    } catch (error) {
+      console.warn(`[mindstone] moving the Vertex service account bindings didn't finish: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  } catch (error) {
+    console.warn(`[mindstone] the stored secret ownership rule's upgrade step didn't finish: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/**
+ * Each configured connector's credential files (every `…File` setting, resolved as the connectors resolve them) and,
+ * for Synapse, its address (baseUrl): what the upgrade step adopts and binds.
+ */
+function connectorFilesForUpgrade(config: MindStoneConfig | undefined, paths: MindStoneRuntimePaths): Array<{ id: string; files: string[]; address?: string }> {
+  const out: Array<{ id: string; files: string[]; address?: string }> = [];
+  for (const [id, section] of Object.entries((config?.channels ?? {}) as Record<string, unknown>)) {
+    if (!section || typeof section !== "object" || Array.isArray(section)) continue;
+    const settings = section as Record<string, unknown>;
+    const files = Object.entries(settings)
+      .filter(([key, value]) => /File$/.test(key) && typeof value === "string" && value.trim())
+      .map(([, value]) => resolveConnectorSecretPath(value as string, paths));
+    const baseUrl = id === "synapse" && typeof settings.baseUrl === "string" && settings.baseUrl.trim() ? settings.baseUrl.trim() : undefined;
+    if (files.length) out.push({ id, files, ...(baseUrl ? { address: baseUrl } : {}) });
+  }
+  return out;
+}
+
+/**
+ * Synapse's settings are set on the gateway host (no admin registration), so its start is where its stored token is
+ * bound to the address it is sent to, its baseUrl (the stored secret ownership rule): a token Synapse owns that isn't
+ * bound yet is bound here. One bound to another address isn't bound again; readSynapseToken refuses it.
+ */
+async function bindSynapseTokenAtStart(channelConfig: Record<string, unknown>, paths: MindStoneRuntimePaths): Promise<void> {
+  const tokenFile = typeof channelConfig.tokenFile === "string" ? channelConfig.tokenFile.trim() : "";
+  const baseUrl = typeof channelConfig.baseUrl === "string" ? channelConfig.baseUrl.trim() : "";
+  if (!tokenFile || !baseUrl) return;
+  const file = resolveConnectorSecretPath(tokenFile, paths);
+  await withAdminWriteLock(() => {
+    const names = storedSecretNamesOfFile(paths.dataDir, file);
+    if (names.length === 0 || connectorSecretRefusal(paths.dataDir, "synapse", "tokenFile", file, { address: baseUrl, requireBound: false })) return;
+    for (const name of names) bindSecretAddress(paths.dataDir, name, baseUrl, "registration");
+  }).catch((error: unknown) => console.warn(`[mindstone] Synapse's token couldn't be bound to its address: ${error instanceof Error ? error.message : String(error)}`));
+}
+
+/** The start-up capability check (ollama-capabilities.ts), on this gateway's models.json, lock and credential rules. */
+async function recordOllamaCapabilitiesAtStart(): Promise<void> {
+  try {
+    const paths = runtimePathsFromEnv();
+    const configPath = resolveConfigPath(process.env, paths);
+    const loaded = readGatewayConfigFile(configPath);
+    if (loaded.error) return;
+    const agentDir = loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
+    await recordMissingOllamaCapabilities({
+      agentDir,
+      isLocalHost,
+      providerApiKey: (providerId) => new PiMindStoneProvider({ agentDir }).providerApiKey(providerId),
+      keyRunsCommand: (providerId) => providerKeyRunsCommand(agentDir, providerId),
+      carriesGatewayCredential: (value) => carriesGatewayCredential(value, loaded.config, configPath),
+      writeLock: withAdminWriteLock,
+      log: (line) => console.log(line),
+    });
+  } catch {
+    // Never fails the gateway: the models keep what was stored, and the next start asks again.
+  }
+}
+
 export async function startGateway(options: GatewayOptions = {}): Promise<{ close(): Promise<void>; url: string }> {
   const host = options.host ?? process.env.MINDSTONE_AGENT_GATEWAY_HOST ?? "127.0.0.1";
   const port = options.port ?? Number(process.env.MINDSTONE_AGENT_GATEWAY_PORT ?? "19789");
+  // Every request this process sends goes through the outbound guard (the stored secret ownership rule's sink).
+  installEgressGuard();
   // Enterprise endpoints never follow a redirect with their key (#126).
   {
     const paths = runtimePathsFromEnv();
-    guardEnterpriseEndpoints(loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.pi?.agentDir ?? paths.piAgentDir);
+    guardEnterpriseEndpoints(readGatewayConfigFile(resolveConfigPath(process.env, paths)).config?.routing?.pi?.agentDir ?? paths.piAgentDir);
     // Provider key sources (GHSA-95v5-rhf2-g45c): a Pi base without the policy hook fails every model call; say why at start.
-    const routingMode = loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.mode;
+    const routingMode = readGatewayConfigFile(resolveConfigPath(process.env, paths)).config?.routing?.mode;
     if (routingMode === "pi" || routingMode === "pi-session") {
       const problem = await providerKeySourceHookProblem(paths.root);
       if (problem) console.error(`[mindstone] ${problem}`);
@@ -10864,38 +14703,43 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   }
   // Data classification (#324 PR 3): a model call made outside any turn or background job's scope is
   // checked against the config as it is then; with classification on it has no ticket and is refused.
-  // Cached by the file's size and change time, so a call doesn't read the config each time; a config that
-  // can't be read keeps the last one that could (a moment mid-edit never turns the check off).
+  // Cached by the file's size and change time, so a call doesn't read the config each time. While the file
+  // doesn't load (removed, unparseable, not a JSON object), the policy is the last config that loaded.
   {
     let cached: { stamp: string; loaded: ReturnType<typeof classificationPolicyFor> } | undefined;
     setClassificationConfigSource(() => {
+      const path = resolveConfigPath(process.env, runtimePathsFromEnv());
+      let stamp: string | undefined;
       try {
-        const path = resolveConfigPath(process.env, runtimePathsFromEnv());
         const stat = statSync(path);
-        const stamp = `${stat.size}:${stat.mtimeMs}`;
-        if (cached?.stamp === stamp) return cached.loaded;
-        const loaded = loadMindStoneConfig(path);
-        if (loaded.error) return cached?.loaded ?? classificationPolicyFor(undefined);
-        cached = { stamp, loaded: classificationPolicyFor(loaded.config) };
-        return cached.loaded;
+        stamp = `${stat.size}:${stat.mtimeMs}`;
       } catch {
-        return cached?.loaded ?? classificationPolicyFor(undefined);
+        stamp = undefined;
       }
+      if (stamp !== undefined && cached?.stamp === stamp) return cached.loaded;
+      // While the file doesn't load: the last config that loaded (readGatewayConfigFile).
+      const loaded = readGatewayConfigFile(path);
+      if (!loaded.config) return cached?.loaded ?? classificationPolicyFor(undefined);
+      const policy = classificationPolicyFor(loaded.config);
+      if (!loaded.error && stamp !== undefined) cached = { stamp, loaded: policy };
+      return policy;
     });
   }
   // The usage ledger (#323): every model call from here on is counted.
   startUsageLedger(() => loadGatewayConfig().config);
   const server = createServer((req, res) => {
-    // Who a request's model calls count against: the user and conversation a client forwards (the
-    // Console's). A turn adds its run, agent and persona; a connector's turn its sender.
-    const forwarded = forwardedUser(req);
-    void withUsageAttribution({ userId: forwarded.userId, conversationId: forwarded.conversationId }, () => handleRequest(req, res), { replace: true }).catch((error: unknown) => {
+    // Who a request's model calls count against: set by handleRequest once the forwarded identity is checked (#394),
+    // never from the raw headers. A turn adds its run, agent and persona; a connector's turn its sender.
+    void withUsageAttribution({}, () => handleRequest(req, res), { replace: true }).catch((error: unknown) => {
       sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
-    });
+    }).finally(() => releaseHolds(req));
   });
   server.on("upgrade", (req, socket) => {
     handleGatewayUpgrade(req, socket as Socket);
   });
+  // The stored secret ownership rule's one-time upgrade step, before the first request: each stored secret in use and
+  // not yet bound to an address is bound to the one it is sent to now (the doctor names them).
+  await bindStoredSecretsInUseAtStart();
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, host, () => {
@@ -10904,12 +14748,31 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     });
   });
   recordGatewayStart(runtimePathsFromEnv());
+  logConsoleIdentityAtStart(loadGatewayConfig().config);
+  // Which Ollama models read images, for models registered without that answer (#296, #498). In the
+  // background: it never holds the gateway's start or a request.
+  void recordOllamaCapabilitiesAtStart();
+  // Users' agents read who a request is for from the signed identity (#394), which is enforced whenever they are on. With
+  // no usable Console key nothing can verify it, so every request that names a user is refused: said at every start, as
+  // the doctor's multiUser.identity line says it.
+  {
+    const startConfig = loadGatewayConfig().config;
+    if (multiUserEnabled(startConfig) && consoleIdentityLockedOut(startConfig)) console.warn("[mindstone] Users' agents are on (multiUser.enabled), but no usable Console public key is set (gateway.consoleIdentity.publicKeys), so the user a request names can't be verified and every Console request that names a user is refused. Update the Console to a release that signs and configure its key on the gateway host (the stack installer does both), or turn multiUser.enabled off. See the doctor (multiUser.identity).");
+  }
+  // Removals of User agents a previous run of the gateway couldn't finish (#391 part b): no work holds their stores now.
+  if (multiUserEnabled(loadGatewayConfig().config)) finishRemovalsAtStart(runtimePathsFromEnv().dataDir, (dataDir, event) => appendAdminAudit(dataDir, event));
+  // A smoke test's pause for Users' agents' turns (store-work.ts), said at start from this gateway's own environment.
+  if (process.env.MINDSTONE_TEST_TURN_PAUSE_FILE) console.warn("[mindstone] MINDSTONE_TEST_TURN_PAUSE_FILE is set: a test setting that pauses Users' agents' turns; unset it on this host");
   await seedDefaultSkillsAtStart();
   await seedDefaultPersonasAtStart();
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.
   const egressAllowFile = process.env.MINDSTONE_EGRESS_ALLOW_FILE;
   const egressSync = egressAllowFile ? startEgressAllowSync({ file: egressAllowFile, load: loadGatewayConfig }) : undefined;
   activeEgressSync = egressSync;
+  // Installed skills' files for the sandbox (#403): mirrored into the folder the sandbox mounts read-only at /skills.
+  const skillFilesDir = process.env.MINDSTONE_SKILL_FILES_DIR;
+  const skillFilesSync = skillFilesDir ? startSkillFilesSync({ dir: skillFilesDir, load: loadGatewayConfig, dataDir: runtimePathsFromEnv().dataDir }) : undefined;
+  activeSkillFilesSync = skillFilesSync;
   // Release checks (#322): read-only, off with updates.check false.
   const updateChecks = startUpdateChecks({ load: loadGatewayConfig, dataDir: runtimePathsFromEnv().dataDir });
   // An update's outcome is audited when it finishes (#453), whether or not anyone opens the Updates card:
@@ -10927,6 +14790,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     if (finishedUpdateTimer) clearInterval(finishedUpdateTimer);
     egressSync?.stop();
     if (activeEgressSync === egressSync) activeEgressSync = undefined;
+    skillFilesSync?.stop();
+    if (activeSkillFilesSync === skillFilesSync) activeSkillFilesSync = undefined;
   });
   queueSharedDocumentsIndexAtStart();
   // Connector failures are isolated into per-connector runtime status; the

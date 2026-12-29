@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import type { IncomingHttpHeaders } from "node:http";
 import type { GatewayAuthConfig } from "../config/index.js";
@@ -89,6 +90,24 @@ function basicPassword(headers: IncomingHttpHeaders): string | undefined {
   }
 }
 
+/**
+ * Compares a presented secret with the expected one in constant time.
+ *
+ * `timingSafeEqual` needs two buffers of the same length, and checking the
+ * lengths first would make a length mismatch return faster than a content
+ * mismatch. So both values are hashed with SHA-256 first: the digests are
+ * always 32 bytes, whatever the inputs' lengths, and `timingSafeEqual`
+ * compares those. A missing, empty or non-string presented value never
+ * matches (an empty expected value never matches either).
+ */
+export function secretsMatch(presented: unknown, expected: unknown): boolean {
+  if (typeof presented !== "string" || typeof expected !== "string") return false;
+  const presentedDigest = createHash("sha256").update(presented, "utf8").digest();
+  const expectedDigest = createHash("sha256").update(expected, "utf8").digest();
+  const equal = timingSafeEqual(presentedDigest, expectedDigest);
+  return equal && presented.length > 0 && expected.length > 0;
+}
+
 export function decideGatewayAuth(
   requirement: GatewayAuthRequirement,
   headers: IncomingHttpHeaders,
@@ -103,7 +122,7 @@ export function decideGatewayAuth(
 
   if (requirement.mode === "token") {
     const suppliedToken = bearerToken(headers) ?? firstHeader(headers["x-mindstone-token"]);
-    if (suppliedToken === requirement.token) {
+    if (secretsMatch(suppliedToken, requirement.token)) {
       return { allowed: true, status: 200, reason: "token accepted" };
     }
     return {
@@ -115,7 +134,7 @@ export function decideGatewayAuth(
   }
 
   const suppliedPassword = basicPassword(headers) ?? firstHeader(headers["x-mindstone-password"]);
-  if (suppliedPassword === requirement.password) {
+  if (secretsMatch(suppliedPassword, requirement.password)) {
     return { allowed: true, status: 200, reason: "password accepted" };
   }
   return {

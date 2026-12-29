@@ -26,7 +26,7 @@
  */
 
 import { createStackFetch } from "../security/stack-address.js";
-import { mcpStackUrl } from "./address.js";
+import { mcpStackAddressFor } from "./address.js";
 
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
 /** Versions this client speaks; a server that answers any other is refused. */
@@ -429,19 +429,14 @@ async function close(session: Session): Promise<void> {
 }
 
 /**
- * The stack's own MCP address (MINDSTONE_DECKS_MCP_URL, the deck service): a call to exactly that
- * address goes through the stack-address check, which connects only to a service on a network the
- * gateway is attached to. Every other address keeps the ordinary fetch and its own rules.
+ * The stack's own MCP addresses (MINDSTONE_DECKS_MCP_URL, the deck service, and each entry of
+ * MINDSTONE_STACK_MCP_URLS, the add-ons): a call to exactly one of them goes through the stack-address
+ * check, which connects only to a service on a network the gateway is attached to. Every other address
+ * keeps the ordinary fetch and its own rules.
  */
 function fetchFor(target: McpTarget, env: NodeJS.ProcessEnv = process.env): typeof fetch {
-  const stack = mcpStackUrl(env);
-  if (!stack) return fetch;
-  try {
-    if (new URL(target.url).href === stack.href) return createStackFetch({ label: "deck service" });
-  } catch {
-    // Not a URL: the ordinary fetch, which will fail on its own.
-  }
-  return fetch;
+  const stack = mcpStackAddressFor(target.url, env);
+  return stack ? createStackFetch({ label: stack.label }) : fetch;
 }
 
 async function withSession<T>(target: McpTarget, options: McpOptions, run: (call: (method: string, params?: Record<string, unknown>) => Promise<unknown>) => Promise<T>): Promise<T> {

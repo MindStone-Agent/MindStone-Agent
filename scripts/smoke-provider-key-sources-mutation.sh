@@ -20,10 +20,20 @@
 #   M29 the gateway doesn't log a Pi base without the hook at start
 #   M30-M33 one part of the contained-credential check removed (the admin token from its variable, the
 #       base64url form, the other alignments, values with line breaks)
+#   M34, M35 a connector's token variable, or file, checked only for a whole gateway credential again
+#   M36 a stored secret (provider, MCP server or web search key) checked only for a whole gateway credential again
+#   M37 gateway-credentials.ts keeps its own copy of the credential file rule again
+#   M38, M39 the API key route, or local provider registration, reads a stored secret itself again and
+#       checks it only for a whole gateway credential
+#   M40 the doctor no longer reports stored literal keys holding the gateway credential
+#   M41 the doctor no longer reports an MCP server's stored token holding it
+#   M42 readProviderSecret matches the gateway's credential files without following a link to a missing one
+#   M43 the doctor fails as a whole when the MCP server list can't be read
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-key-sources-mutation.XXXXXX")"
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 
@@ -39,6 +49,7 @@ GATEWAY_CREDENTIALS="packages/mindstone-gateway/src/gateway-credentials.ts"
 CLI_LOGIN="packages/mindstone-cli/src/pi-login.ts"
 FILES=("${GATEWAY_POLICY}" "${CORE_FLAG}" "${DOCTOR}" "${PROVIDER_LOADER}" "${SESSION_LOADER}" "${GATEWAY_INDEX}" "${GATEWAY_CREDENTIALS}" "${CLI_LOGIN}" "${PI_RESOLVER}" "${PI_COMPOSER}")
 
+if anchors_only; then anchors_need_built provider-key-sources "${PI_RESOLVER}" "${PI_COMPOSER}"; fi
 if [[ ! -f "${PI_RESOLVER}" ]]; then echo "build the Pi base first: npm run build:pi" >&2; exit 1; fi
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
 checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
@@ -59,7 +70,7 @@ cleanup() {
   if [[ -n "${CLEAN_BUILT:-}" && "$(built_sum)" != "${CLEAN_BUILT}" ]]; then echo "ERROR: the built files differ from the clean build after the run" >&2; exit 1; fi
   rm -rf "${BACKUP}"
 }
-trap cleanup EXIT
+if anchors_only; then trap 'rm -rf "${BACKUP}"' EXIT; else trap cleanup EXIT; fi
 
 # Replace exactly one occurrence of $2 with $3 in $1 (an error when it occurs zero or several times).
 mutate() {
@@ -75,10 +86,10 @@ PY
 }
 
 echo "== Provider key sources mutation check =="
-build >/dev/null
-CLEAN_BUILT="$(built_sum)"
-echo "-- unmutated: the smoke passes"
-./scripts/smoke-provider-key-sources.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
+anchors_only || build >/dev/null
+anchors_only || CLEAN_BUILT="$(built_sum)"
+anchors_only || echo "-- unmutated: the smoke passes"
+anchors_only || ./scripts/smoke-provider-key-sources.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
 
 killed=0
 run_mutant() {
@@ -102,9 +113,12 @@ run_mutant() {
   build >/dev/null
   [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
 }
+if anchors_only; then mutate() { anchors_edit "$1" "$2" "$3"; }; run_mutant() { anchors_mutant "$1"; }; fi
 
 mutate "${GATEWAY_POLICY}" "if (providerKeySourcesAllowed()) return true;" "if (providerKeySourcesAllowed() || source.kind.length > 0) return true;"
-run_mutant M1 "p-key is offered as available"
+# The provider list counts a provider refused for its key sources as unavailable whatever the resolver says
+# (refusedKeySourceProviders), so this mutant is caught where the policy is the only guard: the resolver itself.
+run_mutant M1 "sink: a command for p-key resolved"
 
 mutate "${CORE_FLAG}" 'process.env[PROVIDER_KEY_SOURCES_ENV] === "1"' 'process.env[PROVIDER_KEY_SOURCES_ENV] !== "1"'
 run_mutant M2 "the doctor says the flag is on"
@@ -122,7 +136,9 @@ run_mutant M5 "session loader: it doesn't install the provider key source policy
 
 mutate "${GATEWAY_POLICY}" "    if (gatewayCredentialEnvNames(config).includes(source.name)) return false;
 " ""
-run_mutant M6 "p-cred-3 is offered as available"
+# The provider list also counts a provider refused for its key sources as unavailable (refusedKeySourceProviders), so
+# this mutant is caught where the policy is the only guard: the resolver, given the variable's name alone.
+run_mutant M6 "sink: p-cred-3's gateway credential variable resolved"
 
 mutate "${GATEWAY_POLICY}" 'return !(source.value !== undefined && source.value.trim() !== "" && carriesGatewayCredential(source.value, config, configPath));' "return true;"
 run_mutant M7 "p-cred-2 is offered as available"
@@ -130,23 +146,23 @@ run_mutant M7 "p-cred-2 is offered as available"
 mutate "${PI_RESOLVER}" "const policy = configValuePolicy;" "const policy = undefined;"
 run_mutant M8 "p-key is offered as available"
 
-mutate "${PI_COMPOSER}" "if (!checked.every((value) => isConfigValueAllowed(value, checkedEnv)))" "if (false)"
+mutate "${PI_COMPOSER}" "if (!checked.every((value) => isConfigValueAllowed(value, checkedEnv, { providerId })))" "if (false)"
 run_mutant M9 "p-key is offered as available"
 
 mutate "${CORE_FLAG}" "  return ALLOWED_AT_START;" '  return process.env[PROVIDER_KEY_SOURCES_ENV] === "1";'
 run_mutant M10 "a later process environment change turned the flag on"
 
-mutate "${PI_COMPOSER}" "    if (!isConfigValueAllowed(value))
+mutate "${PI_COMPOSER}" "    if (!isConfigValueAllowed(value, undefined, providerId === undefined ? undefined : { providerId }))
         return { configured: false };
 " ""
 run_mutant M11 "p-key is reported as configured"
 
 mutate "${PI_RESOLVER}" "    if (refused && configValuePolicy)
-        throw new ConfigValueRefusedError(configValuePolicy.refusal(description, refused));
+        throw new ConfigValueRefusedError(configValuePolicy.refusal(description, refused, context));
 " ""
 run_mutant M12 "the resolver's refusal is not its own error"
 
-mutate "${GATEWAY_INDEX}" ", holdsGatewayCredential: holdsCredential });" " });"
+mutate "${GATEWAY_INDEX}" ", holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals });" ", mcpStoredSecretRefusals });"
 run_mutant M13 'the doctor has no refusal for p-cred-2'
 
 mutate "${PROVIDER_LOADER}" "    const refusal = providerKeySourceRefusal(this.#agentDir, provider, modelId);
@@ -181,8 +197,9 @@ mutate "${CORE_FLAG}" "    if (env) for (const field of fields.slice(start)) fie
 " ""
 run_mutant M22 "the doctor has no refusal for p-cred-9"
 
+mutate "${GATEWAY_INDEX}" 'import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";' 'import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";'
 mutate "${GATEWAY_INDEX}" "carriesGatewayCredential(envValue, loaded.config, configPath)" "holdsGatewayCredential(envValue.trim(), loaded.config, configPath)"
-run_mutant M23 "the SMOKE_VAL_8_API_KEY registration was not refused"
+run_mutant M23 "the MINDSTONE_LOCAL_LMSTUDIO_API_KEY registration was not refused"
 
 mutate "${GATEWAY_CREDENTIALS}" "value.includes(credential) || base64Forms(credential)" "base64Forms(credential)"
 run_mutant M24 "p-cred-10 is offered as available"
@@ -194,7 +211,7 @@ mutate "${CLI_LOGIN}" "  await installProviderKeySourcePolicy(projectRoot);
 " ""
 run_mutant M26 "CLI sign-in: it doesn't install the provider key source policy"
 
-mutate "${GATEWAY_POLICY}" '    return typeof resolver.setConfigValuePolicy === "function" ? undefined : MISSING_HOOK;' "    return undefined;"
+mutate "${GATEWAY_POLICY}" '    return hookProblem(resolver);' "    return undefined;"
 run_mutant M27 "a Pi base without the hook isn't reported"
 
 mutate "${DOCTOR}" '      for (let count = 2; usedIds.has(id); count += 1) id = `provider.keySource.${shownId} (${count})`;
@@ -217,4 +234,102 @@ run_mutant M32 "p-cred-13 is offered as available"
 mutate "${GATEWAY_CREDENTIALS}" "  const compact = value.replace(/\s+/g, \"\");" "  const compact = value;"
 run_mutant M33 "a value with line breaks isn't recognized"
 
-echo "== Provider key sources mutation check passed: ${killed} of 33 mutants killed =="
+mutate "${GATEWAY_INDEX}" 'import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";' 'import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";'
+mutate "${GATEWAY_INDEX}" '      const held = process.env[value]?.trim();
+      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";' '      const held = process.env[value]?.trim();
+      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";'
+run_mutant M34 "the connector's token variable holding a gateway credential was not refused"
+
+mutate "${GATEWAY_INDEX}" 'import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";' 'import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";'
+mutate "${GATEWAY_INDEX}" '        // Missing: the connector reports it as unresolved.
+      }
+      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";' '        // Missing: the connector reports it as unresolved.
+      }
+      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";'
+run_mutant M35 "the connector's token file holding a gateway credential was not refused"
+
+mutate "${GATEWAY_INDEX}" 'import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";' 'import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";'
+mutate "${GATEWAY_INDEX}" '  if (carriesGatewayCredential(value, config, configPath)) {
+    return { status: 422, error: "that is a gateway credential and can'"'"'t be used as a provider key", reason: "host_only" };
+  }
+  // The stored secret ownership rule, after the guards above (their refusals answer first): only its owner uses it.' '  if (holdsGatewayCredential(value, config, configPath)) {
+    return { status: 422, error: "that is a gateway credential and can'"'"'t be used as a provider key", reason: "host_only" };
+  }
+  // The stored secret ownership rule, after the guards above (their refusals answer first): only its owner uses it.'
+run_mutant M36 "the web search key holding a gateway credential was not refused"
+
+mutate "${GATEWAY_CREDENTIALS}" 'import { readFileSync } from "node:fs";' 'import { readFileSync } from "node:fs";
+import { dirname, isAbsolute, resolve as resolvePath } from "node:path";'
+mutate "${GATEWAY_CREDENTIALS}" '  return gatewayCredentialFiles(config, configPath);' '  void gatewayCredentialFiles;
+  const gateway = config?.gateway as { auth?: { tokenFile?: unknown }; admin?: { tokenFile?: unknown } } | undefined;
+  return [gateway?.auth?.tokenFile, gateway?.admin?.tokenFile]
+    .filter((file): file is string => typeof file === "string" && file.trim() !== "")
+    .map((file) => (isAbsolute(file) ? resolvePath(file) : resolvePath(dirname(configPath), file)));'
+run_mutant M37 "hostCredentialFiles no longer returns core's gatewayCredentialFiles"
+
+mutate "${GATEWAY_INDEX}" 'import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";' 'import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";'
+mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(secret, loaded.config, configPath, paths, { kind: "provider", id: providerId }, { address: providerSendAddress(agentDir, providerId), requireBound: false });
+      if ("error" in read) {
+        refuse(read.status, { error: read.error }, { reason: read.reason, provider: providerId });
+        return;
+      }
+      const value = read.value;' '      const secretPath = resolvePath(`${paths.dataDir}/secrets`, secret);
+      let value = "";
+      try {
+        if (lstatSync(secretPath).isFile()) value = readFileSync(secretPath, "utf-8").trim();
+      } catch {
+        // Missing.
+      }
+      if (!value) {
+        refuse(400, { error: "no stored secret" }, { reason: "no_secret", provider: providerId });
+        return;
+      }
+      if (holdsGatewayCredential(value, loaded.config, configPath)) {
+        refuse(422, { error: "that is a gateway credential and can" + "\x27t be used as a provider key" }, { reason: "host_only", provider: providerId });
+        return;
+      }'
+run_mutant M38 "the API key route accepted a stored secret holding a gateway credential"
+
+mutate "${GATEWAY_INDEX}" 'import { carriesGatewayCredential, gatewayCredentialEnvNames, hostCredentialFiles } from "./gateway-credentials.js";' 'import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";'
+mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(parsed.secret, loaded.config, configPath, paths, { kind: "provider", id: preset.providerId }, { address: parsed.baseUrl, requireBound: false });
+      if ("error" in read) {
+        refuse(read.status, { error: read.error }, { reason: read.reason, provider: presetId });
+        return;
+      }
+      const value = read.value;' '      const secretPath = resolvePath(`${paths.dataDir}/secrets`, parsed.secret);
+      let value = "";
+      try {
+        if (lstatSync(secretPath).isFile()) value = readFileSync(secretPath, "utf-8").trim();
+      } catch {
+        // Missing.
+      }
+      if (!value) {
+        refuse(400, { error: "no stored secret" }, { reason: "no_secret", provider: presetId });
+        return;
+      }
+      if (holdsGatewayCredential(value, loaded.config, configPath)) {
+        refuse(422, { error: "that is a gateway credential and can" + "\x27t be used as a provider key" }, { reason: "host_only", provider: presetId });
+        return;
+      }'
+run_mutant M39 "provider registration accepted a stored secret holding a gateway credential"
+
+mutate "${DOCTOR}" "findStoredCredentialCopies(keySourceDirs, options.holdsGatewayCredential)" "findStoredCredentialCopies([], options.holdsGatewayCredential)"
+run_mutant M40 "the doctor doesn't report p-literal's stored key holding the gateway's credential"
+
+mutate "${GATEWAY_INDEX}" '        return "error" in read && read.reason === "host_only";' "        return false;"
+run_mutant M41 "the doctor doesn't report the MCP server's stored token holding the gateway's credential"
+
+mutate "${GATEWAY_INDEX}" '  if (hostCredentialFiles(config, configPath).some((file) => pointsAtSameFile(file, secretPath))) {' '  if (hostCredentialFiles(config, configPath).some((file) => sameFile(file, secretPath))) {'
+run_mutant M42 "provider registration didn't refuse a stored secret linking to the missing admin token file"
+
+mutate "${GATEWAY_INDEX}" "    } catch (error) {
+      if (!(error instanceof McpRegistryError)) throw error;
+    }
+    const report = getMindStoneDoctorReport(" "    } catch (error) {
+      throw error;
+    }
+    const report = getMindStoneDoctorReport("
+run_mutant M43 "the doctor doesn't answer when the MCP server list can't be read"
+if anchors_only; then anchors_finish provider-key-sources "exactly once"; fi
+
+echo "== Provider key sources mutation check passed: ${killed} of 43 mutants killed =="

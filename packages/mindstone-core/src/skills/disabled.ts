@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { validateSkillId } from "./artifacts.js";
 
@@ -19,8 +19,16 @@ import { validateSkillId } from "./artifacts.js";
  */
 export const DISABLED_SKILLS_FILE = "disabled.json";
 
+/**
+ * Off by default (#462): built-in skills installed but not turned on. The same file carries them, as
+ * `{"disabled": [...], "offByDefault": [...]}`, so one write changes both and every reader sees both. An
+ * off-by-default skill is out of a turn unless the turn's skill list (the active persona's, or a workflow
+ * step's) names it: a persona brings its skills on while it answers. An admin's Disable wins over that.
+ * Enabling a skill takes it off both lists. A file without `offByDefault` (every install before #462) has
+ * none, so an upgrade turns nothing off.
+ */
 export type DisabledSkills =
-  | { ok: true; ids: Set<string> }
+  | { ok: true; ids: Set<string>; offByDefault: Set<string> }
   /** The file is there but can't be read, isn't the expected JSON, or is a link: every installed skill counts as disabled (fail closed). */
   | { ok: false; error: string };
 
@@ -40,28 +48,33 @@ export function readDisabledMindStoneSkills(skillsDir: string): DisabledSkills {
       } catch {
         // Nothing there at all.
       }
-      return { ok: true, ids: new Set() };
+      return { ok: true, ids: new Set(), offByDefault: new Set() };
     }
     const stat = lstatSync(path);
     if (stat.isSymbolicLink()) return { ok: false, error: `${DISABLED_SKILLS_FILE} is a link` };
     if (!stat.isFile()) return { ok: false, error: `${DISABLED_SKILLS_FILE} is not a file` };
     const parsed: unknown = JSON.parse(readFileSync(path, "utf-8"));
-    const list = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as { disabled?: unknown }).disabled : undefined;
-    if (!Array.isArray(list) || !list.every((id) => typeof id === "string")) {
-      return { ok: false, error: `${DISABLED_SKILLS_FILE} must be {"disabled": [skill ids]}` };
+    const object = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as { disabled?: unknown; offByDefault?: unknown }) : undefined;
+    const list = object?.disabled;
+    const off = object?.offByDefault ?? [];
+    if (!Array.isArray(list) || !list.every((id) => typeof id === "string") || !Array.isArray(off) || !off.every((id) => typeof id === "string")) {
+      return { ok: false, error: `${DISABLED_SKILLS_FILE} must be {"disabled": [skill ids], "offByDefault": [skill ids]}` };
     }
-    return { ok: true, ids: new Set((list as string[]).filter((id) => !validateSkillId(id))) };
+    const valid = (ids: string[]) => new Set(ids.filter((id) => !validateSkillId(id)));
+    return { ok: true, ids: valid(list as string[]), offByDefault: valid(off as string[]) };
   } catch (error) {
     return { ok: false, error: `${DISABLED_SKILLS_FILE} can't be read: ${error instanceof Error ? error.message : String(error)}` };
   }
 }
 
 /** Written whole to a temporary file, then renamed over the list: a failure part-way leaves the old list. */
-function writeDisabledList(skillsDir: string, ids: Set<string>): void {
+function writeDisabledList(skillsDir: string, ids: Set<string>, offByDefault: Set<string>): void {
   const path = join(skillsDir, DISABLED_SKILLS_FILE);
   const temp = join(skillsDir, `.${DISABLED_SKILLS_FILE}.tmp`);
   try {
-    writeFileSync(temp, `${JSON.stringify({ disabled: [...ids].sort() }, null, 2)}\n`);
+    mkdirSync(skillsDir, { recursive: true });
+    // offByDefault is written only when it holds something: a list an older gateway wrote reads the same.
+    writeFileSync(temp, `${JSON.stringify({ disabled: [...ids].sort(), ...(offByDefault.size ? { offByDefault: [...offByDefault].sort() } : {}) }, null, 2)}\n`);
     renameSync(temp, path);
   } finally {
     rmSync(temp, { force: true });
@@ -90,6 +103,9 @@ export type SetSkillDisabledResult =
  * disabling does not. Not installed is `not_found`; a list that can't be
  * trusted is never rewritten (`list_unreadable`): rewriting it would bring
  * back every skill it held. Doing what is already so is not an error.
+ * Enabling turns a skill on (#462): it leaves both the disabled list and the
+ * off-by-default list. Disabling leaves an off-by-default entry as it is
+ * (Disable wins over it, and Enable clears both).
  */
 export function setMindStoneSkillDisabled(skillsDir: string, skillId: string, disabled: boolean): SetSkillDisabledResult {
   if (!isInstalledSkillFolder(skillsDir, skillId)) return { ok: false, code: "not_found", error: `no installed skill named "${skillId}"` };
@@ -97,10 +113,14 @@ export function setMindStoneSkillDisabled(skillsDir: string, skillId: string, di
   if (!current.ok) {
     return { ok: false, code: "list_unreadable", error: `the list of disabled skills can't be read (${current.error.split(":")[0]}); fix or remove ${DISABLED_SKILLS_FILE} in the skills directory on the gateway host` };
   }
-  if (current.ids.has(skillId) === disabled) return { ok: true, skillId, disabled, changed: false };
+  const offBefore = current.offByDefault.has(skillId);
+  if (current.ids.has(skillId) === disabled && (disabled || !offBefore)) return { ok: true, skillId, disabled, changed: false };
   if (disabled) current.ids.add(skillId);
-  else current.ids.delete(skillId);
-  writeDisabledList(skillsDir, current.ids);
+  else {
+    current.ids.delete(skillId);
+    current.offByDefault.delete(skillId);
+  }
+  writeDisabledList(skillsDir, current.ids, current.offByDefault);
   return { ok: true, skillId, disabled, changed: true };
 }
 
@@ -112,13 +132,35 @@ export function setMindStoneSkillDisabled(skillsDir: string, skillId: string, di
  * fails the uninstall or install around it; the entry stays, which can only
  * keep a skill of that id out of the prompt (it is listed as disabled).
  */
-export function forgetDisabledMindStoneSkill(skillsDir: string, skillId: string): void {
+export function forgetDisabledMindStoneSkill(skillsDir: string, skillId: string, options: { keepOffByDefault?: boolean } = {}): void {
   const current = readDisabledMindStoneSkills(skillsDir);
-  if (!current.ok || !current.ids.has(skillId)) return;
+  const forgetOff = !options.keepOffByDefault && current.ok && current.offByDefault.has(skillId);
+  if (!current.ok || (!current.ids.has(skillId) && !forgetOff)) return;
   current.ids.delete(skillId);
+  if (forgetOff) current.offByDefault.delete(skillId);
   try {
-    writeDisabledList(skillsDir, current.ids);
+    writeDisabledList(skillsDir, current.ids, current.offByDefault);
   } catch {
     // Left as it was: see above.
   }
+}
+
+export type SetSkillsOffByDefaultResult = { ok: true; changed: string[] } | { ok: false; code: "list_unreadable"; error: string };
+
+/**
+ * Put skills on the off-by-default list (#462): built-ins seeded off, and skills an admin turns back to the
+ * default. Ids need not be installed yet (seeding writes the entry before the folder, so a crash part-way
+ * leaves the skill off, never on). The caller holds the skills write lock. A list that can't be trusted is
+ * never rewritten. Throws when the list can't be written.
+ */
+export function setMindStoneSkillsOffByDefault(skillsDir: string, skillIds: string[]): SetSkillsOffByDefaultResult {
+  const current = readDisabledMindStoneSkills(skillsDir);
+  if (!current.ok) {
+    return { ok: false, code: "list_unreadable", error: `the list of disabled skills can't be read (${current.error.split(":")[0]}); fix or remove ${DISABLED_SKILLS_FILE} in the skills directory on the gateway host` };
+  }
+  const changed = [...new Set(skillIds)].filter((id) => !validateSkillId(id) && !current.offByDefault.has(id));
+  if (changed.length === 0) return { ok: true, changed: [] };
+  for (const id of changed) current.offByDefault.add(id);
+  writeDisabledList(skillsDir, current.ids, current.offByDefault);
+  return { ok: true, changed: changed.sort() };
 }

@@ -9,7 +9,7 @@ import type { MindStoneSkillDefinition } from "./types.js";
  * loads in full beside other installed skills (the skills prompt budget is
  * shared, see prompt.ts).
  */
-export const QA_SKILL_VERSION = "1.0.0";
+export const QA_SKILL_VERSION = "1.0.1";
 
 export const QA_SKILL_MARKDOWN_LIMIT = 8_000;
 
@@ -19,8 +19,7 @@ export const QA_SKILL: MindStoneSkillDefinition = {
   description: "Independent, refute-first review of any work (code, documents, data, messages) before it goes to someone, with re-attack rounds on the fixes and a written receipt.",
   whenToUse: [
     "Someone asks to review, QA or check work before it is sent or shipped",
-    "Before a deploy, promotion, migration or destructive data change",
-    "Changes to authentication, authorization, credentials or other trust boundaries",
+    "Before a deploy, migration or destructive data change, or a change to authentication, credentials or other trust boundaries",
     "Anything a customer, colleague or leadership will act on",
     "Applying a reviewer's findings and re-checking the edits",
     "Deciding whether a test, count or other check can be trusted",
