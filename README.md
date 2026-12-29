@@ -1301,8 +1301,11 @@ npm run build:mindstone
 Run this before every merge:
 
 ```bash
-npm ci && npm run build:pi && npm run build:mindstone && CI=1 npm run check:mutation-anchors
+npm ci && npm run build:pi && npm run build:mindstone && CI=1 npm run check:mutation-anchors && npm run check:port-listeners
 ```
+
+Both checks run at every merged head. `check:port-listeners` (#705, #863; see "A host that runs the smokes" below)
+fails when a smoke that looks up a port isn't on its list, so a new one is caught in the PR that adds it.
 
 `check:mutation-anchors` (#610) runs every `scripts/smoke-*-mutation.sh` with `MUTATION_ANCHORS_ONLY=1`: each suite builds
 nothing and runs no smoke, applies each mutant's edits to a scratch copy through its own parsing, and names every
@@ -1320,12 +1323,14 @@ It also shows a failing suite's temp folder is removed. A new mutation suite sou
 supports the mode, or the check fails it without running it. Not covered: a mutation harness whose name doesn't match
 `scripts/smoke-*-mutation.sh` is not found, so it isn't checked unless it is named on the command line.
 
-**A host that runs the smokes needs `lsof` or `ss`** (#705). The eight smokes that find a gateway by its port (the
+**A host that runs the smokes needs `lsof` or `ss`** (#705). The fifteen smokes that find a gateway by its port (the
 list is in `scripts/check-port-listeners.sh`) do it through `scripts/lib/port-listeners.sh`, which uses `lsof` when it
 is installed and `ss` (iproute2) otherwise; BusyBox's `lsof` doesn't count. On a host with neither, those smokes stop at
 once with `FAIL setup`, naming both tools and how to install them (`apt-get install lsof` or `apt-get install
 iproute2`), instead of hanging or passing. `npm run check:port-listeners` shows the helper lists and stops a listener
-with the host's tool, and that each of the eight fails that way with both tools hidden from the PATH.
+with the host's tool, that each of the fifteen fails that way with both tools hidden from the PATH, and that a smoke
+left off the check's list fails the check (S0, S0b). The check itself needs `lsof` or `ss` on the host that runs it,
+and briefly binds `MINDSTONE_SMOKE_PORT_BASE`+190 and +191 (19990 and 19991 by default).
 
 Common smoke tests:
 
