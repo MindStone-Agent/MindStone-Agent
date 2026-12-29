@@ -14,11 +14,15 @@
 #   - a failed health check rolls back: the previous version's installer runs with the previous
 #     refs (from .env), and the status says rolled_back
 #   - an installer that fails both ways: rollback_failed, with the backup's path
+#   - the status folder (755), the backup (700) and its database dump (600) have their modes, read with GNU stat
+#     first and BSD stat second, so the same way on Linux and macOS (#825)
 # Binds base+71 (API and raw files) and base+72/73 (gateway, Console); serialize per smoke
-# protocol. No real Docker, GitHub or stack is used.
+# protocol. No real Docker, GitHub or stack is used. SMOKE_ROOT (default the checkout this file is in) is the
+# checkout a copy of this file runs against, and SMOKE_UPDATER (default this checkout's updater) the updater it
+# runs: the mutation check uses both.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+PROJECT_ROOT="${SMOKE_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 T="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-updater-smoke.XXXXXX")"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 API_PORT="$((SMOKE_PORT_BASE + 71))"
@@ -30,7 +34,7 @@ cleanup() {
 }
 trap cleanup EXIT
 echo "== Host updater smoke test =="
-UPDATER="${PROJECT_ROOT}/deploy/updater/mindstone-updater.sh"
+UPDATER="${SMOKE_UPDATER:-${PROJECT_ROOT}/deploy/updater/mindstone-updater.sh}"
 bash -n "${UPDATER}"
 
 # Run it on the host. In Docker on macOS a bind mount reports other permissions, so the status folder's

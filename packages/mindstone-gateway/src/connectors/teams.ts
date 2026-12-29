@@ -12,6 +12,10 @@ import {
   type ConnectorContext,
   type ConnectorHttpRequest,
   type ConnectorHttpResponse,
+  type ConnectorCardAction,
+  type ConnectorCardAnswer,
+  type ConnectorInboundFile,
+  type ConnectorInboundImage,
   type ConnectorInboundHandle,
   type ConnectorInboundMessage,
   type ConnectorOutboundMessage,
@@ -20,6 +24,8 @@ import {
   type MindStoneConnector,
 } from "@mindstone-agent/core";
 import { ConnectorConfigError, ConnectorHttpError } from "./start-retry.js";
+import { TEAMS_FILE_DOWNLOAD_INFO_CONTENT_TYPE, teamsInlineImageUrl } from "./teams-files.js";
+import { noteTeamsCardActivity, TEAMS_CARD_VERB, teamsAnswerCardJson, teamsApprovalCardJson } from "./teams-cards.js";
 
 /**
  * Microsoft Teams connector (issue #32, design #20: docs/operations/TEAMS_CONNECTOR_DESIGN.md).
@@ -68,6 +74,8 @@ const JWKS_UNKNOWN_KID_REFRESH_MS = 5 * 60 * 1000;
 /** A stale key set is refetched at most this often while the metadata host fails. */
 const JWKS_STALE_RETRY_MS = 60 * 1000;
 const FETCH_TIMEOUT_MS = 30_000;
+/** A typing indicator is worth a few seconds at most (#784): one that takes longer is dropped. */
+const TYPING_TIMEOUT_MS = 5_000;
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
 const SEEN_ACTIVITY_LIMIT = 1000;
 const CONVERSATION_CACHE_LIMIT = 2000;
@@ -88,7 +96,124 @@ export type TeamsActivity = {
   channelData?: { tenant?: { id?: string } };
   text?: string;
   entities?: Array<{ type?: string; text?: string; mentioned?: { id?: string; name?: string } }>;
+  attachments?: Array<{ contentType?: unknown; name?: unknown; content?: unknown; contentUrl?: unknown }>;
+  /** An invoke's name (#786: `adaptiveCard/action`). */
+  name?: string;
+  /** An invoke's value, or an Action.Submit message's data (#786). */
+  value?: unknown;
 };
+
+/** The content type of an Adaptive Card attachment and of an invoke's card answer (#786). */
+const ADAPTIVE_CARD_CONTENT_TYPE = "application/vnd.microsoft.card.adaptive";
+const CARD_ID = /^[0-9a-f]{32}$/;
+
+/**
+ * A press of an approval card's button (#786), or undefined for any other activity: an `adaptiveCard/action` invoke
+ * whose action's verb is TEAMS_CARD_VERB (Action.Execute), or a message with no text whose `value` is the button's
+ * data (Action.Submit, the fallback of older clients). The data must be exactly a card id (32 hex) and approve or
+ * reject. Never our own activity.
+ */
+export function teamsCardActionOf(activity: TeamsActivity): ConnectorCardAction | undefined {
+  const conversationId = activity.conversation?.id;
+  if (typeof conversationId !== "string" || !conversationId) return undefined;
+  const botId = activity.recipient?.id;
+  if (botId && activity.from?.id === botId) return undefined;
+  let data: unknown;
+  let form: ConnectorCardAction["form"];
+  if (activity.type === "invoke" && activity.name === "adaptiveCard/action") {
+    const action = typeof activity.value === "object" && activity.value !== null ? (activity.value as { action?: { verb?: unknown; data?: unknown } }).action : undefined;
+    if (!action || action.verb !== TEAMS_CARD_VERB) return undefined;
+    data = action.data;
+    form = "execute";
+  } else if (activity.type === "message" && !(typeof activity.text === "string" && activity.text.trim()) && typeof activity.value === "object" && activity.value !== null) {
+    data = activity.value;
+    form = "submit";
+  } else {
+    return undefined;
+  }
+  const record = typeof data === "object" && data !== null ? (data as { c?: unknown; d?: unknown }) : {};
+  if (typeof record.c !== "string" || !CARD_ID.test(record.c) || (record.d !== "approve" && record.d !== "reject")) return undefined;
+  const aad = typeof activity.from?.aadObjectId === "string" && activity.from.aadObjectId.trim() ? activity.from.aadObjectId.trim().toLowerCase() : undefined;
+  const tenantId = teamsActivityTenant(activity);
+  return {
+    cardId: record.c,
+    choice: record.d,
+    form,
+    ...(aad ? { senderId: aad } : {}),
+    ...(typeof activity.from?.name === "string" ? { senderLabel: activity.from.name } : {}),
+    chatId: conversationId,
+    chatType: chatTypeOf(activity.conversation?.conversationType),
+    ...(typeof activity.id === "string" ? { messageId: activity.id } : {}),
+    metadata: {
+      ...(tenantId ? { teamsTenantId: tenantId } : {}),
+      ...(activity.conversation?.conversationType ? { teamsConversationType: activity.conversation.conversationType } : {}),
+    },
+  };
+}
+
+/** The handler for card actions (#786), set by the host before inbound starts (answerCardAction). */
+let cardActionHandler: ((ctx: ConnectorContext, action: ConnectorCardAction) => Promise<ConnectorCardAnswer>) | undefined;
+/** What a card action gets while no host handler is set: nothing changes. */
+const TEAMS_CARD_NO_HANDLER_TEXT = "I can't act on this card right now. Decide it on the Console's Approvals page.";
+/** A button press Teams delivered again (the same activity): it was already received, and nothing changes. */
+const TEAMS_CARD_REDELIVERED_TEXT = "This button press was already received.";
+
+/**
+ * An invoke's answer (Microsoft's `adaptiveCard/action` response): a card shown in place of the one that was pressed,
+ * or, when the card should stay as it was (`keepCard`: the person can act and press again), a message beside it.
+ */
+function cardInvokeAnswer(answer: ConnectorCardAnswer): ConnectorHttpResponse {
+  if (answer.keepCard) return { status: 200, body: { statusCode: 200, type: "application/vnd.microsoft.activity.message", value: answer.text } };
+  return { status: 200, body: { statusCode: 200, type: ADAPTIVE_CARD_CONTENT_TYPE, value: teamsAnswerCardJson(answer) } };
+}
+
+/**
+ * The images pasted into a message (#785, slice b), in any chat, as Microsoft's Teams SDK finds inline images
+ * (files-accessor.ts inlineImageId at microsoft/teams.ts df4d0e0c): an `image/*` attachment whose contentUrl's path is
+ * an inline image's on the Bot API. Teams can also send an image in the message itself, as a `data:` address
+ * ("Send and receive inline images"): that one is taken too, and read as a Console turn's image part is, never fetched.
+ * Any other attachment (a card's image, the text/html copy of the body) is skipped. Each carries the activity's
+ * serviceUrl, which the fetch requires a hosted image's contentUrl to be under.
+ */
+/** An image sent in the message itself: a `data:` address (any form; turn-images.ts decides what is read). */
+export const TEAMS_DATA_IMAGE = /^\s*data:/i;
+
+export function teamsActivityImages(activity: TeamsActivity): ConnectorInboundImage[] {
+  if (typeof activity.serviceUrl !== "string" || !activity.serviceUrl) return [];
+  const images: ConnectorInboundImage[] = [];
+  for (const attachment of Array.isArray(activity.attachments) ? activity.attachments : []) {
+    if (typeof attachment?.contentType !== "string" || !/^image\//i.test(attachment.contentType)) continue;
+    if (typeof attachment.contentUrl !== "string") continue;
+    if (!teamsInlineImageUrl(attachment.contentUrl) && !TEAMS_DATA_IMAGE.test(attachment.contentUrl)) continue;
+    images.push({ contentUrl: attachment.contentUrl, serviceUrl: activity.serviceUrl });
+  }
+  return images;
+}
+
+/**
+ * The files of a personal (1:1) message (#785), as Microsoft's Teams SDK reads them (files-accessor.ts at
+ * microsoft/teams.ts df4d0e0c): `file.download.info` attachments with a name and a `content.downloadUrl`, each field
+ * narrowed to a string or dropped; anything else (the text/html copy of the message body, cards) is skipped. Group
+ * chats and channels never carry one to a bot (Microsoft's "Send and receive files"), so none is read there.
+ */
+export function teamsActivityFiles(activity: TeamsActivity): ConnectorInboundFile[] {
+  if (activity.conversation?.conversationType !== "personal") return [];
+  const files: ConnectorInboundFile[] = [];
+  for (const attachment of Array.isArray(activity.attachments) ? activity.attachments : []) {
+    if (attachment?.contentType !== TEAMS_FILE_DOWNLOAD_INFO_CONTENT_TYPE) continue;
+    const name = typeof attachment.name === "string" ? attachment.name : "";
+    const content = typeof attachment.content === "object" && attachment.content !== null ? (attachment.content as Record<string, unknown>) : {};
+    const downloadUrl = typeof content.downloadUrl === "string" ? content.downloadUrl : "";
+    if (!name || !downloadUrl) continue;
+    files.push({
+      name,
+      downloadUrl,
+      ...(typeof content.tenantId === "string" && content.tenantId ? { tenantId: content.tenantId } : {}),
+      ...(typeof content.fileType === "string" && content.fileType ? { fileType: content.fileType } : {}),
+    });
+  }
+  return files;
+}
 
 // ---------------------------------------------------------------------------
 // Activity -> inbound mapping (pure, exported for the smoke)
@@ -122,9 +247,12 @@ export function teamsActivityToInbound(activity: TeamsActivity): ConnectorInboun
   if (typeof conversationId !== "string" || !conversationId) return undefined;
   const botId = activity.recipient?.id;
   if (botId && activity.from?.id === botId) return undefined; // never react to ourselves
-  if (typeof activity.text !== "string") return undefined;
+  // A message may carry only files (#785, 1:1) or only images (#785, any chat): its text is then empty.
+  const files = teamsActivityFiles(activity);
+  const images = teamsActivityImages(activity);
+  if (typeof activity.text !== "string" && files.length === 0 && images.length === 0) return undefined;
 
-  let text = activity.text;
+  let text = typeof activity.text === "string" ? activity.text : "";
   let mentioned = false;
   for (const entity of Array.isArray(activity.entities) ? activity.entities : []) {
     if (entity?.type !== "mention" || !botId || entity.mentioned?.id !== botId) continue;
@@ -132,7 +260,7 @@ export function teamsActivityToInbound(activity: TeamsActivity): ConnectorInboun
     if (typeof entity.text === "string" && entity.text) text = text.split(entity.text).join("");
   }
   text = text.replace(/&nbsp;/g, " ").trim();
-  if (!text) return undefined;
+  if (!text && files.length === 0 && images.length === 0) return undefined;
 
   // Object ids are GUIDs; lower-cased so they match an allowlist entry pasted in either case (setup lower-cases too).
   const aad = typeof activity.from?.aadObjectId === "string" && activity.from.aadObjectId.trim() ? activity.from.aadObjectId.trim().toLowerCase() : undefined;
@@ -140,6 +268,8 @@ export function teamsActivityToInbound(activity: TeamsActivity): ConnectorInboun
   return {
     messageId: typeof activity.id === "string" ? activity.id : undefined,
     text,
+    ...(files.length > 0 ? { files } : {}),
+    ...(images.length > 0 ? { images } : {}),
     senderId: aad,
     senderLabel: typeof activity.from?.name === "string" ? activity.from.name : undefined,
     chatId: conversationId,
@@ -293,8 +423,9 @@ export function teamsSectionOn(section: unknown): boolean {
 /**
  * Problems with a `channels.teams` section as an admin write would store it (#405), checked the way the
  * connector reads it. Field names only, never a value. The connector checks the same things again when it
- * starts; this lets the admin API refuse them when they are saved instead. Warnings (a service URL with a
- * path) are advice, never a refusal.
+ * starts, except `stillWorkingAfterSeconds` (#784), which a bad value makes the default there, with a log line;
+ * this lets the admin API refuse them when they are saved instead. Warnings (a service URL with a path) are
+ * advice, never a refusal.
  */
 export function teamsChannelConfigProblems(section: unknown): TeamsConfigProblem[] {
   if (section === undefined || section === null) return [];
@@ -342,10 +473,29 @@ export function teamsChannelConfigProblems(section: unknown): TeamsConfigProblem
     const problem = teamsTokenUrlProblem(teams.tokenUrl, tenant);
     if (problem) problems.push({ field: "tokenUrl", error: `channels.teams.${problem}` });
   }
+  if (teams.stillWorkingAfterSeconds !== undefined && !stillWorkingSecondsOk(teams.stillWorkingAfterSeconds)) {
+    problems.push({ field: "stillWorkingAfterSeconds", error: `channels.teams.stillWorkingAfterSeconds must be a whole number of seconds from ${TEAMS_STILL_WORKING_MIN_SECONDS} to ${TEAMS_STILL_WORKING_MAX_SECONDS} (remove it for the default, ${TEAMS_STILL_WORKING_DEFAULT_SECONDS})` });
+  }
   if (teams.openIdMetadataUrl !== undefined && (typeof teams.openIdMetadataUrl !== "string" || !isAllowedOpenIdMetadataUrl(teams.openIdMetadataUrl.trim()))) {
     problems.push({ field: "openIdMetadataUrl", error: "channels.teams.openIdMetadataUrl may only be https://login.botframework.com/… (Microsoft's Bot Framework keys)" });
   }
   return problems;
+}
+
+/**
+ * #784: when a Teams turn still running posts its one "still working" line, in seconds: the default, and the bounds
+ * `channels.teams.stillWorkingAfterSeconds` may set (a whole number).
+ */
+export const TEAMS_STILL_WORKING_DEFAULT_SECONDS = 30;
+export const TEAMS_STILL_WORKING_MIN_SECONDS = 10;
+export const TEAMS_STILL_WORKING_MAX_SECONDS = 3600;
+function stillWorkingSecondsOk(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= TEAMS_STILL_WORKING_MIN_SECONDS && value <= TEAMS_STILL_WORKING_MAX_SECONDS;
+}
+/** The "still working" threshold of a Teams section, in milliseconds: the configured one when valid, else the default. */
+export function teamsStillWorkingAfterMs(section: unknown): number {
+  const value = typeof section === "object" && section !== null ? (section as Record<string, unknown>).stillWorkingAfterSeconds : undefined;
+  return (stillWorkingSecondsOk(value) ? value : TEAMS_STILL_WORKING_DEFAULT_SECONDS) * 1000;
 }
 
 /** The refusing problems of a section, as messages (warnings left out). */
@@ -781,6 +931,19 @@ function rememberConversation(conversationId: string, reference: Omit<TeamsConve
   writeConversationCache(file);
 }
 
+/**
+ * The conversation reference a reply or a typing indicator goes to: one this connector has heard from, in its tenant,
+ * on an allowlisted serviceUrl. Anything else throws.
+ */
+function replyReference(chatId: string, settings: TeamsSettings): TeamsConversationReference {
+  const conversations = readConversationCache().conversations;
+  const reference = !UNSAFE_KEYS.has(chatId) && Object.hasOwn(conversations, chatId) ? conversations[chatId] : undefined;
+  if (!reference) throw new Error("Teams has no conversation reference for this chat (replies need an inbound message first; proactive messages are not supported)");
+  if (reference.tenantId !== settings.tenantId) throw new Error("Teams conversation reference belongs to another tenant");
+  if (!isAllowedTeamsServiceUrl(reference.serviceUrl, settings.allowedServiceUrls)) throw new Error("Teams conversation reference serviceUrl is not allowlisted");
+  return reference;
+}
+
 // ---------------------------------------------------------------------------
 // Setup wizard
 // ---------------------------------------------------------------------------
@@ -853,6 +1016,11 @@ export const TEAMS_CONNECTOR: MindStoneConnector = {
   async startInbound(ctx, onMessage): Promise<ConnectorInboundHandle> {
     const settings = teamsSettings(ctx);
     if (!ctx.registerHttpRoute) throw new ConnectorConfigError("Teams needs the Gateway's HTTP server to receive activities; this host has none");
+    // #784: a "still working" threshold the config check would refuse (a hand-edited config) runs as the default; say so.
+    const stillWorking = (ctx.channelConfig as Record<string, unknown> | undefined)?.stillWorkingAfterSeconds;
+    if (stillWorking !== undefined && !stillWorkingSecondsOk(stillWorking)) {
+      process.stderr.write(`[mindstone-gateway] connector teams: channels.teams.stillWorkingAfterSeconds isn't a whole number of seconds from ${TEAMS_STILL_WORKING_MIN_SECONDS} to ${TEAMS_STILL_WORKING_MAX_SECONDS}, so the default (${TEAMS_STILL_WORKING_DEFAULT_SECONDS}) is used\n`);
+    }
     // Validate everything up front: bad metadata or credentials fail VISIBLY at startup.
     const keys = new BotFrameworkKeys(settings.openIdMetadataUrl);
     await keys.refresh();
@@ -895,6 +1063,27 @@ export const TEAMS_CONNECTOR: MindStoneConnector = {
       if (teamsActivityTenant(activity) !== settings.tenantId) return refuse(403, "activity tenant is not the configured tenant");
       if (!isAllowedTeamsServiceUrl(activity.serviceUrl, settings.allowedServiceUrls)) return refuse(403, "activity serviceUrl is not allowlisted");
 
+      // #786: a press of an approval card's button, verified above exactly as a message is. The host checks the rest
+      // (the allowed senders, the card, its holder, the approval) and its answer goes back within this request for
+      // Action.Execute; the Action.Submit fallback can't take a card back, so the host replies to it.
+      const cardAction = teamsCardActionOf(activity);
+      if (cardAction) {
+        const cardSeenKey = typeof activity.id === "string" ? `${cardAction.chatId}\n${activity.id}` : undefined;
+        if (cardSeenKey && seen.has(cardSeenKey)) return cardAction.form === "execute" ? cardInvokeAnswer({ outcome: "refused", text: TEAMS_CARD_REDELIVERED_TEXT }) : { status: 200 };
+        rememberConversation(cardAction.chatId, {
+          serviceUrl: activity.serviceUrl,
+          tenantId: settings.tenantId,
+          botId: typeof activity.recipient?.id === "string" ? activity.recipient.id : undefined,
+          conversationType: activity.conversation?.conversationType,
+        });
+        if (cardSeenKey) {
+          seen.add(cardSeenKey);
+          if (seen.size > SEEN_ACTIVITY_LIMIT) seen.delete(seen.values().next().value as string);
+        }
+        const answer = cardActionHandler ? await cardActionHandler(ctx, cardAction).catch((): ConnectorCardAnswer => ({ outcome: "refused", text: TEAMS_CARD_NO_HANDLER_TEXT, keepCard: true })) : { outcome: "refused" as const, text: TEAMS_CARD_NO_HANDLER_TEXT, keepCard: true };
+        return cardAction.form === "execute" ? cardInvokeAnswer(answer) : { status: 200 };
+      }
+
       const inbound = teamsActivityToInbound(activity);
       const conversationId = activity.conversation?.id;
       if (!inbound || typeof conversationId !== "string") return { status: 200 };
@@ -934,11 +1123,7 @@ export const TEAMS_CONNECTOR: MindStoneConnector = {
   async sendOutbound(ctx, message: ConnectorOutboundMessage): Promise<void> {
     const settings = teamsSettings(ctx);
     if (!message.chatId) throw new Error("Teams outbound requires chatId (conversation id)");
-    const conversations = readConversationCache().conversations;
-    const reference = !UNSAFE_KEYS.has(message.chatId) && Object.hasOwn(conversations, message.chatId) ? conversations[message.chatId] : undefined;
-    if (!reference) throw new Error("Teams has no conversation reference for this chat (replies need an inbound message first; proactive messages are not supported)");
-    if (reference.tenantId !== settings.tenantId) throw new Error("Teams conversation reference belongs to another tenant");
-    if (!isAllowedTeamsServiceUrl(reference.serviceUrl, settings.allowedServiceUrls)) throw new Error("Teams conversation reference serviceUrl is not allowlisted");
+    const reference = replyReference(message.chatId, settings);
 
     const token = await botToken(ctx, settings);
     const url = `${reference.serviceUrl.replace(/\/+$/, "")}/v3/conversations/${encodeURIComponent(message.chatId)}/activities`;
@@ -959,6 +1144,94 @@ export const TEAMS_CONNECTOR: MindStoneConnector = {
     await response.body?.cancel().catch(() => undefined);
     if (response.status === 401 || response.status === 403) botTokens.delete(botTokenKey(settings));
     if (!response.ok) throw new ConnectorHttpError(response.status, `Teams send failed: HTTP ${response.status}`);
+    // #786: an approval card goes as its own activity, right after the reply, so the outcome's edit replaces the card
+    // and never the reply's text. Never while replies wait for approval (a policy changed after the card was made). A
+    // card that can't be sent is logged and dropped: the reply has gone, and the approval stays on the Console's page.
+    if (message.card && (ctx.channelConfig as Record<string, unknown> | undefined)?.sendPolicy !== "approval_required") {
+      try {
+        const cardResponse = await fetch(url, {
+          method: "POST",
+          redirect: "error",
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            type: "message",
+            conversation: { id: message.chatId },
+            ...(reference.botId ? { from: { id: reference.botId } } : {}),
+            ...(message.inReplyToMessageId ? { replyToId: message.inReplyToMessageId } : {}),
+            attachments: [{ contentType: ADAPTIVE_CARD_CONTENT_TYPE, content: teamsApprovalCardJson(message.card) }],
+          }),
+        });
+        let sentId: string | undefined;
+        if (cardResponse.ok) {
+          try {
+            const answer = (await cardResponse.json()) as { id?: unknown };
+            if (typeof answer?.id === "string" && answer.id) sentId = answer.id;
+          } catch {
+            // no id: the outcome can't be shown on the card, only in its answer
+          }
+        } else {
+          await cardResponse.body?.cancel().catch(() => undefined);
+          process.stderr.write(`[mindstone-gateway] connector teams: an approval card wasn't sent (HTTP ${cardResponse.status}); the approval stays on the Console's Approvals page\n`);
+        }
+        if (sentId) noteTeamsCardActivity(connectorDataDir("teams"), message.card.cardId, sentId);
+      } catch (error) {
+        process.stderr.write(`[mindstone-gateway] connector teams: an approval card wasn't sent or noted (${error instanceof Error ? error.name : "error"}); the approval stays on the Console's Approvals page\n`);
+      }
+    }
+  },
+
+  // #786: the host's handler for card actions.
+  answerCardAction(handler): void {
+    cardActionHandler = handler;
+  },
+
+  // #786: a card's outcome for everyone in its chat: the card's activity edited to the outcome's text. The same checks
+  // as a reply; direct, never queued.
+  async editCard(ctx, target, answer): Promise<void> {
+    const settings = teamsSettings(ctx);
+    const reference = replyReference(target.chatId, settings);
+    const token = await botToken(ctx, settings);
+    const url = `${reference.serviceUrl.replace(/\/+$/, "")}/v3/conversations/${encodeURIComponent(target.chatId)}/activities/${encodeURIComponent(target.activityId)}`;
+    const response = await fetch(url, {
+      method: "PUT",
+      redirect: "error",
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        type: "message",
+        id: target.activityId,
+        conversation: { id: target.chatId },
+        ...(reference.botId ? { from: { id: reference.botId } } : {}),
+        attachments: [{ contentType: ADAPTIVE_CARD_CONTENT_TYPE, content: teamsAnswerCardJson(answer) }],
+      }),
+    });
+    await response.body?.cancel().catch(() => undefined);
+    if (response.status === 401 || response.status === 403) botTokens.delete(botTokenKey(settings));
+    if (!response.ok) throw new ConnectorHttpError(response.status, `Teams card edit failed: HTTP ${response.status}`);
+  },
+
+  // #784: a typing indicator while a turn runs. The same checks as a reply; sent directly by the caller, never queued.
+  async sendTyping(ctx, target): Promise<void> {
+    const settings = teamsSettings(ctx);
+    const reference = replyReference(target.chatId, settings);
+    const token = await botToken(ctx, settings);
+    const url = `${reference.serviceUrl.replace(/\/+$/, "")}/v3/conversations/${encodeURIComponent(target.chatId)}/activities`;
+    const response = await fetch(url, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(TYPING_TIMEOUT_MS),
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ type: "typing", conversation: { id: target.chatId }, ...(reference.botId ? { from: { id: reference.botId } } : {}) }),
+    });
+    await response.body?.cancel().catch(() => undefined);
+    if (response.status === 401 || response.status === 403) botTokens.delete(botTokenKey(settings));
+    if (!response.ok) throw new ConnectorHttpError(response.status, `Teams typing failed: HTTP ${response.status}`);
+  },
+
+  // #785: inline images are read with the Bot Framework token, sent only to the activity's serviceUrl (teams-files.ts).
+  async inboundImageToken(ctx): Promise<string> {
+    return botToken(ctx, teamsSettings(ctx));
   },
 
   async probe(ctx) {
