@@ -25,6 +25,11 @@ set -euo pipefail
 #   C7 a secret and a certificate together, and a certificate whose key is another's, fail VISIBLY at startup
 #   C8 the doctor: ready, a key file others can read, a key another user owns, a secret beside the certificate, an
 #      expired certificate
+#   CF a file in a 1:1 chat, with only a certificate (#837): an address with no tempauth is downloaded with a file token
+#      the stub issued for the download host's scope (<origin>/.default) in the bot's tenant (CF1) or in the file's own
+#      tenant, asked at that tenant's token endpoint (CF2); across a redirect to the storage host the token goes only
+#      to the first host (CF3); the bot token is never sent for a file, and no token request carries a client_secret
+#      (CF4); each file's text is in the stored conversation
 #   C9 no key text and no assertion in logs, status, audit, Test answers or doctor output
 # Binds gateway port base+152 and stub port base+153.
 
@@ -65,6 +70,8 @@ export TEAMS_CERT_GATEWAY_TOKEN="teams-cert-gateway-${RAND}"
 export TEAMS_CERT_ADMIN_TOKEN="teams-cert-admin-${RAND}"
 export STUB_TEAMS_PORT="${STUB_PORT}"
 export MINDSTONE_TEAMS_ALLOW_STUB=1
+# CF (#837): the stub stands in for SharePoint (127.0.0.1) and for the storage host a download redirects to (localhost).
+export MINDSTONE_TEAMS_STUB_FILES_ORIGIN="${STUB_URL},http://localhost:${STUB_PORT}"
 export TEAMS_CERT_APP_ID="11111111-2222-3333-4444-555555555555"
 export TEAMS_CERT_TENANT_ID="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 export STUB_TEAMS_APP_ID="${TEAMS_CERT_APP_ID}"
@@ -368,6 +375,100 @@ body_check 'b.test.ok === true && b.test.detail.includes("bot token acquired")' 
 cp "${BODY}" "${LOG_DIR}/test-ok.json"
 node -e 'const s=JSON.parse(process.argv[1]); process.exit(s.tokenRefusals===Number(process.argv[2]) ? 0 : 1)' "$(stats)" "${REFUSED_BEFORE}" || fail C5 "the stub refused one of the gateway's requests: $(stats)"
 echo "ok C5 a certificate alone: the connector starts, answers, and passes its Test"
+
+# --- CF: a file in a 1:1 chat is downloaded with a file token from the certificate (#837) ---
+CF_GATEWAY_URL="${GATEWAY_URL}" CF_SERVICE_URL="${SERVICE_URL}" CF_ALLOWED_AAD="${ALLOWED_AAD}" CF_DATA="${RUNTIME_DATA}" node --input-type=module - <<'NODE' || fail CF "see above"
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+const STUB = process.env.TEAMS_STUB_URL;
+const STORAGE = STUB.replace("127.0.0.1", "localhost");
+const TENANT = process.env.TEAMS_CERT_TENANT_ID;
+const OTHER_TENANT = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+const SCOPE = `${STUB}/.default`;
+const fail = (row, message) => { console.error(`FAIL (${row}): ${message}`); process.exit(1); };
+const get = async (path) => (await fetch(`${STUB}${path}`)).json();
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const walk = (dir) => readdirSync(dir).flatMap((name) => { const path = join(dir, name); return statSync(path).isDirectory() ? walk(path) : [path]; });
+const stored = (needle) => walk(process.env.CF_DATA).some((path) => readFileSync(path).includes(needle));
+// C4's deliberate requests (a client_secret, no assertion) came before: CF4 counts the token requests from here on.
+const tokenRequestsBefore = (await get("/_test/token-requests")).requests.length;
+
+await fetch(`${STUB}/_test/files`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ files: {
+  "cf1": { body: "CF1-BODY a file in the bot's tenant\n", contentType: "text/plain" },
+  "cf2": { body: "CF2-BODY a file in another tenant\n", contentType: "text/plain" },
+  "cf3": { location: `${STORAGE}/sharepoint/cf3-store?tempauth=CF3-STORAGE-GRANT` },
+  "cf3-store": { body: "CF3-BODY a file on the storage host\n", contentType: "text/plain" },
+} }) });
+
+/** Sends a 1:1 message with one file (its address has no tempauth); returns the first reply's text. */
+async function send(row, id, fileTenant) {
+  const conversation = `a:cert-file-${id}`;
+  const activity = {
+    type: "message", id: `m-${id}`, timestamp: new Date().toISOString(), serviceUrl: process.env.CF_SERVICE_URL, channelId: "msteams",
+    from: { id: "29:u", name: "Pat", aadObjectId: process.env.CF_ALLOWED_AAD }, recipient: { id: `28:${process.env.TEAMS_CERT_APP_ID}`, name: "bot" },
+    conversation: { id: conversation, conversationType: "personal", tenantId: TENANT }, channelData: { tenant: { id: TENANT } },
+    text: `${row} please read this`,
+    attachments: [{ contentType: "application/vnd.microsoft.teams.file.download.info", name: `${id}.txt`, content: { downloadUrl: `${STUB}/sharepoint/${id}`, fileType: "txt", ...(fileTenant ? { tenantId: fileTenant } : {}) } }],
+  };
+  const answer = await (await fetch(`${STUB}/_test/send`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target: `${process.env.CF_GATEWAY_URL}/api/messages`, activity }) })).json();
+  if (answer.status !== 200) fail(row, `the activity was answered ${answer.status}`);
+  for (let i = 0; i < 120; i += 1) {
+    const reply = (await get("/_test/sent")).sent.find((entry) => entry.conversationId === conversation);
+    if (reply) return String(reply.body?.text ?? "");
+    await sleep(250);
+  }
+  return fail(row, "no reply reached the Bot Connector");
+}
+const fileRequests = async (id) => (await get("/_test/file-requests")).requests.filter((entry) => entry.id === id);
+const fileTokens = async () => (await get("/_test/file-tokens")).tokens;
+const tokenFor = async (authorization) => (await fileTokens()).find((issued) => authorization === `Bearer ${issued.token}`);
+
+// CF1: the bot's tenant. The download carried a file token issued for the download host's scope there.
+{
+  const reply = await send("CF1", "cf1");
+  if (!reply.startsWith("Mock response")) fail("CF1", `the file wasn't read; the reply: ${JSON.stringify(reply)}`);
+  const requests = await fileRequests("cf1");
+  if (requests.length !== 1) fail("CF1", `${requests.length} download requests, want 1`);
+  const issued = await tokenFor(requests[0].authorization);
+  if (!issued || issued.scope !== SCOPE || issued.tenant !== "tenant") fail("CF1", `the download's token isn't a file token for ${SCOPE} in the bot's tenant: ${JSON.stringify(issued ?? requests[0].authorization?.slice(0, 22))}`);
+  if (!stored("CF1-BODY")) fail("CF1", "the file's text isn't in the stored conversation");
+  console.log("ok CF1 a file in the bot's tenant is downloaded with a file token for its host's scope");
+}
+// CF2: the file's own tenant, asked at that tenant's token endpoint (the stub checks the assertion's aud is that endpoint).
+{
+  const reply = await send("CF2", "cf2", OTHER_TENANT);
+  if (!reply.startsWith("Mock response")) fail("CF2", `the file wasn't read; the reply: ${JSON.stringify(reply)}`);
+  const requests = await fileRequests("cf2");
+  const issued = requests.length === 1 ? await tokenFor(requests[0].authorization) : undefined;
+  if (!issued || issued.scope !== SCOPE || issued.tenant !== OTHER_TENANT) fail("CF2", `the download's token isn't a file token from the file's tenant: ${JSON.stringify(issued)}`);
+  if (!stored("CF2-BODY")) fail("CF2", "the file's text isn't in the stored conversation");
+  console.log("ok CF2 a file in another tenant is downloaded with a token from that tenant's endpoint");
+}
+// CF3: a redirect to the storage host. The token goes to the download host only.
+{
+  const reply = await send("CF3", "cf3");
+  if (!reply.startsWith("Mock response")) fail("CF3", `the file wasn't read; the reply: ${JSON.stringify(reply)}`);
+  const first = await fileRequests("cf3");
+  const storage = await fileRequests("cf3-store");
+  if (first.length !== 1 || !(await tokenFor(first[0].authorization))) fail("CF3", "the download host's request carried no file token");
+  if (storage.length !== 1) fail("CF3", `${storage.length} storage requests, want 1`);
+  if (storage[0].host !== new URL(STORAGE).host) fail("CF3", `the redirect went to ${storage[0].host}, not the storage host`);
+  if (storage[0].authorization !== null) fail("CF3", "the file token was sent across the redirect to the storage host");
+  if (!stored("CF3-BODY")) fail("CF3", "the file's text isn't in the stored conversation");
+  console.log("ok CF3 across a redirect to the storage host, the token goes only to the download host");
+}
+// CF4: no file request carried the bot token or anything but a file token, and no token request a client_secret.
+{
+  const all = (await get("/_test/file-requests")).requests.filter((entry) => entry.authorization !== null);
+  for (const entry of all) if (!(await tokenFor(entry.authorization))) fail("CF4", `a file request carried something other than a file token (${entry.id})`);
+  const requests = (await get("/_test/token-requests")).requests.slice(tokenRequestsBefore);
+  if (requests.some((entry) => entry.credential !== "assertion")) fail("CF4", `a token request carried no assertion or a client_secret: ${JSON.stringify(requests.filter((entry) => entry.credential !== "assertion"))}`);
+  const fileAsks = requests.filter((entry) => entry.scope !== "https://api.botframework.com/.default");
+  if (fileAsks.length < 2 || fileAsks.some((entry) => entry.outcome !== "file")) fail("CF4", `the file token requests: ${JSON.stringify(fileAsks)}`);
+  console.log("ok CF4 only file tokens go to a file's host, and every token request is a certificate's");
+}
+NODE
+echo "ok CF a file in a 1:1 chat is downloaded with a file token from the certificate"
 
 # --- C6: the app registration's certificate changed ---
 curl -s -X POST -H 'content-type: application/json' --data "$(node -e 'console.log(JSON.stringify({pem:require("fs").readFileSync(process.argv[1],"utf8")}))' "${CERTS}/other.crt")" "${STUB_URL}/_test/cert" >/dev/null

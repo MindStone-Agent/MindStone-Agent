@@ -83,6 +83,11 @@ the doctor's not-both rule ignores an empty tokenFile (#480 closing pass)|packag
 the admin write check's not-both rule ignores an empty tokenFile (#480 closing pass)|packages/mindstone-gateway/src/connectors/teams.ts|  const hasSecret = teams.tokenEnv !== undefined {PIPE}{PIPE} teams.tokenFile !== undefined;|  const hasSecret = Boolean(teams.tokenEnv {PIPE}{PIPE} teams.tokenFile);
 the connector starts with an empty tokenFile beside a certificate (#480 final pass)|packages/mindstone-gateway/src/connectors/teams.ts|  const hasSecretRef = ctx.channelConfig.tokenEnv !== undefined {PIPE}{PIPE} ctx.channelConfig.tokenFile !== undefined;|  const hasSecretRef = Boolean(ctx.channelConfig.tokenEnv {PIPE}{PIPE} ctx.channelConfig.tokenFile);
 the unreadable-file refusal drops its advice for a doctor run as another user (#480 final pass)|packages/mindstone-core/src/channels/client-certificate.ts|; if this check runs as another user than the gateway's, run it as the gateway's user` };|` };
+the bot token sent as the file token (#837)|packages/mindstone-gateway/src/connectors/teams.ts|    return teamsFileToken(ctx, scope, tenantId);|    void scope; void tenantId; return botToken(ctx, teamsSettings(ctx));
+the file token asked for the Bot Framework scope (#837)|packages/mindstone-gateway/src/connectors/teams.ts|        scope,\n      }).toString(),\n    },\n    "file token",|        scope: scope && BOT_FRAMEWORK_SCOPE,\n      }).toString(),\n    },\n    "file token",
+the bot's tenant used for another tenant's file (#837)|packages/mindstone-gateway/src/connectors/teams.ts|  if (tenant === settings.tenantId.toLowerCase()) return settings.tokenUrl;|  if (tenant) return settings.tokenUrl;
+another tenant's file token asked with an assertion for the bot's endpoint (#837)|packages/mindstone-gateway/src/connectors/teams.ts|        ...teamsCredentialForm(ctx, settings, tokenUrl),|        ...teamsCredentialForm(ctx, settings),
+the file token sent across a redirect to another host (#837)|packages/mindstone-gateway/src/connectors/teams-files.ts|    if (bearer && url.host === start.host) headers.Authorization|    if (bearer) headers.Authorization
 EOT
 
 killed=0
@@ -120,8 +125,8 @@ PY
     echo "SURVIVED: ${name}"
   else
     killed=$((killed + 1))
-    # The first check that failed (C1 to C9), from the smoke's own FAIL line or the unit's assertion message.
-    echo "killed: ${name} ($(grep -m1 -E '^FAIL \(C[0-9]+\)|AssertionError' "${WORK}/smoke.log" | cut -c1-150))"
+    # The first check that failed (C1 to C9, CF1 to CF4), from the smoke's own FAIL line or the unit's assertion message.
+    echo "killed: ${name} ($(grep -m1 -E '^FAIL \(C[0-9A-Z]+\)|AssertionError' "${WORK}/smoke.log" | cut -c1-150))"
   fi
 done <<<"${MUTANTS}"
 if anchors_only; then anchors_finish teams-certificate "exactly once"; fi

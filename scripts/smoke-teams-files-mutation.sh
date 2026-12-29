@@ -77,6 +77,7 @@ an empty file goes in the block|packages/mindstone-gateway/src/connectors/teams-
 a message with only empty files gets no reply|packages/mindstone-gateway/src/index.ts|    else if (!userText && files.images.length === 0) userText = TEAMS_ATTACHMENT_ONLY_TEXT;|    else if (!userText && files.images.length === 0) return;
 the token wait has no time limit|packages/mindstone-gateway/src/connectors/teams-files.ts|        bearer = await untilAborted(options.token(`${start.origin}/.default`, tenantId), AbortSignal.timeout(options.tokenTimeoutMs ?? TEAMS_FILE_TOKEN_TIMEOUT_MS));|        bearer = await options.token(`${start.origin}/.default`, tenantId);
 a file-only message is dropped|packages/mindstone-gateway/src/connectors/teams.ts|  if (!text && files.length === 0 && images.length === 0) return undefined;|  if (!text && images.length === 0) return undefined;
+a client-secret install asks for a file token (#837)|packages/mindstone-gateway/src/connectors/teams.ts|  if (settings.credential.kind !== "certificate") return undefined;\n|  void "no credential check";\n
 EOT
 
 killed=0

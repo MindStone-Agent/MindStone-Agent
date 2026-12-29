@@ -96,6 +96,24 @@ export function teamsDownloadUrlProblem(downloadUrl: string): string | undefined
   return undefined;
 }
 
+/**
+ * Whether `scope` is one a file token may be asked for (#837): exactly `<origin>/.default`, the origin one whose
+ * address `teamsDownloadUrlProblem` takes (an https SharePoint host, or a named stub origin with the stub flag), as
+ * fetchTeamsAttachment asks for it. Anything else gets no token request.
+ */
+export function teamsFileTokenScopeOk(scope: string): boolean {
+  const suffix = "/.default";
+  if (typeof scope !== "string" || !scope.endsWith(suffix)) return false;
+  const origin = scope.slice(0, -suffix.length);
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  return url.origin === origin && teamsDownloadUrlProblem(`${origin}/`) === undefined;
+}
+
 /** Whether the address is pre-authorized: its query has a `tempauth` parameter (any case). */
 function preAuthorized(url: URL): boolean {
   return [...url.searchParams.keys()].some((key) => key.toLowerCase() === PRE_AUTHORIZED_PARAM);

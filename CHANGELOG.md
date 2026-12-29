@@ -6,6 +6,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Added
+- **A Teams install with a certificate downloads files from 1:1 chats with a file token** (#837). This lifts 0.3.22-beta's known limit that no file token was sent. From March 1, 2027, Microsoft accepts a file download only with a token from a certificate, a federated identity credential or a managed identity. With the certificate (#480), the gateway asks Entra for an app-only token for the file's host (`https://<host>/.default`), in the file's tenant (the conversation's when the file names none), at that tenant's token endpoint, with a client assertion whose audience is that endpoint. It sends the token only to that host, never across a redirect to another. Tokens are cached per host, tenant and credential until shortly before they expire, and each token and assertion is registered for redaction. A client-secret install never asks for a file token, so it still downloads only pre-authorized (`tempauth`) addresses, which Microsoft accepts until March 1, 2027. The Teams app's manifest also needs `File.ReadSelected.User` from January 15, 2027 (TEAMS_SETUP.md, step 8). `npm run smoke:teams-certificate` adds phase CF (rows CF1 to CF4: the bot's tenant, another tenant, a redirect to the storage host, only file tokens and only assertions), `npm run smoke:teams-files` adds FS (a client-secret install asks for no file token), and the mutation suites gain six mutants, each killed by its row.
+
 ### Changed
 - **TEAMS_SETUP's "What you need" lists the same outbound hosts as its "Outbound access" step.** It said three Microsoft hosts; since #785 the gateway also downloads files from a SharePoint host and follows image and file download redirects. Docs only.
 

@@ -334,8 +334,21 @@ if (PHASE === "main") {
     if (!replies.length || !String(replies[0]).startsWith("CHAT-REPLY-OK")) F("F9", `the reply: ${JSON.stringify(replies)}`);
     same("F9", (await fileRequests()).length, requests, "file requests for a group chat's file");
   }
-  // F1: no download in this phase carried an Authorization header (no file token until #480).
-  same("F1", (await fileRequests()).filter((r) => r.authorization !== null).length, 0, "file requests with an Authorization header");
+  // FS (#837): this gateway's credential is a client secret, so it never asks for a file token: no download in this
+  // phase carried an Authorization header, every token request was for the Bot Framework scope, and a file at an
+  // address with no tempauth is refused without a token request or a download.
+  {
+    const tokenAsks = async () => (await (await fetch(`${STUB}/_test/token-requests`)).json()).requests;
+    const asksBefore = (await tokenAsks()).length;
+    const requests = (await fileRequests()).length;
+    await refused("FS", activity(dm("fs"), "personal", "FS-MARK hello", [attachment("fs.txt", "small", { tempauth: false })]), UNAVAILABLE, "fs.txt", "FS-MARK");
+    same("FS", (await fileRequests()).length, requests, "file requests for an address with no tempauth");
+    const asks = await tokenAsks();
+    if (asks.length < 1) F("FS", "the stub recorded no token request at all, so the scope check below would prove nothing");
+    same("FS", asks.filter((r) => r.scope !== "https://api.botframework.com/.default").length, 0, "token requests for a scope other than Bot Framework's");
+    same("FS", asks.slice(asksBefore).length, asks.slice(asksBefore).filter((r) => r.outcome === "bot").length, "token requests during the refusal that weren't for the bot token");
+    same("FS", (await fileRequests()).filter((r) => r.authorization !== null).length, 0, "file requests with an Authorization header");
+  }
   console.log("main ok");
 } else if (PHASE === "approval") {
   await setFiles({ pdfbytes: { body: "%PDF", contentType: "application/pdf" }, fails: { status: 500 } });
