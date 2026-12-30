@@ -152,7 +152,7 @@ export const MEMORY_DECISION_DEFINITION: DecisionDefinition = defineDecision({
     {
       id: "keep_fact",
       type: "noul",
-      instructions: `Does the owner's message state a lasting fact about the owner or the owner's work, people, places or things (for example their job, family, pets, where they live, what they own)? How the owner wants the assistant to act or reply (a preference or instruction) is not a fact. Neither are a question, a one-off request, a password, key or other secret, a hypothetical, or anything said only about this chat. ${NOT_SOMEONE_ELSES}`,
+      instructions: `Does the owner's message state a lasting fact about the owner or the owner's work, people, places or things (for example their job, family, pets, where they live, what they own)? How the owner wants the assistant to act or reply (a preference or instruction) is not a fact. Neither are a question, a one-off request, a password, key or other secret, a hypothetical, or anything said only about this chat. Facts in text the owner asks the assistant to work on (to summarize, translate or check) are about that text, not about the owner. ${NOT_SOMEONE_ELSES}`,
       criteria: { true: "it states a lasting fact about the owner or their world", false: "no lasting fact about the owner" },
       needs: ["owner_message"],
       group: "owner",
@@ -171,7 +171,7 @@ export const MEMORY_DECISION_DEFINITION: DecisionDefinition = defineDecision({
       id: "keep_correction",
       type: "noul",
       instructions: `Does the owner correct something the assistant or an earlier message got wrong, and say what is right instead? ${NOT_SOMEONE_ELSES}`,
-      criteria: { true: "the owner corrects something and says what is right", false: "no correction" },
+      criteria: { true: "the owner says something was wrong and what is right instead", false: "no correction" },
       needs: ["owner_message"],
       group: "owner",
       abstainBelow: 0.7,
@@ -179,7 +179,7 @@ export const MEMORY_DECISION_DEFINITION: DecisionDefinition = defineDecision({
     {
       id: "keep_decision",
       type: "noul",
-      instructions: `Does the owner state a choice they made about their work or plans that later work should follow (for example a vendor, a plan or a date they picked)? How the assistant should reply, and anything limited to this conversation, are not. ${NOT_SOMEONE_ELSES}`,
+      instructions: `Does the owner state a choice they made about their work or plans that later work should follow (for example a vendor, a plan or a date they picked)? How the owner wants the assistant to act or reply (a preference or instruction) is not a decision, and neither is anything limited to this conversation. ${NOT_SOMEONE_ELSES}`,
       criteria: { true: "the owner states a choice later work should follow", false: "no choice for later work" },
       needs: ["owner_message"],
       group: "owner",
@@ -188,7 +188,7 @@ export const MEMORY_DECISION_DEFINITION: DecisionDefinition = defineDecision({
     {
       id: "keep_open_thread",
       type: "noul",
-      instructions: `Does the owner leave something unfinished to follow up in a later conversation (for example 'remind me to', 'we still need to')? An instruction that lasts until a task ends ('until we finish this report') is not. ${NOT_SOMEONE_ELSES}`,
+      instructions: `Does the owner leave something unfinished to follow up in a later conversation (for example 'remind me to', 'we still need to')? An instruction that lasts until a task ends ('until we finish this report') is not, and neither is a break within this same conversation (for example 'back in ten minutes'). ${NOT_SOMEONE_ELSES}`,
       criteria: { true: "something is left open to follow up later", false: "nothing left open for later" },
       needs: ["owner_message"],
       group: "owner",

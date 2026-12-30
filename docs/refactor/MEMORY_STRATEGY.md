@@ -490,11 +490,11 @@ Wire-compatible with the Arbiter engine's /v1/systemone protocol as of arbiter c
 
 | Question | Type | Band | Request | Maps |
 |---|---|---|---|---|
-| `keep_fact` | noul: a lasting fact about the owner or their work, people, places or things (not how they want the assistant to act) | 0.7 | group `owner` (state `owner_message` only) | a kept `fact` |
+| `keep_fact` | noul: a lasting fact about the owner or their work, people, places or things (not how they want the assistant to act, and not facts in text the owner hands over to summarize, translate or check) | 0.7 | group `owner` (state `owner_message` only) | a kept `fact` |
 | `keep_preference` | noul: how the owner likes things done across conversations (not an instruction limited to this one) | 0.7 | group `owner` | a kept `preference` |
-| `keep_correction` | noul: the owner corrects something and says what is right | 0.7 | group `owner` | a kept `correction` |
-| `keep_decision` | noul: a choice the owner made that later work should follow | 0.7 | group `owner` | a kept `decision` |
-| `keep_open_thread` | noul: something left to follow up in a later conversation | 0.7 | group `owner` | a kept `open_thread` |
+| `keep_correction` | noul: the owner says something was wrong and what is right instead | 0.7 | group `owner` | a kept `correction` |
+| `keep_decision` | noul: a choice the owner made that later work should follow (a preference or instruction about the assistant is not one) | 0.7 | group `owner` | a kept `decision` |
+| `keep_open_thread` | noul: something left to follow up in a later conversation (not a break within this one) | 0.7 | group `owner` | a kept `open_thread` |
 | `importance` | score: minor, useful, important | 0.6 | group `owner` | the importance of every kind kept, read as 0.2, 0.5, 0.8; uncertain is 0.5 (it ranks and decides nothing) |
 | `this_conversation_only` | noul: does the owner limit an instruction to this conversation ("for now", "in this chat", "for the rest of this chat", "until we finish")? "Always", "from now on", "every time", "never" and "I prefer" are no limit | 0.7 | group `owner` | a certain yes drops a preference, correction, decision or open thread (`dropped`; nothing left: `conversation_only`); a fact is kept |
 | `lasting_instruction` | noul: does the owner say how the assistant should act in later conversations too? | 0.7 | group `owner` | recorded with the answers; it decides nothing yet |
