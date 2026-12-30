@@ -96,6 +96,8 @@ LM27 the writer not told about someone else's words|packages/mindstone-core/src/
 LM28 the loop goes on after a writer failure|packages/mindstone-gateway/src/memory-learning.ts|        record.writer = { model: writer, purpose: "memory_writer", durationMs: this.#now() - writerStarted, error: message };\n        break;|        record.writer = { model: writer, purpose: "memory_writer", durationMs: this.#now() - writerStarted, error: message };\n        continue;|memory-learning|U25 writer failure: the loop stops there
 LM29 the loop goes on after a classification refusal|packages/mindstone-gateway/src/memory-learning.ts|          record.writer = { model: writer, reason: error instanceof Error ? error.message : "refused" };\n          break;|          record.writer = { model: writer, reason: error instanceof Error ? error.message : "refused" };\n          continue;|memory-learning|U25 classification refusal: the loop stops there
 LM30 a writer failure hidden behind an empty note|packages/mindstone-gateway/src/memory-learning.ts|    const failedWriter = records.find((r) => r.outcome === "writer_failed");|    const failedWriter: KindRecord {PIPE} undefined = undefined;|memory-learning|U25 empty, then a writer failure: the loop stops there
+LM32 a decision failure blamed on a writer|packages/mindstone-gateway/src/memory-learning.ts|    const pauseWho = outcome === "failed" ? "The decision model failed" :|    const pauseWho = (outcome as string) === "no outcome is this" ? "The decision model failed" :|memory-learning|U25 a decision failure's text names the decision model
+LM33 the old top-level fields from the first kind, not the outcome's|packages/mindstone-gateway/src/memory-learning.ts|      const first = records.find((r) => r.outcome === "kept") ?? records.find((r) => r.outcome === top) ?? records[0]!;|      const first = records.find((r) => r.outcome === "kept") ?? records[0]!;|memory-learning|U25 empty, then a writer failure: the loop stops there
 LM31 the refusing writer and its reason not at the top|packages/mindstone-gateway/src/memory-learning.ts|    const legacy: Record<string, unknown> = top === "skipped_classification" ?|    const legacy: Record<string, unknown> = (top as string) === "no outcome is this" ?|memory-learning|U25 classification refusal: the loop stops there
 EOT
 
@@ -108,8 +110,8 @@ while IFS='|' read -r name file find replace smoke row; do
   # The last mutant was a package's: its build is still in dist, so build the restored sources before this one runs.
   if [[ "${built_mutant:-0}" == 1 ]] && ! anchors_only && [[ "${file}" != packages/* ]]; then
     build || { echo "the restored copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+    built_mutant=0
   fi
-  built_mutant=0
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import sys
 unescape = lambda value: value.replace("\\n", "\n").replace("{PIPE}", "|")

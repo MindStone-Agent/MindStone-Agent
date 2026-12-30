@@ -349,8 +349,18 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
     const m = e?.metadata ?? {};
     const outcomes = (m.decisions ?? []).map((d) => d.outcome).join();
     const pauses = top === "writer_failed";
-    if (n !== writes.length || outcomes !== want || m.outcome !== top || pauses !== (m.pausedForMs > 0) || pauses !== /learning pauses for \d+ s/.test(e?.text ?? "")
+    if (n !== writes.length || outcomes !== want || m.outcome !== top || pauses !== (m.pausedForMs > 0) || pauses !== /A writer failed, so learning pauses for \d+ s/.test(e?.text ?? "")
+      || (name === "empty, then a writer failure" && (m.decision?.keep !== "correction" || !/writer down/.test(String(m.writer?.error ?? ""))))
       || (top === "skipped_classification" && (m.model !== "stub/w" || !/no_scope|restricted|refused/i.test(String(m.reason ?? ""))))) bad.push(`U25 ${name}: the loop stops there: ` + JSON.stringify({ calls: n, outcomes, m, text: e?.text }));
+  }
+  // The decision model's own failure pauses learning too; its text names the decision model, not a writer.
+  {
+    const events = [];
+    const q = new MemoryLearningQueue({ decide: async () => { throw new Error("backend down"); }, call: async () => { throw new Error("no writer is called"); }, appendEvent: (e) => events.push(e), indexWritten: () => {} });
+    q.enqueue({ config: { routing: { backgroundDecisionModel: "stub/d", backgroundWriterModel: "stub/w", pi }, memory: { implicitLearning: { enabled: true } } }, sessionKey: "s", agentId: "default", runId: "r", userEntry: { id: "u25d", role: "user", text: "My studio is on Pine Street." }, assistantEntry: { id: "a25d", role: "assistant", text: "Noted." }, recalledMemoryIds: [] });
+    await q.idle();
+    const e = events.at(-1);
+    if (e?.metadata?.outcome !== "failed" || !(e.metadata.pausedForMs > 0) || !/The decision model failed, so learning pauses for \d+ s/.test(e.text ?? "") || /writer/i.test(e.text ?? "")) bad.push("U25 a decision failure's text names the decision model: " + JSON.stringify({ outcome: e?.metadata?.outcome, text: e?.text }));
   }
   if (prevRuntime === undefined) delete process.env.MINDSTONE_AGENT_RUNTIME_DIR; else process.env.MINDSTONE_AGENT_RUNTIME_DIR = prevRuntime;
 }

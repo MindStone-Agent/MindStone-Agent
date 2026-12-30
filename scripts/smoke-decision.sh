@@ -737,7 +737,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     p.on("close", (code) => resolve({ code, out }));
   });
   stubProc.kill();
-  if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v3 [0-9a-f]{12}\): \d+\/47 cases pass/.test(runOut.out) || !/FAIL at least 16 of 19 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
+  if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v3 [0-9a-f]{12}\): \d+\/47 cases pass/.test(runOut.out) || !/FAIL at least 16 of 19 lasting/.test(runOut.out) || !/reported: (PASS|FAIL) no preference or correction kept/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
   // D13c: the header, as the runner reads it from the stub and from git in the tree it runs in.
   const gitOr = (...a) => { try { return execFileSync("git", a, { cwd: process.cwd(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return null; } };
   const headCommit = gitOr("rev-parse", "HEAD");
@@ -773,7 +773,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   await flip.close();
   const lines13 = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
   const byType = (t) => lines13.filter((l) => l.type === t);
-  if (twice.code !== 2 || !/DIFFER between passes: nothing-thanks$/m.test(twice.out) || byType("header").length !== 2 || byType("case").length !== 94 || byType("bar").length !== 2
+  if (twice.code !== 2 || !/DIFFER between passes: nothing-thanks$/m.test(twice.out) || byType("header").length !== 2 || byType("case").length !== 94 || byType("bar").length !== 2 || !byType("bar").every((l) => Array.isArray(l.reported) && l.reported[0]?.label === "no preference or correction kept that the gold doesn't list or allow")
     || JSON.stringify(byType("repeat")[0]?.differ) !== '["nothing-thanks"]' || !byType("case").every((l) => typeof l.owner === "string" && Array.isArray(l.kept) && typeof l.passed === "boolean" && l.answers && (l.outcome === "skipped" || MEMORY_DECISION_DEFINITION.questions.every((q) => typeof l.answers[q.id]?.probability === "number")))) bad.push("D13c --repeat 2 exits 2 on a case that differs, and --log holds 2 headers, 94 cases and 2 bars: " + JSON.stringify({ code: twice.code, tail: twice.out.slice(-300), types: lines13.map((l) => l.type).join() }));
 }
 

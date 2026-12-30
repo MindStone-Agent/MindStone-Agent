@@ -286,7 +286,9 @@ export class MemoryLearningQueue {
                     : outcome === "skipped_classification"
                     ? `Memory decision: skipped by data classification (${String(detail.reason ?? "not cleared")}); nothing was sent.`
                     : `Memory decision: ${outcome.replace("_", " ")}, so nothing was kept.`;
-    const paused = typeof detail.pausedForMs === "number" ? ` A writer failed, so learning pauses for ${Math.round(detail.pausedForMs / 1000)} s.` : "";
+    // Which model's failure paused learning: the decision model's own (`failed`), else a writer's.
+    const pauseWho = outcome === "failed" ? "The decision model failed" : (Array.isArray(detail.decisions) && (detail.decisions as KindRecord[]).some((r) => r.outcome === "writer_failed")) ? "A writer failed" : "A model failed";
+    const paused = typeof detail.pausedForMs === "number" ? ` ${pauseWho}, so learning pauses for ${Math.round(detail.pausedForMs / 1000)} s.` : "";
     // Every decision that ran says plainly that its bands are not calibrated.
     const text = `${base}${paused} The decision model is not calibrated.`;
     try {
@@ -394,7 +396,8 @@ export class MemoryLearningQueue {
     const dropped = outcome.dropped;
     // The first kept kind's decision and id, kept for one release beside `decisions`, for readers of the old record.
     const recordOf = (top: Outcome, extra: Record<string, unknown> = {}) => {
-      const first = records.find((r) => r.outcome === "kept") ?? records[0]!;
+      // Nothing kept: the record the outcome came from (a writer failure after an empty note is that failure's).
+      const first = records.find((r) => r.outcome === "kept") ?? records.find((r) => r.outcome === top) ?? records[0]!;
       const { outcome: _o, learnedId, writer: firstWriter, ...decision } = first;
       this.#record(turn, top, { ...decisionCall, decisions: records, dropped, decision, ...(learnedId ? { learnedId } : {}), ...(firstWriter ? { writer: firstWriter } : {}), ...extra });
     };
