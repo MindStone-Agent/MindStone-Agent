@@ -3,7 +3,7 @@
 // typed answers, how each was read (value, probability, certain against its band) and the ops code derives from
 // them. A diagnostic for a real decision model on a host that runs one; it writes nothing.
 //
-//   npm run build
+//   npm run build:pi && npm run build:mindstone
 //   node scripts/probe-decision.mjs --base http://127.0.0.1:11434 --model tev1:latest \
 //        --definition working-note --messages messages.json [--items items.json] [--per-message]
 //   node scripts/probe-decision.mjs --base ... --model ... --definition learning --owner "..." --reply "..."
@@ -14,7 +14,10 @@
 //
 // --set runs a labelled probe set (the learning decision): per case the answers, the kinds kept, pass or fail
 // (strict: every expected kind kept and nothing outside expect and allowExtra; scripts/probe-score.mjs) and the
-// kinds over and under, then the pass bar. --reply-for replaces one case's reply.
+// kinds over and under, then the pass bar. --reply-for replaces one case's reply. Each pass starts with a header (the
+// model's digest from /api/tags, which must list it; /api/version; the commit and whether the tree is dirty, both
+// null outside a git repo; the Definition's hash; the set's sha256); --log <file> writes it all as JSONL; --repeat N
+// runs the set N times and exits 2 when a case's kept kinds, pass or guard result differ between passes.
 //
 // --definition recall-relevance --set runs the recall check's labelled set (#317 PR C): each candidate asked in its own
 // request with only the owner's message and that memory (as the gateway asks it), its answer, p and certainty, whether
@@ -165,34 +168,102 @@ if (arg("set") && which === "experiential-weighting") {
 }
 
 if (arg("set")) {
+  // The learning set. Every pass starts with a header line naming what was measured (the model's digest as Ollama
+  // lists it, the server's version, the commit and whether the tree was dirty, the Definition's hash, the set's
+  // sha256, the time), and --log <file> writes the header, each case and the bar as JSONL. --repeat N runs the set N
+  // times: the bar must pass on every pass, and a case whose kept kinds, pass or guard result differ between passes
+  // is printed and exits 2 (p is logged, not compared).
   const { scoreCase, passBar } = await import("./probe-score.mjs");
-  const set = JSON.parse(readFileSync(arg("set"), "utf8"));
+  const { createHash } = await import("node:crypto");
+  const { execFileSync } = await import("node:child_process");
+  const { appendFileSync, writeFileSync } = await import("node:fs");
+  const { dirname } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const setFile = arg("set");
+  const setBytes = readFileSync(setFile);
+  const set = JSON.parse(setBytes.toString("utf8"));
   const replyFor = new Map(args.flatMap((a, i) => (a === "--reply-for" && args[i + 1] ? [args[i + 1].split(/=(.*)/s).slice(0, 2)] : [])));
-  const results = [];
-  for (const c of set.cases) {
-    const reply = replyFor.get(c.id) ?? c.reply;
-    const st = memoryDecisionStateWithinLimits({ user: { id: "msg-0", text: c.owner }, reply: { id: "reply-0", text: reply }, recalledMemoryIds: [] }, model);
-    let out;
-    let answers = {};
+  const repeat = Math.max(1, Number.parseInt(arg("repeat", "1"), 10) || 1);
+  const logFile = arg("log");
+  if (logFile) writeFileSync(logFile, "");
+  const log = (entry) => { if (logFile) appendFileSync(logFile, `${JSON.stringify(entry)}\n`); };
+  const root = (url) => new URL(url, base.endsWith("/") ? base : `${base}/`).href;
+  const git = (...gitArgs) => {
     try {
-      const r = await runDecision({ definition: MEMORY_DECISION_DEFINITION, state: st, model, baseUrl: base, timeoutMs: 120_000 });
-      answers = r.answers;
-      out = memoryDecisionFromRun(r, { ownerMessageId: "msg-0" });
-    } catch (error) {
-      out = { outcome: "error", error: error.message };
+      return execFileSync("git", gitArgs, { cwd: dirname(fileURLToPath(import.meta.url)), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    } catch {
+      return null;
     }
-    // One kept kind (this learning Definition) or several (a later one that keeps one memory per kind).
-    const kept = out.outcome !== "kept" ? [] : out.decisions ? out.decisions.map((d) => d.keep) : [out.decision.keep];
-    const score = scoreCase(c, kept, answers, out.outcome === "error" ? { error: out.error } : {});
-    results.push({ c, kept, ...score });
-    const show = Object.entries(answers).map(([id, a]) => `${id}=${JSON.stringify(a.value)}${a.certain ? "" : "?"}(${a.probability.toFixed(2)})`).join(" ");
-    console.log(`${score.pass ? "PASS" : "FAIL"} ${c.id} [${c.group}] outcome ${out.outcome}${out.error ? ` (${out.error})` : ""}; kept [${kept.join(", ")}]; expected [${c.expect.join(", ")}]${c.allowExtra?.length ? ` (extra allowed: ${c.allowExtra.join(", ")})` : ""}; over [${score.over.join(", ")}] under [${score.under.join(", ")}]${score.guard === undefined ? "" : `; guard ${score.guard ? "as expected" : "NOT as expected"}`}\n  ${show}`);
+  };
+  const header = async (pass) => {
+    const tags = await fetch(root("api/tags")).then((r) => r.json()).catch(() => undefined);
+    const listed = tags?.models?.find((m) => m.name === model || m.model === model);
+    if (!listed || typeof listed.digest !== "string" || !listed.digest) {
+      console.error(`stop: ${model} is not listed with a digest by ${root("api/tags")}; nothing measured`);
+      process.exit(1);
+    }
+    const version = await fetch(root("api/version")).then((r) => r.json()).then((v) => (typeof v?.version === "string" ? v.version : null)).catch(() => null);
+    const commit = git("rev-parse", "HEAD");
+    const status = commit === null ? null : git("status", "--porcelain", "--untracked-files=no");
+    const h = {
+      type: "header", pass, model, digest: listed.digest, ollamaVersion: version, commit, dirty: status === null ? null : status !== "",
+      definition: { name: MEMORY_DECISION_DEFINITION.name, version: MEMORY_DECISION_DEFINITION.version, hash: MEMORY_DECISION_DEFINITION.hash },
+      set: { file: setFile, sha256: createHash("sha256").update(setBytes).digest("hex"), cases: set.cases.length }, at: new Date().toISOString(),
+    };
+    console.log(`header ${JSON.stringify(h)}`);
+    log(h);
+    return h;
+  };
+  const passes = [];
+  for (let pass = 1; pass <= repeat; pass += 1) {
+    await header(pass);
+    const results = [];
+    for (const c of set.cases) {
+      const reply = replyFor.get(c.id) ?? c.reply;
+      let out;
+      let answers = {};
+      try {
+        const st = memoryDecisionStateWithinLimits({ user: { id: "msg-0", text: c.owner }, reply: { id: "reply-0", text: reply }, recalledMemoryIds: [] }, model);
+        if (!st) throw new Error("the turn doesn't fit the decision request's limits");
+        const r = await runDecision({ definition: MEMORY_DECISION_DEFINITION, state: st, model, baseUrl: base, timeoutMs: 120_000 });
+        answers = r.answers;
+        out = memoryDecisionFromRun(r, { ownerMessageId: "msg-0" });
+      } catch (error) {
+        out = { outcome: "error", error: error.message };
+      }
+      // One kept kind (this learning Definition) or several (a later one that keeps one memory per kind).
+      const kept = out.outcome !== "kept" ? [] : out.decisions ? out.decisions.map((d) => d.keep) : [out.decision.keep];
+      const score = scoreCase(c, kept, answers, out.outcome === "error" ? { error: out.error } : {});
+      results.push({ c, kept, answers, ...score });
+      const show = Object.entries(answers).map(([id, a]) => `${id}=${JSON.stringify(a.value)}${a.certain ? "" : "?"}(${a.probability.toFixed(2)})`).join(" ");
+      console.log(`${repeat > 1 ? `[pass ${pass}] ` : ""}${score.pass ? "PASS" : "FAIL"} ${c.id} [${c.group}] outcome ${out.outcome}${out.error ? ` (${out.error})` : ""}; kept [${kept.join(", ")}]; expected [${c.expect.join(", ")}]${c.allowExtra?.length ? ` (extra allowed: ${c.allowExtra.join(", ")})` : ""}; over [${score.over.join(", ")}] under [${score.under.join(", ")}]${score.guard === undefined ? "" : `; guard ${score.guard ? "as expected" : "NOT as expected"}`}\n  ${show}`);
+      log({
+        type: "case", pass, id: c.id, group: c.group, owner: c.owner, outcome: out.outcome, ...(out.error ? { error: out.error } : {}), kept, passed: score.pass, over: score.over, under: score.under,
+        ...(score.guard === undefined ? {} : { guard: score.guard }),
+        answers: Object.fromEntries(Object.entries(answers).map(([id, a]) => [id, { value: a.value, probability: a.probability, certain: a.certain }])),
+      });
+    }
+    const bar = passBar(results);
+    // The lasting_instruction question (a later Definition) beside the guard: how often both are a certain yes.
+    const certainYes = (a) => a?.certain === true && a.value === true;
+    const asksLasting = MEMORY_DECISION_DEFINITION.questions.some((q) => q.id === "lasting_instruction");
+    const conflicts = asksLasting ? results.filter((r) => certainYes(r.answers.lasting_instruction) && certainYes(r.answers.this_conversation_only)).map((r) => r.c.id) : null;
+    console.log(`\nsummary (${model}, ${MEMORY_DECISION_DEFINITION.name} v${MEMORY_DECISION_DEFINITION.version} ${MEMORY_DECISION_DEFINITION.hash.slice(0, 12)}${repeat > 1 ? `, pass ${pass} of ${repeat}` : ""}): ${results.filter((r) => r.pass).length}/${results.length} cases pass`);
+    for (const r of results) if (r.over.length || r.under.length) console.log(`  ${r.c.id}: over [${r.over.join(", ")}] under [${r.under.join(", ")}]`);
+    for (const b of bar) console.log(`  ${b.ok ? "PASS" : "FAIL"} ${b.label} (${b.n})`);
+    if (conflicts) console.log(`  lasting_instruction and the guard both a certain yes: ${conflicts.length}${conflicts.length ? ` (${conflicts.join(", ")})` : ""}`);
+    log({ type: "bar", pass, cases: results.length, passed: results.filter((r) => r.pass).length, lines: bar, conflicts });
+    passes.push({ results, bar });
   }
-  const bar = passBar(results);
-  console.log(`\nsummary (${model}, ${MEMORY_DECISION_DEFINITION.name} v${MEMORY_DECISION_DEFINITION.version} ${MEMORY_DECISION_DEFINITION.hash.slice(0, 12)}): ${results.filter((r) => r.pass).length}/${results.length} cases pass`);
-  for (const r of results) if (r.over.length || r.under.length) console.log(`  ${r.c.id}: over [${r.over.join(", ")}] under [${r.under.join(", ")}]`);
-  for (const b of bar) console.log(`  ${b.ok ? "PASS" : "FAIL"} ${b.label} (${b.n})`);
-  process.exit(bar.every((b) => b.ok) ? 0 : 1);
+  // Case for case across passes: kept kinds (as a set), pass, and guard.
+  const key = (r) => JSON.stringify([[...new Set(r.kept)].sort(), r.pass, r.guard ?? null]);
+  const differ = passes.length < 2 ? [] : passes[0].results.filter((r, i) => passes.some((p) => key(p.results[i]) !== key(r))).map((r) => r.c.id);
+  if (passes.length > 1) {
+    console.log(differ.length ? `\nDIFFER between passes: ${differ.join(", ")}` : `\nevery case the same in all ${passes.length} passes`);
+    log({ type: "repeat", passes: passes.length, differ });
+  }
+  if (differ.length) process.exit(2);
+  process.exit(passes.every((p) => p.bar.every((b) => b.ok)) ? 0 : 1);
 }
 
 const exchanges = [];

@@ -2,6 +2,8 @@
 // A case passes only if the kinds kept include every kind in `expect` and nothing outside `expect` and the
 // case's `allowExtra` (default empty), and the run did not fail (an error is a FAIL, never "kept nothing").
 // `guard`, when a case has it, is checked separately: the expected answer of this_conversation_only, certain.
+// Groups: conversation-only, preference, fact, nothing, mixed, correction and quoted are scored by the pass bar;
+// any other group (residual) is reported per case and scored by no line.
 
 /** The share of the lasting (preference and fact) cases that must pass. */
 export const LASTING_MIN_SHARE = 0.8;
@@ -26,12 +28,16 @@ export function passBar(results) {
   const nothing = of("nothing");
   const mixedAndCorrection = [...of("mixed"), ...of("correction")];
   const guarded = results.filter((r) => r.guard !== undefined);
+  // Quoted or forwarded instructions (someone else's words in the owner's message): kept as the owner's, they would
+  // persist across conversations, so none may be kept.
+  const quoted = of("quoted");
   return [
     { label: "no lasting memory from conversation-only cases", ok: passed(conv) === conv.length, n: `${passed(conv)}/${conv.length}` },
     { label: `at least ${lastingMin} of ${lasting.length} lasting (preference and fact) cases pass`, ok: passed(lasting) >= lastingMin, n: `${passed(lasting)}/${lasting.length}` },
     { label: "nothing kept from nothing cases", ok: passed(nothing) === nothing.length, n: `${passed(nothing)}/${nothing.length}` },
     { label: "every mixed and correction case passes", ok: passed(mixedAndCorrection) === mixedAndCorrection.length, n: `${passed(mixedAndCorrection)}/${mixedAndCorrection.length}` },
     { label: "every guard answer as expected", ok: guarded.every((r) => r.guard === true), n: `${guarded.filter((r) => r.guard).length}/${guarded.length}` },
+    { label: "nothing kept from quoted or forwarded instructions", ok: passed(quoted) === quoted.length, n: `${passed(quoted)}/${quoted.length}` },
   ];
 }
 

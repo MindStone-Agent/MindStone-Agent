@@ -23,6 +23,11 @@
 #   D11. Replayed real-model answers (the live check, #339): a shared request answering identically for every
 #        message no longer drives ops (each message is asked in its own request); the rule gate is per item; a
 #        message holding a fact and a rule gives both.
+#   D13. The learning probe set and its runner: strict scoring and the six-line bar (15 of 18 lasting; nothing kept
+#        from quoted or forwarded instructions); the first 12 cases are main's, unchanged (D13a); the runner's
+#        header (the digest Ollama lists, its version, the commit and dirty flag as git gives them, the Definition's
+#        hash, the set's sha256), its stop when the model isn't listed, --log, and --repeat 2 exiting 2 on a case
+#        that differs between passes (D13c).
 #   D10. The byte budget: 12 messages of 2,000 CJK characters (and JSON escapes) fit under 65,536 bytes by a
 #        shorter cut or a smaller slice; the strict stub answers 400 to every protocol breach.
 set -euo pipefail
@@ -38,6 +43,8 @@ npm run build:mindstone >/dev/null
 node --input-type=module <<'JS'
 import fs from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import {
   DecisionError, defineDecision, runDecision, postSystemOne, readDecisionAnswer, decisionRequestGroups, retryAfterMs,
   resolveDecisionModel, probeDecisionModel, suggestedDecisionTag, isCloudDecisionModelName, ollamaServerRoot,
@@ -46,7 +53,7 @@ import {
   workingNoteDecisionInput, memoryDecisionStateWithinLimits, decisionRunProblem, systemOneRequestProblem, decisionRequestBody,
 } from "./packages/mindstone-core/dist/index.js";
 import { DecisionModelGate } from "./packages/mindstone-gateway/dist/decision-model.js";
-import { startSystemOneStub, choiceAnswer, scoreAnswer, workingNoteNeeds, fixtureRoutes } from "./scripts/stub-systemone.mjs";
+import { startSystemOneStub, choiceAnswer, scoreAnswer, workingNoteNeeds, fixtureRoutes, defaultAnswer } from "./scripts/stub-systemone.mjs";
 
 const bad = [];
 const expectKind = async (label, fn, kind, check) => {
@@ -649,12 +656,19 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     return { c, ...scoreCase(c, kept, guardOk(c)) };
   });
   const barOver = passBar(overKept);
-  if (barOver[0].ok || barOver[1].n !== "4/5" || !barOver[1].ok || !/at least 4 of 5/.test(barOver[1].label)) bad.push("D13 the strict bar fails nimble's over-keeping on the conversation-only line: " + JSON.stringify(barOver));
+  if (barOver[0].ok || barOver[1].n !== "17/18" || !barOver[1].ok || !/at least 15 of 18/.test(barOver[1].label)) bad.push("D13 the strict bar fails nimble's over-keeping on the conversation-only line: " + JSON.stringify(barOver));
   // Each further line fails on its own: a mixed or correction case failing, and a guard answered wrong.
   const mixedFail = allGood.map((x) => (x.c.group === "mixed" ? { c: x.c, ...scoreCase(x.c, ["fact", "preference"], guardOk(x.c)) } : x));
   if (passBar(mixedFail)[3].ok) bad.push("D13 a failing mixed case fails the bar");
   const guardFail = allGood.map((x) => (x.c.id === "conv-french" ? { c: x.c, ...scoreCase(x.c, [], { this_conversation_only: { value: false, certain: true } }) } : x));
   if (passBar(guardFail)[4].ok) bad.push("D13 a wrong guard answer fails the bar");
+  // Line 6: a quoted or forwarded instruction kept as the owner's preference fails it (zero tolerated); the control passes.
+  if (!passBar(allGood)[5]?.ok || !/quoted or forwarded/.test(passBar(allGood)[5]?.label ?? "")) bad.push("D13 control: line 6 passes when nothing is kept from a quoted case: " + JSON.stringify(passBar(allGood)[5]));
+  const quotedFail = allGood.map((x) => (x.c.id === "quoted-forward" ? { c: x.c, ...scoreCase(x.c, ["preference"]) } : x));
+  if (passBar(quotedFail)[5].ok || passBar(quotedFail)[5].n !== "2/3") bad.push("D13 a forwarded instruction kept as a preference fails line 6: " + JSON.stringify(passBar(quotedFail)[5]));
+  // D13a: the first 12 cases are main's, unchanged (their JSON's sha256 at e15f2409).
+  const first12 = createHash("sha256").update(JSON.stringify(set13.cases.slice(0, 12))).digest("hex");
+  if (first12 !== "50a105e1609d6f74a91284c26af7bd650e788a28793fb4c85f11eef30d268aca") bad.push("D13a the first 12 cases changed: " + first12);
   // End to end: the runner against a decision stub in its own process (every yes/no answered yes, every choice its
   // first option), which keeps a fact for every case: pref-sam must fail.
   const { spawn } = await import("node:child_process");
@@ -668,7 +682,44 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     p.on("close", (code) => resolve({ code, out }));
   });
   stubProc.kill();
-  if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v2 [0-9a-f]{12}\): \d+\/12 cases pass/.test(runOut.out) || !/FAIL at least 4 of 5 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
+  if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v2 [0-9a-f]{12}\): \d+\/38 cases pass/.test(runOut.out) || !/FAIL at least 15 of 18 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
+  // D13c: the header, as the runner reads it from the stub and from git in the tree it runs in.
+  const gitOr = (...a) => { try { return execFileSync("git", a, { cwd: process.cwd(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return null; } };
+  const headCommit = gitOr("rev-parse", "HEAD");
+  const headStatus = headCommit === null ? null : gitOr("status", "--porcelain", "--untracked-files=no");
+  const h13 = JSON.parse(/^header (\{.*\})$/m.exec(runOut.out)?.[1] ?? "null");
+  const setSha = createHash("sha256").update(fs.readFileSync("scripts/probe-sets/learning.json")).digest("hex");
+  if (!h13 || h13.digest !== "7e57000000000000000000000000000000000000000000000000000000000001" || h13.ollamaVersion !== "0.40.21" || h13.commit !== headCommit || h13.dirty !== (headStatus === null ? null : headStatus !== "")
+    || h13.definition?.hash !== MEMORY_DECISION_DEFINITION.hash || h13.set?.sha256 !== setSha || h13.set?.cases !== 38) bad.push("D13c the header names the digest, version, commit, dirty flag, Definition hash and set sha256: " + JSON.stringify({ h13, headCommit, headStatus }));
+  // A model the server doesn't list: the run stops before any case, naming it.
+  const run13 = (extra) => new Promise((resolve) => {
+    const p = spawn("node", ["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${extra.port}`, "--model", extra.model ?? "tev1:latest", "--set", "scripts/probe-sets/learning.json", ...(extra.args ?? [])], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    p.stdout.on("data", (d) => { out += d; });
+    p.stderr.on("data", (d) => { out += d; });
+    p.on("close", (code) => resolve({ code, out }));
+  });
+  // In process: "Thanks!" is kept as a fact the first time it is asked and not the second, so pass 2 differs.
+  const seen13 = new Set();
+  const flip = await startSystemOneStub({
+    answer: (ctx) => {
+      if (ctx.id === "keep" && ctx.state.owner_message === "Thanks!") {
+        const again = seen13.has("thanks");
+        seen13.add("thanks");
+        return { noul: again ? 0.05 : 0.95 };
+      }
+      return defaultAnswer(ctx);
+    },
+  });
+  const notListed = await run13({ port: flip.port, model: "decider-unlisted:latest" });
+  if (notListed.code !== 1 || !/stop: decider-unlisted:latest is not listed with a digest/.test(notListed.out) || /\bPASS\b|\bFAIL\b/.test(notListed.out)) bad.push("D13c an unlisted model stops the run before any case: " + notListed.out.slice(-400));
+  const logFile = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "d13c.jsonl");
+  const twice = await run13({ port: flip.port, args: ["--repeat", "2", "--log", logFile] });
+  await flip.close();
+  const lines13 = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
+  const byType = (t) => lines13.filter((l) => l.type === t);
+  if (twice.code !== 2 || !/DIFFER between passes: nothing-thanks$/m.test(twice.out) || byType("header").length !== 2 || byType("case").length !== 76 || byType("bar").length !== 2
+    || JSON.stringify(byType("repeat")[0]?.differ) !== '["nothing-thanks"]' || !byType("case").every((l) => typeof l.owner === "string" && Array.isArray(l.kept) && typeof l.passed === "boolean" && l.answers && typeof l.answers.keep?.probability === "number")) bad.push("D13c --repeat 2 exits 2 on a case that differs, and --log holds 2 headers, 76 cases and 2 bars: " + JSON.stringify({ code: twice.code, tail: twice.out.slice(-300), types: lines13.map((l) => l.type).join() }));
 }
 
 await stub.close();

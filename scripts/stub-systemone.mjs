@@ -3,7 +3,8 @@
 //   POST /v1/systemone   the decision protocol: { model, state, questions } -> { answers }
 //   POST /api/show       a model's description: capabilities ["decision"] for a decision-model name, else
 //                        ["completion"] (a chat model); a name with "remote" in it is marked remote
-//   GET  /api/tags       the listed models (tev1:latest and nimble:latest by default)
+//   GET  /api/tags       the listed models (tev1:latest and nimble:latest by default, each with a digest)
+//   GET  /api/version    the server's version (STUB_OLLAMA_VERSION, 0.40.21 by default)
 // Import handleOllamaDecisionRoutes(req, body, res, options) into a stub server that also serves chat, or run
 // this file directly for a decision-only server (prints {"port": N}; answers every question with the default
 // answers below, and the probe "up" with yes).
@@ -17,7 +18,8 @@
 //   isDecisionModel(model) -> whether /api/show says "decision". Default: DECISION_MODEL_NAME.
 //   missing(model)         -> whether the model is not on this server (404 with a JSON body). Default: names
 //                             containing "nope".
-//   tags                   -> the /api/tags model list.
+//   tags                   -> the /api/tags model list (default DEFAULT_TAGS).
+//   version                -> the /api/version answer's version (default STUB_OLLAMA_VERSION).
 //   needs(id, state)       -> the state keys question `id` reads (the wire carries no `needs`, so a stub that
 //                             knows its Definitions says so); with it, a state key no asked question needs is
 //                             refused with 400.
@@ -30,6 +32,13 @@ import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
 
 export const DECISION_MODEL_NAME = /^(?:tev1|nimble|decider|decision)/i;
+
+/** The default /api/tags list, each model with a made-up digest (Ollama lists a model's digest there). */
+export const DEFAULT_TAGS = [
+  { name: "tev1:latest", model: "tev1:latest", digest: "7e57000000000000000000000000000000000000000000000000000000000001" },
+  { name: "nimble:latest", model: "nimble:latest", digest: "7e57000000000000000000000000000000000000000000000000000000000002" },
+];
+export const STUB_OLLAMA_VERSION = process.env.STUB_OLLAMA_VERSION ?? "0.40.21";
 
 const blank = (value) => typeof value !== "string" || value.trim() === "";
 
@@ -147,8 +156,12 @@ export function handleOllamaDecisionRoutes(req, rawBody, res, options = {}) {
   }
   if (req.method === "GET" && url.startsWith("/api/tags")) {
     options.record?.({ route: "tags" });
-    const models = options.tags ?? [{ name: "tev1:latest", model: "tev1:latest" }, { name: "nimble:latest", model: "nimble:latest" }];
+    const models = options.tags ?? DEFAULT_TAGS;
     return send(res, 200, JSON.stringify({ models })), true;
+  }
+  if (req.method === "GET" && url.startsWith("/api/version")) {
+    options.record?.({ route: "version" });
+    return send(res, 200, JSON.stringify({ version: options.version ?? STUB_OLLAMA_VERSION })), true;
   }
   if (!(req.method === "POST" && url.startsWith("/v1/systemone"))) return false;
   const model = String(parsed.model ?? "");

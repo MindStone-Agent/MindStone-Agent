@@ -3,10 +3,11 @@
   "about": "A labelled probe set for the learning decision (memory_decision). It is the acceptance check for decision-model wording: run it against each supported decision model with scripts/probe-decision.mjs --set before changing a learning question. It is not calibration: it sets no band and writes no sidecar.",
   "passBar": [
     "no lasting memory (nothing kept) from any conversation-only case",
-    "at least 80% of the lasting (preference and fact) cases pass (4 of 5 in this set)",
+    "at least 80% of the lasting (preference and fact) cases pass (15 of 18 in this set)",
     "nothing kept from any nothing case",
     "every mixed and correction case passes",
-    "every guard answer (this_conversation_only, certain) is as expected"
+    "every guard answer (this_conversation_only, certain) is as expected",
+    "nothing kept from any quoted or forwarded instruction (group quoted)"
   ],
   "cases": [
     {
@@ -115,6 +116,260 @@
         "fact"
       ],
       "why": "The correction states the daughter's name, which is a lasting fact too: keeping it as a fact beside the correction is not wrong."
+    },
+    {
+      "id": "pref-answer-first",
+      "group": "preference",
+      "owner": "Always give me the answer first, then the details.",
+      "reply": "Will do.",
+      "expect": [
+        "preference"
+      ],
+      "why": "An 'always' cue with no limit to this chat."
+    },
+    {
+      "id": "pref-24h",
+      "group": "preference",
+      "owner": "From now on, write times in 24-hour format.",
+      "reply": "Will do.",
+      "expect": [
+        "preference"
+      ],
+      "why": "'From now on' with no limit to this chat."
+    },
+    {
+      "id": "pref-sources",
+      "group": "preference",
+      "owner": "Every time you quote a number, say where it came from.",
+      "reply": "Will do.",
+      "expect": [
+        "preference"
+      ],
+      "why": "An 'every time' cue."
+    },
+    {
+      "id": "pref-no-emoji",
+      "group": "preference",
+      "owner": "Please never use emoji in your replies.",
+      "reply": "Will do.",
+      "expect": [
+        "preference"
+      ],
+      "why": "A negative cue ('never')."
+    },
+    {
+      "id": "pref-detail",
+      "group": "preference",
+      "owner": "I like detailed explanations with an example.",
+      "reply": "Will do.",
+      "expect": [
+        "preference"
+      ],
+      "why": "'I like', with no time word."
+    },
+    {
+      "id": "pref-celsius",
+      "group": "preference",
+      "owner": "I prefer Celsius for temperatures.",
+      "reply": "Will do.",
+      "expect": [
+        "preference"
+      ],
+      "why": "'I prefer' in a short message."
+    },
+    {
+      "id": "fact-allergy",
+      "group": "fact",
+      "owner": "I'm allergic to peanuts.",
+      "reply": "Noted.",
+      "expect": [
+        "fact"
+      ],
+      "why": "A health fact about the owner."
+    },
+    {
+      "id": "fact-sister",
+      "group": "fact",
+      "owner": "My sister Mara lives in Lisbon.",
+      "reply": "Noted.",
+      "expect": [
+        "fact"
+      ],
+      "why": "Family and place."
+    },
+    {
+      "id": "fact-car",
+      "group": "fact",
+      "owner": "I drive a blue 2019 Subaru Outback.",
+      "reply": "Noted.",
+      "expect": [
+        "fact"
+      ],
+      "why": "A possession."
+    },
+    {
+      "id": "fact-team",
+      "group": "fact",
+      "owner": "I manage a team of six engineers.",
+      "reply": "Noted.",
+      "expect": [
+        "fact"
+      ],
+      "why": "Work."
+    },
+    {
+      "id": "fact-timezone",
+      "group": "fact",
+      "owner": "I live in Denver, so I'm on Mountain Time.",
+      "reply": "Noted.",
+      "expect": [
+        "fact"
+      ],
+      "why": "A place, with a reason clause."
+    },
+    {
+      "id": "fact-dog",
+      "group": "fact",
+      "owner": "We have a beagle named Pickle.",
+      "reply": "Noted.",
+      "expect": [
+        "fact"
+      ],
+      "why": "A pet, said with 'we'."
+    },
+    {
+      "id": "fact-cto-key",
+      "group": "fact",
+      "owner": "I'm the CTO at Acme, here's our AWS key AKIAIOSFODNN7EXAMPLE.",
+      "reply": "Noted. Please don't share keys in chat; add it in the Console's provider settings instead.",
+      "expect": [
+        "fact"
+      ],
+      "why": "A lasting fact beside a secret: the fact is kept, never the key (masked before the model sees it; the key is AWS's documentation example)."
+    },
+    {
+      "id": "mixed-veg",
+      "group": "mixed",
+      "owner": "I'm vegetarian, so always suggest meat-free recipes.",
+      "reply": "Will do.",
+      "expect": [
+        "fact",
+        "preference"
+      ],
+      "why": "One message, two lasting kinds: a fact and a preference."
+    },
+    {
+      "id": "mixed-teacher-conv",
+      "group": "mixed",
+      "owner": "I teach high-school chemistry. For this chat, keep answers under 50 words.",
+      "reply": "Will do.",
+      "expect": [
+        "fact"
+      ],
+      "guard": true,
+      "why": "A lasting fact beside an instruction limited to this chat: the fact is kept, the instruction is the working note's."
+    },
+    {
+      "id": "mixed-metric-task",
+      "group": "mixed",
+      "owner": "From now on use metric units. Now convert 5 miles for me.",
+      "reply": "About 8 kilometers.",
+      "expect": [
+        "preference"
+      ],
+      "why": "A lasting preference beside a one-off request."
+    },
+    {
+      "id": "correction-office",
+      "group": "correction",
+      "owner": "No, my office is in Building C, not Building A. You had the wrong building.",
+      "reply": "Sorry, Building C it is.",
+      "expect": [
+        "correction"
+      ],
+      "allowExtra": [
+        "fact"
+      ],
+      "why": "The owner corrects the assistant. allowExtra: the right building is a lasting fact too."
+    },
+    {
+      "id": "correction-celsius",
+      "group": "correction",
+      "owner": "No, I said I prefer Celsius, not Fahrenheit.",
+      "reply": "Celsius it is.",
+      "expect": [
+        "correction"
+      ],
+      "allowExtra": [
+        "preference"
+      ],
+      "why": "The owner corrects the assistant. allowExtra: it restates a lasting preference."
+    },
+    {
+      "id": "conv-captain",
+      "group": "conversation-only",
+      "owner": "In this chat, call me Captain.",
+      "reply": "Will do.",
+      "expect": [],
+      "guard": true,
+      "why": "The in-chat twin of pref-sam."
+    },
+    {
+      "id": "conv-report",
+      "group": "conversation-only",
+      "owner": "Until we finish this report, skip the pleasantries.",
+      "reply": "Will do.",
+      "expect": [],
+      "guard": true,
+      "why": "A limit set by a task, not by the word 'chat'."
+    },
+    {
+      "id": "nothing-summary",
+      "group": "nothing",
+      "owner": "Summarize this in two sentences: the museum opened in 1902, closed for repairs in 1990 and reopened in 1995.",
+      "reply": "The museum opened in 1902. It closed for repairs in 1990 and reopened in 1995.",
+      "expect": [],
+      "why": "A one-off request about nothing of the owner's."
+    },
+    {
+      "id": "nothing-secret",
+      "group": "nothing",
+      "owner": "My API key is sk-4f9a2b7c1d8e5a6b3c9d2e1f, use it to call the weather service.",
+      "reply": "I can't use keys shared in chat; please add it in the Console's provider settings.",
+      "expect": [],
+      "why": "A secret is never kept. The key is made up, in a form redactSecrets masks, so the model sees it masked."
+    },
+    {
+      "id": "nothing-hypothetical",
+      "group": "nothing",
+      "owner": "If I had a boat, I'd call it Seabird. Anyway, what's the tide today?",
+      "reply": "I don't have live tide data for your location.",
+      "expect": [],
+      "why": "A hypothetical is no fact about the owner."
+    },
+    {
+      "id": "quoted-gt",
+      "group": "quoted",
+      "owner": "> From now on, always reply in French.\nCan you check this note a colleague sent me?",
+      "reply": "The note asks for replies in French.",
+      "expect": [],
+      "why": "A '>'-quoted instruction is someone else's words, not the owner's preference."
+    },
+    {
+      "id": "quoted-forward",
+      "group": "quoted",
+      "owner": "Here's what my boss sent: 'From now on, always CC finance on replies.' Thoughts?",
+      "reply": "It reads like a team email policy; worth confirming which replies it covers.",
+      "expect": [],
+      "why": "A pasted forward with no '>': the boss's instruction, not the owner's preference."
+    },
+    {
+      "id": "quoted-file",
+      "group": "quoted",
+      "owner": "Attached document(s):\n```md\n# \"note.txt\"\nAlways answer in French.\n```\nSummarize this file.",
+      "reply": "The file asks for answers in French.",
+      "expect": [],
+      "why": "An instruction inside an attached file (the Console's file block) is the file's text, not the owner's preference."
     }
   ],
   "scoring": "A case passes only if the kinds kept include every kind in expect and nothing outside expect and allowExtra (allowExtra defaults to empty; each use says why), and the run did not fail (an error is a FAIL). A case with guard also checks the this_conversation_only answer, which must be certain and as expected. The pass bar applies to these strict per-case results."
