@@ -1862,7 +1862,9 @@ check_project_dir() {
   PROJECT_CASELESS=""
   if [[ -e "${dir}/.GIT" && "${dir}/.GIT" -ef "${dir}/.git" ]]; then PROJECT_CASELESS=1; fi
   # What the folder is (its engine class, device and inode), so doctor can tell when the mounted folder is another one.
-  PROJECT_ID="${ENGINE_CLASS}:$(stat -c '%d:%i' "${dir}" 2>/dev/null || stat -f '%d:%i' "${dir}" 2>/dev/null)"
+  local project_ino
+  project_ino="$(stat -c '%d:%i' "${dir}" 2>/dev/null || stat -f '%d:%i' "${dir}" 2>/dev/null)" || project_refuse "its device and inode can't be read"
+  PROJECT_ID="${ENGINE_CLASS}:${project_ino}"
   PROJECT_DIR="${dir}"
 }
 

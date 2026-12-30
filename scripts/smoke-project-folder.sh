@@ -198,6 +198,8 @@ EOF
 cat >"${STUB}/stat" <<'EOF'
 #!/usr/bin/env bash
 last="${*: -1}"
+# STUB_STAT_INO_FAILS=<path>: the device and inode of that path can't be read.
+if [[ -n "${STUB_STAT_INO_FAILS:-}" && "${last}" == "${STUB_STAT_INO_FAILS}" && ( "$1 $2" == "-c %d:%i" || "$1 $2" == "-f %d:%i" ) ]]; then exit 1; fi
 if [[ "$1 $2" == "-c %u %g" || "$1 $2" == "-f %u %g" ]]; then
   ids="$(awk -F'\t' -v p="${last}" '$1 == p { print $2 " " $3; exit }' "${FAKE_OWNERS}")"
   # "UNREADABLE": the owner can't be read.
@@ -781,6 +783,9 @@ setting_at cfg-shell-locale-quote "${SHELLCMD} (core.pager = sh \$\"p\", local c
 # git older than 2.26 can't say where each setting comes from: the refusal says so.
 mkrepo "${P}/cfg-old-git"
 STUB_GIT_VERSION=2.25.1 GIT_CONFIG_GLOBAL="${TMP_DIR}/broken.gitconfig" refused_exact cfg-old-git "its git configuration can't be checked: git 2.25 is older than 2.26, which can't say where each setting comes from (git config --show-scope); update git" --project "${P}/cfg-old-git"
+# The folder's device and inode (what .env records for doctor) can't be read: refused, naming it, not stopped silently.
+mkrepo "${P}/ino-unreadable"
+STUB_STAT_INO_FAILS="${P}/ino-unreadable" refused_exact ino-unreadable "its device and inode can't be read" --project "${P}/ino-unreadable"
 # A hook that is itself in the folder: a hook that is a link to a file there (made or not), or the hooks folder a link
 # to a folder there. Refused, as core.hooksPath there is.
 HOOK_LINK_FIX="replace the link with a copy of what it points to, or remove it"

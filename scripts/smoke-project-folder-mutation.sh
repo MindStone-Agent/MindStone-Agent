@@ -538,6 +538,8 @@ installer_mutant I150 "(P16) no folder: .env" 'ROLLBACK_FILES=(compose.yml libre
 installer_mutant I153 "(P7) --no-project never touches the folder" '  if [[ "${no_project}" == "1" ]]; then
     PROJECT_DIR=""' '  if [[ "${no_project}" == "1" ]]; then
     PROJECT_DIR=""; d="$(env_get "${ENV_FILE}" MINDSTONE_PROJECT_DIR)"; [[ -z "${d}" ]] || : >"${d}/.touched"'
+# The folder's device and inode that can't be read: a refusal naming it, not a stop without a reason.
+installer_mutant I154 "(P6) ino-unreadable: refused" ' || project_refuse "its device and inode can'"'"'t be read"' ''
 installer_mutant I151 "(P17) git-no-version:" "\\3/p')\" || v=\"\"" "\\3/p')\""
 installer_mutant I152 "(P6) cfg-unreadable-no-version: refused" "\\2/p')\" || a=\"\"" "\\2/p')\""
 
@@ -754,10 +756,10 @@ if anchors_only; then anchors_finish project-folder "exactly once"; fi
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 281 everywhere; on a case-insensitive disk the 9 that only it can
+# Every mutant written above that this machine runs: 282 everywhere; on a case-insensitive disk the 9 that only it can
 # tell apart (I56-I58, I62-I64, I115, I128, S72), on a case-sensitive one S31, S87 and S89; and E2 where this user has
 # a second group.
-all=281
+all=282
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 9)); else all=$((all + 3)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 # The mutants not applicable on this git (above) are out of every count: the machine's total and a given expectation.
