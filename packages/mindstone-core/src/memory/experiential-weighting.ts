@@ -16,13 +16,13 @@
 import type { MindStoneConfig } from "../config/index.js";
 import type { MindStoneRuntimePaths } from "../paths/runtime.js";
 import { defineDecision, type DecisionDefinition } from "../decision/definition.js";
-import { ollamaModelDigest, type DecisionModelTarget } from "../decision/model.js";
+import { ollamaModelDigest, type DecisionModelTarget, type OllamaDigestReading } from "../decision/model.js";
 import { decisionRunProblem, type DecisionRun } from "../decision/runner.js";
 import { decisionModelSettings } from "./learning.js";
 import { recallCandidateMemoryText, recallCheckBounded } from "./recall-check.js";
 import { redactSecrets } from "./redact.js";
 import { textHolds } from "./text-holds.js";
-import { useCheckDigestPassed, useCheckMeasuredTable, useCheckTestTableSet, type UseCheckGroup, type UseCheckMeasurement } from "./use-check-measurements.js";
+import { USE_CHECK_MEASURED, useCheckDigestPassed, type UseCheckGroup, type UseCheckMeasurement } from "./use-check-measurements.js";
 
 /** The most of the reply a request carries (masked first); over it, its head and tail. */
 export const WEIGHTING_REPLY_MAX_CHARS = 4_000;
@@ -126,7 +126,7 @@ export async function useCheckDigestState(target: Pick<DecisionModelTarget, "bas
   const reading = await ollamaModelDigest({ baseUrl: target.baseUrl, model: target.model, timeoutMs: options.timeoutMs ?? 3_000, ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}) });
   if (!reading.ok) return { error: reading.reason, passed: {} };
   const live = useCheckLive();
-  const table = options.table ?? useCheckMeasuredTable();
+  const table = options.table ?? USE_CHECK_MEASURED;
   const passed: UseCheckDigestState["passed"] = {};
   for (const group of ["recall", "search"] as const) {
     const entry = useCheckDigestPassed(reading.digest, group, live, table);
@@ -135,8 +135,35 @@ export async function useCheckDigestState(target: Pick<DecisionModelTarget, "bas
   return { digest: reading.digest, passed };
 }
 
+/** Whether a turn's job runs the check, and how; or why not. */
+export type UseCheckRun =
+  | { run: true; byDefault: boolean; digest?: string; search: boolean }
+  | { run: false; why: "off" | "no_measured_digest" | "digest_unreadable" | "digest_not_measured" };
+
+/** Whether the job needs the digest at all: on by hand (for the record), or on by default with something measured. */
+export function useCheckNeedsDigest(settings: ExperientialWeightingSettings, table: readonly UseCheckMeasurement[] = USE_CHECK_MEASURED): boolean {
+  return settings.on && (!settings.byDefault || table.length > 0);
+}
+
+/**
+ * The run decision, pure: from the settings (experientialWeightingSettings), the digest reading (ollamaModelDigest, or
+ * undefined when not read) and the measured table. Off: not run. On by hand: run, every candidate asked, whatever the
+ * digest. On by default: run only when the digest is listed for recall hits (useCheckDigestPassed, with the live
+ * Definition, bands and echo threshold); search hits only when it is listed for them too. Nothing measured, a digest
+ * that can't be read, or one not listed: not run.
+ */
+export function useCheckRunFor(settings: ExperientialWeightingSettings, reading: OllamaDigestReading | undefined, table: readonly UseCheckMeasurement[] = USE_CHECK_MEASURED, live = useCheckLive()): UseCheckRun {
+  if (!settings.on || !settings.decision) return { run: false, why: "off" };
+  const digest = reading?.ok ? reading.digest : undefined;
+  if (!settings.byDefault) return { run: true, byDefault: false, ...(digest ? { digest } : {}), search: true };
+  if (table.length === 0) return { run: false, why: "no_measured_digest" };
+  if (!digest) return { run: false, why: "digest_unreadable" };
+  if (!useCheckDigestPassed(digest, "recall", live, table)) return { run: false, why: "digest_not_measured" };
+  return { run: true, byDefault: true, digest, search: Boolean(useCheckDigestPassed(digest, "search", live, table)) };
+}
+
 /** For doctor: the use check's switch, its decision model and, when it has one, its digest state. */
-export type UseCheckDoctorReading = { model: string; digest?: string; error?: string; passed: UseCheckGroup[]; testTable?: boolean };
+export type UseCheckDoctorReading = { model: string; digest?: string; error?: string; passed: UseCheckGroup[] };
 
 /** Doctor's reading (`mindstone doctor` and GET /admin/doctor): undefined when the check can't run at all (off, no or a refused model). */
 export async function useCheckDoctorReading(config: MindStoneConfig | undefined, paths?: MindStoneRuntimePaths, options: { timeoutMs?: number; fetchImpl?: typeof fetch } = {}): Promise<UseCheckDoctorReading | undefined> {
@@ -144,7 +171,7 @@ export async function useCheckDoctorReading(config: MindStoneConfig | undefined,
   if (!settings.on || !settings.decision) return undefined;
   try {
     const state = await useCheckDigestState(settings.decision, options);
-    return { model: settings.decision.name, ...(state.digest ? { digest: state.digest } : {}), ...(state.error ? { error: state.error } : {}), passed: (Object.keys(state.passed) as UseCheckGroup[]), ...(useCheckTestTableSet() ? { testTable: true } : {}) };
+    return { model: settings.decision.name, ...(state.digest ? { digest: state.digest } : {}), ...(state.error ? { error: state.error } : {}), passed: (Object.keys(state.passed) as UseCheckGroup[]) };
   } catch (error) {
     return { model: settings.decision.name, error: error instanceof Error ? error.message : String(error), passed: [] };
   }

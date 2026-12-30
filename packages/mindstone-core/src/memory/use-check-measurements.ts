@@ -30,34 +30,13 @@ export type UseCheckMeasurement = {
   groups: Partial<Record<UseCheckGroup, { falseUses: number; notUses: number; found: number; goldUses: number; records: [string, string] }>>;
 };
 
-/** The measured table. Empty until a digest passes. */
+/**
+ * The measured table. Empty until a digest passes. Only a real measurement goes in it: nothing outside this file
+ * (no setting, no environment variable) adds an entry.
+ */
 export const USE_CHECK_MEASURED: readonly UseCheckMeasurement[] = Object.freeze([]);
 
-/**
- * Tests only: a JSON array of entries added to the table, so a smoke can stand a stub's digest in for a measured one.
- * Each entry must still match the live Definition, bands and echo threshold. Doctor names it when it is set.
- */
-export const USE_CHECK_TEST_TABLE_ENV = "MINDSTONE_TEST_USE_CHECK_MEASURED";
-
 const DIGEST = /^[0-9a-f]{64}$/;
-
-/** The table the code reads: the measured one, plus the test entries when that variable is set and parses. */
-export function useCheckMeasuredTable(env: NodeJS.ProcessEnv = process.env): readonly UseCheckMeasurement[] {
-  const raw = env[USE_CHECK_TEST_TABLE_ENV];
-  if (!raw) return USE_CHECK_MEASURED;
-  try {
-    const extra = JSON.parse(raw) as unknown;
-    if (!Array.isArray(extra)) return USE_CHECK_MEASURED;
-    return [...USE_CHECK_MEASURED, ...(extra as UseCheckMeasurement[])];
-  } catch {
-    return USE_CHECK_MEASURED;
-  }
-}
-
-/** Whether the test table variable is set (doctor says so). */
-export function useCheckTestTableSet(env: NodeJS.ProcessEnv = process.env): boolean {
-  return Boolean(env[USE_CHECK_TEST_TABLE_ENV]);
-}
 
 /**
  * The entry that makes this digest measured for this group, or undefined: the digest is 64 hex and equal, the
@@ -67,7 +46,7 @@ export function useCheckDigestPassed(
   digest: string | undefined,
   group: UseCheckGroup,
   live: { hash: string; bands: { used: number; depended: number }; echoThreshold: number },
-  table: readonly UseCheckMeasurement[] = useCheckMeasuredTable(),
+  table: readonly UseCheckMeasurement[] = USE_CHECK_MEASURED,
 ): UseCheckMeasurement | undefined {
   if (typeof digest !== "string" || !DIGEST.test(digest)) return undefined;
   return table.find((entry) =>

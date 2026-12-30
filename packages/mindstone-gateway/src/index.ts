@@ -63,7 +63,7 @@ import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText,
 import { WorkingNoteMaintainer } from "./working-note.js";
 import { DecisionModelGate } from "./decision-model.js";
 import { recallCheckEventText, recallCheckForTurn } from "./recall-check.js";
-import { ExperientialWeightingQueue, countMemoryRead, memoryFeedbackToolForTurn, type WeightingShown } from "./experiential-weighting.js";
+import { ExperientialWeightingQueue, countMemoryRead, memoryFeedbackToolForTurn, useCheckTurnClassification, type WeightingShown } from "./experiential-weighting.js";
 import { workingNoteRewindChange } from "./working-note-rewind.js";
 import { todoPromptFor, todoToolsForTurn } from "./todo-tool.js";
 import { skillDescribeForTurn, skillLoadToolsForTurn, skillsCatalogForTurn } from "./skill-tool.js";
@@ -5095,6 +5095,8 @@ async function runConfiguredRouteUncounted(input: {
       const weighUser = [...entries].reverse().find((entry) => entry.role === "user");
       if (weighUser && learningSourceAllowed(weighUser.source) && !learningTurnHasOutsideText(entries, weighUser)) {
         const weighSettings = experientialWeightingSettings(input.config);
+        // Data classification (#324 PR 3): the same for a check that may run by default as for one turned on by hand.
+        const weighClassification = useCheckTurnClassification({ ...(classified ? { classified } : {}), settings: weighSettings, sessionKey: input.sessionKey });
         experientialWeighting.enqueue({
           config: input.config,
           paths: agentPaths,
@@ -5108,7 +5110,7 @@ async function runConfiguredRouteUncounted(input: {
           shown: useCheckShown,
           deferredReads: useCheckDeferredReads,
           source,
-          ...(classified && weighSettings.on ? { classification: backgroundClassification({ classified, models: [weighSettings.decisionModel], purpose: "experiential_weighting", sessionKey: input.sessionKey, memoryCap: true }) } : {}),
+          ...(weighClassification ? { classification: weighClassification } : {}),
         });
       }
     }

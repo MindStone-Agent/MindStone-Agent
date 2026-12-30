@@ -16,7 +16,7 @@ import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
-import { displayEmbeddingUrl, hostSetOllamaEmbeddingAddress, openAiEmbeddingAddressElsewhere, OPENAI_BASE_URL_NOT_READ, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialStateProblem, useCheckMeasuredTable, type UseCheckDoctorReading } from "../memory/index.js";
+import { displayEmbeddingUrl, hostSetOllamaEmbeddingAddress, openAiEmbeddingAddressElsewhere, OPENAI_BASE_URL_NOT_READ, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialStateProblem, USE_CHECK_MEASURED, type UseCheckDoctorReading } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { USER_AGENT_ID_PREFIX, agentIdCaseTwins, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
 import { unlistedUserAgentFolders } from "../paths/user-agent-index.js";
@@ -938,7 +938,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     check(checks, "warn", "memory.experientialWeighting.state", "Experiential weighting is paused: its state file can't be read", `${stateProblem}. No memory read, memory_feedback call or use check changes a weight until <dataDir>/memory-weights/state.json is fixed or moved aside (moving it aside loses the transcript chunks' and local documents' counts and the day's caps).`);
   }
   // The digests the use check is measured on (use-check-measurements.ts), as doctor names them.
-  const useCheckTable = useCheckMeasuredTable();
+  const useCheckTable = USE_CHECK_MEASURED;
   const measuredText = useCheckTable.length
     ? `the measured digests: ${useCheckTable.map((e) => `${e.tag} ${e.digest.slice(0, 12)} (${Object.keys(e.groups ?? {}).join(" and ")})`).join("; ")}`
     : "no decision model's digest has passed the use check's measurement yet";
@@ -950,7 +950,6 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     const g = (name: "recall" | "search") => entry.groups?.[name] ? `${name === "recall" ? "recalled and read memories" : "search hits"}: ${entry.groups[name]!.falseUses} false uses of ${entry.groups[name]!.notUses}, ${entry.groups[name]!.found} of ${entry.groups[name]!.goldUses} uses found` : undefined;
     return `${[g("recall"), g("search")].filter(Boolean).join("; ")}; each twice, at commit ${entry.commit.slice(0, 12)}`;
   };
-  const testNote = reading?.testTable ? "; a test table is set (MINDSTONE_TEST_USE_CHECK_MEASURED), so its digests count as measured" : "";
   const asks = "after an owner's reply, each memory the turn showed the agent (injected by auto-recall, shown by its memory search or read) is asked whether the reply used it and depended on it, and only a certain yes to both, not an echo of the owner's own words, counts as a use";
   if (weighting.refused) {
     check(checks, "warn", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off, the decision model is refused", `${writersText}. Decision model ${weighting.decisionModel} (${calibration}): ${weighting.refused.reason}. Fix: ${weighting.refused.fix}`);
@@ -960,20 +959,20 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   } else if (weighting.byDefault) {
     if (reading?.passed.includes("recall")) {
       const search = reading.passed.includes("search") ? "" : "; search hits are not asked about on this digest (not measured for them)";
-      check(checks, "pass", "memory.experientialWeighting", "Experiential weighting: the automatic use check is on by default", `${writersText}. Decision model ${weighting.decisionModel} (${digestOf(reading)}) passed the use check's measurement: ${measuredOf(reading.digest)}; ${asks}${search}${testNote}`);
+      check(checks, "pass", "memory.experientialWeighting", "Experiential weighting: the automatic use check is on by default", `${writersText}. Decision model ${weighting.decisionModel} (${digestOf(reading)}) passed the use check's measurement: ${measuredOf(reading.digest)}; ${asks}${search}`);
     } else if (reading?.error) {
-      check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off", `${writersText}. Decision model ${weighting.decisionModel}: its digest couldn't be read from its Ollama's /api/tags (${reading.error}), so the check stays off (${measuredText})${testNote}`);
+      check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off", `${writersText}. Decision model ${weighting.decisionModel}: its digest couldn't be read from its Ollama's /api/tags (${reading.error}), so the check stays off (${measuredText})`);
     } else if (reading) {
-      check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off", `${writersText}. Decision model ${weighting.decisionModel} (${digestOf(reading)}) has not passed the use check's measurement (${measuredText}); memory.experientialWeighting.enabled true turns it on by hand (the advanced-settings permission)${testNote}`);
+      check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off", `${writersText}. Decision model ${weighting.decisionModel} (${digestOf(reading)}) has not passed the use check's measurement (${measuredText}); memory.experientialWeighting.enabled true turns it on by hand (the advanced-settings permission)`);
     } else {
       check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check runs only on a measured digest", `${writersText}. Decision model ${weighting.decisionModel}: its digest was not read here, so this report can't say whether the check runs (${measuredText})`);
     }
   } else {
     const refusedByProbe = probe?.refused ? `; the decision model is refused (${probe.error ?? "not a decision model"}), so nothing is counted by it until it is fixed` : "";
     if (reading?.passed.includes("recall")) {
-      check(checks, refusedByProbe ? "warn" : "pass", "memory.experientialWeighting", "Experiential weighting: the automatic use check is on", `${writersText}. Decision model ${weighting.decisionModel} (${digestOf(reading)}), turned on by hand, passed the use check's measurement: ${measuredOf(reading.digest)}; ${calibration}; ${asks}${refusedByProbe}${testNote}`);
+      check(checks, refusedByProbe ? "warn" : "pass", "memory.experientialWeighting", "Experiential weighting: the automatic use check is on", `${writersText}. Decision model ${weighting.decisionModel} (${digestOf(reading)}), turned on by hand, passed the use check's measurement: ${measuredOf(reading.digest)}; ${calibration}; ${asks}${refusedByProbe}`);
     } else {
-      check(checks, "warn", "memory.experientialWeighting", "Experiential weighting: the automatic use check is on by hand, on a digest that has not passed its measurement", `${writersText}. Decision model ${weighting.decisionModel} (${digestOf(reading)}): it may count uses that weren't (${measuredText}); ${asks}${refusedByProbe}${testNote}`);
+      check(checks, "warn", "memory.experientialWeighting", "Experiential weighting: the automatic use check is on by hand, on a digest that has not passed its measurement", `${writersText}. Decision model ${weighting.decisionModel} (${digestOf(reading)}): it may count uses that weren't (${measuredText}); ${asks}${refusedByProbe}`);
     }
   }
 

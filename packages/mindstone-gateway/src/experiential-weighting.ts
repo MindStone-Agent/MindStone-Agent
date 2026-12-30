@@ -38,8 +38,11 @@ import {
   redactSecrets,
   resolveWeightableMemories,
   useCapReached,
-  useCheckDigestState,
-  useCheckMeasuredTable,
+  USE_CHECK_MEASURED,
+  backgroundClassification,
+  ollamaModelDigest,
+  useCheckNeedsDigest,
+  useCheckRunFor,
   weighInjectedMemories,
   withClassificationScope,
   withUsagePurpose,
@@ -50,7 +53,10 @@ import {
   type MindStoneConfig,
   type MindStoneRuntimePaths,
   type ShownMemory,
+  type ExperientialWeightingSettings,
   type TranscriptEntry,
+  type TurnClassification,
+  type UseCheckMeasurement,
   type WeightingOutcome,
   type WeightingVia,
 } from "@mindstone-agent/core";
@@ -269,7 +275,19 @@ export type WeightingDeps = {
   now?: () => Date;
   /** How the decision model's /api/tags is asked for its digest (tests stand in a fetch). Absent: the global fetch. */
   fetchImpl?: typeof fetch;
+  /** The measured table (unit tests stand one in through this constructor argument). Absent: USE_CHECK_MEASURED. */
+  measuredTable?: readonly UseCheckMeasurement[];
 };
+
+/**
+ * The classification a turn's use check job runs under (#324 PR 3): skipped above memory's level or above what the
+ * decision model is cleared for, else the scope its calls run in; none with classification off or the check unable
+ * to run. A check that may run by default gets it as one turned on by hand does (index.ts passes it to the queue).
+ */
+export function useCheckTurnClassification(input: { classified?: TurnClassification; settings: ExperientialWeightingSettings; sessionKey: string }): { skip?: string; scope?: ClassificationCallScope } | undefined {
+  if (!input.classified || !input.settings.on) return undefined;
+  return backgroundClassification({ classified: input.classified, models: [input.settings.decisionModel], purpose: "experiential_weighting", sessionKey: input.sessionKey, memoryCap: true });
+}
 
 type MemoryResult = { memoryId: string; chunkId: string; via: WeightingVia; outcome: WeightingOutcome | "capped" | "not_weightable" | "counted"; answers?: Record<string, { value: boolean; probability: number; certain: boolean }>; contradicted?: boolean };
 
@@ -340,30 +358,24 @@ export class ExperientialWeightingQueue {
             this.#countDeferredReads(turn, config);
             return;
           }
-          // On by default with no measured digest at all: nothing can pass, so the digest isn't asked for.
-          if (live.byDefault && useCheckMeasuredTable().length === 0) {
+          const table = this.#deps.measuredTable ?? USE_CHECK_MEASURED;
+          // The digest, read as each job starts (a tag pulled since the last turn is seen at once); not asked for on by
+          // default while nothing is measured, since nothing can pass.
+          const reading = useCheckNeedsDigest(live, table)
+            ? await ollamaModelDigest({ baseUrl: live.decision.baseUrl, model: live.decision.model, timeoutMs: 3_000, ...(this.#deps.fetchImpl ? { fetchImpl: this.#deps.fetchImpl } : {}) })
+            : undefined;
+          // Off by default on a digest that isn't measured (or can't be read): as with the switch off, the reads count.
+          const decision = useCheckRunFor(live, reading, table);
+          if (!decision.run) {
             this.#countDeferredReads(turn, config);
             return;
           }
-          // The digest, read as each job starts (a tag pulled since the last turn is seen at once).
-          const state = await useCheckDigestState(live.decision, this.#deps.fetchImpl ? { fetchImpl: this.#deps.fetchImpl } : {});
-          let mode: WeighMode;
-          if (live.byDefault) {
-            // On by default only on a digest measured for recall; otherwise off, as with the switch off.
-            if (!state.passed.recall) {
-              this.#countDeferredReads(turn, config);
-              return;
-            }
-            mode = { byDefault: true, ...(state.digest ? { digest: state.digest } : {}), search: Boolean(state.passed.search) };
-            if (turn.classification?.skip) {
-              // The check would run, but data classification skips this turn: nothing is sent (the digest read sent none of it).
-              this.#record(turn, "skipped_classification", { model: live.decision.name, reason: turn.classification.skip, byDefault: true, ...(state.digest ? { digest: state.digest.slice(0, 12) } : {}) });
-              return;
-            }
-          } else {
-            // On by hand: every candidate is asked, whatever the digest (doctor warns about an unmeasured one).
-            mode = { byDefault: false, ...(state.digest ? { digest: state.digest } : {}), search: true };
+          if (decision.byDefault && turn.classification?.skip) {
+            // The check would run, but data classification skips this turn: nothing is sent (the digest read sent none of it).
+            this.#record(turn, "skipped_classification", { model: live.decision.name, reason: turn.classification.skip, byDefault: true, ...(decision.digest ? { digest: decision.digest.slice(0, 12) } : {}) });
+            return;
           }
+          const mode: WeighMode = { byDefault: decision.byDefault, ...(decision.digest ? { digest: decision.digest } : {}), search: decision.search };
           const scope = turn.classification?.scope;
           await (scope ? withClassificationScope(scope, () => this.#weigh({ ...turn, config }, live.decision!, mode)) : this.#weigh({ ...turn, config }, live.decision!, mode));
         };
