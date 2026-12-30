@@ -960,7 +960,7 @@ check "(P12) a folder that was moved: refused, it doesn't exist" '[[ "${rc}" != 
 echo "== (P7) --no-project and --uninstall =="
 run "${M}" --no-project
 check "(P7) --no-project goes ahead even though the stored folder is gone" '[[ "${rc}" == 0 ]]'
-check "(P7) --no-project removes compose.project.yml, the caseless file and the four keys" '[[ ! -e "${M}/compose.project.yml" && ! -e "${M}/compose.project-caseless.yml" && -z "$(value "${M}" MINDSTONE_PROJECT_DIR)$(value "${M}" MINDSTONE_SANDBOX_UID)$(value "${M}" MINDSTONE_SANDBOX_GID)$(value "${M}" MINDSTONE_PROJECT_CASELESS)$(value "${M}" MINDSTONE_PROJECT_ID)" ]]'
+check "(P7) --no-project removes compose.project.yml, the caseless file and the five keys" '[[ ! -e "${M}/compose.project.yml" && ! -e "${M}/compose.project-caseless.yml" && -z "$(value "${M}" MINDSTONE_PROJECT_DIR)$(value "${M}" MINDSTONE_SANDBOX_UID)$(value "${M}" MINDSTONE_SANDBOX_GID)$(value "${M}" MINDSTONE_PROJECT_CASELESS)$(value "${M}" MINDSTONE_PROJECT_ID)" ]]'
 check "(P7) and the compose calls no longer carry it" '! grep "^docker compose " "${CALLS}" | grep -q "compose.project"'
 # --no-project on an install whose approved folder is there: the folder is left exactly as it was.
 N7="${S}/p7-no-project"
@@ -971,7 +971,7 @@ check "(P7) --no-project never touches the folder" '[[ "${rc}" == 0 && ! -e "${N
 before_game="$(tree_hash "${GAME}")"
 run "${A}" --uninstall
 check "(P7) --uninstall stops the stack with the project's files, so the sandbox is found" '[[ "${rc}" == 0 ]] && grep "^docker compose " "${CALLS}" | grep -q "compose.project.yml.* down"'
-check "(P7) --uninstall removes compose.project.yml and the four keys, and says a reinstall needs --project" '[[ ! -e "${A}/compose.project.yml" && ! -e "${A}/compose.project-caseless.yml" && -z "$(value "${A}" MINDSTONE_PROJECT_DIR)$(value "${A}" MINDSTONE_SANDBOX_UID)$(value "${A}" MINDSTONE_SANDBOX_GID)$(value "${A}" MINDSTONE_PROJECT_CASELESS)$(value "${A}" MINDSTONE_PROJECT_ID)" && "${out}" == *"a reinstall"*"needs --project again"* ]]'
+check "(P7) --uninstall removes compose.project.yml and the five keys, and says a reinstall needs --project" '[[ ! -e "${A}/compose.project.yml" && ! -e "${A}/compose.project-caseless.yml" && -z "$(value "${A}" MINDSTONE_PROJECT_DIR)$(value "${A}" MINDSTONE_SANDBOX_UID)$(value "${A}" MINDSTONE_SANDBOX_GID)$(value "${A}" MINDSTONE_PROJECT_CASELESS)$(value "${A}" MINDSTONE_PROJECT_ID)" && "${out}" == *"a reinstall"*"needs --project again"* ]]'
 check "(P7) --uninstall never touches the folder" '[[ "$(tree_hash "${GAME}")" == "${before_game}" ]]'
 
 echo "== (P10) the compose files, read as text =="
