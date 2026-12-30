@@ -555,7 +555,7 @@ done
 for id in ua-adm1abc ua-usr2abc ua-legacy1; do
   status="$(call GET "/admin/agents/${id}")"
   [[ "${status}" == 404 ]] || fail R6 "GET /admin/agents/${id} answered ${status}, not 404"
-  js 'b.ok === false && Object.keys(b).sort().join() === "error,ok"' || fail R6 "GET /admin/agents/${id} is not the plain unknown-endpoint refusal"
+  js 'b.ok === false && Object.keys(b).sort().join() === "code,error,ok" && b.code === "endpoint_not_found"' || fail R6 "GET /admin/agents/${id} is not the plain unknown-endpoint refusal"
   # The write routes (#674) don't resolve a User agent either: the same not_found as an id that isn't there.
   for method in PATCH DELETE; do
     status="$(call "${method}" "/admin/agents/${id}" '{"name":"x"}')"

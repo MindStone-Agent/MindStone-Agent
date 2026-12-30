@@ -861,6 +861,7 @@ attempt("F6", () => {
     ["packages/mindstone-gateway/src/file-store.ts", 'join(dataDir, "files")', "the gateway's own file store for share_file (#219), <dataDir>/files, not skill files"],
     ["packages/mindstone-gateway/src/file-store.ts", "`/api/mindstone/files/${meta.id}/${name}`", "the Console's download URL for a stored file (#219), not a disk path"],
     ["packages/mindstone-gateway/src/admin-api.ts", '"file", "files", "path"', "a config key suffix that marks a value as a reference (secrets redaction), not a path"],
+    ["packages/mindstone-gateway/src/api-error-codes.ts", 'family: "/admin/files"', "a route family's name in the list of error codes (#845), not a path that is read"],
     ["packages/mindstone-core/src/paths/agent.ts", '"todos", "files", "console"', "a User agent's own store entries (#391): its files folder is that agent's share_file store (#219), not skill files"],
     [`${CORE}/skills/artifacts.ts`, "readSkillFilesDir(join(previous.skill.dir, SKILL_FILES_DIRNAME), { expect:", "the draft build's carry-forward, read through code.ts against the previous skill's manifest"],
     [`${CORE}/skills/artifacts.ts`, "readSkillFilesDir(join(draftsDir, skillId, SKILL_FILES_DIRNAME), { expect:", "install from a draft, read through code.ts against the draft's manifest"],

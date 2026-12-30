@@ -302,7 +302,7 @@ export function handleUsageAdminRequest(input: {
       const calls = ledger.conversationCalls(id, { ...filter, conversationId: undefined }, prices);
       // A conversation with none of this viewer's calls is not found, whoever else's it is.
       if (calls.length === 0) {
-        sendJson(res, 404, { ok: false, error: "no usage for that conversation" });
+        sendJson(res, 404, { ok: false, error: "no usage for that conversation", code: "usage_not_found" });
         return;
       }
       const detail = usageConversationDetail(calls, prices);
@@ -421,7 +421,7 @@ export function handleUsageAdminRequest(input: {
     }
     throw error;
   }
-  sendJson(res, 404, { ok: false, error: "not found" });
+  sendJson(res, 404, { ok: false, error: "not found", code: "endpoint_not_found" });
 }
 
 function publicFilter(filter: UsageFilter): Record<string, string> {

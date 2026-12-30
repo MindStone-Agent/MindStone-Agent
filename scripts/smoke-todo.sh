@@ -338,7 +338,7 @@ const theirs = await plan(P, "GET", "user", "someone-else");
 const nothing = await plan("no-such-conversation");
 const noPlan = await plan("todo-never-planned");
 for (const [label, got] of [["another user's", theirs], ["a missing conversation's", nothing], ["a conversation with no plan", noPlan]]) {
-  if (got.status !== 404 || JSON.stringify(got.body) !== JSON.stringify({ ok: false, error: "no plan for that conversation" })) bad.push(`G3 ${label} GET: ${JSON.stringify(got)}`);
+  if (got.status !== 404 || JSON.stringify(got.body) !== JSON.stringify({ ok: false, error: "no plan for that conversation", code: "plan_not_found" })) bad.push(`G3 ${label} GET: ${JSON.stringify(got)}`);
 }
 const theirDelete = await plan(P, "DELETE", "user", "someone-else");
 if (theirDelete.status !== 404 || !fs.existsSync(todoFile(keyOf(P), paths))) bad.push("G3 another user's DELETE: " + JSON.stringify(theirDelete));
