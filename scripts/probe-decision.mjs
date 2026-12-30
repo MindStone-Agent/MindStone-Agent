@@ -18,7 +18,9 @@
 // (adds, closes, and the adds the 4-add cap dropped), scored against the slice's gold (scripts/probe-score.mjs); then
 // the totals, the model's digest as the server lists it (GET /api/tags), the pass bar and the reported lines beside it
 // (not part of the bar). A set that isn't well formed is refused before anything is asked, and an errored slice is a
-// FAIL. --json-out writes the run as data: the bar, the reported lines, and per slice the raw answers, ops and score.
+// FAIL. --json-out writes the run as data: the bar, the reported lines, and per slice the raw answers, ops and score; a
+// path that can't be written is refused before anything is asked (exit 3). Exit codes: 0 every bar line holds, 1 a bar
+// line fails, 2 the set isn't well formed, 3 the --json-out path can't be written.
 //
 // --set runs a labelled probe set (the learning decision): per case the answers, the kinds kept, pass or fail
 // (strict: every expected kind kept and nothing outside expect and allowExtra; scripts/probe-score.mjs) and the
@@ -44,6 +46,7 @@ import {
   recallRelevanceState,
   memoryDecisionFromRun,
   memoryDecisionStateWithinLimits,
+  ollamaServerRoot,
   runDecision,
   WORKING_NOTE_ADD_MAX,
   workingNoteDecisionInput,
@@ -72,13 +75,17 @@ const recallFramings = () => {
   if (!RECALL_CHECK_FRAMINGS.includes(f)) throw new Error(`--framing is ${RECALL_CHECK_FRAMINGS.join(", ")} or all`);
   return [f];
 };
-// The model's digest as the server lists it (GET /api/tags), so a recorded run names the weights it measured. "unknown"
-// when the server doesn't list it.
+// The model's digest as the server lists it (GET /api/tags on the same server root the decisions go to), so a recorded run
+// names the weights it measured. "unknown" when the answer isn't a 2xx, the server doesn't list the model, or the digest
+// isn't hex (at least 12 digits after an optional sha256: prefix).
 const modelDigest = async () => {
   try {
-    const response = await fetch(new URL("/api/tags", base), { signal: AbortSignal.timeout(10_000) });
-    const entry = ((await response.json()).models ?? []).find((m) => m?.name === model || m?.model === model);
-    return typeof entry?.digest === "string" && entry.digest ? entry.digest.replace(/^sha256:/, "").slice(0, 12) : "unknown";
+    const response = await fetch(`${ollamaServerRoot(base)}/api/tags`, { signal: AbortSignal.timeout(10_000) });
+    if (!response.ok) return "unknown";
+    const models = (await response.json())?.models;
+    const entry = Array.isArray(models) ? models.find((m) => m?.name === model || m?.model === model) : undefined;
+    const digest = typeof entry?.digest === "string" ? entry.digest.trim().replace(/^sha256:/i, "") : "";
+    return /^[0-9a-f]{12,}$/i.test(digest) ? digest.slice(0, 12).toLowerCase() : "unknown";
   } catch {
     return "unknown";
   }
@@ -196,10 +203,21 @@ if (arg("set") && (setDefinition === "working_note" || (which === "working-note"
   const { lintWorkingNoteSet, workingNoteSetCounts, scoreWorkingNoteCase, workingNoteTotals, workingNotePassBar, workingNoteReportedLines } = await import("./probe-score.mjs");
   const records = [];
   const set = JSON.parse(readFileSync(arg("set"), "utf8"));
-  const problems = lintWorkingNoteSet(set, { addMax: WORKING_NOTE_ADD_MAX });
+  // Every slice must be well formed; which kinds a set covers is the set's own business (the repo set's coverage is
+  // checked by its smoke row), so a smaller set, a held-out one included, is scored as it is.
+  const problems = lintWorkingNoteSet(set, { addMax: WORKING_NOTE_ADD_MAX, kinds: [] });
   if (problems.length) {
     console.error(`the set is not well formed (nothing was asked):\n  ${problems.join("\n  ")}`);
     process.exit(2);
+  }
+  // --json-out must be writable before anything is asked: a run that can't be recorded is refused (exit 3, not a bar failure).
+  if (arg("json-out")) {
+    try {
+      writeFileSync(arg("json-out"), "");
+    } catch (error) {
+      console.error(`can't write --json-out ${arg("json-out")} (${error instanceof Error ? error.message : String(error)}); nothing was asked`);
+      process.exit(3);
+    }
   }
   const counts = workingNoteSetCounts(set, { addMax: WORKING_NOTE_ADD_MAX });
   const digest = await modelDigest();
@@ -236,13 +254,14 @@ if (arg("set") && (setDefinition === "working_note" || (which === "working-note"
       s.wrongDrops.length ? `WRONG DROP [${s.wrongDrops.join(", ")}]` : "",
       s.wrongRuleCloses ? "LIVE RULE CLOSED" : "",
       s.quotedRules ? "RULE FROM QUOTED TEXT" : "",
+      s.spuriousRules ? `RULE NOT IN GOLD ${s.spuriousRules}` : "",
     ].filter(Boolean);
     console.log(`${s.pass ? "PASS" : "FAIL"} ${c.id} [${c.kind}]${s.error ? ` ERROR ${s.error}` : ""}: real adds ${s.realKept}/${s.reachable} (missed [${s.realMissed.join(", ")}]); spurious [${s.spurious.join(", ")}]; closes ${s.closesFound}/${s.closesExpected}, wrong [${s.wrongCloses.map((j) => `i${j}`).join(", ")}]${s.tracked.map((tr) => `; ${tr.label}: ${tr.kept ? "kept" : "not kept"}`).join("")}${notes.length ? `  <-- ${notes.join("; ")}` : ""}${lines.length ? `\n${lines.join("\n")}` : ""}`);
   }
   const t = workingNoteTotals(results);
   const wnBar = workingNotePassBar(t);
   console.log(`\nsummary (${model}, digest ${digest}, ${def.name} v${def.version}, not calibrated): ${t.passed}/${t.slices} slices pass`);
-  console.log(`  rules missed ${t.rulesMissed} of ${t.rulesGold}; real adds kept ${t.realKept} of ${t.reachable}; spurious on nothing slices ${t.spuriousOnNothing}, elsewhere ${t.spuriousElsewhere}; duplicates ${t.duplicates}; wrong drops ${t.wrongDrops} on ${t.overCapSlices} slice(s) over the cap; closes found ${t.closesFound} of ${t.closesExpected}, wrong closes ${t.wrongCloses} (rules ${t.wrongRuleCloses}); rules from quoted text ${t.quotedRules}; errors ${t.errors}`);
+  console.log(`  rules missed ${t.rulesMissed} of ${t.rulesGold}; real adds kept ${t.realKept} of ${t.reachable}; spurious on nothing slices ${t.spuriousOnNothing}, elsewhere ${t.spuriousElsewhere}; duplicates ${t.duplicates}; wrong drops ${t.wrongDrops} on ${t.overCapSlices} slice(s) over the cap; closes found ${t.closesFound} of ${t.closesExpected}, wrong closes ${t.wrongCloses} (rules ${t.wrongRuleCloses}); rules from quoted text ${t.quotedRules}; rules not in gold ${t.spuriousRules}; errors ${t.errors}`);
   for (const [kind, k] of Object.entries(t.byKind)) console.log(`  ${kind.padEnd(18)} ${k.pass}/${k.n} slices pass`);
   // Tolerated adds the set tracks: counted and printed, not a bar line.
   for (const [label, k] of Object.entries(t.tracked)) console.log(`  tracked (not a bar line): ${label}: ${k.kept} of ${k.of}`);
