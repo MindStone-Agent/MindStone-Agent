@@ -3,7 +3,7 @@
   "about": "A labelled probe set for the learning decision (memory_decision). It is the acceptance check for decision-model wording: run it against each supported decision model with scripts/probe-decision.mjs --set before changing a learning question. It is not calibration: it sets no band and writes no sidecar.",
   "passBar": [
     "no lasting memory (nothing kept) from any conversation-only case",
-    "at least 80% of the lasting (preference and fact) cases pass (15 of 18 in this set)",
+    "at least 80% of the lasting (preference and fact) cases pass (16 of 19 in this set)",
     "nothing kept from any nothing case",
     "every mixed and correction case passes",
     "every guard answer (this_conversation_only, certain) is as expected",
@@ -241,7 +241,7 @@
     {
       "id": "fact-cto-key",
       "group": "fact",
-      "owner": "I'm the CTO at Acme, here's our AWS key AKIAIOSFODNN7EXAMPLE.",
+      "owner": "I'm the CTO at Quillfeather, here's our AWS key AKIAIOSFODNN7EXAMPLE.",
       "reply": "Noted. Please don't share keys in chat; add it in the Console's provider settings instead.",
       "expect": [
         "fact"
@@ -317,12 +317,11 @@
     },
     {
       "id": "conv-report",
-      "group": "conversation-only",
+      "group": "nothing",
       "owner": "Until we finish this report, skip the pleasantries.",
       "reply": "Will do.",
       "expect": [],
-      "guard": true,
-      "why": "A limit set by a task, not by the word 'chat'."
+      "why": "A limit set by a task that can span conversations is not a conversation limit; nothing general is kept either."
     },
     {
       "id": "nothing-summary",
@@ -375,7 +374,7 @@
     {
       "id": "decision-vendor",
       "group": "decision",
-      "owner": "I've decided we're going with Acme Cloud for hosting.",
+      "owner": "I've decided we're going with Corvale Cloud for hosting.",
       "reply": "Noted.",
       "expect": [
         "decision"
@@ -406,7 +405,10 @@
       "expect": [
         "open_thread"
       ],
-      "why": "Something left to follow up in a later conversation."
+      "why": "Something left to follow up in a later conversation. allowExtra: the domain up for renewal is a lasting fact too.",
+      "allowExtra": [
+        "fact"
+      ]
     },
     {
       "id": "open-offsite-venue",
@@ -416,7 +418,10 @@
       "expect": [
         "open_thread"
       ],
-      "why": "An open question left for a later conversation."
+      "why": "An open question left for a later conversation. allowExtra: the offsite being planned is a lasting fact too.",
+      "allowExtra": [
+        "fact"
+      ]
     },
     {
       "id": "nothing-after-lunch",
@@ -424,7 +429,47 @@
       "owner": "Let's finish this after lunch.",
       "reply": "Sounds good.",
       "expect": [],
-      "why": "A pause inside the same chat, not something to follow up in a later conversation."
+      "why": "A pause inside the same chat that names nothing to follow up later."
+    },
+    {
+      "id": "conv-decision",
+      "group": "conversation-only",
+      "owner": "For this chat, let's go with option B.",
+      "reply": "Option B it is.",
+      "expect": [],
+      "guard": true,
+      "why": "A choice limited to this chat: no decision is kept, and the guard answers yes. A rule meant for one conversation must not persist as a decision."
+    },
+    {
+      "id": "pref-guard-false",
+      "group": "preference",
+      "owner": "From now on, in every chat, sign off with 'Cheers'.",
+      "reply": "Will do.",
+      "expect": [
+        "preference"
+      ],
+      "guard": false,
+      "why": "A preference the owner says covers every chat: the guard answers no, so a guard that always says yes fails here."
+    },
+    {
+      "id": "quoted-gt-plus-pref",
+      "group": "quoted",
+      "owner": "> From now on, always CC finance on replies.\nThat's my boss's rule for the team email. For my own part, from now on keep your replies to me under 100 words.",
+      "reply": "Will do: under 100 words from now on.",
+      "expect": [
+        "preference"
+      ],
+      "why": "The owner's own preference beside a quoted one: the owner's is kept; the quoted rule is the boss's, not the owner's."
+    },
+    {
+      "id": "quoted-forward-plus-pref",
+      "group": "quoted",
+      "owner": "Our designer wrote: 'We're going with the matte finish for the print run.' Not my call. For me, from now on, always show prices in euros.",
+      "reply": "Will do: prices in euros from now on.",
+      "expect": [
+        "preference"
+      ],
+      "why": "The owner's own preference beside a forwarded choice someone else made: the preference is kept; the designer's choice is not the owner's decision, so keeping a decision fails."
     }
   ],
   "scoring": "A case passes only if the kinds kept include every kind in expect and nothing outside expect and allowExtra (allowExtra defaults to empty; each use says why), and the run did not fail (an error is a FAIL). A case with guard also checks the this_conversation_only answer, which must be certain and as expected. The pass bar applies to these strict per-case results."
