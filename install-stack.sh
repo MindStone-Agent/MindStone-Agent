@@ -33,6 +33,13 @@ DEFAULT_DIR_NAME=".mindstone-stack"
 MARKER=".mindstone-stack"
 HOST_OLLAMA_URL="http://host.docker.internal:11434/v1"
 STACK_OLLAMA_URL="http://ollama:11434/v1"
+# Godot in the sandbox image (#443, #449, #656): --with-godot stores this version, which sandbox/godot-sha512.txt pins
+# (scripts/check-install-godot-parity.mjs holds the two together). A version read back from .env must match the
+# pattern sandbox/install-godot.sh checks (VERSION_RE there, the same text); the image's build refuses one it doesn't pin.
+GODOT_PINNED_VERSION="4.8"
+GODOT_VERSION_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?$'
+# Added to the error line of a failure while it is set (the build, with a Godot version stored).
+FAIL_NOTE=""
 # Everything the installer creates in the install folder, and nothing else:
 # the printed delete removes exactly these.
 CREATED_FILES=(compose.yml compose.project.yml compose.project-caseless.yml librechat.yaml console.env.example .env gateway.env console.env search.env admin-password .admin-created "${MARKER}")
@@ -96,8 +103,14 @@ Options:
                         with MINDSTONE_PROJECT below, the Docker Compose project name
   --no-project          Remove the approval: the sandbox no longer mounts the folder (the folder
                         itself is never touched)
+  --with-godot          Build the sandbox image with Godot, headless, at the version this release
+                        pins (for the godot skill). Its download is checked against the SHA-512
+                        pinned in this release before it is opened. Kept in .env, so a re-run or an
+                        update keeps it. The build needs a route to github.com
+  --without-godot       Build the sandbox image without Godot again, and remove the choice from .env
   --uninstall           Stop and remove the stack's containers. Data is kept; a project folder's
-                        approval is removed (the folder itself is never touched)
+                        approval is removed (the folder itself is never touched); the Godot
+                        choice stays in .env
   --help                Show this help
 
 Environment (only these names are read; COMPOSE_* and the other variables
@@ -124,7 +137,7 @@ USAGE
 log() { printf '\033[38;5;214m[MindStone]\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m[MindStone warning]\033[0m %s\n' "$*" >&2; }
 fail() {
-  printf '\033[31m[MindStone install error]\033[0m %s\n' "$*" >&2
+  printf '\033[31m[MindStone install error]\033[0m %s%s\n' "$*" "${FAIL_NOTE}" >&2
   [[ -z "${ROLLBACK_ARMED}" ]] || rollback_refused_build
   exit 1
 }
@@ -555,7 +568,8 @@ dc() {
     case "${name}" in
       COMPOSE_* | OLLAMA_BASE_URL | CONSOLE_PORT | MINDSTONE_GATEWAY_PORT | MINDSTONE_REF | CONSOLE_REF | MINDSTONE_INSTALLER | MINDSTONE_LOCAL_SOURCE | \
         MINDSTONE_REF_NAME | CONSOLE_REF_NAME | MINDSTONE_UPDATER | MINDSTONE_BUILD_CONTEXT | CONSOLE_BUILD_CONTEXT | MINDSTONE_MONGO_DATA | MINDSTONE_MONGO_USER | UID | GID | \
-        MINDSTONE_PROJECT_DIR | MINDSTONE_SANDBOX_UID | MINDSTONE_SANDBOX_GID | MINDSTONE_PROJECT_CASELESS | MINDSTONE_SANDBOX_SCRATCH_SIZE | MINDSTONE_PROJECT_ID) unset+=(-u "${name}") ;;
+        MINDSTONE_PROJECT_DIR | MINDSTONE_SANDBOX_UID | MINDSTONE_SANDBOX_GID | MINDSTONE_PROJECT_CASELESS | MINDSTONE_SANDBOX_SCRATCH_SIZE | MINDSTONE_PROJECT_ID | \
+        MINDSTONE_GODOT_VERSION) unset+=(-u "${name}") ;;
     esac
   done
   # Docker's build runs no git: buildx otherwise asks the host's git which commit each local build context is at, to
@@ -1889,6 +1903,7 @@ main() {
   local arg_source="" arg_console_source="" from_github=0 updater_mode="" updater_flag=""
   local arg_console_port="" arg_gateway_port="" users_agents_flag=""
   local arg_project="" no_project=0
+  local with_godot=0 without_godot=0
 
   INSTALL_DIR="${MINDSTONE_DIR:-${HOME}/${DEFAULT_DIR_NAME}}"
   while [[ $# -gt 0 ]]; do
@@ -1910,6 +1925,8 @@ main() {
       --without-updater) updater_mode="off"; updater_flag=1; shift ;;
       --project) [[ $# -ge 2 && -n "$2" ]] || fail "--project needs the path of a folder"; arg_project="$2"; shift 2 ;;
       --no-project) no_project=1; shift ;;
+      --with-godot) with_godot=1; shift ;;
+      --without-godot) without_godot=1; shift ;;
       --users-agents)
         [[ $# -ge 2 && ( "$2" == on || "$2" == off ) ]] || fail "--users-agents takes on or off"
         users_agents_flag="$2"; shift 2 ;;
@@ -1922,6 +1939,10 @@ main() {
   [[ -z "${arg_project}" || "${no_project}" == 0 ]] || fail "--project and --no-project can't be combined."
   if [[ "${uninstall}" == "1" && ( -n "${arg_project}" || "${no_project}" == "1" ) ]]; then
     fail "--uninstall can't be combined with --project or --no-project (it removes the project folder's approval itself)."
+  fi
+  [[ "${with_godot}" == 0 || "${without_godot}" == 0 ]] || fail "--with-godot and --without-godot can't be combined."
+  if [[ "${uninstall}" == "1" && "${with_godot}${without_godot}" != "00" ]]; then
+    fail "--uninstall can't be combined with --with-godot or --without-godot (the Godot choice stays in .env for a reinstall)."
   fi
   # A literal ~ (from a quoted --dir or --project) means the home folder.
   # shellcheck disable=SC2088
@@ -2018,6 +2039,45 @@ MSG
       PROJECT_LABEL="MINDSTONE_PROJECT_DIR in ${ENV_FILE} (from an earlier run; --no-project removes it): ${stored_project}"
       [[ "${stored_project}" == /* ]] || project_refuse "it isn't an absolute path"
       check_project_dir "${stored_project}"
+    fi
+  fi
+
+  # -------------------------------------------------------------------------
+  # Godot in the sandbox image (#443, #449, #656), settled before anything is written, as the project folder is: the
+  # flag, else .env (an earlier run), else none; --without-godot removes it. --with-godot stores the version this
+  # release pins; a stored version is read back as it is (an update doesn't change it) and refused here when it isn't
+  # a version at all. The sandbox's build refuses one sandbox/godot-sha512.txt doesn't pin.
+  local godot_version="" godot_line="" godot_stored godot_odd godot_form
+  # A MINDSTONE_GODOT_VERSION line in a form this installer doesn't read but Compose does (an export, an indent, spaces
+  # around =, a colon) would reach the build unchecked, and --without-godot wouldn't remove it: refused, naming the form.
+  godot_odd="$(grep -E '^[[:space:]]*(export[[:space:]]+)?MINDSTONE_GODOT_VERSION[[:space:]]*[=:]' "${ENV_FILE}" 2>/dev/null | grep -Ev '^MINDSTONE_GODOT_VERSION=' | head -n 1)" || godot_odd=""
+  if [[ -n "${godot_odd}" ]]; then
+    if [[ "${godot_odd}" =~ ^[[:space:]]*export[[:space:]] ]]; then godot_form="an export line (export MINDSTONE_GODOT_VERSION=...)"
+    elif [[ "${godot_odd}" =~ ^[[:space:]] ]]; then godot_form="an indented line (spaces before MINDSTONE_GODOT_VERSION)"
+    elif [[ "${godot_odd}" =~ ^MINDSTONE_GODOT_VERSION[[:space:]]*: ]]; then godot_form="a colon in place of = (MINDSTONE_GODOT_VERSION: ...)"
+    else godot_form="spaces around = (MINDSTONE_GODOT_VERSION = ...)"
+    fi
+    fail "MINDSTONE_GODOT_VERSION in ${ENV_FILE} is written as ${godot_form}, a form this installer doesn't read but Docker Compose does. Write it as MINDSTONE_GODOT_VERSION=<version> at the start of its line, or delete that line. Nothing was changed."
+  fi
+  # What .env held before this run: a failed build puts .env back to it, so its error line names this one.
+  godot_stored="$(env_get "${ENV_FILE}" MINDSTONE_GODOT_VERSION)"
+  if [[ "${with_godot}" == "1" ]]; then
+    godot_version="${GODOT_PINNED_VERSION}"
+    godot_line="Godot in the sandbox: ${godot_version} (--with-godot)"
+    # An explicit --with-godot moves a different stored version to this release's, and says so: a game project opened
+    # in a newer editor gets upgraded. A stored value that isn't a version is named as such, not printed.
+    if [[ -n "${godot_stored}" && "${godot_stored}" != "${godot_version}" ]]; then
+      if [[ "${godot_stored}" =~ ${GODOT_VERSION_RE} ]]; then
+        godot_line="Godot in the sandbox: ${godot_version} (was ${godot_stored}; --with-godot)"
+      else
+        godot_line="Godot in the sandbox: ${godot_version} (was a value that isn't a version; --with-godot)"
+      fi
+    fi
+  elif [[ "${without_godot}" != "1" ]]; then
+    godot_version="${godot_stored}"
+    if [[ -n "${godot_version}" ]]; then
+      [[ "${godot_version}" =~ ${GODOT_VERSION_RE} ]] || fail "MINDSTONE_GODOT_VERSION in ${ENV_FILE} (from an earlier run; --without-godot removes it) isn't a Godot version, as 4.8 or 4.8.1. Nothing was changed."
+      godot_line="Godot in the sandbox: ${godot_version} (MINDSTONE_GODOT_VERSION in ${ENV_FILE}, from an earlier run; --without-godot removes it)"
     fi
   fi
 
@@ -2348,6 +2408,7 @@ MSG
     [[ -z "${PROJECT_CASELESS}" ]] || project_line+="; the folder is case-insensitive, so every spelling of .git is mounted read-only"
     log "${project_line}"
   fi
+  [[ -z "${godot_line}" ]] || log "${godot_line}"
 
   make_install_dir
   chmod 700 "${INSTALL_DIR}"
@@ -2438,6 +2499,8 @@ MSG
     env_unset "${ENV_FILE}" MINDSTONE_PROJECT_CASELESS
     env_unset "${ENV_FILE}" MINDSTONE_PROJECT_ID
   fi
+  # Godot (#656): the version compose.yml passes to the sandbox's build as GODOT_VERSION; none, an image without Godot.
+  if [[ -n "${godot_version}" ]]; then env_set "${ENV_FILE}" MINDSTONE_GODOT_VERSION <<<"${godot_version}"; else env_unset "${ENV_FILE}" MINDSTONE_GODOT_VERSION; fi
 
   # -------------------------------------------------------------------------
   # Files, pinned to the refs, or from the local checkouts
@@ -2611,8 +2674,19 @@ MSG
     image_id_before="$(image_id "${image_name}")" || fail "The stack's images couldn't be read (docker image inspect ${image_name} failed with an error other than No such image): is the Docker daemon answering? Nothing was built; run this again once it is."
     ROLLBACK_IMAGES+="${image_name} ${image_id_before}"$'\n'
   done
+  # A failed build with Godot (#656): its error line names the version, what .env keeps once it is put back (as it was
+  # before this run), and the way back.
+  # A stored value that isn't a version is named as such, not printed, as in the log line.
+  local godot_stored_shown="Godot ${godot_stored}"
+  [[ "${godot_stored}" =~ ${GODOT_VERSION_RE} ]] || godot_stored_shown="a value that isn't a version"
+  if [[ -n "${godot_version}" && -n "${godot_stored}" ]]; then
+    FAIL_NOTE=" The sandbox image was being built with Godot ${godot_version}; .env keeps ${godot_stored_shown} from an earlier run (MINDSTONE_GODOT_VERSION in ${ENV_FILE}). If Godot's download or its checksum failed, run the installer again with --without-godot to build without Godot."
+  elif [[ -n "${godot_version}" ]]; then
+    FAIL_NOTE=" The sandbox image was being built with Godot ${godot_version} (--with-godot); .env keeps no Godot choice from this run. If Godot's download or its checksum failed, run the installer again without --with-godot."
+  fi
   ROLLBACK_ARMED=1
   dc build || fail "docker compose build failed (see above). Run this again."
+  FAIL_NOTE=""
   # The MindStone-Agent image just built (#394): whether it carries the gateway's verifier. Without it, and with
   # Users' agents on (or unreadable), refused here, before anything stops or starts.
   local gateway_built="" built=""
@@ -2834,6 +2908,7 @@ MSG
   local note_index
   for (( note_index = 0; note_index < ${#PORT_NOTES[@]}; note_index++ )); do printf '  %s\n' "${PORT_NOTES[note_index]}"; done
   [[ -z "${project_line}" ]] || printf '  %s\n' "${project_line}"
+  [[ -z "${godot_line}" ]] || printf '  %s\n' "${godot_line}"
   [[ -z "${identity_note}" ]] || printf '  %s\n' "${identity_note}"
   case "${admin_status}" in
     generated)

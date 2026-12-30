@@ -5,6 +5,7 @@ import type { MindStoneConfig } from "../config/types.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import { INTEGRATION_BUILDER_SKILL, formatIntegrationBuilderSkillMarkdown } from "./integration-builder.js";
 import { QA_SKILL, QA_SKILL_VERSION, formatQaSkillMarkdown } from "./qa.js";
+import { GODOT_SKILL, GODOT_SKILL_VERSION, formatGodotSkillMarkdown } from "./godot.js";
 import { BUSINESS_DEVELOPMENT_SKILLS, BUSINESS_DEVELOPMENT_SKILL_VERSION } from "./business-development.js";
 import { PERSONAL_ASSISTANT_SKILLS, PERSONAL_ASSISTANT_SKILL_VERSION } from "./personal-assistant.js";
 import { SECURITY_ASSESSMENT_SKILLS, SECURITY_ASSESSMENT_SKILLS_VERSION, securityAssessmentSkillMarkdown } from "./security-assessment.js";
@@ -95,6 +96,11 @@ export function builtinMindStoneSkills(): MindStoneSkill[] {
       artifact: { ...QA_SKILL, version: QA_SKILL_VERSION, origin: "builtin" },
       source: "builtin",
       skillMarkdown: formatQaSkillMarkdown(),
+    },
+    {
+      artifact: { ...GODOT_SKILL, version: GODOT_SKILL_VERSION, origin: "builtin" },
+      source: "builtin",
+      skillMarkdown: formatGodotSkillMarkdown(),
     },
     // The built-in personas' skills (Business Development Specialist, Personal Assistant, Security Assessment Analyst,
     // GRC / Compliance Analyst): installed with their persona when the gateway adds it (persona/defaults.ts).

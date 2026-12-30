@@ -126,6 +126,11 @@ export type MindStoneDoctorOptions = {
    * (the gateway's doctor and the CLI's). Without it, a project folder set in the environment is reported as not checked.
    */
   sandboxProjectResult?: SandboxProjectDoctorResult;
+  /**
+   * What the sandbox says about Godot (#656), from `sandboxGodotDoctorResult`, asked by the caller (the gateway's
+   * doctor and the CLI's). Without it there is no sandbox.godot line.
+   */
+  sandboxGodotResult?: SandboxGodotDoctorResult;
 };
 
 /**
@@ -209,6 +214,105 @@ export async function sandboxProjectDoctorResult(env: NodeJS.ProcessEnv = proces
       ...("hookManagers" in body ? { hookManagers: readHookManagers(body.hookManagers) } : {}),
     };
   } catch (error) {
+    return { ok: false, error: `the sandbox can't be reached (${error instanceof Error ? error.message : String(error)})` };
+  }
+}
+
+/**
+ * The sandbox's answer about Godot (#656): the image's own `godot --version` run in it through its exec server.
+ * version is the line that reads as a Godot version, or null when the image has no Godot (the command's sentinel, exit
+ * 127). Anything else (a refusal such as ENOPROJECT, a sandbox that doesn't answer, a timeout, a broken link, another
+ * exit) couldn't be checked, and says why: it isn't read as "no Godot".
+ */
+export type SandboxGodotDoctorResult = { ok: true; version: string | null } | { ok: false; error: string };
+
+/**
+ * The image's Godot: sandbox/install-godot.sh's link (LINK_PATH there), on the sandbox's read-only root. The doctor runs
+ * it by this path, with no PATH lookup, so a `godot` the agent puts in its home folder or npm's bin isn't the one run or
+ * reported (scripts/check-install-godot-parity.mjs holds the two paths equal).
+ */
+export const SANDBOX_GODOT_LINK = "/usr/local/bin/godot";
+/** What the command prints, with exit 127, when the image has no Godot at that path (no link, not a broken one). */
+export const SANDBOX_GODOT_NONE = "MINDSTONE_NO_GODOT";
+/** The fixed command the doctor runs in the sandbox, from /tmp, and how long it may take there (seconds). */
+export const SANDBOX_GODOT_COMMAND = `if [ -e ${SANDBOX_GODOT_LINK} ] || [ -L ${SANDBOX_GODOT_LINK} ]; then exec ${SANDBOX_GODOT_LINK} --version; fi; echo ${SANDBOX_GODOT_NONE}; exit 127`;
+/** How the command is named in what the doctor says. */
+export const SANDBOX_GODOT_LABEL = "godot --version";
+export const SANDBOX_GODOT_COMMAND_SECONDS = 10;
+/** How long the doctor waits for the sandbox's whole answer (milliseconds). */
+export const SANDBOX_GODOT_TIMEOUT_MS = 15_000;
+const GODOT_VERSION_LINE = /^[0-9]+\.[0-9]+(?:\.[0-9]+)?\.[A-Za-z0-9_.-]+$/;
+
+/**
+ * Asks the sandbox which Godot it has (#656), without throwing, within timeoutMs (the command itself within
+ * commandSeconds). Undefined when this install has no sandbox (MINDSTONE_SANDBOX_TOKEN_FILE isn't set: a native
+ * install). The sandbox is reached only on the gateway's own network, as the sandbox tools reach it.
+ */
+export async function sandboxGodotDoctorResult(
+  env: NodeJS.ProcessEnv = process.env,
+  options: { fetchImpl?: typeof fetch; timeoutMs?: number; commandSeconds?: number } = {},
+): Promise<SandboxGodotDoctorResult | undefined> {
+  const tokenFile = env.MINDSTONE_SANDBOX_TOKEN_FILE || "";
+  if (!tokenFile) return undefined;
+  let token: string;
+  try {
+    token = readFileSync(tokenFile, "utf8").trim();
+  } catch (error) {
+    return { ok: false, error: `the sandbox's token can't be read (${(error as NodeJS.ErrnoException).code ?? "error"})` };
+  }
+  const base = (env.MINDSTONE_SANDBOX_URL || "http://sandbox:8080").replace(/\/$/, "");
+  const timeoutMs = options.timeoutMs ?? SANDBOX_GODOT_TIMEOUT_MS;
+  try {
+    const { createStackFetch } = await import("../security/stack-address.js");
+    const doFetch = options.fetchImpl ?? createStackFetch({ label: "sandbox", log: () => {} });
+    const response = await doFetch(`${base}/v1/exec`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ command: SANDBOX_GODOT_COMMAND, cwd: "/tmp", timeoutSeconds: options.commandSeconds ?? SANDBOX_GODOT_COMMAND_SECONDS }),
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) {
+      let code = "";
+      try {
+        const body = (await response.json()) as Record<string, unknown>;
+        if (typeof body.code === "string" && /^[A-Z_]{1,40}$/.test(body.code)) code = `, ${body.code}`;
+      } catch {
+        // No JSON body: the status says enough.
+      }
+      return { ok: false, error: `the sandbox refused ${SANDBOX_GODOT_LABEL} (HTTP ${response.status}${code})` };
+    }
+    let output = "";
+    let exit: number | undefined;
+    let timedOut: number | undefined;
+    let failure: string | undefined;
+    for (const line of (await response.text()).split("\n")) {
+      if (!line.trim()) continue;
+      let message: Record<string, unknown>;
+      try {
+        message = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        return { ok: false, error: "the sandbox's answer isn't one this doctor reads" };
+      }
+      if (typeof message.o === "string") output += Buffer.from(message.o, "base64").toString("utf8");
+      else if (typeof message.exit === "number") exit = message.exit;
+      else if (message.timeout !== undefined) timedOut = Number(message.timeout);
+      else if (typeof message.error === "string") failure = message.error.slice(0, 200);
+    }
+    if (timedOut !== undefined) return { ok: false, error: `${SANDBOX_GODOT_LABEL} didn't finish within ${timedOut} s in the sandbox` };
+    if (failure !== undefined) return { ok: false, error: `the sandbox couldn't run ${SANDBOX_GODOT_LABEL} (${failure})` };
+    // None is only the command's own sentinel with exit 127: a broken link (exit 127, "No such file or directory") or
+    // any other text with exit 127 couldn't be checked.
+    if (exit === 127 && output.trim() === SANDBOX_GODOT_NONE) return { ok: true, version: null };
+    if (exit === 0) {
+      const version = output.split(/\r?\n/).map((line) => line.trim()).find((line) => line.length <= 80 && GODOT_VERSION_LINE.test(line));
+      if (version) return { ok: true, version };
+      return { ok: false, error: `${SANDBOX_GODOT_LABEL} printed no version this doctor reads` };
+    }
+    return { ok: false, error: exit === undefined ? `the sandbox's answer ended before ${SANDBOX_GODOT_LABEL} did` : `${SANDBOX_GODOT_LABEL} exited ${exit} in the sandbox` };
+  } catch (error) {
+    const name = error instanceof Error ? error.name : "";
+    if (name === "TimeoutError" || name === "AbortError") return { ok: false, error: `the sandbox didn't answer within ${timeoutMs / 1000} s` };
     return { ok: false, error: `the sandbox can't be reached (${error instanceof Error ? error.message : String(error)})` };
   }
 }
@@ -1050,6 +1154,16 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       for (const [i, hooks] of (result.hookManagers ?? []).entries()) {
         check(checks, "warn", i === 0 ? "sandbox.project.hooks" : `sandbox.project.hooks (${i + 1})`, `${hooks.notice.charAt(0).toUpperCase()}${hooks.notice.slice(1)}`, "Read the agent's changes there before you run that git command");
       }
+    }
+    // Godot in the sandbox image (#656), as the sandbox answers godot --version: its version, none, or couldn't be
+    // checked (with the reason). A sandbox that couldn't be asked isn't reported as having no Godot.
+    const godot = options.sandboxGodotResult;
+    if (godot?.ok && godot.version !== null) {
+      check(checks, "info", "sandbox.godot", `Godot in the sandbox: ${godot.version}`, "install-stack.sh --without-godot (install-stack.ps1 -WithoutGodot) builds the sandbox image without it");
+    } else if (godot?.ok) {
+      check(checks, "info", "sandbox.godot", "No Godot in the sandbox image (install-stack.sh --with-godot adds it)", "install-stack.ps1 -WithGodot on Windows; the godot skill needs it");
+    } else if (godot) {
+      check(checks, "warn", "sandbox.godot", `Whether the sandbox has Godot couldn't be checked (${godot.error})`, "Run the doctor again once the sandbox answers");
     }
   }
   if (routingMode === "pi-session") {
