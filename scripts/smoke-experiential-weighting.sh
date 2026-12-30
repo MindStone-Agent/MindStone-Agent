@@ -1170,6 +1170,8 @@ const noUser = await feedback({ memoryId: BELL, conversationId: "ew-own-1", outc
 const asUser = await feedback({ memoryId: BELL, conversationId: "ew-own-1", outcome: "helped" }, { ...adminAs("user-d"), "x-mindstone-user-role": "user" });
 const noRole = await feedback({ memoryId: BELL, conversationId: "ew-own-1", outcome: "helped" }, { ...auth, "x-mindstone-admin-token": process.env.EW_ADMIN_TOKEN, "content-type": "application/json" });
 const listNoUser = await memoriesOf("ew-own-1", adminNoUser);
+const listLong = await memoriesOf("c".repeat(257));
+if (listLong.status !== 400) bad.push("G13 a conversation id over 256 characters should be 400: " + listLong.status);
 const listAsUser = await memoriesOf("ew-own-1", { ...adminAs("user-d"), "x-mindstone-user-role": "user" });
 if (noUser.status !== 400 || asUser.status !== 403 || noRole.status !== 403 || listNoUser.status !== 400 || listAsUser.status !== 403) bad.push("G13 no user id, or a non-admin: " + JSON.stringify([noUser.status, asUser.status, noRole.status, listNoUser.status, listAsUser.status]));
 
