@@ -55,11 +55,12 @@ the run exits 0 on a failed bar line|scripts/probe-decision.mjs|  process.exit(w
 an errored slice is scored as kept nothing|scripts/probe-decision.mjs|      outcome = { error: error instanceof Error ? error.message : String(error) };|      outcome = { ops: { add: [], close: [] }, dropped: [] };
 a rule the own-words gate refused counts as found|scripts/probe-score.mjs|  const rulesMissed = rulesGold.filter((e) => !kept.has(key(e)));|  const rulesMissed = rulesGold.filter((e) => !kept.has(key(e)) && !outcome?.rulesRefused);
 spurious adds on nothing slices not counted|scripts/probe-score.mjs|  const spuriousOnNothing = nothingSlice ? spurious.length : 0;|  const spuriousOnNothing = 0;
-the nothing line leaves out conversation-only slices|scripts/probe-score.mjs|export const WORKING_NOTE_NOTHING_KINDS = ["nothing", "conversation-only"];|export const WORKING_NOTE_NOTHING_KINDS = ["nothing"];
+the nothing line leaves out passing slices|scripts/probe-score.mjs|export const WORKING_NOTE_NOTHING_KINDS = ["nothing", "passing"];|export const WORKING_NOTE_NOTHING_KINDS = ["nothing"];
 real adds kept measured against 70%|scripts/probe-score.mjs|export const WORKING_NOTE_REAL_ADDS_MIN_SHARE = 0.8;|export const WORKING_NOTE_REAL_ADDS_MIN_SHARE = 0.7;
 a duplicate of an existing item not counted|scripts/probe-score.mjs|  const duplicates = adds.filter((op) => dupKeys.has(opKey(op)));|  const duplicates = [];
-the cap line passes when a real add is dropped and a spurious one kept|scripts/probe-score.mjs|    if (keptNotReal.length) return true;|    if (false) return true;
-the cap line ignores importance|scripts/probe-score.mjs|    return rank(goldEntry) >= 0 && realKept.some((e) => rank(e) >= 0 && rank(e) < rank(goldEntry));|    return false;
+the cap line passes when a real add is dropped and a spurious one kept|scripts/probe-score.mjs|    if (rivals.some((k) => !goldKeys.has(opKey(k)))) return true;|    if (false) return true;
+the cap line ignores importance|scripts/probe-score.mjs|    return rank(goldEntry) >= 0 && rivals.some(|    return false && rivals.some(
+a kept rule counts against a dropped non-rule|scripts/probe-score.mjs|    const rivals = adds.filter((k) => op.class === "rule" {PIPE}{PIPE} k.class !== "rule");|    const rivals = adds;
 a live rule closed is not counted|scripts/probe-score.mjs|  const wrongRuleCloses = wrongCloses.filter((j) => items[j]?.class === "rule");|  const wrongRuleCloses = [];
 a rule added from quoted text is not counted|scripts/probe-score.mjs|  const quotedRules = c.kind === "quoted" ? adds.filter((op) => op.class === "rule").length : 0;|  const quotedRules = 0;
 the error line ignores errors|scripts/probe-score.mjs|    { label: errors, ok: t.errors === 0,|    { label: errors, ok: true,

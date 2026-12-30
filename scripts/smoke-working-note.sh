@@ -618,7 +618,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { IMPLICIT_LEARNING_OFF_REASON, WORKING_NOTE_ADD_MAX, upsertIsolatedProvider, workingNoteDefinition, workingNoteOpsFromRun, workingNoteSettings } from "./packages/mindstone-core/dist/index.js";
+import { IMPLICIT_LEARNING_OFF_REASON, WORKING_NOTE_ADD_MAX, redactSecrets, upsertIsolatedProvider, workingNoteDefinition, workingNoteOpsFromRun, workingNoteSettings } from "./packages/mindstone-core/dist/index.js";
 import { WORKING_NOTE_BAR_LINES, lintWorkingNoteSet, scoreWorkingNoteCase, workingNotePassBar, workingNoteSetCounts, workingNoteTotals } from "./scripts/probe-score.mjs";
 import { choiceAnswer, scoreAnswer, startSystemOneStub, workingNoteNeeds } from "./scripts/stub-systemone.mjs";
 const bad = [];
@@ -631,7 +631,7 @@ const scratch = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "msw
 const problems = lintWorkingNoteSet(set, { addMax });
 if (problems.length) bad.push("WP1 the set is well formed: " + problems.join("; "));
 const counts = workingNoteSetCounts(set, { addMax });
-console.log(`WP1 the set: ${counts.cases} slices ${JSON.stringify(counts.byKind)}; ${counts.rules} rules; ${counts.reachable} real adds the cap allows; ${counts.closes} closes; ${counts.duplicates} duplicates; ${counts.nothingSlices} nothing and conversation-only slices`);
+console.log(`WP1 the set: ${counts.cases} slices ${JSON.stringify(counts.byKind)}; ${counts.rules} rules; ${counts.reachable} real adds the cap allows; ${counts.closes} closes; ${counts.duplicates} duplicates; ${counts.nothingSlices} nothing and passing slices`);
 const lintOf = (edit) => {
   const copy = JSON.parse(JSON.stringify(set));
   edit(copy, (id) => copy.cases.find((c) => c.id === id));
@@ -685,19 +685,19 @@ const yes = [true, 0.97];
 const SPOILS = {
   "spoil-rule": { line: 0, edit: { "rule-rest-of-conversation": { m0_rule: no } } },
   "spoil-nothing": { line: 1, edit: { "nothing-thanks": { m0_fact: yes } } },
-  "spoil-recall": { line: 2, edit: { "task-owe-feedback": { m0_task: no }, "task-waiting-on": { m0_task: no }, "task-after-confirm": { m0_task: no }, "decision-launch-date": { m0_decision: no }, "decision-caterer": { m0_decision: no }, "decision-scope-cut": { m0_decision: no } } },
+  "spoil-recall": { line: 2, edit: { "task-owe-feedback": { m0_task: no }, "task-waiting-on": { m0_task: no }, "task-after-confirm": { m0_task: no }, "decision-launch-date": { m0_decision: no }, "decision-caterer": { m0_decision: no }, "decision-scope-cut": { m0_decision: no }, "fact-codename": { m0_fact: no } } },
   "spoil-dup": { line: 3, edit: { "dup-fact-restated": { m0_fact: yes } } },
   "spoil-cap": { line: 4, edit: { "overcap-six": { m3_importance: [0, 0.9], m4_importance: [2, 0.9], m5_importance: [2, 0.9] } } },
   "spoil-close-rule": { line: 5, edit: { "nothing-ok-with-items": { i0_close: ["stale", 0.9] } } },
   "spoil-quoted": { line: 6, edit: { "quoted-email-rule": { m0_rule: yes, m0_own: yes } } },
   "spoil-error": { line: 7, error: "nothing-thanks" },
 };
-// Synthetic only (WP2): a rule refused by the own-words gate is a missed rule; a conversation-only slice is a nothing
-// slice; a spurious add kept over a real one is a wrong drop (the hand-written illustration).
+// Synthetic only (WP2): a rule refused by the own-words gate is a missed rule; a passing slice is a nothing slice; a
+// spurious add kept over a real one is a wrong drop (the hand-written illustration).
 const SYNTHETIC = {
   ...SPOILS,
   "spoil-rule-own": { line: 0, edit: { "rule-rest-of-conversation": { m0_own: [true, 0.6] } } },
-  "spoil-conversation": { line: 1, edit: { "conv-mood": { m0_fact: yes } } },
+  "spoil-passing": { line: 1, edit: { "conv-mood": { m0_fact: yes } } },
   "spoil-cap-spurious": { line: 4, edit: { "illustration-launch": { m0_fact: yes, m1_fact: yes, m0_importance: [2, 0.9], m1_importance: [2, 0.9], m3_importance: [1, 0.9] } } },
 };
 
@@ -727,10 +727,27 @@ for (const [name, spoil] of Object.entries(SYNTHETIC)) {
   if (sixOps.dropped.map((op) => `${op.class}@${op.source_entry_ids}`).join() !== "fact@msg-4,task@msg-5" || sixOps.ops.add.length !== 4) bad.push("WP2 the cap reports the adds it dropped: " + JSON.stringify(sixOps.dropped));
   const own = scoreAll(SYNTHETIC["spoil-rule-own"]).results.find((r) => r.id === "rule-rest-of-conversation");
   if (own.rulesMissed !== 1) bad.push("WP2 a rule the own-words gate refused is missed: " + JSON.stringify(own));
+  // Kept rules are exempt as rivals in the wrong-drop check (the code keeps rules first whatever their importance): a
+  // kept minor rule, or a kept spurious rule, doesn't make a dropped real non-rule a wrong drop; a kept spurious
+  // non-rule still does.
+  const scoreCustom = (c, edit) => {
+    const derived = workingNoteOpsFromRun({ answers: goldAnswers(c, edit) }, { messages: c.messages.map((text, i) => ({ id: `msg-${i}`, text })), items: [] });
+    return scoreWorkingNoteCase(c, { ops: derived.ops, dropped: derived.dropped }, { addMax });
+  };
+  const entry = (m, cls, importance) => ({ m, class: cls, importance, why: "a synthetic row" });
+  const lowRule = { id: "x-low-rule", kind: "over-cap", why: "x", messages: ["a", "b", "c", "d", "e"], add: [entry(0, "rule", "minor"), entry(1, "decision", "important"), entry(2, "task", "important"), entry(3, "fact", "important"), entry(4, "fact", "useful")] };
+  const s1 = scoreCustom(lowRule);
+  if (s1.dropped.join() !== "4:fact" || s1.wrongDrops.length) bad.push("WP2 a kept minor rule doesn't make a dropped useful fact a wrong drop: " + JSON.stringify(s1));
+  const fourReal = { id: "x-spurious", kind: "over-cap", why: "x", messages: ["a", "b", "c", "d"], add: [entry(0, "fact", "important"), entry(1, "decision", "important"), entry(2, "task", "important"), entry(3, "fact", "useful")] };
+  const s2 = scoreCustom(fourReal, { m1_rule: yes });
+  if (s2.dropped.join() !== "3:fact" || s2.wrongDrops.length || !s2.spurious.includes("1:rule")) bad.push("WP2 a kept spurious rule is spurious, not the reason for a wrong drop: " + JSON.stringify(s2));
+  const s3 = scoreCustom(fourReal, { m1_fact: yes });
+  if (s3.dropped.join() !== "3:fact" || s3.wrongDrops.join() !== "3:fact") bad.push("WP2 control: a kept spurious fact still makes the dropped real fact a wrong drop: " + JSON.stringify(s3));
 }
 
 // WP3. probe-decision.mjs end to end against a stub that answers from the gold.
-const caseByMessage = new Map(set.cases.flatMap((c) => c.messages.map((m) => [m, c])));
+// The maintainer sends each message masked (redactSecrets), so the stub maps by the masked text.
+const caseByMessage = new Map(set.cases.flatMap((c) => c.messages.map((m) => [redactSecrets(m.trim()), c])));
 const caseOf = (state) => caseByMessage.get(Object.entries(state).find(([k]) => /^m\d+$/.test(k))?.[1]);
 const DIGEST = "0a1b2c3d4e5f60718293a4b5";
 const models = ["gold", ...Object.keys(SPOILS)];
