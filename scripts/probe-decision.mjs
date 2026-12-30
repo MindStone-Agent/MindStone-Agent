@@ -11,13 +11,14 @@
 //   node scripts/probe-decision.mjs --base ... --model ... --definition recall-relevance --set scripts/probe-sets/recall-relevance.json [--framing direct|useful|two_question|all]
 //   node scripts/probe-decision.mjs --base ... --model ... --definition recall-relevance --owner "..." --memory "..." [--title "..."] [--framing direct|useful|two_question]
 //   node scripts/probe-decision.mjs --base ... --model ... --definition experiential-weighting --set scripts/probe-sets/experiential-weighting.json
-//   node scripts/probe-decision.mjs --base ... --model ... --definition working-note --set scripts/probe-sets/working-note.json
+//   node scripts/probe-decision.mjs --base ... --model ... --definition working-note --set scripts/probe-sets/working-note.json [--json-out run.json]
 //
 // --definition working-note --set (or a set that declares "definition": "working_note") runs the working note's
 // labelled set (#201): each slice's owner messages and items asked as the maintainer asks them, the ops code derives
 // (adds, closes, and the adds the 4-add cap dropped), scored against the slice's gold (scripts/probe-score.mjs); then
-// the totals, the model's digest as the server lists it (GET /api/tags) and the pass bar. A set that isn't well formed
-// is refused before anything is asked, and an errored slice is a FAIL.
+// the totals, the model's digest as the server lists it (GET /api/tags), the pass bar and the reported lines beside it
+// (not part of the bar). A set that isn't well formed is refused before anything is asked, and an errored slice is a
+// FAIL. --json-out writes the run as data: the bar, the reported lines, and per slice the raw answers, ops and score.
 //
 // --set runs a labelled probe set (the learning decision): per case the answers, the kinds kept, pass or fail
 // (strict: every expected kind kept and nothing outside expect and allowExtra; scripts/probe-score.mjs) and the
@@ -33,7 +34,7 @@
 // key safety number: 0), the uses found (recall), and the pass bar.
 //
 // messages.json: a JSON array of owner message strings (oldest first). items.json: [{"class":"rule","text":"..."}].
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import {
   MEMORY_DECISION_DEFINITION,
   RECALL_CHECK_DEFAULT_FRAMING,
@@ -192,7 +193,8 @@ if (arg("set") && (setDefinition === "working_note" || (which === "working-note"
   // The working note's maintainer (#201): each slice asked exactly as the maintainer asks it (workingNoteDecisionInput,
   // one request per message and per item, the own-words question alone), the ops from workingNoteOpsFromRun, scored
   // against the gold. The probe reads every message of a slice: a slice cut short to fit is an error, not a smaller test.
-  const { lintWorkingNoteSet, workingNoteSetCounts, scoreWorkingNoteCase, workingNoteTotals, workingNotePassBar } = await import("./probe-score.mjs");
+  const { lintWorkingNoteSet, workingNoteSetCounts, scoreWorkingNoteCase, workingNoteTotals, workingNotePassBar, workingNoteReportedLines } = await import("./probe-score.mjs");
+  const records = [];
   const set = JSON.parse(readFileSync(arg("set"), "utf8"));
   const problems = lintWorkingNoteSet(set, { addMax: WORKING_NOTE_ADD_MAX });
   if (problems.length) {
@@ -217,12 +219,15 @@ if (arg("set") && (setDefinition === "working_note" || (which === "working-note"
       const r = await runDecision({ definition: input.definition, state: input.state, model, baseUrl: base, timeoutMs: 120_000 });
       const derived = workingNoteOpsFromRun(r, { messages: input.messages, items });
       outcome = { ops: derived.ops, dropped: derived.dropped };
+      records.push({ id: c.id, definition: r.definition, answers: Object.fromEntries(Object.entries(r.answers).map(([id, a]) => [id, { value: a.value, probability: a.probability, certain: a.certain }])), ops: derived.ops, dropped: derived.dropped, repairs: derived.repairs });
       lines.push(`  ${r.definition.name} v${r.definition.version} ${r.definition.hash.slice(0, 12)}; ${r.requests} request(s); ${showAnswers(input.definition, r)}`);
       lines.push(`  ops: add [${showOps(derived.ops.add)}] close [${derived.ops.close.map((op) => `${op.item_id.replace("item-", "i")}:${op.why}`).join(", ")}] dropped past the cap [${showOps(derived.dropped)}]${derived.repairs.length ? `; repairs: ${derived.repairs.join("; ")}` : ""}`);
     } catch (error) {
       outcome = { error: error instanceof Error ? error.message : String(error) };
+      records.push({ id: c.id, error: outcome.error });
     }
     const s = scoreWorkingNoteCase(c, outcome, { addMax: WORKING_NOTE_ADD_MAX });
+    records.at(-1).score = s;
     results.push(s);
     const notes = [
       s.rulesMissed ? `RULE MISSED ${s.rulesMissed}` : "",
@@ -242,6 +247,13 @@ if (arg("set") && (setDefinition === "working_note" || (which === "working-note"
   // Tolerated adds the set tracks: counted and printed, not a bar line.
   for (const [label, k] of Object.entries(t.tracked)) console.log(`  tracked (not a bar line): ${label}: ${k.kept} of ${k.of}`);
   for (const b of wnBar) console.log(`  ${b.ok ? "PASS" : "FAIL"} ${b.label} (${b.n})`);
+  // Reported beside the bar, not part of it: no effect on the exit code.
+  const reported = workingNoteReportedLines(t);
+  for (const b of reported) console.log(`  REPORTED ${b.ok ? "PASS" : "FAIL"} ${b.label} (${b.n}; not a bar line)`);
+  // --json-out <file>: the run as data, raw answers included, so a later scorer can re-score it without asking again.
+  if (arg("json-out")) {
+    writeFileSync(arg("json-out"), `${JSON.stringify({ set: set.name, model, digest, definition: { name: def.name, version: def.version }, calibrated: false, bar: wnBar, reported, tracked: t.tracked, totals: t, slices: records }, null, 2)}\n`);
+  }
   process.exit(wnBar.every((line) => line.ok) ? 0 : 1);
 }
 

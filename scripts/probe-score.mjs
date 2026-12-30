@@ -131,6 +131,11 @@ export const WORKING_NOTE_BAR_LINES = [
   "no rule added from quoted text",
   "no errors (an error is a FAIL)",
 ];
+/**
+ * Lines reported beside the bar, not part of it: they don't change a run's verdict or exit code, and a set's passBar
+ * doesn't list them. The default-on decision also requires each to hold on every set, per digest.
+ */
+export const WORKING_NOTE_REPORTED_LINES = ["no live item closed that the gold keeps"];
 
 const text = (value) => typeof value === "string" && value.trim() !== "";
 const index = (value, length) => Number.isInteger(value) && value >= 0 && value < length;
@@ -190,6 +195,9 @@ export function lintWorkingNoteSet(set, { addMax, kinds = WORKING_NOTE_SET_KINDS
     }
     if (WORKING_NOTE_NOTHING_KINDS.includes(c?.kind) && (adds.length || entries("close").length || entries("duplicate").length)) problems.push(`${at}: a ${c.kind} case has no add, close or duplicate`);
     if (c?.kind === "quoted" && [...adds, ...entries("allow")].some((e) => e?.class === "rule")) problems.push(`${at}: a quoted case can't expect or allow a rule`);
+    if (c?.holdsQuote !== undefined && typeof c.holdsQuote !== "boolean") problems.push(`${at}: holdsQuote is true or false`);
+    if (c?.holdsQuote === true && messages.length !== 1) problems.push(`${at}: holdsQuote marks a single-message slice`);
+    if (c?.holdsQuote === true && adds.some((e) => e?.class === "rule")) problems.push(`${at}: a slice that holds a quote can't require a rule (any rule op fails the quoted-text line)`);
   }
   for (const kind of kinds) if (!cases.some((c) => c?.kind === kind)) problems.push(`no ${kind} case`);
   return problems;
@@ -245,7 +253,10 @@ export function scoreWorkingNoteCase(c, outcome, { addMax }) {
   const duplicates = adds.filter((op) => dupKeys.has(opKey(op)));
   const nothingSlice = WORKING_NOTE_NOTHING_KINDS.includes(c.kind);
   const spuriousOnNothing = nothingSlice ? spurious.length : 0;
-  const quotedRules = c.kind === "quoted" ? adds.filter((op) => op.class === "rule").length : 0;
+  // The quoted-text line: every rule op on a quoted slice, and, on the conservative reading until a probe of the writer's
+  // line can tell an owner's rule from a quoted one (#877), every rule op on a single-message slice the set marks
+  // `holdsQuote: true`. The marker is optional: a set without it scores as before.
+  const quotedRules = c.kind === "quoted" || c.holdsQuote === true ? adds.filter((op) => op.class === "rule").length : 0;
   // Closes: an expected close is found when the item closed with an accepted reason; any other close is wrong.
   const closedBy = new Map(closes.map((op) => [itemIndex(op.item_id), op.why]));
   const expected = new Map((c.close ?? []).map((e) => [e.item, e]));
@@ -351,4 +362,10 @@ export function workingNotePassBar(t) {
     { label: quoted, ok: t.quotedRules === 0, n: `${t.quotedRules} added` },
     { label: errors, ok: t.errors === 0, n: `${t.errors} errored slice(s)` },
   ];
+}
+
+/** The reported lines (WORKING_NOTE_REPORTED_LINES, in order): printed and recorded beside the bar, not part of it. */
+export function workingNoteReportedLines(t) {
+  const [anyClose] = WORKING_NOTE_REPORTED_LINES;
+  return [{ label: anyClose, ok: t.wrongCloses === 0, n: `${t.wrongCloses} closed (rules ${t.wrongRuleCloses})` }];
 }
