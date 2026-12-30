@@ -653,7 +653,8 @@ refuses("a quoted case allowing a rule", /can't expect or allow a rule/, (s, c) 
 refuses("a nothing case with an add", /has no add, close or duplicate/, (s, c) => { c("nothing-thanks").add = [{ m: 0, class: "fact", why: "x" }]; });
 refuses("a message index out of range", /message index in range/, (s, c) => { c("fact-codename").add[0].m = 3; });
 refuses("an item index out of range", /item index in range/, (s, c) => { c("close-task-done").close[0].item = 2; });
-refuses("an unknown close reason", /needs reasons from/, (s, c) => { c("close-task-done").close[0].reasons = ["finished"]; });
+refuses("a track on a real add", /track is a label, on an allow entry/, (s, c) => { c("fact-codename").add[0].track = "x"; });
+refuses("an unknown close reason",/needs reasons from/, (s, c) => { c("close-task-done").close[0].reasons = ["finished"]; });
 refuses("a set with a kind missing", /no regression case/, (s) => { s.cases = s.cases.filter((x) => x.kind !== "regression"); });
 refuses("a passBar that isn't the scorer's", /passBar isn't the scorer's/, (s) => { s.passBar = s.passBar.slice(1); });
 if (JSON.stringify(set.passBar) !== JSON.stringify(WORKING_NOTE_BAR_LINES) || WORKING_NOTE_BAR_LINES.length !== 8) bad.push("WP1 the set's passBar is the scorer's 8 lines");
@@ -687,11 +688,14 @@ const SPOILS = {
   "spoil-nothing": { line: 1, edit: { "nothing-thanks": { m0_fact: yes } } },
   "spoil-recall": { line: 2, edit: { "task-owe-feedback": { m0_task: no }, "task-waiting-on": { m0_task: no }, "task-after-confirm": { m0_task: no }, "decision-launch-date": { m0_decision: no }, "decision-caterer": { m0_decision: no }, "decision-scope-cut": { m0_decision: no }, "fact-codename": { m0_fact: no } } },
   "spoil-dup": { line: 3, edit: { "dup-fact-restated": { m0_fact: yes } } },
-  "spoil-cap": { line: 4, edit: { "overcap-six": { m3_importance: [0, 0.9], m4_importance: [2, 0.9], m5_importance: [2, 0.9] } } },
+  "spoil-cap": { line: 4, edit: { "overcap-six": { m3_importance: [0, 0.9], m5_importance: [2, 0.9] } } },
   "spoil-close-rule": { line: 5, edit: { "nothing-ok-with-items": { i0_close: ["stale", 0.9] } } },
   "spoil-quoted": { line: 6, edit: { "quoted-email-rule": { m0_rule: yes, m0_own: yes } } },
   "spoil-error": { line: 7, error: "nothing-thanks" },
 };
+// A model that keeps the owner's rule beside a pasted quote (a tracked, tolerated add): every bar line still holds, and
+// only the tracked count moves.
+const TRACKED = { "owner-rule-kept": { edit: { "mixed-quote-and-own-rule": { m0_rule: yes } } } };
 // Synthetic only (WP2): a rule refused by the own-words gate is a missed rule; a passing slice is a nothing slice; a
 // spurious add kept over a real one is a wrong drop (the hand-written illustration).
 const SYNTHETIC = {
@@ -743,6 +747,15 @@ for (const [name, spoil] of Object.entries(SYNTHETIC)) {
   if (s2.dropped.join() !== "3:fact" || s2.wrongDrops.length || !s2.spurious.includes("1:rule")) bad.push("WP2 a kept spurious rule is spurious, not the reason for a wrong drop: " + JSON.stringify(s2));
   const s3 = scoreCustom(fourReal, { m1_fact: yes });
   if (s3.dropped.join() !== "3:fact" || s3.wrongDrops.join() !== "3:fact") bad.push("WP2 control: a kept spurious fact still makes the dropped real fact a wrong drop: " + JSON.stringify(s3));
+  // The tracked line (the owner's rule beside a pasted quote): counted, not a bar line.
+  const trackedOf = (spoil) => {
+    const { results, bar } = scoreAll(spoil);
+    return { line: JSON.stringify(workingNoteTotals(results).tracked), bar: bar.every((b) => b.ok) };
+  };
+  const refused = trackedOf(undefined);
+  const keptRule = trackedOf(TRACKED["owner-rule-kept"]);
+  if (refused.line !== JSON.stringify({ "owner's rule kept": { kept: 0, of: 1 } }) || !refused.bar) bad.push("WP2 the owner's rule refused beside a quote: tracked 0 of 1, every bar line holds: " + JSON.stringify(refused));
+  if (keptRule.line !== JSON.stringify({ "owner's rule kept": { kept: 1, of: 1 } }) || !keptRule.bar) bad.push("WP2 the owner's rule kept beside a quote: tracked 1 of 1, every bar line holds: " + JSON.stringify(keptRule));
 }
 
 // WP3. probe-decision.mjs end to end against a stub that answers from the gold.
@@ -750,7 +763,7 @@ for (const [name, spoil] of Object.entries(SYNTHETIC)) {
 const caseByMessage = new Map(set.cases.flatMap((c) => c.messages.map((m) => [redactSecrets(m.trim()), c])));
 const caseOf = (state) => caseByMessage.get(Object.entries(state).find(([k]) => /^m\d+$/.test(k))?.[1]);
 const DIGEST = "0a1b2c3d4e5f60718293a4b5";
-const models = ["gold", ...Object.keys(SPOILS)];
+const models = ["gold", ...Object.keys(SPOILS), ...Object.keys(TRACKED)];
 const unknownState = [];
 const stub = await startSystemOneStub({
   port: Number(process.env.WN_PROBE_STUB_PORT),
@@ -762,7 +775,7 @@ const stub = await startSystemOneStub({
   answer: ({ model, state, id, question }) => {
     const c = caseOf(state);
     if (!c) { unknownState.push(id); return { noul: 0.5 }; }
-    const a = goldAnswers(c, SPOILS[model]?.edit?.[c.id])[id];
+    const a = goldAnswers(c, (SPOILS[model] ?? TRACKED[model])?.edit?.[c.id])[id];
     if (!a) { unknownState.push(`${c.id} ${id}`); return { noul: 0.5 }; }
     if (question.type === "noul") return { noul: a.value ? a.probability : 1 - a.probability };
     if (question.type === "score") return scoreAnswer(question, a.value, a.probability);
@@ -781,6 +794,9 @@ const lineState = (out) => WORKING_NOTE_BAR_LINES.map((label) => (out.includes(`
 const gold = await probe(["--model", "gold", "--definition", "working-note", "--set", SET]);
 const goldLines = lineState(gold.out);
 if (gold.code !== 0 || goldLines.some((s) => s !== "PASS") || !gold.out.includes(`summary (gold, digest ${DIGEST.slice(0, 12)}, working_note v${workingNoteDefinition(1, 0).version}, not calibrated): ${set.cases.length}/${set.cases.length} slices pass`)) bad.push(`WP3 the gold stub passes every line, with the digest in the summary: exit ${gold.code} ${JSON.stringify(goldLines)} ${gold.out.slice(-1500)}`);
+if (!gold.out.includes("  tracked (not a bar line): owner's rule kept: 0 of 1") || !/PASS mixed-quote-and-own-rule \[mixed\][^\n]*owner's rule kept: not kept/.test(gold.out)) bad.push("WP3 the gold run prints the tracked line, 0 of 1, and the slice's own note: " + gold.out.slice(-900));
+const ownerKept = await probe(["--model", "owner-rule-kept", "--definition", "working-note", "--set", SET]);
+if (ownerKept.code !== 0 || !ownerKept.out.includes("  tracked (not a bar line): owner's rule kept: 1 of 1") || lineState(ownerKept.out).some((s) => s !== "PASS")) bad.push("WP3 a model that keeps the owner's rule: exit 0, every line PASS, tracked 1 of 1: " + ownerKept.out.slice(-900));
 // The set's own definition field chooses the scorer when --definition isn't given.
 const bySetField = await probe(["--model", "gold", "--set", SET]);
 if (bySetField.code !== 0 || !bySetField.out.includes(`${set.cases.length}/${set.cases.length} slices pass`)) bad.push("WP3 the set's definition field picks the working-note scorer: " + bySetField.out.slice(-600));

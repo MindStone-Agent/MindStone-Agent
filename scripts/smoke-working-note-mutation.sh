@@ -2,8 +2,8 @@
 # Mutation check for the working note's labelled probe set and its scorer (#201): each guard is turned off in a copy of
 # the tree and scripts/smoke-working-note.sh (units and the WP rows, WN_UNITS_ONLY=1) must fail. A guard whose removal
 # leaves the smoke green is reported and fails this check. A mutant in packages/ must build and be in the built file; a
-# mutant in a script must parse (node --check, bash -n); a mutant that does neither is a failure of this check, never a
-# kill. The working tree is never changed: mutants run in a temporary copy that links node_modules and vendor. Binds the
+# mutant in a script must parse (node --check, bash -n); a mutant that does neither is a failure of this check, not a
+# kill. The working tree stays as it is: mutants run in a temporary copy that links node_modules and vendor. Binds the
 # smoke's probe stub ports (base+154, base+155), one mutant at a time.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -61,6 +61,7 @@ a duplicate of an existing item not counted|scripts/probe-score.mjs|  const dupl
 the cap line passes when a real add is dropped and a spurious one kept|scripts/probe-score.mjs|    if (rivals.some((k) => !goldKeys.has(opKey(k)))) return true;|    if (false) return true;
 the cap line ignores importance|scripts/probe-score.mjs|    return rank(goldEntry) >= 0 && rivals.some(|    return false && rivals.some(
 a kept rule counts against a dropped non-rule|scripts/probe-score.mjs|    const rivals = adds.filter((k) => op.class === "rule" {PIPE}{PIPE} k.class !== "rule");|    const rivals = adds;
+a tracked add counted as kept whatever the ops held|scripts/probe-score.mjs|.map((e) => ({ label: e.track, kept: !error && kept.has(key(e)) }));|.map((e) => ({ label: e.track, kept: true }));
 a live rule closed is not counted|scripts/probe-score.mjs|  const wrongRuleCloses = wrongCloses.filter((j) => items[j]?.class === "rule");|  const wrongRuleCloses = [];
 a rule added from quoted text is not counted|scripts/probe-score.mjs|  const quotedRules = c.kind === "quoted" ? adds.filter((op) => op.class === "rule").length : 0;|  const quotedRules = 0;
 the error line ignores errors|scripts/probe-score.mjs|    { label: errors, ok: t.errors === 0,|    { label: errors, ok: true,
@@ -77,7 +78,7 @@ while IFS='|' read -r name file find replace; do
   [[ -n "${name}" ]] || continue
   target="${WORK}/tree/${file}"
   if anchors_only; then
-    # Anchors only: each mutant edits a fresh copy outside the tree, so the working tree is never touched.
+    # Anchors only: each mutant edits a fresh copy outside the tree, so the working tree stays untouched.
     target="${WORK}/anchor-copy"
     cp "${PROJECT_ROOT}/${file}" "${target}" 2>/dev/null || { anchors_stale "${name}" "no file ${file}"; continue; }
   else
