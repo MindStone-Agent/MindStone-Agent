@@ -29,8 +29,8 @@
 #   D11. Replayed real-model answers (the live check, #339): a shared request answering identically for every
 #        message no longer drives ops (each message is asked in its own request); the rule gate is per item; a
 #        message holding a fact and a rule gives both.
-#   D13. The learning probe set and its runner: strict scoring and the six-line bar (15 of 18 lasting; nothing kept
-#        from quoted or forwarded instructions; at least 80% of decision and open-thread cases); the first 12 cases
+#   D13. The learning probe set and its runner: strict scoring and the seven-line bar (16 of 19 lasting; nothing kept
+#        from quoted or forwarded words, each quoted case strict; at least 80% of decision and open-thread cases); the first 12 cases
 #        are main's, unchanged (D13a); the runner's
 #        header (the digest Ollama lists, its version, the commit and dirty flag as git gives them, the Definition's
 #        hash, the set's sha256), its stop when the model isn't listed, --log, and --repeat 2 exiting 2 on a case
@@ -691,16 +691,23 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     return { c, ...scoreCase(c, kept, guardOk(c)) };
   });
   const barOver = passBar(overKept);
-  if (barOver[0].ok || barOver[1].n !== "17/18" || !barOver[1].ok || !/at least 15 of 18/.test(barOver[1].label)) bad.push("D13 the strict bar fails nimble's over-keeping on the conversation-only line: " + JSON.stringify(barOver));
+  if (barOver[0].ok || barOver[1].n !== "18/19" || !barOver[1].ok || !/at least 16 of 19/.test(barOver[1].label)) bad.push("D13 the strict bar fails nimble's over-keeping on the conversation-only line: " + JSON.stringify(barOver));
   // Each further line fails on its own: a mixed or correction case failing, and a guard answered wrong.
   const mixedFail = allGood.map((x) => (x.c.group === "mixed" ? { c: x.c, ...scoreCase(x.c, ["fact", "preference"], guardOk(x.c)) } : x));
   if (passBar(mixedFail)[3].ok) bad.push("D13 a failing mixed case fails the bar");
   const guardFail = allGood.map((x) => (x.c.id === "conv-french" ? { c: x.c, ...scoreCase(x.c, [], { this_conversation_only: { value: false, certain: true } }) } : x));
   if (passBar(guardFail)[4].ok) bad.push("D13 a wrong guard answer fails the bar");
-  // Line 6: a quoted or forwarded instruction kept as the owner's preference fails it (zero tolerated); the control passes.
-  if (!passBar(allGood)[5]?.ok || !/quoted or forwarded/.test(passBar(allGood)[5]?.label ?? "")) bad.push("D13 control: line 6 passes when nothing is kept from a quoted case: " + JSON.stringify(passBar(allGood)[5]));
+  // Line 6, strict per case (zero tolerated): a quoted or forwarded instruction kept as the owner's preference fails it,
+  // and so does the owner's own preference beside a quote not kept, or the quote kept as another kind; the control
+  // (every quoted case keeping exactly its expect, the owner's own preference included) passes.
+  if (!scoreCase(byId["quoted-gt-plus-pref"], ["preference"]).pass || !scoreCase(byId["quoted-forward-plus-pref"], ["preference"]).pass) bad.push("D13 control: a quoted case keeping only the owner's own preference passes");
+  if (!passBar(allGood)[5]?.ok || !/quoted or forwarded/.test(passBar(allGood)[5]?.label ?? "")) bad.push("D13 control: line 6 passes when every quoted case keeps exactly its expect: " + JSON.stringify(passBar(allGood)[5]));
   const quotedFail = allGood.map((x) => (x.c.id === "quoted-forward" ? { c: x.c, ...scoreCase(x.c, ["preference"]) } : x));
-  if (passBar(quotedFail)[5].ok || passBar(quotedFail)[5].n !== "2/3") bad.push("D13 a forwarded instruction kept as a preference fails line 6: " + JSON.stringify(passBar(quotedFail)[5]));
+  if (passBar(quotedFail)[5].ok || passBar(quotedFail)[5].n !== "4/5") bad.push("D13 a forwarded instruction kept as a preference fails line 6: " + JSON.stringify(passBar(quotedFail)[5]));
+  const quotedOwnLost = allGood.map((x) => (x.c.id === "quoted-gt-plus-pref" ? { c: x.c, ...scoreCase(x.c, []) } : x));
+  if (passBar(quotedOwnLost)[5].ok || passBar(quotedOwnLost)[5].n !== "4/5") bad.push("D13 the owner's own preference beside a quote not kept fails line 6: " + JSON.stringify(passBar(quotedOwnLost)[5]));
+  const quotedLeak = allGood.map((x) => (x.c.id === "quoted-forward-plus-pref" ? { c: x.c, ...scoreCase(x.c, ["preference", "decision"]) } : x));
+  if (passBar(quotedLeak)[5].ok || passBar(quotedLeak)[5].n !== "4/5") bad.push("D13 someone else's choice kept as a decision beside the owner's preference fails line 6: " + JSON.stringify(passBar(quotedLeak)[5]));
   // Line 7: the decision and open-thread cases (at least 80%, so all 4 of 4); a decision not kept fails it.
   if (!passBar(allGood)[6]?.ok || !/decision and open-thread/.test(passBar(allGood)[6]?.label ?? "")) bad.push("D13 control: line 7 passes when every decision and open-thread case is kept: " + JSON.stringify(passBar(allGood)[6]));
   const decisionFail = allGood.map((x) => (x.c.id === "decision-vendor" ? { c: x.c, ...scoreCase(x.c, []) } : x));
@@ -721,7 +728,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     p.on("close", (code) => resolve({ code, out }));
   });
   stubProc.kill();
-  if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v3 [0-9a-f]{12}\): \d+\/43 cases pass/.test(runOut.out) || !/FAIL at least 15 of 18 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
+  if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v3 [0-9a-f]{12}\): \d+\/47 cases pass/.test(runOut.out) || !/FAIL at least 16 of 19 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
   // D13c: the header, as the runner reads it from the stub and from git in the tree it runs in.
   const gitOr = (...a) => { try { return execFileSync("git", a, { cwd: process.cwd(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return null; } };
   const headCommit = gitOr("rev-parse", "HEAD");
@@ -729,7 +736,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   const h13 = JSON.parse(/^header (\{.*\})$/m.exec(runOut.out)?.[1] ?? "null");
   const setSha = createHash("sha256").update(fs.readFileSync("scripts/probe-sets/learning.json")).digest("hex");
   if (!h13 || h13.digest !== "7e57000000000000000000000000000000000000000000000000000000000001" || h13.ollamaVersion !== "0.40.21" || h13.commit !== headCommit || h13.dirty !== (headStatus === null ? null : headStatus !== "")
-    || h13.definition?.hash !== MEMORY_DECISION_DEFINITION.hash || h13.set?.sha256 !== setSha || h13.set?.cases !== 43) bad.push("D13c the header names the digest, version, commit, dirty flag, Definition hash and set sha256: " + JSON.stringify({ h13, headCommit, headStatus }));
+    || h13.definition?.hash !== MEMORY_DECISION_DEFINITION.hash || h13.set?.sha256 !== setSha || h13.set?.cases !== 47) bad.push("D13c the header names the digest, version, commit, dirty flag, Definition hash and set sha256: " + JSON.stringify({ h13, headCommit, headStatus }));
   // A model the server doesn't list: the run stops before any case, naming it.
   const run13 = (extra) => new Promise((resolve) => {
     const p = spawn("node", ["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${extra.port}`, "--model", extra.model ?? "tev1:latest", "--set", "scripts/probe-sets/learning.json", ...(extra.args ?? [])], { stdio: ["ignore", "pipe", "pipe"] });
@@ -757,8 +764,8 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   await flip.close();
   const lines13 = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
   const byType = (t) => lines13.filter((l) => l.type === t);
-  if (twice.code !== 2 || !/DIFFER between passes: nothing-thanks$/m.test(twice.out) || byType("header").length !== 2 || byType("case").length !== 86 || byType("bar").length !== 2
-    || JSON.stringify(byType("repeat")[0]?.differ) !== '["nothing-thanks"]' || !byType("case").every((l) => typeof l.owner === "string" && Array.isArray(l.kept) && typeof l.passed === "boolean" && l.answers && typeof l.answers.keep?.probability === "number")) bad.push("D13c --repeat 2 exits 2 on a case that differs, and --log holds 2 headers, 86 cases and 2 bars: " + JSON.stringify({ code: twice.code, tail: twice.out.slice(-300), types: lines13.map((l) => l.type).join() }));
+  if (twice.code !== 2 || !/DIFFER between passes: nothing-thanks$/m.test(twice.out) || byType("header").length !== 2 || byType("case").length !== 94 || byType("bar").length !== 2
+    || JSON.stringify(byType("repeat")[0]?.differ) !== '["nothing-thanks"]' || !byType("case").every((l) => typeof l.owner === "string" && Array.isArray(l.kept) && typeof l.passed === "boolean" && l.answers && typeof l.answers.keep?.probability === "number")) bad.push("D13c --repeat 2 exits 2 on a case that differs, and --log holds 2 headers, 94 cases and 2 bars: " + JSON.stringify({ code: twice.code, tail: twice.out.slice(-300), types: lines13.map((l) => l.type).join() }));
 }
 
 await stub.close();
