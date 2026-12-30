@@ -64,7 +64,8 @@
 #   WP8. The doc and the CHANGELOG state the set's path, its size and every bar line; the doc states the probe's limit on
 #        a message holding a quote and the owner's rule (WP2 checks the one-rule-per-message structure behind it).
 #   WN_UNITS_ONLY=1 stops after the units and the WP rows (no gateway); SMOKE_SKIP_BUILD=1 skips the build.
-# Binds gateway port base+94 and the probe stubs' ports base+154 and base+155; the gateway's model stub picks a free port.
+# Binds gateway port base+94 and the probe stubs' ports base+154, base+155, base+158 and base+159; the gateway's model
+# stub picks a free port.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -626,7 +627,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { IMPLICIT_LEARNING_OFF_REASON, WORKING_NOTE_ADD_MAX, redactSecrets, upsertIsolatedProvider, workingNoteDefinition, workingNoteOpsFromRun, workingNoteSettings } from "./packages/mindstone-core/dist/index.js";
+import { IMPLICIT_LEARNING_OFF_REASON, WORKING_NOTE_ADD_MAX, redactSecrets, upsertIsolatedProvider, workingNoteDecisionInput, workingNoteDefinition, workingNoteOpsFromRun, workingNoteSettings } from "./packages/mindstone-core/dist/index.js";
 import { WORKING_NOTE_BAR_LINES, WORKING_NOTE_REPORTED_LINES, lintWorkingNoteSet, scoreWorkingNoteCase, workingNotePassBar, workingNoteReportedLines, workingNoteSetCounts, workingNoteTotals } from "./scripts/probe-score.mjs";
 import { createServer } from "node:http";
 import { choiceAnswer, handleOllamaDecisionRoutes, scoreAnswer, startSystemOneStub, workingNoteNeeds } from "./scripts/stub-systemone.mjs";
@@ -921,6 +922,11 @@ await stub.close();
     req.on("end", () => {
       const prefixed = (req.url ?? "").startsWith("/ollama/");
       const url = prefixed ? req.url.slice("/ollama".length) : req.url;
+      if (req.method === "GET" && url.startsWith("/api/tags") && tagsMode === "redirect") {
+        res.writeHead(302, { location: `http://127.0.0.1:${redirectPort}/api/tags` });
+        res.end();
+        return;
+      }
       if (req.method === "GET" && url.startsWith("/api/tags")) {
         const [status, body] = tagsMode === "bare" ? [200, tags("sha256:")]
           : tagsMode === "empty" ? [200, tags("")]
@@ -941,6 +947,15 @@ await stub.close();
   });
   const auxPort = Number(process.env.WN_PROBE_STUB_PORT) + 1;
   await new Promise((resolve, reject) => { aux.once("error", reject); aux.listen(auxPort, "127.0.0.1", resolve); });
+  // A listener a redirect points at: it counts every request and lists a digest, so following the redirect would show.
+  const redirectPort = Number(process.env.WN_PROBE_STUB_PORT) + 4;
+  let redirectHits = 0;
+  const elsewhere = createServer((req, res) => {
+    redirectHits += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(tags("sha256:feedfacefeedfacefeed"));
+  });
+  await new Promise((resolve, reject) => { elsewhere.once("error", reject); elsewhere.listen(redirectPort, "127.0.0.1", resolve); });
   const runAux = (args, base = `http://127.0.0.1:${auxPort}`) => new Promise((resolve) => {
     const p = spawn("node", ["scripts/probe-decision.mjs", "--base", base, ...args], { stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
@@ -960,18 +975,77 @@ await stub.close();
   prefixedDecisions = 0;
   const rooted = await runAux(["--model", M, "--definition", "working-note", "--set", onePath], `http://127.0.0.1:${auxPort}/ollama/v1`);
   if (digestOf(rooted.out) !== "1111aaaa2222" || prefixedDecisions === 0 || decisions !== prefixedDecisions) bad.push(`WP3 the digest comes from the decisions' own server root (/ollama): got ${digestOf(rooted.out)}, decisions ${decisions}, under /ollama ${prefixedDecisions}: ${rooted.out.slice(-400)}`);
+  // A redirect from /api/tags is followed nowhere: the digest is unknown and the listener it points at gets no request.
+  tagsMode = "redirect";
+  redirectHits = 0;
+  const redirected = await runAux(["--model", M, "--definition", "working-note", "--set", onePath]);
+  if (digestOf(redirected.out) !== "unknown" || redirectHits !== 0) bad.push(`WP3 a redirect from /api/tags is not followed: digest ${digestOf(redirected.out)}, requests at the other listener ${redirectHits}: ${redirected.out.slice(0, 400)}`);
   // The whole-slice guard: a slice that can't be sent whole (here a model name past the 65,536-byte request limit) is an
   // error, named as such, nothing is asked, line 8 fails and the run exits 1.
   tagsMode = "good";
   decisions = 0;
   const tooBig = await runAux(["--model", "m".repeat(70_000), "--definition", "working-note", "--set", onePath]);
   if (tooBig.code !== 1 || decisions !== 0 || !tooBig.out.includes("ERROR the slice does not fit the protocol's limits whole") || !tooBig.out.includes(`  FAIL ${WORKING_NOTE_BAR_LINES[7]} (`)) bad.push("WP3 a slice that can't be sent whole is a named error, nothing asked, line 8 fails, exit 1: " + JSON.stringify({ code: tooBig.code, decisions }) + " " + tooBig.out.slice(-500));
+  // A slice that fits only cut short (12 messages and one long item, so the input keeps fewer messages) is the same named
+  // error: the probe reads every message of a slice or none.
+  const cutMessages = Array.from({ length: 12 }, (_, i) => `Cut-short check message ${i}: ${"word ".repeat(80)}`);
+  let cutLength;
+  for (let n = 1000; n <= 70_000 && cutLength === undefined; n += 500) {
+    const input = workingNoteDecisionInput({ messages: cutMessages.map((text, i) => ({ id: `msg-${i}`, text })), items: [{ id: "item-0", class: "fact", text: "y".repeat(n) }], model: M });
+    if (input && input.messages.length < cutMessages.length) cutLength = n;
+  }
+  if (cutLength === undefined) bad.push("WP3 a slice that fits only cut short could be built");
+  else {
+    const cutPath = path.join(scratch, "cut-short.json");
+    fs.writeFileSync(cutPath, JSON.stringify({ ...set, cases: [{ id: "cut-short", kind: "nothing", why: "fits only with its newest message left out", messages: cutMessages, items: [{ class: "fact", text: "y".repeat(cutLength) }] }] }));
+    decisions = 0;
+    const cut = await runAux(["--model", M, "--definition", "working-note", "--set", cutPath]);
+    if (cut.code !== 1 || decisions !== 0 || !cut.out.includes("ERROR the slice does not fit the protocol's limits whole")) bad.push("WP3 a slice that fits only cut short is the named error, nothing asked, exit 1: " + JSON.stringify({ code: cut.code, decisions, cutLength }) + " " + cut.out.slice(-400));
+  }
   // An unwritable --json-out: refused before anything is asked, exit 3 (not a bar failure's 1).
   decisions = 0;
   const badJson = path.join(scratch, "no-such-folder", "run.json");
   const unwritable = await runAux(["--model", M, "--definition", "working-note", "--set", onePath, "--json-out", badJson]);
   if (unwritable.code !== 3 || decisions !== 0 || !unwritable.out.includes(`can't write --json-out ${badJson}`)) bad.push("WP3 an unwritable --json-out is refused before anything is asked, exit 3: " + JSON.stringify({ code: unwritable.code, decisions }) + " " + unwritable.out.slice(-400));
   await new Promise((resolve) => aux.close(resolve));
+  await new Promise((resolve) => elsewhere.close(resolve));
+}
+
+// WP3 (continued): --json-out across a run, against a stub that holds each decision answer for a moment. A prior file
+// keeps its content until the run's own write, so a run stopped mid-way leaves it as it was; and a write that fails after
+// the run (its folder removed while the model answered) exits 3 with "the run above was not recorded".
+{
+  const onePath = path.join(scratch, "one-slice-slow.json");
+  fs.writeFileSync(onePath, JSON.stringify({ ...set, cases: set.cases.filter((c) => c.id === "nothing-thanks") }));
+  let onRequest = () => {};
+  const slow = await startSystemOneStub({ port: Number(process.env.WN_PROBE_STUB_PORT) + 5, isDecisionModel: () => true, delayMs: () => 1500, record: (e) => { if (e.route === "systemone") onRequest(); } });
+  const startProbe = (args) => {
+    const p = spawn("node", ["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${slow.port}`, "--model", "slow", "--definition", "working-note", "--set", onePath, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    p.stdout.on("data", (d) => { out += d; });
+    p.stderr.on("data", (d) => { out += d; });
+    return { p, done: new Promise((resolve) => p.on("close", (code, signal) => resolve({ code, signal, out }))) };
+  };
+  // A run stopped while the model answers: the prior file is as it was.
+  const prior = path.join(scratch, "prior-run.json");
+  fs.writeFileSync(prior, "PRIOR RUN\n");
+  let first = true;
+  let stopped;
+  onRequest = () => { if (first) { first = false; stopped.p.kill("SIGTERM"); } };
+  stopped = startProbe(["--json-out", prior]);
+  const s = await stopped.done;
+  const kept = fs.readFileSync(prior, "utf8");
+  if (s.signal !== "SIGTERM" || kept !== "PRIOR RUN\n") bad.push("WP3 a run stopped while the model answers leaves a prior --json-out file as it was: " + JSON.stringify({ signal: s.signal, code: s.code, kept }));
+  // The folder removed while the model answers: the run finishes, its write fails, exit 3, named.
+  const folder = path.join(scratch, "vanishing");
+  fs.mkdirSync(folder);
+  const late = path.join(folder, "run.json");
+  first = true;
+  onRequest = () => { if (first) { first = false; fs.rmSync(folder, { recursive: true, force: true }); } };
+  const v = await startProbe(["--json-out", late]).done;
+  if (v.code !== 3 || !v.out.includes(`can't write --json-out ${late}`) || !v.out.includes("the run above was not recorded") || !v.out.includes("summary (slow,")) bad.push("WP3 a --json-out write that fails after the run exits 3, named: " + JSON.stringify({ code: v.code }) + " " + v.out.slice(-500));
+  onRequest = () => {};
+  await slow.close();
 }
 
 // WP4. No default changes: with a decision model set up and implicit learning not on, the maintainer is off for that reason.

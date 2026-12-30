@@ -4,7 +4,7 @@
 # leaves the smoke green is reported and fails this check. A mutant in packages/ must build and be in the built file; a
 # mutant in a script must parse (node --check, bash -n); a mutant that does neither is a failure of this check, not a
 # kill. The working tree stays as it is: mutants run in a temporary copy that links node_modules and vendor. Binds the
-# smoke's probe stub ports (base+154, base+155), one mutant at a time.
+# smoke's probe stub ports (base+154, base+155, base+158, base+159), one mutant at a time.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -57,7 +57,11 @@ a missed rule not counted|scripts/probe-score.mjs|  const rulesMissed = rulesGol
 a rule the gold doesn't list or allow not counted|scripts/probe-score.mjs|  const spuriousRules = adds.filter(|  const spuriousRules = 0 && adds.filter(
 the runner refuses a set that doesn't cover every kind|scripts/probe-decision.mjs|lintWorkingNoteSet(set, { addMax: WORKING_NOTE_ADD_MAX, kinds: [] });|lintWorkingNoteSet(set, { addMax: WORKING_NOTE_ADD_MAX });
 the whole-slice guard removed|scripts/probe-decision.mjs|      if (!input {PIPE}{PIPE} input.messages.length !== messages.length) throw new Error(|      if (false) throw new Error(
-an unwritable --json-out found only after the run|scripts/probe-decision.mjs|      writeFileSync(arg("json-out"), "");|      void 0;
+an unwritable --json-out found only after the run|scripts/probe-decision.mjs|      writeFileSync(arg("json-out"), "", { flag: "a" });|      void 0;
+the early --json-out check empties a prior file|scripts/probe-decision.mjs|      writeFileSync(arg("json-out"), "", { flag: "a" });|      writeFileSync(arg("json-out"), "");
+a --json-out write that fails after the run goes uncaught|scripts/probe-decision.mjs|the run above was not recorded`);\n      process.exit(3);|the run above was not recorded`);\n      throw error;
+a slice cut short to fit is scored|scripts/probe-decision.mjs|      if (!input {PIPE}{PIPE} input.messages.length !== messages.length) throw new Error(|      if (!input) throw new Error(
+the digest follows a redirect|scripts/probe-decision.mjs|{ redirect: "error", signal: AbortSignal.timeout(10_000) }|{ signal: AbortSignal.timeout(10_000) }
 the digest read from a non-2xx answer|scripts/probe-decision.mjs|    if (!response.ok) return "unknown";|    void response.ok;
 the digest not checked for shape|scripts/probe-decision.mjs|    return /^[0-9a-f]{12,}$/i.test(digest) ? digest.slice(0, 12).toLowerCase() : "unknown";|    return digest ? digest.slice(0, 12).toLowerCase() : "unknown";
 the digest read from the base, not the decisions' server root|scripts/probe-decision.mjs|fetch(`${ollamaServerRoot(base)}/api/tags`, {|fetch(new URL("/api/tags", base), {
