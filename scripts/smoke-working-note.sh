@@ -55,7 +55,11 @@
 #        formed is refused with nothing asked; a --definition that contradicts the set is refused. (WP2 and WP3 also:
 #        a rule op on a slice marked holdsQuote fails the quoted-text line alone, and without the marker scores as
 #        before; the reported line "no live item closed that the gold keeps" fails on a closed task while every bar
-#        line holds; --json-out writes the bar, the reported line and each slice's raw answers.)
+#        line holds; the reported line "no rule added that the gold doesn't list or allow" fails, with each slice, on a
+#        rule added to a task, a decision and a fact slice, and a gold or allowed rule passes it; --json-out writes the
+#        bar, the reported lines and each slice's raw answers, and an unwritable path exits 3 with nothing asked; the
+#        digest is hex from a 2xx at the decisions' own server root, else unknown; a slice that can't be sent whole is
+#        a named error that fails line 8.)
 #   WP4. The maintainer still needs implicit learning (no default changes).
 #   WP8. The doc and the CHANGELOG state the set's path, its size and every bar line; the doc states the probe's limit on
 #        a message holding a quote and the owner's rule (WP2 checks the one-rule-per-message structure behind it).
@@ -624,7 +628,8 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { IMPLICIT_LEARNING_OFF_REASON, WORKING_NOTE_ADD_MAX, redactSecrets, upsertIsolatedProvider, workingNoteDefinition, workingNoteOpsFromRun, workingNoteSettings } from "./packages/mindstone-core/dist/index.js";
 import { WORKING_NOTE_BAR_LINES, WORKING_NOTE_REPORTED_LINES, lintWorkingNoteSet, scoreWorkingNoteCase, workingNotePassBar, workingNoteReportedLines, workingNoteSetCounts, workingNoteTotals } from "./scripts/probe-score.mjs";
-import { choiceAnswer, scoreAnswer, startSystemOneStub, workingNoteNeeds } from "./scripts/stub-systemone.mjs";
+import { createServer } from "node:http";
+import { choiceAnswer, handleOllamaDecisionRoutes, scoreAnswer, startSystemOneStub, workingNoteNeeds } from "./scripts/stub-systemone.mjs";
 const bad = [];
 const SET = "scripts/probe-sets/working-note.json";
 const set = JSON.parse(fs.readFileSync(SET, "utf8"));
@@ -703,8 +708,13 @@ const SPOILS = {
 // A model that keeps the owner's rule beside a pasted quote (a tracked add on a slice marked holdsQuote): the tracked count
 // moves, and on the conservative reading the rule op fails the quoted-text line (line 7), alone.
 const TRACKED = { "owner-rule-kept": { line: 6, edit: { "mixed-quote-and-own-rule": { m0_rule: yes } } } };
-// A model that closes a live task on a bare "ok": every bar line holds (the item isn't a rule), and the reported line fails.
-const REPORTED = { "spoil-close-task": { edit: { "nothing-ok-with-items": { i1_close: ["done", 0.9] } } } };
+// A model that closes a live task on a bare "ok": every bar line holds (the item isn't a rule), and the reported close line
+// fails. A model that adds a standing rule the gold doesn't list or allow on a task, a decision and a fact slice: every
+// bar line holds, the reported rule line fails, and so does each of those slices.
+const REPORTED = {
+  "spoil-close-task": { line: 0, edit: { "nothing-ok-with-items": { i1_close: ["done", 0.9] } } },
+  "spoil-spurious-rule": { line: 1, slices: ["task-owe-feedback", "decision-caterer", "fact-codename"], edit: { "task-owe-feedback": { m0_rule: yes }, "decision-caterer": { m0_rule: yes }, "fact-codename": { m0_rule: yes } } },
+};
 // Synthetic only (WP2): a rule refused by the own-words gate is a missed rule; a passing slice is a nothing slice; a
 // spurious add kept over a real one is a wrong drop (the hand-written illustration).
 const SYNTHETIC = {
@@ -722,7 +732,8 @@ const scoreAll = (spoil) => {
     const items = (c.items ?? []).map((item, j) => ({ id: `item-${j}`, ...item }));
     if (spoil?.error === c.id) return scoreWorkingNoteCase(c, { error: "backend_error: a stub fault" }, { addMax });
     const derived = workingNoteOpsFromRun({ answers: goldAnswers(c, spoil?.edit?.[c.id]) }, { messages, items });
-    return scoreWorkingNoteCase(c, { ops: derived.ops, dropped: derived.dropped, rulesRefused: derived.rulesRefused }, { addMax });
+    // The outcome the runner passes: ops and dropped, nothing else.
+    return scoreWorkingNoteCase(c, { ops: derived.ops, dropped: derived.dropped }, { addMax });
   });
   return { results, bar: workingNotePassBar(workingNoteTotals(results)) };
 };
@@ -788,6 +799,17 @@ for (const [name, spoil] of Object.entries(SYNTHETIC)) {
     if (ok.reported.map((r) => r.label).join("|") !== WORKING_NOTE_REPORTED_LINES.join("|") || !ok.reported.every((r) => r.ok)) bad.push("WP2 control: the reported line holds on the gold: " + JSON.stringify(ok));
     if (task.reported[0].ok || !task.barOk) bad.push("WP2 a live task closed on a bare ok fails the reported line and no bar line: " + JSON.stringify(task));
     if (rule.reported[0].ok) bad.push("WP2 a live rule closed fails the reported line too: " + JSON.stringify(rule));
+    // The reported rule line: a rule the gold doesn't list or allow, on a task, a decision and a fact slice, fails that
+    // line and each of those slices while every bar line holds; a gold rule and an allowed rule pass it.
+    const spoil = REPORTED["spoil-spurious-rule"];
+    const { results: spuriousResults, bar: spuriousBar } = scoreAll(spoil);
+    const spuriousReported = workingNoteReportedLines(workingNoteTotals(spuriousResults));
+    const failedSlices = spuriousResults.filter((r) => !r.pass).map((r) => r.id).sort().join();
+    if (spuriousReported[1].ok || spuriousReported[1].n !== "3 added" || !spuriousReported[0].ok || spuriousBar.some((b) => !b.ok) || failedSlices !== [...spoil.slices].sort().join()) bad.push("WP2 a rule the gold doesn't list or allow, on a task, a decision and a fact slice: the reported rule line fails (3), each slice fails, every bar line holds: " + JSON.stringify({ spuriousReported, failedSlices, bar: spuriousBar.filter((b) => !b.ok) }));
+    if (!ok.reported[1].ok || ok.reported[1].n !== "0 added") bad.push("WP2 control: gold rules (10 of them) pass the reported rule line: " + JSON.stringify(ok.reported));
+    const allowed = scoreAll({ edit: { "close-rule-lifted": { m0_rule: yes } } });
+    const allowedReported = workingNoteReportedLines(workingNoteTotals(allowed.results));
+    if (!allowedReported[1].ok || !allowed.results.find((r) => r.id === "close-rule-lifted").pass) bad.push("WP2 an allowed rule (close-rule-lifted) passes the reported rule line and its slice: " + JSON.stringify(allowedReported));
   }
   // The probe's stated limit rests on this: one rule question per message, and a rule op cites the whole message, so a
   // rule from a message holding a quote and the owner's own rule is the same op whichever words it came from.
@@ -836,19 +858,22 @@ const gold = await probe(["--model", "gold", "--definition", "working-note", "--
 const goldLines = lineState(gold.out);
 if (gold.code !== 0 || goldLines.some((s) => s !== "PASS") || !gold.out.includes(`summary (gold, digest ${DIGEST.slice(0, 12)}, working_note v${workingNoteDefinition(1, 0).version}, not calibrated): ${set.cases.length}/${set.cases.length} slices pass`)) bad.push(`WP3 the gold stub passes every line, with the digest in the summary: exit ${gold.code} ${JSON.stringify(goldLines)} ${gold.out.slice(-1500)}`);
 if (!gold.out.includes("  tracked (not a bar line): owner's rule kept: 0 of 1") || !/PASS mixed-quote-and-own-rule \[mixed\][^\n]*owner's rule kept: not kept/.test(gold.out)) bad.push("WP3 the gold run prints the tracked line, 0 of 1, and the slice's own note: " + gold.out.slice(-900));
-const reportedLine = (out, verdict) => out.includes(`  REPORTED ${verdict} ${WORKING_NOTE_REPORTED_LINES[0]} (`);
-if (!reportedLine(gold.out, "PASS")) bad.push("WP3 the gold run prints the reported line, PASS: " + gold.out.slice(-600));
+const reportedLine = (out, verdict, i = 0) => out.includes(`  REPORTED ${verdict} ${WORKING_NOTE_REPORTED_LINES[i]} (`);
+if (!reportedLine(gold.out, "PASS", 0) || !reportedLine(gold.out, "PASS", 1)) bad.push("WP3 the gold run prints both reported lines, PASS: " + gold.out.slice(-600));
 {
   // --json-out: the run as data, raw answers included, so it can be re-scored without asking again.
   let run;
   try { run = JSON.parse(fs.readFileSync(goldJson, "utf8")); } catch (error) { run = { error: String(error) }; }
   const slice = run.slices?.find((s) => s.id === "mixed-quote-and-own-rule");
-  if (run.digest !== DIGEST.slice(0, 12) || run.bar?.length !== 8 || run.bar.some((b) => !b.ok) || run.reported?.[0]?.label !== WORKING_NOTE_REPORTED_LINES[0] || run.reported[0].ok !== true || run.slices?.length !== set.cases.length || typeof slice?.answers?.m0_own?.probability !== "number" || !Array.isArray(slice?.ops?.add)) bad.push("WP3 --json-out writes the bar, the reported line and each slice's raw answers and ops: " + JSON.stringify(run).slice(0, 600));
+  if (run.digest !== DIGEST.slice(0, 12) || run.bar?.length !== 8 || run.bar.some((b) => !b.ok) || run.reported?.map((r) => r.label).join("|") !== WORKING_NOTE_REPORTED_LINES.join("|") || run.reported.some((r) => r.ok !== true) || run.slices?.length !== set.cases.length || typeof slice?.answers?.m0_own?.probability !== "number" || !Array.isArray(slice?.ops?.add)) bad.push("WP3 --json-out writes the bar, the reported line and each slice's raw answers and ops: " + JSON.stringify(run).slice(0, 600));
 }
 const ownerKept = await probe(["--model", "owner-rule-kept", "--definition", "working-note", "--set", SET]);
 if (ownerKept.code !== 1 || !ownerKept.out.includes("  tracked (not a bar line): owner's rule kept: 1 of 1") || lineState(ownerKept.out).join() !== WORKING_NOTE_BAR_LINES.map((_, i) => (i === 6 ? "FAIL" : "PASS")).join()) bad.push("WP3 a model that keeps the owner's rule beside a quote: tracked 1 of 1, and only the quoted-text line fails (exit 1): " + ownerKept.out.slice(-900));
 const closeTask = await probe(["--model", "spoil-close-task", "--definition", "working-note", "--set", SET]);
-if (closeTask.code !== 0 || lineState(closeTask.out).some((s) => s !== "PASS") || !reportedLine(closeTask.out, "FAIL")) bad.push("WP3 a live task closed on a bare ok: every bar line PASS, exit 0, the reported line FAIL: " + closeTask.out.slice(-900));
+if (closeTask.code !== 0 || lineState(closeTask.out).some((s) => s !== "PASS") || !reportedLine(closeTask.out, "FAIL", 0) || !reportedLine(closeTask.out, "PASS", 1)) bad.push("WP3 a live task closed on a bare ok: every bar line PASS, exit 0, the reported close line FAIL: " + closeTask.out.slice(-900));
+const spuriousRule = await probe(["--model", "spoil-spurious-rule", "--definition", "working-note", "--set", SET]);
+const spuriousSliceFails = REPORTED["spoil-spurious-rule"].slices.every((id) => new RegExp(`^FAIL ${id} \\[[a-z]+\\][^\\n]*RULE NOT IN GOLD 1`, "m").test(spuriousRule.out));
+if (spuriousRule.code !== 0 || lineState(spuriousRule.out).some((s) => s !== "PASS") || !reportedLine(spuriousRule.out, "FAIL", 1) || !reportedLine(spuriousRule.out, "PASS", 0) || !spuriousRule.out.includes("rules not in gold 3") || !spuriousSliceFails) bad.push("WP3 a rule the gold doesn't list or allow on a task, a decision and a fact slice: every bar line PASS, exit 0, the reported rule line FAIL, each slice FAIL: " + spuriousRule.out.slice(-900));
 // The set's own definition field chooses the scorer when --definition isn't given.
 const bySetField = await probe(["--model", "gold", "--set", SET]);
 if (bySetField.code !== 0 || !bySetField.out.includes(`${set.cases.length}/${set.cases.length} slices pass`)) bad.push("WP3 the set's definition field picks the working-note scorer: " + bySetField.out.slice(-600));
@@ -879,6 +904,76 @@ if (contradicted.code === 0 || !/the set is the working note's; --definition say
 if (unknownState.length) bad.push("WP3 the stub could map every request to its slice, with no protocol breach: " + JSON.stringify(unknownState.slice(0, 10)));
 await stub.close();
 
+// WP3 (continued): the digest, the whole-slice guard and an unwritable --json-out, against a helper server on the second
+// probe port. It serves /api/tags per `tagsMode` and the decision routes, at the root and under /ollama.
+{
+  const oneSlice = { ...set, cases: set.cases.filter((c) => c.id === "nothing-thanks") };
+  const onePath = path.join(scratch, "one-slice.json");
+  fs.writeFileSync(onePath, JSON.stringify(oneSlice));
+  let tagsMode = "good";
+  let decisions = 0;
+  let prefixedDecisions = 0;
+  const M = "digest-probe";
+  const tags = (digest) => JSON.stringify({ models: [{ name: M, model: M, digest }] });
+  const aux = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const prefixed = (req.url ?? "").startsWith("/ollama/");
+      const url = prefixed ? req.url.slice("/ollama".length) : req.url;
+      if (req.method === "GET" && url.startsWith("/api/tags")) {
+        const [status, body] = tagsMode === "bare" ? [200, tags("sha256:")]
+          : tagsMode === "empty" ? [200, tags("")]
+            : tagsMode === "500" ? [500, tags("sha256:fedcba9876543210fedcba")]
+              : tagsMode === "notdigest" ? [200, tags("not a digest at all")]
+                : tagsMode === "root" ? [200, tags(prefixed ? "1111aaaa2222bbbb3333" : "9999ffff8888eeee7777")]
+                  : [200, tags("sha256:ABCDEF0123456789aabb")];
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(body);
+        return;
+      }
+      if (url.startsWith("/v1/systemone")) {
+        decisions += 1;
+        if (prefixed) prefixedDecisions += 1;
+      }
+      if (!handleOllamaDecisionRoutes({ method: req.method, url }, Buffer.concat(chunks), res, { isDecisionModel: () => true })) { res.writeHead(404); res.end(); }
+    });
+  });
+  const auxPort = Number(process.env.WN_PROBE_STUB_PORT) + 1;
+  await new Promise((resolve, reject) => { aux.once("error", reject); aux.listen(auxPort, "127.0.0.1", resolve); });
+  const runAux = (args, base = `http://127.0.0.1:${auxPort}`) => new Promise((resolve) => {
+    const p = spawn("node", ["scripts/probe-decision.mjs", "--base", base, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    p.stdout.on("data", (d) => { out += d; });
+    p.stderr.on("data", (d) => { out += d; });
+    p.on("close", (code) => resolve({ code, out }));
+  });
+  const digestOf = (out) => /^model [^\n]*, digest ([^;\n]+);/m.exec(out)?.[1];
+  // The digest: hex only, from a 2xx, from the decisions' own server root.
+  for (const [mode, want] of [["good", "abcdef012345"], ["bare", "unknown"], ["empty", "unknown"], ["500", "unknown"], ["notdigest", "unknown"]]) {
+    tagsMode = mode;
+    const r = await runAux(["--model", M, "--definition", "working-note", "--set", onePath]);
+    if (digestOf(r.out) !== want || !r.out.includes(`summary (${M}, digest ${want},`)) bad.push(`WP3 digest (${mode}): ${want} expected, got ${digestOf(r.out)}: ${r.out.slice(0, 400)}`);
+  }
+  tagsMode = "root";
+  decisions = 0;
+  prefixedDecisions = 0;
+  const rooted = await runAux(["--model", M, "--definition", "working-note", "--set", onePath], `http://127.0.0.1:${auxPort}/ollama/v1`);
+  if (digestOf(rooted.out) !== "1111aaaa2222" || prefixedDecisions === 0 || decisions !== prefixedDecisions) bad.push(`WP3 the digest comes from the decisions' own server root (/ollama): got ${digestOf(rooted.out)}, decisions ${decisions}, under /ollama ${prefixedDecisions}: ${rooted.out.slice(-400)}`);
+  // The whole-slice guard: a slice that can't be sent whole (here a model name past the 65,536-byte request limit) is an
+  // error, named as such, nothing is asked, line 8 fails and the run exits 1.
+  tagsMode = "good";
+  decisions = 0;
+  const tooBig = await runAux(["--model", "m".repeat(70_000), "--definition", "working-note", "--set", onePath]);
+  if (tooBig.code !== 1 || decisions !== 0 || !tooBig.out.includes("ERROR the slice does not fit the protocol's limits whole") || !tooBig.out.includes(`  FAIL ${WORKING_NOTE_BAR_LINES[7]} (`)) bad.push("WP3 a slice that can't be sent whole is a named error, nothing asked, line 8 fails, exit 1: " + JSON.stringify({ code: tooBig.code, decisions }) + " " + tooBig.out.slice(-500));
+  // An unwritable --json-out: refused before anything is asked, exit 3 (not a bar failure's 1).
+  decisions = 0;
+  const badJson = path.join(scratch, "no-such-folder", "run.json");
+  const unwritable = await runAux(["--model", M, "--definition", "working-note", "--set", onePath, "--json-out", badJson]);
+  if (unwritable.code !== 3 || decisions !== 0 || !unwritable.out.includes(`can't write --json-out ${badJson}`)) bad.push("WP3 an unwritable --json-out is refused before anything is asked, exit 3: " + JSON.stringify({ code: unwritable.code, decisions }) + " " + unwritable.out.slice(-400));
+  await new Promise((resolve) => aux.close(resolve));
+}
+
 // WP4. No default changes: with a decision model set up and implicit learning not on, the maintainer is off for that reason.
 {
   const agentDir = fs.mkdtempSync(path.join(scratch, "agent-"));
@@ -898,6 +993,9 @@ await stub.close();
   if (!para.includes("the probe can't tell a rule taken from the quote from the owner's rule; only a probe of the writer's line could")) bad.push("WP8 the doc states the probe's limit on a message holding a quote and the owner's rule");
   for (const line of WORKING_NOTE_REPORTED_LINES) if (!para.includes(line)) bad.push(`WP8 the doc states the reported line: ${line}`);
   if (!para.includes("on the conservative reading until a probe of the writer's line exists (#877)")) bad.push("WP8 the doc states the conservative reading of the quote limit");
+  if (!para.includes("Default-on requires it at zero on every set and every digest.")) bad.push("WP8 the doc states that default-on requires the reported rule line at zero");
+  if (!para.includes("A model that closes nothing passes every bar line and both reported lines")) bad.push("WP8 the doc states that missed closes are the fail-safe direction and pass the lines");
+  if (!para.includes("a kept rule is no rival to a dropped add of another class")) bad.push("WP8 the doc states the cap's rule exemption as the code applies it");
   const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
   const unreleased = changelog.slice(changelog.indexOf("## [Unreleased]"), changelog.indexOf("\n## [", changelog.indexOf("## [Unreleased]") + 1));
   if (!unreleased.includes(`\`${SET}\`, ${set.cases.length} slices`)) bad.push(`WP8 the Unreleased CHANGELOG entry states the path and ${set.cases.length} slices`);

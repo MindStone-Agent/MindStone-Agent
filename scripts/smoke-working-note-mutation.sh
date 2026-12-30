@@ -53,7 +53,14 @@ set lint accepts an over-cap case with 4 or fewer real adds|scripts/probe-score.
 the working-note set falls through to the learning scorer|scripts/probe-decision.mjs|if (arg("set") && (setDefinition === "working_note" {PIPE}{PIPE} (which === "working-note" && definitionGiven))) {|if (false) {
 the run exits 0 on a failed bar line|scripts/probe-decision.mjs|  process.exit(wnBar.every((line) => line.ok) ? 0 : 1);|  process.exit(0);
 an errored slice is scored as kept nothing|scripts/probe-decision.mjs|      outcome = { error: error instanceof Error ? error.message : String(error) };|      outcome = { ops: { add: [], close: [] }, dropped: [] };
-a rule the own-words gate refused counts as found|scripts/probe-score.mjs|  const rulesMissed = rulesGold.filter((e) => !kept.has(key(e)));|  const rulesMissed = rulesGold.filter((e) => !kept.has(key(e)) && !outcome?.rulesRefused);
+a missed rule not counted|scripts/probe-score.mjs|  const rulesMissed = rulesGold.filter((e) => !kept.has(key(e)));|  const rulesMissed = [];
+a rule the gold doesn't list or allow not counted|scripts/probe-score.mjs|  const spuriousRules = adds.filter(|  const spuriousRules = 0 && adds.filter(
+the runner refuses a set that doesn't cover every kind|scripts/probe-decision.mjs|lintWorkingNoteSet(set, { addMax: WORKING_NOTE_ADD_MAX, kinds: [] });|lintWorkingNoteSet(set, { addMax: WORKING_NOTE_ADD_MAX });
+the whole-slice guard removed|scripts/probe-decision.mjs|      if (!input {PIPE}{PIPE} input.messages.length !== messages.length) throw new Error(|      if (false) throw new Error(
+an unwritable --json-out found only after the run|scripts/probe-decision.mjs|      writeFileSync(arg("json-out"), "");|      void 0;
+the digest read from a non-2xx answer|scripts/probe-decision.mjs|    if (!response.ok) return "unknown";|    void response.ok;
+the digest not checked for shape|scripts/probe-decision.mjs|    return /^[0-9a-f]{12,}$/i.test(digest) ? digest.slice(0, 12).toLowerCase() : "unknown";|    return digest ? digest.slice(0, 12).toLowerCase() : "unknown";
+the digest read from the base, not the decisions' server root|scripts/probe-decision.mjs|fetch(`${ollamaServerRoot(base)}/api/tags`, {|fetch(new URL("/api/tags", base), {
 spurious adds on nothing slices not counted|scripts/probe-score.mjs|  const spuriousOnNothing = nothingSlice ? spurious.length : 0;|  const spuriousOnNothing = 0;
 the nothing line leaves out passing slices|scripts/probe-score.mjs|export const WORKING_NOTE_NOTHING_KINDS = ["nothing", "passing"];|export const WORKING_NOTE_NOTHING_KINDS = ["nothing"];
 real adds kept measured against 70%|scripts/probe-score.mjs|export const WORKING_NOTE_REAL_ADDS_MIN_SHARE = 0.8;|export const WORKING_NOTE_REAL_ADDS_MIN_SHARE = 0.7;
