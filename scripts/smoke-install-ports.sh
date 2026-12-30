@@ -82,8 +82,10 @@ EOF
 cat >"${STUB}/git" <<'EOF'
 #!/usr/bin/env bash
 echo "git $*" >>"${CALLS}"
-# What the installer asks before it looks anything up: the version, and whether a ref's name is valid.
-case "$1" in --version) echo "git version 2.40.0"; exit 0 ;; check-ref-format) exit 0 ;; esac
+# What the installer asks before it looks anything up: the version, and whether a ref's name is valid. It runs git
+# sealed (sgit): its -c settings come first.
+a=("$@"); while [[ "${a[0]:-}" == -c && ${#a[@]} -ge 2 ]]; do a=("${a[@]:2}"); done
+case "${a[0]:-}" in --version) echo "git version 2.40.0"; exit 0 ;; check-ref-format) exit 0 ;; esac
 exit 1
 EOF
 cat >"${STUB}/docker" <<'EOF'

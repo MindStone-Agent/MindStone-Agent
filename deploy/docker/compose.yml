@@ -70,6 +70,13 @@ services:
       MINDSTONE_UPDATER: ${MINDSTONE_UPDATER:-}
       # Which half the installer built from a local checkout (#375): both, msa, console, or 0 (none).
       MINDSTONE_LOCAL_SOURCE: ${MINDSTONE_LOCAL_SOURCE:-}
+      # The Admin-approved project folder on the host (#613), set by install-stack.sh --project. The gateway's
+      # sandbox tools then work in /workspace/project, which compose.project.yml mounts. Here and not in that file
+      # on purpose: a stack started without it has a gateway that expects a project and a sandbox without one,
+      # which refuses writes there (and doctor says so) instead of the agent quietly working in memory.
+      MINDSTONE_PROJECT_DIR: ${MINDSTONE_PROJECT_DIR:-}
+      # What the approved folder was (engine class, device, inode), for doctor to tell when another folder is mounted.
+      MINDSTONE_PROJECT_ID: ${MINDSTONE_PROJECT_ID:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     # The DNS search domain is pinned: the host's search domain is never added to the stack's
@@ -108,6 +115,9 @@ services:
   # against the sandbox's own memory limit: a command can't fill the disk the stack writes to.
   # Files there last until the sandbox container restarts. Installed skills' files (#403) are at
   # /skills, read-only: the gateway writes them, the sandbox can only read them.
+  # With a project folder (#613, install-stack.sh --project), compose.project.yml adds it at
+  # /workspace/project (its .git read-only) and a /scratch in memory: the folder is then the only
+  # host path the sandbox can write.
   sandbox:
     build:
       context: ${MINDSTONE_BUILD_CONTEXT:-https://github.com/MindStone-Agent/MindStone-Agent.git#${MINDSTONE_REF:-main}}
@@ -115,7 +125,11 @@ services:
     init: true
     hostname: mindstone-sandbox
     restart: unless-stopped
-    user: "1000:1000"
+    # The project folder's owner with a project (#613, written to .env by the installer), so the developer
+    # edits and deletes the agent's files without sudo; 1000:1000 otherwise. Never 0: the sandbox refuses it.
+    user: "${MINDSTONE_SANDBOX_UID:-1000}:${MINDSTONE_SANDBOX_GID:-1000}"
+    # The gateway's group (uid and gid 1000 in its image): the sandbox reads its token through it (#613).
+    group_add: ["1000"]
     read_only: true
     cap_drop: [ALL]
     security_opt:
@@ -127,15 +141,15 @@ services:
       # /tmp keeps Docker's defaults (noexec, nosuid, nodev). /workspace allows running what is
       # installed there (#309: npx, pip's console scripts, a venv), still nosuid and nodev.
       - /tmp:size=512m,mode=1777
-      - /workspace:size=${MINDSTONE_SANDBOX_WORKSPACE_SIZE:-1g},uid=1000,gid=1000,mode=0755,exec,nosuid,nodev
+      - /workspace:size=${MINDSTONE_SANDBOX_WORKSPACE_SIZE:-1g},uid=${MINDSTONE_SANDBOX_UID:-1000},gid=${MINDSTONE_SANDBOX_GID:-1000},mode=0755,exec,nosuid,nodev
     networks: [sandbox]
     environment:
       # Commands are told to use the egress proxy (#220), which lets through only sandbox.egress.allow.
       MINDSTONE_SANDBOX_EGRESS_PROXY: http://egress:3128
     volumes:
       - sandbox-token:/run/mindstone-sandbox:ro
-      # Read-only, and it must stay so: the gateway and the sandbox are both uid 1000, so the files'
-      # owner is the sandbox's own user and :ro is the only barrier. Never mount it into another sandbox (#396).
+      # Read-only, and it must stay so: the gateway and the sandbox are both uid 1000 (without a project),
+      # so the files' owner is the sandbox's own user and :ro is the only barrier. Never mount it into another sandbox (#396).
       - skill-files:/skills:ro
 
   # The sandbox's egress proxy (#220): its only way out. It lets HTTPS tunnels (port 443) and plain

@@ -162,7 +162,7 @@ mutate "${PI_RESOLVER}" "    if (refused && configValuePolicy)
 " ""
 run_mutant M12 "the resolver's refusal is not its own error"
 
-mutate "${GATEWAY_INDEX}" ", holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals });" ", mcpStoredSecretRefusals });"
+mutate "${GATEWAY_INDEX}" ", holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals, ...(sandboxProjectResult" ", mcpStoredSecretRefusals, ...(sandboxProjectResult"
 run_mutant M13 'the doctor has no refusal for p-cred-2'
 
 mutate "${PROVIDER_LOADER}" "    const refusal = providerKeySourceRefusal(this.#agentDir, provider, modelId);
@@ -325,10 +325,10 @@ run_mutant M42 "provider registration didn't refuse a stored secret linking to t
 mutate "${GATEWAY_INDEX}" "    } catch (error) {
       if (!(error instanceof McpRegistryError)) throw error;
     }
-    const report = getMindStoneDoctorReport(" "    } catch (error) {
+    // The project folder (#613)" "    } catch (error) {
       throw error;
     }
-    const report = getMindStoneDoctorReport("
+    // The project folder (#613)"
 run_mutant M43 "the doctor doesn't answer when the MCP server list can't be read"
 if anchors_only; then anchors_finish provider-key-sources "exactly once"; fi
 

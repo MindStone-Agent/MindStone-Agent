@@ -13,7 +13,7 @@ import { crossOwnerSecretRefusal, installProviderKeySourcePolicy, providerKeySou
 import { sinkRefusalFor } from "./egress-guard.js";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
-import { PI_CONTEXT_SAFETY_TOKENS, SUMMARY_RATIO_RANGE, bindMindStoneCompactionRuntime, buildMindStonePiExtensionFactories, requestOverheadTokens, summaryWrittenTokens, turnSetAside, windowFullCompaction, windowSessionModel, type MindStoneCompactionRecord, type MindStoneCompactionRuntime, type MindStonePiBranchEntry, type MindStonePiCompactionResult, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
+import { PI_CONTEXT_SAFETY_TOKENS, SUMMARY_RATIO_RANGE, bindMindStoneCompactionRuntime, buildMindStonePiExtensionFactories, requestOverheadTokens, summaryWrittenTokens, turnSetAside, windowFullCompaction, windowSessionModel, type MindStoneCompactionRecord, type MindStoneCompactionRuntime, type MindStonePiBranchEntry, type MindStonePiCompactionResult, type MindStonePiExtensionFactory, type MindStoneWindowCutReport } from "./pi-context-pruning-extension.js";
 import { openPiSessionManager } from "./pi-session-tree-repair.js";
 import { loadPiImageProcessor, modelReadsImages, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { capPiSessionManagerOnLoad, resolvePiSessionResumeCapOptions } from "./pi-session-resume-cap.js";
@@ -390,6 +390,8 @@ export type PiSessionEventSummary = {
 
 type PiSessionEventCapture = {
   events: PiSessionEventSummary[];
+  /** Each compaction the session finished or gave up this turn (#510), kept apart from `events`, which is capped. */
+  compactions: Array<{ reason?: string; aborted: boolean; failed: boolean; willRetry: boolean; fallback: boolean }>;
   eventCounts: Record<string, number>;
   assistantTexts: string[];
   /** Each assistant message that ended with text, in order; `brokeOff`: its model call failed or was aborted. */
@@ -648,6 +650,12 @@ export function piSessionCompactionRuntime(input: {
     noteFailure: input.onFailure,
     ...(input.onRequestTooLarge ? { requestTooLarge: input.onRequestTooLarge } : {}),
   };
+}
+
+/** Whether a compaction left older messages out with no summary: the gateway's fallback, or the compaction safeguard's. */
+function compactionFallback(result: unknown): boolean {
+  if (compactionRecordOf(result)?.path === "fallback") return true;
+  return (result as { details?: { mindstoneSafeguard?: unknown } } | undefined)?.details?.mindstoneSafeguard === true;
 }
 
 function compactionRecordOf(result: unknown): MindStoneCompactionRecord | undefined {
@@ -1866,7 +1874,7 @@ function piSessionEventCallbackFromMetadata(metadata: Record<string, unknown> | 
 }
 
 export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEventCapture; record: (event: PiAgentEvent) => PiSessionEventSummary } {
-  const capture: PiSessionEventCapture = { events: [], eventCounts: {}, assistantTexts: [], assistantMessages: [] };
+  const capture: PiSessionEventCapture = { events: [], compactions: [], eventCounts: {}, assistantTexts: [], assistantMessages: [] };
   const rememberAssistantText = (message: PiAgentMessage | undefined): void => {
     if (message?.role !== "assistant") return;
     // As a part of the reply: only leading blank lines and trailing whitespace go (#416 review).
@@ -1895,6 +1903,9 @@ export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEv
         if (finished) capture.assistantMessages.push({ text: finished, brokeOff: summary.stopReason === "error" || summary.stopReason === "aborted" });
       }
       if (type === "tool_execution_end") capture.toolCalled = true;
+      // fallback: written with no summary, by the gateway's compaction when none could be kept (#642) or by the compaction
+      // safeguard (routing.pi.compaction.safeguardFallback).
+      if (type === "compaction_end") capture.compactions.push({ reason: summary.compactionReason, aborted: summary.compactionAborted === true, failed: Boolean(summary.errorMessage), willRetry: summary.compactionWillRetry === true, fallback: compactionFallback((event as { result?: unknown }).result) });
       if (event.type === "agent_end") {
         rememberAssistantText([...(event.messages ?? [])].reverse().find((message) => message.role === "assistant"));
       }
@@ -2325,7 +2336,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       let runStarted = false;
       // The last model call's message: a call that stopped at the window with nothing written is answered with a note.
       let lastAssistant: { usage?: { input?: unknown; output?: unknown; cacheRead?: unknown }; content?: unknown } | undefined;
-      const unbindCompaction = bindMindStoneCompactionRuntime(session.sessionId, piSessionCompactionRuntime({ session, compact: modules.compact, settingsManager, sessionManager, turnStarted: () => runStarted, onFailure: (message) => { compactionFailure = message; }, onRequestTooLarge: (size, reason) => { requestTooLarge = size; console.warn(piRequestTooLargeLogLine(size, reason)); } }));
+      // What the sliding window left out of this turn's model calls (#510), for its transcript event: reported through
+      // this session's binding, so a turn in another session never adds to it.
+      const windowCuts: MindStoneWindowCutReport[] = [];
+      const unbindCompaction = bindMindStoneCompactionRuntime(session.sessionId, { ...piSessionCompactionRuntime({ session, compact: modules.compact, settingsManager, sessionManager, turnStarted: () => runStarted, onFailure: (message) => { compactionFailure = message; }, onRequestTooLarge: (size, reason) => { requestTooLarge = size; console.warn(piRequestTooLargeLogLine(size, reason)); } }), windowCut: (report) => { windowCuts.push(report); } });
       // Set when the turn's message is handed to the session. Pi then adds it to the session file, unless an
       // extension takes the text first (a command, an input handler): then nothing is added and the model is not asked.
       let modelAsked = false;
@@ -2501,6 +2515,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
               ...(rewind.rewound ? { rewind: { droppedUserTurns: rewind.droppedUserTurns } } : {}),
               eventCounts: capture.eventCounts,
               events: capture.events,
+              // What was done to what the model was sent this turn (#510): the sliding window's cuts, one per
+              // request it cut (a retried call is a request of its own), and Pi's compactions.
+              contextPruned: windowCuts.slice(),
+              compactions: capture.compactions.slice(),
               assistantTexts: capture.assistantTexts,
               // How the turn's last model call ended (#551): when it broke off, what the turn wrote before
               // it is not a finished answer. Said on the result once, so a JSON answer and a streamed one

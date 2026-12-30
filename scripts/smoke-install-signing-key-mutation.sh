@@ -339,7 +339,7 @@ installer_mutant K24 clone '  if [[ "$(console_signs_identity "${next}")" == "no
 installer_mutant K25 flag '      *) refuse_unreadable_flag "${users_agents}" "This Console can'"'"'t sign requests" "install a Console release that signs (CONSOLE_REF)" ;;' '      *) ;;'
 installer_mutant R1 flag '  console.log("unknown: it doesn'"'"'t parse as JSON");' '  console.log("off");'
 installer_mutant R2 flag '  console.log(error && error.code === "ENOENT" ? "off" : "unknown: it couldn'"'"'t be opened (" + ((error && error.code) || "error") + ")");' '  console.log("off");'
-installer_mutant R3 flag '  if [[ -z "${image}" ]] && docker image inspect "${COMPOSE_PROJECT_NAME}-gateway" >/dev/null 2>&1; then' '  if false && docker image inspect "${COMPOSE_PROJECT_NAME}-gateway" >/dev/null 2>&1; then'
+installer_mutant R3 flag '  docker image inspect "${COMPOSE_PROJECT_NAME}-gateway" >/dev/null 2>&1 || return 0' '  return 0'
 installer_mutant R4 fork '      # The backstop: a Console image that can'"'"'t sign, with Users'"'"' agents on, is refused before anything stops.
       refuse_console_lockout
 ' '      [[ -n "${console_other_context}" ]] || refuse_console_lockout
