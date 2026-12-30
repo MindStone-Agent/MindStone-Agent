@@ -198,9 +198,9 @@ Options:
                       folder isn't supported on Windows yet; it needs its Windows test
                       first. On macOS and Linux, install-stack.sh --project has it. Not
                       to be confused with MINDSTONE_PROJECT below, the Compose project name
-  -NoProject          Remove a project folder's approval (the folder itself is never touched)
+  -NoProject          Remove a project folder's approval (compose.project.yml and its .env keys)
   -Uninstall          Stop and remove the stack's containers. Data is kept; a project
-                      folder's approval is removed (the folder itself is never touched)
+                      folder's approval is removed (compose.project.yml and its .env keys)
   -Help               Show this help
 
 Environment (only these names are read; COMPOSE_* and the other variables
