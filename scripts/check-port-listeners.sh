@@ -39,7 +39,7 @@ cleanup() {
   rm -rf "${TEMP}"
 }
 trap cleanup EXIT
-SMOKES=(admin-api agent-removed agents-write-api local-provider-keys models-json-lock ollama-cloud-vision provider-key-sources provider-missing-key stored-secret-owner teams-approval-cards teams-files teams-images teams-links teams-progress users-agents-switch)
+SMOKES=(admin-api agent-removed agents-write-api local-provider-keys models-json-lock ollama-cloud-vision project-folder-mutation provider-key-sources provider-missing-key sandbox-confinement stored-secret-owner teams-approval-cards teams-files teams-images teams-links teams-progress users-agents-switch)
 MESSAGE="neither lsof nor ss is on the PATH"
 LOOKUP='lsof|(^|[^[:alnum:]_.-])(ss +-[a-zA-Z]|fuser |netstat )|/proc/net/tcp'
 failures=0
@@ -61,7 +61,8 @@ s0_list() {
 }
 if out="$(s0_list "${PROJECT_ROOT}")"; then ok "S0: the ${#SMOKES[@]} smokes that look up ports are the ones checked"; else fail "S0 list" "the smokes that look up ports aren't the ones this check runs: ${out}"; fi
 for smoke in "${SMOKES[@]}"; do
-  grep -q '^port_listeners_require$' "scripts/smoke-${smoke}.sh" || fail "S0 ${smoke}" "smoke-${smoke}.sh doesn't call port_listeners_require"
+  # A smoke with a mode that runs no smoke (the mutation check's anchors mode) may skip the call in that mode only.
+  grep -q -E '^(anchors_only \|\| )?port_listeners_require$' "scripts/smoke-${smoke}.sh" || fail "S0 ${smoke}" "smoke-${smoke}.sh doesn't call port_listeners_require"
   if grep -v '^[[:space:]]*#' "scripts/smoke-${smoke}.sh" | grep -E "${LOOKUP}" >/dev/null; then fail "S0 ${smoke}" "smoke-${smoke}.sh still looks up ports itself"; fi
 done
 # S0b: a smoke left off the list fails S0's comparison, whether it runs lsof itself or only calls the helper.
