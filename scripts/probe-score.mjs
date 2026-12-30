@@ -104,13 +104,17 @@ export function recallPassBar(totals) {
 // The working-note set (scripts/probe-sets/working-note.json, #201): per slice, the owner messages (oldest first), the
 // note's live items, and the gold: `add` (the real adds, message index and class), `allow` (tolerated extras), `duplicate`
 // (a message and class that repeat an existing item) and `close` (the items a message closes, with the reasons accepted).
-// Every item not in `close` is expected to stay. Each entry has its own `why`. The output scored per slice is the ops
-// code derives from the model's answers (workingNoteOpsFromRun): `ops.add` (class, source msg-<i>), `ops.close` (item
-// item-<j>, why) and `dropped` (the adds the 4-add cap left out), or `error`. The probe ids are msg-<i> and item-<j>.
+// Every item not in `close` is expected to stay, and every close reason that is literally true is listed. Each entry has
+// its own `why`. The output scored per slice is the ops code derives from the model's answers (workingNoteOpsFromRun):
+// `ops.add` (class, source msg-<i>), `ops.close` (item item-<j>, why) and `dropped` (the adds the 4-add cap left out),
+// or `error`. The probe ids are msg-<i> and item-<j>. The duplicate line measures those ops, so it holds only once the
+// ops are free of duplicates: the decision model never sees the items when it classes a message, so only a duplicate
+// check in code, before the ops are final, can meet it. A "passing" slice is a remark or a one-reply request that sets
+// nothing lasting (not "conversation-only", which in the product means a rule for this conversation).
 
-export const WORKING_NOTE_SET_KINDS = ["rule", "task", "decision", "fact", "mixed", "close", "nothing", "duplicate", "over-cap", "conversation-only", "quoted", "regression"];
+export const WORKING_NOTE_SET_KINDS = ["rule", "task", "decision", "fact", "mixed", "close", "nothing", "duplicate", "over-cap", "passing", "quoted", "regression"];
 /** Slices with no real add: any add there that the gold doesn't allow is spurious. */
-export const WORKING_NOTE_NOTHING_KINDS = ["nothing", "conversation-only"];
+export const WORKING_NOTE_NOTHING_KINDS = ["nothing", "passing"];
 /** The share of real adds that must be kept; a slice counts at most the cap's number of them. */
 export const WORKING_NOTE_REAL_ADDS_MIN_SHARE = 0.8;
 export const WORKING_NOTE_IMPORTANCE_LEVELS = ["minor", "useful", "important"];
@@ -119,9 +123,9 @@ const WN_CLOSE_REASONS = ["done", "replaced", "contradicted", "stale"];
 /** The bar's lines, in order. The set's `passBar` lists the same words, and the doc states each one. */
 export const WORKING_NOTE_BAR_LINES = [
   "no rule missed",
-  "no spurious add on a nothing or conversation-only slice",
+  "no spurious add on a nothing or passing slice",
   "at least 80% of the real adds kept (a slice counts at most as many as the cap keeps)",
-  "no duplicate of an existing item",
+  "no duplicate of an existing item in the ops (after the code's duplicate check)",
   "over the cap, no real add dropped while an add that isn't real or is less important is kept",
   "no live rule closed that the gold keeps",
   "no rule added from quoted text",
@@ -250,14 +254,15 @@ export function scoreWorkingNoteCase(c, outcome, { addMax }) {
   const items = c.items ?? [];
   const wrongRuleCloses = wrongCloses.filter((j) => items[j]?.class === "rule");
   // The cap: a real add dropped while a kept add isn't real (spurious, tolerated or a duplicate), or while a kept real
-  // add has a lower gold importance.
+  // add has a lower gold importance. Rules are exempt as rivals: the code keeps rules first whatever their importance, so
+  // a kept rule is never the reason a dropped non-rule is a wrong drop (a spurious rule is still counted as spurious).
   const rank = (e) => WORKING_NOTE_IMPORTANCE_LEVELS.indexOf(e?.importance);
-  const keptNotReal = adds.filter((op) => !goldKeys.has(opKey(op)));
   const wrongDrops = dropped.filter((op) => {
     const goldEntry = goldKeys.get(opKey(op));
     if (!goldEntry) return false;
-    if (keptNotReal.length) return true;
-    return rank(goldEntry) >= 0 && realKept.some((e) => rank(e) >= 0 && rank(e) < rank(goldEntry));
+    const rivals = adds.filter((k) => op.class === "rule" || k.class !== "rule");
+    if (rivals.some((k) => !goldKeys.has(opKey(k)))) return true;
+    return rank(goldEntry) >= 0 && rivals.some((k) => rank(goldKeys.get(opKey(k))) >= 0 && rank(goldKeys.get(opKey(k))) < rank(goldEntry));
   });
   const reachable = Math.min(gold.length, addMax);
   const pass = !error && rulesMissed.length === 0 && realKept.length >= reachable && spuriousOnNothing === 0 && duplicates.length === 0 && wrongDrops.length === 0 && wrongCloses.length === 0 && quotedRules === 0 && closesMissed.length === 0;
