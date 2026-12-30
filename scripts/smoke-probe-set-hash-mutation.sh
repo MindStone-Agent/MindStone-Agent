@@ -26,16 +26,15 @@ if ! anchors_only; then
   for pkg in core gateway cli pi-adapter; do ln -s "../../packages/mindstone-${pkg}" "${WORK}/tree/node_modules/@mindstone-agent/${pkg}"; done
 fi
 
-# Every mutant is in a script, so the tree is built once (probe-decision.mjs imports the core dist).
-build() { (cd "${WORK}/tree" && npm run build:mindstone -- --force >"${WORK}/build.log" 2>&1); }
+# Nothing is built: the smoke runs only --cases-hash, which runs before probe-decision.mjs loads the core dist (a mutant
+# that loads it first is killed by the smoke's no-build row).
 run_smoke() {
-  (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-probe-set-hash.sh >"${WORK}/smoke.log" 2>&1) || return 1
+  (cd "${WORK}/tree" && ./scripts/smoke-probe-set-hash.sh >"${WORK}/smoke.log" 2>&1) || return 1
   # A pass is the smoke's own last line, not only its exit code.
   [[ "$(tail -n 1 "${WORK}/smoke.log")" == "Probe set hash smoke test passed." ]]
 }
 restore() { rsync -a "${PROJECT_ROOT}/scripts/" "${WORK}/tree/scripts/"; }
 
-anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
 if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
 anchors_only || echo "unmutated copy: smoke passes"
 
@@ -63,8 +62,10 @@ strings trimmed|scripts/probe-set-hash.mjs|  return JSON.stringify(value);\n}|  
 strings lowercased|scripts/probe-set-hash.mjs|  return JSON.stringify(value);\n}|  return JSON.stringify(typeof value === "string" ? value.toLowerCase() : value);\n}
 a null is dropped|scripts/probe-set-hash.mjs|        if (isProse(key, item, depth)) {|        if (item === null {PIPE}{PIPE} isProse(key, item, depth)) {
 keys sorted by locale|scripts/probe-set-hash.mjs|Object.keys(value).sort().map(|Object.keys(value).sort((a, b) => a.localeCompare(b)).map(
-a line separator in a key is printed raw|scripts/probe-set-hash.mjs| {PIPE}{PIPE} code === 0x2028 {PIPE}{PIPE} code === 0x2029;|;
+a line separator in a key is printed raw|scripts/probe-set-hash.mjs| {PIPE}{PIPE} code === 0x2028 {PIPE}{PIPE} code === 0x2029\n|\n
 the separators JSON.stringify leaves are printed raw|scripts/probe-set-hash.mjs|  return [...JSON.stringify(text)].map(|  return JSON.stringify(text);\n  [].map(
+bidi and zero-width characters in a key are printed raw|scripts/probe-set-hash.mjs|\n  {PIPE}{PIPE} (code >= 0x202a && code <= 0x202e) {PIPE}{PIPE} (code >= 0x2066 && code <= 0x2069) {PIPE}{PIPE} (code >= 0x200b && code <= 0x200f) {PIPE}{PIPE} code === 0xfeff;|;
+a refused path's system message is printed raw|scripts/probe-decision.mjs|(${printable(error instanceof Error ? error.message : String(error))})|(${error instanceof Error ? error.message : String(error)})
 EOT
 
 killed=0

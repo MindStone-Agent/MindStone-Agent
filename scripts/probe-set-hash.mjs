@@ -29,18 +29,23 @@ export function canonicalJson(value) {
   return JSON.stringify(value);
 }
 
-/** Whether a code point can't be printed inside a line: a C0 or C1 control character, or a line or paragraph separator. */
-const breaksALine = (code) => code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029;
+/**
+ * Whether a code point is shown escaped: a C0 or C1 control character or a line or paragraph separator (each can break
+ * a line), or a bidi override, isolate or mark, or a zero-width character (each can reorder or hide what a line shows).
+ */
+const shownEscaped = (code) =>
+  code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029
+  || (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) || (code >= 0x200b && code <= 0x200f) || code === 0xfeff;
 
 const BACKSLASH = String.fromCharCode(92);
 
 /**
- * Text to print on one line: as it is, or as a JSON string when it holds a character that `breaksALine`. JSON.stringify
- * escapes the C0 controls but writes C1 controls and the two separators as they are, so those are escaped here (\uXXXX).
+ * Text to print on one line as it shows: as it is, or as a JSON string when it holds a character `shownEscaped`.
+ * JSON.stringify escapes the C0 controls but writes the others as they are, so those are escaped here (backslash-u).
  */
 export function printable(text) {
-  if (![...text].some((ch) => breaksALine(ch.codePointAt(0)))) return text;
-  return [...JSON.stringify(text)].map((ch) => (breaksALine(ch.codePointAt(0)) ? `${BACKSLASH}u${ch.codePointAt(0).toString(16).padStart(4, "0")}` : ch)).join("");
+  if (![...text].some((ch) => shownEscaped(ch.codePointAt(0)))) return text;
+  return [...JSON.stringify(text)].map((ch) => (shownEscaped(ch.codePointAt(0)) ? `${BACKSLASH}u${ch.codePointAt(0).toString(16).padStart(4, "0")}` : ch)).join("");
 }
 
 /** Whether a key holds free-text prose the cases hash leaves out. `depth` is 0 for the set's own keys. */

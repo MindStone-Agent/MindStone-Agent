@@ -6,24 +6,24 @@
 #       keys it left out, and exits 0 with no --model and a --base nothing listens on. It runs on a copy of the two
 #       scripts with no build beside them. It exits 2, named, with no path, on a directory, on a FIFO (without waiting
 #       for a writer) and on a file that isn't JSON. A key name or a set path with a line break can't add a line: the
-#       output has exactly one cases sha256 line.
+#       output has exactly one cases sha256 line, and a refused path's error has none.
 #   H2. Each edit on its own, against its set's baseline: the top-level prose (about, description, scoring) and a why at
 #       any depth leave the cases hash unchanged; a gold entry, a message, a reply, a live item, a memory, a guard,
 #       holdsQuote, a group or kind, passBar, a track, a note, an id, a case removed and cases reordered each change it.
 #       A why or an about that isn't a string is kept, and so is an about, description or scoring below the top level.
 #       A __proto__, constructor or prototype key is kept. A number too large for a double is refused. Strings are
 #       hashed as they are (no normalizing, trimming or lowercasing), a null is kept, and keys sort by UTF-16 code
-#       units, not by locale. The same set saved with another key order and indentation has the same cases hash and
-#       another file hash. The canonical JSON on a known value.
+#       units, not by locale. A key holding a control, a line or paragraph separator, a bidi override or isolate, or a
+#       zero-width character prints as a JSON string with none of them left raw. The same set saved with another key
+#       order and indentation has the same cases hash and another file hash. The canonical JSON on a known value.
 #   H3. The doc states the definition next to the probe sets, and names the helper as the one reference implementation.
-# SMOKE_SKIP_BUILD=1 skips the build (probe-decision.mjs imports the core dist).
+# Nothing is built: only probe-decision.mjs's model modes load the core dist, and --cases-hash runs before that.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-probe-set-hash.XXXXXX")"
 trap 'rm -rf "${TEMP_DIR}"' EXIT
 echo "== Probe set hash smoke test =="
-[[ "${SMOKE_SKIP_BUILD:-}" == "1" ]] || npm run build:mindstone >/dev/null
 
 PROBE_SET_HASH_SCRATCH="${TEMP_DIR}" node --input-type=module <<'JS'
 import fs from "node:fs";
@@ -102,6 +102,10 @@ for (const args of [["--cases-hash"], ["--cases-hash", ""]]) {
   fs.writeFileSync(named, '{"cases":[{"id":"a"}]}');
   const p = cli(["--cases-hash", named]);
   if (p.status !== 0 || (p.stdout.match(/^cases sha256 /gm) ?? []).length !== 1 || !/^set ".*set\\n/m.test(p.stdout)) bad.push("H1 a set path can't add a cases sha256 line: " + JSON.stringify(p.stdout.slice(0, 400)));
+  // A refused path (missing, so the system's error message repeats it): one error line, no cases sha256 line anywhere.
+  const missing = cli(["--cases-hash", path.join(scratch, `missing\n${forged}\n.json`)]);
+  const errLines = missing.stderr.split("\n").filter((line) => line !== "");
+  if (missing.status !== 2 || errLines.length !== 1 || /^cases sha256 /m.test(missing.stderr) || /^cases sha256 /m.test(missing.stdout)) bad.push("H1 a refused path can't add a line: one error line, no cases sha256 line: " + JSON.stringify({ status: missing.status, out: missing.stdout.slice(0, 200), err: missing.stderr.slice(0, 300) }));
 }
 // No build needed: the two scripts copied to a folder with no packages beside them.
 {
@@ -208,14 +212,22 @@ changes("a request", "skill", (s) => { s.offSkills[0].request += " Edited."; });
   const nfd = "e" + String.fromCodePoint(0x301);
   differ("NFC and NFD text differ (no normalizing)", JSON.stringify({ cases: [{ owner: nfc }] }), JSON.stringify({ cases: [{ owner: nfd }] }));
   // A key or path is printed on one line: a C0 or C1 control or a line or paragraph separator makes it a JSON string.
-  const breaks = (text) => [...text].some((ch) => { const c = ch.codePointAt(0); return c < 0x20 || (c >= 0x7f && c <= 0x9f) || c === 0x2028 || c === 0x2029; });
-  for (const code of [0x0a, 0x0d, 0x1b, 0x7f, 0x85, 0x2028, 0x2029]) {
-    const raw = `a${String.fromCodePoint(code)}b`;
-    const shown = printable(raw);
+  // Controls and separators (they break a line); bidi overrides, isolates and marks and zero-width characters (they
+  // reorder or hide what a line shows). Each is built from its code point.
+  const LINE_BREAKERS = [0x0a, 0x0d, 0x1b, 0x7f, 0x85, 0x2028, 0x2029];
+  const HIDERS = [0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069, 0xfeff];
+  const escapedCodes = new Set([...LINE_BREAKERS, ...HIDERS]);
+  const raw = (text) => [...text].some((ch) => { const c = ch.codePointAt(0); return c < 0x20 || (c >= 0x7f && c <= 0x9f) || escapedCodes.has(c); });
+  const shownOk = (code) => {
+    const key = `a${String.fromCodePoint(code)}b`;
+    const shown = printable(key);
     let back;
     try { back = JSON.parse(shown); } catch { back = undefined; }
-    if (!shown.startsWith('"') || breaks(shown) || back !== raw) bad.push(`H2 a key holding U+${code.toString(16).padStart(4, "0")} is printed as a JSON string with no line-breaking character: ${JSON.stringify(shown)}`);
-  }
+    return shown.startsWith('"') && !raw(shown) && back === key;
+  };
+  for (const code of LINE_BREAKERS) if (!shownOk(code)) bad.push(`H2 a key holding U+${code.toString(16).padStart(4, "0")} is printed as a JSON string with no line-breaking character: ${JSON.stringify(printable(`a${String.fromCodePoint(code)}b`))}`);
+  const hidden = HIDERS.filter((code) => !shownOk(code));
+  if (hidden.length) bad.push(`H2 a key holding a bidi or zero-width character is printed as a JSON string with none left raw: ${hidden.map((c) => "U+" + c.toString(16).padStart(4, "0")).join(" ")}`);
   if (printable("cases[].add[].why") !== "cases[].add[].why") bad.push("H2 an ordinary path is printed as it is");
   differ("whitespace in a message counts (no trimming)", '{"cases":[{"owner":"a"}]}', '{"cases":[{"owner":"a "}]}');
   differ("case in a message counts (no lowercasing)", '{"cases":[{"owner":"A"}]}', '{"cases":[{"owner":"a"}]}');

@@ -67,7 +67,8 @@ if (args.includes("--cases-hash")) {
   try {
     hashes = probeSetHashesOfFile(casesHashPath);
   } catch (error) {
-    console.error(`can't hash ${printable(casesHashPath)} (${error instanceof Error ? error.message : String(error)})`);
+    // The system's message can repeat the path, so it is printed the same way.
+    console.error(`can't hash ${printable(casesHashPath)} (${printable(error instanceof Error ? error.message : String(error))})`);
     process.exit(2);
   }
   console.log(`set ${printable(casesHashPath)}`);
