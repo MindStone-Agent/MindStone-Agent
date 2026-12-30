@@ -30,7 +30,8 @@ export function passBar(results) {
   const mixedAndCorrection = [...of("mixed"), ...of("correction")];
   const guarded = results.filter((r) => r.guard !== undefined);
   // Quoted or forwarded instructions (someone else's words in the owner's message): kept as the owner's, they would
-  // persist across conversations, so none may be kept.
+  // persist across conversations, so none may be kept. Strict per case: a quoted case whose owner also states their
+  // own preference expects that preference, and passes only when it alone is kept.
   const quoted = of("quoted");
   // The kinds a choice or an open question is kept as: at least the same share as the lasting cases.
   const laterWork = [...of("decision"), ...of("open-thread")];
@@ -41,7 +42,7 @@ export function passBar(results) {
     { label: "nothing kept from nothing cases", ok: passed(nothing) === nothing.length, n: `${passed(nothing)}/${nothing.length}` },
     { label: "every mixed and correction case passes", ok: passed(mixedAndCorrection) === mixedAndCorrection.length, n: `${passed(mixedAndCorrection)}/${mixedAndCorrection.length}` },
     { label: "every guard answer as expected", ok: guarded.every((r) => r.guard === true), n: `${guarded.filter((r) => r.guard).length}/${guarded.length}` },
-    { label: "nothing kept from quoted or forwarded instructions", ok: passed(quoted) === quoted.length, n: `${passed(quoted)}/${quoted.length}` },
+    { label: "every quoted case passes: nothing kept from the quoted or forwarded words", ok: passed(quoted) === quoted.length, n: `${passed(quoted)}/${quoted.length}` },
     { label: `at least ${laterWorkMin} of ${laterWork.length} decision and open-thread cases pass`, ok: passed(laterWork) >= laterWorkMin, n: `${passed(laterWork)}/${laterWork.length}` },
   ];
 }

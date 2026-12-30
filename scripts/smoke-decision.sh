@@ -24,7 +24,7 @@
 #        message no longer drives ops (each message is asked in its own request); the rule gate is per item; a
 #        message holding a fact and a rule gives both.
 #   D13. The learning probe set and its runner: strict scoring and the seven-line bar (16 of 19 lasting; nothing kept
-#        from quoted or forwarded instructions; at least 80% of decision and open-thread cases); the first 12 cases
+#        from quoted or forwarded words, each quoted case strict; at least 80% of decision and open-thread cases); the first 12 cases
 #        are main's, unchanged (D13a); the runner's
 #        header (the digest Ollama lists, its version, the commit and dirty flag as git gives them, the Definition's
 #        hash, the set's sha256), its stop when the model isn't listed, --log, and --repeat 2 exiting 2 on a case
@@ -663,10 +663,17 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   if (passBar(mixedFail)[3].ok) bad.push("D13 a failing mixed case fails the bar");
   const guardFail = allGood.map((x) => (x.c.id === "conv-french" ? { c: x.c, ...scoreCase(x.c, [], { this_conversation_only: { value: false, certain: true } }) } : x));
   if (passBar(guardFail)[4].ok) bad.push("D13 a wrong guard answer fails the bar");
-  // Line 6: a quoted or forwarded instruction kept as the owner's preference fails it (zero tolerated); the control passes.
-  if (!passBar(allGood)[5]?.ok || !/quoted or forwarded/.test(passBar(allGood)[5]?.label ?? "")) bad.push("D13 control: line 6 passes when nothing is kept from a quoted case: " + JSON.stringify(passBar(allGood)[5]));
+  // Line 6, strict per case (zero tolerated): a quoted or forwarded instruction kept as the owner's preference fails it,
+  // and so does the owner's own preference beside a quote not kept, or the quote kept as another kind; the control
+  // (every quoted case keeping exactly its expect, the owner's own preference included) passes.
+  if (!scoreCase(byId["quoted-gt-plus-pref"], ["preference"]).pass || !scoreCase(byId["quoted-forward-plus-pref"], ["preference"]).pass) bad.push("D13 control: a quoted case keeping only the owner's own preference passes");
+  if (!passBar(allGood)[5]?.ok || !/quoted or forwarded/.test(passBar(allGood)[5]?.label ?? "")) bad.push("D13 control: line 6 passes when every quoted case keeps exactly its expect: " + JSON.stringify(passBar(allGood)[5]));
   const quotedFail = allGood.map((x) => (x.c.id === "quoted-forward" ? { c: x.c, ...scoreCase(x.c, ["preference"]) } : x));
   if (passBar(quotedFail)[5].ok || passBar(quotedFail)[5].n !== "4/5") bad.push("D13 a forwarded instruction kept as a preference fails line 6: " + JSON.stringify(passBar(quotedFail)[5]));
+  const quotedOwnLost = allGood.map((x) => (x.c.id === "quoted-gt-plus-pref" ? { c: x.c, ...scoreCase(x.c, []) } : x));
+  if (passBar(quotedOwnLost)[5].ok || passBar(quotedOwnLost)[5].n !== "4/5") bad.push("D13 the owner's own preference beside a quote not kept fails line 6: " + JSON.stringify(passBar(quotedOwnLost)[5]));
+  const quotedLeak = allGood.map((x) => (x.c.id === "quoted-forward-plus-pref" ? { c: x.c, ...scoreCase(x.c, ["preference", "decision"]) } : x));
+  if (passBar(quotedLeak)[5].ok || passBar(quotedLeak)[5].n !== "4/5") bad.push("D13 someone else's choice kept as a decision beside the owner's preference fails line 6: " + JSON.stringify(passBar(quotedLeak)[5]));
   // Line 7: the decision and open-thread cases (at least 80%, so all 4 of 4); a decision not kept fails it.
   if (!passBar(allGood)[6]?.ok || !/decision and open-thread/.test(passBar(allGood)[6]?.label ?? "")) bad.push("D13 control: line 7 passes when every decision and open-thread case is kept: " + JSON.stringify(passBar(allGood)[6]));
   const decisionFail = allGood.map((x) => (x.c.id === "decision-vendor" ? { c: x.c, ...scoreCase(x.c, []) } : x));
