@@ -36,9 +36,14 @@ import { pathToFileURL } from "node:url";
 export const DECISION_MODEL_NAME = /^(?:tev1|nimble|decider|decision)/i;
 
 /** The default /api/tags list, each model with a made-up digest (Ollama lists a model's digest there). */
+// Implicit learning runs only on a decision model whose digest passed its measurement (core's measured-digest table): the
+// stub lists nimble and the decision models the gateway smokes learn with under nimble's measured digest, so learning
+// runs against it; tev1 keeps a digest no entry has (learning's unsupported case).
+export const MEASURED_LEARNING_DIGEST = "6aa3fde96874d5d9f03306e795016e232610aaa5f19efcb107bf9311c712ccd9";
 export const DEFAULT_TAGS = [
   { name: "tev1:latest", model: "tev1:latest", digest: "7e57000000000000000000000000000000000000000000000000000000000001" },
-  { name: "nimble:latest", model: "nimble:latest", digest: "7e57000000000000000000000000000000000000000000000000000000000002" },
+  { name: "nimble:latest", model: "nimble:latest", digest: MEASURED_LEARNING_DIGEST },
+  ...["decider", "decider2", "decider-once", "decider-slow", "d"].map((name) => ({ name: `${name}:latest`, model: `${name}:latest`, digest: MEASURED_LEARNING_DIGEST })),
 ];
 export const STUB_OLLAMA_VERSION = process.env.STUB_OLLAMA_VERSION ?? "0.40.21";
 

@@ -16,7 +16,8 @@ import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
-import { displayEmbeddingUrl, hostSetOllamaEmbeddingAddress, openAiEmbeddingAddressElsewhere, OPENAI_BASE_URL_NOT_READ, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
+import { displayEmbeddingUrl, hostSetOllamaEmbeddingAddress, openAiEmbeddingAddressElsewhere, OPENAI_BASE_URL_NOT_READ, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem, learningSuggestedModel } from "../memory/index.js";
+import { measuredDigestStatusText, type MeasuredDigestStatus } from "../decision/measured-digests.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { USER_AGENT_ID_PREFIX, agentIdCaseTwins, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
 import { unlistedUserAgentFolders } from "../paths/user-agent-index.js";
@@ -99,7 +100,7 @@ export type MindStoneDoctorOptions = {
    * decision model is refused, whether it answers on /v1/systemone, and the writer. With no decision model
    * set, `suggestion` names a tev1 tag the Ollama provider lists.
    */
-  learningProbe?: { ok: boolean; error?: string; latencyMs?: number; writer?: { ok: boolean; detail: string }; refused?: boolean; fix?: string; calibrated?: false; suggestion?: string; suggestionNeedsProvider?: boolean; notChecked?: boolean; fromGateway?: boolean };
+  learningProbe?: { ok: boolean; error?: string; latencyMs?: number; writer?: { ok: boolean; detail: string }; refused?: boolean; fix?: string; calibrated?: false; suggestion?: string; suggestionNeedsProvider?: boolean; notChecked?: boolean; fromGateway?: boolean; support?: MeasuredDigestStatus };
   /** The file whose presence says this process runs in a container. Defaults to `/.dockerenv`; tests pass their own. */
   containerMarkerPath?: string;
   /**
@@ -883,20 +884,29 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     // A configured decision model that would be refused is still shown, as information, with implicit learning off.
     const configured = learning.implicitOff && learning.decisionModel ? decisionModelSettings(config, paths) : undefined;
     const wouldRefuse = configured?.refused ? `; the configured decision model ${learning.decisionModel} would be refused: ${configured.refused.reason}. Fix: ${configured.refused.fix}` : "";
-    check(checks, "info", "memory.learning", "Learning from conversations is off", `${learning.reason ?? "off"}${needs}${wouldRefuse}${suggestion}`);
+    // Which decision model learning would run on: only one measured for it (the measured-digest table).
+    const measuredModel = learningSuggestedModel();
+    const measuredOnly = measuredModel ? `; learning runs only on a decision model measured for it (${measuredModel})` : "";
+    check(checks, "info", "memory.learning", "Learning from conversations is off", `${learning.reason ?? "off"}${needs}${measuredOnly}${wouldRefuse}${suggestion}`);
   } else {
     // The writer as the caller found it in Pi's registry (the probe), else as configured.
     const writer = probe?.writer?.detail ?? (learning.writerModel ? `writer ${learning.writerModel}` : "writer: the model each turn runs on");
     const writerBroken = probe?.writer?.ok === false;
     const where = (config?.routing?.mode ?? "placeholder") === "pi-session" ? "" : "; it runs on pi-session turns only, and routing.mode is not pi-session";
-    if (!probe) {
+    // Learning runs only on a decision model whose digest passed its measurement (the measured-digest table).
+    const support = probe?.support;
+    const suggested = learningSuggestedModel();
+    const measured = support?.state === "measured" ? `; ${measuredDigestStatusText(support, "learning")}` : support ? "" : "; its digest not checked against learning's measurement";
+    if (support && support.state !== "measured" && !probe?.refused) {
+      check(checks, "warn", "memory.learning", "Learning from conversations is off for this decision model", `learning runs only on a decision model whose digest passed its measurement, and for ${learning.decisionModel} ${measuredDigestStatusText(support, "learning")}, so no turn is learned from. Fix: ${suggested ? `set routing.backgroundDecisionModel to ${suggested} (measured; on the Ollama host: ollama pull ${suggested}) to learn from conversations` : "none: no decision model is measured for learning yet"}; ${calibration}, ${writer}${where}`);
+    } else if (!probe) {
       check(checks, where || writerBroken ? "warn" : "info", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} (not checked), ${calibration}, ${writer}${where}`);
     } else if (probe.notChecked) {
       check(checks, "info", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} not checked yet: its probe takes longer than this check can wait (it may be loading; the probe allows 120 s, and mindstone doctor waits for it), ${calibration}, ${writer}${where}`);
     } else if (probe.ok && probe.fromGateway) {
-      check(checks, where || writerBroken ? "warn" : "pass", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} passed the gateway's probe (not probed again here), ${calibration}, ${writer}${where}`);
+      check(checks, where || writerBroken ? "warn" : "pass", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} passed the gateway's probe (not probed again here), ${calibration}, ${writer}${measured}${where}`);
     } else if (probe.ok) {
-      check(checks, where || writerBroken ? "warn" : "pass", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} answers on /v1/systemone${probe.latencyMs !== undefined ? ` (${probe.latencyMs} ms)` : ""}, ${calibration}, ${writer}${where}`);
+      check(checks, where || writerBroken ? "warn" : "pass", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} answers on /v1/systemone${probe.latencyMs !== undefined ? ` (${probe.latencyMs} ms)` : ""}, ${calibration}, ${writer}${measured}${where}`);
     } else if (probe.refused) {
       check(checks, "warn", "memory.learning", "Learning from conversations and the working note's background updates are off: the decision model is refused", `decision model ${learning.decisionModel} is refused (${calibration}): ${probe.error ?? "not a decision model"}. Learning and the working note's background updates stay off until it is fixed (an existing note is still placed in the prompt). Fix: ${probe.fix ?? "set routing.backgroundDecisionModel to a decision model on a local Ollama provider, or clear it"}; ${writer}`);
     } else {

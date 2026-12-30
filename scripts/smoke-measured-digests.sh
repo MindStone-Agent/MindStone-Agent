@@ -110,7 +110,13 @@ const table = [entryOf()];
 {
   const other = [entryOf({ feature: "g" })];
   if (measuredDigestsOf("f", other).length !== 0 || measuredDigestsOf("g", other).length !== 1) bad.push("MD3 one feature's entries don't count for another");
-  if (MEASURED_DIGESTS.length !== 0 || !Object.isFrozen(MEASURED_DIGESTS)) bad.push("MD3 the shared table is empty and frozen: " + JSON.stringify(MEASURED_DIGESTS));
+  // The shared table: frozen, each entry too; every entry a real measurement (the full 64-hex digest, one entry per
+  // feature and digest, every group with its two records on disk naming the entry's digest and Definition hash).
+  const recordOk = (entry, file) => { try { const r = JSON.parse(fs.readFileSync(file, "utf8")); return r.digest === entry.digest && r.definition?.hash === entry.definition.hash; } catch { return false; } };
+  const badEntries = MEASURED_DIGESTS.filter((e, i) => !Object.isFrozen(e) || !/^[0-9a-f]{64}$/.test(e.digest) || typeof e.feature !== "string" || !e.feature
+    || MEASURED_DIGESTS.findIndex((o) => o.feature === e.feature && o.digest === e.digest) !== i
+    || !Object.keys(e.groups ?? {}).length || !Object.values(e.groups).every((g) => g.records?.length === 2 && g.records.every((file) => recordOk(e, file))));
+  if (!Object.isFrozen(MEASURED_DIGESTS) || badEntries.length) bad.push("MD3 the shared table is frozen and every entry is a real measurement with its records: " + JSON.stringify(badEntries.map((e) => `${e.feature} ${e.digest?.slice(0, 12)}`)));
   if (measuredDigestStatus({ ok: true, digest: D, remote: false }, "recall", live, other).state !== "not_measured") bad.push("MD3 another feature's entry leaves this feature not measured");
 }
 

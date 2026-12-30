@@ -5,6 +5,7 @@ import { resolveContextManagementPolicy, type ContextManagementMode } from "../c
 import { isInitializerPlaceholderIdentity, synthesizeMindStoneIdentityActivation } from "../identity/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { DECISION_MODEL_LARGER, DECISION_MODEL_SUGGESTED, suggestedDecisionTag } from "../decision/model.js";
+import { learningSuggestedModel } from "../memory/learning-support.js";
 import { usageConfigIssues } from "../usage/prices.js";
 import { webToolsConfigIssues } from "../tools/web-config.js";
 import { kbSearchConfigIssues } from "../tools/kb-search-config.js";
@@ -1630,7 +1631,7 @@ async function configureMemory(config: MindStoneConfig, prompter: MindStonePromp
   // Implicit learning (#317): the background decisions are opt-in and unmeasured, asked only with a decision model.
   const implicitLearning = backgroundDecisionModel
     ? await prompter.confirm({
-        message: "Turn on implicit learning? The decision model then reads each of your turns in the background to keep memories and the working note (opt-in; unmeasured until it passes the labelled probe set).",
+        message: `Turn on implicit learning? The decision model then reads each of your turns in the background to keep memories and the working note (opt-in). Learning from conversations runs only on a decision model measured for it${learningSuggestedModel() ? ` (${learningSuggestedModel()})` : ""}; on any other, the working note still runs and nothing is learned.`,
         initialValue: memory.implicitLearning?.enabled === true,
       })
     : false;

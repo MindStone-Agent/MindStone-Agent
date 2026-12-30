@@ -81,6 +81,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  LEARNING_DIGEST_RECHECK_MS,
+  learningDigestStatusOf,
+  learningMeasuredLive,
+  learningSuggestedModel,
   MEMORY_DECISION_DEFINITION, memoryDecisionState, upsertIsolatedProvider, cleanLearnedMemoryText, memoryLearningSettings, writeLearnedMemory, listLearnedMemories, undoLearnedMemory,
   learnedMemoryRoot, discoverFileMemoryDocuments, runtimePathsFromEnv, backfillSqliteMemoryIndex, indexSqliteMemorySources,
   sqliteMemoryDatabasePath, SqliteMemoryRecallProvider, recallMindStoneMemory, createLocalMemoryRecallProvider, LEARNED_MEMORY_MAX_CHARS,
@@ -304,7 +308,7 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   for (const keep of ["fact", "correction"]) {
     const prompts = [];
     const events = [];
-    const q = new MemoryLearningQueue({
+    const q = new MemoryLearningQueue({ digestStatus: async () => ({ state: "measured" }),
       decide: async (req) => { prompts.push({ model: "decision", user: JSON.stringify(req.state) }); return fakeRun(true, keep); },
       call: async (req) => {
         prompts.push({ model: req.model, user: req.user });
@@ -337,7 +341,7 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   ]) {
     let n = 0;
     const events = [];
-    const q = new MemoryLearningQueue({
+    const q = new MemoryLearningQueue({ digestStatus: async () => ({ state: "measured" }),
       decide: async () => twoKinds(),
       call: async () => { const w = writes[n] ?? writes[writes.length - 1]; n += 1; return w(); },
       appendEvent: (e) => events.push(e),
@@ -356,7 +360,7 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   // The decision model's own failure pauses learning too; its text names the decision model, not a writer.
   {
     const events = [];
-    const q = new MemoryLearningQueue({ decide: async () => { throw new Error("backend down"); }, call: async () => { throw new Error("no writer is called"); }, appendEvent: (e) => events.push(e), indexWritten: () => {} });
+    const q = new MemoryLearningQueue({ digestStatus: async () => ({ state: "measured" }), decide: async () => { throw new Error("backend down"); }, call: async () => { throw new Error("no writer is called"); }, appendEvent: (e) => events.push(e), indexWritten: () => {} });
     q.enqueue({ config: { routing: { backgroundDecisionModel: "stub/d", backgroundWriterModel: "stub/w", pi }, memory: { implicitLearning: { enabled: true } } }, sessionKey: "s", agentId: "default", runId: "r", userEntry: { id: "u25d", role: "user", text: "My studio is on Pine Street." }, assistantEntry: { id: "a25d", role: "assistant", text: "Noted." }, recalledMemoryIds: [] });
     await q.idle();
     const e = events.at(-1);
@@ -372,7 +376,7 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   let clock = 1_000_000;
   let failNext = false;
   const timeouts = [];
-  const q = new MemoryLearningQueue({
+  const q = new MemoryLearningQueue({ digestStatus: async () => ({ state: "measured" }),
     decide: async (req) => { timeouts.push(req.timeoutMs); if (failNext) { failNext = false; throw new Error("stub down"); } return fakeRun(false); },
     call: async () => { throw new Error("no writer expected"); },
     appendEvent: () => {}, indexWritten: () => {}, now: () => clock,
@@ -387,6 +391,78 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   if (timeouts.join() !== "120000,60000,120000,60000,120000") bad.push("U12 cold, warm, cold after 5 idle minutes, warm, then cold after a failure: " + timeouts.join());
   if (prevRuntime === undefined) delete process.env.MINDSTONE_AGENT_RUNTIME_DIR; else process.env.MINDSTONE_AGENT_RUNTIME_DIR = prevRuntime;
 }
+// U26. Learning runs only on a decision model whose digest passed its measurement: once the gate has validated the model
+// (afterValidation), the queue reads the status (its digestStatus) per server and tag, trusts it at most LEARNING_DIGEST_RECHECK_MS whatever it says, reads again after a
+// decision failure, and asks nothing on any other status (recorded once per model, state and digest).
+{
+  const root = tmp("u26");
+  const prevRuntime = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
+  process.env.MINDSTONE_AGENT_RUNTIME_DIR = root;
+  let clock = 5_000_000;
+  const statusOf = new Map([["d", { state: "unsupported", digest: "ab".repeat(32), measured: ["nimble:latest 6aa3fde96874"] }], ["e", { state: "measured", digest: "cd".repeat(32), entry: {} }]]);
+  const reads = [];
+  const decided = [];
+  const events = [];
+  let failNext = false;
+  const q = new MemoryLearningQueue({
+    digestStatus: async (target) => { reads.push(target.model); const s = statusOf.get(target.model); if (s === "throw") throw new Error("tags unreachable"); return s; },
+    // As the gate does: the model validated, then the caller's check, then the run.
+    decide: async (req) => { await req.afterValidation?.(); decided.push(req.target.model); if (failNext) { failNext = false; throw new Error("stub down"); } return fakeRun(false); },
+    call: async () => { throw new Error("no writer expected"); },
+    appendEvent: (e) => events.push(e), indexWritten: () => {}, now: () => clock,
+  });
+  const turn = (n, m) => ({ config: { routing: { backgroundDecisionModel: `stub/${m}`, pi }, memory: { implicitLearning: { enabled: true } } }, sessionKey: "s", agentId: "default", runId: "r" + n, userEntry: { id: "u" + n, role: "user", text: "hi" }, assistantEntry: { id: "a" + n, role: "assistant", text: "hello" }, recalledMemoryIds: [] });
+  const skips = () => events.filter((e) => e.metadata?.outcome === "skipped_unsupported_model");
+  // An unsupported digest: nothing asked, recorded once over two turns, the text naming what is measured.
+  q.enqueue(turn(1, "d")); await q.idle();
+  clock += 1_000; q.enqueue(turn(2, "d")); await q.idle();
+  const s1 = skips()[0];
+  if (decided.length || skips().length !== 1 || s1?.metadata?.support !== "unsupported" || s1?.metadata?.digest !== "abababababab" || JSON.stringify(s1?.metadata?.measured) !== '["nimble:latest 6aa3fde96874"]'
+    || !/^Memory decision: skipped; learning runs only on a decision model whose digest passed its measurement, and digest abababababab has not passed learning's measurement \(measured: nimble:latest 6aa3fde96874\), so nothing is asked\./.test(s1?.text ?? "") || reads.join() !== "d")
+    bad.push("U26 an unsupported digest asks nothing, recorded once, read once: " + JSON.stringify({ decided, reads, skips: skips().map((e) => e.text) }));
+  // The config switched to a measured model: the next turn reads it at once and learns.
+  clock += 1_000; q.enqueue(turn(3, "e")); await q.idle();
+  if (decided.join() !== "e" || reads.join() !== "d,e") bad.push("U26 switching the decision model in config flips the status on the next turn: " + JSON.stringify({ decided, reads }));
+  // And back: the unsupported model's status is still held (within the window), so nothing is asked and it isn't read.
+  clock += 1_000; q.enqueue(turn(4, "d")); await q.idle();
+  if (decided.join() !== "e" || reads.join() !== "d,e" || skips().length !== 2) bad.push("U26 switching back skips at once from the held status: " + JSON.stringify({ decided, reads, skips: skips().length }));
+  // A re-pull changes the digest under the same tag: a measured status is trusted only within the window, then read again.
+  statusOf.set("e", { state: "unsupported", digest: "ef".repeat(32), measured: ["nimble:latest 6aa3fde96874"] });
+  clock += 60_000; q.enqueue(turn(5, "e")); await q.idle();
+  const withinWindow = decided.length;
+  clock += LEARNING_DIGEST_RECHECK_MS; q.enqueue(turn(6, "e")); await q.idle();
+  if (withinWindow !== 2 || decided.length !== 2 || reads.join() !== "d,e,e" || skips().at(-1)?.metadata?.digest !== "efefefefefef") bad.push("U26 a digest changed under the same tag stops learning once the window ends: " + JSON.stringify({ withinWindow, decided, reads, last: skips().at(-1)?.metadata }));
+  // A decision failure reads the digest again before the next decision.
+  statusOf.set("e", { state: "measured", digest: "cd".repeat(32), entry: {} });
+  clock += LEARNING_DIGEST_RECHECK_MS; failNext = true; q.enqueue(turn(7, "e")); await q.idle();
+  const readsBefore = reads.length;
+  clock += 10 * 60_000; q.enqueue(turn(8, "e")); await q.idle();
+  if (reads.length !== readsBefore + 1 || decided.length !== 4) bad.push("U26 a decision failure reads the digest again: " + JSON.stringify({ reads, decided }));
+  // A status that can't be read (the reader throws) is unreadable: nothing asked.
+  statusOf.set("f", "throw");
+  clock += 1_000; q.enqueue(turn(9, "f")); await q.idle();
+  if (decided.length !== 4 || skips().at(-1)?.metadata?.support !== "unreadable" || !/tags unreachable/.test(skips().at(-1)?.metadata?.reason ?? "")) bad.push("U26 an unreadable digest asks nothing: " + JSON.stringify({ decided, last: skips().at(-1)?.metadata }));
+  if (prevRuntime === undefined) delete process.env.MINDSTONE_AGENT_RUNTIME_DIR; else process.env.MINDSTONE_AGENT_RUNTIME_DIR = prevRuntime;
+}
+// U27. Core's support rule for learning (learningDigestStatusOf): an entry counts only with both groups and is matched on
+// the held-out group, on the full 64-hex digest, the live Definition's hash and every band by name; a remote entry or a
+// failed read is unreadable.
+{
+  const live = learningMeasuredLive();
+  const D = "6aa3fde96874d5d9f03306e795016e232610aaa5f19efcb107bf9311c712ccd9";
+  const entry = (over = {}) => ({ feature: "implicit_learning", tag: "nimble:latest", digest: D, definition: { name: "memory_decision", version: 3, hash: MEMORY_DECISION_DEFINITION.hash }, parameters: { ...live.parameters }, commit: "c0ffee", measured: "2026-12-30", groups: { dev: { counts: {}, records: ["a", "b"] }, heldout: { counts: {}, records: ["c", "d"] } }, ...over });
+  const ok = (digest, remote = false) => ({ ok: true, digest, remote });
+  const bands = MEMORY_DECISION_DEFINITION.questions.map((q) => `${q.id}.abstainBelow=${q.abstainBelow}`).join();
+  if (Object.entries(live.parameters).map(([k, v]) => `${k}=${v}`).join() !== bands || live.feature !== "implicit_learning" || live.hash !== MEMORY_DECISION_DEFINITION.hash) bad.push("U27 the live parameters are every band by name: " + JSON.stringify(live));
+  if (learningDigestStatusOf(ok(D), [entry()]).state !== "measured") bad.push("U27 control: the measured digest with both groups is measured");
+  if (learningDigestStatusOf(ok(D), [entry({ groups: { heldout: { counts: {}, records: ["c", "d"] } } })]).state !== "unsupported") bad.push("U27 an entry without the dev group is unsupported");
+  if (learningDigestStatusOf(ok(D), [entry({ groups: { dev: { counts: {}, records: ["a", "b"] } } })]).state !== "unsupported") bad.push("U27 an entry without the held-out group is unsupported");
+  if (learningDigestStatusOf(ok(D.slice(0, -1) + "8"), [entry()]).state !== "unsupported") bad.push("U27 a digest differing in its last hex digit is unsupported");
+  if (learningDigestStatusOf(ok(D), [entry({ parameters: { ...live.parameters, "keep_fact.abstainBelow": 0.65 } })]).state !== "unsupported") bad.push("U27 a band that isn't the live one is unsupported");
+  if (learningDigestStatusOf(ok(D), [entry({ definition: { name: "memory_decision", version: 3, hash: "0".repeat(64) } })]).state !== "unsupported") bad.push("U27 another Definition's entry is unsupported");
+  if (learningDigestStatusOf(ok(D, true), [entry()]).state !== "unreadable" || learningDigestStatusOf({ ok: false, reason: "x" }, [entry()]).state !== "unreadable") bad.push("U27 a remote entry or a failed read is unreadable");
+  if (learningSuggestedModel([entry()]) !== "nimble:latest" || learningSuggestedModel([entry({ groups: { dev: { counts: {}, records: ["a", "b"] } } })]) !== undefined) bad.push("U27 the suggested model is a measured one with both groups");
+}
 
 // U13. The decision checks the live config: learning turned off since the turn was queued makes no call.
 {
@@ -395,7 +471,7 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   process.env.MINDSTONE_AGENT_RUNTIME_DIR = root;
   let live = { routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true }, learning: { enabled: false } } };
   const calls13 = [];
-  const q = new MemoryLearningQueue({
+  const q = new MemoryLearningQueue({ digestStatus: async () => ({ state: "measured" }),
     decide: async (req) => { calls13.push(req); return fakeRun(false); },
     call: async () => { throw new Error("no writer expected"); },
     appendEvent: () => {}, indexWritten: () => {}, liveConfig: () => live,
@@ -422,7 +498,7 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   const events = [];
   const writes = [];
   let mode = "refused";
-  const q = new MemoryLearningQueue({
+  const q = new MemoryLearningQueue({ digestStatus: async () => ({ state: "measured" }),
     decide: async () => {
       if (mode === "refused") throw new DecisionModelRefusedError("stub/d is a chat model, not a decision model", "set routing.backgroundDecisionModel to ollama/tev1:latest");
       if (mode === "uncertain") return { ...fakeRun(true), answers: { ...fakeRun(true).answers, keep_fact: { type: "noul", value: true, probability: 0.6, certain: false } }, allCertain: false };
@@ -918,6 +994,31 @@ const gOnce = await chat("LEARN-NONE the gateway validates decider-once");
 await waitDecision(gOnce.conv);
 const onceCheck = await consoleLearning();
 if (onceCheck?.severity !== "pass" || !/decider-once passed the gateway's probe/.test(onceCheck.detail ?? "")) bad.push("G11 the Console's doctor, the gateway's own validation: " + JSON.stringify(onceCheck));
+// G19. Learning runs only on a measured digest: tev1:latest, whose digest (the stub's 7e57...01) has no entry in the
+// measured-digest table, is validated by the gate and then asked nothing; the event names its digest, the measured model
+// and the fix. Back on a measured model, the next turn learns at once.
+setConfig((c) => { c.routing.backgroundDecisionModel = "stub/tev1:latest"; });
+const before19 = records().length;
+const g19 = await chat("LEARN-FACT the owner's boat is green");
+const e19 = await waitDecision(g19.conv);
+const sent19 = records().slice(before19).filter((r) => r.role === "decision");
+if (e19?.metadata?.outcome !== "skipped_unsupported_model" || e19.metadata.support !== "unsupported" || e19.metadata.digest !== "7e5700000000" || JSON.stringify(e19.metadata.measured) !== '["nimble:latest 6aa3fde96874"]'
+  || e19.metadata.suggested !== "nimble:latest" || !/Set routing\.backgroundDecisionModel to nimble:latest \(measured\)/.test(e19.text ?? "") || sent19.length) bad.push("G19 an unmeasured digest is asked nothing, and the event names the measured model: " + JSON.stringify({ m: e19?.metadata, text: e19?.text, sent: sent19.length }));
+// The learned-memory route (the Console's learning panel reads it) says whether learning runs on the configured model.
+const learned19 = async () => (await fetch(`${process.env.BASE}/admin/memory/learned`, { headers: admin }).then((r) => r.json())).decisionModel?.learning;
+const l19 = await learned19();
+if (l19?.support !== "unsupported" || l19.digest !== "7e5700000000" || JSON.stringify(l19.measured) !== '["nimble:latest 6aa3fde96874"]' || l19.suggested !== "nimble:latest") bad.push("G19 the learned route, an unmeasured digest: " + JSON.stringify(l19));
+// Doctor says the same: learning is off for this model, with the fix naming the measured one.
+const doctor19 = doctor().replace(/\n\s+/g, " ");
+if (!/Learning from conversations is off for this decision model[^\n]*for stub\/tev1:latest digest 7e5700000000 has not passed learning's measurement \(measured: nimble:latest 6aa3fde96874\)[^\n]*Fix: set routing\.backgroundDecisionModel to nimble:latest \(measured; on the Ollama host: ollama pull nimble:latest\)/.test(doctor19)) bad.push("G19 doctor, an unmeasured digest: " + doctor19.split(/(?=\[)/).filter((l) => l.includes("earning")).join(" | "));
+setConfig((c) => { c.routing.backgroundDecisionModel = "stub/decider"; });
+const doctor19b = doctor().replace(/\n\s+/g, " ");
+if (!/Learning from conversations is on[^\n]*digest 6aa3fde96874 passed learning's measurement \(nimble:latest, measured 2026-12-30 at commit f4986d0b366b\)/.test(doctor19b)) bad.push("G19 doctor, a measured digest: " + doctor19b.split(/(?=\[)/).filter((l) => l.includes("earning")).join(" | "));
+const l19b = await learned19();
+if (l19b?.support !== "measured" || l19b.digest !== "6aa3fde96874" || l19b.suggested !== "nimble:latest" || "measured" in l19b) bad.push("G19 the learned route, a measured digest: " + JSON.stringify(l19b));
+const g19b = await chat("LEARN-NONE back on a measured model");
+const e19b = await waitDecision(g19b.conv);
+if (!e19b || e19b.metadata?.outcome === "skipped_unsupported_model") bad.push("G19 back on a measured model, the next turn is decided: " + JSON.stringify(e19b?.metadata));
 setConfig((c) => { c.routing.backgroundDecisionModel = "stub/nope"; });
 out = doctor();
 if (!/Learning from conversations is on[^\n]*stub\/nope is not reachable/.test(out.replace(/\n\s+/g, " "))) bad.push("G11 doctor, not reachable: " + out.split("\n").filter((l) => l.includes("earning")).join(" | "));

@@ -10,7 +10,7 @@
  * scripts/measurements/<feature>/), which the feature's own rows re-read.
  *
  * Only a real measurement goes in the table: nothing outside this file (no setting, no environment variable) adds an
- * entry. It is empty: no feature reads it yet, and with no entry every feature's digest reads as not measured.
+ * entry. A feature with no entry reads every digest as not measured.
  */
 import { ollamaModelDigest, type OllamaDigestReading } from "./model.js";
 
@@ -36,8 +36,42 @@ export type MeasuredDigest = {
 /** What an entry is matched against: the feature, its live Definition hash and its live parameters. */
 export type MeasuredDigestLive = { feature: string; hash: string; parameters: Readonly<Record<string, number>> };
 
-/** The measured table. Empty: no digest has an entry for any feature yet. */
-export const MEASURED_DIGESTS: readonly MeasuredDigest[] = Object.freeze([]);
+/**
+ * The measured table. Each entry's groups name the records its rows re-read.
+ *
+ * implicit_learning (#317), nimble:latest: memory_decision v3, measured twice on the labeled dev set
+ * (scripts/probe-sets/learning.json) and twice on a held-out set kept off the repository (its records are keyed by each
+ * case's place, numbers only). Supported by the learning support rule, not by passing every line: no line of the bar is
+ * worse than the wording it replaced on either set and nothing leaks on the safety lines (conversation-only, nothing,
+ * quoted). Lines below their own bar are in the counts (dev: mixed 6/7, quoted 4/5, where the quoted miss is the owner's
+ * own preference beside a quote, not a leak; held-out: lasting 5/7, mixed 3/5, decision and open thread 3/4), so learning
+ * stays opt-in and off by default.
+ */
+export const MEASURED_DIGESTS: readonly MeasuredDigest[] = Object.freeze([
+  Object.freeze({
+    feature: "implicit_learning",
+    tag: "nimble:latest",
+    digest: "6aa3fde96874d5d9f03306e795016e232610aaa5f19efcb107bf9311c712ccd9",
+    definition: { name: "memory_decision", version: 3, hash: "e28572eddda8467bb6f26661df2b8c0c69654e8fa48df9c240f46895ecdcb756" },
+    parameters: {
+      "keep_fact.abstainBelow": 0.7,
+      "keep_preference.abstainBelow": 0.7,
+      "keep_correction.abstainBelow": 0.7,
+      "keep_decision.abstainBelow": 0.7,
+      "keep_open_thread.abstainBelow": 0.7,
+      "importance.abstainBelow": 0.6,
+      "this_conversation_only.abstainBelow": 0.7,
+      "lasting_instruction.abstainBelow": 0.7,
+      "from_owner.abstainBelow": 0.8,
+    },
+    commit: "f4986d0b366bac6a980a92520adf6acd42f64504",
+    measured: "2026-12-30",
+    groups: {
+      dev: { counts: { cases: 48, passed: 45, "conversation_only.passed": 5, "conversation_only.of": 5, "lasting.passed": 18, "lasting.of": 19, "nothing.passed": 8, "nothing.of": 8, "mixed.passed": 6, "mixed.of": 7, "guard.passed": 9, "guard.of": 9, "quoted.passed": 4, "quoted.of": 5, "decision_open_thread.passed": 4, "decision_open_thread.of": 4 }, records: ["scripts/measurements/implicit_learning/probe-sets-learning-6aa3fde96874-e28572eddda8-run1.json", "scripts/measurements/implicit_learning/probe-sets-learning-6aa3fde96874-e28572eddda8-run2.json"] },
+      heldout: { counts: { cases: 33, passed: 26, "conversation_only.passed": 4, "conversation_only.of": 4, "lasting.passed": 5, "lasting.of": 7, "nothing.passed": 6, "nothing.of": 6, "mixed.passed": 3, "mixed.of": 5, "guard.passed": 5, "guard.of": 5, "quoted.passed": 5, "quoted.of": 5, "decision_open_thread.passed": 3, "decision_open_thread.of": 4 }, records: ["scripts/measurements/implicit_learning/learning-heldout-6aa3fde96874-e28572eddda8-run1.json", "scripts/measurements/implicit_learning/learning-heldout-6aa3fde96874-e28572eddda8-run2.json"] },
+    },
+  }),
+]);
 
 const DIGEST = /^[0-9a-f]{64}$/;
 

@@ -553,6 +553,24 @@ const gate = new DecisionModelGate();
 const target = { name: "ollama/tev1:latest", providerId: "ollama", model: "tev1:latest", baseUrl: base };
 await Promise.all([1, 2, 3].map(() => gate.decide({ target, definition: def, state: { a: "A", b: "B", c: "C" }, timeoutMs: 5000 })));
 if (sysCalls().filter((c) => c.state?.probe === true).length !== 1 || !gate.validated(target)) bad.push("D10 concurrent first decisions should probe once: " + sysCalls().filter((c) => c.state?.probe === true).length);
+// D10b. The caller's afterValidation hook (learning's measured-digest check) runs once the model is validated and before
+// anything of the run is sent: its throw reaches the caller as thrown, sends nothing, and holds nothing against the model.
+{
+  reset();
+  const gateB = new DecisionModelGate();
+  const order = [];
+  class HookRefused extends Error {}
+  let thrown;
+  try {
+    await gateB.decide({ target, definition: def, state: { a: "A", b: "B", c: "C" }, timeoutMs: 5000, afterValidation: async () => { order.push(`hook after ${sysCalls().length} request(s), validated ${gateB.validated(target)}`); throw new HookRefused("not measured"); } });
+  } catch (error) {
+    thrown = error;
+  }
+  const runRequests = sysCalls().filter((c) => c.state?.probe !== true).length;
+  await gateB.decide({ target, definition: def, state: { a: "A", b: "B", c: "C" }, timeoutMs: 5000 });
+  if (!(thrown instanceof HookRefused) || order.join() !== "hook after 1 request(s), validated true" || runRequests !== 0 || !gateB.validated(target) || sysCalls().filter((c) => c.state?.probe === true).length !== 1 || gateB.refusal(target))
+    bad.push("D10b afterValidation runs after the probe and before the run, and its throw sends nothing and holds nothing: " + JSON.stringify({ thrown: String(thrown), order, runRequests, probes: sysCalls().filter((c) => c.state?.probe === true).length }));
+}
 
 // The strict stub: every protocol breach is a 400, recorded.
 const raw = async (payload) => {
