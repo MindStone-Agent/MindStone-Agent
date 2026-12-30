@@ -12,17 +12,19 @@
 #        build, naming both hashes, and the error line names Godot 4.8 and the way back; the stack is left as it was
 #   (N6) once the smoke has taken its stack down, nothing with its Compose project's label or name is left: containers,
 #        volumes, networks, images
-# GODOT_STACK_LEGS picks the legs ("without with rerun off tamper", the default, in that order, on one install folder);
-# a leg run alone installs what it needs first. GODOT_STACK_PROJECT names the Compose project (default msagodot<pid>):
-# Compose labels every container, volume, network and image it makes with it (com.docker.compose.project) and the
-# images are named after it. Needs: a native Docker engine, a route to github.com (Godot's download, and the Console's
+#   (N7) a `godot` planted in the running sandbox's ~/.local/bin, which a PATH lookup there runs: without Godot in the
+#        image the doctor still says no Godot, and with it the doctor reports the image's 4.8, not the planted 9.9
+# GODOT_STACK_LEGS picks the legs ("without with rerun off spoof tamper", the default, in that order, on one install
+# folder); a leg run alone installs what it needs first. GODOT_STACK_PROJECT names the Compose project (default
+# msagodot<pid>): Compose labels every container, volume, network and image it makes with it (com.docker.compose.project),
+# the smoke removes its images by that label, and a project that already has containers or volumes is refused at start. Needs: a native Docker engine, a route to github.com (Godot's download, and the Console's
 # clone unless SMOKE_CONSOLE_SOURCE names a checkout). The sandbox runs only inside Compose here, never on the host.
 # Ports: base+176 and base+177. Exit 0: passed. Anything else: a check failed, or a requirement is missing (never a skip).
 # shellcheck disable=SC2016
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STACK_SOURCE="${STACK_SOURCE:-${ROOT}}"
-LEGS="${GODOT_STACK_LEGS:-without with rerun off tamper}"
+LEGS="${GODOT_STACK_LEGS:-without with rerun off spoof tamper}"
 NAME="${GODOT_STACK_PROJECT:-msagodot$$}"
 FAILED=0
 completed=""
@@ -36,6 +38,11 @@ leg() { [[ " ${LEGS} " == *" $1 "* ]]; }
 [[ "$(uname -s)" == Linux ]] || need "this runs on a Linux host with a native Docker engine"
 docker info >/dev/null 2>&1 || need "docker info failed"
 [[ "${NAME}" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || need "GODOT_STACK_PROJECT must be a Compose project name: ${NAME}"
+# The smoke takes its project down at the end (down --volumes, its images): a project that already has containers or
+# volumes is someone else's, and is refused before anything is made or touched.
+if [[ -n "$(docker ps -aq --filter "label=com.docker.compose.project=${NAME}")$(docker volume ls -q --filter "label=com.docker.compose.project=${NAME}")" ]]; then
+  need "Compose project ${NAME} already has containers or volumes; give GODOT_STACK_PROJECT a name of its own"
+fi
 case "$(uname -m)" in x86_64 | amd64) ARCH=x86_64 ;; aarch64 | arm64) ARCH=arm64 ;; *) need "no Godot pin for $(uname -m)" ;; esac
 PIN_NAME="Godot_v4.8-stable_linux.${ARCH}.zip"
 
@@ -45,8 +52,9 @@ WORK="$(cd -P "$(mktemp -d "${TMPDIR:-/tmp}/mindstone-godot-stack.XXXXXX")" && p
 INSTALL="${WORK}/install"; mkdir -p "${INSTALL}"
 teardown() {
   (cd "${INSTALL}" && docker compose -p "${NAME}" --profile ollama down --volumes --remove-orphans >/dev/null 2>&1) || true
-  # No image left is not a failure (grep finds nothing), here or in the EXIT trap.
-  docker image ls --format '{{.Repository}}:{{.Tag}}' | { grep "^${NAME}-" || true; } | while IFS= read -r image; do docker image rm -f "${image}" >/dev/null 2>&1 || true; done
+  # Its images by the Compose project's label (Compose labels the images it builds), not by a name prefix another
+  # project could share. No image left is not a failure, here or in the EXIT trap.
+  docker image ls -q --filter "label=com.docker.compose.project=${NAME}" | sort -u | while IFS= read -r image; do docker image rm -f "${image}" >/dev/null 2>&1 || true; done
 }
 cleanup() {
   local status=$?
@@ -123,6 +131,27 @@ if leg off; then
   check "(N4) the doctor says the sandbox image has no Godot" '[[ "${d}" == *"[info] sandbox.godot: No Godot in the sandbox image"* ]]'
 fi
 
+# plant_godot: a `godot` the agent could write, ~/.local/bin/godot printing 9.9.stable.fake, in the running sandbox's home
+# (the exec server puts ~/.local/bin first on a command's PATH). Prints what a PATH lookup there now runs.
+plant_godot() {
+  dc exec -T sandbox bash -c 'mkdir -p ~/.local/bin && printf "#!/bin/sh\necho 9.9.stable.fake\n" > ~/.local/bin/godot && chmod +x ~/.local/bin/godot && PATH="$HOME/.local/bin:$PATH" godot --version' 2>&1 || true
+}
+if leg spoof; then
+  echo "== (N7) a godot planted on the agent's PATH isn't what the doctor reports =="
+  [[ -f "${INSTALL}/.env" && "$(keys MINDSTONE_GODOT_VERSION)" == 0 ]] || install "${STACK_SOURCE}" --without-godot
+  wait_sandbox || true
+  p="$(plant_godot)"
+  check "(N7) without Godot in the image: a planted ~/.local/bin/godot is what a PATH lookup in the sandbox runs (${p})" '[[ "${p}" == "9.9.stable.fake" ]]'
+  d="$(doctor_godot)"
+  check "(N7) and the doctor still says the sandbox image has no Godot, not 9.9" '[[ "${d}" == *"[info] sandbox.godot: No Godot in the sandbox image"* && "${d}" != *"9.9"* ]]'
+  install "${STACK_SOURCE}" --with-godot
+  wait_sandbox || true
+  p="$(plant_godot)"
+  check "(N7) with Godot in the image: the planted godot is what a PATH lookup runs again (${p})" '[[ "${p}" == "9.9.stable.fake" ]]'
+  d="$(doctor_godot)"
+  check "(N7) and the doctor reports the image's 4.8, not 9.9" '[[ "${d}" == *"[info] sandbox.godot: Godot in the sandbox: 4.8.stable.official."* && "${d}" != *"9.9"* ]]'
+fi
+
 if leg tamper; then
   echo "== (N5) a changed pin in a copy of the checkout =="
   [[ -f "${INSTALL}/.env" ]] || install "${STACK_SOURCE}"
@@ -146,7 +175,7 @@ teardown
 left_c="$(docker ps -a -q --filter "label=com.docker.compose.project=${NAME}" | wc -l | tr -d ' ')"
 left_v="$(docker volume ls -q --filter "label=com.docker.compose.project=${NAME}" | wc -l | tr -d ' ')"
 left_n="$(docker network ls -q --filter "label=com.docker.compose.project=${NAME}" | wc -l | tr -d ' ')"
-left_i="$(docker image ls --format '{{.Repository}}' | grep -c "^${NAME}-" || true)"
+left_i="$(( $(docker image ls -q --filter "label=com.docker.compose.project=${NAME}" | wc -l) + $(docker image ls --format '{{.Repository}}' | grep -c "^${NAME}-" || true) ))"
 check "(N6) no container, volume, network or image of project ${NAME} is left (${left_c} ${left_v} ${left_n} ${left_i})" '[[ "${left_c}${left_v}${left_n}${left_i}" == 0000 ]]'
 
 if [[ "${FAILED}" -gt 0 ]]; then echo "${FAILED} check(s) failed."; completed=1; exit 1; fi

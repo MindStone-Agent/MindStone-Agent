@@ -47,7 +47,7 @@ base() {
   [[ -z "${based}" ]] || return 0
   based=1
   if [[ " ${MUTATION_BASE_DONE:-} " == *" stack "* ]]; then echo "base: the stack smoke was run whole on these files by the caller (MUTATION_BASE_DONE)"; return 0; fi
-  run_smoke "${ROOT}" "without with rerun off tamper" base
+  run_smoke "${ROOT}" "without with rerun off spoof tamper" base
   if [[ "${mrc}" != 0 || "${out}" != *"Godot stack smoke passed."* ]]; then
     printf '%s\n' "${out}" | tail -n 8 >&2
     echo "REFUSED: the stack smoke does not pass whole on the real files (exit ${mrc}), so a killed mutant would prove nothing." >&2
