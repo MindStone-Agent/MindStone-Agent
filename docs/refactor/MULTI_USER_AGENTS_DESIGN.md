@@ -1043,7 +1043,9 @@ names; read them through this table.
   quality is measured. So "locked at creation" (4.2) means the default model, not every request. The
   Admin's model change on `PATCH /admin/user-agents` (Q21, for example a retired model) is a separate
   rule and changes the default model only.
-  **Open item, not designed here:** whether the routing switch can be changed after creation.
+  **Decided 2026-12-30 (#477):** the User can turn the routing switch on or off after creation.
+  The default model stays locked: changing the switch doesn't change it, and only
+  the Admin's model change (Q21) does. A change applies from the next turn (below).
 - **Never only in the UI.** The Console reads `GET /user/capabilities` to hide what is not
   granted, the same split as `MindStoneAdminRoute.tsx:41-48`. It is display only; the gateway
   enforces.
