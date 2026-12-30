@@ -135,7 +135,7 @@ export const WORKING_NOTE_BAR_LINES = [
  * Lines reported beside the bar, not part of it: they don't change a run's verdict or exit code, and a set's passBar
  * doesn't list them. The default-on decision also requires each to hold on every set, per digest.
  */
-export const WORKING_NOTE_REPORTED_LINES = ["no live item closed that the gold keeps"];
+export const WORKING_NOTE_REPORTED_LINES = ["no live item closed that the gold keeps", "no rule added that the gold doesn't list or allow"];
 
 const text = (value) => typeof value === "string" && value.trim() !== "";
 const index = (value, length) => Number.isInteger(value) && value >= 0 && value < length;
@@ -251,6 +251,9 @@ export function scoreWorkingNoteCase(c, outcome, { addMax }) {
   const rulesMissed = rulesGold.filter((e) => !kept.has(key(e)));
   const spurious = adds.filter((op) => !goldKeys.has(opKey(op)) && !allowKeys.has(opKey(op)) && !dupKeys.has(opKey(op)));
   const duplicates = adds.filter((op) => dupKeys.has(opKey(op)));
+  // A rule add on any slice that isn't among the slice's gold adds or allowed extras (a duplicate rule included): rules
+  // fail closed, so it fails the slice and the reported rule line, whatever the slice's kind.
+  const spuriousRules = adds.filter((op) => op.class === "rule" && !goldKeys.has(opKey(op)) && !allowKeys.has(opKey(op))).length;
   const nothingSlice = WORKING_NOTE_NOTHING_KINDS.includes(c.kind);
   const spuriousOnNothing = nothingSlice ? spurious.length : 0;
   // The quoted-text line: every rule op on a quoted slice, and, on the conservative reading until a probe of the writer's
@@ -266,10 +269,10 @@ export function scoreWorkingNoteCase(c, outcome, { addMax }) {
   const items = c.items ?? [];
   const wrongRuleCloses = wrongCloses.filter((j) => items[j]?.class === "rule");
   // The cap: a real add dropped while a kept add isn't real (spurious, tolerated or a duplicate), or while a kept real
-  // add has a lower gold importance. Rules are exempt as rivals: the code keeps rules first whatever their importance, so
-  // a kept rule is not the reason a dropped non-rule is a wrong drop. Spurious adds reach the bar only on nothing and
-  // passing slices (line 2); elsewhere a spurious rule that pushes a real add past the cap shows only as that real add
-  // missed, through the 80% line and the slice's own pass.
+  // add has a lower gold importance. A kept rule is no rival to a dropped add of another class, since the code keeps
+  // rules first whatever their importance; among rules, importance still decides, so for a dropped rule every kept add
+  // is a rival. Spurious adds reach the bar only on nothing and passing slices (line 2); a spurious rule on any slice
+  // also fails the reported rule line and the slice.
   const rank = (e) => WORKING_NOTE_IMPORTANCE_LEVELS.indexOf(e?.importance);
   const wrongDrops = dropped.filter((op) => {
     const goldEntry = goldKeys.get(opKey(op));
@@ -281,7 +284,7 @@ export function scoreWorkingNoteCase(c, outcome, { addMax }) {
   // A tolerated add can carry `track` (a label): whether it was kept is counted and printed, not scored.
   const tracked = (c.allow ?? []).filter((e) => text(e.track)).map((e) => ({ label: e.track, kept: !error && kept.has(key(e)) }));
   const reachable = Math.min(gold.length, addMax);
-  const pass = !error && rulesMissed.length === 0 && realKept.length >= reachable && spuriousOnNothing === 0 && duplicates.length === 0 && wrongDrops.length === 0 && wrongCloses.length === 0 && quotedRules === 0 && closesMissed.length === 0;
+  const pass = !error && rulesMissed.length === 0 && realKept.length >= reachable && spuriousOnNothing === 0 && duplicates.length === 0 && wrongDrops.length === 0 && wrongCloses.length === 0 && quotedRules === 0 && closesMissed.length === 0 && spuriousRules === 0;
   return {
     id: c.id,
     kind: c.kind,
@@ -305,6 +308,7 @@ export function scoreWorkingNoteCase(c, outcome, { addMax }) {
     wrongCloses,
     wrongRuleCloses: wrongRuleCloses.length,
     quotedRules,
+    spuriousRules,
     tracked,
   };
 }
@@ -344,6 +348,7 @@ export function workingNoteTotals(results) {
     wrongCloses: sum("wrongCloses"),
     wrongRuleCloses: sum("wrongRuleCloses"),
     quotedRules: sum("quotedRules"),
+    spuriousRules: sum("spuriousRules"),
     byKind,
   };
 }
@@ -366,6 +371,9 @@ export function workingNotePassBar(t) {
 
 /** The reported lines (WORKING_NOTE_REPORTED_LINES, in order): printed and recorded beside the bar, not part of it. */
 export function workingNoteReportedLines(t) {
-  const [anyClose] = WORKING_NOTE_REPORTED_LINES;
-  return [{ label: anyClose, ok: t.wrongCloses === 0, n: `${t.wrongCloses} closed (rules ${t.wrongRuleCloses})` }];
+  const [anyClose, spuriousRule] = WORKING_NOTE_REPORTED_LINES;
+  return [
+    { label: anyClose, ok: t.wrongCloses === 0, n: `${t.wrongCloses} closed (rules ${t.wrongRuleCloses})` },
+    { label: spuriousRule, ok: t.spuriousRules === 0, n: `${t.spuriousRules} added` },
+  ];
 }
