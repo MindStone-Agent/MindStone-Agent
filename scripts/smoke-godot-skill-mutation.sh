@@ -44,16 +44,16 @@ no All tests passed rule|S4|- "All tests passed" appears, and the name of each t
 no error-line grep|S4|run `grep -nE '^(SCRIPT ERROR|ERROR:)|Parse Error' /tmp/gut.log`; it must print nothing.
 no trap for the parse error that still passes|S4|A parse error in a test script still ends with "All tests passed" and exit 0, because that script was skipped.
 no --quit scope note|S4|`--quit` only loads what the main scene loads.
-no report-the-command rule|S4|Report the exact command and the summary lines, never just "tests pass".
+no report-the-command rule|S4|Report the exact command and the summary lines; don't report just "tests pass".
 no import condition|S5|and after you add or rename a script that has a `class_name`
 no class_names message|S5|Some GUT class_names have not been imported
 no editor-open rule|S5|If the owner says the Godot editor is open on this folder, do not import
 no godot --version first step|S6|Run `godot --version`.
-no --with-godot message|S6|an Admin adds it by running the installer again with the --with-godot option
+no --with-godot message|S6|an Admin adds it by running the installer again with --with-godot (install-stack.ps1: -WithGodot)
 no ban on installing|S6|Do not try to download or install it.
 no not-available list|S6|Say so; do not improvise.
 no licence rule|S7|record where it came from and its licence next to it
-no unlicensed rule|S7|Never pull an asset that is not licensed for this use
+no unlicensed rule|S7|Don't pull an asset that is not licensed for this use
 no deprecation note|S8|(wait_frames is deprecated)
 no must-fail rule|S8|A test that cannot fail is not a test
 no tidy-tree rule|S8|nothing under `.godot/`
@@ -95,7 +95,7 @@ PY
 }
 mutate_dist "the built-in ships a file" S1 skills/artifacts.js "skillMarkdown: formatGodotSkillMarkdown()," 'skillMarkdown: formatGodotSkillMarkdown(), files: [{ path: "helper.sh", sha256: "0", size: 1 }],'
 mutate_dist "godot is one of the skills earlier releases turned on" S2 skills/defaults.js 'export const PRE_462_DEFAULT_SKILL_IDS = Object.freeze([' 'export const PRE_462_DEFAULT_SKILL_IDS = Object.freeze(["godot",'
-mutate_dist "godot has no needs entry" S1 skills/describe-tool.js '--with-godot option) and the shell tools turned on' 'nothing'
+mutate_dist "godot has no needs entry" S1 skills/describe-tool.js 'Godot in the sandbox image (install-stack.sh --with-godot, install-stack.ps1 -WithGodot) and the shell tools turned on' 'nothing'
 mutate_dist "the text has a non-ASCII character" S1 skills/godot.js 'Work on a Godot 4' 'Work on a Godot 4 café'
 if anchors_only; then anchors_finish godot-skill "exactly once"; fi
 

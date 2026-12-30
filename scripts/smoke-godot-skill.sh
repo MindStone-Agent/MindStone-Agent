@@ -8,7 +8,7 @@
 #      the text but --version is headless
 #   S4 the reading rules: the exit code is not the verdict, the summary lines, the error lines, the class_names message,
 #      a parse error that still prints All tests passed
-#   S5 when to import, and not with the editor open        S6 where it runs, the --with-godot message, no installing
+#   S5 when to import, and not with the editor open        S6 where it runs, the --with-godot/-WithGodot message, no installing
 #   S7 the asset and licence rule                           S8 the GUT idioms, wait_frames named as deprecated
 # GODOT_SKILL_TEXT_FILE=<file> replaces the text for S3 to S8 (the mutation check removes a rule from a copy of it).
 # GODOT_CORE_DIST=<path to a copy of core's dist/index.js> runs the checks on that copy (the mutation check breaks one).
@@ -50,8 +50,8 @@ const line = godot ? core.renderMindStoneSkillCatalogEntry(godot.artifact) : "";
 check("S1", "its catalog line is never cut, has 1 to 5 when-to-use lines within the limits, and says nothing of an owner",
   !line.includes("...") && godot.artifact.description.length <= core.SKILL_CATALOG_DESCRIPTION_MAX_CHARS && godot.artifact.whenToUse.length >= 1 && godot.artifact.whenToUse.length <= core.SKILL_CATALOG_WHEN_MAX_LINES
   && godot.artifact.whenToUse.every((w) => w.length <= core.SKILL_CATALOG_WHEN_MAX_CHARS) && !/\bthe owner\b|\bowner's\b/i.test([godot.artifact.description, ...godot.artifact.whenToUse].join(" ")), line);
-check("S1", "its safety notes carry the licence, no-install and no-false-pass rules", ["--with-godot", "licence", "Do not claim a pass"].every((w) => godot.artifact.safetyNotes.join(" | ").includes(w)), JSON.stringify(godot.artifact.safetyNotes));
-check("S1", "skill_describe says what it needs", (core.BUILTIN_SKILL_NEEDS.godot ?? []).join(" ").includes("--with-godot"), JSON.stringify(core.BUILTIN_SKILL_NEEDS.godot));
+check("S1", "its safety notes carry the licence, no-install and no-false-pass rules", ["--with-godot", "-WithGodot", "licence", "Do not claim a pass"].every((w) => godot.artifact.safetyNotes.join(" | ").includes(w)), JSON.stringify(godot.artifact.safetyNotes));
+check("S1", "skill_describe says what it needs", ["install-stack.sh --with-godot", "install-stack.ps1 -WithGodot"].every((w) => (core.BUILTIN_SKILL_NEEDS.godot ?? []).join(" ").includes(w)), JSON.stringify(core.BUILTIN_SKILL_NEEDS.godot));
 
 // S2
 {
@@ -82,7 +82,7 @@ check("S4", "report the exact command and the summary lines", has("Report the ex
 check("S5", "import when the class cache is missing or after a class_name script is added or renamed, and say what GUT prints without it", has("global_script_class_cache.cfg", "after you add or rename a script that has a `class_name`", "Some GUT class_names have not been imported"));
 check("S5", "do not import with the editor open on the folder", has("the Godot editor is open on this folder, do not import"));
 // S6
-check("S6", "first step: godot --version; if missing, stop and name --with-godot", has("Run `godot --version`", "stop and say: Godot is not in this sandbox image", "--with-godot"));
+check("S6", "first step: godot --version; if missing, stop and name --with-godot and -WithGodot", has("Run `godot --version`", "stop and say: Godot is not in this sandbox image", "--with-godot", "-WithGodot"));
 check("S6", "it never downloads or installs", has("Do not try to download or install it"));
 check("S6", "exports, the editor, a display and audio are not available", has("Exports", "the editor", "audio", "Say so; do not improvise"));
 // S7
