@@ -80,6 +80,9 @@ the reported line counts only rule closes|scripts/probe-score.mjs|    { label: a
 the error line ignores errors|scripts/probe-score.mjs|    { label: errors, ok: t.errors === 0,|    { label: errors, ok: true,
 the stub ignores its port|scripts/stub-systemone.mjs|    server.listen(options.port ?? 0, "127.0.0.1",|    server.listen(0, "127.0.0.1",
 the cap's drops not reported|packages/mindstone-core/src/memory/working-note.ts|  const dropped: WorkingNoteAddOp[] = ranked.slice(WORKING_NOTE_ADD_MAX)|  const dropped: WorkingNoteAddOp[] = ranked.slice(ranked.length)
+WP8 reads the CHANGELOG entry from Unreleased only|scripts/lib/changelog-sections.mjs|  return changelogSections(text).find(|  return changelogSections(text).slice(0, 1).find(
+WP8 counts the intro above Unreleased as a section|scripts/lib/changelog-sections.mjs|  return start < 0 ? [] : text.slice(start)|  return start < 0 ? [] : text.slice(0)
+WP8 passes a CHANGELOG without the entry|scripts/lib/changelog-sections.mjs|.find((section) => section.includes(needle))|.find((section) => section.includes(needle) {PIPE}{PIPE} true)
 the maintainer runs without implicit learning|packages/mindstone-core/src/memory/working-note.ts|  if (!implicitLearningOn(config)) return { on: false, reason: IMPLICIT_LEARNING_OFF_REASON, ...base };|  if (!implicitLearningOn(config) && false) return { on: false, reason: IMPLICIT_LEARNING_OFF_REASON, ...base };
 EOT
 

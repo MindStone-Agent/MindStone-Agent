@@ -62,7 +62,10 @@
 #        a named error that fails line 8.)
 #   WP4. The maintainer still needs implicit learning (no default changes).
 #   WP8. The doc and the CHANGELOG state the set's path, its size and every bar line; the doc states the probe's limit on
-#        a message holding a quote and the owner's rule (WP2 checks the one-rule-per-message structure behind it).
+#        a message holding a quote and the owner's rule (WP2 checks the one-rule-per-message structure behind it). The
+#        CHANGELOG entry is found under Unreleased or in the released section that holds it (#888); small CHANGELOG
+#        texts show the entry under Unreleased and under a release heading passing, and none, or one only in the
+#        intro, failing.
 #   WN_UNITS_ONLY=1 stops after the units and the WP rows (no gateway); SMOKE_SKIP_BUILD=1 skips the build.
 # Binds gateway port base+94 and the probe stubs' ports base+154, base+155, base+158 and base+159; the gateway's model
 # stub picks a free port.
@@ -631,6 +634,7 @@ import { IMPLICIT_LEARNING_OFF_REASON, WORKING_NOTE_ADD_MAX, redactSecrets, upse
 import { WORKING_NOTE_BAR_LINES, WORKING_NOTE_REPORTED_LINES, lintWorkingNoteSet, scoreWorkingNoteCase, workingNotePassBar, workingNoteReportedLines, workingNoteSetCounts, workingNoteTotals } from "./scripts/probe-score.mjs";
 import { createServer } from "node:http";
 import { choiceAnswer, handleOllamaDecisionRoutes, scoreAnswer, startSystemOneStub, workingNoteNeeds } from "./scripts/stub-systemone.mjs";
+import { UNRELEASED_HEADING, changelogSectionHolding } from "./scripts/lib/changelog-sections.mjs";
 const bad = [];
 const SET = "scripts/probe-sets/working-note.json";
 const set = JSON.parse(fs.readFileSync(SET, "utf8"));
@@ -1070,9 +1074,24 @@ await stub.close();
   if (!para.includes("Default-on requires it at zero on every set and every digest.")) bad.push("WP8 the doc states that default-on requires the reported rule line at zero");
   if (!para.includes("A model that closes nothing passes every bar line and both reported lines")) bad.push("WP8 the doc states that missed closes are the fail-safe direction and pass the lines");
   if (!para.includes("a kept rule is no rival to a dropped add of another class")) bad.push("WP8 the doc states the cap's rule exemption as the code applies it");
+  // The CHANGELOG entry sits under Unreleased until a release moves it into that release's section, so it is looked
+  // for in Unreleased and every released section (#888, scripts/lib/changelog-sections.mjs); the intro doesn't count.
+  const WP8_ENTRY = `\`${SET}\`, ${set.cases.length} slices`;
+  const changelogStatesTheSet = (text) => changelogSectionHolding(text, WP8_ENTRY) !== undefined;
   const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
-  const unreleased = changelog.slice(changelog.indexOf("## [Unreleased]"), changelog.indexOf("\n## [", changelog.indexOf("## [Unreleased]") + 1));
-  if (!unreleased.includes(`\`${SET}\`, ${set.cases.length} slices`)) bad.push(`WP8 the Unreleased CHANGELOG entry states the path and ${set.cases.length} slices`);
+  if (!changelogStatesTheSet(changelog)) bad.push(`WP8 the CHANGELOG entry (under Unreleased or a release) states the path and ${set.cases.length} slices`);
+  // The same check on small CHANGELOG texts: the entry under Unreleased and under a release heading pass; a CHANGELOG
+  // without it, or with it only in the intro above Unreleased, fails.
+  const entry = `- **The maintainer's labeled probe set (#201).** ${WP8_ENTRY}.`;
+  const intro = "# Changelog\n\nEvery pull request adds its entry under **Unreleased**.\n\n";
+  const U = UNRELEASED_HEADING;
+  const shapes = [
+    ["the entry under Unreleased passes", `${intro}${U}\n\n### Added\n${entry}\n\n## [0.3.24-beta] - 2026-12-30\n\n### Added\n- another entry\n`, true],
+    ["the entry under a release heading passes", `${intro}${U}\n\n## [0.3.24-beta] - 2026-12-30\n\n### Added\n${entry}\n\n## [0.3.23-beta] - 2026-12-29\n\n### Added\n- another entry\n`, true],
+    ["a CHANGELOG without the entry fails", `${intro}${U}\n\n## [0.3.24-beta] - 2026-12-30\n\n### Added\n- another entry\n`, false],
+    ["the entry only in the intro above Unreleased fails", `# Changelog\n\n${entry}\n\n${U}\n\n## [0.3.24-beta] - 2026-12-30\n\n### Added\n- another entry\n`, false],
+  ];
+  for (const [label, text, want] of shapes) if (changelogStatesTheSet(text) !== want) bad.push(`WP8 ${label}`);
 }
 
 fs.rmSync(scratch, { recursive: true, force: true });
