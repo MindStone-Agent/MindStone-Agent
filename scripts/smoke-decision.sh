@@ -25,7 +25,8 @@
 #        message holding a fact and a rule gives both.
 #   D10. The byte budget: 12 messages of 2,000 CJK characters (and JSON escapes) fit under 65,536 bytes by a
 #        shorter cut or a smaller slice; the strict stub answers 400 to every protocol breach.
-#   D13d. The probe runner reads the owner's words as the gateway does: a case of quoted lines only is asked nothing.
+#   D13d. The probe runner reads the owner's words as the gateway does: a case of quoted lines only is asked nothing,
+#        no request holds a quoted line, the typed words are sent, and the single --owner path skips quotes only.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
