@@ -1748,6 +1748,15 @@ try {
         if ($WithGodot) {
             $godotVersion = $GodotPinnedVersion
             $godotLine = "Godot in the sandbox: $godotVersion (-WithGodot)"
+            # An explicit -WithGodot moves a different stored version to this release's, and says so: a game project opened
+            # in a newer editor gets upgraded. A stored value that isn't a version is named as such, not printed.
+            if ($godotStored -and $godotStored -cne $godotVersion) {
+                if (Test-GodotVersion $godotStored) {
+                    $godotLine = "Godot in the sandbox: $godotVersion (was $godotStored; -WithGodot)"
+                } else {
+                    $godotLine = "Godot in the sandbox: $godotVersion (was a value that isn't a version; -WithGodot)"
+                }
+            }
         } elseif (-not $WithoutGodot) {
             $godotVersion = $godotStored
             if ($godotVersion) {

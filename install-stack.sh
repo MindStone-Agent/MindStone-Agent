@@ -2037,6 +2037,15 @@ MSG
   if [[ "${with_godot}" == "1" ]]; then
     godot_version="${GODOT_PINNED_VERSION}"
     godot_line="Godot in the sandbox: ${godot_version} (--with-godot)"
+    # An explicit --with-godot moves a different stored version to this release's, and says so: a game project opened
+    # in a newer editor gets upgraded. A stored value that isn't a version is named as such, not printed.
+    if [[ -n "${godot_stored}" && "${godot_stored}" != "${godot_version}" ]]; then
+      if [[ "${godot_stored}" =~ ${GODOT_VERSION_RE} ]]; then
+        godot_line="Godot in the sandbox: ${godot_version} (was ${godot_stored}; --with-godot)"
+      else
+        godot_line="Godot in the sandbox: ${godot_version} (was a value that isn't a version; --with-godot)"
+      fi
+    fi
   elif [[ "${without_godot}" != "1" ]]; then
     godot_version="${godot_stored}"
     if [[ -n "${godot_version}" ]]; then

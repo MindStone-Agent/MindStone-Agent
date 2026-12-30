@@ -1,9 +1,10 @@
 // Static check for Godot in the sandbox image (#443, #449, #656), for machines without PowerShell
 // (scripts/test-install-godot-rules.ps1 runs the ps1's own rules where pwsh is):
-//   Y1-Y13  install-stack.ps1's -WithGodot/-WithoutGodot hold to install-stack.sh's --with-godot/--without-godot: the
+//   Y1-Y14  install-stack.ps1's -WithGodot/-WithoutGodot hold to install-stack.sh's --with-godot/--without-godot: the
 //           flags, the refusals word for word, the version pattern (also sandbox/install-godot.sh's), the .env key and
 //           Compose's environment, the order (settled before anything is written), the pinned version, the failed
-//           build's error line, uninstall, the README, and -WithGodot running on Windows.
+//           build's error line, uninstall, the README, -WithGodot running on Windows, and the "(was ...)" line when
+//           the option replaces a different stored version.
 //   PG1     sandbox/godot-sha512.txt only grows: every pin line at the newest release tag (v*, by version) is at the head,
 //           byte for byte, so an update can't strand a stored version. A newest tag with no pin file pins nothing, and
 //           that passes, saying so; no release tag at all fails (fetch the tags).
@@ -73,6 +74,7 @@ function checks(sh, ps, readme = README, pins = PINS, installGodot = INSTALL_GOD
   const psUninstall = block(ps, "\n        if ($uninstallMode) {\n", "            return\n");
   add("Y12 both uninstalls leave the Godot choice in .env", shUninstall.length > 0 && psUninstall.length > 0 && !shUninstall.includes("MINDSTONE_GODOT_VERSION") && !psUninstall.includes("MINDSTONE_GODOT_VERSION"));
   add("Y13 README names both installers' Godot flags", ["`--with-godot`", "`--without-godot`", "`-WithGodot`", "`-WithoutGodot`"].every((flag) => readme.includes(flag)));
+  add("Y14 both say which stored version --with-godot replaces (only a different one, and only a version by name)", sh.includes('    if [[ -n "${godot_stored}" && "${godot_stored}" != "${godot_version}" ]]; then\n      if [[ "${godot_stored}" =~ ${GODOT_VERSION_RE} ]]; then\n        godot_line="Godot in the sandbox: ${godot_version} (was ${godot_stored}; --with-godot)"\n      else\n        godot_line="Godot in the sandbox: ${godot_version} (was a value that isn\'t a version; --with-godot)"') && ps.includes("            if ($godotStored -and $godotStored -cne $godotVersion) {\n                if (Test-GodotVersion $godotStored) {\n                    $godotLine = \"Godot in the sandbox: $godotVersion (was $godotStored; -WithGodot)\"\n                } else {\n                    $godotLine = \"Godot in the sandbox: $godotVersion (was a value that isn't a version; -WithGodot)\""));
   return results;
 }
 
@@ -130,6 +132,7 @@ if (process.argv.includes("--selftest")) {
     ["ps", "a session variable read for Godot", (s) => s.replace("{ $godotStored = Get-EnvValue $S.EnvFile 'MINDSTONE_GODOT_VERSION' }", "{ $godotStored = $env:MINDSTONE_GODOT_VERSION }"), "Y11 "],
     ["sh", "uninstall clears the Godot choice", (s) => s.replace('    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_ID\n    cat <<MSG', '    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_ID\n    env_unset "${ENV_FILE}" MINDSTONE_GODOT_VERSION\n    cat <<MSG'), "Y12 "],
     ["readme", "the README leaves out -WithoutGodot", (s) => s.replaceAll("`-WithoutGodot`", "`-NoGodot`"), "Y13 "],
+    ["ps", "the ps1 doesn't say which version -WithGodot replaces", (s) => s.replace("$godotLine = \"Godot in the sandbox: $godotVersion (was $godotStored; -WithGodot)\"", "$godotLine = \"Godot in the sandbox: $godotVersion (-WithGodot)\""), "Y14 "],
   ];
   for (const [which, what, transform, expected] of breaks) {
     const sh = which === "sh" ? transform(SH) : SH;

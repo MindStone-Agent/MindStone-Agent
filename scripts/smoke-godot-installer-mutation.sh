@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Mutation check for the Godot installer flag and the doctor's Godot line (#656): each mutant breaks one rule, and the
 # smoke that guards it must fail a check named for its case.
-#   smoke-godot-installer.sh  install-stack.sh's --with-godot/--without-godot (GM*, a copy run as INSTALLER) and
+#   smoke-godot-installer.sh  install-stack.sh's --with-godot/--without-godot (GM1-GM13, GM15-GM17, a copy run as INSTALLER) and
 #                             compose.yml's build argument (GM14, a copy given as GODOT_COMPOSE_FILE)
 #   smoke-doctor.sh           the doctor's sandbox.godot line (D6-D8): written into doctor.ts for a moment, core
 #                             rebuilt, then put back and rebuilt, checked by checksum however the run ends
 # Not a kill, and an error here: a mutant that doesn't parse (bash -n, a TypeScript build), one that doesn't reach the
 # built file, a smoke that stops before its end, or a failed check named for another case. Each smoke a mutant uses must
 # first pass whole on the real files, or the run is refused. ONLY=<regex of mutant ids> runs just those; a full run must
-# run and kill all 17. MUTATION_SMOKE_LIMIT=<seconds> (default 600): a smoke still running then is stopped (not a kill).
+# run and kill all 20. MUTATION_SMOKE_LIMIT=<seconds> (default 600): a smoke still running then is stopped (not a kill).
 # Ports: the smokes' own (MINDSTONE_SMOKE_PORT_BASE).
 # MUTATION_ANCHORS_ONLY=1 (npm run check:mutation-anchors): builds nothing and runs no smoke; each mutant's texts are
 # checked against the file its run copies from, exactly once each, in order (scripts/lib/mutation-anchors.sh).
@@ -162,6 +162,10 @@ installer_mutant GM13 "(GI6) --uninstall alone leaves" '    env_unset "${ENV_FIL
     cat <<MSG' '    env_unset "${ENV_FILE}" MINDSTONE_PROJECT_ID
     env_unset "${ENV_FILE}" MINDSTONE_GODOT_VERSION
     cat <<MSG'
+# --with-godot over a different stored version: "(was ...)" said, only for a different version, a non-version not printed.
+installer_mutant GM15 "(GI11) a stored 4.7 and --with-godot" '        godot_line="Godot in the sandbox: ${godot_version} (was ${godot_stored}; --with-godot)"' '        godot_line="Godot in the sandbox: ${godot_version} (--with-godot)"'
+installer_mutant GM16 "(GI11) a stored 4.8 and --with-godot" '    if [[ -n "${godot_stored}" && "${godot_stored}" != "${godot_version}" ]]; then' '    if [[ -n "${godot_stored}" ]]; then'
+installer_mutant GM17 "(GI11) a stored value that isn't a version" '        godot_line="Godot in the sandbox: ${godot_version} (was a value that isn'"'"'t a version; --with-godot)"' '        godot_line="Godot in the sandbox: ${godot_version} (was ${godot_stored}; --with-godot)"'
 # === compose.yml =======================================================================================================
 compose_mutant GM14 "(GI10) the sandbox's build takes GODOT_VERSION" '      args:
         # Godot in the image (install-stack.sh --with-godot, #656): the version .env keeps, checked against
@@ -174,7 +178,7 @@ doctor_mutant D7 "(DG2) no godot command in the sandbox" '    if (exit === 127 &
 doctor_mutant D8 "(DG3) the sandbox refuses the command" '      check(checks, "warn", "sandbox.godot", `Whether the sandbox has Godot couldn'"'"'t be checked (${godot.error})`' '      check(checks, "info", "sandbox.godot", `No Godot in the sandbox image (install-stack.sh --with-godot adds it)`'
 
 if anchors_only; then anchors_finish godot-installer "exactly once"; fi
-EXPECTED=17
+EXPECTED=20
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 if [[ -z "${ONLY:-}" && "${total}" -ne "${EXPECTED}" ]]; then echo "ERROR: ${total} mutants ran, ${EXPECTED} expected" >&2; exit 1; fi
 if [[ "${killed}" -lt "${total}" ]]; then echo "ERROR: ${killed} of ${total} mutants killed" >&2; exit 1; fi

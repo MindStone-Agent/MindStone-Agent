@@ -18,6 +18,9 @@
 #          --with-godot, and .env has none; with no Godot: no Godot note
 #   (GI10) compose.yml's sandbox build takes GODOT_VERSION from MINDSTONE_GODOT_VERSION, empty by default, and nothing
 #          else; the installed compose.yml is the checkout's
+#   (GI11) --with-godot over a different stored version (4.7) stores 4.8 and says "(was 4.7)" in the log and the summary;
+#          over the same version, or none, it says no "(was"; over a stored value that isn't a version, it names it as
+#          such without printing it
 # INSTALLER runs another copy of the installer, GODOT_COMPOSE_FILE another compose.yml for GI10 (the mutation check
 # does). Ports: base+174 and base+175. Exit 0: passed. Exit 2: SKIP, a port is in use. Anything else: a check failed.
 # shellcheck disable=SC2016
@@ -204,7 +207,7 @@ done
 run "${G}" --without-godot
 check "(GI7) --without-godot clears a stored value that isn't one" '[[ "${rc}" == 0 && "$(keys "${G}" MINDSTONE_GODOT_VERSION)" == 0 ]]'
 run "${G}" --with-godot
-check "(GI7) and --with-godot then stores 4.8 again (the way to change versions)" '[[ "${rc}" == 0 && "$(value "${G}" MINDSTONE_GODOT_VERSION)" == 4.8 && "${out}" == *"${GODOT_LINE}"* ]]'
+check "(GI7) and --with-godot then stores 4.8 again" '[[ "${rc}" == 0 && "$(value "${G}" MINDSTONE_GODOT_VERSION)" == 4.8 && "${out}" == *"${GODOT_LINE}"* ]]'
 
 echo "== (GI9) a failed build with Godot =="
 STUB_BUILD_FAILS=1 run "${G}"
@@ -216,6 +219,22 @@ STUB_BUILD_FAILS=1 run "${F9}" --with-godot
 check "(GI9) a failed build with the version from this run's --with-godot only: .env keeps none, run again without --with-godot" '[[ "${rc}" != 0 && "${out}" == *"Run this again. The sandbox image was being built with Godot 4.8 (--with-godot); .env keeps no Godot choice from this run. If Godot'"'"'s download or its checksum failed, run the installer again without --with-godot."* && "$(keys "${F9}" MINDSTONE_GODOT_VERSION)" == 0 ]]'
 STUB_BUILD_FAILS=1 run "${F9}"
 check "(GI9) a failed build with no Godot has no Godot note" '[[ "${rc}" != 0 && "${out}" == *"docker compose build failed (see above). Run this again."* && "${out}" != *"built with Godot"* ]]'
+
+echo "== (GI11) --with-godot over another stored version moves it, and says so =="
+setv() { { grep -v '^MINDSTONE_GODOT_VERSION=' "$1/.env"; printf 'MINDSTONE_GODOT_VERSION=%s\n' "$2"; } >"$1/.env.new" && mv "$1/.env.new" "$1/.env" && chmod 600 "$1/.env"; }
+W="${S}/w11"
+run "${W}"
+setv "${W}" 4.7
+run "${W}" --with-godot
+check "(GI11) a stored 4.7 and --with-godot: 4.8 is stored, and the log and the summary say (was 4.7)" '[[ "${rc}" == 0 && "$(value "${W}" MINDSTONE_GODOT_VERSION)" == 4.8 && "${out%%MindStone is running.*}" == *"[MindStone]"*"Godot in the sandbox: 4.8 (was 4.7; --with-godot)"* && "${out##*MindStone is running.}" == *"  Godot in the sandbox: 4.8 (was 4.7; --with-godot)"* ]]'
+run "${W}" --with-godot
+check "(GI11) a stored 4.8 and --with-godot: no (was ...)" '[[ "${rc}" == 0 && "$(value "${W}" MINDSTONE_GODOT_VERSION)" == 4.8 && "${out}" == *"${GODOT_LINE}"* && "${out}" != *"(was "* ]]'
+run "${W}" --without-godot
+run "${W}" --with-godot
+check "(GI11) none stored and --with-godot: no (was ...)" '[[ "${rc}" == 0 && "$(value "${W}" MINDSTONE_GODOT_VERSION)" == 4.8 && "${out}" == *"${GODOT_LINE}"* && "${out}" != *"(was "* ]]'
+setv "${W}" "4.8;id"
+run "${W}" --with-godot
+check "(GI11) a stored value that isn't a version and --with-godot: 4.8 is stored, and the value is named as such, not printed" '[[ "${rc}" == 0 && "$(value "${W}" MINDSTONE_GODOT_VERSION)" == 4.8 && "${out}" == *"Godot in the sandbox: 4.8 (was a value that isn'"'"'t a version; --with-godot)"* && "${out}" != *"4.8;id"* ]]'
 
 echo "== (GI10) compose.yml passes the version to the sandbox's build =="
 sandbox_block="$(awk '/^  sandbox:$/{on=1; next} on && /^  [a-z]/{exit} on' "${COMPOSE_FILE_UT}")"
