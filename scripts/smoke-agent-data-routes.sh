@@ -70,7 +70,9 @@ set -euo pipefail
 #      the other User and the Admin reach none of it, with nothing changed; no store but the owner's changes; the
 #      install's local document and its memory folder's files are never a User agent's (the same 404 as an unknown
 #      memory); the admin memory routes never show a User agent's memory
-#   MF the person's own marks (#188): each owner lists their own agent's conversation's memories (each with canMark);
+#   MF the person's own marks (#188): an id that no longer resolves (admin one's undone learned memory and a transcript
+#      chunk out of the index, both recalled in admin two's c1; LOG.md in admin one's) isn't listed, nor its title;
+#      each owner lists their own agent's conversation's memories (each with canMark);
 #      User one's helped, capped second click and prevented change ua-a1's files only, logged as the owner's with its
 #      reason and audited with the agent's id; a conversation that didn't recall the memory, a made-up one, another
 #      store's memory and the install's local document are the one 404; User two and the Admin get the agent_unavailable
@@ -231,7 +233,10 @@ for (const [mark, entry] of Object.entries(memories)) {
 // install's memory file; c2 of ua-a1 recalled nothing.
 const recalled = (paths, agentId, sessionKey, ids) => core.appendTranscriptEntry({ sessionKey, agentId, role: "event", text: `Injected ${ids.length} recalled memory chunk(s) into prompt context.`, metadata: { event: "memory_recall_injected", hitCount: ids.length, hits: ids.map((id) => ({ id, title: "A recalled memory" })) } }, { paths });
 for (const id of ["ua-a1", "ua-b1", "ua-c1"]) recalled(userPaths(id), id, userKey(owners[id], id, "c1"), [memories[id].memoryId]);
-recalled(defaultPaths, "default", gateway.consoleConversationSessionKey("admin-one", "c1"), [memories["default-admin"].memoryId, memories["default-install"].memoryId, installFile.id]);
+recalled(defaultPaths, "default", gateway.consoleConversationSessionKey("admin-one", "c1"), [memories["default-admin"].memoryId, memories["default-install"].memoryId, installFile.id, "log:LOG.md"]);
+// Admin two's c1 recalled admin one's learned memory that D0 later undoes, and a transcript chunk of admin one's that is
+// out of the index (recall isn't scoped by person, #71), each with a title of its own.
+core.appendTranscriptEntry({ sessionKey: gateway.consoleConversationSessionKey("admin-two", "c1"), agentId: "default", role: "event", text: "Injected 2 recalled memory chunk(s) into prompt context.", metadata: { event: "memory_recall_injected", hitCount: 2, hits: [{ id: memories["default-admin-undo"].memoryId, title: "TITLE-UNDONE-ADMIN-ONE" }, { id: "transcript:gone-admin-one.jsonl:e1#0", title: "TITLE-TRANSCRIPT-ADMIN-ONE" }] } }, { paths: defaultPaths });
 writeFileSync(join(process.env.UNIT_DIR, "memories.json"), JSON.stringify({ memories, installFileId: installFile.id }));
 console.log("fixtures ok");
 process.exit(0);
@@ -758,6 +763,12 @@ const runMF = () => group("MF", async () => {
   const changedBy = (was) => { const now = JSON.parse(snapshot(MEMORY_DIRS)); const old = JSON.parse(was); return [...new Set([...Object.keys(old), ...Object.keys(now)])].filter((f) => old[f] !== now[f]); };
   const logOf = (store) => { const p = join(D, store === "default" ? "logs/memory-weights.jsonl" : `agents/${store}/logs/memory-weights.jsonl`); return existsSync(p) ? readFileSync(p, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []; };
   const A1 = MEM["ua-a1"].memoryId;
+  // An id that no longer resolves is listed with neither its id nor its title: admin one's learned memory recalled in
+  // admin two's c1 and since undone (D0), and admin one's transcript chunk out of the index.
+  if (existsSync(MEM["default-admin-undo"].file)) F("MF", "the precondition: D0 undid admin one's memory");
+  const two = await raw("GET", "/admin/conversations/c1/memories", as("admin-two", "admin"));
+  if (two.status !== 200 || two.text.includes(MEM["default-admin-undo"].memoryId) || two.text.includes("TITLE-UNDONE-ADMIN-ONE")) F("MF", `admin two's list names admin one's undone memory: ${two.status} ${two.text.slice(0, 300)}`);
+  if (two.text.includes("gone-admin-one") || two.text.includes("TITLE-TRANSCRIPT-ADMIN-ONE") || JSON.stringify(two.json?.memories) !== "[]") F("MF", `admin two's list names a transcript chunk that no longer resolves: ${two.text.slice(0, 300)}`);
   // Each owner lists their own agent's conversation: its recalled memory, markable.
   for (const [who, headers, id] of [["User one", ONE, "ua-a1"], ["User two", TWO, "ua-b1"], ["the Admin", ADMIN, "ua-c1"]]) {
     const list = await raw("GET", convMemoriesOf(id, "c1"), headers);
@@ -802,6 +813,8 @@ const runMF = () => group("MF", async () => {
   const adminList = await raw("GET", "/admin/conversations/c1/memories", ADMIN);
   const canMark = (memoryId) => adminList.json?.memories?.find((m) => m.memoryId === memoryId)?.canMark;
   if (adminList.status !== 200 || canMark(MEM["default-admin"].memoryId) !== true || canMark(installFileId) !== true || canMark(MEM["default-install"].memoryId) !== false) F("MF", `the Admin's conversation on the admin route: ${adminList.status} ${adminList.text.slice(0, 400)}`);
+  // LOG.md, recalled there too, isn't weighable, so it isn't listed.
+  if (adminList.text.includes("LOG.md")) F("MF", `the Admin's list names LOG.md, which isn't a memory to mark: ${adminList.text.slice(0, 400)}`);
   for (const item of adminList.json?.memories ?? []) {
     const r = await raw("POST", "/admin/memory/feedback", ADMIN, { body: { memoryId: item.memoryId, conversationId: "c1", outcome: "prevented" } });
     if (item.canMark ? r.status !== 200 || r.json?.result !== "applied" : r.status !== 404 || r.json?.error !== NO_MARKABLE) F("MF", `canMark ${item.canMark} for ${item.memoryId}, the admin route answered ${r.status} ${r.text}`);
