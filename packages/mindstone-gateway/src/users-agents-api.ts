@@ -45,7 +45,7 @@ export async function handleUsersAgentsRequest(
   where: { configPath: string; dataDir: string; userId: string | undefined },
   deps: UsersAgentsRouteDeps,
 ): Promise<void> {
-  const unreadable = () => deps.sendJson(res, 503, { ok: false, error: "the config can't be read; fix it on the gateway host" });
+  const unreadable = () => deps.sendJson(res, 503, { ok: false, error: "the config can't be read; fix it on the gateway host", code: "config_unreadable" });
   if (req.method === "GET") {
     const loaded = deps.readConfig(where.configPath);
     if (loaded.error) return unreadable();

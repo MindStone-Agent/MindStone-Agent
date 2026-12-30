@@ -26,7 +26,8 @@ import {
   isSetupIncomplete,
 } from "@mindstone-agent/core";
 
-export type AdminGateDecision = { allowed: true; admin: boolean } | { allowed: false; status: number; error: string };
+/** A refusal's `code` (#845): admin_api_disabled (404), admin_credential_required (401) or admin_role_required (403). */
+export type AdminGateDecision = { allowed: true; admin: boolean } | { allowed: false; status: number; error: string; code: "admin_api_disabled" | "admin_credential_required" | "admin_role_required" };
 
 function headerValue(headers: IncomingMessage["headers"], name: string): string | undefined {
   const raw = headers[name];
@@ -94,7 +95,7 @@ export function decideAdminAccess(input: {
   userRole: string | undefined;
   anyRole?: boolean;
 }): AdminGateDecision {
-  const notEnabled: AdminGateDecision = { allowed: false, status: 404, error: "the admin API is not enabled on this gateway" };
+  const notEnabled: AdminGateDecision = { allowed: false, status: 404, error: "the admin API is not enabled on this gateway", code: "admin_api_disabled" };
   const requirement = resolveGatewayAuthRequirement({ config: input.config?.gateway?.auth, configPath: input.configPath });
   if (!requirement.enabled || requirement.mode === "misconfigured") return notEnabled;
   const adminDigest = resolveAdminDigest(input.config, input.configPath);
@@ -105,11 +106,11 @@ export function decideAdminAccess(input: {
   if (serviceSecret && matchesDigest(serviceSecret, adminDigest)) return notEnabled;
   const presented = headerValue(input.headers, "x-mindstone-admin-token");
   if (!presented || !matchesDigest(presented, adminDigest)) {
-    return { allowed: false, status: 401, error: "the admin API needs the admin credential" };
+    return { allowed: false, status: 401, error: "the admin API needs the admin credential", code: "admin_credential_required" };
   }
   const admin = input.userRole?.trim().toLowerCase() === "admin";
   if (!admin && !input.anyRole) {
-    return { allowed: false, status: 403, error: "the admin API needs the admin role" };
+    return { allowed: false, status: 403, error: "the admin API needs the admin role", code: "admin_role_required" };
   }
   return { allowed: true, admin };
 }

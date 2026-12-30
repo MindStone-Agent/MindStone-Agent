@@ -47,6 +47,7 @@ import {
   withoutMemorySkip,
   type AdminPermissions,
 } from "./admin-api.js";
+import { isCodedApiPath, refusalCode, withApiErrorCode } from "./api-error-codes.js";
 import { recordMissingOllamaCapabilities } from "./ollama-capabilities.js";
 import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piProviderCredentialType, setPiProviderCredential, type PiProviderCredential } from "./pi-provider.js";
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
@@ -612,13 +613,20 @@ export type GatewayOptions = {
   port?: number;
 };
 
+/**
+ * The responses to requests under `/admin` and `/user` (#845): an error answer (status 400 or above) sent there through
+ * sendJson always carries a `code`. One its route names is kept as it is; one with none gets its status's generic code
+ * (api-error-codes.ts). Marked when the request comes in, before the service-token check.
+ */
+const codedApiResponses = new WeakSet<ServerResponse>();
+
 function sendJson(
   res: ServerResponse,
   status: number,
   body: unknown,
   headers: Record<string, string> = {},
 ): void {
-  const text = JSON.stringify(body, null, 2);
+  const text = JSON.stringify(status >= 400 && codedApiResponses.has(res) ? withApiErrorCode(status, body) : body, null, 2);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(text),
@@ -3403,7 +3411,8 @@ function enforceGatewayAuth(req: IncomingMessage, res: ServerResponse): boolean 
   const loadedConfig = readGatewayConfigFile(configPath);
   // No config has loaded yet: refused (503) until one does.
   if (!loadedConfig.config) {
-    sendJson(res, 503, { ok: false, error: NO_CONFIG_LOADED });
+    // #845: the code on /admin and /user only; other paths answer as they always have.
+    sendJson(res, 503, { ok: false, error: NO_CONFIG_LOADED, ...(codedApiResponses.has(res) ? { code: "config_not_loaded" } : {}) });
     return false;
   }
   const requirement = resolveGatewayAuthRequirement({
@@ -3416,7 +3425,9 @@ function enforceGatewayAuth(req: IncomingMessage, res: ServerResponse): boolean 
   sendJson(
     res,
     decision.status,
-    { ok: false, error: decision.reason },
+    // #845, on /admin and /user only: a credential that is missing or wrong (401), or gateway.auth set in a way that
+    // can't be used (500). Other paths answer as they always have.
+    { ok: false, error: decision.reason, ...(codedApiResponses.has(res) ? { code: decision.status === 401 ? "gateway_auth_required" : "gateway_auth_misconfigured" } : {}) },
     decision.challenge ? { "www-authenticate": decision.challenge } : {},
   );
   return false;
@@ -5677,7 +5688,7 @@ async function handlePriceTableRequest(
   if (req.method === "GET") {
     const loaded = readGatewayConfigFile(where.configPath);
     if (loaded.error) {
-      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
     const prices = priceTableOf(loaded.config);
@@ -5693,12 +5704,12 @@ async function handlePriceTableRequest(
     return;
   }
   if (!where.userId) {
-    sendJson(res, 400, { ok: false, error: "saving the price table needs x-mindstone-user-id" });
+    sendJson(res, 400, { ok: false, error: "saving the price table needs x-mindstone-user-id", code: "user_id_required" });
     return;
   }
   const ifMatch = typeof req.headers["if-match"] === "string" ? req.headers["if-match"].trim() : "";
   if (!/^"[0-9a-f]{32}"$/.test(ifMatch)) {
-    sendJson(res, 428, { ok: false, error: "saving the price table needs the etag it was read with (If-Match)" });
+    sendJson(res, 428, { ok: false, error: "saving the price table needs the etag it was read with (If-Match)", code: "etag_required" });
     return;
   }
   const body = await readAdminBody(req, res);
@@ -5712,13 +5723,13 @@ async function handlePriceTableRequest(
   await withAdminWriteLock(() => {
     const loaded = readGatewayConfigFile(where.configPath);
     if (loaded.error) {
-      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
     const current = (loaded.config ?? {}) as Record<string, unknown>;
     const before = priceTableOf(current);
     if (ifMatch !== priceTableEtag(before)) {
-      sendJson(res, 412, { ok: false, error: "the price table changed since you read it; reload and try again" });
+      sendJson(res, 412, { ok: false, error: "the price table changed since you read it; reload and try again", code: "stale" });
       return;
     }
     const usage = current.usage && typeof current.usage === "object" && !Array.isArray(current.usage) ? (current.usage as Record<string, unknown>) : {};
@@ -5799,7 +5810,7 @@ async function handleShellToolsRequest(
   if (req.method === "GET") {
     const loaded = readGatewayConfigFile(where.configPath);
     if (loaded.error) {
-      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
     sendJson(res, 200, { ...view(loaded.config), project: await projectFolderView() });
@@ -5811,11 +5822,12 @@ async function handleShellToolsRequest(
   }
   const refuse = (status: number, body: Record<string, unknown>, audit: Record<string, unknown>) => {
     appendAdminAudit(where.dataDir, { userId: where.userId ?? null, action: "refused", status, target: "shell_tools", ...audit });
-    sendJson(res, status, { ok: false, ...body });
+    const code = refusalCode(body, audit.reason);
+    sendJson(res, status, { ok: false, ...body, ...(code ? { code } : {}) });
   };
   // Every write names the deciding user, for the audit: this route is dispatched before the admin API's write rule.
   if (!where.userId) {
-    refuse(400, { error: ADMIN_WRITE_NEEDS_USER }, { reason: "no_user" });
+    refuse(400, { error: ADMIN_WRITE_NEEDS_USER, code: "user_id_required" }, { reason: "no_user" });
     return;
   }
   const userId = where.userId;
@@ -5834,7 +5846,7 @@ async function handleShellToolsRequest(
     }
     const loaded = readGatewayConfigFile(where.configPath);
     if (loaded.error) {
-      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
     const current = (loaded.config ?? {}) as MindStoneConfig;
@@ -5961,7 +5973,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     if (planPath) {
       const planGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, userRole: forwardedUser(req).userRole, anyRole: true });
       if (!planGate.allowed) {
-        sendJson(res, planGate.status, { ok: false, error: planGate.error });
+        sendJson(res, planGate.status, { ok: false, error: planGate.error, code: planGate.code });
         return;
       }
       // The default store, through the one sink (#531): never a User agent's, whoever asks. Their plans are on
@@ -5970,7 +5982,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
       const conversationId = conversationIdOf(planPath[1]!);
       if (!userId || conversationId === undefined) {
-        sendJson(res, 400, { ok: false, error: "a plan needs x-mindstone-user-id and a conversation id" });
+        sendJson(res, 400, { ok: false, error: "a plan needs x-mindstone-user-id and a conversation id", code: userId ? "conversation_invalid" : "user_id_required" });
         return;
       }
       // Keyed as a chat turn is (requestAudience): the owner by role header "admin", or with no role header at all.
@@ -5985,18 +5997,18 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   if (url.pathname === "/admin/usage" || url.pathname.startsWith("/admin/usage/")) {
     const usageGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, userRole: forwardedUser(req).userRole, anyRole: true });
     if (!usageGate.allowed) {
-      sendJson(res, usageGate.status, { ok: false, error: usageGate.error });
+      sendJson(res, usageGate.status, { ok: false, error: usageGate.error, code: usageGate.code });
       return;
     }
     if (!usageGate.admin && !userId) {
-      sendJson(res, 400, { ok: false, error: "a non-admin's usage needs x-mindstone-user-id" });
+      sendJson(res, 400, { ok: false, error: "a non-admin's usage needs x-mindstone-user-id", code: "user_id_required" });
       return;
     }
     // The price table (#323): read and saved whole, unmasked, by admins only (the Console reaches it
     // through its admin proxy, which needs the config read or write permission). No advanced permission.
     if (url.pathname === "/admin/usage/prices") {
       if (!usageGate.admin) {
-        sendJson(res, 403, { ok: false, error: "the price table is for admins" });
+        sendJson(res, 403, { ok: false, error: "the price table is for admins", code: "admin_role_required" });
         return;
       }
       await handlePriceTableRequest(req, res, { configPath, dataDir: paths.dataDir, userId });
@@ -6019,7 +6031,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // no admin API, and auditing 401s would let any service-token holder grow
     // the log (#38 review).
     if (gate.status === 403) appendAdminAudit(paths.dataDir, { userId: userId ?? null, action: "refused", status: gate.status, method: req.method, path: url.pathname });
-    sendJson(res, gate.status, { ok: false, error: gate.error });
+    sendJson(res, gate.status, { ok: false, error: gate.error, code: gate.code });
     return;
   }
   if (url.pathname === "/admin/tools/shell") {
@@ -6061,7 +6073,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   }
   if (req.method === "GET" && url.pathname === "/admin/config") {
     if (gateConfig.error) {
-      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
     const etag = configEtag(readConfigText(configPath));
@@ -6074,7 +6086,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // The classification block as stored, with what the gateway makes of it (#324): whether it is on,
     // whether it validates (and why not), whether it fails open, and the doctor's lines.
     if (gateConfig.error) {
-      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
     const raw = (gateConfig.config as { classification?: unknown } | undefined)?.classification;
@@ -6158,7 +6170,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
     if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
     if (gateConfig.error) {
-      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
     const answer = learnedListAnswer(data.store, { config: gateConfig.config, viewerKey: userId ? consoleUserOwnerKey(userId) : undefined, limit: url.searchParams.get("limit"), before: url.searchParams.get("before"), decisionModel: decisionModelStatus(gateConfig.config) });
@@ -6173,11 +6185,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
     if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
     if (gateConfig.error) {
-      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
     if (!userId) {
-      sendJson(res, 400, { ok: false, error: "reading a memory's weights needs x-mindstone-user-id" });
+      sendJson(res, 400, { ok: false, error: "reading a memory's weights needs x-mindstone-user-id", code: "user_id_required" });
       return;
     }
     const answer = memoryWeightsAnswer(data.store, { config: gateConfig.config, viewerKey: consoleUserOwnerKey(userId), id: url.searchParams.get("id") ?? "" });
@@ -6231,7 +6243,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // The default store's files (#391): a User agent's files are served once its owner can be checked.
     const stored = FILE_ID.test(id) ? readStoredFile(agentDataDir(defaultAgentPaths(paths)), id) : undefined;
     if (!stored) {
-      sendJson(res, 404, { ok: false, error: "no such file, or it has expired" });
+      sendJson(res, 404, { ok: false, error: "no such file, or it has expired", code: "file_not_found" });
       return;
     }
     res.writeHead(200, {
@@ -6259,7 +6271,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sendJson(res, 200, { ok: true, ...mcpAdminView(readMcpRegistry(paths)) });
     } catch (error) {
       if (!(error instanceof McpRegistryError)) throw error;
-      sendJson(res, error.status, { ok: false, error: error.message });
+      const code = refusalCode({}, error.reason);
+      sendJson(res, error.status, { ok: false, error: error.message, ...(code ? { code } : {}) });
     }
     return;
   }
@@ -6400,7 +6413,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // A User agent's proposal is the same "no match" as one that doesn't exist (#391), and never makes a prefix ambiguous.
     const action = new ApprovalStore().get(approvalMatch[1]!, (entry) => approvalVisibleTo(entry, undefined));
     if (!action) {
-      sendJson(res, 404, { ok: false, error: `no proposed action matches id "${approvalMatch[1]}"` });
+      sendJson(res, 404, { ok: false, error: `no proposed action matches id "${approvalMatch[1]}"`, code: "not_found" });
       return;
     }
     // A persona's listed workflows with their steps (#125 review): what the
@@ -6486,7 +6499,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     if (!loaded.ok) {
-      sendJson(res, 404, { ok: false, error: publicSkillText(loaded.error, skillsDir) });
+      sendJson(res, 404, { ok: false, error: publicSkillText(loaded.error, skillsDir), code: "not_found" });
       return;
     }
     // `outline`: SKILL.md is only the outline the fields make, so an editor sends no instructions
@@ -6518,7 +6531,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const id = personaReadMatch[1]!;
     const loaded = adminPersonaOnDisk(personasDir, id) ? loadMindStonePersona(personasDir, id) : undefined;
     if (!loaded?.ok) {
-      sendJson(res, 404, { ok: false, error: `no persona named "${id}" that loads` });
+      sendJson(res, 404, { ok: false, error: `no persona named "${id}" that loads`, code: "persona_not_found" });
       return;
     }
     const persona = loaded.persona;
@@ -6555,7 +6568,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const id = workflowReadMatch[1]!;
     const loaded = isRealWorkflowDir(workflowsDir, id) ? loadMindStoneWorkflow(workflowsDir, id) : undefined;
     if (!loaded?.ok) {
-      sendJson(res, 404, { ok: false, error: `no workflow named "${id}" that loads` });
+      sendJson(res, 404, { ok: false, error: `no workflow named "${id}" that loads`, code: "workflow_not_found" });
       return;
     }
     // In the shape PATCH takes, so the editor can send back what it read. Step skills an admin
@@ -6574,7 +6587,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const personasDir = personasDirFromConfig(gateConfig.config, paths);
     const id = privateKbListMatch[1]!;
     if (!adminPersonaOnDisk(personasDir, id)) {
-      sendJson(res, 404, { ok: false, error: `no persona named "${id}"` });
+      sendJson(res, 404, { ok: false, error: `no persona named "${id}"`, code: "persona_not_found" });
       return;
     }
     const privateDir = readablePersonaKnowledgebasesDir(join(personasDir, id));
@@ -6586,7 +6599,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const personasDir = personasDirFromConfig(gateConfig.config, paths);
     const id = privateKbSourcesMatch[1]!;
     if (!adminPersonaOnDisk(personasDir, id)) {
-      sendJson(res, 404, { ok: false, error: `no persona named "${id}"` });
+      sendJson(res, 404, { ok: false, error: `no persona named "${id}"`, code: "persona_not_found" });
       return;
     }
     sendKbDocumentList(res, { kind: "private", personaId: id, kbId: privateKbSourcesMatch[2]! }, gateConfig.config, paths);
@@ -6654,12 +6667,12 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // for the Console's Settings. Never a host path.
     const file = adminUserFile(gateConfig.config, configPath);
     if (!file.ok) {
-      sendJson(res, file.status, { ok: false, error: file.error });
+      sendJson(res, file.status, { ok: false, error: file.error, code: "user_md_unavailable" });
       return;
     }
     const read = file.exists ? readAdminUserFile(file.path) : undefined;
     if (read && !read.ok) {
-      sendJson(res, 409, { ok: false, error: read.error });
+      sendJson(res, 409, { ok: false, error: read.error, code: "user_md_unavailable" });
       return;
     }
     const bytes = read?.content.length ?? 0;
@@ -6675,17 +6688,19 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     return;
   }
   if (req.method !== "POST" && req.method !== "PATCH" && req.method !== "DELETE") {
-    sendJson(res, 404, { ok: false, error: "unknown admin endpoint" });
+    sendJson(res, 404, UNKNOWN_ADMIN_ENDPOINT_BODY);
     return;
   }
   // Every write names the deciding user, for the audit.
   if (!userId) {
-    sendJson(res, 400, { ok: false, error: ADMIN_WRITE_NEEDS_USER });
+    sendJson(res, 400, { ok: false, error: ADMIN_WRITE_NEEDS_USER, code: "user_id_required" });
     return;
   }
   const refuse = (status: number, body: Record<string, unknown>, audit: Record<string, unknown>) => {
     appendAdminAudit(paths.dataDir, { userId, action: "refused", status, ...audit });
-    sendJson(res, status, { ok: false, ...body });
+    // #845: the body's own code, else the audit reason when it is one of the documented codes.
+    const code = refusalCode(body, audit.reason);
+    sendJson(res, status, { ok: false, ...body, ...(code ? { code } : {}) });
   };
 
   // Revoke an account's Teams link (#491): the Admin on the Users page, and the Console when it disables or deletes
@@ -6820,7 +6835,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       const loaded = readGatewayConfigFile(configPath);
       if (loaded.error) {
-        sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+        sendJson(res, 503, CONFIG_UNREADABLE_BODY);
         return;
       }
       // Found again under the lock, from the config as it is now.
@@ -7007,7 +7022,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     await withAdminWriteLock(() => {
       const dir = join(skillDraftsDir(skillsDir), id);
       if (validateSkillId(id) || !existsSync(join(dir, "skill.json"))) {
-        sendJson(res, 404, { ok: false, error: `no draft named "${id}"` });
+        sendJson(res, 404, { ok: false, error: `no draft named "${id}"`, code: "draft_not_found" });
         return;
       }
       rmSync(dir, { recursive: true, force: true });
@@ -7753,7 +7768,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     if (!body) return;
     const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
-      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
     if (!readAdminPermissions(paths.dataDir).advancedSettings) {
@@ -7770,7 +7785,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         // The client's words name the method, an HTTP status or a JSON-RPC code; no text the server sent is in them.
         // 424, not a 5xx: the gateway is working, the server it was pointed at isn't. A proxy in front of the
         // gateway can pass a 4xx's words on to the admin, who is the one who can act on them.
-        refuse(424, { error: `the MCP server did not answer: ${error.message}` }, { reason: `mcp_${error.code}`, mcpServer: serverId });
+        refuse(424, { error: `the MCP server did not answer: ${error.message}` }, { reason: MCP_CLIENT_FAILURE_CODES[error.code], mcpServer: serverId });
         return true;
       }
       return false;
@@ -8010,7 +8025,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
-      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
     if (!readAdminPermissions(paths.dataDir).advancedSettings) {
@@ -8169,7 +8184,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
             invalidateEnterpriseOrigins();
             if (!rolledBack) {
               appendAdminAudit(paths.dataDir, { userId, action: "refused", status: 500, reason: "models_json_unwritable", provider: info.providerId, partial: "auth_json" });
-              sendJson(res, 500, { ok: false, error: "models.json can't be written, and the isolated auth.json still holds this registration's key and settings; remove them on the gateway host" });
+              sendJson(res, 500, { ok: false, error: "models.json can't be written, and the isolated auth.json still holds this registration's key and settings; remove them on the gateway host", code: "models_json_unwritable" });
               return;
             }
             const refusal = modelsJsonRefusal(result?.error ?? "", { error: "the isolated models.json can't be written; fix or remove it on the gateway host", reason: "models_json_unwritable" });
@@ -8207,7 +8222,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
-      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
     // A test spends tokens on the provider's account.
@@ -8249,7 +8264,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
-      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
     if (!readAdminPermissions(paths.dataDir).advancedSettings) {
@@ -8297,7 +8312,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
-      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
     // Registering a provider adds a URL and a credential the agent sends to
@@ -8467,7 +8482,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     await withAdminWriteLock(() => {
       const loaded = readGatewayConfigFile(configPath);
       if (loaded.error) {
-        sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+        sendJson(res, 503, CONFIG_UNREADABLE_BODY);
         return;
       }
       if (!readAdminPermissions(paths.dataDir).advancedSettings) {
@@ -8583,7 +8598,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
-      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
     const candidate: MindStoneConfig = { ...loaded.config, memory: { ...loaded.config?.memory, embeddingProvider: spec } };
@@ -8641,7 +8656,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // read from the agent directory the gateway uses (routing.pi.agentDir when it is set).
     const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
-      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
     const resolved = resolveMemoryEmbeddingProviderConfig({ ...loaded.config, memory: { ...loaded.config?.memory, embeddingProvider: `ollama:${model}` } });
@@ -8727,7 +8742,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const loaded = readGatewayConfigFile(configPath);
     if (loaded.error) {
-      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
     const channelConfig = ((loaded.config?.channels ?? {}) as Record<string, unknown>).teams;
@@ -8780,7 +8795,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   if (req.method === "PATCH" && sectionMatch) {
     const section = sectionMatch[1]!;
     if (!(EDITABLE_SECTIONS as readonly string[]).includes(section)) {
-      sendJson(res, 404, { ok: false, error: `unknown or read-only config section: ${section}` });
+      sendJson(res, 404, { ok: false, error: `unknown or read-only config section: ${section}`, code: "config_section_not_found" });
       return;
     }
     const patch = await readAdminBody(req, res);
@@ -8801,7 +8816,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     await withAdminWriteLock(() => {
       const loadedConfig = readGatewayConfigFile(configPath);
       if (loadedConfig.error) {
-        sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+        sendJson(res, 503, CONFIG_UNREADABLE_BODY);
         return;
       }
       const currentText = readConfigText(configPath);
@@ -9193,7 +9208,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         recordSecretOwner(paths.dataDir, name, ownerChoice.owner ?? (targetExists ? "keep" : "none"));
       } catch {
         appendAdminAudit(paths.dataDir, { userId, action: "failed", status: 500, reason: "owner_not_recorded", secret: name });
-        sendJson(res, 500, { ok: false, error: "the secret was stored, but its owner couldn't be recorded, so nothing can use it; store it again" });
+        sendJson(res, 500, { ok: false, error: "the secret was stored, but its owner couldn't be recorded, so nothing can use it; store it again", code: "owner_not_recorded" });
         return;
       }
       // The web search key has one address (Brave's), so it is bound to it as it is stored.
@@ -9206,7 +9221,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     });
     return;
   }
-  sendJson(res, 404, { ok: false, error: "unknown admin endpoint" });
+  sendJson(res, 404, UNKNOWN_ADMIN_ENDPOINT_BODY);
 }
 
 const ADVANCED_CONFIRMATION = "enable advanced settings";
@@ -9219,13 +9234,26 @@ function normalizeConfirmation(value: unknown): string | undefined {
   return typeof value === "string" ? value.trim().replace(/\s+/g, " ").toLowerCase() : undefined;
 }
 const CONFIG_UNREADABLE = "the config file doesn't load; run mindstone doctor on the gateway host";
+/** #845: an admin route's answer when the config file doesn't load. */
+const CONFIG_UNREADABLE_BODY = { ok: false, error: CONFIG_UNREADABLE, code: "config_unreadable" } as const;
+/** #845: an MCP server that didn't answer, by the client's reason: the audit reason and the answer's code. */
+const MCP_CLIENT_FAILURE_CODES: Readonly<Record<McpClientError["code"], string>> = {
+  timeout: "mcp_timeout",
+  http: "mcp_http",
+  protocol: "mcp_protocol",
+  too_large: "mcp_too_large",
+  rpc: "mcp_rpc",
+  network: "mcp_network",
+};
+/** #845: a path under /admin that no route answers. */
+const UNKNOWN_ADMIN_ENDPOINT_BODY = { ok: false, error: "unknown admin endpoint", code: "endpoint_not_found" } as const;
 /** The admin API's write rule (every write names the deciding user, for the audit): one body for every route that applies it. */
 const ADMIN_WRITE_NEEDS_USER = "admin writes need x-mindstone-user-id";
 
 /** The config read again under the write lock, for the memory write bodies (agent-data-routes.ts): 503 when it doesn't load. */
 function adminConfigUnderLock(configPath: string): LoadedConfig {
   const loaded = readGatewayConfigFile(configPath);
-  if (loaded.error) return { ok: false, answer: { status: 503, body: { ok: false, error: CONFIG_UNREADABLE } } };
+  if (loaded.error) return { ok: false, answer: { status: 503, body: CONFIG_UNREADABLE_BODY } };
   return { ok: true, config: loaded.config };
 }
 /** Said on a save when the host's config already holds an agent, persona or workflow id that isn't one folder name. */
@@ -10876,11 +10904,11 @@ async function readAdminBody(req: IncomingMessage, res: ServerResponse): Promise
   try {
     const body = await readJsonBody(req, 256 * 1024);
     if (body && typeof body === "object" && !Array.isArray(body)) return body as Record<string, unknown>;
-    sendJson(res, 400, { ok: false, error: "the body must be a JSON object" });
+    sendJson(res, 400, { ok: false, error: "the body must be a JSON object", code: "body_not_object" });
   } catch (error) {
     // Never the parser's own message: it quotes a piece of the body back.
     const tooLarge = error instanceof Error && error.message === "request body too large";
-    sendJson(res, 400, { ok: false, error: tooLarge ? "request body too large" : "invalid JSON body" });
+    sendJson(res, 400, tooLarge ? { ok: false, error: "request body too large", code: "body_too_large" } : { ok: false, error: "invalid JSON body", code: "body_invalid_json" });
   }
   return undefined;
 }
@@ -10907,17 +10935,17 @@ async function readKbSourceBody(req: IncomingMessage, res: ServerResponse): Prom
     body = text.trim().length > 0 ? JSON.parse(text) : {};
   } catch {
     // Never the parser's own message: it quotes a piece of the body back.
-    sendJson(res, 400, { ok: false, error: "invalid JSON body" });
+    sendJson(res, 400, { ok: false, error: "invalid JSON body", code: "body_invalid_json" });
     return undefined;
   }
   if (!body || typeof body !== "object" || Array.isArray(body)) {
-    sendJson(res, 400, { ok: false, error: "the body must be a JSON object" });
+    sendJson(res, 400, { ok: false, error: "the body must be a JSON object", code: "body_not_object" });
     return undefined;
   }
   const record = body as Record<string, unknown>;
   if (record.kind !== "document") {
     if (raw.byteLength > 256 * 1024) {
-      sendJson(res, 400, { ok: false, error: "request body too large" });
+      sendJson(res, 400, { ok: false, error: "request body too large", code: "body_too_large" });
       return undefined;
     }
     return record;
@@ -10958,16 +10986,16 @@ async function readSkillDraftBody(req: IncomingMessage, res: ServerResponse): Pr
     body = text.trim().length > 0 ? JSON.parse(text.replace(/^\uFEFF/, "")) : {};
   } catch {
     // Never the parser's own message: it quotes a piece of the body back.
-    sendJson(res, 400, { ok: false, error: "invalid JSON body" });
+    sendJson(res, 400, { ok: false, error: "invalid JSON body", code: "body_invalid_json" });
     return undefined;
   }
   if (!body || typeof body !== "object" || Array.isArray(body)) {
-    sendJson(res, 400, { ok: false, error: "the body must be a JSON object" });
+    sendJson(res, 400, { ok: false, error: "the body must be a JSON object", code: "body_not_object" });
     return undefined;
   }
   const record = body as Record<string, unknown>;
   if (record.files === undefined && raw.byteLength > 256 * 1024) {
-    sendJson(res, 400, { ok: false, error: "request body too large" });
+    sendJson(res, 400, { ok: false, error: "request body too large", code: "body_too_large" });
     return undefined;
   }
   return record;
@@ -11373,6 +11401,7 @@ function appendAdminAudit(dataDir: string, event: Record<string, unknown>): void
 
 async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const url = new URL(req.url ?? "/", "http://localhost");
+  if (isCodedApiPath(url.pathname)) codedApiResponses.add(res);
   if (req.method === "GET" && url.pathname === "/health") {
     sendJson(res, 200, {
       ok: true,
@@ -11430,7 +11459,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         // The audit itself failed; the response still goes out.
       }
       // Never echo internal error text from the admin API.
-      if (!res.headersSent) sendJson(res, 500, { ok: false, error: "the admin API hit an internal error" });
+      if (!res.headersSent) sendJson(res, 500, { ok: false, error: "the admin API hit an internal error", code: "internal_error" });
     }
     return;
   }
@@ -11445,7 +11474,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       } catch {
         // The audit itself failed; the response still goes out.
       }
-      if (!res.headersSent) sendJson(res, 500, { ok: false, error: "the user API hit an internal error" });
+      if (!res.headersSent) sendJson(res, 500, { ok: false, error: "the user API hit an internal error", code: "internal_error" });
     }
     return;
   }

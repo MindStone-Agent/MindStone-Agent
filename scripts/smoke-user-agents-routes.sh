@@ -833,12 +833,13 @@ await group("GR2", async () => {
   const paddedTurn = await rawCall("POST", "/v1/chat/completions", ["x-mindstone-user-role: user", padded("user-one"), "x-mindstone-conversation-id: padded-c1", `x-mindstone-identity-signature: ${paddedSignature({ conversation: "padded-c1", sign: { scope: "chat", model: paddedBody.model } })}`], paddedBody);
   if (paddedTurn.status !== 401 || paddedTurn.json?.code !== "identity_signature_invalid") F("GR2", `a signed padded user id on a turn: ${paddedTurn.status} ${paddedTurn.text.slice(0, 200)}`);
   if ((await list("user-one")).find((x) => x.id === ids.research1)?.etag !== research.etag) F("GR2", "a refused change changed the agent");
-  // The routes: off with Users' agents off (the gateway's own not found), the admin credential, a user.
+  // The routes: off with Users' agents off (the gateway's own not found text, with code user_api_disabled, #845), the
+  // admin credential, a user.
   const plain = await call("GET", "/no-such-route", as("user-one"));
   editConfig((c) => { c.multiUser.enabled = false; });
   for (const [method, path] of [["GET", "/user/agents"], ["POST", "/user/agents"], ["GET", "/user/agents/options"], ["DELETE", `/user/agents/${ids.research1}`]]) {
     const r = await call(method, path, as("user-one"), method === "POST" ? { name: "Off", model: "stub/chat" } : undefined);
-    if (r.status !== 404 || r.text !== plain.text) F("GR2", `with Users' agents off, ${method} ${path}: ${r.status} ${r.text}`);
+    if (r.status !== 404 || r.text !== JSON.stringify({ ...plain.json, code: "user_api_disabled" }, null, 2)) F("GR2", `with Users' agents off, ${method} ${path}: ${r.status} ${r.text}`);
   }
   editConfig((c) => { c.multiUser.enabled = true; });
   if (existsSync(join(D, "agents", ids.research1)) !== true) F("GR2", "control: Research is gone");
