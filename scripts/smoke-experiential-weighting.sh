@@ -1176,7 +1176,7 @@ if (agent12?.outcome !== "applied" || own12.body.result !== "applied" || fm("ew-
 const unknown13 = await feedback({ memoryId: "memory:memory/no-such-memory.md", conversationId: "ew-own-1", outcome: "helped" });
 const notThere = await feedback({ memoryId: BELL, conversationId: "ew-own-s", outcome: "helped" });
 const madeUp = await feedback({ memoryId: BELL, conversationId: "ew-own-made-up", outcome: "helped" });
-if (unknown13.status !== 404 || notThere.status !== 404 || madeUp.status !== 404 || notThere.text !== unknown13.text || madeUp.text !== unknown13.text) bad.push("G13 a memory that didn't come up in the conversation, or a made-up conversation, should be the unknown 404: " + JSON.stringify([unknown13, notThere, madeUp]));
+if (unknown13.status !== 404 || unknown13.body.code !== "memory_not_found" || notThere.status !== 404 || madeUp.status !== 404 || notThere.text !== unknown13.text || madeUp.text !== unknown13.text) bad.push("G13 a memory that didn't come up in the conversation, or a made-up conversation, should be the unknown 404: " + JSON.stringify([unknown13, notThere, madeUp]));
 // Admin B's turn recalled admin A's learned memory (G5b): it isn't in B's list at all (nor its title); B's click is the
 // unknown 404, and A's memory is unchanged.
 const listB13 = await memoriesOf("ew-g5recall-b", adminAs("admin-b"));
@@ -1209,7 +1209,9 @@ const asUser = await feedback({ memoryId: BELL, conversationId: "ew-own-1", outc
 const noRole = await feedback({ memoryId: BELL, conversationId: "ew-own-1", outcome: "helped" }, { ...auth, "x-mindstone-admin-token": process.env.EW_ADMIN_TOKEN, "content-type": "application/json" });
 const listNoUser = await memoriesOf("ew-own-1", adminNoUser);
 const listLong = await memoriesOf("c".repeat(257));
-if (listLong.status !== 400) bad.push("G13 a conversation id over 256 characters should be 400: " + listLong.status);
+if (listLong.status !== 400 || listLong.body.code !== "conversation_invalid") bad.push("G13 a conversation id over 256 characters should be 400 conversation_invalid: " + JSON.stringify(listLong));
+// The codes (#845): no user id is user_id_required on both routes.
+if (noUser.body.code !== "user_id_required" || listNoUser.body.code !== "user_id_required") bad.push("G13 the codes for no user id: " + JSON.stringify([noUser.body, listNoUser.body]));
 const listAsUser = await memoriesOf("ew-own-1", { ...adminAs("user-d"), "x-mindstone-user-role": "user" });
 if (noUser.status !== 400 || asUser.status !== 403 || noRole.status !== 403 || listNoUser.status !== 400 || listAsUser.status !== 403) bad.push("G13 no user id, or a non-admin: " + JSON.stringify([noUser.status, asUser.status, noRole.status, listNoUser.status, listAsUser.status]));
 
@@ -1228,7 +1230,9 @@ for (const [label, body] of [
   ["not an object", "[1]"],
 ]) {
   const answer = await feedback(body);
-  if (answer.status !== 400 || /great-zebra|ccccc/.test(answer.text)) bad.push(`G14 ${label}: ` + JSON.stringify(answer));
+  // The codes (#845): a body of another shape is invalid; one that isn't a JSON object is the body reader's own code.
+  const wantCode = label === "not an object" ? "body_not_object" : "invalid";
+  if (answer.status !== 400 || answer.body.code !== wantCode || /great-zebra|ccccc/.test(answer.text)) bad.push(`G14 ${label}: ` + JSON.stringify(answer));
 }
 if (logLines().length !== n14) bad.push("G14 a refused body wrote to the weight log");
 const chunk14 = await feedback({ chunkId: `${QUARRY}#0`, conversationId: "ew-own-2", outcome: "helped" });
@@ -1246,7 +1250,7 @@ fs.appendFileSync(convPath14, "{ broken\n");
 const broken14 = await feedback({ memoryId: QUARRY, conversationId: "ew-own-2", outcome: "helped" });
 const brokenList14 = await memoriesOf("ew-own-2");
 fs.writeFileSync(convPath14, goodConv14);
-if (paused14.status !== 409 || stateAfter14 !== "{ broken" || broken14.status !== 503 || brokenList14.status !== 503) bad.push("G14 an unreadable state (409) or transcript (503): " + JSON.stringify([paused14, broken14.status, brokenList14.status]));
+if (paused14.status !== 409 || paused14.body.code !== "store" || stateAfter14 !== "{ broken" || broken14.status !== 503 || broken14.body.code !== "service_unavailable" || brokenList14.status !== 503 || brokenList14.body.code !== "service_unavailable") bad.push("G14 an unreadable state (409) or transcript (503): " + JSON.stringify([paused14, broken14.status, brokenList14.status]));
 
 // G15. No model path to the owner source, and the person's route ignores the agent's switches.
 // Every owner line with a count is one applied click (the audit says so), never a turn.

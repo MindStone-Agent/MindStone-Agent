@@ -6209,7 +6209,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const conversationId = conversationIdOf(conversationMemoriesPath[1]!);
     if (!userId || conversationId === undefined) {
-      sendJson(res, 400, { ok: false, error: "a conversation's memories need x-mindstone-user-id and a conversation id" });
+      sendJson(res, 400, { ok: false, error: "a conversation's memories need x-mindstone-user-id and a conversation id", code: userId ? "conversation_invalid" : "user_id_required" });
       return;
     }
     const answer = conversationMemoriesAnswer(data.store, { conversationId, userId, config: gateConfig.config, classification: classificationPolicyFor(gateConfig.config) });
@@ -8571,7 +8571,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
     if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
     if (!userId) {
-      sendJson(res, 400, { ok: false, error: "marking a memory needs x-mindstone-user-id" });
+      sendJson(res, 400, { ok: false, error: "marking a memory needs x-mindstone-user-id", code: "user_id_required" });
       return;
     }
     const body = await readAdminBody(req, res);

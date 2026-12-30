@@ -809,7 +809,7 @@ const runMF = () => group("MF", async () => {
   const unknown = await raw("POST", feedbackOf("ua-a1"), ONE, { body: { memoryId: "memory:none.md", conversationId: "c1", outcome: "helped" } });
   for (const [label, body] of [["a conversation that recalled nothing", { memoryId: A1, conversationId: "c2", outcome: "helped" }], ["a made-up conversation", { memoryId: A1, conversationId: "c-made-up", outcome: "helped" }], ["ua-b1's memory", { memoryId: MEM["ua-b1"].memoryId, conversationId: "c1", outcome: "helped" }], ["the install's local document", { memoryId: "local-install-doc", conversationId: "c1", outcome: "helped" }]]) {
     const r = await raw("POST", feedbackOf("ua-a1"), ONE, { body });
-    if (r.status !== 404 || r.text !== unknown.text || r.json?.error !== NO_MARKABLE) F("MF", `User one, ${label}: ${r.status} ${r.text} (an unknown id: ${unknown.status} ${unknown.text})`);
+    if (r.status !== 404 || r.text !== unknown.text || r.json?.error !== NO_MARKABLE || r.json?.code !== "memory_not_found") F("MF", `User one, ${label}: ${r.status} ${r.text} (an unknown id: ${unknown.status} ${unknown.text})`);
   }
   if (snapshot(MEMORY_DIRS) !== was) F("MF", "a refused mark changed a store");
   // Someone else's agent: the one agent_unavailable 404, nothing changed.
@@ -829,7 +829,7 @@ const runMF = () => group("MF", async () => {
   if (adminList.status !== 200 || canMark(MEM["default-admin"].memoryId) !== true || canMark(installFileId) !== true) F("MF", `the Admin's conversation on the admin route: ${adminList.status} ${adminList.text.slice(0, 400)}`);
   if (adminList.json?.memories?.some((m) => m.memoryId === MEM["default-install"].memoryId)) F("MF", `the Admin's list names the install's learned memory: ${adminList.text.slice(0, 400)}`);
   const installMark = await raw("POST", "/admin/memory/feedback", ADMIN, { body: { memoryId: MEM["default-install"].memoryId, conversationId: "c1", outcome: "prevented" } });
-  if (installMark.status !== 404 || installMark.json?.error !== NO_MARKABLE) F("MF", `the Admin's mark on the install's learned memory: ${installMark.status} ${installMark.text}`);
+  if (installMark.status !== 404 || installMark.json?.error !== NO_MARKABLE || installMark.json?.code !== "memory_not_found") F("MF", `the Admin's mark on the install's learned memory: ${installMark.status} ${installMark.text}`);
   // LOG.md, recalled there too, isn't weighable, so it isn't listed.
   if (adminList.text.includes("LOG.md")) F("MF", `the Admin's list names LOG.md, which isn't a memory to mark: ${adminList.text.slice(0, 400)}`);
   // Every listed memory can be marked: each click applies.

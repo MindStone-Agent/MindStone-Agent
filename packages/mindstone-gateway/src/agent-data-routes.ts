@@ -669,7 +669,7 @@ function conversationMemories(store: AgentDataStore, input: { conversationId: st
  */
 export function conversationMemoriesAnswer(store: AgentDataStore, input: { conversationId: string; userId: string | undefined; config: MindStoneConfig | undefined; classification: LoadedClassificationPolicy }): RouteAnswer {
   const memories = conversationMemories(store, { conversationId: input.conversationId, config: input.config, classification: input.classification, callerKey: markCallerKey(store, input.userId) });
-  if (!memories) return { status: 503, body: { ok: false, error: CONVERSATION_UNREADABLE } };
+  if (!memories) return { status: 503, body: { ok: false, error: CONVERSATION_UNREADABLE, code: "service_unavailable" } };
   return { status: 200, body: { ok: true, conversationId: input.conversationId, memories } };
 }
 
@@ -705,11 +705,11 @@ export async function memoryFeedbackAnswer(store: AgentDataStore, input: {
     const callerKey = markCallerKey(store, input.userId);
     const classification = input.classification(loaded.config);
     const memory = resolveWeightableMemories([id], { paths: store.paths, config: loaded.config }).get(id);
-    if (!memory || !mayWeighMemory(memory, callerKey)) return refused(404, { error: NO_MARKABLE_MEMORY }, { reason: "not_found", target: "memory_feedback" });
+    if (!memory || !mayWeighMemory(memory, callerKey)) return refused(404, { error: NO_MARKABLE_MEMORY, code: "memory_not_found" }, { reason: "not_found", target: "memory_feedback" });
     // It came up in that conversation, as the read route lists it: so a conversation id can't be made up to pass the cap.
     const cameUp = conversationMemories(store, { conversationId, config: loaded.config, classification, callerKey });
-    if (!cameUp) return refused(503, { error: CONVERSATION_UNREADABLE }, { reason: "unreadable", target: "memory_feedback" });
-    if (!cameUp.some((item) => item.memoryId === memory.memoryId)) return refused(404, { error: NO_MARKABLE_MEMORY }, { reason: "not_found", target: "memory_feedback" });
+    if (!cameUp) return refused(503, { error: CONVERSATION_UNREADABLE, code: "service_unavailable" }, { reason: "unreadable", target: "memory_feedback" });
+    if (!cameUp.some((item) => item.memoryId === memory.memoryId)) return refused(404, { error: NO_MARKABLE_MEMORY, code: "memory_not_found" }, { reason: "not_found", target: "memory_feedback" });
     const conversationKey = weightingConversationKey(conversationTurnKey(store.sessionKeyFor(conversationId), classification, store.paths));
     let result: ReturnType<typeof recordOwnerFeedback>;
     try {
