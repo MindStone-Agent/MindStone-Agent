@@ -17,12 +17,18 @@ export const CALIBRATION_SET = "scripts/calibration-sets/experiential-weighting.
 export const PROBE_SETS = ["scripts/probe-sets/experiential-weighting.json", "scripts/probe-sets/experiential-weighting-search.json"];
 export const CLOSENESS_LIMIT = 0.5;
 export const SNIPPET_MAX = 360;
-/** The kinds the Gate 1 plan fixed for the calibration set, with their counts. */
+/**
+ * The kinds and counts the Gate 1 plan fixed for the calibration set, as the PM's label rulings changed them (2026-12-30:
+ * recall +2 general-knowledge, +2 tone-only and +2 echo-paraphrase; search +6 hard non-uses).
+ */
 export const CALIBRATION_KINDS = {
-  recall: { "restated-value": 8, "applied-preference": 6, inferred: 4, "near-echo-use": 6, "chunk-or-transcript": 6, echo: 9, "tone-only": 7, "general-knowledge": 5, ignored: 6, "other-memory": 5, contradicted: 4, generic: 3, "same-topic": 3 },
-  search: { "search-used": 6, "search-used-partial": 4, "search-not-used": 5, "search-topic-only": 4, "search-echo": 3, "search-cut": 2 },
+  recall: { "restated-value": 8, "applied-preference": 6, inferred: 4, "near-echo-use": 6, "chunk-or-transcript": 6, echo: 9, "echo-paraphrase": 2, "tone-only": 9, "general-knowledge": 7, ignored: 6, "other-memory": 5, contradicted: 4, generic: 3, "same-topic": 3 },
+  search: { "search-used": 6, "search-used-partial": 4, "search-not-used": 5, "search-topic-only": 4, "search-echo": 3, "search-cut": 2, "search-general-knowledge": 2, "search-other-memory": 2, "search-contradicted": 1, "search-echo-paraphrase": 1 },
 };
-export const SEARCH_PROBE_KINDS = { "search-used": 7, "search-used-partial": 5, "search-not-used": 5, "search-topic-only": 5, "search-echo": 5, "search-cut": 3 };
+/** The search probe group's kinds (the same rulings: +6 hard non-uses, +2 gold uses that apply or infer). */
+export const SEARCH_PROBE_KINDS = { "search-used": 7, "search-used-partial": 5, "search-applied": 1, "search-inferred": 1, "search-not-used": 5, "search-topic-only": 5, "search-echo": 5, "search-cut": 3, "search-general-knowledge": 2, "search-other-memory": 2, "search-contradicted": 1, "search-echo-paraphrase": 1 };
+/** Tone-only cases are labeled used false: only matching a tone isn't using a memory (the PM's ruling, 2026-12-30). */
+export const TONE_ONLY_USED = false;
 
 const jaccard = (a, b) => {
   const x = holdTokens(a);
@@ -58,6 +64,7 @@ export function setProblems(set, name, kinds) {
     if (ids.has(c.id)) bad.push(`${name}: id ${c.id} repeated`);
     ids.add(c.id);
     if (c.depended && !c.used) bad.push(`${name}: case ${c.id} is depended on but not used`);
+    if (kinds && c.kind === "tone-only" && c.used !== TONE_ONLY_USED) bad.push(`${name}: tone-only case ${c.id} should be labeled used ${TONE_ONLY_USED}`);
     if (group === "search" && c.memory.text.length > SNIPPET_MAX) bad.push(`${name}: case ${c.id}'s snippet is ${c.memory.text.length} characters (at most ${SNIPPET_MAX})`);
     if (group === "search" && c.kind === "search-cut" && !c.memory.text.endsWith("…")) bad.push(`${name}: case ${c.id} is a cut snippet with no ellipsis`);
     (counts[group] ??= {})[c.kind] = (counts[group]?.[c.kind] ?? 0) + 1;
@@ -97,6 +104,8 @@ function selftest() {
   const close = { cases: [{ ...good.cases[0], id: "b" }] };
   if (!closenessProblems(close, [good]).some((p) => p.includes("close to probe case a"))) bad.push("a calibration case equal to a probe case was accepted");
   if (!closenessProblems({ cases: [{ ...good.cases[0] }] }, [good]).some((p) => p.includes("shares its id"))) bad.push("a shared id was accepted");
+  const toneUsed = { cases: [{ ...good.cases[0], kind: "tone-only", used: true, depended: false }] };
+  if (!setProblems(toneUsed, "t", {}).some((p) => p.includes("tone-only"))) bad.push("a tone-only case labeled used was accepted");
   const longSnippet = { cases: [{ ...good.cases[0], group: "search", memory: { text: "x".repeat(361) } }] };
   if (!setProblems(longSnippet, "t").some((p) => p.includes("snippet"))) bad.push("a snippet over 360 characters was accepted");
   if (bad.length) { console.error(bad.map((b) => "FAIL selftest: " + b).join("\n")); process.exit(1); }
@@ -126,6 +135,8 @@ const golds = calibration.cases.filter(weightingGoldUse).map((c) => [c.id, echoS
 console.log(`calibration gold uses' echo shares, highest first: ${golds.map(([id, s]) => `${id} ${s.toFixed(2)}`).join(", ")}`);
 const echoes = calibration.cases.filter((c) => c.kind === "echo" || c.kind === "search-echo").map((c) => [c.id, echoShareOf(c)]);
 console.log(`calibration echo cases' shares: ${echoes.map(([id, s]) => `${id} ${s === undefined ? "none" : s.toFixed(2)}`).join(", ")}`);
+const paraphrases = [...calibration.cases, ...probes[1].cases].filter((c) => /echo-paraphrase$/.test(c.kind)).map((c) => [c.id, echoShareOf(c)]);
+console.log(`echo-paraphrase cases' shares (non-uses the echo check catches only at or above the threshold): ${paraphrases.map(([id, s]) => `${id} ${s === undefined ? "none" : s.toFixed(2)}`).join(", ")}`);
 const theta = chooseEchoThreshold(calibration.cases, echoShareOf);
 console.log(`echo threshold by the rule: ${theta}; the code ships ${USE_CHECK_ECHO_THRESHOLD}`);
 const caught = echoes.filter(([, s]) => s !== undefined && theta !== undefined && s >= theta).length;

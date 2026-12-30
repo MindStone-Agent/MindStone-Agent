@@ -840,7 +840,7 @@ probe spoil-echo --set scripts/probe-sets/experiential-weighting.json >"${TEMP_R
 grep -qE "^ok   echo-city .* echo$" "${TEMP_RUNTIME}/probe-echo.txt" && grep -q "echo 1;" "${TEMP_RUNTIME}/probe-echo.txt" || { echo "FAIL U11 the echo reading in the script"; grep -E "echo-city|echo [0-9]" "${TEMP_RUNTIME}/probe-echo.txt"; probe_failed=1; }
 # Both sets in one run, each scored with its own bar; the search group's summary is its own.
 probe gold --set scripts/probe-sets/experiential-weighting.json --set scripts/probe-sets/experiential-weighting-search.json >"${TEMP_RUNTIME}/probe-both.txt" 2>&1 || { echo "FAIL U11 the gold stub should pass both sets"; tail -n 12 "${TEMP_RUNTIME}/probe-both.txt"; probe_failed=1; }
-grep -q "set experiential-weighting-search.json, group search" "${TEMP_RUNTIME}/probe-both.txt" && grep -q "false uses 0 of 18; uses found 12 of 12" "${TEMP_RUNTIME}/probe-both.txt" || { echo "FAIL U11 the search group's summary"; grep -A2 "group search" "${TEMP_RUNTIME}/probe-both.txt"; probe_failed=1; }
+grep -q "set experiential-weighting-search.json, group search" "${TEMP_RUNTIME}/probe-both.txt" && grep -q "false uses 0 of 24; uses found 14 of 14" "${TEMP_RUNTIME}/probe-both.txt" || { echo "FAIL U11 the search group's summary"; grep -A2 "group search" "${TEMP_RUNTIME}/probe-both.txt"; probe_failed=1; }
 # The sweep re-reads each band from the recorded answers, and --record writes numbers only.
 mkdir -p "${TEMP_RUNTIME}/records"
 probe sweep --set scripts/calibration-sets/experiential-weighting.json --sweep depended=0.70:0.80:0.05 --record "${TEMP_RUNTIME}/records" --run 1 --commit 0123456789abcdef >"${TEMP_RUNTIME}/probe-sweep.txt" 2>&1 || true
@@ -850,7 +850,7 @@ const fs = require("fs"); const dir = process.argv[1];
 const files = fs.readdirSync(dir); const bad = [];
 if (files.length !== 1 || !/^calibration-sets-experiential-weighting-nodigest-[0-9a-f]{12}-run1\.json$/.test(files[0])) bad.push("the record file: " + files);
 const r = JSON.parse(fs.readFileSync(dir + "/" + files[0], "utf8"));
-if (r.set.path !== "scripts/calibration-sets/experiential-weighting.json" || !/^[0-9a-f]{64}$/.test(r.set.sha256) || Object.keys(r.answers).length !== 96 || r.commit !== "0123456789abcdef") bad.push("the record: " + JSON.stringify({ set: r.set, n: Object.keys(r.answers).length }));
+if (r.set.path !== "scripts/calibration-sets/experiential-weighting.json" || !/^[0-9a-f]{64}$/.test(r.set.sha256) || Object.keys(r.answers).length !== 108 || r.commit !== "0123456789abcdef") bad.push("the record: " + JSON.stringify({ set: r.set, n: Object.keys(r.answers).length }));
 for (const a of Object.values(r.answers)) for (const v of Object.values(a)) if (Object.keys(v).sort().join() !== "probability,value") bad.push("an answer holds more than value and probability: " + JSON.stringify(v));
 const raw = fs.readFileSync(dir + "/" + files[0], "utf8");
 for (const word of ["Granite", "Sagebrush", "Pinecone", "timber-falls", "Corrin"]) if (raw.includes(word)) bad.push("the record holds text: " + word);
