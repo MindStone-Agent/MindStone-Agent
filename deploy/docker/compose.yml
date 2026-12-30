@@ -122,6 +122,10 @@ services:
     build:
       context: ${MINDSTONE_BUILD_CONTEXT:-https://github.com/MindStone-Agent/MindStone-Agent.git#${MINDSTONE_REF:-main}}
       dockerfile: sandbox/Dockerfile
+      args:
+        # Godot in the image (install-stack.sh --with-godot, #656): the version .env keeps, checked against
+        # sandbox/godot-sha512.txt by the build. Empty: no Godot, the image as without it.
+        GODOT_VERSION: ${MINDSTONE_GODOT_VERSION:-}
     init: true
     hostname: mindstone-sandbox
     restart: unless-stopped

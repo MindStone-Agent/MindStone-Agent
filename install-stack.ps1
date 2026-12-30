@@ -52,6 +52,9 @@ function Install-MindStoneStack {
         # The agent's project folder (#613): refused on every host for now, see $ProjectNotYet.
         [string]$Project,
         [switch]$NoProject,
+        # Godot in the sandbox image (#656): -WithGodot builds it with the version this release pins; -WithoutGodot without.
+        [switch]$WithGodot,
+        [switch]$WithoutGodot,
         [switch]$Uninstall,
         [switch]$Help,
         # Set only by the script's last line: without it, the download was cut off.
@@ -104,7 +107,7 @@ function Install-MindStoneStack {
     $CreatedFiles = @('compose.yml', 'compose.project.yml', 'compose.project-caseless.yml', 'librechat.yaml', 'console.env.example', '.env', 'gateway.env', 'console.env', 'search.env', 'admin-password', '.admin-created', $Marker)
     # Every COMPOSE_* variable, and every variable compose.yml reads, comes from .env
     # only: the installer's own docker compose commands run without them.
-    $ComposeEnvPattern = '^(COMPOSE_.*|OLLAMA_BASE_URL|CONSOLE_PORT|MINDSTONE_GATEWAY_PORT|MINDSTONE_REF|CONSOLE_REF|MINDSTONE_REF_NAME|CONSOLE_REF_NAME|MINDSTONE_INSTALLER|MINDSTONE_LOCAL_SOURCE|MINDSTONE_BUILD_CONTEXT|CONSOLE_BUILD_CONTEXT|MINDSTONE_MONGO_DATA|MINDSTONE_MONGO_USER|UID|GID|MINDSTONE_PROJECT_DIR|MINDSTONE_SANDBOX_UID|MINDSTONE_SANDBOX_GID|MINDSTONE_PROJECT_CASELESS|MINDSTONE_SANDBOX_SCRATCH_SIZE|MINDSTONE_PROJECT_ID)$'
+    $ComposeEnvPattern = '^(COMPOSE_.*|OLLAMA_BASE_URL|CONSOLE_PORT|MINDSTONE_GATEWAY_PORT|MINDSTONE_REF|CONSOLE_REF|MINDSTONE_REF_NAME|CONSOLE_REF_NAME|MINDSTONE_INSTALLER|MINDSTONE_LOCAL_SOURCE|MINDSTONE_BUILD_CONTEXT|CONSOLE_BUILD_CONTEXT|MINDSTONE_MONGO_DATA|MINDSTONE_MONGO_USER|UID|GID|MINDSTONE_PROJECT_DIR|MINDSTONE_SANDBOX_UID|MINDSTONE_SANDBOX_GID|MINDSTONE_PROJECT_CASELESS|MINDSTONE_SANDBOX_SCRATCH_SIZE|MINDSTONE_PROJECT_ID|MINDSTONE_GODOT_VERSION)$'
     $OnWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
     $Utf8NoBom = New-Object System.Text.UTF8Encoding $false
     $PathComparison = [StringComparison]::Ordinal
@@ -118,6 +121,11 @@ function Install-MindStoneStack {
     $S = @{ InstallDir = ''; EnvFile = ''; Project = ''; Docker = ''; Git = ''; Sid = ''; UsersAgents = ''; UsersAgentsSays = @(); UsersAgentsUnchanged = $false; RollbackArmed = $false; RollbackFilesArmed = $false; RollbackImages = @(); RollbackFilesDir = ''; ProjectDir = ''; ProjectCaseless = $false }
     # -Project (#613): refused on every host until its Windows test and an NTFS security pass.
     $ProjectNotYet = "A project folder isn't supported on Windows yet; it needs its Windows test first."
+    # Godot in the sandbox image (#443, #449, #656): -WithGodot stores this version, which sandbox/godot-sha512.txt pins
+    # (scripts/check-install-godot-parity.mjs holds the two together, and install-stack.sh's GODOT_PINNED_VERSION).
+    $GodotPinnedVersion = '4.8'
+    # -WithGodot runs on Windows. To refuse it there until its Windows test, set this to the sentence to stop with.
+    $WithGodotRefusal = ''
 
     # -------------------------------------------------------------------------
     # Output
@@ -199,8 +207,14 @@ Options:
                       first. On macOS and Linux, install-stack.sh --project has it. Not
                       to be confused with MINDSTONE_PROJECT below, the Compose project name
   -NoProject          Remove a project folder's approval (the folder itself is never touched)
+  -WithGodot          Build the sandbox image with Godot, headless, at the version this
+                      release pins (for the godot skill). Its download is checked against the
+                      SHA-512 pinned in this release before it is opened. Kept in .env, so a
+                      re-run keeps it. The build needs a route to github.com
+  -WithoutGodot       Build the sandbox image without Godot again, and remove the choice from .env
   -Uninstall          Stop and remove the stack's containers. Data is kept; a project
-                      folder's approval is removed (the folder itself is never touched)
+                      folder's approval is removed (the folder itself is never touched); the
+                      Godot choice stays in .env
   -Help               Show this help
 
 Environment (only these names are read; COMPOSE_* and the other variables
@@ -807,6 +821,12 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
             if ([IO.File]::Exists($file) -and ([IO.File]::ReadAllText($file) -match '(?im)^[ \t]*\[submodule')) { return $true }
         }
         return [IO.Directory]::Exists([IO.Path]::Combine([IO.Path]::Combine($Dir, '.git'), 'modules'))
+    }
+
+    # Whether a Godot version read from .env is one (#656): a stable release number, as 4.8 or 4.8.1, with no leading
+    # zero. The same pattern as install-stack.sh's GODOT_VERSION_RE and sandbox/install-godot.sh's VERSION_RE.
+    function Test-GodotVersion([string]$Version) {
+        return ($Version -cmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?\z')
     }
 
     # -Project on Windows: resolved (links and junctions followed), then refused with its reason, nothing written,
@@ -1656,6 +1676,12 @@ try {
         if ($Uninstall -and ($Project -or $NoProject)) {
             Exit-Install "-Uninstall can't be combined with -Project or -NoProject (it removes the project folder's approval itself)."
         }
+        # Godot (#656): the parameters' own rules, before anything else.
+        if ($WithGodot -and $WithGodotRefusal) { Exit-Install $WithGodotRefusal }
+        if ($WithGodot -and $WithoutGodot) { Exit-Install "-WithGodot and -WithoutGodot can't be combined." }
+        if ($Uninstall -and ($WithGodot -or $WithoutGodot)) {
+            Exit-Install "-Uninstall can't be combined with -WithGodot or -WithoutGodot (the Godot choice stays in .env for a reinstall)."
+        }
 
         # TLS 1.2 for the downloads (Windows PowerShell 5.1 can default to older).
         try {
@@ -1709,6 +1735,27 @@ try {
         # on every host for now; -NoProject and -Uninstall remove it.
         if (-not $uninstallMode -and -not $NoProject -and (Get-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_DIR')) {
             Exit-Install "$ProjectNotYet MINDSTONE_PROJECT_DIR is set in $($S.EnvFile): run with -NoProject to remove it."
+        }
+        # Godot in the sandbox image (#443, #449, #656), settled before anything is written, as the project folder is:
+        # the parameter, else .env (an earlier run), else none; -WithoutGodot removes it. -WithGodot stores the version
+        # this release pins; a stored version is read back as it is (a re-run doesn't change it) and refused here when it
+        # isn't a version at all. The sandbox's build refuses one sandbox/godot-sha512.txt doesn't pin.
+        $godotVersion = ''
+        $godotLine = ''
+        # What .env held before this run: a failed build puts .env back to it, so its error line names this one.
+        $godotStored = ''
+        if (-not $uninstallMode) { $godotStored = Get-EnvValue $S.EnvFile 'MINDSTONE_GODOT_VERSION' }
+        if ($WithGodot) {
+            $godotVersion = $GodotPinnedVersion
+            $godotLine = "Godot in the sandbox: $godotVersion (-WithGodot)"
+        } elseif (-not $WithoutGodot) {
+            $godotVersion = $godotStored
+            if ($godotVersion) {
+                if (-not (Test-GodotVersion $godotVersion)) {
+                    Exit-Install "MINDSTONE_GODOT_VERSION in $($S.EnvFile) (from an earlier run; -WithoutGodot removes it) isn't a Godot version, as 4.8 or 4.8.1. Nothing was changed."
+                }
+                $godotLine = "Godot in the sandbox: $godotVersion (MINDSTONE_GODOT_VERSION in $($S.EnvFile), from an earlier run; -WithoutGodot removes it)"
+            }
         }
         $defaultDir = [IO.Path]::Combine($checked.Home, $DefaultDirName)
         # How to name this install again in the commands printed at the end.
@@ -2168,6 +2215,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             if ($S.ProjectCaseless) { $projectLine += '; the folder is case-insensitive, so every spelling of .git is mounted read-only' }
             Write-InstallLog $projectLine
         }
+        if ($godotLine) { Write-InstallLog $godotLine }
 
         Initialize-InstallDir
         Protect-Path $S.InstallDir -Directory
@@ -2249,6 +2297,8 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         } else {
             foreach ($key in @('MINDSTONE_PROJECT_DIR', 'MINDSTONE_SANDBOX_UID', 'MINDSTONE_SANDBOX_GID', 'MINDSTONE_PROJECT_CASELESS', 'MINDSTONE_PROJECT_ID')) { Clear-EnvValue $S.EnvFile $key }
         }
+        # Godot (#656): the version compose.yml passes to the sandbox's build as GODOT_VERSION; none, an image without Godot.
+        if ($godotVersion) { Write-EnvValue $S.EnvFile 'MINDSTONE_GODOT_VERSION' $godotVersion } else { Clear-EnvValue $S.EnvFile 'MINDSTONE_GODOT_VERSION' }
         # Where the Console's database lives is chosen once, and recorded in .env. A
         # data\mongo folder with anything in it (an install made by install-stack.sh,
         # even one whose .env is gone) keeps it; otherwise the named volume.
@@ -2407,7 +2457,17 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         }
         $S.RollbackArmed = $true
         $code = Invoke-Compose -ArgumentList @('build')
-        if ($code -ne 0) { Exit-Install "docker compose build failed (exit code $code). See the output above; then run this again." }
+        if ($code -ne 0) {
+            # A failed build with Godot (#656): the error line names the version, what .env keeps once it is put back (as
+            # it was before this run), and the way back.
+            $godotNote = ''
+            if ($godotVersion -and $godotStored) {
+                $godotNote = " The sandbox image was being built with Godot $godotVersion; .env keeps Godot $godotStored from an earlier run (MINDSTONE_GODOT_VERSION in $($S.EnvFile)). If Godot's download or its checksum failed, run the installer again with -WithoutGodot to build without Godot."
+            } elseif ($godotVersion) {
+                $godotNote = " The sandbox image was being built with Godot $godotVersion (-WithGodot); .env keeps no Godot choice from this run. If Godot's download or its checksum failed, run the installer again without -WithGodot."
+            }
+            Exit-Install "docker compose build failed (exit code $code). See the output above; then run this again.$godotNote"
+        }
         # The MindStone-Agent image just built (#394): whether it carries the gateway's verifier. Without it, and with
         # Users' agents on (or unreadable), refused here, before anything stops or starts.
         $gatewayBuilt = ''
@@ -2580,6 +2640,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         Write-Host "  Open http://localhost:$consolePort"
         foreach ($note in $portNotes) { Write-Host "  $note" }
         if ($projectLine) { Write-Host "  $projectLine" }
+        if ($godotLine) { Write-Host "  $godotLine" }
         if ($identityNote) { Write-Host "  $identityNote" }
         switch ($adminStatus) {
             'generated' {

@@ -11,8 +11,8 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends bash ca-certificates coreutils curl file findutils git jq less procps python3 python3-pip python3-venv ripgrep unzip xz-utils zip \
   && rm -rf /var/lib/apt/lists/*
 
-# Godot (optional, #443, #449): the official editor binary, run with --headless, only when GODOT_VERSION is set (the
-# installer's --with-godot). Empty builds no Godot. The versions and their archives' SHA-512 are pinned in
+# Godot (optional, #443, #449, #656): the official editor binary, run with --headless, only when GODOT_VERSION is set
+# (install-stack.sh --with-godot, install-stack.ps1 -WithGodot: compose.yml passes it from .env). Empty builds no Godot. The versions and their archives' SHA-512 are pinned in
 # sandbox/godot-sha512.txt; sandbox/install-godot.sh checks the download against the pin before opening it and fails the
 # build on any mismatch. It runs as root here, before USER, and needs no packages beyond the ones above.
 ARG GODOT_VERSION=
