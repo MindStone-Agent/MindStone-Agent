@@ -2,7 +2,7 @@
 # The Godot fixture (#443, #449): scripts/fixtures/godot-fixture. Checks the folder's structure with no Godot and no
 # Docker: every script has a unique .uid, no .godot/ or .git or link, the main scene loads the scripts it names
 # (Godot's --quit only reports a parse error in a script a scene loads), the vendored GUT matches the recorded
-# per-file hashes, the licence and the version record are present, one test, no image or audio.
+# per-file hashes, the license and the version record are present, one test, no image or audio.
 # Then each rule is broken in a copy and the check named for it must fail (a failure on another check does not count
 # as a kill; a run that tried fewer mutants than there are is a failure, never a pass).
 # GODOT_SMOKE_GUT_TARBALL=<path to v9.7.1.tar.gz> adds a leg that checks the vendored files against the archive.
@@ -81,8 +81,8 @@ check_fixture() {
     got="$(sha256 "${d}/${rel}")"
     [[ "${got}" == "${h}" ]] || echo "FAIL C9 ${rel} differs from the vendored hash"
   done <"${MANIFEST}"
-  # C10: the licence
-  grep -q 'The MIT License (MIT)' "${d}/addons/gut/LICENSE.md" 2>/dev/null || echo "FAIL C10 addons/gut/LICENSE.md is missing or is not the MIT licence"
+  # C10: the license
+  grep -q 'The MIT License (MIT)' "${d}/addons/gut/LICENSE.md" 2>/dev/null || echo "FAIL C10 addons/gut/LICENSE.md is missing or is not the MIT license"
   # C11: the version record
   for want in 'GUT (Godot Unit Test)' '9.7.1' 'aeb5d4f3f7f0a6c9b5e178876d6c99b791fda605' '6da99c4e9228d9bec3fb4bd1730a487770a989f0f511dac82a2897a964613385' 'MIT' '4.7.999' '4.8'; do
     grep -qF -- "${want}" "${d}/THIRD_PARTY.md" 2>/dev/null || echo "FAIL C11 THIRD_PARTY.md does not record ${want}"
@@ -218,7 +218,7 @@ mutant "a vendored file is edited" C9 'echo "# edit" >> addons/gut/gut.gd'
 mutant "a vendored file is removed" C9 'rm addons/gut/gut.gd'
 mutant "a file is added under addons/gut" C9 'echo x > addons/gut/extra.gd'
 mutant "an .import file is edited" C9 'echo "x=1" >> addons/gut/icon.png.import'
-mutant "the licence is removed" C10 'rm addons/gut/LICENSE.md'
+mutant "the license is removed" C10 'rm addons/gut/LICENSE.md'
 mutant "the version record loses the commit" C11 'sed -i.bak "s/aeb5d4f3f7f0a6c9b5e178876d6c99b791fda605/0000/" THIRD_PARTY.md && rm THIRD_PARTY.md.bak'
 mutant "the version record loses the top supported version" C11 'sed -i.bak "s/4.7.999/x/" THIRD_PARTY.md && rm THIRD_PARTY.md.bak'
 mutant "an image is added" C12 'printf x > icon.png'

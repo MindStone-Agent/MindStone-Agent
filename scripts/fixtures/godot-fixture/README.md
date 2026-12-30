@@ -1,6 +1,6 @@
 # Godot fixture
 
-A small Godot 4.8 project for trying the `godot` skill and the sandbox's Godot. It has a player, three collectibles and one passing test. It has no image or audio files: every shape is a colored rectangle, so there is no asset licence to track.
+A small Godot 4.8 project for trying the `godot` skill and the sandbox's Godot. It has a player, three collectibles and one passing test. It has no image or audio files: every shape is a colored rectangle, so there is no asset license to track.
 
 Copy this folder anywhere, `git init` and commit it, and work in the copy. Do not work in place.
 
@@ -43,6 +43,6 @@ godot --headless --path . --import
 
 That wrote the four `.gd.uid` files and re-saved 13 of GUT's `.import` files in the 4.8 format. A second import from a fresh `.godot/` changes nothing, and starting the editor headless (`--headless --editor --quit`) changes nothing either.
 
-## Licence
+## License
 
-The fixture's own files are part of MindStone Agent. GUT is MIT, by Tom "Butch" Wesley; its licence is `addons/gut/LICENSE.md`.
+The fixture's own files are part of MindStone Agent. GUT is MIT, by Tom "Butch" Wesley; its license is `addons/gut/LICENSE.md`.
