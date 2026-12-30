@@ -1,6 +1,7 @@
 # install-stack.ps1's Godot rules (#656), on any PowerShell (pwsh on Linux or macOS included): the version pattern,
-# -WithGodot and -WithoutGodot together refused, -Uninstall with either refused, and a stored version that isn't one
-# refused before anything is written, naming .env and -WithoutGodot. The functions are read out of install-stack.ps1 with
+# -WithGodot and -WithoutGodot together refused, -Uninstall with either refused, a stored version that isn't one
+# refused before anything is written, naming .env and -WithoutGodot, and an export line of the key refused, naming the
+# form, with or without -WithoutGodot. The functions are read out of install-stack.ps1 with
 # PowerShell's own parser (which also shows the whole file parses), so what runs here is the installer's code. A real
 # -WithGodot install (Docker Desktop) is the Windows leg's, not this test's.
 #   pwsh -NoProfile -File scripts/test-install-godot-rules.ps1
@@ -53,6 +54,14 @@ $before = [IO.File]::ReadAllText((Join-Path $stored '.env'))
 $printed = Invoke-Installer @{ Dir = $stored }
 Check 'a stored MINDSTONE_GODOT_VERSION that is not a version is refused, naming .env and -WithoutGodot, and stops' ($printed.Contains("isn't a Godot version, as 4.8 or 4.8.1. Nothing was changed.") -and $printed.Contains('(from an earlier run; -WithoutGodot removes it)') -and $printed.Contains('STOPPED: The MindStone install stopped')) $printed
 Check 'and .env is left as it was' ([IO.File]::ReadAllText((Join-Path $stored '.env')) -eq $before)
+# A line of the key in a form the installer doesn't read but Docker Compose does: refused before anything is written.
+[IO.File]::WriteAllText((Join-Path $stored '.env'), "COMPOSE_PROJECT_NAME=msatest`nexport MINDSTONE_GODOT_VERSION=4.8`n")
+$before = [IO.File]::ReadAllText((Join-Path $stored '.env'))
+foreach ($run in @(@{ Dir = $stored }, @{ Dir = $stored; WithoutGodot = $true })) {
+    $printed = Invoke-Installer $run
+    Check "an export line of MINDSTONE_GODOT_VERSION is refused, naming the form$(if ($run.ContainsKey('WithoutGodot')) { ' (with -WithoutGodot too)' }), and stops" ($printed.Contains('is written as an export line (export MINDSTONE_GODOT_VERSION=...), a form this installer doesn''t read but Docker Compose does.') -and $printed.Contains('STOPPED: The MindStone install stopped')) $printed
+    Check 'and .env is left as it was' ([IO.File]::ReadAllText((Join-Path $stored '.env')) -eq $before)
+}
 [IO.Directory]::Delete($stored, $true)
 
 if ($failed -gt 0) { Write-Output "$failed check(s) failed."; exit 1 }

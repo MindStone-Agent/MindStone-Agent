@@ -2031,7 +2031,18 @@ MSG
   # flag, else .env (an earlier run), else none; --without-godot removes it. --with-godot stores the version this
   # release pins; a stored version is read back as it is (an update doesn't change it) and refused here when it isn't
   # a version at all. The sandbox's build refuses one sandbox/godot-sha512.txt doesn't pin.
-  local godot_version="" godot_line="" godot_stored
+  local godot_version="" godot_line="" godot_stored godot_odd godot_form
+  # A MINDSTONE_GODOT_VERSION line in a form this installer doesn't read but Compose does (an export, an indent, spaces
+  # around =, a colon) would reach the build unchecked, and --without-godot wouldn't remove it: refused, naming the form.
+  godot_odd="$(grep -E '^[[:space:]]*(export[[:space:]]+)?MINDSTONE_GODOT_VERSION[[:space:]]*[=:]' "${ENV_FILE}" 2>/dev/null | grep -Ev '^MINDSTONE_GODOT_VERSION=' | head -n 1)" || godot_odd=""
+  if [[ -n "${godot_odd}" ]]; then
+    if [[ "${godot_odd}" =~ ^[[:space:]]*export[[:space:]] ]]; then godot_form="an export line (export MINDSTONE_GODOT_VERSION=...)"
+    elif [[ "${godot_odd}" =~ ^[[:space:]] ]]; then godot_form="an indented line (spaces before MINDSTONE_GODOT_VERSION)"
+    elif [[ "${godot_odd}" =~ ^MINDSTONE_GODOT_VERSION[[:space:]]*: ]]; then godot_form="a colon in place of = (MINDSTONE_GODOT_VERSION: ...)"
+    else godot_form="spaces around = (MINDSTONE_GODOT_VERSION = ...)"
+    fi
+    fail "MINDSTONE_GODOT_VERSION in ${ENV_FILE} is written as ${godot_form}, a form this installer doesn't read but Docker Compose does. Write it as MINDSTONE_GODOT_VERSION=<version> at the start of its line, or delete that line. Nothing was changed."
+  fi
   # What .env held before this run: a failed build puts .env back to it, so its error line names this one.
   godot_stored="$(env_get "${ENV_FILE}" MINDSTONE_GODOT_VERSION)"
   if [[ "${with_godot}" == "1" ]]; then
@@ -2649,8 +2660,11 @@ MSG
   done
   # A failed build with Godot (#656): its error line names the version, what .env keeps once it is put back (as it was
   # before this run), and the way back.
+  # A stored value that isn't a version is named as such, not printed, as in the log line.
+  local godot_stored_shown="Godot ${godot_stored}"
+  [[ "${godot_stored}" =~ ${GODOT_VERSION_RE} ]] || godot_stored_shown="a value that isn't a version"
   if [[ -n "${godot_version}" && -n "${godot_stored}" ]]; then
-    FAIL_NOTE=" The sandbox image was being built with Godot ${godot_version}; .env keeps Godot ${godot_stored} from an earlier run (MINDSTONE_GODOT_VERSION in ${ENV_FILE}). If Godot's download or its checksum failed, run the installer again with --without-godot to build without Godot."
+    FAIL_NOTE=" The sandbox image was being built with Godot ${godot_version}; .env keeps ${godot_stored_shown} from an earlier run (MINDSTONE_GODOT_VERSION in ${ENV_FILE}). If Godot's download or its checksum failed, run the installer again with --without-godot to build without Godot."
   elif [[ -n "${godot_version}" ]]; then
     FAIL_NOTE=" The sandbox image was being built with Godot ${godot_version} (--with-godot); .env keeps no Godot choice from this run. If Godot's download or its checksum failed, run the installer again without --with-godot."
   fi

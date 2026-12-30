@@ -1742,9 +1742,26 @@ try {
         # isn't a version at all. The sandbox's build refuses one sandbox/godot-sha512.txt doesn't pin.
         $godotVersion = ''
         $godotLine = ''
+        # A MINDSTONE_GODOT_VERSION line in a form this installer doesn't read but Compose does (an export, an indent, spaces
+        # around =, a colon) would reach the build unchecked, and -WithoutGodot wouldn't remove it: refused, naming the form.
+        if (-not $uninstallMode) {
+            $godotOdd = ''
+            foreach ($line in (Read-EnvLine $S.EnvFile)) {
+                if (-not $godotOdd -and $line -cmatch '\A\s*(export\s+)?MINDSTONE_GODOT_VERSION\s*[=:]' -and -not $line.StartsWith('MINDSTONE_GODOT_VERSION=', [StringComparison]::Ordinal)) { $godotOdd = $line }
+            }
+            if ($godotOdd) {
+                if ($godotOdd -cmatch '\A\s*export\s') { $godotForm = 'an export line (export MINDSTONE_GODOT_VERSION=...)' }
+                elseif ($godotOdd -cmatch '\A\s') { $godotForm = 'an indented line (spaces before MINDSTONE_GODOT_VERSION)' }
+                elseif ($godotOdd -cmatch '\AMINDSTONE_GODOT_VERSION\s*:') { $godotForm = 'a colon in place of = (MINDSTONE_GODOT_VERSION: ...)' }
+                else { $godotForm = 'spaces around = (MINDSTONE_GODOT_VERSION = ...)' }
+                Exit-Install "MINDSTONE_GODOT_VERSION in $($S.EnvFile) is written as $godotForm, a form this installer doesn't read but Docker Compose does. Write it as MINDSTONE_GODOT_VERSION=<version> at the start of its line, or delete that line. Nothing was changed."
+            }
+        }
         # What .env held before this run: a failed build puts .env back to it, so its error line names this one.
         $godotStored = ''
         if (-not $uninstallMode) { $godotStored = Get-EnvValue $S.EnvFile 'MINDSTONE_GODOT_VERSION' }
+        # With -WithGodot refused on Windows, a version already in .env is refused the same way, as -Project's stored folder is.
+        if ($WithGodotRefusal -and -not $WithoutGodot -and $godotStored) { Exit-Install "$WithGodotRefusal MINDSTONE_GODOT_VERSION is set in $($S.EnvFile): run with -WithoutGodot to remove it." }
         if ($WithGodot) {
             $godotVersion = $GodotPinnedVersion
             $godotLine = "Godot in the sandbox: $godotVersion (-WithGodot)"
@@ -2470,8 +2487,11 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             # A failed build with Godot (#656): the error line names the version, what .env keeps once it is put back (as
             # it was before this run), and the way back.
             $godotNote = ''
+            # A stored value that isn't a version is named as such, not printed, as in the log line.
+            $godotStoredShown = "Godot $godotStored"
+            if (-not (Test-GodotVersion $godotStored)) { $godotStoredShown = "a value that isn't a version" }
             if ($godotVersion -and $godotStored) {
-                $godotNote = " The sandbox image was being built with Godot $godotVersion; .env keeps Godot $godotStored from an earlier run (MINDSTONE_GODOT_VERSION in $($S.EnvFile)). If Godot's download or its checksum failed, run the installer again with -WithoutGodot to build without Godot."
+                $godotNote = " The sandbox image was being built with Godot $godotVersion; .env keeps $godotStoredShown from an earlier run (MINDSTONE_GODOT_VERSION in $($S.EnvFile)). If Godot's download or its checksum failed, run the installer again with -WithoutGodot to build without Godot."
             } elseif ($godotVersion) {
                 $godotNote = " The sandbox image was being built with Godot $godotVersion (-WithGodot); .env keeps no Godot choice from this run. If Godot's download or its checksum failed, run the installer again without -WithGodot."
             }

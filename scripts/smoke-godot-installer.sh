@@ -11,11 +11,14 @@
 #   (GI5)  --with-godot with --without-godot is refused, .env unchanged
 #   (GI6)  --uninstall with either flag is refused, naming the choice that stays; --uninstall alone leaves the key
 #   (GI7)  each stored value that isn't a version refuses the re-run before anything is changed, naming .env and
-#          --without-godot; --without-godot then clears it, and --with-godot after that stores 4.8 again
+#          --without-godot; --without-godot then clears it, and --with-godot after that stores 4.8 again; a line of the
+#          key in a form the installer doesn't read (export, indented, spaces around =, a colon) refuses the run, with or
+#          without --without-godot, before anything is changed, naming the form
 #   (GI8)  MINDSTONE_GODOT_VERSION exported in the shell never reaches Compose, and isn't taken for a choice
 #   (GI9)  a failed build with a version stored: the error line names it, .env and --without-godot, and .env still holds
 #          it; with the version from this run's --with-godot only: the line says .env keeps none and to run without
-#          --with-godot, and .env has none; with no Godot: no Godot note
+#          --with-godot, and .env has none; over a stored value that isn't a version: named as such, not printed; with no
+#          Godot: no Godot note
 #   (GI10) compose.yml's sandbox build takes GODOT_VERSION from MINDSTONE_GODOT_VERSION, empty by default, and nothing
 #          else; the installed compose.yml is the checkout's
 #   (GI11) --with-godot over a different stored version (4.7) stores 4.8 and says "(was 4.7)" in the log and the summary;
@@ -62,6 +65,8 @@ done
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi; }
 value() { awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); print }' "$1/.env"; }
 keys() { grep -c "^$2=" "$1/.env" 2>/dev/null || true; }
+# setv DIR VALUE: .env's MINDSTONE_GODOT_VERSION line set to VALUE (any other line of the key removed), mode 600.
+setv() { { grep -v '^MINDSTONE_GODOT_VERSION=' "$1/.env"; printf 'MINDSTONE_GODOT_VERSION=%s\n' "$2"; } >"$1/.env.new" && mv "$1/.env.new" "$1/.env" && chmod 600 "$1/.env"; }
 
 # --- Stand-ins ---------------------------------------------------------------------------------------------------------
 STUB="${TMP_DIR}/bin"; mkdir -p "${STUB}"
@@ -208,6 +213,18 @@ run "${G}" --without-godot
 check "(GI7) --without-godot clears a stored value that isn't one" '[[ "${rc}" == 0 && "$(keys "${G}" MINDSTONE_GODOT_VERSION)" == 0 ]]'
 run "${G}" --with-godot
 check "(GI7) and --with-godot then stores 4.8 again" '[[ "${rc}" == 0 && "$(value "${G}" MINDSTONE_GODOT_VERSION)" == 4.8 && "${out}" == *"${GODOT_LINE}"* ]]'
+# A line of the key in a form the installer doesn't read but Compose does: refused before anything is changed, naming the
+# form, with or without --without-godot (whose env_unset removes only the form the installer writes).
+for form in "export MINDSTONE_GODOT_VERSION=4.8|an export line (export MINDSTONE_GODOT_VERSION=...)" "  MINDSTONE_GODOT_VERSION=4.8|an indented line (spaces before MINDSTONE_GODOT_VERSION)" "MINDSTONE_GODOT_VERSION = 4.8|spaces around = (MINDSTONE_GODOT_VERSION = ...)" "MINDSTONE_GODOT_VERSION: 4.8|a colon in place of = (MINDSTONE_GODOT_VERSION: ...)"; do
+  odd="${form%%|*}"; named="${form#*|}"
+  printf '%s\n' "${odd}" >>"${G}/.env"
+  before="$(sha <"${G}/.env")"
+  for flag in "" --without-godot; do
+    run "${G}" ${flag:+"${flag}"}
+    check "(GI7) a .env line '${odd}' refuses the run${flag:+ with ${flag}} before anything is changed, naming the form" '[[ "${rc}" != 0 && "${out}" == *"MINDSTONE_GODOT_VERSION in ${G}/.env is written as ${named}, a form this installer doesn'"'"'t read but Docker Compose does. Write it as MINDSTONE_GODOT_VERSION=<version> at the start of its line, or delete that line. Nothing was changed."* && "$(sha <"${G}/.env")" == "${before}" ]] && ! grep -qE "^docker compose .* (build|up -d)" "${CALLS}"'
+  done
+  grep -vxF -- "${odd}" "${G}/.env" >"${G}/.env.new" && mv "${G}/.env.new" "${G}/.env" && chmod 600 "${G}/.env"
+done
 
 echo "== (GI9) a failed build with Godot =="
 STUB_BUILD_FAILS=1 run "${G}"
@@ -217,11 +234,14 @@ F9="${S}/f9"
 run "${F9}"
 STUB_BUILD_FAILS=1 run "${F9}" --with-godot
 check "(GI9) a failed build with the version from this run's --with-godot only: .env keeps none, run again without --with-godot" '[[ "${rc}" != 0 && "${out}" == *"Run this again. The sandbox image was being built with Godot 4.8 (--with-godot); .env keeps no Godot choice from this run. If Godot'"'"'s download or its checksum failed, run the installer again without --with-godot."* && "$(keys "${F9}" MINDSTONE_GODOT_VERSION)" == 0 ]]'
+setv "${F9}" "4.8;id"
+STUB_BUILD_FAILS=1 run "${F9}" --with-godot
+check "(GI9) a failed build over a stored value that isn't a version names it as such, not printed" '[[ "${rc}" != 0 && "${out}" == *"The sandbox image was being built with Godot 4.8; .env keeps a value that isn'"'"'t a version from an earlier run (MINDSTONE_GODOT_VERSION in ${F9}/.env)."* && "${out}" != *"4.8;id"* ]]'
+grep -v '^MINDSTONE_GODOT_VERSION=' "${F9}/.env" >"${F9}/.env.new" && mv "${F9}/.env.new" "${F9}/.env" && chmod 600 "${F9}/.env"
 STUB_BUILD_FAILS=1 run "${F9}"
 check "(GI9) a failed build with no Godot has no Godot note" '[[ "${rc}" != 0 && "${out}" == *"docker compose build failed (see above). Run this again."* && "${out}" != *"built with Godot"* ]]'
 
 echo "== (GI11) --with-godot over another stored version moves it, and says so =="
-setv() { { grep -v '^MINDSTONE_GODOT_VERSION=' "$1/.env"; printf 'MINDSTONE_GODOT_VERSION=%s\n' "$2"; } >"$1/.env.new" && mv "$1/.env.new" "$1/.env" && chmod 600 "$1/.env"; }
 W="${S}/w11"
 run "${W}"
 setv "${W}" 4.7
