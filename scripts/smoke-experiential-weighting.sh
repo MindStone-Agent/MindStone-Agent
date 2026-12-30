@@ -1146,11 +1146,14 @@ const unknown13 = await feedback({ memoryId: "memory:memory/no-such-memory.md", 
 const notThere = await feedback({ memoryId: BELL, conversationId: "ew-own-s", outcome: "helped" });
 const madeUp = await feedback({ memoryId: BELL, conversationId: "ew-own-made-up", outcome: "helped" });
 if (unknown13.status !== 404 || notThere.status !== 404 || madeUp.status !== 404 || notThere.text !== unknown13.text || madeUp.text !== unknown13.text) bad.push("G13 a memory that didn't come up in the conversation, or a made-up conversation, should be the unknown 404: " + JSON.stringify([unknown13, notThere, madeUp]));
-// Admin B's turn recalled admin A's learned memory (G5b): listed for B with canMark false; B's click is the unknown 404.
+// Admin B's turn recalled admin A's learned memory (G5b): it isn't in B's list at all (nor its title); B's click is the
+// unknown 404, and A's memory is unchanged.
 const listB13 = await memoriesOf("ew-g5recall-b", adminAs("admin-b"));
-const bTry = await feedback({ memoryId: LEARNED, conversationId: "ew-g5recall-b", outcome: "prevented" }, adminAs("admin-b"));
 const learnedPrevented = fm(learnedFileRel).prevented;
-if (entryOf(listB13, LEARNED)?.canMark !== false || bTry.status !== 404 || bTry.text !== unknown13.text || fm(learnedFileRel).prevented !== learnedPrevented) bad.push("G13 admin B on admin A's memory: " + JSON.stringify([entryOf(listB13, LEARNED), bTry]));
+const bTry = await feedback({ memoryId: LEARNED, conversationId: "ew-g5recall-b", outcome: "prevented" }, adminAs("admin-b"));
+if (listB13.status !== 200 || entryOf(listB13, LEARNED) !== undefined || /mooring|orange/i.test(JSON.stringify(listB13.body)) || bTry.status !== 404 || bTry.text !== unknown13.text || fm(learnedFileRel).prevented !== learnedPrevented) bad.push("G13 admin B on admin A's memory: " + JSON.stringify([listB13.body, bTry]));
+// The precondition: B's own conversation did recall it (G5b), so the list leaves it out by the owner rule.
+if (!rankOf("ew-g5recall-b", LEARNED)) bad.push("G13 the precondition: admin B's conversation recalled admin A's memory");
 // Admin A's view of the same conversation: it isn't A's, so it lists nothing (the key is the caller's).
 const listA13 = await memoriesOf("ew-g5recall-b");
 if (listA13.status !== 200 || listA13.body.memories?.length !== 0) bad.push("G13 another admin's conversation should list nothing for A: " + JSON.stringify(listA13.body));

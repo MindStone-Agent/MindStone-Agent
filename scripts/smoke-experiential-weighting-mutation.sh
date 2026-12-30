@@ -118,7 +118,8 @@ OF16: memory_tool_found in the recall index|packages/mindstone-core/src/memory/s
 OF17: a memory found by the agent's search listed as read|packages/mindstone-gateway/src/agent-data-routes.ts|note(id, metadata.tool === "search" ? "searched" : "read", at)|note(id, metadata.tool === "search" ? "read" : "read", at)
 OF18: canMark doesn't mirror the owner rule|packages/mindstone-gateway/src/agent-data-routes.ts|    if (memory !== undefined && mayWeighMemory(memory, input.callerKey)) item.canMark = true;|    if (memory !== undefined) item.canMark = true;
 OF19: the person's route follows the agent's switch|packages/mindstone-gateway/src/agent-data-routes.ts|    const callerKey = markCallerKey(store, input.userId);\n    const classification|    if (loaded.config?.memory?.experientialWeighting?.agentFeedback === false) return refused(404, { error: NO_MARKABLE_MEMORY }, { reason: "off", target: "memory_feedback" });\n    const callerKey = markCallerKey(store, input.userId);\n    const classification
-OF20: the search's finds not recorded|packages/mindstone-gateway/src/memory-tools.ts|        found("search", Array.isArray(shown)|        found("search", false && Array.isArray(shown)
+OF20: the search's finds not recorded|packages/mindstone-gateway/src/memory-tools.ts|    if (!onFound {PIPE}{PIPE} ids.length === 0) return;|    if (!onFound {PIPE}{PIPE} ids.length === 0 {PIPE}{PIPE} tool === "search") return;
+OF21: another person's memory listed in a conversation's memories|packages/mindstone-gateway/src/agent-data-routes.ts|    if (memory !== undefined && memory.class === "chat" && memory.ownerKey !== input.callerKey && memory.ownerKey !== INSTALL_OWNER_KEY) continue;|    void INSTALL_OWNER_KEY;
 EOT
 
 killed=0

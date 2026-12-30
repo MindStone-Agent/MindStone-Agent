@@ -638,6 +638,9 @@ function conversationMemories(store: AgentDataStore, input: { conversationId: st
   const byMemory = new Map<string, { how: Set<ConversationMemoryHow>; lastAt: string; title?: string; canMark: boolean }>();
   for (const [id, seen] of raw) {
     const memory = resolved.get(id);
+    // Another person's chat-derived memory (recall isn't scoped by person, #71) isn't listed at all, so the list says
+    // nothing about it: only shared memories, the install's and the caller's own, and what isn't weighable.
+    if (memory !== undefined && memory.class === "chat" && memory.ownerKey !== input.callerKey && memory.ownerKey !== INSTALL_OWNER_KEY) continue;
     const memoryId = memory?.memoryId ?? memoryIdOfChunk(id);
     const item = byMemory.get(memoryId) ?? { how: new Set<ConversationMemoryHow>(), lastAt: seen.lastAt, canMark: false };
     for (const how of seen.how) item.how.add(how);
