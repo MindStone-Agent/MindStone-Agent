@@ -1296,6 +1296,32 @@ kill "${embed_pid}" 2>/dev/null || true
 cp "${TEMP_RUNTIME}/config.before-doctor.json" "${CONFIG}"
 stop_gateway
 start_gateway
+# Godot in the sandbox (#656), GW1: a sandbox whose exec server sends its headers for godot --version and then nothing.
+# The route asks Godot beside its other probes with its own 3 s bound, so GET /admin/doctor answers inside the Console's
+# 15 s and sandbox.godot says it couldn't be checked, not that there is no Godot.
+STALL_PORT="$((GATEWAY_PORT + 4))"
+openssl rand -hex 32 >"${TEMP_RUNTIME}/stall-sandbox-token"
+STALL_PORT="${STALL_PORT}" node -e '
+require("http").createServer((req, res) => {
+  if (req.url === "/v1/project") { res.writeHead(200, { "content-type": "application/json" }); return res.end(JSON.stringify({ project: null, mounted: false, gitReadOnly: false, uid: 1000, gid: 1000 })); }
+  res.writeHead(200, { "content-type": "application/x-ndjson" }); res.flushHeaders();
+}).listen(Number(process.env.STALL_PORT), "127.0.0.1")' &
+stall_pid=$!
+stop_gateway
+MINDSTONE_SANDBOX_TOKEN_FILE="${TEMP_RUNTIME}/stall-sandbox-token" MINDSTONE_SANDBOX_URL="http://127.0.0.1:${STALL_PORT}" start_gateway
+started="$(date +%s)"
+doc_code="$(get /admin/doctor)"
+took="$(( $(date +%s) - started ))"
+if [[ "${doc_code}" == 200 ]] && (( took <= 12 )) && grep -qF "Whether the sandbox has Godot couldn't be checked (the sandbox didn't answer within 3 s)" "${BODY}" && ! grep -qF "No Godot in the sandbox image" "${BODY}"; then
+  echo "ok: (GW1) a stalled sandbox: GET /admin/doctor answers in ${took} s, inside the Console's 15 s, and sandbox.godot couldn't be checked"
+else
+  echo "FAIL: (GW1) a stalled sandbox: GET /admin/doctor answered ${doc_code} in ${took} s: $(grep -o '"sandbox.godot"[^}]*' "${BODY}" | head -c 300)"
+  kill "${stall_pid}" 2>/dev/null || true
+  exit 1
+fi
+kill "${stall_pid}" 2>/dev/null || true
+stop_gateway
+start_gateway
 echo "doctor and logs assertions passed"
 
 # 9. Restart from the Console (#90): only a declared supervisor, confirmed by

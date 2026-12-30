@@ -219,15 +219,25 @@ export async function sandboxProjectDoctorResult(env: NodeJS.ProcessEnv = proces
 }
 
 /**
- * The sandbox's answer about Godot (#656): `godot --version` run in it through its exec server. version is the line
- * that reads as a Godot version, or null when the sandbox has no godot command (bash's "command not found", exit 127).
- * Anything else (a refusal such as ENOPROJECT, a sandbox that doesn't answer, a timeout, another exit) couldn't be
- * checked, and says why: it is never read as "no Godot".
+ * The sandbox's answer about Godot (#656): the image's own `godot --version` run in it through its exec server.
+ * version is the line that reads as a Godot version, or null when the image has no Godot (the command's sentinel, exit
+ * 127). Anything else (a refusal such as ENOPROJECT, a sandbox that doesn't answer, a timeout, a broken link, another
+ * exit) couldn't be checked, and says why: it isn't read as "no Godot".
  */
 export type SandboxGodotDoctorResult = { ok: true; version: string | null } | { ok: false; error: string };
 
+/**
+ * The image's Godot: sandbox/install-godot.sh's link (LINK_PATH there), on the sandbox's read-only root. The doctor runs
+ * it by this path, with no PATH lookup, so a `godot` the agent puts in its home folder or npm's bin isn't the one run or
+ * reported (scripts/check-install-godot-parity.mjs holds the two paths equal).
+ */
+export const SANDBOX_GODOT_LINK = "/usr/local/bin/godot";
+/** What the command prints, with exit 127, when the image has no Godot at that path (no link, not a broken one). */
+export const SANDBOX_GODOT_NONE = "MINDSTONE_NO_GODOT";
 /** The fixed command the doctor runs in the sandbox, from /tmp, and how long it may take there (seconds). */
-export const SANDBOX_GODOT_COMMAND = "godot --version";
+export const SANDBOX_GODOT_COMMAND = `if [ -e ${SANDBOX_GODOT_LINK} ] || [ -L ${SANDBOX_GODOT_LINK} ]; then exec ${SANDBOX_GODOT_LINK} --version; fi; echo ${SANDBOX_GODOT_NONE}; exit 127`;
+/** How the command is named in what the doctor says. */
+export const SANDBOX_GODOT_LABEL = "godot --version";
 export const SANDBOX_GODOT_COMMAND_SECONDS = 10;
 /** How long the doctor waits for the sandbox's whole answer (milliseconds). */
 export const SANDBOX_GODOT_TIMEOUT_MS = 15_000;
@@ -270,7 +280,7 @@ export async function sandboxGodotDoctorResult(
       } catch {
         // No JSON body: the status says enough.
       }
-      return { ok: false, error: `the sandbox refused ${SANDBOX_GODOT_COMMAND} (HTTP ${response.status}${code})` };
+      return { ok: false, error: `the sandbox refused ${SANDBOX_GODOT_LABEL} (HTTP ${response.status}${code})` };
     }
     let output = "";
     let exit: number | undefined;
@@ -289,15 +299,17 @@ export async function sandboxGodotDoctorResult(
       else if (message.timeout !== undefined) timedOut = Number(message.timeout);
       else if (typeof message.error === "string") failure = message.error.slice(0, 200);
     }
-    if (timedOut !== undefined) return { ok: false, error: `${SANDBOX_GODOT_COMMAND} didn't finish within ${timedOut} s in the sandbox` };
-    if (failure !== undefined) return { ok: false, error: `the sandbox couldn't run ${SANDBOX_GODOT_COMMAND} (${failure})` };
-    if (exit === 127 && /command not found/.test(output)) return { ok: true, version: null };
+    if (timedOut !== undefined) return { ok: false, error: `${SANDBOX_GODOT_LABEL} didn't finish within ${timedOut} s in the sandbox` };
+    if (failure !== undefined) return { ok: false, error: `the sandbox couldn't run ${SANDBOX_GODOT_LABEL} (${failure})` };
+    // None is only the command's own sentinel with exit 127: a broken link (exit 127, "No such file or directory") or
+    // any other text with exit 127 couldn't be checked.
+    if (exit === 127 && output.trim() === SANDBOX_GODOT_NONE) return { ok: true, version: null };
     if (exit === 0) {
       const version = output.split(/\r?\n/).map((line) => line.trim()).find((line) => line.length <= 80 && GODOT_VERSION_LINE.test(line));
       if (version) return { ok: true, version };
-      return { ok: false, error: `${SANDBOX_GODOT_COMMAND} printed no version this doctor reads` };
+      return { ok: false, error: `${SANDBOX_GODOT_LABEL} printed no version this doctor reads` };
     }
-    return { ok: false, error: exit === undefined ? `the sandbox's answer ended before ${SANDBOX_GODOT_COMMAND} did` : `${SANDBOX_GODOT_COMMAND} exited ${exit} in the sandbox` };
+    return { ok: false, error: exit === undefined ? `the sandbox's answer ended before ${SANDBOX_GODOT_LABEL} did` : `${SANDBOX_GODOT_LABEL} exited ${exit} in the sandbox` };
   } catch (error) {
     const name = error instanceof Error ? error.name : "";
     if (name === "TimeoutError" || name === "AbortError") return { ok: false, error: `the sandbox didn't answer within ${timeoutMs / 1000} s` };
@@ -1144,7 +1156,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       }
     }
     // Godot in the sandbox image (#656), as the sandbox answers godot --version: its version, none, or couldn't be
-    // checked (with the reason). A sandbox that couldn't be asked is never reported as having no Godot.
+    // checked (with the reason). A sandbox that couldn't be asked isn't reported as having no Godot.
     const godot = options.sandboxGodotResult;
     if (godot?.ok && godot.version !== null) {
       check(checks, "info", "sandbox.godot", `Godot in the sandbox: ${godot.version}`, "install-stack.sh --without-godot (install-stack.ps1 -WithoutGodot) builds the sandbox image without it");

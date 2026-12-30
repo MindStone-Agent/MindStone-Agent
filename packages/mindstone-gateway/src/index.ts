@@ -6280,6 +6280,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const timedOut = `timed out after ${DOCTOR_PROBE_MS / 1000} s`;
     // The stack addresses are checked here, without waiting on the doctor's child process.
     const stackAddressChecks = Promise.all(stackAddressDoctorHosts().map(async ({ host, label }) => [host, await stackAddressDoctorResult(host, label)] as const));
+    // Godot in the sandbox (#656): asked now, beside the probes below, with the gateway's own short bound.
+    const sandboxGodotAsk = sandboxGodotDoctorResult(process.env, { timeoutMs: DOCTOR_GODOT_MS, commandSeconds: DOCTOR_GODOT_COMMAND_SECONDS });
     const [providerDiscovery, embeddingProbe, learningProbe, webSearchProbe] = await Promise.all([
       withTimeout(
         (async () => {
@@ -6323,9 +6325,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     } catch (error) {
       if (!(error instanceof McpRegistryError)) throw error;
     }
-    // The project folder (#613): what the sandbox has mounted, asked with its own short deadline.
-    // Godot in the sandbox (#656): godot --version asked of the sandbox, at the same time.
-    const [sandboxProjectResult, sandboxGodotResult] = await Promise.all([sandboxProjectDoctorResult(process.env), sandboxGodotDoctorResult(process.env)]);
+    // The project folder (#613): what the sandbox has mounted, asked with its own short deadline. Godot's answer
+    // (asked above) is in by now or within its own bound.
+    const [sandboxProjectResult, sandboxGodotResult] = await Promise.all([sandboxProjectDoctorResult(process.env), sandboxGodotAsk]);
     const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals, ...(sandboxProjectResult ? { sandboxProjectResult } : {}), ...(sandboxGodotResult ? { sandboxGodotResult } : {}) });
     sendJson(res, 200, {
       ok: true,
@@ -10150,6 +10152,14 @@ wait();`;
 
 /** How long doctor's network probes may take, so GET /admin/doctor answers inside the Console proxy's 15 s timeout (#86). */
 const DOCTOR_PROBE_MS = 8_000;
+/**
+ * The doctor's Godot ask (#656) on this route: 3 s in all, the project check's own default, with 2 s for the command in
+ * the sandbox (godot --version answers in well under a second). It starts with the probes above, so a stalled sandbox
+ * adds nothing past their 8 s: the route waits at most the probes' 8 s, then the project check's 3 s, inside the
+ * Console's 15 s. The CLI's doctor keeps the longer default (15 s).
+ */
+const DOCTOR_GODOT_MS = 3_000;
+const DOCTOR_GODOT_COMMAND_SECONDS = 2;
 /** The most of a log file GET /admin/logs reads from its end. */
 const LOG_TAIL_BYTES = 512 * 1024;
 

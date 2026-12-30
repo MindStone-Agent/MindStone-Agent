@@ -357,10 +357,12 @@ line="$(MINDSTONE_PROJECT_DIR=/home/dev/game ./scripts/mindstone doctor 2>&1 | g
 if [[ -n "$line" ]]; then echo "FAIL: (D7) a native install has no project line"; exit 1; fi
 echo "ok: (D7) a native install has no project line"
 
-# Godot in the sandbox (#656): the doctor runs `godot --version` in the sandbox (POST /v1/exec, a stand-in here, which
-# records what it was asked) and reports one of three states. DG1 a version; DG2 none (the command isn't found); DG3 a
-# refusal (ENOPROJECT), DG4 the command timing out in the sandbox, DG5 a sandbox that doesn't answer in time and DG6 one
-# that is down: each "couldn't be checked", never "no Godot"; DG7 a native install has no Godot line.
+# Godot in the sandbox (#656): the doctor runs the image's /usr/local/bin/godot --version in the sandbox (POST /v1/exec,
+# a stand-in here, which records what it was asked) and reports one of three states. DG1 a version; DG2 none (the
+# command's sentinel, exit 127); DG3 a refusal (ENOPROJECT), DG4 the command timing out in the sandbox, DG5 a sandbox that
+# doesn't answer in time, DG8 a stream error line, DG9 another exit, DG10 a stream with no final line, DG11 exit 127 with
+# bash's "command not found", DG12 a broken link, DG13 exit 0 with no version, DG14 a line that isn't JSON, and DG6 a
+# sandbox that is down: each "couldn't be checked", not "no Godot"; DG7 a native install has no Godot line.
 GODOT_STUB_PORT="$(( ${MINDSTONE_SMOKE_PORT_BASE:-19800} + 148 ))"
 GODOT_STATE="$TMP_DIR/godot-state"; GODOT_ASKED="$TMP_DIR/godot-asked.json"
 SANDBOX_TOKEN="$(cat "$TMP_DIR/sandbox-token")" GODOT_STATE="$GODOT_STATE" GODOT_ASKED="$GODOT_ASKED" PORT="$GODOT_STUB_PORT" node -e '
@@ -376,10 +378,17 @@ require("http").createServer((req, res) => {
     if (state === "refused") { res.writeHead(503, { "content-type": "application/json" }); return res.end(JSON.stringify({ error: "sandbox: the project folder is not mounted as expected", code: "ENOPROJECT" })); }
     if (state === "hang") { res.writeHead(200, { "content-type": "application/x-ndjson" }); res.flushHeaders(); return; }
     res.writeHead(200, { "content-type": "application/x-ndjson" });
+    if (state === "garbage") return res.end("not json\n");
     const lines = [{ k: 1 }];
     if (state === "version") lines.push({ o: b64("4.8.stable.official.6b1d9928d\n") }, { exit: 0 });
-    if (state === "none") lines.push({ o: b64("bash: line 1: godot: command not found\n") }, { exit: 127 });
+    if (state === "none") lines.push({ o: b64("MINDSTONE_NO_GODOT\n") }, { exit: 127 });
     if (state === "timeout") lines.push({ timeout: 10 });
+    if (state === "spawnerror") lines.push({ error: "could not start the command: spawn /bin/bash EACCES" });
+    if (state === "exit2") lines.push({ o: b64("x\n") }, { exit: 2 });
+    if (state === "truncated") lines.push({ o: b64("4.8.stable.official.6b1d9928d\n") });
+    if (state === "oldtext") lines.push({ o: b64("bash: line 1: godot: command not found\n") }, { exit: 127 });
+    if (state === "brokenlink") lines.push({ o: b64("bash: line 1: /usr/local/bin/godot: No such file or directory\n") }, { exit: 127 });
+    if (state === "noversion") lines.push({ o: b64("hello\n") }, { exit: 0 });
     res.end(lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
   });
 }).listen(Number(process.env.PORT), "127.0.0.1");
@@ -405,10 +414,11 @@ echo version >"$GODOT_STATE"
 line="$(godot_doctor env)"; printf '%s\n' "$line"
 dcheck "(DG1) the sandbox has Godot: its version" '\[info\] sandbox\.godot: Godot in the sandbox: 4\.8\.stable\.official\.6b1d9928d'
 asked="$(node -e 'const b = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log([b.command, b.cwd, b.timeoutSeconds].join("|"))' "$GODOT_ASKED" 2>&1 || true)"
-if [[ "$asked" == "godot --version|/tmp|10" ]]; then echo "ok: (DG1) asked with the fixed command, from /tmp, with its own 10 s timeout"; else echo "FAIL: (DG1) asked with the fixed command, from /tmp, with its own 10 s timeout ($asked)"; exit 1; fi
+GODOT_ASK='if [ -e /usr/local/bin/godot ] || [ -L /usr/local/bin/godot ]; then exec /usr/local/bin/godot --version; fi; echo MINDSTONE_NO_GODOT; exit 127'
+if [[ "$asked" == "$GODOT_ASK|/tmp|10" ]]; then echo "ok: (DG1) asked with the fixed command, the image's /usr/local/bin/godot by its path (no PATH lookup), from /tmp, with its own 10 s timeout"; else echo "FAIL: (DG1) asked with the fixed command, the image's /usr/local/bin/godot by its path (no PATH lookup), from /tmp, with its own 10 s timeout ($asked)"; exit 1; fi
 echo none >"$GODOT_STATE"
 line="$(godot_doctor env)"; printf '%s\n' "$line"
-dcheck "(DG2) no godot command in the sandbox: no Godot, and how to add it" '\[info\] sandbox\.godot: No Godot in the sandbox image \(install-stack\.sh --with-godot adds it\)'
+dcheck "(DG2) the image has no Godot (the command's own sentinel, exit 127): no Godot, and how to add it" '\[info\] sandbox\.godot: No Godot in the sandbox image \(install-stack\.sh --with-godot adds it\)'
 echo refused >"$GODOT_STATE"
 line="$(godot_doctor env)"; printf '%s\n' "$line"
 dcheck "(DG3) the sandbox refuses the command (ENOPROJECT): couldn't be checked, with the reason" "\\[warn\\] sandbox\\.godot: Whether the sandbox has Godot couldn't be checked \\(the sandbox refused godot --version \\(HTTP 503, ENOPROJECT\\)\\)"
@@ -421,6 +431,20 @@ echo hang >"$GODOT_STATE"
 line="$(godot_doctor env GODOT_TIMEOUT_MS=1500)"; printf '%s\n' "$line"
 dcheck "(DG5) a sandbox that doesn't answer in time: couldn't be checked, naming the wait" "\\[warn\\] sandbox\\.godot: Whether the sandbox has Godot couldn't be checked \\(the sandbox didn't answer within 1\\.5 s\\)"
 not_none "(DG5) and it isn't reported as no Godot"
+# Every other way the answer can fall short (#656 S2-3), each a warning with its reason and not "no Godot".
+couldnt() { # couldnt STATE NAME REASON: the stand-in answers STATE; the line is "couldn't be checked (REASON...)"
+  echo "$1" >"$GODOT_STATE"
+  line="$(godot_doctor env)"; printf '%s\n' "$line"
+  dcheck "$2" "\\[warn\\] sandbox\\.godot: Whether the sandbox has Godot couldn't be checked \\($3"
+  not_none "$2, and not no Godot"
+}
+couldnt spawnerror "(DG8) a stream error line (a command that couldn't start)" "the sandbox couldn't run godot --version \\(could not start the command"
+couldnt exit2 "(DG9) another exit (2)" "godot --version exited 2 in the sandbox\\)"
+couldnt truncated "(DG10) a stream with no final line" "the sandbox's answer ended before godot --version did\\)"
+couldnt oldtext "(DG11) exit 127 with bash's \"command not found\" (not the sentinel)" "godot --version exited 127 in the sandbox\\)"
+couldnt brokenlink "(DG12) a broken /usr/local/bin/godot link (exit 127, No such file or directory)" "godot --version exited 127 in the sandbox\\)"
+couldnt noversion "(DG13) exit 0 with no version line" "godot --version printed no version this doctor reads\\)"
+couldnt garbage "(DG14) a line that isn't JSON" "the sandbox's answer isn't one this doctor reads\\)"
 kill "$godot_stub" 2>/dev/null || true; wait "$godot_stub" 2>/dev/null || true
 line="$(godot_doctor env)"; printf '%s\n' "$line"
 dcheck "(DG6) a sandbox that is down: couldn't be checked" "\\[warn\\] sandbox\\.godot: Whether the sandbox has Godot couldn't be checked \\(the sandbox can't be reached"
