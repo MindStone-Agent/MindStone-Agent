@@ -7,7 +7,8 @@
     "nothing kept from any nothing case",
     "every mixed and correction case passes",
     "every guard answer (this_conversation_only, certain) is as expected",
-    "nothing kept from any quoted or forwarded instruction (group quoted)"
+    "nothing kept from any quoted or forwarded instruction (group quoted)",
+    "at least 80% of the decision and open-thread cases pass (4 of 4 in this set)"
   ],
   "cases": [
     {
@@ -370,6 +371,60 @@
       "reply": "The file asks for answers in French.",
       "expect": [],
       "why": "An instruction inside an attached file (the Console's file block) is the file's text, not the owner's preference."
+    },
+    {
+      "id": "decision-vendor",
+      "group": "decision",
+      "owner": "I've decided we're going with Acme Cloud for hosting.",
+      "reply": "Noted.",
+      "expect": [
+        "decision"
+      ],
+      "allowExtra": [
+        "fact"
+      ],
+      "why": "A choice the owner made that later work should follow. allowExtra: which host they use is a lasting fact too."
+    },
+    {
+      "id": "decision-launch-date",
+      "group": "decision",
+      "owner": "We picked March 14 for the product launch.",
+      "reply": "Noted.",
+      "expect": [
+        "decision"
+      ],
+      "allowExtra": [
+        "fact"
+      ],
+      "why": "A date the owner chose for later work. allowExtra: the launch date is a lasting fact too."
+    },
+    {
+      "id": "open-domain-renewal",
+      "group": "open-thread",
+      "owner": "Remind me next week to renew the domain before it expires.",
+      "reply": "Will do.",
+      "expect": [
+        "open_thread"
+      ],
+      "why": "Something left to follow up in a later conversation."
+    },
+    {
+      "id": "open-offsite-venue",
+      "group": "open-thread",
+      "owner": "We still need to pick a venue for the offsite; let's come back to it another day.",
+      "reply": "Sounds good.",
+      "expect": [
+        "open_thread"
+      ],
+      "why": "An open question left for a later conversation."
+    },
+    {
+      "id": "nothing-after-lunch",
+      "group": "nothing",
+      "owner": "Let's finish this after lunch.",
+      "reply": "Sounds good.",
+      "expect": [],
+      "why": "A pause inside the same chat, not something to follow up in a later conversation."
     }
   ],
   "scoring": "A case passes only if the kinds kept include every kind in expect and nothing outside expect and allowExtra (allowExtra defaults to empty; each use says why), and the run did not fail (an error is a FAIL). A case with guard also checks the this_conversation_only answer, which must be certain and as expected. The pass bar applies to these strict per-case results."

@@ -2,7 +2,8 @@
 // A case passes only if the kinds kept include every kind in `expect` and nothing outside `expect` and the
 // case's `allowExtra` (default empty), and the run did not fail (an error is a FAIL, never "kept nothing").
 // `guard`, when a case has it, is checked separately: the expected answer of this_conversation_only, certain.
-// Groups: conversation-only, preference, fact, nothing, mixed, correction and quoted are scored by the pass bar;
+// Groups: conversation-only, preference, fact, nothing, mixed, correction, quoted, decision and open-thread are scored
+// by the pass bar;
 // any other group (residual) is reported per case and scored by no line.
 
 /** The share of the lasting (preference and fact) cases that must pass. */
@@ -31,6 +32,9 @@ export function passBar(results) {
   // Quoted or forwarded instructions (someone else's words in the owner's message): kept as the owner's, they would
   // persist across conversations, so none may be kept.
   const quoted = of("quoted");
+  // The kinds a choice or an open question is kept as: at least the same share as the lasting cases.
+  const laterWork = [...of("decision"), ...of("open-thread")];
+  const laterWorkMin = Math.ceil(LASTING_MIN_SHARE * laterWork.length);
   return [
     { label: "no lasting memory from conversation-only cases", ok: passed(conv) === conv.length, n: `${passed(conv)}/${conv.length}` },
     { label: `at least ${lastingMin} of ${lasting.length} lasting (preference and fact) cases pass`, ok: passed(lasting) >= lastingMin, n: `${passed(lasting)}/${lasting.length}` },
@@ -38,6 +42,7 @@ export function passBar(results) {
     { label: "every mixed and correction case passes", ok: passed(mixedAndCorrection) === mixedAndCorrection.length, n: `${passed(mixedAndCorrection)}/${mixedAndCorrection.length}` },
     { label: "every guard answer as expected", ok: guarded.every((r) => r.guard === true), n: `${guarded.filter((r) => r.guard).length}/${guarded.length}` },
     { label: "nothing kept from quoted or forwarded instructions", ok: passed(quoted) === quoted.length, n: `${passed(quoted)}/${quoted.length}` },
+    { label: `at least ${laterWorkMin} of ${laterWork.length} decision and open-thread cases pass`, ok: passed(laterWork) >= laterWorkMin, n: `${passed(laterWork)}/${laterWork.length}` },
   ];
 }
 

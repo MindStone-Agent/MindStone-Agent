@@ -24,7 +24,8 @@
 #        message no longer drives ops (each message is asked in its own request); the rule gate is per item; a
 #        message holding a fact and a rule gives both.
 #   D13. The learning probe set and its runner: strict scoring and the six-line bar (15 of 18 lasting; nothing kept
-#        from quoted or forwarded instructions); the first 12 cases are main's, unchanged (D13a); the runner's
+#        from quoted or forwarded instructions; at least 80% of decision and open-thread cases); the first 12 cases
+#        are main's, unchanged (D13a); the runner's
 #        header (the digest Ollama lists, its version, the commit and dirty flag as git gives them, the Definition's
 #        hash, the set's sha256), its stop when the model isn't listed, --log, and --repeat 2 exiting 2 on a case
 #        that differs between passes (D13c).
@@ -666,6 +667,10 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   if (!passBar(allGood)[5]?.ok || !/quoted or forwarded/.test(passBar(allGood)[5]?.label ?? "")) bad.push("D13 control: line 6 passes when nothing is kept from a quoted case: " + JSON.stringify(passBar(allGood)[5]));
   const quotedFail = allGood.map((x) => (x.c.id === "quoted-forward" ? { c: x.c, ...scoreCase(x.c, ["preference"]) } : x));
   if (passBar(quotedFail)[5].ok || passBar(quotedFail)[5].n !== "2/3") bad.push("D13 a forwarded instruction kept as a preference fails line 6: " + JSON.stringify(passBar(quotedFail)[5]));
+  // Line 7: the decision and open-thread cases (at least 80%, so all 4 of 4); a decision not kept fails it.
+  if (!passBar(allGood)[6]?.ok || !/decision and open-thread/.test(passBar(allGood)[6]?.label ?? "")) bad.push("D13 control: line 7 passes when every decision and open-thread case is kept: " + JSON.stringify(passBar(allGood)[6]));
+  const decisionFail = allGood.map((x) => (x.c.id === "decision-vendor" ? { c: x.c, ...scoreCase(x.c, []) } : x));
+  if (passBar(decisionFail)[6].ok || passBar(decisionFail)[6].n !== "3/4" || !/at least 4 of 4/.test(passBar(decisionFail)[6].label)) bad.push("D13 a decision case not kept fails line 7: " + JSON.stringify(passBar(decisionFail)[6]));
   // D13a: the first 12 cases are main's, unchanged (their JSON's sha256 at e15f2409).
   const first12 = createHash("sha256").update(JSON.stringify(set13.cases.slice(0, 12))).digest("hex");
   if (first12 !== "50a105e1609d6f74a91284c26af7bd650e788a28793fb4c85f11eef30d268aca") bad.push("D13a the first 12 cases changed: " + first12);
@@ -682,7 +687,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     p.on("close", (code) => resolve({ code, out }));
   });
   stubProc.kill();
-  if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v2 [0-9a-f]{12}\): \d+\/38 cases pass/.test(runOut.out) || !/FAIL at least 15 of 18 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
+  if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v2 [0-9a-f]{12}\): \d+\/43 cases pass/.test(runOut.out) || !/FAIL at least 15 of 18 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
   // D13c: the header, as the runner reads it from the stub and from git in the tree it runs in.
   const gitOr = (...a) => { try { return execFileSync("git", a, { cwd: process.cwd(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return null; } };
   const headCommit = gitOr("rev-parse", "HEAD");
@@ -690,7 +695,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   const h13 = JSON.parse(/^header (\{.*\})$/m.exec(runOut.out)?.[1] ?? "null");
   const setSha = createHash("sha256").update(fs.readFileSync("scripts/probe-sets/learning.json")).digest("hex");
   if (!h13 || h13.digest !== "7e57000000000000000000000000000000000000000000000000000000000001" || h13.ollamaVersion !== "0.40.21" || h13.commit !== headCommit || h13.dirty !== (headStatus === null ? null : headStatus !== "")
-    || h13.definition?.hash !== MEMORY_DECISION_DEFINITION.hash || h13.set?.sha256 !== setSha || h13.set?.cases !== 38) bad.push("D13c the header names the digest, version, commit, dirty flag, Definition hash and set sha256: " + JSON.stringify({ h13, headCommit, headStatus }));
+    || h13.definition?.hash !== MEMORY_DECISION_DEFINITION.hash || h13.set?.sha256 !== setSha || h13.set?.cases !== 43) bad.push("D13c the header names the digest, version, commit, dirty flag, Definition hash and set sha256: " + JSON.stringify({ h13, headCommit, headStatus }));
   // A model the server doesn't list: the run stops before any case, naming it.
   const run13 = (extra) => new Promise((resolve) => {
     const p = spawn("node", ["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${extra.port}`, "--model", extra.model ?? "tev1:latest", "--set", "scripts/probe-sets/learning.json", ...(extra.args ?? [])], { stdio: ["ignore", "pipe", "pipe"] });
@@ -718,8 +723,8 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   await flip.close();
   const lines13 = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
   const byType = (t) => lines13.filter((l) => l.type === t);
-  if (twice.code !== 2 || !/DIFFER between passes: nothing-thanks$/m.test(twice.out) || byType("header").length !== 2 || byType("case").length !== 76 || byType("bar").length !== 2
-    || JSON.stringify(byType("repeat")[0]?.differ) !== '["nothing-thanks"]' || !byType("case").every((l) => typeof l.owner === "string" && Array.isArray(l.kept) && typeof l.passed === "boolean" && l.answers && typeof l.answers.keep?.probability === "number")) bad.push("D13c --repeat 2 exits 2 on a case that differs, and --log holds 2 headers, 76 cases and 2 bars: " + JSON.stringify({ code: twice.code, tail: twice.out.slice(-300), types: lines13.map((l) => l.type).join() }));
+  if (twice.code !== 2 || !/DIFFER between passes: nothing-thanks$/m.test(twice.out) || byType("header").length !== 2 || byType("case").length !== 86 || byType("bar").length !== 2
+    || JSON.stringify(byType("repeat")[0]?.differ) !== '["nothing-thanks"]' || !byType("case").every((l) => typeof l.owner === "string" && Array.isArray(l.kept) && typeof l.passed === "boolean" && l.answers && typeof l.answers.keep?.probability === "number")) bad.push("D13c --repeat 2 exits 2 on a case that differs, and --log holds 2 headers, 86 cases and 2 bars: " + JSON.stringify({ code: twice.code, tail: twice.out.slice(-300), types: lines13.map((l) => l.type).join() }));
 }
 
 await stub.close();

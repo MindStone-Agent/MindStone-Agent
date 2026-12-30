@@ -71,6 +71,7 @@ LM12 no digest in the header|scripts/probe-decision.mjs|type: "header", pass, mo
 LM12b a model the server doesn't list is measured anyway|scripts/probe-decision.mjs|    if (!listed {PIPE}{PIPE} typeof listed.digest !== "string" {PIPE}{PIPE} !listed.digest) {|    if (false) {|decision|D13c an unlisted model stops the run
 LM13 differences between passes ignored|scripts/probe-decision.mjs|  if (differ.length) process.exit(2);|  if (false) process.exit(2);|decision|D13c --repeat 2 exits 2
 LM18 nothing kept from quoted instructions not scored|scripts/probe-score.mjs|    { label: "nothing kept from quoted or forwarded instructions", ok: passed(quoted) === quoted.length,|    { label: "nothing kept from quoted or forwarded instructions", ok: true,|decision|D13 a forwarded instruction kept as a preference fails line 6
+LM20 decision and open-thread cases not scored|scripts/probe-score.mjs|ok: passed(laterWork) >= laterWorkMin,|ok: true,|decision|D13 a decision case not kept fails line 7
 LM19 the dirty flag always false|scripts/probe-decision.mjs|dirty: status === null ? null : status !== "",|dirty: false,|decision|D13c the header names the digest
 EOT
 
