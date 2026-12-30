@@ -752,8 +752,9 @@ await group("M", async () => {
   }
 });
 
-// --- MF: the person's own marks (#188): a conversation's memories, and "This helped" / "This prevented a mistake" ---
-await group("MF", async () => {
+// --- MF: the person's own marks (#188): a conversation's memories, and "This helped" / "This prevented a mistake".
+// Defined here beside M and run after OFF (before RS), so each check before it names its own mutants first ---
+const runMF = () => group("MF", async () => {
   const changedBy = (was) => { const now = JSON.parse(snapshot(MEMORY_DIRS)); const old = JSON.parse(was); return [...new Set([...Object.keys(old), ...Object.keys(now)])].filter((f) => old[f] !== now[f]); };
   const logOf = (store) => { const p = join(D, store === "default" ? "logs/memory-weights.jsonl" : `agents/${store}/logs/memory-weights.jsonl`); return existsSync(p) ? readFileSync(p, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []; };
   const A1 = MEM["ua-a1"].memoryId;
@@ -1408,6 +1409,9 @@ await group("OFF", async () => {
     editConfig((c) => { c.multiUser.enabled = true; });
   }
 });
+
+// MF (defined above, beside M).
+await runMF();
 
 // --- RS: #324's reset and the working note's key. The note is read and written under the key the conversation's turns
 // run under (conversationTurnKey): its own key, or with classification on after a reset the rotated one. Last, because
