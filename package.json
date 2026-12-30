@@ -195,6 +195,7 @@
     "smoke:memory-index": "./scripts/smoke-memory-index.sh",
     "smoke:memory-learning": "./scripts/smoke-memory-learning.sh",
     "smoke:working-note": "./scripts/smoke-working-note.sh",
+    "smoke:working-note-mutation": "./scripts/smoke-working-note-mutation.sh",
     "smoke:agent-saves": "./scripts/smoke-agent-saves.sh",
     "smoke:agent-saves-mutation": "./scripts/smoke-agent-saves-mutation.sh",
     "smoke:model-allowlist": "./scripts/smoke-model-allowlist.sh",

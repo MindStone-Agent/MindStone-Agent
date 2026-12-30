@@ -447,7 +447,11 @@ export function workingNoteDecisionInput(input: { messages: WorkingNoteMessage[]
 export type WorkingNoteAddOp = { class: WorkingNoteClass; source_entry_ids: string[]; importance: number };
 export type WorkingNoteCloseOp = { item_id: string; why: WorkingNoteCloseReason };
 export type WorkingNoteOps = { add: WorkingNoteAddOp[]; close: WorkingNoteCloseOp[] };
-export type WorkingNoteOpsFromRun = { ops: WorkingNoteOps; repairs: string[]; rulesRefused: number; uncertain: number };
+/**
+ * `dropped`: the adds past WORKING_NOTE_ADD_MAX that the cap left out, in message order (no text). The ops don't carry
+ * them; the probe set's scorer (scripts/probe-score.mjs) reads them to check which adds the cap dropped.
+ */
+export type WorkingNoteOpsFromRun = { ops: WorkingNoteOps; dropped: WorkingNoteAddOp[]; repairs: string[]; rulesRefused: number; uncertain: number };
 
 /**
  * The answers as ops, in code. An uncertain answer is no change: no add from an uncertain class answer, no close
@@ -499,6 +503,7 @@ export function workingNoteOpsFromRun(run: DecisionRun, input: { messages: Worki
   const ranked = [...candidates].sort((a, b) => (a.class === "rule" ? 0 : 1) - (b.class === "rule" ? 0 : 1) || b.importance - a.importance || a.order - b.order);
   const kept = ranked.slice(0, WORKING_NOTE_ADD_MAX);
   if (ranked.length > kept.length) repairs.push(`dropped ${ranked.length - kept.length} add(s) past the ${WORKING_NOTE_ADD_MAX} per update (rules kept first)`);
+  const dropped: WorkingNoteAddOp[] = ranked.slice(WORKING_NOTE_ADD_MAX).sort((a, b) => a.order - b.order).map(({ order: _order, ...op }) => op);
   const add: WorkingNoteAddOp[] = kept.sort((a, b) => a.order - b.order).map(({ order: _order, ...op }) => op);
   const close: WorkingNoteCloseOp[] = [];
   input.items.forEach((item, j) => {
@@ -507,7 +512,7 @@ export function workingNoteOpsFromRun(run: DecisionRun, input: { messages: Worki
     close.push({ item_id: item.id, why: answer.value as WorkingNoteCloseReason });
   });
   if (rulesRefused) repairs.push(`refused ${rulesRefused} rule(s): a rule needs its own answers certain, from the owner's own words`);
-  return { ops: { add, close }, repairs, rulesRefused, uncertain };
+  return { ops: { add, close }, dropped, repairs, rulesRefused, uncertain };
 }
 
 // --- The writer.

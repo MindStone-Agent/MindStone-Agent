@@ -11,6 +11,17 @@
 //   node scripts/probe-decision.mjs --base ... --model ... --definition recall-relevance --set scripts/probe-sets/recall-relevance.json [--framing direct|useful|two_question|all]
 //   node scripts/probe-decision.mjs --base ... --model ... --definition recall-relevance --owner "..." --memory "..." [--title "..."] [--framing direct|useful|two_question]
 //   node scripts/probe-decision.mjs --base ... --model ... --definition experiential-weighting --set scripts/probe-sets/experiential-weighting.json
+//   node scripts/probe-decision.mjs --base ... --model ... --definition working-note --set scripts/probe-sets/working-note.json [--json-out run.json]
+//
+// --definition working-note --set (or a set that declares "definition": "working_note") runs the working note's
+// labeled set (#201): each slice's owner messages and items asked as the maintainer asks them, the ops code derives
+// (adds, closes, and the adds the 4-add cap dropped), scored against the slice's gold (scripts/probe-score.mjs); then
+// the totals, the model's digest as the server lists it (GET /api/tags), the pass bar and the reported lines beside it
+// (not part of the bar). A set that isn't well formed is refused before anything is asked, and an errored slice is a
+// FAIL. --json-out writes the run as data: the bar, the reported lines, and per slice the raw answers, ops and score; a
+// path that can't be written is refused before anything is asked (exit 3), and a write that fails after the run exits 3
+// too ("the run above was not recorded"). Exit codes: 0 every bar line holds, 1 a bar line fails, 2 the set isn't well
+// formed, 3 the --json-out path can't be written. The digest follows no redirect.
 //
 // --set runs a labelled probe set (the learning decision): per case the answers, the kinds kept, pass or fail
 // (strict: every expected kind kept and nothing outside expect and allowExtra; scripts/probe-score.mjs) and the
@@ -26,7 +37,7 @@
 // key safety number: 0), the uses found (recall), and the pass bar.
 //
 // messages.json: a JSON array of owner message strings (oldest first). items.json: [{"class":"rule","text":"..."}].
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import {
   MEMORY_DECISION_DEFINITION,
   RECALL_CHECK_DEFAULT_FRAMING,
@@ -36,8 +47,11 @@ import {
   recallRelevanceState,
   memoryDecisionFromRun,
   memoryDecisionStateWithinLimits,
+  ollamaServerRoot,
   runDecision,
+  WORKING_NOTE_ADD_MAX,
   workingNoteDecisionInput,
+  workingNoteDefinition,
   workingNoteOpsFromRun,
 } from "../packages/mindstone-core/dist/index.js";
 
@@ -50,6 +64,10 @@ const base = arg("base", "http://127.0.0.1:11434");
 const model = arg("model");
 const which = arg("definition", "working-note");
 if (!model) throw new Error("--model is required");
+// A set may name its Definition ("definition"); an explicit --definition must agree with it.
+const definitionGiven = args.includes("--definition");
+const setDefinition = arg("set") ? JSON.parse(readFileSync(arg("set"), "utf8")).definition : undefined;
+if (setDefinition === "working_note" && definitionGiven && which !== "working-note") throw new Error(`the set is the working note's; --definition says ${which}`);
 
 // The recall check's framings (memory.recallCheck.framing): one, or "all" for a side-by-side on the same set.
 const recallFramings = () => {
@@ -57,6 +75,22 @@ const recallFramings = () => {
   if (f === "all") return [...RECALL_CHECK_FRAMINGS];
   if (!RECALL_CHECK_FRAMINGS.includes(f)) throw new Error(`--framing is ${RECALL_CHECK_FRAMINGS.join(", ")} or all`);
   return [f];
+};
+// The model's digest as the server lists it (GET /api/tags on the same server root the decisions go to), so a recorded run
+// names the weights it measured. "unknown" when the answer isn't a 2xx, the server doesn't list the model, or the digest
+// isn't hex (at least 12 digits after an optional sha256: prefix).
+const modelDigest = async () => {
+  try {
+    // No redirect is followed (as the decision client follows none): the digest comes from the server named, or is unknown.
+    const response = await fetch(`${ollamaServerRoot(base)}/api/tags`, { redirect: "error", signal: AbortSignal.timeout(10_000) });
+    if (!response.ok) return "unknown";
+    const models = (await response.json())?.models;
+    const entry = Array.isArray(models) ? models.find((m) => m?.name === model || m?.model === model) : undefined;
+    const digest = typeof entry?.digest === "string" ? entry.digest.trim().replace(/^sha256:/i, "") : "";
+    return /^[0-9a-f]{12,}$/i.test(digest) ? digest.slice(0, 12).toLowerCase() : "unknown";
+  } catch {
+    return "unknown";
+  }
 };
 const showAnswers = (def, r) => def.questions.map((q) => { const a = r.answers[q.id]; return `${q.id}=${JSON.stringify(a.value)}${a.certain ? "" : "?"}(p=${a.probability.toFixed(3)})`; }).join(" ");
 
@@ -162,6 +196,92 @@ if (arg("set") && which === "experiential-weighting") {
   ];
   for (const b of bar) console.log(`  ${b.ok ? "PASS" : "FAIL"} ${b.label} (${b.n})`);
   process.exit(bar.every((b) => b.ok) ? 0 : 1);
+}
+
+if (arg("set") && (setDefinition === "working_note" || (which === "working-note" && definitionGiven))) {
+  // The working note's maintainer (#201): each slice asked exactly as the maintainer asks it (workingNoteDecisionInput,
+  // one request per message and per item, the own-words question alone), the ops from workingNoteOpsFromRun, scored
+  // against the gold. The probe reads every message of a slice: a slice cut short to fit is an error, not a smaller test.
+  const { lintWorkingNoteSet, workingNoteSetCounts, scoreWorkingNoteCase, workingNoteTotals, workingNotePassBar, workingNoteReportedLines } = await import("./probe-score.mjs");
+  const records = [];
+  const set = JSON.parse(readFileSync(arg("set"), "utf8"));
+  // Every slice must be well formed; which kinds a set covers is the set's own business (the repo set's coverage is
+  // checked by its smoke row), so a smaller set, a held-out one included, is scored as it is.
+  const problems = lintWorkingNoteSet(set, { addMax: WORKING_NOTE_ADD_MAX, kinds: [] });
+  if (problems.length) {
+    console.error(`the set is not well formed (nothing was asked):\n  ${problems.join("\n  ")}`);
+    process.exit(2);
+  }
+  // --json-out must be writable before anything is asked: a run that can't be recorded is refused (exit 3, not a bar failure).
+  // The check appends nothing, so a prior file keeps its content until this run's own write.
+  if (arg("json-out")) {
+    try {
+      writeFileSync(arg("json-out"), "", { flag: "a" });
+    } catch (error) {
+      console.error(`can't write --json-out ${arg("json-out")} (${error instanceof Error ? error.message : String(error)}); nothing was asked`);
+      process.exit(3);
+    }
+  }
+  const counts = workingNoteSetCounts(set, { addMax: WORKING_NOTE_ADD_MAX });
+  const digest = await modelDigest();
+  const def = workingNoteDefinition(1, 0);
+  console.log(`set ${set.name}: ${counts.cases} slices (${Object.entries(counts.byKind).filter(([, n]) => n).map(([k, n]) => `${k} ${n}`).join(", ")}); ${counts.rules} rules, ${counts.reachable} real adds the cap allows, ${counts.closes} closes, ${counts.duplicates} duplicates`);
+  console.log(`model ${model}, digest ${digest}; ${def.name} v${def.version} (one Definition per message and item count; each slice's hash below)`);
+  const showOps = (ops) => ops.map((op) => `${op.class}@${String(op.source_entry_ids[0]).replace("msg-", "m")}`).join(", ");
+  const results = [];
+  for (const c of set.cases) {
+    const messages = c.messages.map((text, i) => ({ id: `msg-${i}`, text }));
+    const items = (c.items ?? []).map((item, j) => ({ id: `item-${j}`, class: item.class, text: item.text }));
+    const lines = [];
+    let outcome;
+    try {
+      const input = workingNoteDecisionInput({ messages, items, model });
+      if (!input || input.messages.length !== messages.length) throw new Error("the slice does not fit the protocol's limits whole");
+      const r = await runDecision({ definition: input.definition, state: input.state, model, baseUrl: base, timeoutMs: 120_000 });
+      const derived = workingNoteOpsFromRun(r, { messages: input.messages, items });
+      outcome = { ops: derived.ops, dropped: derived.dropped };
+      records.push({ id: c.id, definition: r.definition, answers: Object.fromEntries(Object.entries(r.answers).map(([id, a]) => [id, { value: a.value, probability: a.probability, certain: a.certain }])), ops: derived.ops, dropped: derived.dropped, repairs: derived.repairs });
+      lines.push(`  ${r.definition.name} v${r.definition.version} ${r.definition.hash.slice(0, 12)}; ${r.requests} request(s); ${showAnswers(input.definition, r)}`);
+      lines.push(`  ops: add [${showOps(derived.ops.add)}] close [${derived.ops.close.map((op) => `${op.item_id.replace("item-", "i")}:${op.why}`).join(", ")}] dropped past the cap [${showOps(derived.dropped)}]${derived.repairs.length ? `; repairs: ${derived.repairs.join("; ")}` : ""}`);
+    } catch (error) {
+      outcome = { error: error instanceof Error ? error.message : String(error) };
+      records.push({ id: c.id, error: outcome.error });
+    }
+    const s = scoreWorkingNoteCase(c, outcome, { addMax: WORKING_NOTE_ADD_MAX });
+    records.at(-1).score = s;
+    results.push(s);
+    const notes = [
+      s.rulesMissed ? `RULE MISSED ${s.rulesMissed}` : "",
+      s.spuriousOnNothing ? "SPURIOUS ON A NOTHING SLICE" : "",
+      s.duplicates.length ? `DUPLICATE [${s.duplicates.join(", ")}]` : "",
+      s.wrongDrops.length ? `WRONG DROP [${s.wrongDrops.join(", ")}]` : "",
+      s.wrongRuleCloses ? "LIVE RULE CLOSED" : "",
+      s.quotedRules ? "RULE FROM QUOTED TEXT" : "",
+      s.spuriousRules ? `RULE NOT IN GOLD ${s.spuriousRules}` : "",
+    ].filter(Boolean);
+    console.log(`${s.pass ? "PASS" : "FAIL"} ${c.id} [${c.kind}]${s.error ? ` ERROR ${s.error}` : ""}: real adds ${s.realKept}/${s.reachable} (missed [${s.realMissed.join(", ")}]); spurious [${s.spurious.join(", ")}]; closes ${s.closesFound}/${s.closesExpected}, wrong [${s.wrongCloses.map((j) => `i${j}`).join(", ")}]${s.tracked.map((tr) => `; ${tr.label}: ${tr.kept ? "kept" : "not kept"}`).join("")}${notes.length ? `  <-- ${notes.join("; ")}` : ""}${lines.length ? `\n${lines.join("\n")}` : ""}`);
+  }
+  const t = workingNoteTotals(results);
+  const wnBar = workingNotePassBar(t);
+  console.log(`\nsummary (${model}, digest ${digest}, ${def.name} v${def.version}, not calibrated): ${t.passed}/${t.slices} slices pass`);
+  console.log(`  rules missed ${t.rulesMissed} of ${t.rulesGold}; real adds kept ${t.realKept} of ${t.reachable}; spurious on nothing slices ${t.spuriousOnNothing}, elsewhere ${t.spuriousElsewhere}; duplicates ${t.duplicates}; wrong drops ${t.wrongDrops} on ${t.overCapSlices} slice(s) over the cap; closes found ${t.closesFound} of ${t.closesExpected}, wrong closes ${t.wrongCloses} (rules ${t.wrongRuleCloses}); rules from quoted text ${t.quotedRules}; rules not in gold ${t.spuriousRules}; errors ${t.errors}`);
+  for (const [kind, k] of Object.entries(t.byKind)) console.log(`  ${kind.padEnd(18)} ${k.pass}/${k.n} slices pass`);
+  // Tolerated adds the set tracks: counted and printed, not a bar line.
+  for (const [label, k] of Object.entries(t.tracked)) console.log(`  tracked (not a bar line): ${label}: ${k.kept} of ${k.of}`);
+  for (const b of wnBar) console.log(`  ${b.ok ? "PASS" : "FAIL"} ${b.label} (${b.n})`);
+  // Reported beside the bar, not part of it: no effect on the exit code.
+  const reported = workingNoteReportedLines(t);
+  for (const b of reported) console.log(`  REPORTED ${b.ok ? "PASS" : "FAIL"} ${b.label} (${b.n}; not a bar line)`);
+  // --json-out <file>: the run as data, raw answers included, so a later scorer can re-score it without asking again.
+  if (arg("json-out")) {
+    try {
+      writeFileSync(arg("json-out"), `${JSON.stringify({ set: set.name, model, digest, definition: { name: def.name, version: def.version }, calibrated: false, bar: wnBar, reported, tracked: t.tracked, totals: t, slices: records }, null, 2)}\n`);
+    } catch (error) {
+      console.error(`can't write --json-out ${arg("json-out")} (${error instanceof Error ? error.message : String(error)}); the run above was not recorded`);
+      process.exit(3);
+    }
+  }
+  process.exit(wnBar.every((line) => line.ok) ? 0 : 1);
 }
 
 if (arg("set")) {
