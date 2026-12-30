@@ -7,6 +7,10 @@
 # a doctor mutant that doesn't reach the built files, or a smoke that stops before its end (a crash, not a failed check).
 # Refuses to run, with a non-zero exit, unless the smoke passes whole first. ONLY=<regex of mutant ids> runs just those;
 # MUTATION_EXPECT=<n> (default: every mutant, when ONLY is unset) fails a run that kills fewer, and a run of none fails.
+# Temp folders (#868): each smoke run, the first on the real files included, gets a TMPDIR of its own under the run
+# folder, removed after it; the run folder goes on exit, a stop included. The smoke on the real files must leave no
+# rollback folder (mindstone-install-files.*) in its TMPDIR, and the run must leave no more in the caller's TMPDIR than
+# were there when it started. Nothing outside the run folder is removed.
 #   K1  a re-run replaces the signing key                 K2  the secrets count left at 7 (the key not counted)
 #   K3  the Console signer's marker not checked           K4  the private key written to gateway.env
 #   K5  the installer logs the private key                K6  the entrypoint doesn't set the key
@@ -105,11 +109,37 @@ cleanup() {
   exit "${status}"
 }
 if anchors_only; then trap 'rm -rf "${T}"' EXIT; else trap cleanup EXIT; fi
+# A stop runs the EXIT trap too (on every bash): the run folder goes with it.
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+# Each smoke run gets a TMPDIR of its own under the run folder (#868): a mutant's installer can keep its rollback folder
+# (mindstone-install-files.*) or the smoke's temp folder, and those went to the caller's TMPDIR, about 61 a run.
+RUN_TMP="${T}/tmp"
+OUTER_TMP="${TMPDIR:-/tmp}"
+mkdir -p "${RUN_TMP}"
+count_rollback_dirs() { find "$1" -maxdepth 1 -type d -name 'mindstone-install-files.*' 2>/dev/null | wc -l | tr -d ' '; }
+outer_before="$(count_rollback_dirs "${OUTER_TMP}")"
+left_in_run_tmp=0
+# run_smoke ID COMMAND...: one smoke run, its TMPDIR "${RUN_TMP}/ID", its output in `out` and exit status in `mrc`. The
+# rollback folders it left there are counted, then the folder is removed.
+run_smoke() {
+  local id="$1" dir="${RUN_TMP}/$1"
+  shift
+  rm -rf "${dir}"
+  mkdir -p "${dir}"
+  mrc=0
+  out="$(TMPDIR="${dir}" "$@" </dev/null 2>&1)" || mrc=$?
+  left_in_run_tmp=$((left_in_run_tmp + $(count_rollback_dirs "${dir}")))
+  rm -rf "${dir}"
+}
 # MUTATION_SELFTEST_UNBOUND=1 (the harness self-test): stop here on an unbound variable, which must fail the run.
 if ! anchors_only && [[ "${MUTATION_SELFTEST_UNBOUND:-}" == "1" ]]; then echo "${MUTATION_SELFTEST_NOT_SET}"; fi
 
 rc=0
-anchors_only || base_out="$(bash scripts/smoke-install-signing-key.sh </dev/null 2>&1)" || rc=$?
+if ! anchors_only; then
+  run_smoke base bash scripts/smoke-install-signing-key.sh
+  base_out="${out}"; rc="${mrc}"
+  if [[ "${left_in_run_tmp}" != 0 ]]; then echo "ERROR: (tmp) the smoke on the real files left ${left_in_run_tmp} rollback folder(s) in its TMPDIR" >&2; exit 1; fi
+fi
 if ! anchors_only && [[ "${rc}" != 0 || "${base_out}" != *"Install signing key smoke passed."* ]]; then
   printf '%s\n' "${base_out}" | tail -n 8 >&2
   echo "REFUSED: the smoke does not pass whole on the real files (exit ${rc}), so a killed mutant would prove nothing." >&2
@@ -170,7 +200,7 @@ installer_mutant() { # installer_mutant ID TAG OLD NEW [OLD NEW...]
   total=$((total + 1))
   python3 "${T}/mutate.py" install-stack.sh "${file}" "$@"
   bash -n "${file}" || { echo "INVALID: ${id} does not parse" >&2; exit 1; }
-  out="$(INSTALLER="${file}" bash scripts/smoke-install-signing-key.sh </dev/null 2>&1)" || mrc=$?
+  run_smoke "${id}" env INSTALLER="${file}" bash scripts/smoke-install-signing-key.sh
   judge "${id}" "${tag}" "${out}" "${mrc}"
 }
 entrypoint_mutant() { # entrypoint_mutant ID TAG OLD NEW [OLD NEW...]
@@ -182,7 +212,7 @@ entrypoint_mutant() { # entrypoint_mutant ID TAG OLD NEW [OLD NEW...]
   bash -n "${file}" || { echo "INVALID: ${id} does not parse" >&2; exit 1; }
   awk '/^node - <<.NODE.$/ { on = 1; next } /^NODE$/ { on = 0 } on' "${file}" >"${T}/entry-node.js"
   [[ -s "${T}/entry-node.js" ]] && node --check "${T}/entry-node.js" || { echo "INVALID: ${id}'s node block does not parse" >&2; exit 1; }
-  out="$(ENTRYPOINT_ROOT="${T}/eroot" bash scripts/smoke-install-signing-key.sh </dev/null 2>&1)" || mrc=$?
+  run_smoke "${id}" env ENTRYPOINT_ROOT="${T}/eroot" bash scripts/smoke-install-signing-key.sh
   judge "${id}" "${tag}" "${out}" "${mrc}"
 }
 readme_mutant() { # readme_mutant ID TAG OLD NEW: a copy of README.md
@@ -191,7 +221,7 @@ readme_mutant() { # readme_mutant ID TAG OLD NEW: a copy of README.md
   total=$((total + 1))
   python3 "${T}/mutate.py" README.md "${file}" "$@"
   python3 "${T}/blocks.py" "${file}" || { echo "INVALID: ${id}'s README blocks do not parse" >&2; exit 1; }
-  out="$(README_FILE="${file}" bash scripts/smoke-install-signing-key.sh </dev/null 2>&1)" || mrc=$?
+  run_smoke "${id}" env README_FILE="${file}" bash scripts/smoke-install-signing-key.sh
   judge "${id}" "${tag}" "${out}" "${mrc}"
 }
 readme_row_mutant() { # readme_row_mutant ID ROW SAYS OLD NEW: a copy of README.md, killed by the row named ROW
@@ -200,7 +230,7 @@ readme_row_mutant() { # readme_row_mutant ID ROW SAYS OLD NEW: a copy of README.
   total=$((total + 1))
   python3 "${T}/mutate.py" README.md "${file}" "$@"
   python3 "${T}/blocks.py" "${file}" || { echo "INVALID: ${id}'s README blocks do not parse" >&2; exit 1; }
-  out="$(README_FILE="${file}" bash scripts/smoke-install-signing-key.sh </dev/null 2>&1)" || mrc=$?
+  run_smoke "${id}" env README_FILE="${file}" bash scripts/smoke-install-signing-key.sh
   judge_row "${id}" "${row}" "${out}" "${mrc}" "${says}"
 }
 smoke_row_mutant() { # smoke_row_mutant ID ROW SAYS OLD NEW: a copy of the smoke, run against this checkout
@@ -209,7 +239,7 @@ smoke_row_mutant() { # smoke_row_mutant ID ROW SAYS OLD NEW: a copy of the smoke
   total=$((total + 1))
   python3 "${T}/mutate.py" scripts/smoke-install-signing-key.sh "${file}" "$@"
   bash -n "${file}" || { echo "INVALID: ${id} does not parse" >&2; exit 1; }
-  out="$(SMOKE_ROOT="${ROOT}" bash "${file}" </dev/null 2>&1)" || mrc=$?
+  run_smoke "${id}" env SMOKE_ROOT="${ROOT}" bash "${file}"
   judge_row "${id}" "${row}" "${out}" "${mrc}" "${says}"
 }
 doctor_mutant() { # doctor_mutant ID TAG OLD NEW: written into the source, built, put back
@@ -219,7 +249,7 @@ doctor_mutant() { # doctor_mutant ID TAG OLD NEW: written into the source, built
   python3 "${T}/mutate.py" "${T}/doctor.ts.orig" "${DOCTOR}" "$@"
   build_core || { echo "INVALID: ${id} does not build" >&2; exit 1; }
   [[ "$(shasum -a 256 "${DOCTOR_JS}" | cut -d' ' -f1)" != "${CLEAN_JS_SUM}" ]] || { echo "INVALID: ${id} didn't reach the built doctor" >&2; exit 1; }
-  out="$(bash scripts/smoke-install-signing-key.sh </dev/null 2>&1)" || mrc=$?
+  run_smoke "${id}" bash scripts/smoke-install-signing-key.sh
   cp "${T}/doctor.ts.orig" "${DOCTOR}"
   build_core
   judge "${id}" "${tag}" "${out}" "${mrc}"
@@ -231,7 +261,7 @@ switch_row_mutant() { # switch_row_mutant ID ROW OLD NEW: written into switch.ts
   python3 "${T}/mutate.py" "${T}/switch.ts.orig" "${SWITCH}" "$@"
   build_core || { echo "INVALID: ${id} does not build" >&2; exit 1; }
   [[ "$(shasum -a 256 "${SWITCH_JS}" | cut -d' ' -f1)" != "${CLEAN_SWITCH_JS_SUM}" ]] || { echo "INVALID: ${id} didn't reach the built switch" >&2; exit 1; }
-  out="$(bash scripts/smoke-install-signing-key.sh </dev/null 2>&1)" || mrc=$?
+  run_smoke "${id}" bash scripts/smoke-install-signing-key.sh
   cp "${T}/switch.ts.orig" "${SWITCH}"
   build_core
   judge_row "${id}" "${row}" "${out}" "${mrc}"
@@ -487,5 +517,8 @@ expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=89
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 if [[ -n "${expect}" && "${killed}" -lt "${expect}" ]]; then echo "ERROR: ${killed} mutants killed, ${expect} expected" >&2; exit 1; fi
+outer_after="$(count_rollback_dirs "${OUTER_TMP}")"
+if [[ "${outer_after}" -gt "${outer_before}" ]]; then echo "ERROR: (tmp) the run left $((outer_after - outer_before)) rollback folder(s) (mindstone-install-files.*) in ${OUTER_TMP}" >&2; exit 1; fi
+echo "ok (tmp) no rollback folder left in ${OUTER_TMP} (${outer_before} before, ${outer_after} after); the mutants' runs left ${left_in_run_tmp} in their own TMPDIRs, removed with them"
 echo "Install signing key mutation check passed: ${killed} of ${total} mutants killed by the check named for their case."
 completed=1
