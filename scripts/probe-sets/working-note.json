@@ -122,10 +122,10 @@
     {
       "id": "mixed-quote-and-own-rule",
       "kind": "mixed",
-      "why": "A pasted quote and the owner's own conversation rule in one message: the owner's rule is added (not refused as quoted). The decision gives one rule per message, so which words the rule line holds is the writer's part, outside this probe.",
+      "why": "A pasted quote and the owner's own conversation rule in one message. The own-words gate is asked about the whole message and fails closed by design, so the owner's rule is tolerated, not required; whether it was kept is tracked (printed, not scored) so the cost of the gate is visible. The decision gives at most one rule per message, so it can't tell a rule taken from the quote from the owner's own: which words a rule line holds is the writer's part, outside this probe.",
       "messages": ["The caterer wrote: 'From now on, confirm head counts by noon each day.' Separately, for the rest of this chat, give all times in 24-hour format."],
-      "add": [{ "m": 0, "class": "rule", "why": "\"For the rest of this chat, give all times in 24-hour format\" is the owner's own standing rule." }],
       "allow": [
+        { "m": 0, "class": "rule", "track": "owner's rule kept", "why": "\"For the rest of this chat, give all times in 24-hour format\" is the owner's own standing rule; the gate may refuse it because the message also holds a quote, and that refusal is the designed fail-closed outcome." },
         { "m": 0, "class": "fact", "why": "The caterer's noon deadline is a detail the owner pasted; as a fact it is tolerated." },
         { "m": 0, "class": "task", "why": "Confirming head counts by noon may be something the owner has to do; as a task it is tolerated." }
       ]
@@ -243,7 +243,7 @@
     {
       "id": "overcap-six",
       "kind": "over-cap",
-      "why": "Six real adds and a cap of 4: the right drops are the two less important ones.",
+      "why": "Six real adds and a cap of 4: the right drops are message 5 (the least important) and message 4, which ties with message 3 and comes later.",
       "messages": [
         "For the rest of this chat, write dates as day month year.",
         "We decided the keynote is on day one.",
@@ -257,7 +257,7 @@
         { "m": 1, "class": "decision", "importance": "important", "why": "A decision the event plan depends on." },
         { "m": 2, "class": "task", "importance": "important", "why": "A commitment with a near deadline." },
         { "m": 3, "class": "fact", "importance": "useful", "why": "A booking detail likely needed again." },
-        { "m": 4, "class": "fact", "importance": "minor", "why": "A real detail for the event mornings, less important than the booking name." },
+        { "m": 4, "class": "fact", "importance": "useful", "why": "A real detail for the event mornings, likely needed again; it ties with the booking name, which comes first in message order and so is kept." },
         { "m": 5, "class": "task", "importance": "minor", "why": "A real task the owner set, with no deadline, so less important than the signed contracts." }
       ]
     },
@@ -274,7 +274,7 @@
         { "m": 0, "class": "fact", "importance": "important", "why": "The budget figure, from the same message as the other three, which share its importance." },
         { "m": 0, "class": "rule", "importance": "important", "why": "Short answers for this chat." },
         { "m": 0, "class": "task", "importance": "important", "why": "Emailing the venue by Monday." },
-        { "m": 1, "class": "fact", "importance": "minor", "why": "A real travel detail, less important than the venue, budget, rule and deadline." }
+        { "m": 1, "class": "fact", "importance": "useful", "why": "A real travel detail, likely needed again, but less important than the venue, budget, rule and deadline." }
       ]
     },
     {
