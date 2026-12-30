@@ -22,13 +22,21 @@
 #   D3 also (#856): the refusal leaves its project's networks and labeled volume (docker compose run made them;
 #      compose.yml was put back), and its cleanup removes every network, container and volume of its project, but not
 #      a decoy network labeled with another project whose name starts with this one's
+#   D7 an install whose compose.override.yml gives the gateway its own image name (#842): installed with
+#      --users-agents on; the override written and the installer run again with --users-agents on (the value it has),
+#      so the step reads the volume in the override's image just built: it finishes saying they are already on, and the
+#      gateway runs that image. Then the stack taken down with the override's image kept and Compose's own
+#      <project>-gateway removed, and the installer run with --users-agents off: Users' agents are read as on through
+#      the override's image before anything is written, so it is refused with the existing-install sentence before any
+#      build (an installer that reads only <project>-gateway can't read them there, and builds first); the volume's
+#      config is unchanged
 #   D6 the run's cleanup (#856): before it, the run's projects have networks, containers and volumes; after it, no
 #      network, container or volume of any of them is left
 # Every container, volume, network and image a project makes is removed on exit, whether or not its compose.yml is
 # there: compose down when it is, then its containers, networks and volumes by the project label, which Docker matches
 # exactly, and its images by their own tags (SMOKE_KEEP=1 keeps them, and skips D3's cleanup checks and D6). Project
 # names end in SMOKE_RUN_ID, else this shell's PID and 8 random hex digits. SMOKE_ONLY=D3 runs D3 alone (the mutation
-# suite's run). Ports:
+# suite's run); SMOKE_ONLY=D7 runs D7 alone. Ports:
 # MINDSTONE_SMOKE_PORT_BASE+21 to +28 on 127.0.0.1, which must be free. Each check prints "ok:" or "FAIL <row>:"; any
 # FAIL exits 1; the last line is "Installer users agents Docker smoke test passed." only when every check passed.
 #   CONSOLE_SOURCE=<mindstone-console checkout> MINDSTONE_SMOKE_PORT_BASE=<base> scripts/smoke-installer-users-agents-docker.sh
@@ -41,9 +49,9 @@ CONSOLE="$(cd -P "${CONSOLE_SOURCE}" && pwd -P)"
 docker compose version >/dev/null 2>&1 || { echo "FAIL: Docker Compose is needed" >&2; exit 1; }
 WORK="$(cd -P "$(mktemp -d "${TMPDIR:-/tmp}/mindstone-installer-users-agents-docker.XXXXXX")" && pwd -P)"
 BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
-# SMOKE_ONLY=D3 runs D3 alone, with its cleanup checks: the mutation suite's run (#856).
+# SMOKE_ONLY=D3 runs D3 alone, with its cleanup checks: the mutation suite's run (#856). SMOKE_ONLY=D7 runs D7 alone.
 ONLY="${SMOKE_ONLY:-}"
-[[ -z "${ONLY}" || "${ONLY}" == D3 ]] || { echo "FAIL: SMOKE_ONLY can only be D3" >&2; exit 1; }
+[[ -z "${ONLY}" || "${ONLY}" == D3 || "${ONLY}" == D7 ]] || { echo "FAIL: SMOKE_ONLY can only be D3 or D7" >&2; exit 1; }
 # The end of every project name: two runs on one Docker host never share one, even from different PID namespaces or
 # after a PID is reused (#856).
 RUN="${SMOKE_RUN_ID:-$$-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')}"
@@ -176,6 +184,7 @@ check D5 "the volume's config is byte for byte as it was" '[[ "${cfg5}" != unrea
 check D5 "the migration marker is byte for byte as it was" '[[ "${marker5}" != unread && "$(gw_sum "${P1}" admin/multi-user-migration.json)" == "${marker5}" ]]'
 fi
 
+if [[ -z "${ONLY}" || "${ONLY}" == D3 ]]; then
 echo "== D3 a fresh install with --users-agents on and a Console that can't sign =="
 OLD_CONSOLE="${WORK}/console-unsigned"
 mkdir -p "${OLD_CONSOLE}"
@@ -208,6 +217,35 @@ if [[ "${SMOKE_KEEP:-}" != "1" ]]; then
   docker network rm "${DECOY}" >/dev/null 2>&1 || true
 else
   echo "skipped: D3's cleanup checks (SMOKE_KEEP=1 keeps the projects)"
+fi
+fi
+
+if [[ -z "${ONLY}" || "${ONLY}" == D7 ]]; then
+echo "== D7 an install whose compose.override.yml names the gateway's image (#842) =="
+P7="ua-docker-image-${RUN}"
+# The override's name starts with the project's, so the cleanup's tag match removes it with the project's images.
+GW7="${P7}-renamed-gateway:842"
+# vol_sum PROJECT PATH: the sha256 of a file in the gateway's volume (data folder), read without the stack, or "unread".
+vol_sum() {
+  local tmp="${WORK}/vol_sum.out"
+  if docker run --rm --network none -v "$1_gateway-runtime:/v:ro" --entrypoint cat node:24-bookworm-slim "/v/data/$2" >"${tmp}" 2>/dev/null && [[ -s "${tmp}" ]]; then shasum -a 256 <"${tmp}" | cut -c1-64; else echo unread; fi
+  rm -f "${tmp}"
+}
+install "${P7}" "${CONSOLE}" 27 --users-agents on
+check D7 "the first install finishes, with Users' agents on" '[[ "${rc}" == 0 ]] && gw_file "${P7}" config.json | json "c.multiUser.enabled === true"'
+printf 'services:\n  gateway:\n    image: %s\n' "${GW7}" >"${WORK}/${P7}/compose.override.yml"
+install "${P7}" "${CONSOLE}" 27 --users-agents on
+check D7 "with the override, a rerun with --users-agents on finishes, saying they are already on and nothing was changed" '[[ "${rc}" == 0 && "${out}" == *"Users'"'"' agents are already on here (--users-agents), so nothing was changed."* && "${out}" != *"couldn'"'"'t be read"* ]]'
+check D7 "the gateway runs the override's image" '[[ "$(docker inspect -f "{{.Config.Image}}" "$(dcp "${P7}" ps -q gateway 2>/dev/null)" 2>/dev/null)" == "${GW7}" ]]'
+# docker compose down (the volume and the override's image stay), then Compose's own name for the gateway image removed:
+# the override's image is the only gateway image left to read the volume with.
+dcp "${P7}" down >/dev/null 2>&1 || true
+docker image rm "${P7}-gateway" >/dev/null 2>&1 || true
+cfg7="$(vol_sum "${P7}" config.json)"
+check D7 "the trigger holds: no container of the project, no <project>-gateway image, the override's image and the volume kept" '[[ -z "$(project_containers "${P7}")" ]] && ! docker image inspect "${P7}-gateway" >/dev/null 2>&1 && docker image inspect "${GW7}" >/dev/null 2>&1 && [[ "${cfg7}" != unread ]]'
+install "${P7}" "${CONSOLE}" 27 --users-agents off
+check D7 "--users-agents off is refused with the existing-install sentence before anything is written: Users' agents read as on through the override's image, and no build in this run" '[[ "${rc}" == 1 && "${out}" == *"--users-agents off: ${EXISTING}"* && "${out}" != *"Building and starting the stack"* && "${out}" != *"couldn'"'"'t be read"* ]]'
+check D7 "the volume's config is byte for byte as it was" '[[ "$(vol_sum "${P7}" config.json)" == "${cfg7}" ]]'
 fi
 
 if [[ -z "${ONLY}" ]]; then
