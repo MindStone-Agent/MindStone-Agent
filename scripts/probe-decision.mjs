@@ -14,7 +14,7 @@
 //   node scripts/probe-decision.mjs --base ... --model ... --definition working-note --set scripts/probe-sets/working-note.json [--json-out run.json]
 //
 // --definition working-note --set (or a set that declares "definition": "working_note") runs the working note's
-// labelled set (#201): each slice's owner messages and items asked as the maintainer asks them, the ops code derives
+// labeled set (#201): each slice's owner messages and items asked as the maintainer asks them, the ops code derives
 // (adds, closes, and the adds the 4-add cap dropped), scored against the slice's gold (scripts/probe-score.mjs); then
 // the totals, the model's digest as the server lists it (GET /api/tags), the pass bar and the reported lines beside it
 // (not part of the bar). A set that isn't well formed is refused before anything is asked, and an errored slice is a

@@ -45,7 +45,7 @@
 #       nothing is retracted.
 #   G8. A maintainer fault (a 200 that isn't JSON from the decision model): the reply is normal, no rule is
 #       added, the note stays the last good one, and updates pause.
-#   The maintainer's labelled probe set (#201; scripts/probe-sets/working-note.json, scored by scripts/probe-score.mjs):
+#   The maintainer's labeled probe set (#201; scripts/probe-sets/working-note.json, scored by scripts/probe-score.mjs):
 #   WP1. The set is well formed (every case and every expected entry has a why, over-cap cases have more than 4 real
 #        adds with a gold importance, every kind is there, messages are unique), and lint refuses each defect.
 #   WP2. The scorer on synthetic answers run through the real workingNoteOpsFromRun: answers that give the gold pass
@@ -615,7 +615,7 @@ if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process
 console.log("units ok");
 JS
 
-# --- The maintainer's labelled probe set (#201): WP1 to WP4 and WP8. Stubs only; no model is run.
+# --- The maintainer's labeled probe set (#201): WP1 to WP4 and WP8. Stubs only; no model is run.
 probe_failed=""
 WN_PROBE_STUB_PORT="$((SMOKE_PORT_BASE + 154))" node --input-type=module <<'JS' || probe_failed=1
 import fs from "node:fs";

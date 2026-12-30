@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mutation check for the working note's labelled probe set and its scorer (#201): each guard is turned off in a copy of
+# Mutation check for the working note's labeled probe set and its scorer (#201): each guard is turned off in a copy of
 # the tree and scripts/smoke-working-note.sh (units and the WP rows, WN_UNITS_ONLY=1) must fail. A guard whose removal
 # leaves the smoke green is reported and fails this check. A mutant in packages/ must build and be in the built file; a
 # mutant in a script must parse (node --check, bash -n); a mutant that does neither is a failure of this check, not a
