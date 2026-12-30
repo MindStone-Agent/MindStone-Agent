@@ -213,6 +213,35 @@ export async function ollamaTagNames(options: { baseUrl: string; timeoutMs?: num
   }
 }
 
+export type OllamaDigestReading = { ok: true; digest: string } | { ok: false; reason: string };
+
+/**
+ * A model's digest as its Ollama server lists it (`/api/tags`, the entry matched with Ollama's tag rule): 64
+ * lowercase hex. `/api/show` carries no digest. Not ok, with the reason, when the server can't be asked, doesn't list
+ * the model, lists it as served remotely, or gives no well-formed digest.
+ */
+export async function ollamaModelDigest(options: { baseUrl: string; model: string; timeoutMs?: number; fetchImpl?: typeof fetch }): Promise<OllamaDigestReading> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 3_000);
+  try {
+    const tags = await getJson(options.fetchImpl ?? fetch, `${ollamaServerRoot(options.baseUrl)}/api/tags`, { method: "GET" }, controller.signal);
+    if (tags.status !== 200) return { ok: false, reason: `/api/tags answered HTTP ${tags.status}` };
+    const models = (tags.body as { models?: unknown } | undefined)?.models;
+    if (!Array.isArray(models)) return { ok: false, reason: "/api/tags gave no model list" };
+    const wanted = normalizeOllamaTag(options.model);
+    const entry = models.find((m) => m && typeof m === "object" && [(m as { name?: unknown }).name, (m as { model?: unknown }).model].some((tag) => typeof tag === "string" && normalizeOllamaTag(tag) === wanted));
+    if (!entry) return { ok: false, reason: `/api/tags does not list ${options.model}` };
+    if (ollamaMarksRemote(entry)) return { ok: false, reason: `Ollama serves ${options.model} remotely` };
+    const digest = (entry as { digest?: unknown }).digest;
+    if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) return { ok: false, reason: `/api/tags gives no 64-hex digest for ${options.model}` };
+    return { ok: true, digest };
+  } catch (error) {
+    return { ok: false, reason: controller.signal.aborted ? "/api/tags did not answer in time" : `/api/tags could not be asked (${error instanceof Error ? error.message.slice(0, 120) : "error"})` };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** The tev1 tag a listing holds (tev1:latest first), or undefined. Never a cloud tag. */
 export function suggestedDecisionTag(tags: readonly string[]): string | undefined {
   const tev1 = tags.filter((tag) => /^tev1(?::|$)/i.test(tag) && !isCloudDecisionModelName(tag));
