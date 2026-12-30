@@ -605,7 +605,7 @@ function markCallerKey(store: AgentDataStore, userId: string | undefined): strin
  * Every memory that came up in one of the caller's conversations in this store (#188), newest first: each memory Ranked
  * Recall injected (`memory_recall_injected`), each the agent's `mindstone_memory_search` showed and each its
  * `mindstone_memory_read` opened (`memory_tool_found`). The conversation is keyed as its turns are (conversationTurnKey,
- * from the caller), never from the request. `canMark`: the person may mark it (mayWeighMemory, the agent path's
+ * from the caller), not from the request. `canMark`: the person may mark it (mayWeighMemory, the agent path's
  * scope). Undefined when the conversation's transcript can't be read.
  */
 function conversationMemories(store: AgentDataStore, input: { conversationId: string; config: MindStoneConfig | undefined; classification: LoadedClassificationPolicy; callerKey: string }): ConversationMemory[] | undefined {

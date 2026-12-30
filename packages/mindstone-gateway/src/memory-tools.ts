@@ -47,7 +47,7 @@ export function memoryToolsForTurn(input: {
   /**
    * The person's own marks (#188): called with the memory ids each `mindstone_memory_search` showed (its chunk ids) and
    * the id of the document each `mindstone_memory_read` opened, after the result is made, so the conversation records
-   * which memories came up in it. Ids only. Never throws into the tool.
+   * which memories came up in it. Ids only. A failure here is logged; the tool's result stands.
    */
   onFound?: (found: { tool: "search" | "read"; ids: string[] }) => void;
 }): MemoryToolDefinition[] {
