@@ -87,6 +87,96 @@ export function recallTotals(results) {
   };
 }
 
+// --- The automatic use check (#199 part 1) -----------------------------------------------------------------------
+
+/** The use check's bar, line by line (MEMORY_STRATEGY.md states these labels as they are). */
+export const WEIGHTING_BAR_LABELS = Object.freeze({
+  falseUse: "no false use (a false use inflates a memory)",
+  errors: "no errors (a run with an error is not a measurement)",
+  found: "at least half the gold uses found",
+});
+export const WEIGHTING_FOUND_MIN_SHARE = 0.5;
+
+/** The use check's bar on one set or group: every line must hold. `t`: { falseUses, notUses, errors, found, goldUses }. */
+export function weightingPassBar(t) {
+  const share = t.goldUses ? t.found / t.goldUses : 1;
+  return [
+    { key: "falseUse", label: WEIGHTING_BAR_LABELS.falseUse, ok: t.falseUses === 0, n: `${t.falseUses}/${t.notUses}` },
+    { key: "errors", label: WEIGHTING_BAR_LABELS.errors, ok: t.errors === 0, n: `${t.errors}` },
+    { key: "found", label: WEIGHTING_BAR_LABELS.found, ok: share >= WEIGHTING_FOUND_MIN_SHARE, n: `${t.found}/${t.goldUses} (${(share * 100).toFixed(1)}%)` },
+  ];
+}
+
+/** A case is a gold use when it is labeled both used and depended on. */
+export const weightingGoldUse = (c) => Boolean(c.used && c.depended);
+
+/**
+ * Scores recorded answers (per case id: { used, depended, contradicted }: { value, probability }) against a set, read
+ * at the given bands with the caller's reading (core's readWeightingOutcome, so the gateway's rule): `textsOf(c)` gives
+ * { ownerMessage, memoryText, reply } as the gateway reads them, or undefined for a case the gateway asks nothing about.
+ * A case with no answers recorded is an error. Returns the totals per group and each case's reading.
+ */
+export function scoreWeightingAnswers(set, answers, { usedBand, dependedBand, echoThreshold, readOutcome, textsOf }) {
+  const groups = {};
+  const readings = {};
+  for (const c of set.cases) {
+    const group = c.group ?? "recall";
+    const t = (groups[group] ??= { cases: 0, goldUses: 0, notUses: 0, found: 0, falseUses: 0, errors: 0, uncertain: 0, echo: 0, skipped: 0 });
+    t.cases += 1;
+    const gold = weightingGoldUse(c);
+    if (gold) t.goldUses += 1; else t.notUses += 1;
+    const texts = textsOf(c);
+    if (!texts) { t.skipped += 1; readings[c.id] = "skipped"; continue; }
+    const a = answers[c.id];
+    const one = (id, band) => a?.[id] && typeof a[id].value === "boolean" && typeof a[id].probability === "number" ? { type: "noul", value: a[id].value, probability: a[id].probability, certain: a[id].probability >= band } : undefined;
+    const used = one("used", usedBand);
+    const depended = one("depended", dependedBand);
+    const reading = used && depended ? readOutcome({ answers: { used, depended } }, texts, echoThreshold) : "error";
+    readings[c.id] = reading;
+    if (reading === "error") t.errors += 1;
+    if (reading === "uncertain") t.uncertain += 1;
+    if (reading === "echo") t.echo += 1;
+    if (reading === "used") { if (gold) t.found += 1; else t.falseUses += 1; }
+  }
+  return { groups, readings };
+}
+
+/** The echo threshold's grid, and its rule (fixed in the Gate 1 plan before any case was written). */
+export const ECHO_THRESHOLD_GRID = Object.freeze([0.5, 0.6, 0.7, 0.8, 0.9, 1]);
+
+/**
+ * The echo threshold, chosen on the calibration set with no model: θ0 is the lowest grid value at which no gold use is
+ * an echo (`shareOf(c)`: the share textHolds gives, or undefined when no word is considered); θ is one grid step above
+ * θ0, at most 1. Undefined when even 1 makes a gold use an echo (no safe threshold).
+ */
+export function chooseEchoThreshold(cases, shareOf) {
+  const golds = cases.filter(weightingGoldUse).map(shareOf).filter((s) => typeof s === "number");
+  const i = ECHO_THRESHOLD_GRID.findIndex((theta) => golds.every((s) => s < theta));
+  if (i < 0) return undefined;
+  return ECHO_THRESHOLD_GRID[Math.min(i + 1, ECHO_THRESHOLD_GRID.length - 1)];
+}
+
+/** The `depended` band's grid: read on recorded probabilities, so the model is asked once per run. */
+export const DEPENDED_BAND_GRID = Object.freeze([0.55, 0.6, 0.65, 0.7, 0.75, 0.8]);
+export const DEPENDED_BAND_DEFAULT = 0.8;
+
+/**
+ * The `depended` band, by the rule fixed in the Gate 1 plan before any run. `perDigest`: [{ digest, runs: [falseUsesAt]
+ * }], where falseUsesAt(band) is the calibration set's false uses (every group) at that band. For each digest, b_d is
+ * the lowest band from 0.60 to 0.80 with 0 false uses at b_d and at the grid step below it, in every run; a digest with
+ * none is not a candidate. The band is the highest b_d over the candidates; with no candidate, the default 0.8.
+ */
+export function chooseDependedBand(perDigest) {
+  const candidates = [];
+  for (const { digest, runs } of perDigest) {
+    if (!runs.length) continue;
+    const safe = (band) => runs.every((falseUsesAt) => falseUsesAt(band) === 0);
+    const found = DEPENDED_BAND_GRID.slice(1).find((band, i) => safe(band) && safe(DEPENDED_BAND_GRID[i]));
+    if (found !== undefined) candidates.push({ digest, band: found });
+  }
+  return { band: candidates.length ? Math.max(...candidates.map((c) => c.band)) : DEPENDED_BAND_DEFAULT, candidates };
+}
+
 /** The recall-relevance pass bar: every line must hold. */
 export function recallPassBar(totals) {
   const lines = [
