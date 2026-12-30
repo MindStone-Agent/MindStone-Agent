@@ -25,6 +25,8 @@
 //                             refused with 400.
 //   record(entry)          -> called for every request: { route, model, state, questionIds, questions, body,
 //                             rejected? } (rejected: why the stub answered 400).
+//   port                   -> startSystemOneStub only: the loopback port to listen on, so a smoke can keep it inside
+//                             its own port range. Default: 0, a free port the system picks.
 // Every /v1/systemone request is checked against the protocol's limits first (a JSON body of at most 65,536
 // bytes, a model, a state that isn't empty, 1 to 64 questions, known types, 2 to 24 options, 2 to 10 levels,
 // no blank instructions or description) and answered 400 when it breaks one: the smokes assert none was.
@@ -189,7 +191,7 @@ export function handleOllamaDecisionRoutes(req, rawBody, res, options = {}) {
   return true;
 }
 
-/** A decision-only server on a free loopback port. */
+/** A decision-only server on a loopback port: `options.port`, or a free one when it isn't given. */
 export function startSystemOneStub(options = {}) {
   const server = createServer((req, res) => {
     const chunks = [];
@@ -199,7 +201,10 @@ export function startSystemOneStub(options = {}) {
       if (!handleOllamaDecisionRoutes(req, body, res, options)) send(res, 404, "404 page not found", { "content-type": "text/plain" });
     });
   });
-  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, port: server.address().port, close: () => new Promise((r) => server.close(r)) })));
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(options.port ?? 0, "127.0.0.1", () => resolve({ server, port: server.address().port, close: () => new Promise((r) => server.close(r)) }));
+  });
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
