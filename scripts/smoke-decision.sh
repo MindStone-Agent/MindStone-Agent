@@ -34,7 +34,8 @@
 #        are main's, unchanged (D13a); the runner's
 #        header (the digest Ollama lists, its version, the commit and dirty flag as git gives them, the Definition's
 #        hash, the set's sha256), its stop when the model isn't listed, --log, and --repeat 2 exiting 2 on a case
-#        that differs between passes (D13c).
+#        that differs between passes (D13c); --record's numbers-only record per pass, keyed by case id or by place,
+#        none for a pass with an errored case or a --record that can't be written (D13e).
 #   D10. The byte budget: 12 messages of 2,000 CJK characters (and JSON escapes) fit under 65,536 bytes by a
 #        shorter cut or a smaller slice; the strict stub answers 400 to every protocol breach.
 set -euo pipefail
@@ -784,6 +785,46 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   if (!flips13.some((f) => f.id === "nothing-summary" && f.question === "keep_open_thread" && f.states.join() === "false,false?") || !/^  nothing-summary keep_open_thread: false -> false\?$/m.test(twice.out) || JSON.stringify(byType("repeat")[0]?.differ) !== '["nothing-thanks"]') bad.push("D13c an answer's certainty flipping is reported, not counted as a differing case: " + JSON.stringify({ flips13, tail: twice.out.slice(-600) }));
   if (twice.code !== 2 || !/DIFFER between passes: nothing-thanks$/m.test(twice.out) || byType("header").length !== 2 || byType("case").length !== 96 || byType("bar").length !== 2 || !byType("bar").every((l) => Array.isArray(l.reported) && l.reported[0]?.label === "no preference or correction kept that the gold doesn't list or allow")
     || JSON.stringify(byType("repeat")[0]?.differ) !== '["nothing-thanks"]' || !byType("case").every((l) => typeof l.owner === "string" && Array.isArray(l.kept) && typeof l.passed === "boolean" && l.answers && (l.outcome === "skipped" || MEMORY_DECISION_DEFINITION.questions.every((q) => typeof l.answers[q.id]?.probability === "number")))) bad.push("D13c --repeat 2 exits 2 on a case that differs, and --log holds 2 headers, 96 cases and 2 bars: " + JSON.stringify({ code: twice.code, tail: twice.out.slice(-300), types: lines13.map((l) => l.type).join() }));
+  // D13e: --record writes each pass as one numbers-only record (the measured-digest table's format): the digest, commit,
+  // set and Definition, every band, and each case's answers (value and probability) keyed by case id, or by the case's
+  // 0-based place with --record-keys index. No case text. A pass with an errored case, or a --record that can't be written,
+  // records nothing.
+  const rec = await startSystemOneStub({ answer: defaultAnswer });
+  const recDir = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "d13e");
+  const recIdx = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "d13e-index");
+  fs.mkdirSync(recDir, { recursive: true });
+  fs.mkdirSync(recIdx, { recursive: true });
+  const recName = (pass) => `probe-sets-learning-7e5700000000-${MEMORY_DECISION_DEFINITION.hash.slice(0, 12)}-run${pass}.json`;
+  const recRun = await run13({ port: rec.port, args: ["--repeat", "2", "--record", recDir] });
+  const recIndexRun = await run13({ port: rec.port, args: ["--record", recIdx, "--record-keys", "index"] });
+  const readRec = (dir, pass) => { try { return { text: fs.readFileSync(path.join(dir, recName(pass)), "utf8") }; } catch { return { text: "" }; } };
+  const r1 = readRec(recDir, 1);
+  const r2 = readRec(recDir, 2);
+  const ri = readRec(recIdx, 1);
+  const j1 = r1.text ? JSON.parse(r1.text) : null;
+  const ji = ri.text ? JSON.parse(ri.text) : null;
+  const bands13 = Object.fromEntries(MEMORY_DECISION_DEFINITION.questions.map((q) => [q.id, q.abstainBelow]));
+  const numbersOnly = (answers) => Object.values(answers ?? {}).every((a) => Object.entries(a).every(([, x]) => Object.keys(x).join() === "value,probability" && typeof x.probability === "number" && (typeof x.value === "boolean" || typeof x.value === "number")));
+  // Every asked case carries every question (a case with no typed words left is asked nothing and records {}).
+  const everyQuestion = (answers, ids) => ids.every((id) => answers?.[id] && (Object.keys(answers[id]).length === 0 || MEMORY_DECISION_DEFINITION.questions.every((q) => answers[id][q.id]))) && ids.filter((id) => Object.keys(answers?.[id] ?? {}).length).length >= 40;
+  const ids13 = set13.cases.map((c) => c.id);
+  const leaked = (text) => set13.cases.filter((c) => c.owner.length >= 12 && text.includes(c.owner.slice(0, 40)) || (c.reply ?? "").length >= 12 && text.includes(c.reply.slice(0, 40)));
+  if (recRun.code !== 1 || !j1 || !r2.text || j1.kind !== "memory-decision-answers" || j1.model !== "tev1:latest" || j1.digest !== "7e57000000000000000000000000000000000000000000000000000000000001" || j1.commit !== headCommit || j1.dirty !== (headStatus === null ? null : headStatus !== "")
+    || JSON.stringify(j1.set) !== JSON.stringify({ path: "scripts/probe-sets/learning.json", sha256: setSha, cases: 48 }) || JSON.stringify(j1.definition) !== JSON.stringify({ name: MEMORY_DECISION_DEFINITION.name, version: MEMORY_DECISION_DEFINITION.version, hash: MEMORY_DECISION_DEFINITION.hash })
+    || JSON.stringify(j1.bands) !== JSON.stringify(bands13) || j1.keyedBy !== "id" || JSON.stringify(Object.keys(j1.answers)) !== JSON.stringify(ids13) || !numbersOnly(j1.answers) || !everyQuestion(j1.answers, ids13)
+    || leaked(r1.text).length || !/^recorded pass 2: /m.test(recRun.out)) bad.push("D13e --record writes each pass as a numbers-only record keyed by case id: " + JSON.stringify({ code: recRun.code, head: r1.text.slice(0, 600), leaked: leaked(r1.text).map((c) => c.id), tail: recRun.out.slice(-300) }));
+  if (recIndexRun.code !== 1 || !ji || ji.keyedBy !== "index" || JSON.stringify(Object.keys(ji.answers)) !== JSON.stringify(ids13.map((_, i) => String(i))) || JSON.stringify(Object.values(ji.answers)) !== JSON.stringify(Object.values(j1?.answers ?? {})) || leaked(ri.text).length || ids13.some((id) => ri.text.includes(`"${id}"`)))
+    bad.push("D13e --record-keys index keys the answers by each case's place, with no case id: " + JSON.stringify({ code: recIndexRun.code, head: ri.text.slice(0, 400) }));
+  await rec.close();
+  // An errored case (the stub refuses every question about "Thanks!"): the pass isn't recorded.
+  const recErr = await startSystemOneStub({ answer: defaultAnswer, respond: ({ state }) => (state?.owner_message === "Thanks!" ? { status: 400, text: "{}" } : undefined) });
+  const recErrDir = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "d13e-error");
+  fs.mkdirSync(recErrDir, { recursive: true });
+  const errRun = await run13({ port: recErr.port, args: ["--record", recErrDir] });
+  await recErr.close();
+  if (errRun.code !== 3 || !/pass 1 is not recorded: 1 case\(s\) errored/.test(errRun.out) || fs.readdirSync(recErrDir).length) bad.push("D13e a pass with an errored case is not recorded: " + JSON.stringify({ code: errRun.code, files: fs.readdirSync(recErrDir), tail: errRun.out.slice(-300) }));
+  const noDir = await run13({ port: 1, args: ["--record", path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "d13e-missing")] });
+  if (noDir.code !== 3 || !/can't write --record .*nothing measured/.test(noDir.out) || /\bPASS\b|\bFAIL\b|^header /m.test(noDir.out)) bad.push("D13e a --record that can't be written is refused before anything is asked: " + JSON.stringify({ code: noDir.code, out: noDir.out.slice(-300) }));
 }
 
 await stub.close();

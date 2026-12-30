@@ -30,6 +30,9 @@
 // both on the decisions' server root with no redirect followed; the commit and whether the tree is dirty, both null outside a git
 // repo; the Definition's hash; the set's sha256); --log <file> writes it all as JSONL; --repeat N
 // runs the set N times and exits 2 when a case's kept kinds, pass or guard result differ between passes.
+// --record <dir> writes each pass as one numbers-only record, <set>-<digest12>-<definition12>-run<pass>.json: the
+// digest, commit, set and Definition, every band, and each case's answers (value and probability) keyed by case id, or
+// by the case's 0-based place with --record-keys index; no case text. A pass with an errored case isn't recorded (exit 3).
 //
 // --definition recall-relevance --set runs the recall check's labelled set (#317 PR C): each candidate asked in its own
 // request with only the owner's message and that memory (as the gateway asks it), its answer, p and certainty, whether
@@ -341,6 +344,32 @@ if (arg("set")) {
   const logFile = arg("log");
   if (logFile) writeFileSync(logFile, "");
   const log = (entry) => { if (logFile) appendFileSync(logFile, `${JSON.stringify(entry)}\n`); };
+  // --record <dir>: each pass as one numbers-only record (the measured-digest table's format), written after the pass to
+  // <dir>/<set>-<digest12>-<definition12>-run<pass>.json; --record-keys index keys the answers by each case's 0-based place
+  // in the set's cases (for a set whose ids aren't published), else by case id. No case text.
+  const recordDir = arg("record");
+  const recordKeys = arg("record-keys", "id");
+  if (recordKeys !== "id" && recordKeys !== "index") {
+    console.error("--record-keys is id or index");
+    process.exit(2);
+  }
+  if (recordDir) {
+    const { statSync, accessSync, constants } = await import("node:fs");
+    try {
+      if (!statSync(recordDir).isDirectory()) throw new Error("not a directory");
+      accessSync(recordDir, constants.W_OK);
+    } catch (error) {
+      console.error(`can't write --record ${recordDir} (${error instanceof Error ? error.message : String(error)}); nothing measured`);
+      process.exit(3);
+    }
+  }
+  const { basename, dirname, isAbsolute, join, relative } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const setPathFromRoot = (() => {
+    const fromRoot = relative(join(dirname(fileURLToPath(import.meta.url)), ".."), setFile);
+    return fromRoot.startsWith("..") || isAbsolute(fromRoot) ? basename(setFile) : fromRoot.split("\\").join("/");
+  })();
+  const setSlug = setPathFromRoot.replace(/^scripts\//, "").replace(/\.json$/, "").replaceAll("/", "-");
   const header = async (pass) => {
     const id = await runIdentity();
     if (id.digest === "unknown") {
@@ -361,7 +390,7 @@ if (arg("set")) {
   const { ownerWordsForDecision } = await import("../packages/mindstone-gateway/dist/owner-words.js");
   const passes = [];
   for (let pass = 1; pass <= repeat; pass += 1) {
-    await header(pass);
+    const h = await header(pass);
     const results = [];
     for (const c of set.cases) {
       const reply = replyFor.get(c.id) ?? c.reply;
@@ -406,6 +435,34 @@ if (arg("set")) {
     for (const r of reported) console.log(`  reported: ${r.ok ? "PASS" : "FAIL"} ${r.label} (${r.n})${r.cases.length ? ` [${r.cases.join(", ")}]` : ""}`);
     if (conflicts) console.log(`  lasting_instruction and the guard both a certain yes: ${conflicts.length}${conflicts.length ? ` (${conflicts.join(", ")})` : ""}`);
     log({ type: "bar", pass, cases: results.length, passed: results.filter((r) => r.pass).length, lines: bar, reported, conflicts });
+    if (recordDir) {
+      const errored = results.filter((r) => r.error !== undefined).map((r) => r.c.id);
+      if (errored.length) {
+        console.error(`pass ${pass} is not recorded: ${errored.length} case(s) errored`);
+        process.exit(3);
+      }
+      const record = {
+        kind: "memory-decision-answers",
+        model,
+        digest: h.digest,
+        commit: h.commit,
+        dirty: h.dirty,
+        startedAt: h.at,
+        set: { path: setPathFromRoot, sha256: h.set.sha256, cases: h.set.cases },
+        definition: h.definition,
+        bands: Object.fromEntries(MEMORY_DECISION_DEFINITION.questions.map((q) => [q.id, q.abstainBelow])),
+        keyedBy: recordKeys,
+        answers: Object.fromEntries(results.map((r, i) => [recordKeys === "index" ? String(i) : r.c.id, Object.fromEntries(Object.entries(r.answers).map(([q, a]) => [q, { value: a.value, probability: a.probability }]))])),
+      };
+      const file = join(recordDir, `${setSlug}-${h.digest.slice(0, 12)}-${h.definition.hash.slice(0, 12)}-run${pass}.json`);
+      try {
+        writeFileSync(file, `${JSON.stringify(record, null, 1)}\n`);
+      } catch (error) {
+        console.error(`can't write ${file} (${error instanceof Error ? error.message : String(error)}); pass ${pass} is not recorded`);
+        process.exit(3);
+      }
+      console.log(`recorded pass ${pass}: ${file}`);
+    }
     passes.push({ results, bar });
   }
   // Case for case across passes: kept kinds (as a set), pass, and guard.
