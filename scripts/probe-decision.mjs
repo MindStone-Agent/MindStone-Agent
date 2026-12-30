@@ -26,8 +26,8 @@
 // --set runs a labelled probe set (the learning decision): per case the answers, the kinds kept, pass or fail
 // (strict: every expected kind kept and nothing outside expect and allowExtra; scripts/probe-score.mjs) and the
 // kinds over and under, then the pass bar. --reply-for replaces one case's reply. Each pass starts with a header (the
-// model's digest from /api/tags, which must list it with 12 or more hex digits, and /api/version, both on the
-// decisions' server root with no redirect followed; the commit and whether the tree is dirty, both null outside a git
+// model's digest from /api/tags by the shared reader, which must list it with 12 or more hex digits, and /api/version,
+// both on the decisions' server root with no redirect followed; the commit and whether the tree is dirty, both null outside a git
 // repo; the Definition's hash; the set's sha256); --log <file> writes it all as JSONL; --repeat N
 // runs the set N times and exits 2 when a case's kept kinds, pass or guard result differ between passes.
 //
@@ -52,6 +52,7 @@ import {
   memoryDecisionFromRun,
   memoryDecisionStateWithinLimits,
   ollamaServerRoot,
+  readModelDigest,
   runDecision,
   WORKING_NOTE_ADD_MAX,
   workingNoteDecisionInput,
@@ -80,8 +81,8 @@ const recallFramings = () => {
   if (!RECALL_CHECK_FRAMINGS.includes(f)) throw new Error(`--framing is ${RECALL_CHECK_FRAMINGS.join(", ")} or all`);
   return [f];
 };
-// One GET on the server root the decisions go to, for what a recorded run names: the JSON of a 2xx answer within 10 s,
-// else null. No redirect is followed (as the decision client follows none): what it reads comes from the server named.
+// One GET on the server root the decisions go to, for the server's version a recorded run names: the JSON of a 2xx
+// answer within 10 s, else null. No redirect is followed (as the decision client follows none).
 const serverJson = async (path) => {
   try {
     const response = await fetch(`${ollamaServerRoot(base)}${path}`, { redirect: "error", signal: AbortSignal.timeout(10_000) });
@@ -91,15 +92,14 @@ const serverJson = async (path) => {
     return null;
   }
 };
-// The model's digest as the server lists it (GET /api/tags), so a recorded run names the weights it measured: the whole
-// hex digest, lowercase, without a sha256: prefix. "unknown" when the tags can't be read (serverJson), the server doesn't
-// list the model, or the digest isn't hex (at least 12 digits after an optional sha256: prefix). The one reader of the
-// digest: the working note's line and the learning set's header both use it.
+// The model's digest as the server lists it, by the shared reader (core decision/measured-digests.ts, readModelDigest):
+// GET /api/tags on the same server root the decisions go to, a 2xx only, no redirect followed, and hex only (at least 12
+// digits after an optional sha256: prefix), so a recorded run names the weights it measured: the whole hex digest,
+// lowercase, without the prefix. "unknown" when it can't be read. The working note's line and the learning set's header
+// both use it.
 const listedDigest = async () => {
-  const models = (await serverJson("/api/tags"))?.models;
-  const entry = Array.isArray(models) ? models.find((m) => m?.name === model || m?.model === model) : undefined;
-  const digest = typeof entry?.digest === "string" ? entry.digest.trim().replace(/^sha256:/i, "") : "";
-  return /^[0-9a-f]{12,}$/i.test(digest) ? digest.toLowerCase() : "unknown";
+  const reading = await readModelDigest({ baseUrl: base, model }, { timeoutMs: 10_000 });
+  return reading.ok ? reading.digest : "unknown";
 };
 // The working note's line names the digest's first 12 digits, as `ollama list` does.
 const modelDigest = async () => {

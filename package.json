@@ -1,6 +1,6 @@
 {
   "name": "mindstone-agent",
-  "version": "0.3.23-beta",
+  "version": "0.3.24-beta",
   "private": true,
   "license": "BUSL-1.1",
   "type": "module",
@@ -185,6 +185,8 @@
     "smoke:env-sh-env-local": "./scripts/smoke-env-sh-env-local.sh",
     "smoke:env-sh-env-local-mutation": "./scripts/smoke-env-sh-env-local-mutation.sh",
     "smoke:decision": "./scripts/smoke-decision.sh",
+    "smoke:measured-digests": "./scripts/smoke-measured-digests.sh",
+    "smoke:measured-digests-mutation": "./scripts/smoke-measured-digests-mutation.sh",
     "smoke:learning-decision-mutation": "./scripts/smoke-learning-decision-mutation.sh",
     "smoke:recall-relevance": "./scripts/smoke-recall-relevance.sh",
     "smoke:reset": "./scripts/smoke-reset.sh",
