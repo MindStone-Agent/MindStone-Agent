@@ -45,13 +45,14 @@ WORK="$(cd -P "$(mktemp -d "${TMPDIR:-/tmp}/mindstone-godot-stack.XXXXXX")" && p
 INSTALL="${WORK}/install"; mkdir -p "${INSTALL}"
 teardown() {
   (cd "${INSTALL}" && docker compose -p "${NAME}" --profile ollama down --volumes --remove-orphans >/dev/null 2>&1) || true
-  docker image ls --format '{{.Repository}}:{{.Tag}}' | grep "^${NAME}-" | while IFS= read -r image; do docker image rm -f "${image}" >/dev/null 2>&1 || true; done
+  # No image left is not a failure (grep finds nothing), here or in the EXIT trap.
+  docker image ls --format '{{.Repository}}:{{.Tag}}' | { grep "^${NAME}-" || true; } | while IFS= read -r image; do docker image rm -f "${image}" >/dev/null 2>&1 || true; done
 }
 cleanup() {
   local status=$?
-  teardown
+  teardown || true
   chmod -R u+rwx "${WORK}" 2>/dev/null || true
-  rm -rf "${WORK}"
+  rm -rf "${WORK}" || { echo "ERROR: ${WORK} could not be removed" >&2; status=1; }
   if [[ -z "${completed}" ]]; then echo "ERROR: the smoke stopped before its end" >&2; [[ "${status}" -ne 0 ]] || status=1; fi
   exit "${status}"
 }
