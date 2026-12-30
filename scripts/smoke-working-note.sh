@@ -54,7 +54,8 @@
 #        PASS, the digest from /api/tags; one stub model per bar line fails exactly that line; a set that isn't well
 #        formed is refused with nothing asked; a --definition that contradicts the set is refused.
 #   WP4. The maintainer still needs implicit learning (no default changes).
-#   WP8. The doc and the CHANGELOG state the set's path, its size and every bar line.
+#   WP8. The doc and the CHANGELOG state the set's path, its size and every bar line; the doc states the probe's limit on
+#        a message holding a quote and the owner's rule (WP2 checks the one-rule-per-message structure behind it).
 #   WN_UNITS_ONLY=1 stops after the units and the WP rows (no gateway); SMOKE_SKIP_BUILD=1 skips the build.
 # Binds gateway port base+94 and the probe stubs' ports base+154 and base+155; the gateway's model stub picks a free port.
 set -euo pipefail
@@ -756,6 +757,13 @@ for (const [name, spoil] of Object.entries(SYNTHETIC)) {
   const keptRule = trackedOf(TRACKED["owner-rule-kept"]);
   if (refused.line !== JSON.stringify({ "owner's rule kept": { kept: 0, of: 1 } }) || !refused.bar) bad.push("WP2 the owner's rule refused beside a quote: tracked 0 of 1, every bar line holds: " + JSON.stringify(refused));
   if (keptRule.line !== JSON.stringify({ "owner's rule kept": { kept: 1, of: 1 } }) || !keptRule.bar) bad.push("WP2 the owner's rule kept beside a quote: tracked 1 of 1, every bar line holds: " + JSON.stringify(keptRule));
+  // The probe's stated limit rests on this: one rule question per message, and a rule op cites the whole message, so a
+  // rule from a message holding a quote and the owner's own rule is the same op whichever words it came from.
+  const quoteCase = set.cases.find((c) => c.id === "mixed-quote-and-own-rule");
+  const ruleQuestions = workingNoteDefinition(1, 0).questions.filter((q) => /^m0_rule$/.test(q.id)).length;
+  const quoteOps = workingNoteOpsFromRun({ answers: goldAnswers(quoteCase, { m0_rule: yes }) }, { messages: quoteCase.messages.map((text, i) => ({ id: `msg-${i}`, text })), items: [] });
+  const ruleOps = quoteOps.ops.add.filter((op) => op.class === "rule");
+  if (ruleQuestions !== 1 || ruleOps.length !== 1 || ruleOps[0].source_entry_ids.join() !== "msg-0") bad.push("WP2 one rule question per message, and the rule op cites the whole message (the probe's stated limit): " + JSON.stringify({ ruleQuestions, ruleOps }));
 }
 
 // WP3. probe-decision.mjs end to end against a stub that answers from the gold.
@@ -843,6 +851,7 @@ await stub.close();
   const para = doc.split("\n").find((line) => line.startsWith("**The maintainer's probe set.**")) ?? "";
   if (!para.includes(`\`${SET}\`, ${set.cases.length} slices`)) bad.push(`WP8 the doc's probe-set paragraph states the path and ${set.cases.length} slices`);
   for (const line of WORKING_NOTE_BAR_LINES) if (!para.includes(line)) bad.push(`WP8 the doc states the bar line: ${line}`);
+  if (!para.includes("the probe can't tell a rule taken from the quote from the owner's rule; only a probe of the writer's line could")) bad.push("WP8 the doc states the probe's limit on a message holding a quote and the owner's rule");
   const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
   const unreleased = changelog.slice(changelog.indexOf("## [Unreleased]"), changelog.indexOf("\n## [", changelog.indexOf("## [Unreleased]") + 1));
   if (!unreleased.includes(`\`${SET}\`, ${set.cases.length} slices`)) bad.push(`WP8 the Unreleased CHANGELOG entry states the path and ${set.cases.length} slices`);
