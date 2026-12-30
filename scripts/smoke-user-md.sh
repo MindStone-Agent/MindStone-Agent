@@ -122,7 +122,7 @@ chmod 640 "${USER_MD}"
 expect "$(put_user "${ETAG}" "${NEW}")" 200 "replacing USER.md"
 NEW_ETAG="$(field etag)"
 node -e 'const want=JSON.parse(require("fs").readFileSync(process.argv[2],"utf8")).markdown; const got=require("fs").readFileSync(process.argv[1],"utf8"); if (got!==want) { console.error("USER.md is not exactly the text sent: "+JSON.stringify(got)); process.exit(1); }' "${USER_MD}" "${NEW}"
-[[ "$(stat -f '%Lp' "${USER_MD}" 2>/dev/null || stat -c '%a' "${USER_MD}")" == 640 ]] || { echo "the write should keep the file's mode (640)" >&2; exit 1; }
+[[ "$(stat -c '%a' "${USER_MD}" 2>/dev/null || stat -f '%Lp' "${USER_MD}")" == 640 ]] || { echo "the write should keep the file's mode (640)" >&2; exit 1; }
 ls "${DATA}/agents/default" | grep -q '\.tmp-' && { echo "the write left a temp file" >&2; exit 1; }
 grep -q '"action":"user_md_replaced"' "${DATA}/admin/audit.jsonl" || { echo "the write wasn't audited" >&2; exit 1; }
 grep -q 'SYNTH-NEW-140' "${DATA}/admin/audit.jsonl" && { echo "the audit holds USER.md's text" >&2; exit 1; }
@@ -146,7 +146,7 @@ rm "${USER_MD}"
 expect "$(get /admin/user)" 200 "reading a missing USER.md"
 [[ "$(field exists)" == false ]] || { echo "a missing USER.md should read as exists: false" >&2; exit 1; }
 expect "$(put_user "$(field etag)" "${NEW}")" 200 "creating USER.md"
-[[ "$(stat -f '%Lp' "${USER_MD}" 2>/dev/null || stat -c '%a' "${USER_MD}")" == 600 ]] || { echo "a new USER.md should be 600" >&2; exit 1; }
+[[ "$(stat -c '%a' "${USER_MD}" 2>/dev/null || stat -f '%Lp' "${USER_MD}")" == 600 ]] || { echo "a new USER.md should be 600" >&2; exit 1; }
 
 # --- 8. Only a plain file inside the config's folder, read or write.
 expect "$(get /admin/user)" 200 "reading before the path checks"

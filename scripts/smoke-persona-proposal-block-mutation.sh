@@ -11,13 +11,14 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-proposal-block-mutation.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 echo "== Persona proposal block mutation check (#416) =="
 
 rsync -a --exclude node_modules --exclude vendor --exclude .git ./ "${WORK}/tree/"
 # A copy, never a link (the workspace links inside are relative, so in the copy they reach the copy's packages):
 # an APFS clone (cp -c), a reflink, or a plain copy, whichever the file system takes.
-cp -Rc node_modules "${WORK}/tree/node_modules" 2>/dev/null || cp -R --reflink=auto node_modules "${WORK}/tree/node_modules" 2>/dev/null || cp -R node_modules "${WORK}/tree/node_modules"
-[[ ! -L "${WORK}/tree/node_modules" && -L "${WORK}/tree/node_modules/@mindstone-agent/core" && "$(readlink "${WORK}/tree/node_modules/@mindstone-agent/core")" == ../../packages/mindstone-core ]] || { echo "the copied node_modules isn't a copy with relative workspace links"; exit 1; }
+anchors_only || cp -Rc node_modules "${WORK}/tree/node_modules" 2>/dev/null || cp -R --reflink=auto node_modules "${WORK}/tree/node_modules" 2>/dev/null || cp -R node_modules "${WORK}/tree/node_modules"
+anchors_only || [[ ! -L "${WORK}/tree/node_modules" && -L "${WORK}/tree/node_modules/@mindstone-agent/core" && "$(readlink "${WORK}/tree/node_modules/@mindstone-agent/core")" == ../../packages/mindstone-core ]] || { echo "the copied node_modules isn't a copy with relative workspace links"; exit 1; }
 
 # --force: a file put back by rsync keeps its old time, so an incremental build would keep the last mutant's output.
 build() { (cd "${WORK}/tree" && npx tsc -b packages/mindstone-core packages/mindstone-gateway --force >"${WORK}/build.log" 2>&1); }
@@ -26,9 +27,9 @@ run_smoke() {
   grep -q "^Persona proposal block smoke passed." "${WORK}/smoke.log"
 }
 
-build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
-if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated copy: smoke passes"
+anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes"
 
 # name | the check that must fail (start of its FAIL line) | file | text to find (exactly once; {NL} is a line break;
 # {PIPE} is a "|") | replacement
@@ -155,7 +156,8 @@ if text.count(find) != 1:
     sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
 open(path, "w").write(text.replace(find, replace))
 PY
-  then broken+=("${name} (text not found once)"); continue; fi
+  then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
+  if anchors_only; then anchors_ok; continue; fi
   if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; continue; fi
   if run_smoke; then
     survived+=("${name}")
@@ -168,6 +170,7 @@ PY
     echo "NOT KILLED BY NAME: ${name}: $(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160)"
   fi
 done <<<"${MUTANTS}"
+if anchors_only; then anchors_finish persona-proposal-block "exactly once"; fi
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
 
 if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi

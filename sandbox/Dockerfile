@@ -26,10 +26,13 @@ RUN bash /opt/mindstone-sandbox/godot/install-godot.sh
 # time one mounts it while it is still empty, so the sandbox can decide the skill-files volume's owner
 # before the gateway (uid 1000) has written to it. The sandbox's mount stays read-only.
 RUN usermod -l sandbox -d /workspace node && groupmod -n sandbox node \
-  && mkdir -p /workspace /run/mindstone-sandbox /opt/mindstone-sandbox /skills \
+  && mkdir -p /workspace /run/mindstone-sandbox /opt/mindstone-sandbox /skills /scratch \
   && chown 1000:1000 /workspace /run/mindstone-sandbox /skills
 
-COPY sandbox/server.mjs /opt/mindstone-sandbox/server.mjs
+# The project folder (#613) may show another owner than the sandbox's uid (a VM's file sharing): git trusts it.
+RUN git config --system --add safe.directory /workspace/project
+
+COPY sandbox/server.mjs sandbox/git-sealed.mjs sandbox/reap.mjs /opt/mindstone-sandbox/
 
 ENV SANDBOX_PORT=8080 \
     SANDBOX_TOKEN_FILE=/run/mindstone-sandbox/token \
@@ -40,4 +43,6 @@ WORKDIR /workspace
 EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=6 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:8080/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+# Exec form, no ENTRYPOINT of its own: the server must be PID 1 (no init) or docker-init's child (the stack's
+# `init: true`), or its reaper stays off (#848, sandbox/reap.mjs rule 0). A shell in between turns it off.
 CMD ["node", "/opt/mindstone-sandbox/server.mjs"]

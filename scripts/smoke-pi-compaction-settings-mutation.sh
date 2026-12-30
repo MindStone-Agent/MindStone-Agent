@@ -10,6 +10,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-pi-compaction-mutation.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 echo "== Pi compaction settings mutation check (#507) =="
 
 rsync -a --exclude node_modules --exclude vendor --exclude .git --exclude .runtime ./ "${WORK}/tree/"
@@ -31,9 +32,9 @@ run_smoke() {
   grep -q "^Pi compaction settings smoke test passed.$" "${WORK}/smoke.log"
 }
 
-build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
-if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated copy: smoke passes"
+anchors_only || build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! anchors_only && ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+anchors_only || echo "unmutated copy: smoke passes"
 
 # name | file | text to find (exactly once; \n is a line break) | replacement | a check that must fail (the start of its name)
 # On this branch the stub counts the tool schemas, which puts turn 21 just past Pi's own default point too, so the
@@ -41,9 +42,9 @@ echo "unmutated copy: smoke passes"
 # No field may hold a "|" (the separator): write a mutant's logic without "||".
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
-a turn's settings are not re-applied after the reload|packages/mindstone-gateway/src/pi-session-executor.ts|        appendSystemPrompt: promptParts.appendSystemPrompt,\n        options: this.#resourceOptions,\n      }));\n      await resourceLoader.reload();\n      // After the reload: the resource loader's reload() rebuilds Pi's settings from disk, which drops\n      // overrides applied before it, so routing.pi.compaction never took effect (#507).\n      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });|        appendSystemPrompt: promptParts.appendSystemPrompt,\n        options: this.#resourceOptions,\n      }));\n      await resourceLoader.reload();|reserveTokens moves the compaction point
-a turn's settings are applied before the reload (the old order)|packages/mindstone-gateway/src/pi-session-executor.ts|      const promptParts = buildPiSessionPromptParts(request.messages);\n      const resourceLoader = new modules.DefaultResourceLoader(buildPiSessionResourceLoaderOptions({\n        cwd: this.#cwd,\n        agentDir: this.#agentDir,\n        settingsManager,\n        appendSystemPrompt: promptParts.appendSystemPrompt,\n        options: this.#resourceOptions,\n      }));\n      await resourceLoader.reload();\n      // After the reload: the resource loader's reload() rebuilds Pi's settings from disk, which drops\n      // overrides applied before it, so routing.pi.compaction never took effect (#507).\n      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });|      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });\n      const promptParts = buildPiSessionPromptParts(request.messages);\n      const resourceLoader = new modules.DefaultResourceLoader(buildPiSessionResourceLoaderOptions({\n        cwd: this.#cwd,\n        agentDir: this.#agentDir,\n        settingsManager,\n        appendSystemPrompt: promptParts.appendSystemPrompt,\n        options: this.#resourceOptions,\n      }));\n      await resourceLoader.reload();|reserveTokens moves the compaction point
-the gateway's compaction doesn't re-apply the settings after the reload|packages/mindstone-gateway/src/pi-session-executor.ts|        appendSystemPrompt: [],\n        options: this.#resourceOptions,\n      }));\n      await resourceLoader.reload();\n      // After the reload: the resource loader's reload() rebuilds Pi's settings from disk, which drops\n      // overrides applied before it, so routing.pi.compaction never took effect (#507).\n      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });|        appendSystemPrompt: [],\n        options: this.#resourceOptions,\n      }));\n      await resourceLoader.reload();|the gateway's compaction uses keepRecentTokens
+a turn's settings are not re-applied after the reload|packages/mindstone-gateway/src/pi-session-executor.ts|        appendSystemPrompt: promptParts.appendSystemPrompt,\n        options: this.#resourceOptions,\n      }));\n      await resourceLoader.reload();\n      // After the reload: the resource loader's reload() rebuilds Pi's settings from disk, which drops\n      // overrides applied before it, so routing.pi.compaction never took effect (#507).\n      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions, model });|        appendSystemPrompt: promptParts.appendSystemPrompt,\n        options: this.#resourceOptions,\n      }));\n      await resourceLoader.reload();|reserveTokens moves the compaction point
+a turn's settings are applied before the reload (the old order)|packages/mindstone-gateway/src/pi-session-executor.ts|      const promptParts = buildPiSessionPromptParts(request.messages);\n      const resourceLoader = new modules.DefaultResourceLoader(buildPiSessionResourceLoaderOptions({\n        cwd: this.#cwd,\n        agentDir: this.#agentDir,\n        settingsManager,\n        appendSystemPrompt: promptParts.appendSystemPrompt,\n        options: this.#resourceOptions,\n      }));\n      await resourceLoader.reload();\n      // After the reload: the resource loader's reload() rebuilds Pi's settings from disk, which drops\n      // overrides applied before it, so routing.pi.compaction never took effect (#507).\n      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions, model });|      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions, model });\n      const promptParts = buildPiSessionPromptParts(request.messages);\n      const resourceLoader = new modules.DefaultResourceLoader(buildPiSessionResourceLoaderOptions({\n        cwd: this.#cwd,\n        agentDir: this.#agentDir,\n        settingsManager,\n        appendSystemPrompt: promptParts.appendSystemPrompt,\n        options: this.#resourceOptions,\n      }));\n      await resourceLoader.reload();|reserveTokens moves the compaction point
+the gateway's compaction doesn't re-apply the settings after the reload|packages/mindstone-gateway/src/pi-session-executor.ts|        appendSystemPrompt: [],\n        options: this.#resourceOptions,\n      }));\n      await resourceLoader.reload();\n      // After the reload: the resource loader's reload() rebuilds Pi's settings from disk, which drops\n      // overrides applied before it, so routing.pi.compaction never took effect (#507).\n      applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions, model });|        appendSystemPrompt: [],\n        options: this.#resourceOptions,\n      }));\n      await resourceLoader.reload();|the gateway's compaction uses keepRecentTokens
 enabled: false isn't turned into the threshold-off extension|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  if (compaction?.enabled !== false && resolveContextManagementPolicy(contextManagement).mode !== "sliding_window") return undefined;|  if (resolveContextManagementPolicy(contextManagement).mode !== "sliding_window") return undefined;|enabled: false turns threshold compaction off (no sliding window)
 enabled: false is passed to Pi as is (overflow recovery off too)|packages/mindstone-gateway/src/pi-session-executor.ts|  const targetEnabled = input.compaction?.enabled === true ? true : currentEnabled;|  const targetEnabled = typeof input.compaction?.enabled === "boolean" ? input.compaction.enabled : currentEnabled;|enabled: false keeps overflow recovery: a summary follows the over-window request
 the threshold-off extension cancels every compaction|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|    api.on("session_before_compact", (event) => (event.reason === "threshold" ? { cancel: true } : undefined));|    api.on("session_before_compact", (event) => (event.reason !== undefined ? { cancel: true } : undefined));|enabled: false keeps overflow recovery: a summary follows the over-window request
@@ -56,7 +57,7 @@ while IFS= read -r line; do
   total=$((total + 1))
   IFS='|' read -r name file find replace expected <<<"${line}"
   # MUTANT_ONLY=<text>[;<text>...]: run only the mutants whose name contains one of them.
-  if [[ -n "${MUTANT_ONLY:-}" ]]; then
+  if ! anchors_only && [[ -n "${MUTANT_ONLY:-}" ]]; then
     wanted=0
     IFS=';' read -r -a parts <<<"${MUTANT_ONLY}"
     for part in "${parts[@]}"; do [[ "${name}" == *"${part}"* ]] && wanted=1; done
@@ -70,8 +71,9 @@ while IFS= read -r line; do
     const count = text.split(find).length - 1;
     if (count !== 1) { console.error(`found ${count} times`); process.exit(1); }
     fs.writeFileSync(process.env.TARGET, text.replace(find, () => replace));'; then
-    echo "BROKEN ANCHOR: ${name}"; survivors+=("${name} (anchor not found once)"); continue
+    anchors_only && anchors_stale "${name}" "anchor not found once"; echo "BROKEN ANCHOR: ${name}"; survivors+=("${name} (anchor not found once)"); continue
   fi
+  if anchors_only; then anchors_ok; continue; fi
   if ! build; then echo "DOES NOT BUILD: ${name}"; tail -5 "${WORK}/build.log"; survivors+=("${name} (does not build)"); continue; fi
   if run_smoke; then
     echo "SURVIVED: ${name}"; survivors+=("${name}")
@@ -82,6 +84,7 @@ while IFS= read -r line; do
     survivors+=("${name} (not killed by its check)")
   fi
 done <<<"${MUTANTS}"
+if anchors_only; then anchors_finish pi-compaction-settings "exactly once"; fi
 
 if [[ ${#survivors[@]} -gt 0 ]]; then
   echo "${#survivors[@]} of ${total} mutants not killed by their check:"; printf ' - %s\n' "${survivors[@]}"; exit 1

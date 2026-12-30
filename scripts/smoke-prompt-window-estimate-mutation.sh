@@ -9,6 +9,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-prompt-window-mutation.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 echo "== Prompt-window estimate mutation check (#508) =="
 FILE="context/window.ts"
 copy() {
@@ -22,9 +23,9 @@ copy() {
 run_test() { PROMPT_WINDOW_CORE="${WORK}/core/src/context/window.ts" ./scripts/smoke-prompt-window-estimate.sh >"${WORK}/test.log" 2>&1; }
 
 copy
-run_test || { echo "the unmutated copy fails the test:"; tail -20 "${WORK}/test.log"; exit 1; }
-grep -q '^Prompt-window estimate smoke test passed.$' "${WORK}/test.log" || { echo "the unmutated copy didn't report a pass"; exit 1; }
-echo "unmutated copy: test passes"
+anchors_only || run_test || { echo "the unmutated copy fails the test:"; tail -20 "${WORK}/test.log"; exit 1; }
+anchors_only || grep -q '^Prompt-window estimate smoke test passed.$' "${WORK}/test.log" || { echo "the unmutated copy didn't report a pass"; exit 1; }
+anchors_only || echo "unmutated copy: test passes"
 
 # name @@ text to find in window.ts (exactly once; \n is a line break) @@ replacement @@ a check that must fail (the start of its name)
 MUTANTS=""
@@ -52,8 +53,9 @@ while IFS= read -r line; do
     const count = text.split(find).length - 1;
     if (count !== 1) { console.error(`found ${count} times`); process.exit(1); }
     fs.writeFileSync(process.env.TARGET, text.replace(find, () => replace));'; then
-    echo "BROKEN ANCHOR: ${name}"; survivors+=("${name} (anchor not found once)"); continue
+    anchors_only && anchors_stale "${name}" "anchor not found once"; echo "BROKEN ANCHOR: ${name}"; survivors+=("${name} (anchor not found once)"); continue
   fi
+  if anchors_only; then anchors_ok; continue; fi
   if run_test; then
     echo "SURVIVED: ${name}"; survivors+=("${name}")
   elif grep -qF "FAIL ${expected}" "${WORK}/test.log"; then
@@ -63,6 +65,7 @@ while IFS= read -r line; do
     survivors+=("${name} (not killed by its check)")
   fi
 done <<<"${MUTANTS}"
+if anchors_only; then anchors_finish prompt-window-estimate "exactly once"; fi
 
 if [[ ${#survivors[@]} -gt 0 ]]; then
   echo "${#survivors[@]} of ${total} mutants not killed by their check:"; printf ' - %s\n' "${survivors[@]}"; exit 1

@@ -51,42 +51,71 @@
 #   C1  the copy-back written in place (a failure leaves part of a file)
 #   C2  the copy-back stops at the first file that fails     C3  the saved copies deleted after a failure
 #   N1  the entrypoint's empty items dropped (a lone comma read as no key)
+#   PB1 the file rollback never armed at the fetch (#590)   PB2 the EXIT trap's file rollback removed
+#   PB3 a signal (TERM, INT) skips the file rollback        PB4 the file rollback armed only after the secrets count
+#   PB5 the file rollback cleared only when the run ends, not before the stack starts (a later stop puts files back)
+#   PB6 .env put back from text, not its saved bytes
+#   PB7 .env saved at the fetch (after the run's own writes), not before them
+#   PB8 the exit handler doesn't ignore INT, TERM and HUP (a signal there, or during the file rollback, skips it)
+#   PB9 a crash in the window (bash 3.2: status 0) exits 0
+#   PB10 the copy-back drops the files' modes (a stop under umask 077 leaves them 600)
+#   PB11 the file rollback armed only after the downloads    PB12 "as they were" said after a file failed to go back
+#   PB13 the file rollback cleared only after `up` (an up that fails puts files back under a half-started stack)
+#   PB14 the file rollback skipped when the EXIT status is 0 (a bash 3.2 crash)
+#   PB15 the exit handler ignores INT and TERM but not HUP (a HUP at its top skips the file rollback)
 #   E1  the entrypoint's canonical base64 check removed
+#   K27 README B5 step 8's block (the step's fifth) not run      K28 the step's expected block count back to 4
+#   K29 a bash block removed from the README copy's step         K30 a bash block added to the README copy's step
+#   K31 block 5 runs but isn't recorded as run (only the "every bash block ran" row can see it)
+#   K32 the Users' agents switch doesn't write its users_agents_turned_on audit line (switch.ts, built, put back)
+# K27 to K32 must fail the one row named for them (not only a row of their group). K27, K28 and K31 run a copy of the smoke
+# (SMOKE_ROOT this checkout), which must parse; K28 to K30 must also print the sentence saying a block was added or
+# removed. Each README copy's step blocks must parse as bash.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
+source "${ROOT}/scripts/lib/mutation-anchors.sh"
 T="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-install-signing-key-mutation.XXXXXX")"
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-45800}"
 DOCTOR="packages/mindstone-core/src/doctor/doctor.ts"
 DOCTOR_JS="packages/mindstone-core/dist/doctor/doctor.js"
 cp -p "${DOCTOR}" "${T}/doctor.ts.orig"
 DOCTOR_SUM="$(shasum -a 256 "${DOCTOR}" | cut -d' ' -f1)"
+# The Users' agents switch (K32), written into the source and put back the same way.
+SWITCH="packages/mindstone-core/src/multi-user/switch.ts"
+SWITCH_JS="packages/mindstone-core/dist/multi-user/switch.js"
+cp -p "${SWITCH}" "${T}/switch.ts.orig"
+SWITCH_SUM="$(shasum -a 256 "${SWITCH}" | cut -d' ' -f1)"
 build_core() { npx tsc -b packages/mindstone-core >/dev/null; }
-build_core
-CLEAN_JS_SUM="$(shasum -a 256 "${DOCTOR_JS}" | cut -d' ' -f1)"
+anchors_only || build_core
+anchors_only || CLEAN_JS_SUM="$(shasum -a 256 "${DOCTOR_JS}" | cut -d' ' -f1)"
+anchors_only || CLEAN_SWITCH_JS_SUM="$(shasum -a 256 "${SWITCH_JS}" | cut -d' ' -f1)"
 completed=""
 cleanup() {
   local status=$?
   cp "${T}/doctor.ts.orig" "${DOCTOR}"
+  cp "${T}/switch.ts.orig" "${SWITCH}"
   if [[ "$(shasum -a 256 "${DOCTOR}" | cut -d' ' -f1)" != "${DOCTOR_SUM}" ]]; then echo "ERROR: ${DOCTOR} was not put back" >&2; status=1; fi
+  if [[ "$(shasum -a 256 "${SWITCH}" | cut -d' ' -f1)" != "${SWITCH_SUM}" ]]; then echo "ERROR: ${SWITCH} was not put back" >&2; status=1; fi
   build_core || status=1
   if [[ "$(shasum -a 256 "${DOCTOR_JS}" | cut -d' ' -f1)" != "${CLEAN_JS_SUM}" ]]; then echo "ERROR: the built doctor differs from the clean build after the run" >&2; status=1; fi
+  if [[ "$(shasum -a 256 "${SWITCH_JS}" | cut -d' ' -f1)" != "${CLEAN_SWITCH_JS_SUM}" ]]; then echo "ERROR: the built switch differs from the clean build after the run" >&2; status=1; fi
   rm -rf "${T}"
   if [[ -z "${completed}" && "${status}" -eq 0 ]]; then echo "ERROR: the mutation check stopped before its end" >&2; status=1; fi
   exit "${status}"
 }
-trap cleanup EXIT
+if anchors_only; then trap 'rm -rf "${T}"' EXIT; else trap cleanup EXIT; fi
 # MUTATION_SELFTEST_UNBOUND=1 (the harness self-test): stop here on an unbound variable, which must fail the run.
-if [[ "${MUTATION_SELFTEST_UNBOUND:-}" == "1" ]]; then echo "${MUTATION_SELFTEST_NOT_SET}"; fi
+if ! anchors_only && [[ "${MUTATION_SELFTEST_UNBOUND:-}" == "1" ]]; then echo "${MUTATION_SELFTEST_NOT_SET}"; fi
 
 rc=0
-base_out="$(bash scripts/smoke-install-signing-key.sh </dev/null 2>&1)" || rc=$?
-if [[ "${rc}" != 0 || "${base_out}" != *"Install signing key smoke passed."* ]]; then
+anchors_only || base_out="$(bash scripts/smoke-install-signing-key.sh </dev/null 2>&1)" || rc=$?
+if ! anchors_only && [[ "${rc}" != 0 || "${base_out}" != *"Install signing key smoke passed."* ]]; then
   printf '%s\n' "${base_out}" | tail -n 8 >&2
   echo "REFUSED: the smoke does not pass whole on the real files (exit ${rc}), so a killed mutant would prove nothing." >&2
   exit 1
 fi
-echo "base: the smoke passes whole on the real files"
+anchors_only || echo "base: the smoke passes whole on the real files"
 
 cat >"${T}/mutate.py" <<'PY'
 import sys
@@ -97,6 +126,17 @@ for old, new in zip(pairs[0::2], pairs[1::2]):
         sys.exit("mutant text must occur exactly once (found %d): %s" % (s.count(old), old[:120]))
     s = s.replace(old, new, 1)
 open(dst, "w").write(s)
+PY
+# A README copy's step blocks (the smoke's own slice: step 7 to the section's Check) must each parse as bash.
+cat >"${T}/blocks.py" <<'PY'
+import re, subprocess, sys, textwrap
+text = open(sys.argv[1]).read()
+start = text.index("7. **Signed identity**")
+end = text.index("\n**Check:**", start)
+for i, block in enumerate(re.findall(r"```bash\n(.*?)```", text[start:end], re.S), 1):
+    r = subprocess.run(["bash", "-n"], input=textwrap.dedent(block), text=True, capture_output=True)
+    if r.returncode:
+        sys.exit("block %d does not parse: %s" % (i, r.stderr.strip()[:200]))
 PY
 # The entrypoint runs from a folder of its own with the two scripts it calls beside it.
 mkdir -p "${T}/eroot/scripts"
@@ -110,6 +150,17 @@ judge() {
   if [[ "${out}" != *"check(s) failed."* ]]; then printf '%s\n' "${out}" | tail -n 5 >&2; echo "NOT A KILL: ${id} stopped the smoke before its end (exit ${mrc})" >&2; exit 1; fi
   if ! grep -q "^FAIL: (${tag})" <<<"${out}"; then echo "WRONG KILL: ${id} should fail a (${tag}) check; it failed: $(grep -m1 '^FAIL' <<<"${out}" || echo 'nothing named')" >&2; exit 1; fi
   echo "killed: ${id}  by  $(grep -m1 "^FAIL: (${tag})" <<<"${out}" | cut -c1-140)"
+  killed=$((killed + 1))
+}
+# judge_row ID ROW OUT RC [SAYS]: as judge, but the check that fails must be the row whose name starts with ROW, and
+# the output must hold SAYS when it is given.
+judge_row() {
+  local id="$1" row="$2" out="$3" mrc="$4" says="${5:-}"
+  if [[ "${mrc}" == 0 ]]; then echo "SURVIVED: ${id}" >&2; exit 1; fi
+  if [[ "${out}" != *"check(s) failed."* ]]; then printf '%s\n' "${out}" | tail -n 5 >&2; echo "NOT A KILL: ${id} stopped the smoke before its end (exit ${mrc})" >&2; exit 1; fi
+  if ! awk -v p="FAIL: ${row}" 'index($0, p) == 1 { f = 1 } END { exit !f }' <<<"${out}"; then echo "WRONG KILL: ${id} should fail the row \"${row}\"; it failed: $(grep -m1 '^FAIL' <<<"${out}" || echo 'nothing named')" >&2; exit 1; fi
+  if [[ -n "${says}" && "${out}" != *"${says}"* ]]; then echo "WRONG KILL: ${id} failed its row without saying \"${says}\"" >&2; exit 1; fi
+  echo "killed: ${id}  by  $(awk -v p="FAIL: ${row}" 'index($0, p) == 1 { print; exit }' <<<"${out}" | cut -c1-140)"
   killed=$((killed + 1))
 }
 selected() { [[ -z "${ONLY:-}" ]] || [[ "$1" =~ ^(${ONLY})$ ]]; }
@@ -139,8 +190,27 @@ readme_mutant() { # readme_mutant ID TAG OLD NEW: a copy of README.md
   selected "${id}" || return 0
   total=$((total + 1))
   python3 "${T}/mutate.py" README.md "${file}" "$@"
+  python3 "${T}/blocks.py" "${file}" || { echo "INVALID: ${id}'s README blocks do not parse" >&2; exit 1; }
   out="$(README_FILE="${file}" bash scripts/smoke-install-signing-key.sh </dev/null 2>&1)" || mrc=$?
   judge "${id}" "${tag}" "${out}" "${mrc}"
+}
+readme_row_mutant() { # readme_row_mutant ID ROW SAYS OLD NEW: a copy of README.md, killed by the row named ROW
+  local id="$1" row="$2" says="$3" file="${T}/README-$1.md" out mrc=0; shift 3
+  selected "${id}" || return 0
+  total=$((total + 1))
+  python3 "${T}/mutate.py" README.md "${file}" "$@"
+  python3 "${T}/blocks.py" "${file}" || { echo "INVALID: ${id}'s README blocks do not parse" >&2; exit 1; }
+  out="$(README_FILE="${file}" bash scripts/smoke-install-signing-key.sh </dev/null 2>&1)" || mrc=$?
+  judge_row "${id}" "${row}" "${out}" "${mrc}" "${says}"
+}
+smoke_row_mutant() { # smoke_row_mutant ID ROW SAYS OLD NEW: a copy of the smoke, run against this checkout
+  local id="$1" row="$2" says="$3" file="${T}/smoke-$1.sh" out mrc=0; shift 3
+  selected "${id}" || return 0
+  total=$((total + 1))
+  python3 "${T}/mutate.py" scripts/smoke-install-signing-key.sh "${file}" "$@"
+  bash -n "${file}" || { echo "INVALID: ${id} does not parse" >&2; exit 1; }
+  out="$(SMOKE_ROOT="${ROOT}" bash "${file}" </dev/null 2>&1)" || mrc=$?
+  judge_row "${id}" "${row}" "${out}" "${mrc}" "${says}"
 }
 doctor_mutant() { # doctor_mutant ID TAG OLD NEW: written into the source, built, put back
   local id="$1" tag="$2" out mrc=0; shift 2
@@ -154,6 +224,31 @@ doctor_mutant() { # doctor_mutant ID TAG OLD NEW: written into the source, built
   build_core
   judge "${id}" "${tag}" "${out}" "${mrc}"
 }
+switch_row_mutant() { # switch_row_mutant ID ROW OLD NEW: written into switch.ts, built, put back; killed by the row ROW
+  local id="$1" row="$2" out mrc=0; shift 2
+  selected "${id}" || return 0
+  total=$((total + 1))
+  python3 "${T}/mutate.py" "${T}/switch.ts.orig" "${SWITCH}" "$@"
+  build_core || { echo "INVALID: ${id} does not build" >&2; exit 1; }
+  [[ "$(shasum -a 256 "${SWITCH_JS}" | cut -d' ' -f1)" != "${CLEAN_SWITCH_JS_SUM}" ]] || { echo "INVALID: ${id} didn't reach the built switch" >&2; exit 1; }
+  out="$(bash scripts/smoke-install-signing-key.sh </dev/null 2>&1)" || mrc=$?
+  cp "${T}/switch.ts.orig" "${SWITCH}"
+  build_core
+  judge_row "${id}" "${row}" "${out}" "${mrc}"
+}
+if anchors_only; then
+  # Each kind's OLD NEW pairs, in order, on the file its real run copies from (the doctor's real run copies doctor.ts too).
+  anchors_pairs() { local file="$1" id="$2"; shift 3; while (( $# >= 2 )); do anchors_edit "${file}" "$1" "$2"; shift 2; done; anchors_mutant "${id}"; }
+  installer_mutant() { anchors_pairs install-stack.sh "$@"; }
+  entrypoint_mutant() { anchors_pairs scripts/docker-gateway-entrypoint.sh "$@"; }
+  readme_mutant() { anchors_pairs README.md "$@"; }
+  doctor_mutant() { anchors_pairs "${DOCTOR}" "$@"; }
+  switch_row_mutant() { anchors_pairs "${SWITCH}" "$@"; }
+  # The row kinds carry ROW and SAYS before their pairs.
+  anchors_row_pairs() { local file="$1" id="$2"; shift 4; anchors_pairs "${file}" "${id}" row "$@"; }
+  readme_row_mutant() { anchors_row_pairs README.md "$@"; }
+  smoke_row_mutant() { anchors_row_pairs scripts/smoke-install-signing-key.sh "$@"; }
+fi
 
 installer_mutant K1 rerun '    if [[ -z "$(env_get "$1" MINDSTONE_IDENTITY_SIGNING_KEY)" ]]; then
       seed=' '    if true; then
@@ -288,9 +383,13 @@ installer_mutant RB12 fallback '  config_json="$(dc config --format json --no-en
 installer_mutant RB13 crosscheck '    if [[ -n "${listed}" ]] && ! grep -qxF "${image_name}" <<<"${listed}"; then' '    if [[ -n "${listed}" ]] && ! grep -qF "${image_name}" <<<"${listed}"; then'
 installer_mutant RB14 daemon '    image_id_before="$(image_id "${image_name}")" || fail "' '    image_id_before="$(image_id "${image_name}")" || : "'
 installer_mutant RB15 interrupt "  trap '' INT TERM
-" ''
+  ROLLBACK_ARMED=\"\"
+" "  ROLLBACK_ARMED=\"\"
+"
 installer_mutant RB16 interrupt "  trap '' INT TERM
+  ROLLBACK_ARMED=\"\"
 " "  trap '' TERM
+  ROLLBACK_ARMED=\"\"
 "
 installer_mutant NE1 secrets ' config --format json --no-env-resolution 2>/dev/null)' ' config --format json 2>/dev/null)'
 installer_mutant XC1 crosscheck '    if [[ -n "${listed}" ]] && ! grep -qxF "${image_name}" <<<"${listed}"; then' '    if false; then'
@@ -299,12 +398,64 @@ installer_mutant R6 stop '    elif grep -qx "NO_SIGNER" <<<"${derived}"; then' '
 installer_mutant X7 unchecked '  else gateway_built=unchecked
 ' '  else gateway_built=yes
 '
-installer_mutant RB2 rollback '    if (umask 077; if [[ -n "${ROLLBACK_ENV_TEXT}" ]]; then printf '"'"'%s\n'"'"' "${ROLLBACK_ENV_TEXT}" >"${ENV_FILE}.rollback"; else : >"${ENV_FILE}.rollback"; fi) && mv -f "${ENV_FILE}.rollback" "${ENV_FILE}"; then :
+installer_mutant RB2 rollback '    if cp -p "${ROLLBACK_FILES_DIR}/.env" "${ENV_FILE}.rollback" && mv -f "${ENV_FILE}.rollback" "${ENV_FILE}"; then :
     else rm -f "${ENV_FILE}.rollback"; failed+=" .env"; fi
 ' '    :
 '
-installer_mutant X13 unchecked 'else : >"${ENV_FILE}.rollback"; fi)' 'else :; fi)'
-installer_mutant C1 copyback '        if cp "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}.rollback" && mv -f "${INSTALL_DIR}/${file}.rollback" "${INSTALL_DIR}/${file}"; then :' '        if cp "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}"; then :'
+installer_mutant X13 unchecked '&& -f "${ROLLBACK_FILES_DIR}/.env" ]]; then' '&& -s "${ROLLBACK_FILES_DIR}/.env" ]]; then'
+installer_mutant PB1 prebuild '  ROLLBACK_FILES_ARMED=1
+' ''
+installer_mutant PB2 prebuild '  elif [[ -n "${ROLLBACK_FILES_ARMED:-}" ]]; then
+    rollback_fetched_files
+    [[ "${status}" -ne 0 ]] || status=1
+' ''
+installer_mutant PB3 prebuild '  elif [[ -n "${ROLLBACK_FILES_ARMED:-}" ]]; then' '  elif [[ -n "${ROLLBACK_FILES_ARMED:-}" && "${status}" -lt 128 ]]; then'
+installer_mutant PB4 prebuild '  ROLLBACK_FILES_ARMED=1
+' '' '  log "Secrets are in ' '  ROLLBACK_FILES_ARMED=1
+  log "Secrets are in '
+installer_mutant PB5 prebuild '  ROLLBACK_ARMED=""
+  ROLLBACK_FILES_ARMED=""
+  # Nothing is stopped' '  ROLLBACK_ARMED=""
+  # Nothing is stopped' '
+main "$@"
+' '
+main "$@"
+ROLLBACK_FILES_ARMED=""
+'
+installer_mutant PB7 prebuild '  cp -p "${ENV_FILE}" "${ROLLBACK_FILES_DIR}/.env"
+' '' '  ROLLBACK_FILES_ARMED=1
+' '  cp -p "${ENV_FILE}" "${ROLLBACK_FILES_DIR}/.env"
+  ROLLBACK_FILES_ARMED=1
+'
+installer_mutant PB8 prebuild "  local status=\$?
+  trap '' INT TERM HUP
+" "  local status=\$?
+"
+installer_mutant PB9 prebuild '    rollback_fetched_files
+    [[ "${status}" -ne 0 ]] || status=1
+' '    rollback_fetched_files
+'
+installer_mutant PB10 prebuild '        if cp -p "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}.rollback"' '        if cp "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}.rollback"'
+installer_mutant PB11 prebuild '  ROLLBACK_FILES_ARMED=1
+' '' '  download "${console_files}/mindstone/.env.example" "${INSTALL_DIR}/console.env.example"
+' '  download "${console_files}/mindstone/.env.example" "${INSTALL_DIR}/console.env.example"
+  ROLLBACK_FILES_ARMED=1
+'
+installer_mutant PB12 prebuild '  if put_back_files; then
+' '  put_back_files || true
+  if true; then
+'
+installer_mutant PB13 prebuild '  ROLLBACK_FILES_ARMED=""
+  # Nothing is stopped' '  # Nothing is stopped' '  dc up -d --remove-orphans
+' '  dc up -d --remove-orphans
+  ROLLBACK_FILES_ARMED=""
+'
+installer_mutant PB14 prebuild '  elif [[ -n "${ROLLBACK_FILES_ARMED:-}" ]]; then' '  elif [[ -n "${ROLLBACK_FILES_ARMED:-}" && "${status}" -ne 0 ]]; then'
+installer_mutant PB15 prebuild "  trap '' INT TERM HUP
+" "  trap '' INT TERM
+"
+installer_mutant PB6 prebuild '    if cp -p "${ROLLBACK_FILES_DIR}/.env" "${ENV_FILE}.rollback" && mv' '    if (umask 077; text="$(cat "${ROLLBACK_FILES_DIR}/.env")"; if [[ -n "${text}" ]]; then printf '"'"'%s\n'"'"' "${text}" >"${ENV_FILE}.rollback"; else : >"${ENV_FILE}.rollback"; fi) && mv'
+installer_mutant C1 copyback '        if cp -p "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}.rollback" && mv -f "${INSTALL_DIR}/${file}.rollback" "${INSTALL_DIR}/${file}"; then :' '        if cp -p "${ROLLBACK_FILES_DIR}/${file}" "${INSTALL_DIR}/${file}"; then :'
 installer_mutant C2 copyback '        else rm -f "${INSTALL_DIR}/${file}.rollback"; failed+=" ${file}"; fi' '        else rm -f "${INSTALL_DIR}/${file}.rollback"; failed+=" ${file}"; break; fi'
 installer_mutant C3 copyback '    # Kept: on_exit_rollback removes the folder only while this names it.
     ROLLBACK_FILES_DIR=""
@@ -313,9 +464,27 @@ installer_mutant C3 copyback '    # Kept: on_exit_rollback removes the folder on
 readme_mutant K21 readme 'const keys = process.env.ONLY_THIS_KEY ? [] : ((c.gateway.consoleIdentity || {}).publicKeys || []).filter((k) => k !== pub);' 'const keys = [];'
 doctor_mutant K19 doctor '`key id${keyIds.length === 1 ? "" : "s"}: ${keyIds.join(", ")}`' 'undefined'
 doctor_mutant K20 doctor 'const stackConsoleOlder = env.MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS === "";' 'const stackConsoleOlder = false;'
+smoke_row_mutant K27 "(readme) block 5 (step 8) as written turns Users' agents on" "" '    readme_run "${README_DIR}/block5.sh" || readme_ok=0' '    :'
+smoke_row_mutant K31 "(readme) every bash block of the step ran as written" "" '  basename "$1" >>"${README_DIR}/ran"' '  [[ "$1" == */block5.sh ]] || basename "$1" >>"${README_DIR}/ran"'
+switch_row_mutant K32 "(readme) block 5 (step 8) as written records the switch" 'if (action === "turned_on") input.audit(' 'if (action === "turned_on") void ('
+smoke_row_mutant K28 "(readme) README B5 step 7 has the 4 bash blocks this group runs (5 found)" "a block was added" 'readme_expected="${#README_BLOCKS[@]}"' 'readme_expected=4'
+readme_row_mutant K29 "(readme) README B5 step 7 has the 5 bash blocks this group runs (4 found)" "a block was removed" '   ```bash
+   mindstone config --section multiUser --users-agents on --yes
+   mindstone gateway restart
+   ```
+' ''
+readme_row_mutant K30 "(readme) README B5 step 7 has the 5 bash blocks this group runs (6 found)" "a block was added" '   mindstone gateway restart
+   ```
+' '   mindstone gateway restart
+   ```
+   ```bash
+   mindstone doctor
+   ```
+'
 
+if anchors_only; then anchors_finish install-signing-key "exactly once"; fi
 expect="${MUTATION_EXPECT:-}"
-[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=68
+[[ -n "${expect}" || -n "${ONLY:-}" ]] || expect=89
 if [[ "${total}" -eq 0 ]]; then echo "ERROR: no mutant ran (ONLY=${ONLY:-})" >&2; exit 1; fi
 if [[ -n "${expect}" && "${killed}" -lt "${expect}" ]]; then echo "ERROR: ${killed} mutants killed, ${expect} expected" >&2; exit 1; fi
 echo "Install signing key mutation check passed: ${killed} of ${total} mutants killed by the check named for their case."

@@ -114,6 +114,18 @@ every role: the signed model and conversation decide the agent and the session.
 captured signature can't be moved to another route, query or body. The gateway reads the body (at most 12 MiB; a larger
 one is refused with 413) before it verifies, and the route reads the same bytes after, under its own limit.
 
+**A purpose tag in the body (#786).** A request the Console sends as itself, not for a person, names what it is for in a
+signed body field, `purpose`, and the route checks it: the Teams Admin list (`POST /admin/teams/admins`) carries
+`purpose: "mindstone.teams.admins.v1"` and the reserved user id `mindstone-console`, which no person's id can equal.
+Because `request` binds the route and the body's hash, no other signed request can pass as one, and the header's
+format is unchanged.
+
+**The list's order (#786).** The gateway keeps a list only with a sequence above the one it holds. The Console takes the
+sequence from a MongoDB counter before it reads the list, and reads the list from the primary with majority read
+concern, never a secondary. So a list read after a change always carries a higher sequence than any list read before
+it, and any Console server may send one right after a change (the send every 60 seconds is the cluster leader's). This
+assumes the Console's writes use majority write concern, MongoDB's default since 5.0.
+
 ## 5. Replay
 
 - **`chat`:** no nonce, by design (one signature per run). Inside the window, a replay with the same headers and model
@@ -163,7 +175,8 @@ install caller. A turn sent that way is not an Admin's Console turn, so it is no
 The admin API (`/admin/*`) needs a signed role, and admin writes also need a signed user id. Without them the admin API
 refuses the call: most routes answer 403 ("the admin API needs the admin role"), and the per-user ones (the usage report
 and a conversation's plan) answer 400 for the missing user id. Sending the headers unsigned gets 401. Where enforcement
-is on, the admin API is the Console's surface; on the gateway host, use the CLI.
+is on, the admin API is the Console's surface; on the gateway, use the CLI (on the Docker stack,
+`docker compose exec gateway ./scripts/mindstone`).
 
 ## 7. Errors
 
@@ -177,6 +190,7 @@ The shape is the service-token check's, with a code: `{ "ok": false, "error": "<
 | 401 | `identity_signature_replayed` | a `request` signature already used |
 | 401 | `identity_signature_before_restart` | a `request` signature from before this gateway process started (section 5); the text says to send it again |
 | 403 | `identity_signature_scope` | a signature of the wrong scope for its route |
+| 413 | `request_too_large` | a `request`-scope body over 12 MiB, refused before its signature is verified |
 | 503 | `identity_replay_cache_full` | the replay set is full |
 
 A response never echoes the signature, the message, or which field failed. The gateway logs each refusal reason at

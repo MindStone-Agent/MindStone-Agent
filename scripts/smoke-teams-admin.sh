@@ -6,7 +6,8 @@ set -euo pipefail
 #      ref (not both), allowedServiceUrls https on a documented Bot Connector host or a loopback stub
 #   G1 auth: no admin credential is 401; the test route without the advanced-settings permission is 403
 #   G2 PATCH channels.teams: invalid settings refused 422 while on (field names only, never the value),
-#      stored with warnings while off; enabling still needs the permission (403)
+#      stored with warnings while off; enabling still needs the permission (403); each host-only field
+#      (the id and secret refs, openIdMetadataUrl) refused by the Teams host-only rule, as a host setting
 #   G3 the client secret: POST /admin/secrets only, never echoed; a plain value in a patch is 400;
 #      GET /admin/config shows the app and tenant ids, the tokenFile reference and never the secret
 #   G4 POST /admin/connectors/teams/test: a real client-credentials request to the stub's token endpoint;
@@ -209,6 +210,19 @@ expect "$(call PATCH /admin/config/channels "$(teams_patch true '{"allowedSender
 body_check 'b.errors.some((e) => /allowedSenders/.test(e.error)) && !JSON.stringify(b).includes("0F0F0F0F")' G2 "the refusal names the field without the value"
 expect "$(call PATCH /admin/config/channels "$(teams_patch true '{"appId":"not-a-guid"}')")" 422 G2
 expect "$(call PATCH /admin/config/channels "$(teams_patch true '{"appIdEnv":"TEAMS_APP_ID"}')")" 422 G2
+# Each host-only field is refused by the Teams host-only rule first (#415 review), as a host setting: not as a
+# validation problem such as "set appId or appIdEnv, not both" (which would tell the Admin to drop appId), and not
+# only by the general connector check that runs after it (#574, #620 review).
+for field in appIdEnv appIdFile tenantIdEnv tenantIdFile tokenEnv tokenFile openIdMetadataUrl; do
+  case "${field}" in
+    *Env) value="TEAMS_ADMIN_HOST_ONLY_VALUE"; want="set on the gateway host" ;;
+    tokenFile) value="secrets/other.secret"; want="set on the gateway host (from the Console, only secrets/teams-app.secret)" ;;
+    *File) value="secrets/teams-ids.secret"; want="set on the gateway host" ;;
+    *) value="${STUB_METADATA}"; want="set on the gateway host" ;;
+  esac
+  expect "$(call PATCH /admin/config/channels "$(teams_patch true "{\"${field}\":\"${value}\"}")")" 422 "G2 ${field}"
+  FIELD="${field}" WANT="${want}" body_check 'b.error.startsWith("where the Teams client secret and ids are read from") && b.errors.some((e) => e.path === "channels.teams." + process.env.FIELD && e.error === process.env.WANT)' G2 "channels.teams.${field} from the Console isn't refused by the Teams host-only rule"
+done
 expect "$(call PATCH /admin/config/channels "$(teams_patch true '{"allowedServiceUrls":["https://example.com/teams/"]}')")" 422 G2
 expect "$(call PATCH /admin/config/channels "$(teams_patch true '{"allowedSenders":["*"]}')")" 422 G2
 # A section with no enabled key is on, as the connector reads it: an invalid one is refused, not stored with warnings.

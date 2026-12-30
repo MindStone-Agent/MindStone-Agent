@@ -44,13 +44,13 @@ Scoring by words over indexed entries, by the knowledge bases' own word rule
 keeps its own); each hit carries its citation and summary. Parts of an
 uploaded document that has been removed are left out at once.
 
-## Auto Recall participation
+## Ranked Recall participation
 
 When a KB is indexed, each source contributes one **summary + pointer**
 document (memory kind `kb`) to the automatic recall used by
 chat and Gateway routes — the document carries the per-section citations and
 points at `mindstone kb search <id>` for full content. Full section bodies are
-never injected via Auto Recall. The exception is a document uploaded through
+never injected via Ranked Recall. The exception is a document uploaded through
 the admin API (#279): each of its parts is a recall document of its own, and a
 part that is recalled is put in the prompt whole (see "Uploaded documents"
 below).
@@ -171,7 +171,7 @@ alike.
   that moment waits for the next chat. The re-embed sends one entry a request
   and starts none while a chat turn is running (a turn running more than 10
   minutes, which may never end, stops holding it), so a turn's own question
-  waits behind one entry at most, even with an embedder that answers one
+  waits behind at most two entries, one per running job, even with an embedder that answers one
   request at a time (and behind one request of memory's re-embed, 4 chunks,
   when memory is being embedded again too). On a gateway that is always answering, the re-embed waits
   for a gap; `kb ingest` works meanwhile. A failed attempt keeps the old
@@ -576,6 +576,14 @@ and its name is "Documents". The Console's Documents page uses it.
     that lists none is given every shared knowledge base, this one included.
   - With `knowledgebases.recall.enabled` set to `false`, or `memory.autoRecall`
     set to `false`, nothing is recalled.
+  - A User's agent (multi-user installs) recalls and searches its own
+    Documents knowledge base, under `agents/<id>/knowledgebases/documents`,
+    never this one: only files in its own `sources/`, never a folder or URL
+    source its `kb.json` names, and never a source file that is a link or
+    resolves outside its `sources/` (#530). Host write access to the data
+    folder is the trust boundary: anyone who holds it can already rewrite an
+    agent's store, so a link or rename made there after a turn's store check
+    is outside what this defends against.
 - **Limits.** The same as a private knowledge base: 5 MiB of text a
   document, 200 documents and 5 MiB in all, 7,000 index entries.
 - **Removing.** A document that was uploaded is removed by its id. When the
@@ -730,3 +738,8 @@ urls), dedicated search with cited hits, ingest-time-only URL fetching
 chat turn (`memory_recall_injected` + a `kb:`-sourced hit), reference-not-
 memory labeling, and the recall opt-out. No live-provider, cloud-source, or
 embedding claims.
+
+Staleness is tested without waiting on the clock (#479): `smoke:kb-sources` moves the stored `fetchedAt` and a folder
+file's mtime instead of sleeping, and `npm run smoke:kb-sources-mutation` breaks each staleness rule (a URL past
+`refreshMs`, a URL just ingested, a fixed time limit in place of `refreshMs`, the stored fetch time, a changed folder
+file) in a copy of the tree and names the smoke row that catches it.

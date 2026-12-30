@@ -4,8 +4,11 @@
 #   1. a Console chat (model "mindstone/default") uses the model chosen in
 #      setup, not the first available provider;
 #   2. an agent's own defaultModel beats the install's routing.defaultModel;
-#   3. a non-owner can't choose the model; the owner can;
-#   4. an unknown model falls back to the configured default, and says so.
+#   3. a non-owner can't choose the model; the owner can; a non-owner naming an
+#      agent they can't address is refused (#779);
+#   4. a model the owner names that Pi doesn't have is refused (#638); an
+#      agent's own model that Pi doesn't have falls back to the configured
+#      default, and says so.
 # Binds gateway port base+33; stubs pick free ports. The gateway runs with a
 # clean environment so no shell API key adds a provider. Synthetic keys only.
 set -euo pipefail
@@ -93,10 +96,14 @@ expect "$(chat admin mindstone/default c2)" ALPHA-ANSWERED "the agent's own defa
 # 3. A non-owner can't choose the model; the owner can (#118).
 expect "$(chat user beta/stub-model c3)" ALPHA-ANSWERED "a non-owner's requested model should be ignored"
 expect "$(chat admin beta/stub-model c4)" BETA-ANSWERED "the owner's requested model should be used"
-# 4. An unknown model falls back to the configured default, and the gateway says so.
+# 4. A model the owner names that Pi doesn't have is refused, never run on another model (#638).
 config "beta/stub-model"
-expect "$(chat admin nope/no-such-model c5)" BETA-ANSWERED "an unknown model should fall back to the configured default"
+expect "$(chat admin nope/no-such-model c5)" "The model nope/no-such-model isn't available" "an unknown model the owner names should be refused"
+# An agent's own model that Pi doesn't have falls back to the configured default, and the gateway says so.
+config "beta/stub-model" "nope/no-such-model"
+expect "$(chat admin mindstone/default c5b)" BETA-ANSWERED "an unknown agent model should fall back to the configured default"
 grep -q 'Pi has no model "nope/no-such-model"' "${TEMP_RUNTIME}/gateway.log" || { echo "the fallback to the default model should be logged" >&2; exit 1; }
+config "beta/stub-model"
 # 4b. A non-owner can't set the prompt budget either; the owner can (#137). A window of 4 tokens, or
 # ten million tokens held back, makes any turn overflow its window, which the transcript records.
 pruned() { cat "${DATA}"/transcripts/*.jsonl 2>/dev/null | grep -c 'Context window pruned' || true; }
@@ -151,7 +158,7 @@ doctor() { env -i HOME="${HOME}" PATH="${PATH}" MINDSTONE_AGENT_RUNTIME_DIR="${T
 expect "$(chat user mindstone/research d1)" ALPHA-ANSWERED "with no list, a non-owner should reach the research agent"
 expect "$(doctor)" "Regular users can address every agent" "the doctor should state the default"
 allow '[]'
-expect "$(chat user mindstone/research d2)" BETA-ANSWERED "with an empty list, a non-owner naming the research agent should get the default agent"
+expect "$(chat user mindstone/research d2)" "That agent isn't available to you." "with an empty list, a non-owner naming the research agent should be refused (#779)"
 expect "$(chat admin mindstone/research d3)" ALPHA-ANSWERED "the owner is not limited by the list"
 [[ "$(models user)" != *'"mindstone/research"'* && "$(models user)" == *'"mindstone/default"'* ]] || { echo "a non-owner's model list should hold the default agent and not the research agent: $(models user)" >&2; exit 1; }
 [[ "$(models admin)" == *'"mindstone/research"'* && "$(models)" == *'"mindstone/research"'* ]] || { echo "the owner's model list should hold every agent" >&2; exit 1; }
@@ -165,8 +172,8 @@ if (list.length < 2 || bad.length) { console.error("every model should list cont
 models user | node -e 'const l = JSON.parse(require("fs").readFileSync(0, "utf8")).data; if (!l.length || l.some((m) => m.context_length !== 1000000)) { console.error("a non-owner model list should carry context sizes too: " + JSON.stringify(l)); process.exit(1); }' || exit 1
 # The same on the other doors: a streamed chat, the Responses API; and by role: blank or unknown is a regular user, admin in any case is the owner.
 as_user() { curl -s -X POST -H "Authorization: Bearer model-selection-smoke-token" -H 'content-type: application/json' -H 'x-mindstone-user-role: user' -H 'x-mindstone-user-id: smoke-user' -H "x-mindstone-conversation-id: $1" -d "$2" "${BASE}$3"; }
-expect "$(as_user d2s '{"model":"mindstone/research","stream":true,"messages":[{"role":"user","content":"which model answers?"}]}' /v1/chat/completions)" BETA-ANSWERED "a streamed non-owner chat naming the research agent should get the default agent"
-expect "$(as_user d2r '{"model":"mindstone/research","input":"which model answers?"}' /v1/responses)" BETA-ANSWERED "a non-owner on the Responses API naming the research agent should get the default agent"
+expect "$(as_user d2s '{"model":"mindstone/research","stream":true,"messages":[{"role":"user","content":"which model answers?"}]}' /v1/chat/completions)" "That agent isn't available to you." "a streamed non-owner chat naming the research agent should be refused (#779)"
+expect "$(as_user d2r '{"model":"mindstone/research","input":"which model answers?"}' /v1/responses)" "That agent isn't available to you." "a non-owner on the Responses API naming the research agent should be refused (#779)"
 [[ "$(curl -s -H "Authorization: Bearer model-selection-smoke-token" -H 'x-mindstone-user-role;' "${BASE}/v1/models")" != *'"mindstone/research"'* ]] || { echo "a blank role should get the non-owner model list" >&2; exit 1; }
 [[ "$(models member)" != *'"mindstone/research"'* && "$(models ADMIN)" == *'"mindstone/research"'* ]] || { echo "an unknown role is a non-owner, and admin in any case is the owner" >&2; exit 1; }
 expect "$(doctor)" "Regular users can address only the agents an admin listed" "the doctor should state the limit"
@@ -175,21 +182,23 @@ expect "$(chat user mindstone/research d4)" ALPHA-ANSWERED "a listed agent shoul
 expect "$(chat user mindstone/default d5)" BETA-ANSWERED "the default agent is always allowed"
 expect "$(doctor)" "not configured as agents: nobody" "the doctor should name a listed id that is not an agent"
 allow '"research"'
-expect "$(chat user mindstone/research d6)" BETA-ANSWERED "a value that is not a list limits a non-owner to the default agent"
+expect "$(chat user mindstone/research d6)" "That agent isn't available to you." "a value that is not a list limits a non-owner to the default agent: research is refused (#779)"
 expect "$(doctor)" "routing.nonOwnerAgents is not a list of agent ids" "the doctor should say the value is not a list"
 allow '[1,"research"]'
-expect "$(chat user mindstone/research d7)" BETA-ANSWERED "a list with an entry that is not a name limits a non-owner to the default agent"
+expect "$(chat user mindstone/research d7)" "That agent isn't available to you." "a list with an entry that is not a name limits a non-owner to the default agent: research is refused (#779)"
 expect "$(doctor)" "routing.nonOwnerAgents is not a list of agent ids" "the doctor should say a list with an entry that is not a name is not a list of ids"
 allow unset
 # 6. Routing mode "pi" (the Pi provider) follows the same rules.
 config "beta/stub-model" "" pi
 expect "$(chat admin mindstone/default c7)" BETA-ANSWERED "pi mode: a Console chat should use the model chosen in setup"
+expect "$(chat admin nope/other-model c8)" "The model nope/other-model isn't available" "pi mode: an unknown model the owner names should be refused"
+config "beta/stub-model" "nope/other-model" pi
 before="$(wc -l < "${TEMP_RUNTIME}/gateway.log")"
-expect "$(chat admin nope/other-model c8)" BETA-ANSWERED "pi mode: an unknown model should fall back to the configured default"
+expect "$(chat admin mindstone/default c8b)" BETA-ANSWERED "pi mode: an unknown agent model should fall back to the configured default"
 tail -n +"$((before + 1))" "${TEMP_RUNTIME}/gateway.log" | grep -q 'Pi has no model "nope/other-model"' || { echo "pi mode: the fallback should be logged" >&2; exit 1; }
-# 7. With no configured default, an unknown model goes to the first available one, and that is logged.
-config none
+# 7. With no configured default, an unknown agent model goes to the first available one, and that is logged.
+config none "nope/third-model"
 before="$(wc -l < "${TEMP_RUNTIME}/gateway.log")"
-expect "$(chat admin nope/third-model c9)" ALPHA-ANSWERED "with no default, the first available model answers"
+expect "$(chat admin mindstone/default c9)" ALPHA-ANSWERED "with no default, the first available model answers"
 tail -n +"$((before + 1))" "${TEMP_RUNTIME}/gateway.log" | grep -q 'using the first available one' || { echo "the first-available fallback should be logged" >&2; exit 1; }
 echo "Model selection smoke test passed."

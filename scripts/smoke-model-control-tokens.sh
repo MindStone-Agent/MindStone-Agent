@@ -219,7 +219,8 @@ assert.equal(report(imageNoToken).scope, "none", "an image request with no token
 console.log("hook, requests with no image: ok");
 
 // Pi's compaction and branch summaries call the agent's stream function without onPayload. The guard
-// gives those calls the same rule; a turn's call, which brings the session's own hook, is passed on as it is.
+// gives those calls the same rule; a turn's call, which brings the session's own hook, keeps it: the hook passed on
+// runs that hook and sends what it returns (the guard reads the call's output limit there, #755).
 const seen: Array<Record<string, unknown> | undefined> = [];
 const streaming = { agent: { onPayload: undefined, streamFunction: (_model: unknown, _context: unknown, options?: Record<string, unknown>) => { seen.push(options); return "stream"; } } } as { agent: { onPayload?: unknown; streamFunction: (model: unknown, context: unknown, options?: Record<string, unknown>) => unknown } };
 guardPiSessionProviderPayloads(streaming as never);
@@ -231,8 +232,10 @@ assert.equal(JSON.stringify(summaryHook!({ messages: [{ role: "user", content: "
 const summaryOther = { messages: [{ role: "user", content: "<｜deepseek_image｜> <|image|>" }] };
 assert.equal(summaryHook!(summaryOther, { id: "claude-sonnet-4-5" }), summaryOther, "and nothing for another model");
 const ownHook = () => "own";
-streaming.agent.streamFunction({}, {}, { onPayload: ownHook });
-assert.equal(seen[1]?.onPayload, ownHook, "a call that brings its own onPayload (a turn) keeps it");
+streaming.agent.streamFunction({}, {}, { onPayload: ownHook, maxTokens: 7 });
+const turnHook = seen[1]?.onPayload as ((payload: unknown, model?: unknown) => unknown) | undefined;
+assert.equal(seen[1]?.maxTokens, 7, "a turn call's options are kept");
+assert.equal(await turnHook!({ messages: [{ role: "user", content: "<|image|>" }] }, { id: "deepseek-v4.1-flash:cloud" }), "own", "a call that brings its own onPayload (a turn) keeps it: its hook runs and what it returns is sent");
 streaming.agent.streamFunction({}, {});
 assert.equal(typeof seen[2]?.onPayload, "function", "a call with no options at all is given one too");
 console.log("session guard, compaction path: ok");

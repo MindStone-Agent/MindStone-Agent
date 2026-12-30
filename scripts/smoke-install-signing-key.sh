@@ -20,21 +20,30 @@
 #   (doctor)  the doctor's identity.consoleKey line for each case
 #   (lockout) with Users' agents on, a Console that can't sign is refused before the build (checkout, clone) or, from its
 #             image, before anything stops or starts; an install whose Console signs isn't; with them off it proceeds
-#   (readme)  README B5 step 7 (a source install's key, and its rotation) run as written
+#   (readme)  every bash block of README B5 step 7, to the section's Check (a source install's key, its rotation, and
+#             step 8's switch for Users' agents, its audit line and its gateway restart), run as written, while
+#             config.json keeps the gateway port the CLI checks health on; the step's block count must
+#             be the number of blocks this group runs, so a block added or removed fails the group, saying which
 #   (copyback): a file that can't be put back leaves no part-written file, doesn't stop the rest, and its copies are kept
 #   (stop) (unchecked): a half-failed build, a crash, an interrupt, a gateway check that can't run: all put back
+#   (prebuild) a stop after the stack's files are fetched and before the build (the images unreadable, the secrets
+#             count, a TERM, a download that fails, a crash) puts back .env (byte for byte), compose.yml, librechat.yaml
+#             and console.env.example with their modes, and no docker writes; that rollback runs to its end through a
+#             TERM, says "as they were" only when every file is back, and a crash still exits non-zero; a stop after the
+#             stack starts, or an up that fails, keeps the run's files (#590)
 #   (clone) (fork) (verifier) (flag) (rollback): a cloned Console checked before anything is written; a git-URL Console
 #             and the gateway image checked after the build; a refusal after the build puts back the stack's images
 #             and .env; Users' agents read as on, off, or unreadable with the reason
 # CONSOLE_GIT_DIR=<a mindstone-console clone>: the Console trees come from its refs (CONSOLE_OLD_REF, default
 # origin/main; CONSOLE_NEW_REF, default origin/feat/394-console-signing) instead of made-up ones.
 # INSTALLER (default install-stack.sh), ENTRYPOINT_ROOT (a folder with scripts/docker-gateway-entrypoint.sh, env.sh
-# and init-runtime.sh; default this checkout) and README_FILE run other copies (the mutation check does).
+# and init-runtime.sh; default this checkout) and README_FILE run other copies (the mutation check does). SMOKE_ROOT
+# (default the checkout this file is in) is the checkout a copy of this file runs against (the mutation check's copies).
 # Exit 0: passed. Exit 2: SKIP, a port it needs is in use. Anything else: a check failed.
 # shellcheck disable=SC2016
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="${SMOKE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 INSTALLER="${INSTALLER:-${ROOT}/install-stack.sh}"
 ENTRYPOINT_ROOT="${ENTRYPOINT_ROOT:-${ROOT}}"
 README_FILE="${README_FILE:-${ROOT}/README.md}"
@@ -44,6 +53,11 @@ TMP_DIR="$(cd -P "$(mktemp -d "${TMPDIR:-/tmp}/mindstone-install-signing-key.XXX
 completed=""
 cleanup() {
   local status=$?
+  # The (readme) group's gateway, if it is still running: stopped by the CLI, by the PID its own start recorded in
+  # this run's checkout.
+  if [[ -s "${TMP_DIR}/readme/checkout/.runtime/mindstone/gateway/gateway.pid" && -x "${TMP_DIR}/readme/bin/mindstone" ]]; then
+    HOME="${TMP_DIR}/readme/home" "${TMP_DIR}/readme/bin/mindstone" gateway stop --force >/dev/null 2>&1 || true
+  fi
   rm -rf "${TMP_DIR}"
   if [[ -z "${completed}" && "${status}" -eq 0 ]]; then echo "ERROR: the smoke stopped before its end" >&2; status=1; fi
   exit "${status}"
@@ -66,7 +80,9 @@ CPORT=$((BASE + 11))
 GPORT=$((BASE + 12))
 # A port a refused run asks for, which must not reach .env.
 OTHER_PORT=$((BASE + 13))
-for port in "${CPORT}" "${GPORT}" "${OTHER_PORT}"; do
+# The (readme) group's gateway, which README B5 step 8's block restarts.
+README_GPORT=$((BASE + 14))
+for port in "${CPORT}" "${GPORT}" "${OTHER_PORT}" "${README_GPORT}"; do
   if in_use "${port}"; then echo "SKIP: port ${port} is in use on this machine; nothing was checked." >&2; completed=1; exit 2; fi
 done
 [[ -f packages/mindstone-gateway/dist/identity-signature.js && -f packages/mindstone-core/dist/index.js ]] || { echo "Build first: npm run build:mindstone" >&2; exit 1; }
@@ -101,12 +117,20 @@ TERM_AT_TAG="${TMP_DIR}/term-at-tag"; INT_AT_TAG="${TMP_DIR}/int-at-tag"; CONFIG
 CRASH_AFTER_BUILD="${TMP_DIR}/crash-after-build"; MKTEMP_FAIL_GATEWAY_ENV="${TMP_DIR}/mktemp-fail-gateway-env"
 GATEWAY_CHECK_FAIL="${TMP_DIR}/gateway-check-fail"; INT_AT_CHECK="${TMP_DIR}/int-at-check"
 INSTALLER_PID_FILE="${TMP_DIR}/installer-pid"; DERIVE_ODD="${TMP_DIR}/derive-odd"; CP_FAIL_LIBRECHAT="${TMP_DIR}/cp-fail-librechat"
+# TERM_AT_CONFIG: the next `config --format json` (just before the images are recorded, after the fetch) sends the
+# installer a TERM. CREATE_USER_FAIL: the Console's create-user fails (a stop after the stack has started).
+TERM_AT_CONFIG="${TMP_DIR}/term-at-config"; CREATE_USER_FAIL="${TMP_DIR}/create-user-fail"
+# TERM_AT_COPYBACK: the file rollback's copy-back of librechat.yaml sends the installer a TERM first.
+# CP_FAIL_FETCH_LIBRECHAT: the fetch of librechat.yaml from a local Console tree fails (a download that fails).
+# UP_FAIL: `docker compose up -d --remove-orphans` fails (a stack that may be half started).
+TERM_AT_COPYBACK="${TMP_DIR}/term-at-copyback"; CP_FAIL_FETCH_LIBRECHAT="${TMP_DIR}/cp-fail-fetch-librechat"; UP_FAIL="${TMP_DIR}/up-fail"
 OLD_GATEWAY_TREE="${TMP_DIR}/old-gateway-image"; mkdir -p "${OLD_GATEWAY_TREE}"
 # The tree a stubbed `git fetch` of the Console puts in the installer's clone (CLONE_FROM, set per run).
 export CALLS PS_OUT USERS_DB VOLUMES IMAGES VOLROOT GH NETDOWN DERIVE_NO_ENV DERIVE_NO_SIGNER IMAGE_IDS OLD_GATEWAY_TREE
 export CONFIG_JSON_COMPACT CONFIG_IMAGES_GATEWAY_FIRST TAG_FAIL TAG_NOOP RM_FAIL
 export INSPECT_DAEMON_ERR INSPECT_ERR_AFTER_BUILD TERM_AT_TAG INT_AT_TAG CONFIG_JSON_FAIL CONFIG_IMAGES_SUBSTRING
 export CONFIG_IMAGES_EMPTY BUILD_HALF_FAIL CRASH_AFTER_BUILD MKTEMP_FAIL_GATEWAY_ENV GATEWAY_CHECK_FAIL INT_AT_CHECK INSTALLER_PID_FILE DERIVE_ODD CP_FAIL_LIBRECHAT
+export TERM_AT_CONFIG CREATE_USER_FAIL TERM_AT_COPYBACK CP_FAIL_FETCH_LIBRECHAT UP_FAIL
 cat >"${STUB}/curl" <<'EOF'
 #!/usr/bin/env bash
 echo "curl $*" >>"${CALLS}"
@@ -139,7 +163,9 @@ EOF
 cat >"${STUB}/git" <<'EOF'
 #!/usr/bin/env bash
 echo "git $*" >>"${CALLS}"
-case "$1" in --version) echo "git version 2.40.0"; exit 0 ;; check-ref-format) exit 0 ;; esac
+# The installer runs git sealed (sgit): its -c settings come first.
+a=("$@"); while [[ "${a[0]:-}" == -c && ${#a[@]} -ge 2 ]]; do a=("${a[@]:2}"); done
+case "${a[0]:-}" in --version) echo "git version 2.40.0"; exit 0 ;; check-ref-format) exit 0 ;; esac
 # The installer's shallow clone of the Console (clone_console): CLONE_FROM's files at a made-up commit.
 dir=""; prev=""
 for a in "$@"; do [[ "${prev}" != "-C" ]] || dir="${a}"; prev="${a}"; done
@@ -300,6 +326,7 @@ JSON
 case "$*" in
   # CONFIG_IMAGES_EMPTY: a Compose whose config prints nothing (the installer falls back to <project>-<service>).
   *" config --format json"*)
+    if [[ -e "${TERM_AT_CONFIG}" && -s "${INSTALLER_PID_FILE}" ]]; then rm -f "${TERM_AT_CONFIG}"; kill -TERM "$(cat "${INSTALLER_PID_FILE}")"; sleep 1; fi
     if [[ -e "${CONFIG_JSON_FAIL}" ]]; then echo "unknown flag: --no-env-resolution" >&2; exit 1; fi
     [[ ! -e "${CONFIG_IMAGES_EMPTY}" ]] || exit 0
     if [[ -e "${CONFIG_JSON_COMPACT}" ]]; then config_json | node -e 'process.stdout.write(JSON.stringify(JSON.parse(require("fs").readFileSync(0, "utf8"))) + "\n")'; else config_json; fi
@@ -337,6 +364,7 @@ case "$*" in
     script="$(cat)"
     cd "$(gateway_tree)" && exec env -i PATH="${PATH}" node -e "${script}" ;;
   *" images -q gateway") if grep -qxF gateway "${IMAGES}"; then echo "sha256:5ab1e"; fi; exit 0 ;;
+  *" up -d --remove-orphans") if [[ -e "${UP_FAIL}" ]]; then echo "stub: up failed" >&2; exit 1; fi; exit 0 ;;
   *" run --rm --no-deps -T --entrypoint node console -")
     # The derive step: the Console image (the tree compose builds from) with console.env as its environment.
     ctx="$(env_value "${dir}/.env" CONSOLE_BUILD_CONTEXT)"
@@ -356,6 +384,7 @@ case "$*" in
   *mongosh*"countDocuments({ username:"*) echo "OK:0" ;;
   *" exec -T console npm run --silent create-user -- "*)
     IFS= read -r password
+    if [[ -e "${CREATE_USER_FAIL}" ]]; then echo "stub: create-user failed" >&2; exit 1; fi
     args="$*"; set -- ${args##*create-user -- }
     echo "$1 $3 ADMIN" >>"${USERS_DB}"; echo "User created successfully!" ;;
 esac
@@ -363,11 +392,16 @@ exit 0
 EOF
 for tool in launchctl systemctl loginctl; do printf '#!/usr/bin/env bash\nexit 1\n' >"${STUB}/${tool}"; done
 # cp: the real one, except that with CP_FAIL_LIBRECHAT the rollback's copy of librechat.yaml fails part-way, as on a
-# full disk: the target gets 5 bytes and cp exits 1.
+# full disk: the target gets 5 bytes and cp exits 1. Its source and target are its last two arguments (after -p).
+# TERM_AT_COPYBACK: that copy sends the installer a TERM first. CP_FAIL_FETCH_LIBRECHAT: the fetch of librechat.yaml
+# from a local tree (to librechat.yaml.download.*) fails.
 REAL_CP="$(command -v cp)"
 cat >"${STUB}/cp" <<EOF
 #!/usr/bin/env bash
-if [[ -e "\${CP_FAIL_LIBRECHAT}" && "\${1:-}" == */mindstone-install-files.*/librechat.yaml ]]; then printf 'versi' >"\${2}"; echo "cp: No space left on device" >&2; exit 1; fi
+src="\${@: -2:1}"; dst="\${@: -1}"
+if [[ -e "\${CP_FAIL_LIBRECHAT}" && "\${src}" == */mindstone-install-files.*/librechat.yaml ]]; then printf 'versi' >"\${dst}"; echo "cp: No space left on device" >&2; exit 1; fi
+if [[ -e "\${TERM_AT_COPYBACK}" && "\${src}" == */mindstone-install-files.*/librechat.yaml && -s "\${INSTALLER_PID_FILE}" ]]; then rm -f "\${TERM_AT_COPYBACK}"; kill -TERM "\$(cat "\${INSTALLER_PID_FILE}")"; sleep 1; fi
+if [[ -e "\${CP_FAIL_FETCH_LIBRECHAT}" && "\${dst}" == */librechat.yaml.download.* ]]; then echo "cp: Input/output error" >&2; exit 1; fi
 exec "${REAL_CP}" "\$@"
 EOF
 # mktemp: the real one, except that it fails for gateway.env once MKTEMP_FAIL_GATEWAY_ENV exists (a full disk).
@@ -444,14 +478,14 @@ run() {
   : >"${CALLS}"; : >"${USERS_DB}"
   rc=0
   : >"${INSTALLER_PID_FILE}"
-  # Through launch.py: the installer with SIGINT at its default (not ignored, as a background job's is), and its pid
-  # in INSTALLER_PID_FILE, so a stub can interrupt it.
+  # Through launch.py: the installer with SIGINT at its default (not ignored, as a background job's is) and SIGHUP too
+  # (not ignored, as under nohup), and its pid in INSTALLER_PID_FILE, so a stub can interrupt it.
   out="$(PATH="${EXTRA_PATH:-}${EXTRA_PATH:+:}${STUB}:${PATH}" MINDSTONE_PROJECT="${project}" python3 "${TMP_DIR}/launch.py" bash "${RUN_INSTALLER:-${INSTALLER}}" --dir "${dir}" --without-updater --admin-email owner@example.com --console-port "${CPORT}" --gateway-port "${GPORT}" "$@" 2>&1 </dev/null)" || rc=$?
   if [[ -n "${SMOKE_DEBUG:-}" ]]; then echo "--- run rc=${rc}"; printf '%s\n' "${out}" | tail -n 15; fi
 }
 cat >"${TMP_DIR}/launch.py" <<'PY'
 import os, signal, subprocess, sys
-p = subprocess.Popen(sys.argv[1:], preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+p = subprocess.Popen(sys.argv[1:], preexec_fn=lambda: (signal.signal(signal.SIGINT, signal.SIG_DFL), signal.signal(signal.SIGHUP, signal.SIG_DFL)))
 open(os.environ["INSTALLER_PID_FILE"], "w").write(str(p.pid))
 p.wait()
 sys.exit(p.returncode if p.returncode >= 0 else 128 - p.returncode)
@@ -513,12 +547,14 @@ console.log(JSON.stringify({
 }));
 JS
 verify() { ROOT="${ROOT}" RUNTIME="$1" CONSOLE_ENV="$2" OLD_CONSOLE_ENV="${3:-}" node "${TMP_DIR}/verify.mjs"; }
-# doctor RUNTIME ENVFILE [EXTRA_VAR=VALUE...]: the doctor's identity.consoleKey lines, as JSON, with ENVFILE's variables.
+# doctor RUNTIME ENVFILE [EXTRA_VAR=VALUE...]: the doctor's identity.consoleKey lines (DOCTOR_IDS: the lines whose id
+# starts with it instead), with ENVFILE's variables.
 cat >"${TMP_DIR}/doctor.mjs" <<'JS'
 const { getMindStoneDoctorReport } = await import(`${process.env.ROOT}/packages/mindstone-core/dist/index.js`);
 const env = JSON.parse(process.env.DOCTOR_ENV);
 const report = getMindStoneDoctorReport({ env, inContainer: false });
-const lines = report.checks.filter((entry) => entry.id.startsWith("identity.consoleKey")).map((entry) => `[${entry.severity}] ${entry.id}: ${entry.title}${entry.detail ? ` (${entry.detail})` : ""}`);
+const ids = process.env.DOCTOR_IDS || "identity.consoleKey";
+const lines = report.checks.filter((entry) => entry.id.startsWith(ids)).map((entry) => `[${entry.severity}] ${entry.id}: ${entry.title}${entry.detail ? ` (${entry.detail})` : ""}`);
 console.log(lines.join("\n"));
 JS
 doctor() {
@@ -556,7 +592,7 @@ run "${FN}" freshnokeyproj --source "${ROOT}" --console-source "${CON_NEW}"
 rm -f "${DERIVE_NO_ENV}"
 check "(fresh) a signing Console that can't read its key: stops after the build, before up, saying so" '[[ "${rc}" != 0 && "${out}" == *"The Console in this stack signs identity, but its key in"* ]] && grep -qE "compose.* build$" "${CALLS}" && ! grep -qE "compose.* up -d" "${CALLS}"'
 check "(fresh) and gateway.env gets no Console key line from that run" '! has_line "${FN}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS'
-check "(rollback) a first install refused after the build: the tags the build added taken off, and it says the stack is as it was" '[[ -z "$(grep -E "^freshnokeyproj-" "${IMAGE_IDS}")" && "${out}" == *"Nothing was stopped or started: the stack'"'"'s images, .env, compose.yml and librechat.yaml are as they were before this run."* ]]'
+check "(rollback) a first install refused after the build: the tags the build added taken off, and it says the stack is as it was" '[[ -z "$(grep -E "^freshnokeyproj-" "${IMAGE_IDS}")" && "${out}" == *"Nothing was stopped or started: the stack'"'"'s images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run."* ]]'
 printf 'freshnokeyproj-egress\n' >"${RM_FAIL}"
 touch "${DERIVE_NO_ENV}"
 run "${FN}" freshnokeyproj --source "${ROOT}" --console-source "${CON_NEW}"
@@ -694,7 +730,7 @@ run "${OF}" olderflagproj --console-source "${CON_NEW}" --console-port "${OTHER_
 rm -f "${DERIVE_NO_SIGNER}"
 check "(lockout) an image that can't sign though its files say it does: refused after the build, before anything stops or starts" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && grep -qE "compose.* build$" "${CALLS}" && no_stop_or_start'
 check "(rollback) the image path: the stack's gateway, sandbox, egress and console image ids, .env and gateway.env as before the run" '[[ -n "${imgs_before}" ]] && four_images olderflagproj && [[ "$(images_of olderflagproj)" == "${imgs_before}" && "$(digest "${OF}/.env")" == "${env_before}" && "$(digest "${OF}/gateway.env")" == "${genv_before}" && "$(value "${OF}/.env" CONSOLE_PORT)" == "${CPORT}" ]]'
-check "(rollback) the Console's own tag put back though config --images lists meilisearch first, and the run says the stack is as it was" '[[ -n "${console_before}" && "$(id_of olderflagproj-console)" == "${console_before}" && "${out}" == *"Nothing was stopped or started: the stack'"'"'s images, .env, compose.yml and librechat.yaml are as they were before this run."* && "${out}" != *"may not be put back"* ]]'
+check "(rollback) the Console's own tag put back though config --images lists meilisearch first, and the run says the stack is as it was" '[[ -n "${console_before}" && "$(id_of olderflagproj-console)" == "${console_before}" && "${out}" == *"Nothing was stopped or started: the stack'"'"'s images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run."* && "${out}" != *"may not be put back"* ]]'
 # A tag that can't be put back: the image it should name is gone (docker tag fails), or docker tag exits 0 and the
 # tag stays where the build put it. Either way the tag is named and the stack is never called as it was.
 printf 'olderflagproj-console\n' >"${TAG_FAIL}"
@@ -758,7 +794,7 @@ CONSOLE_GH_FROM="${CON_NEW}" run "${OF}" olderflagproj --console-port "${OTHER_P
 rm -f "${CONFIG_IMAGES_GATEWAY_FIRST}"
 check "(fork) a fork that can't sign, upstream with the marker: refused after the build, before anything stops or starts" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && grep -qE "compose.* build$" "${CALLS}" && no_stop_or_start'
 check "(rollback) the fork path: the stack's gateway, sandbox, egress and console image ids, .env and gateway.env as before the run" '[[ -n "${imgs_before}" ]] && four_images olderflagproj && [[ "$(images_of olderflagproj)" == "${imgs_before}" && "$(digest "${OF}/.env")" == "${env_before}" && "$(digest "${OF}/gateway.env")" == "${genv_before}" && "$(value "${OF}/.env" CONSOLE_PORT)" == "${CPORT}" ]]'
-check "(rollback) the fork path: the Console's own tag put back though config --images lists the gateway first" '[[ -n "${console_before}" && "$(id_of olderflagproj-console)" == "${console_before}" && "${out}" == *"Nothing was stopped or started: the stack'"'"'s images, .env, compose.yml and librechat.yaml are as they were before this run."* ]]'
+check "(rollback) the fork path: the Console's own tag put back though config --images lists the gateway first" '[[ -n "${console_before}" && "$(id_of olderflagproj-console)" == "${console_before}" && "${out}" == *"Nothing was stopped or started: the stack'"'"'s images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run."* ]]'
 grep -v '^CONSOLE_BUILD_CONTEXT=' "${OF}/.env" >"${OF}/.env.tmp"; cat "${OF}/.env.tmp" >"${OF}/.env"; rm -f "${OF}/.env.tmp"
 
 echo "== (verifier) the MindStone-Agent image built, Users' agents on =="
@@ -863,6 +899,118 @@ printf '{"multiUser":{"enabled":false}}\n' >"${VOLROOT}/gwimgproj_gateway-runtim
 run "${GW}" gwimgproj "${GW_ARGS[@]}"
 rm -f "${GATEWAY_CHECK_FAIL}"
 check "(unchecked) the gateway image check can't run, Users' agents off: installs with no Console key, never says the gateway verifies" '[[ "${rc}" == 0 && -z "$(value "${GW}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS)" && "${out}" != *"Signed identity: the gateway verifies"* && "${out}" == *"couldn'"'"'t be checked for it, so no Console key is set up."* ]]'
+
+echo "== (prebuild) a run that stops after the stack's files are fetched and before the build (#590) =="
+# The stack's files as an earlier release left them, so each differs from what the run fetches, and .env as a hand edit
+# left it: its lines in another order, a blank line, and a last line with no final newline whose value the run replaces
+# (MINDSTONE_UPDATER_CHOSEN=maybe: the run writes off), so the run's own writes change .env's bytes, and so would a
+# text round trip. Each leg starts from these bytes, modes included.
+PB_SNAP="${TMP_DIR}/prebuild-start"; mkdir -p "${PB_SNAP}"
+for f in compose.yml librechat.yaml console.env.example; do printf '# from an earlier release\n' >>"${GW}/${f}"; done
+awk '{ line[NR] = $0 } END { for (i = NR; i > 0; i--) print line[i] }' "${GW}/.env" >"${TMP_DIR}/env-reversed"
+printf '\nMINDSTONE_UPDATER_CHOSEN=maybe' >>"${TMP_DIR}/env-reversed"; cp "${TMP_DIR}/env-reversed" "${GW}/.env"; chmod 600 "${GW}/.env"
+for f in .env compose.yml librechat.yaml console.env.example console.env; do cp -p "${GW}/${f}" "${PB_SNAP}/${f}"; done
+prebuild_start() { local f; for f in .env compose.yml librechat.yaml console.env.example console.env; do cp -p "${PB_SNAP}/${f}" "${GW}/${f}"; done; }
+mode_of() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+prebuild_same() { local f; for f in .env compose.yml librechat.yaml console.env.example; do cmp -s "${PB_SNAP}/${f}" "${GW}/${f}" && [[ "$(mode_of "${PB_SNAP}/${f}")" == "$(mode_of "${GW}/${f}")" ]] || return 1; done; }
+no_docker_writes() { ! grep -qE "^docker (tag|image rm) |compose.* (build|stop|restart|down|up|rm)( |$)" "${CALLS}"; }
+no_rollback_files() { [[ -z "$(find "${GW}" -maxdepth 1 -name '*.rollback' -print)" ]]; }
+PB_MSG="Nothing was built, stopped or started: .env, compose.yml, librechat.yaml and console.env.example are as they were before this run."
+# The run did replace them before it stopped: the downloads say so.
+fetched() { [[ "${out}" == *"Updated compose.yml; the previous copy is"* && "${out}" == *"Updated librechat.yaml; the previous copy is"* && "${out}" == *"Updated console.env.example; the previous copy is"* ]]; }
+pb_images="$(images_of gwimgproj)"
+prebuild_start
+touch "${INSPECT_DAEMON_ERR}"
+run "${GW}" gwimgproj "${GW_ARGS[@]}"
+rm -f "${INSPECT_DAEMON_ERR}"
+check "(prebuild) the images can't be read: stops before the build with its own message, after the files were fetched, and says they are as they were" '[[ "${rc}" != 0 && "${out}" == *"The stack'"'"'s images couldn'"'"'t be read (docker image inspect"* && "${out}" == *"${PB_MSG}"* ]] && fetched'
+check "(prebuild) after it: .env byte for byte, compose.yml, librechat.yaml and console.env.example as at the start, modes too; no docker writes, no .rollback file, image ids as before" 'prebuild_same && no_docker_writes && no_rollback_files && [[ "$(images_of gwimgproj)" == "${pb_images}" ]]'
+prebuild_start
+sed 's/^MINDSTONE_IDENTITY_SIGNING_KEY=.*/MINDSTONE_IDENTITY_SIGNING_KEY=ed25519-priv:short/' "${PB_SNAP}/console.env" >"${GW}/console.env"
+run "${GW}" gwimgproj "${GW_ARGS[@]}"
+check "(prebuild) the secrets count: stops before the build with its own message, after the files were fetched, and says they are as they were" '[[ "${rc}" != 0 && "${out}" == *"console.env should have 8 secrets set; it has 7."* && "${out}" == *"${PB_MSG}"* ]] && fetched'
+check "(prebuild) after the count: .env byte for byte, compose.yml, librechat.yaml and console.env.example as at the start, modes too; no docker writes, no .rollback file" 'prebuild_same && no_docker_writes && no_rollback_files'
+prebuild_start
+touch "${TERM_AT_CONFIG}"
+run "${GW}" gwimgproj "${GW_ARGS[@]}"
+rm -f "${TERM_AT_CONFIG}"
+check "(prebuild) a TERM just before the images are recorded: exits 143, after the files were fetched, and says they are as they were" '[[ "${rc}" == 143 && "${out}" == *"${PB_MSG}"* ]] && fetched'
+check "(prebuild) after the TERM: .env byte for byte, compose.yml, librechat.yaml and console.env.example as at the start, modes too; no docker writes, no .rollback file" 'prebuild_same && no_docker_writes && no_rollback_files'
+prebuild_start
+# A download that fails: compose.yml is already the run's, librechat.yaml can't be fetched.
+touch "${CP_FAIL_FETCH_LIBRECHAT}"
+run "${GW}" gwimgproj "${GW_ARGS[@]}"
+rm -f "${CP_FAIL_FETCH_LIBRECHAT}"
+check "(prebuild) a download that fails (librechat.yaml, after compose.yml was replaced): stops with its own message and says they are as they were" '[[ "${rc}" != 0 && "${out}" == *"Could not copy "*"/mindstone/librechat.yaml."* && "${out}" == *"Updated compose.yml; the previous copy is"* && "${out}" == *"${PB_MSG}"* ]]'
+check "(prebuild) after the failed download: .env byte for byte, compose.yml, librechat.yaml and console.env.example as at the start, modes too; no docker writes, no .rollback file" 'prebuild_same && no_docker_writes && no_rollback_files'
+prebuild_start
+# A TERM while the file rollback runs (sent by its copy-back of librechat.yaml): it runs to its end.
+touch "${INSPECT_DAEMON_ERR}" "${TERM_AT_COPYBACK}"
+run "${GW}" gwimgproj "${GW_ARGS[@]}"
+rm -f "${INSPECT_DAEMON_ERR}"
+check "(prebuild) a TERM during the file rollback: it runs to its end and says they are as they were" '[[ "${rc}" != 0 && ! -e "${TERM_AT_COPYBACK}" && "${out}" == *"${PB_MSG}"* ]] && prebuild_same && no_rollback_files'
+rm -f "${TERM_AT_COPYBACK}"
+prebuild_start
+# A copy-back that fails part-way (a full disk on librechat.yaml): the others still go back, and "as they were" isn't said.
+touch "${INSPECT_DAEMON_ERR}" "${CP_FAIL_LIBRECHAT}"
+run "${GW}" gwimgproj "${GW_ARGS[@]}"
+rm -f "${INSPECT_DAEMON_ERR}" "${CP_FAIL_LIBRECHAT}"
+pb_kept="$(sed -n 's/.*the copies from before this run are in \([^ ]*\)\. Copy them.*/\1/p' <<<"${out}" | head -n 1)"
+check "(prebuild) a copy-back that fails: names librechat.yaml and keeps the copies, never says they are as they were" '[[ "${rc}" != 0 && "${out}" == *"but librechat.yaml couldn'"'"'t be put back: the copies from before this run are in "* && "${out}" != *"${PB_MSG}"* && -n "${pb_kept}" && -d "${pb_kept}" ]] && cmp -s "${pb_kept}/librechat.yaml" "${PB_SNAP}/librechat.yaml"'
+check "(prebuild) after it: .env, compose.yml and console.env.example as at the start, librechat.yaml whole (the run's), no .rollback file" 'cmp -s "${PB_SNAP}/.env" "${GW}/.env" && cmp -s "${PB_SNAP}/compose.yml" "${GW}/compose.yml" && cmp -s "${PB_SNAP}/console.env.example" "${GW}/console.env.example" && cmp -s "${GW}/librechat.yaml" "${CON_ALT}/mindstone/librechat.yaml" && no_rollback_files'
+[[ -z "${pb_kept}" || ! -d "${pb_kept}" ]] || rm -rf "${pb_kept}"
+prebuild_start
+# A crash in the window while the secrets are written (umask 077): an unbound variable, put into a copy of the installer.
+# Under bash 3.2 its EXIT trap sees status 0, so the run must make it non-zero itself; the files keep their modes.
+PB_CRASH_INSTALLER="${TMP_DIR}/install-stack-crash.sh"
+python3 - "${RUN_INSTALLER:-${INSTALLER}}" "${PB_CRASH_INSTALLER}" <<'INJECT'
+import sys
+s = open(sys.argv[1]).read()
+anchor = '  fill_signing_key_if_empty "${console_env}"\n'
+open(sys.argv[2], "w").write(s.replace(anchor, '  : "${SMOKE_UNBOUND_IN_WINDOW}"\n' + anchor) if s.count(anchor) == 1 else "exit 0\n")
+INJECT
+RUN_INSTALLER="${PB_CRASH_INSTALLER}" run "${GW}" gwimgproj "${GW_ARGS[@]}"
+check "(prebuild) a crash in the window (an unbound variable while the secrets are written): exits non-zero and says they are as they were" '[[ "${rc}" != 0 && "${out}" == *"SMOKE_UNBOUND_IN_WINDOW: unbound variable"* && "${out}" == *"${PB_MSG}"* ]]'
+check "(prebuild) after the crash: .env byte for byte, compose.yml, librechat.yaml and console.env.example as at the start, modes too (not the umask's 600)" 'prebuild_same && no_docker_writes && no_rollback_files'
+prebuild_start
+# The same window left with an explicit exit 0: the EXIT trap sees status 0 on every bash (not only 3.2), so the run must still make it non-zero.
+PB_EXIT0_INSTALLER="${TMP_DIR}/install-stack-exit0.sh"
+python3 - "${RUN_INSTALLER:-${INSTALLER}}" "${PB_EXIT0_INSTALLER}" <<'INJECT'
+import sys
+s = open(sys.argv[1]).read()
+anchor = '  fill_signing_key_if_empty "${console_env}"\n'
+open(sys.argv[2], "w").write(s.replace(anchor, '  exit 0\n' + anchor) if s.count(anchor) == 1 else "exit 0\n")
+INJECT
+RUN_INSTALLER="${PB_EXIT0_INSTALLER}" run "${GW}" gwimgproj "${GW_ARGS[@]}"
+check "(prebuild) an exit 0 in the window (any bash): exits non-zero and says they are as they were" '[[ "${rc}" != 0 && "${out}" == *"${PB_MSG}"* ]] && prebuild_same'
+prebuild_start
+# An INT, a TERM and a HUP at the top of the exit handler (a copy of the installer sends them to itself there, after a
+# stop at the images that can't be read): ignored, so none of them exits from inside the handler and skips the rollback.
+PB_SIG_INSTALLER="${TMP_DIR}/install-stack-exit-signals.sh"
+python3 - "${RUN_INSTALLER:-${INSTALLER}}" "${PB_SIG_INSTALLER}" <<'INJECT'
+import sys
+s = open(sys.argv[1]).read()
+anchor = '  if [[ -n "${ROLLBACK_ARMED:-}" ]]; then\n'
+open(sys.argv[2], "w").write(s.replace(anchor, '  kill -INT $$; kill -TERM $$; kill -HUP $$\n' + anchor) if s.count(anchor) == 1 else "exit 0\n")
+INJECT
+touch "${INSPECT_DAEMON_ERR}"
+RUN_INSTALLER="${PB_SIG_INSTALLER}" run "${GW}" gwimgproj "${GW_ARGS[@]}"
+rm -f "${INSPECT_DAEMON_ERR}"
+check "(prebuild) an INT, a TERM and a HUP at the top of the exit handler: ignored, exits 1 with its own message and says they are as they were" '[[ "${rc}" == 1 && "${out}" == *"The stack'"'"'s images couldn'"'"'t be read (docker image inspect"* && "${out}" == *"${PB_MSG}"* ]] && prebuild_same && no_rollback_files'
+prebuild_start
+# A stop after the stack has started (the admin account can't be created) keeps the run's files: the stack runs them.
+PU="${TMP_DIR}/prebuild-after-up"
+touch "${CREATE_USER_FAIL}"
+run "${PU}" postupproj --source "${ROOT}" --console-source "${CON_NEW}"
+rm -f "${CREATE_USER_FAIL}"
+check "(prebuild) a stop after the stack started: the run's own error, and nothing said to be put back" '[[ "${rc}" != 0 && "${out}" == *"Could not create the admin account owner@example.com. The stack is running"* && "${out}" != *"as they were before this run"* ]] && grep -qE "compose.* up -d --remove-orphans$" "${CALLS}"'
+check "(prebuild) after it: the files the stack started with are kept (compose.yml, librechat.yaml, console.env.example as fetched; .env as written)" 'cmp -s "${PU}/compose.yml" "${ROOT}/deploy/docker/compose.yml" && cmp -s "${PU}/librechat.yaml" "${CON_NEW}/mindstone/librechat.yaml" && cmp -s "${PU}/console.env.example" "${CON_NEW}/mindstone/.env.example" && [[ "$(value "${PU}/.env" COMPOSE_PROJECT_NAME)" == postupproj ]]'
+# An up that fails: the stack may be half started with the run's files, so they are kept.
+PU2="${TMP_DIR}/prebuild-up-fails"
+touch "${UP_FAIL}"
+run "${PU2}" upfailproj --source "${ROOT}" --console-source "${CON_NEW}"
+rm -f "${UP_FAIL}"
+check "(prebuild) an up that fails: exits non-zero, nothing said to be put back, the files the stack was started with kept" '[[ "${rc}" != 0 && "${out}" == *"stub: up failed"* && "${out}" != *"as they were before this run"* ]] && cmp -s "${PU2}/compose.yml" "${ROOT}/deploy/docker/compose.yml" && cmp -s "${PU2}/librechat.yaml" "${CON_NEW}/mindstone/librechat.yaml" && cmp -s "${PU2}/console.env.example" "${CON_NEW}/mindstone/.env.example" && [[ "$(value "${PU2}/.env" COMPOSE_PROJECT_NAME)" == upfailproj ]]'
 cp "${TMP_DIR}/compose-upstream.yml" "${GH}/${NEW_SHA}/deploy/docker/compose.yml"
 
 echo "== (flag) reading Users' agents =="
@@ -930,8 +1078,11 @@ echo "== (count) a signing key that couldn't be made =="
 C="${TMP_DIR}/count"
 EXTRA_PATH="${STUB_COUNT}" run "${C}" countproj --source "${ROOT}" --console-source "${CON_NEW}"
 check "(count) the run stops at the secrets count, naming 8, before any build" '[[ "${rc}" != 0 && "${out}" == *"console.env should have 8 secrets set; it has 7."* ]] && ! grep -qE "compose.* (build|up)" "${CALLS}" && [[ -z "$(value "${C}/console.env" MINDSTONE_IDENTITY_SIGNING_KEY)" ]]'
+# A first install stopped before the build is put back to the start of the run (#590): .env as the run made it before
+# writing (empty), and none of the fetched files. The run is then made again as it was.
+check "(prebuild) a first install stopped at the secrets count: .env empty again, no compose.yml, librechat.yaml or console.env.example left" '[[ -f "${C}/.env" && ! -s "${C}/.env" && ! -e "${C}/compose.yml" && ! -e "${C}/librechat.yaml" && ! -e "${C}/console.env.example" && "${out}" == *"Nothing was built, stopped or started: .env, compose.yml, librechat.yaml and console.env.example are as they were before this run."* ]]'
 printf 'MINDSTONE_IDENTITY_SIGNING_KEY=ed25519-priv:short\n' >>"${C}/console.env"
-run "${C}" countproj
+run "${C}" countproj --source "${ROOT}" --console-source "${CON_NEW}"
 check "(count) a key that isn't ed25519-priv:<base64 of 32 bytes> doesn't count, and the message says what to do" '[[ "${rc}" != 0 && "${out}" == *"should have 8 secrets set; it has 7. A MINDSTONE_IDENTITY_SIGNING_KEY that isn'"'"'t"* ]] && ! grep -qE "compose.* (build|up)" "${CALLS}"'
 
 echo "== (entry) the entrypoint on its own =="
@@ -980,47 +1131,120 @@ native_flag_doctor="$(doctor "${ER}" "${NO_ENV}")"
 check "(doctor) Users' agents on and no key, not a stack: fails, naming both fixes" '[[ "${native_flag_doctor}" == *"[fail] identity.consoleKey: Users'"'"' agents are on (multiUser.enabled), but no Console public key is configured"*"Update the Console to a release that signs and configure its key on the gateway host, or turn multiUser.enabled off"* ]]'
 check "(doctor) with the variable absent, the key set: passes naming the key id (the doctor reads config, not the variable)" '[[ "${no_var_doctor}" == *"[pass] identity.consoleKey: Signed identity is enforced with 1 Console key"* ]]'
 
-echo "== (readme) README B5 step 7, run as written, with its rotation =="
-# The step's bash blocks, in order: 1 the key, 2 the key into the Console's .env, 3 the public key into config.json,
-# 4 the rotation's new key. <checkout> and <console checkout> are this run's folders, and HOME a folder of its own.
-README_DIR="${TMP_DIR}/readme"; mkdir -p "${README_DIR}/home" "${README_DIR}/checkout/.runtime/mindstone/data" "${README_DIR}/console/mindstone"
-python3 - "${README_FILE}" "${README_DIR}" <<'PY'
+echo "== (readme) README B5 step 7, run as written, with its rotation and step 8's switch =="
+# The bash blocks from step 7 to the section's Check, in order, one line each: the blocks this group runs. The step's
+# count is checked against this list, so a block added to the README or removed from it fails the group; a new block
+# gets its line here, its run below as written, and a check of what it does.
+README_BLOCKS=(
+  "1 the Console's signing key, made once"
+  "2 the private key into the Console's .env"
+  "3 the public key into config.json"
+  "4 the rotation's new key"
+  "5 step 8: Users' agents on, and the gateway restarted"
+)
+readme_expected="${#README_BLOCKS[@]}"
+# <checkout> and <console checkout> are this run's folders, and HOME a folder of its own. The mindstone command is the
+# one a source install links onto PATH, for <checkout>: this tree's CLI with <checkout>/.runtime, on its own port.
+README_DIR="${TMP_DIR}/readme"; mkdir -p "${README_DIR}/home" "${README_DIR}/checkout/.runtime/mindstone/data" "${README_DIR}/console/mindstone" "${README_DIR}/bin"
+README_DATA="${README_DIR}/checkout/.runtime/mindstone"
+readme_found="$(python3 - "${README_FILE}" "${README_DIR}" <<'PY'
 import re, sys, textwrap
 text = open(sys.argv[1]).read()
 start = text.index("7. **Signed identity**")
 end = text.index("\n**Check:**", start)
 blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", text[start:end], re.S)]
-if len(blocks) != 4:
-    sys.exit("README B5 step 7 should have 4 bash blocks; it has %d" % len(blocks))
 for i, block in enumerate(blocks, 1):
     block = block.replace("<checkout>", sys.argv[2] + "/checkout").replace("<console checkout>", sys.argv[2] + "/console")
     open("%s/block%d.sh" % (sys.argv[2], i), "w").write(block)
+print(len(blocks))
 PY
-printf '{}\n' >"${README_DIR}/checkout/.runtime/mindstone/config.json"
+)"
+if (( readme_found != readme_expected )); then
+  if (( readme_found > readme_expected )); then readme_which="a block was added to the step, or one was taken off README_BLOCKS"; else readme_which="a block was removed from the step, or one was named in README_BLOCKS that the step doesn't have"; fi
+  echo "README B5 step 7 has ${readme_found} bash blocks, and this group runs ${readme_expected}: ${readme_which}. Name each block in README_BLOCKS, run it below as written, and check what it does. No block was run."
+fi
+check "(readme) README B5 step 7 has the ${readme_expected} bash blocks this group runs (${readme_found} found)" '[[ "${readme_found}" == "${readme_expected}" ]]'
+# gateway.port and MINDSTONE_AGENT_GATEWAY_PORT agree, as README B3's "Using another port" says they must.
+printf '{\n  "gateway": {\n    "port": %s\n  }\n}\n' "${README_GPORT}" >"${README_DATA}/config.json"
 printf 'APP_TITLE=MindStone Console\nMINDSTONE_IDENTITY_SIGNING_KEY=\n' >"${README_DIR}/console/mindstone/.env"
-readme_run() { HOME="${README_DIR}/home" ONLY_THIS_KEY="${ONLY_THIS_KEY:-}" bash -e "$1" >/dev/null 2>"${README_DIR}/err" || { echo "README block $1 failed: $(head -c 300 "${README_DIR}/err")"; return 1; }; }
+cat >"${README_DIR}/bin/mindstone" <<EOF
+#!/usr/bin/env bash
+exec env -i PATH="\${PATH}" HOME="\${HOME}" \${TMPDIR:+"TMPDIR=\${TMPDIR}"} MINDSTONE_AGENT_RUNTIME_DIR="${README_DIR}/checkout/.runtime" MINDSTONE_AGENT_GATEWAY_PORT="${README_GPORT}" node "${ROOT}/packages/mindstone-cli/bin/mindstone.js" "\$@"
+EOF
+chmod +x "${README_DIR}/bin/mindstone"
+readme_cli() { HOME="${README_DIR}/home" "${README_DIR}/bin/mindstone" "$@" >/dev/null 2>&1; }
+# readme_run FILE: one block, as written, in this group's HOME with the mindstone command on PATH; each block's file
+# name is kept in README_DIR/ran.
+: >"${README_DIR}/ran"
+readme_run() {
+  basename "$1" >>"${README_DIR}/ran"
+  PATH="${README_DIR}/bin:${PATH}" HOME="${README_DIR}/home" ONLY_THIS_KEY="${ONLY_THIS_KEY:-}" bash -e "$1" >/dev/null 2>"${README_DIR}/err" || { echo "README block $1 failed: $(head -c 300 "${README_DIR}/err")"; return 1; }
+}
+readme_all_ran() { local i; for ((i = 1; i <= readme_found; i++)); do grep -qxF "block${i}.sh" "${README_DIR}/ran" || return 1; done; }
 with_new_key() { sed 's|"$HOME/.mindstone-console-signing-key"|"$HOME/.mindstone-console-signing-key.new"|g' "$1" >"$1.new.sh"; printf '%s' "$1.new.sh"; }
+readme_health() { curl -sf --max-time 2 "http://127.0.0.1:${README_GPORT}/health" 2>/dev/null | grep -qE '"ok": *true'; }
+readme_wait_health() { local i; for ((i = 0; i < 300; i++)); do readme_health && return 0; sleep 0.1; done; return 1; }
+readme_pid() { tr -d '[:space:]' <"${README_DATA}/gateway/gateway.pid" 2>/dev/null || true; }
+readme_alive() { [[ -n "$1" ]] && kill -0 "$1" 2>/dev/null; }
+readme_multiuser() { node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(String((c.multiUser || {}).enabled))' "${README_DATA}/config.json"; }
+# The users_agents_turned_on lines the CLI wrote to the data folder's audit (0 when there is no audit yet).
+readme_audits() { [[ -f "${README_DATA}/admin/audit.jsonl" ]] || { echo 0; return; }; grep -c '"action":"users_agents_turned_on".*"source":"cli"' "${README_DATA}/admin/audit.jsonl" || true; }
+# The config's gateway.port, the port the CLI's own health checks (gateway start, restart, status) use.
+readme_port() { node -e 'const g = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).gateway || {}; console.log(g.port === undefined ? "absent" : String(g.port))' "${README_DATA}/config.json"; }
+readme_doctor() { DOCTOR_IDS="multiUser." doctor "${README_DIR}/checkout/.runtime" "${NO_ENV}" MINDSTONE_AGENT_DATA_DIR="${README_DATA}"; }
 # config_keys and verify read RUNTIME/data/config.json: the checkout's config, seen through a runtime folder.
 README_RT="${README_DIR}/rt"; mkdir -p "${README_RT}/data"
-readme_config() { cp "${README_DIR}/checkout/.runtime/mindstone/config.json" "${README_RT}/data/config.json"; }
-readme_ok=1
-for block in 1 2 3; do readme_run "${README_DIR}/block${block}.sh" || readme_ok=0; done
-readme_config
-check "(readme) the three steps run as written: the key file is 600, config.json gets one public key, the Console's .env one key line" '[[ "${readme_ok}" == 1 && "$(node -e "console.log((require(\"fs\").statSync(process.argv[1]).mode & 0o777).toString(8))" "${README_DIR}/home/.mindstone-console-signing-key")" == 600 && "$(grep -c "^MINDSTONE_IDENTITY_SIGNING_KEY=ed25519-priv:" "${README_DIR}/console/mindstone/.env")" == 1 && "$(config_keys "${README_RT}")" =~ ^\[\"ed25519:[A-Za-z0-9+/]{43}=\"\]$ ]]'
-check "(readme) the Console's key verifies against the gateway's config" '[[ "$(verify "${README_RT}" "${README_DIR}/console/mindstone/.env")" == *"\"own\":\"signed\""* ]]'
-cp "${README_DIR}/console/mindstone/.env" "${README_DIR}/console-before-rotation.env"
-readme_ok=1
-readme_run "${README_DIR}/block4.sh" || readme_ok=0
-readme_run "$(with_new_key "${README_DIR}/block3.sh")" || readme_ok=0
-readme_config
-two_keys="$(config_keys "${README_RT}")"
-readme_run "$(with_new_key "${README_DIR}/block2.sh")" || readme_ok=0
-ONLY_THIS_KEY=1 readme_run "$(with_new_key "${README_DIR}/block3.sh")" || readme_ok=0
-mv "${README_DIR}/home/.mindstone-console-signing-key.new" "${README_DIR}/home/.mindstone-console-signing-key"
-readme_config
-check "(readme) rotation as written: two keys while both are accepted, then only the new one" '[[ "${readme_ok}" == 1 && "${two_keys}" =~ ^\[\"ed25519:[^\"]+\",\"ed25519:[^\"]+\"\]$ && "$(config_keys "${README_RT}")" =~ ^\[\"ed25519:[A-Za-z0-9+/]{43}=\"\]$ ]]'
-readme_verify="$(verify "${README_RT}" "${README_DIR}/console/mindstone/.env" "${README_DIR}/console-before-rotation.env")"
-check "(readme) after the rotation the new key verifies and the old one is refused" '[[ "${readme_verify}" == *"\"own\":\"signed\""* && "${readme_verify}" == *"\"old\":\"identity_signature_invalid\""* ]]'
+readme_config() { cp "${README_DATA}/config.json" "${README_RT}/data/config.json"; }
+readme_steps() {
+  # The gateway is running first, as step B3 leaves it ("Start the gateway first (step B3)").
+  readme_cli gateway start || true
+  readme_wait_health || true
+  readme_started_pid="$(readme_pid)"
+  check "(readme) setup: the checkout's gateway is running, as step B3 leaves it, and answers /health on its port" 'readme_alive "${readme_started_pid}" && readme_health'
+  readme_ok=1
+  for block in 1 2 3; do readme_run "${README_DIR}/block${block}.sh" || readme_ok=0; done
+  readme_config
+  check "(readme) the three steps run as written: the key file is 600, config.json gets one public key, the Console's .env one key line" '[[ "${readme_ok}" == 1 && "$(node -e "console.log((require(\"fs\").statSync(process.argv[1]).mode & 0o777).toString(8))" "${README_DIR}/home/.mindstone-console-signing-key")" == 600 && "$(grep -c "^MINDSTONE_IDENTITY_SIGNING_KEY=ed25519-priv:" "${README_DIR}/console/mindstone/.env")" == 1 && "$(config_keys "${README_RT}")" =~ ^\[\"ed25519:[A-Za-z0-9+/]{43}=\"\]$ ]]'
+  check "(readme) the Console's key verifies against the gateway's config" '[[ "$(verify "${README_RT}" "${README_DIR}/console/mindstone/.env")" == *"\"own\":\"signed\""* ]]'
+  cp "${README_DIR}/console/mindstone/.env" "${README_DIR}/console-before-rotation.env"
+  readme_ok=1
+  readme_run "${README_DIR}/block4.sh" || readme_ok=0
+  readme_run "$(with_new_key "${README_DIR}/block3.sh")" || readme_ok=0
+  readme_config
+  two_keys="$(config_keys "${README_RT}")"
+  readme_run "$(with_new_key "${README_DIR}/block2.sh")" || readme_ok=0
+  ONLY_THIS_KEY=1 readme_run "$(with_new_key "${README_DIR}/block3.sh")" || readme_ok=0
+  mv "${README_DIR}/home/.mindstone-console-signing-key.new" "${README_DIR}/home/.mindstone-console-signing-key"
+  readme_config
+  check "(readme) rotation as written: two keys while both are accepted, then only the new one" '[[ "${readme_ok}" == 1 && "${two_keys}" =~ ^\[\"ed25519:[^\"]+\",\"ed25519:[^\"]+\"\]$ && "$(config_keys "${README_RT}")" =~ ^\[\"ed25519:[A-Za-z0-9+/]{43}=\"\]$ ]]'
+  readme_verify="$(verify "${README_RT}" "${README_DIR}/console/mindstone/.env" "${README_DIR}/console-before-rotation.env")"
+  check "(readme) after the rotation the new key verifies and the old one is refused" '[[ "${readme_verify}" == *"\"own\":\"signed\""* && "${readme_verify}" == *"\"old\":\"identity_signature_invalid\""* ]]'
+  # Block 5, step 8: Users' agents on (the CLI refuses with no Console key, which step 7 left in config.json), then
+  # the gateway restarted. Before it, Users' agents are off and the gateway is the one started above.
+  readme_multiuser_before="$(readme_multiuser)"
+  readme_doctor_before="$(readme_doctor)"
+  readme_pid_before="$(readme_pid)"
+  readme_audit_before="$(readme_audits)"
+  # The CLI's restart checks health on config.json's gateway.port (19789 when it is absent), so block 5 runs only
+  # while the earlier blocks have kept it: a README change that drops it fails this row, and probes no other port.
+  readme_port_before="$(readme_port)"
+  check "(readme) before block 5, config.json keeps gateway.port ${README_GPORT}, the port the CLI's health checks use (it has ${readme_port_before})" '[[ "${readme_port_before}" == "${README_GPORT}" ]]'
+  readme_ok=1
+  if [[ "${readme_port_before}" == "${README_GPORT}" ]]; then
+    readme_run "${README_DIR}/block5.sh" || readme_ok=0
+  else
+    readme_ok=0; echo "Block 5 was not run: config.json lost gateway.port, so the CLI's restart would check health on another port."
+  fi
+  readme_wait_health || true
+  readme_pid_after="$(readme_pid)"
+  readme_doctor_after="$(readme_doctor)"
+  check "(readme) block 5 (step 8) as written turns Users' agents on: off before, then multiUser.enabled true in config.json, and the doctor's multiUser.identity and multiUser.migration pass" '[[ "${readme_ok}" == 1 && "${readme_multiuser_before}" != true && "${readme_doctor_before}" == *"[pass] multiUser.migration: Users'"'"' agents are off; no migration is needed"* && "$(readme_multiuser)" == true && "${readme_doctor_after}" == *"[pass] multiUser.identity: Users'"'"' agents are on, and the user a request names is verified"* && "${readme_doctor_after}" == *"[pass] multiUser.migration: The multi-user migration marker is version 1"* && "${readme_doctor_after}" != *"[fail]"* ]]'
+  check "(readme) block 5 (step 8) as written restarts the gateway: a new process answers /health on the checkout's port, and the one before it is gone" '[[ "${readme_pid_after}" != "${readme_pid_before}" ]] && readme_alive "${readme_pid_after}" && ! readme_alive "${readme_pid_before}" && readme_health'
+  check "(readme) block 5 (step 8) as written records the switch: one users_agents_turned_on audit line from the CLI, none before" '[[ "${readme_audit_before}" == 0 && "$(readme_audits)" == 1 ]]'
+  check "(readme) every bash block of the step ran as written (blocks 1 to ${readme_found})" 'readme_all_ran'
+  readme_cli gateway stop || true
+}
+if (( readme_found == readme_expected )); then readme_steps; fi
 
 [[ "${FAILED}" == 0 ]] || { echo "${FAILED} check(s) failed." >&2; exit 1; }
 echo "Install signing key smoke passed."

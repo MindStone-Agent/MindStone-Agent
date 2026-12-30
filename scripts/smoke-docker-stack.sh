@@ -46,11 +46,25 @@ echo "ok: auth, chat completions and admin digest set; routing untouched"
 check "token file holds the token" '[[ "$(cat "${RT}/data/secrets/gateway-token")" == "${GW_TOKEN}" ]]'
 check "token file is 600" '[[ "$(mode "${RT}/data/secrets/gateway-token")" == 600 ]]'
 check "the runtime dir exists" '[[ -d "${RT}" ]]'
-# The sandbox's token (#218): generated once, 600, 64 hex; kept on the next start; not without the variable.
+# The sandbox's token (#218): generated once, 64 hex; kept on the next start; not without the variable. It is 640 in
+# a 750 folder, group the gateway's (#613): the sandbox, running as a project folder's owner, reads it through that group.
 SBX_TOKEN="${TMP_DIR}/sandbox/token"
 MINDSTONE_SANDBOX_TOKEN_FILE="${SBX_TOKEN}" entry "${GW_TOKEN}" "${ADMIN_SHA}" >/dev/null
 check "the sandbox token is generated: 64 hex characters" '[[ "$(cat "${SBX_TOKEN}")" =~ ^[0-9a-f]{64}$ ]]'
-check "the sandbox token file is 600" '[[ "$(mode "${SBX_TOKEN}")" == 600 ]]'
+group() { stat -c '%g' "$1" 2>/dev/null || stat -f '%g' "$1"; }
+check "the sandbox token file is 640 and its folder 750 (#613)" '[[ "$(mode "${SBX_TOKEN}")" == 640 && "$(mode "${TMP_DIR}/sandbox")" == 750 ]]'
+check "the token and its folder belong to the gateway's group (#613)" '[[ "$(group "${SBX_TOKEN}")" == "$(id -g)" && "$(group "${TMP_DIR}/sandbox")" == "$(id -g)" ]]'
+# An install from before #613 (600 and 700) is put right on its next start, keeping the token.
+chmod 600 "${SBX_TOKEN}"; chmod 700 "${TMP_DIR}/sandbox"
+kept_sbx="$(cat "${SBX_TOKEN}")"
+MINDSTONE_SANDBOX_TOKEN_FILE="${SBX_TOKEN}" entry "${GW_TOKEN}" "${ADMIN_SHA}" >/dev/null
+check "an existing 600 token in a 700 folder becomes 640 in 750 on the next start, the same token (#613)" '[[ "$(mode "${SBX_TOKEN}")" == 640 && "$(mode "${TMP_DIR}/sandbox")" == 750 && "$(cat "${SBX_TOKEN}")" == "${kept_sbx}" ]]'
+# A token whose group isn't the gateway's (here: another group this user is in) is given the gateway's.
+other_gid="$(id -G | tr ' ' '\n' | grep -vx "$(id -g)" | head -n 1 || true)"
+if [[ -n "${other_gid}" ]] && chgrp "${other_gid}" "${SBX_TOKEN}" 2>/dev/null; then
+  MINDSTONE_SANDBOX_TOKEN_FILE="${SBX_TOKEN}" entry "${GW_TOKEN}" "${ADMIN_SHA}" >/dev/null
+  check "a token in another group is given the gateway's group again (#613)" '[[ "$(group "${SBX_TOKEN}")" == "$(id -g)" ]]'
+fi
 first_sbx="$(cat "${SBX_TOKEN}")"
 MINDSTONE_SANDBOX_TOKEN_FILE="${SBX_TOKEN}" entry "${GW_TOKEN}" "${ADMIN_SHA}" >/dev/null
 check "a restart keeps the sandbox token" '[[ "$(cat "${SBX_TOKEN}")" == "${first_sbx}" ]]'
@@ -688,10 +702,14 @@ check "Compose 5.3.1 passes the version check" '[[ "${out}" != *"Docker Compose 
 out="$(STUB_COMPOSE_VERSION=1.29.2 PATH="${STUB}:${PATH}" bash ./install-stack.sh --dir "${TMP_DIR}/c1" --admin-email owner@example.com 2>&1 || true)"
 check "Compose 1.29.2 is refused, and nothing is made" '[[ "${out}" == *"Docker Compose v2 or newer is required"*"found: 1.29.2"* && ! -e "${TMP_DIR}/c1" ]]'
 
-# The gateway's DNS search domain is pinned: read from the file itself, so this runs without Docker.
+# The gateway's and the egress proxy's DNS search domains are pinned (#267, #308): read from the file itself, so this
+# runs without Docker. The compose check below also checks that no other service pins one (#666).
 gateway_block="$(awk '/^  gateway:$/{on=1; next} on && /^  [a-z]/{exit} on' "${ROOT}/deploy/docker/compose.yml")"
 check "the gateway's DNS search domain is pinned (dns_search: [\".\"])" 'grep -qE "^    dns_search: \[\"\.\"\][[:space:]]*$" <<<"${gateway_block}"'
 check "the gateway block was found (the check above reads it)" 'grep -q "MINDSTONE_SANDBOX_URL: http://sandbox:8080" <<<"${gateway_block}"'
+egress_block="$(awk '/^  egress:$/{on=1; next} on && /^  [a-z]/{exit} on' "${ROOT}/deploy/docker/compose.yml")"
+check "the egress proxy's DNS search domain is pinned (dns_search: [\".\"])" 'grep -qE "^    dns_search: \[\"\.\"\][[:space:]]*$" <<<"${egress_block}"'
+check "the egress block was found (the check above reads it)" 'grep -q "MINDSTONE_EGRESS_UPSTREAM:" <<<"${egress_block}"'
 
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
   echo "== compose file =="
@@ -704,11 +722,12 @@ if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; 
   check "the Console's chat images are in a folder the stack's user owns (data/images)" 'grep -q "target: /app/client/public/images" <<<"${cfg}" && grep -q "${CFG_DIR}/data/images" <<<"${cfg}"'
   check "the gateway declares docker as its supervisor" 'grep -q "MINDSTONE_AGENT_SUPERVISOR: docker" <<<"${cfg}"'
   dns="$(docker compose --project-directory "${CFG_DIR}" -f "${ROOT}/deploy/docker/compose.yml" --profile ollama config --format json 2>/dev/null |
-    node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(s);console.log(Object.entries(c.services).filter(([,v])=>v.dns_search).map(([k,v])=>k+":"+JSON.stringify(v.dns_search)).join(" "))})')"
-  check "only the gateway pins its DNS search domain, to \".\" (${dns})" '[[ "${dns}" == "gateway:[\".\"]" ]]'
+    node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(s);console.log(Object.entries(c.services).filter(([,v])=>v.dns_search).map(([k,v])=>k+":"+JSON.stringify(v.dns_search)).sort().join(" "))})')"
+  check "only the gateway and the egress proxy pin their DNS search domain, both to \".\" (${dns})" '[[ "${dns}" == "egress:[\".\"] gateway:[\".\"]" ]]'
   nets="$(docker compose --project-directory "${CFG_DIR}" -f "${ROOT}/deploy/docker/compose.yml" --profile ollama config --format json 2>/dev/null |
     node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(s);console.log(Object.entries(c.services).map(([k,v])=>k+":"+Object.keys(v.networks||{}).sort().join(",")).sort().join(" "))})')"
-  check "MongoDB and the search index share a network with the Console only, and the sandbox one with the gateway only (${nets})" '[[ "${nets}" == "console:app,db gateway:app,sandbox meilisearch:db mongodb:db ollama:app sandbox:sandbox" ]]'
+  # The egress proxy (#308) is on the sandbox network, where the sandbox reaches it, and is alone on outbound (#666).
+  check "MongoDB and the search index share a network with the Console only, the sandbox one with the gateway and the egress proxy only, and only the egress proxy is on outbound (${nets})" '[[ "${nets}" == "console:app,db egress:outbound,sandbox gateway:app,sandbox meilisearch:db mongodb:db ollama:app sandbox:sandbox" ]]'
 fi
 
 echo "Docker stack smoke passed."

@@ -92,7 +92,7 @@ runtime-status) by extending the #16 access policy:
   in From and pass both checks. On a shared domain, don't rely on the email
   connector alone to identify you; replies still go only to the From address
   and need approval.
-  Any other message is still answered, in its own session, without autoRecall,
+  Any other message is still answered, in its own session, without Ranked Recall,
   `USER.md` or the memory index.
 
 Outbound trust is structural: **reply-only**. The MVP cannot compose to

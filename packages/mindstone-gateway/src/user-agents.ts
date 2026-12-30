@@ -99,11 +99,18 @@ export type TurnCapabilities = {
   readonly web: false;
   /** Delegation: off (later work, design §5.3). */
   readonly delegate: false;
+  /**
+   * Its knowledge base grants (#530), read only by knowledgebasesForTurn: its own Documents, no install knowledge base
+   * (#395 sets `available` from the policy) and no persona's private knowledge base. The persona knowledge base grant's
+   * entries are defined (#766, `PersonaKnowledgebaseGrant`); this stays the empty list, typed so, until #395's policy
+   * fills it and #398 sets the answering persona.
+   */
+  readonly knowledgebases: { readonly documents: true; readonly available: readonly []; readonly personaKnowledgebases: readonly [] };
 };
 
 export function capabilitiesForTurn(_config: MindStoneConfig | undefined, paths: AgentPaths, record: { rankedRecall: boolean } | undefined): TurnCapabilities | undefined {
   if (!isUserAgentStore(paths)) return undefined;
-  return { rankedRecall: record?.rankedRecall === true, web: false, delegate: false };
+  return { rankedRecall: record?.rankedRecall === true, web: false, delegate: false, knowledgebases: { documents: true, available: [], personaKnowledgebases: [] } };
 }
 
 /**

@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runtimePathsFromEnv } from "../paths/runtime.js";
+import { isModelsFileBusy, MODELS_JSON_BUSY, MODELS_JSON_LINK, withModelsFileLock } from "./models-file-lock.js";
 
 /**
  * Isolated Pi models.json management for local (Ollama / LM Studio / OpenAI-compatible)
@@ -111,6 +113,85 @@ export const LOCAL_PROVIDER_PRESETS: Record<LocalProviderPresetId, LocalProvider
 };
 
 /**
+ * Whether a provider is a local one: the provider the Ollama, LM Studio or
+ * OpenAI-compatible preset registers (ollama, lmstudio, local-openai), at an
+ * address chosen when it is registered. A local provider's key comes only from
+ * a key entered with mindstone config, a stored secret it owns, or the variable
+ * localProviderKeyEnvName(id) names (PROVIDER_KEY_TEXTS). Ollama Cloud is not
+ * local: its address is fixed.
+ */
+export function isLocalProviderId(providerId: string): boolean {
+  return Object.values(LOCAL_PROVIDER_PRESETS).some((preset) => preset.placeholderApiKey !== undefined && preset.providerId === providerId);
+}
+
+/**
+ * The one environment variable a local provider's key may be read from:
+ * MINDSTONE_LOCAL_<ID>_API_KEY, where <ID> is the provider's id with every
+ * character other than a letter or a digit as "_", upper-cased. ollama:
+ * MINDSTONE_LOCAL_OLLAMA_API_KEY; lmstudio: MINDSTONE_LOCAL_LMSTUDIO_API_KEY;
+ * local-openai: MINDSTONE_LOCAL_LOCAL_OPENAI_API_KEY.
+ */
+export function localProviderKeyEnvName(providerId: string): string {
+  return `MINDSTONE_LOCAL_${providerId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}_API_KEY`;
+}
+
+/**
+ * The variables Ollama Cloud's key may be read from: OLLAMA_API_KEY, or MINDSTONE_OLLAMA_CLOUD_API_KEY. A host
+ * key meant for one provider is never sent to another.
+ */
+export const OLLAMA_CLOUD_KEY_ENV_NAMES: readonly string[] = Object.freeze(["OLLAMA_API_KEY", "MINDSTONE_OLLAMA_CLOUD_API_KEY"]);
+
+/**
+ * The only environment variables a provider's key or header value may read, for the providers whose key
+ * sources are pinned, or undefined for any other provider. A local provider (isLocalProviderId): its own
+ * localProviderKeyEnvName. Ollama Cloud: OLLAMA_CLOUD_KEY_ENV_NAMES. A pinned provider's key otherwise comes
+ * only from a literal: a key entered in setup, or a stored secret the provider owns (secret-owners.ts).
+ */
+export function providerKeyEnvNames(providerId: string): readonly string[] | undefined {
+  if (isLocalProviderId(providerId)) return [localProviderKeyEnvName(providerId)];
+  if (providerId === LOCAL_PROVIDER_PRESETS["ollama-cloud"].providerId) return OLLAMA_CLOUD_KEY_ENV_NAMES;
+  return undefined;
+}
+
+function keyEnvNamesText(providerId: string): string {
+  return (providerKeyEnvNames(providerId) ?? []).join(" or ");
+}
+
+/**
+ * The rule and the fix for a pinned provider's key, one template each per kind. The doctor, every refusal (the
+ * registration, the request path, the provider Test, chat turns) and docs/operations/LOCAL_MODELS.md use these
+ * exact words: scripts/check-local-provider-key-fix-docs.mjs fails when the doc or the CHANGELOG quotes them
+ * differently, and scripts/fixtures/provider-key-texts.json is the copy the Console's admin proxy checks against.
+ * Placeholders: <id> the provider id, <preset> the preset that registers it, <VARIABLE> its own variable.
+ * Checked facts: the Console's setup has a key field only for Ollama Cloud (a local preset has a placeholder key,
+ * so the gateway lists it with needsKey false); mindstone config's local lane stores the key it is given as a
+ * literal; the gateway reads its environment (.runtime/env.local, or gateway.env in the Docker stack) only when
+ * it starts; and models.json keeps a variable's name until the provider is registered again.
+ */
+export const PROVIDER_KEY_TEXTS = Object.freeze({
+  localRule: "a local provider's key comes only from a key entered with mindstone config, a stored secret it owns (<id>.key), or the variable <VARIABLE>",
+  localFix: "register it again: run mindstone config --section routing on the gateway host and enter the key, or call POST /admin/providers/<preset> with \"secret\" naming <id>.key (stored first with POST /admin/secrets/<id>.key) or with \"env\" naming <VARIABLE> (set in the gateway's environment, then restart the gateway, which reads it only at start). Renaming the variable alone isn't enough: models.json keeps the old name until the provider is registered again. The Console has no key field for a local provider",
+  cloudRule: "Ollama Cloud's key comes only from a key entered in the Console or with mindstone config, a stored secret it owns (<id>.key), or the variables <VARIABLE>",
+  cloudFix: "register it again: in the Console's model setup choose Ollama Cloud and paste the key, or run mindstone config --section routing on the gateway host, or call POST /admin/providers/<preset> with \"env\" naming <VARIABLE> (set in the gateway's environment, then restart the gateway, which reads it only at start). Renaming the variable alone isn't enough: models.json keeps the old name until the provider is registered again",
+});
+
+/** A PROVIDER_KEY_TEXTS template with this provider's id, preset and variable(s) filled in. */
+export function fillProviderKeyText(template: string, providerId: string): string {
+  const preset = Object.values(LOCAL_PROVIDER_PRESETS).find((entry) => entry.providerId === providerId)?.presetId ?? providerId;
+  return template.replace(/<id>/g, providerId).replace(/<preset>/g, preset).replace(/<VARIABLE>/g, keyEnvNamesText(providerId));
+}
+
+/** Where a pinned provider's key may come from (providerKeyEnvNames), for a message. */
+export function providerKeyRule(providerId: string): string {
+  return fillProviderKeyText(isLocalProviderId(providerId) ? PROVIDER_KEY_TEXTS.localRule : PROVIDER_KEY_TEXTS.cloudRule, providerId);
+}
+
+/** The fix for a pinned provider's key that comes from anywhere else: where to register it again. */
+export function providerKeyFix(providerId: string): string {
+  return fillProviderKeyText(isLocalProviderId(providerId) ? PROVIDER_KEY_TEXTS.localFix : PROVIDER_KEY_TEXTS.cloudFix, providerId);
+}
+
+/**
  * A literal value for a Pi config field such as `apiKey`. Pi treats these
  * fields as templates: a leading "!" runs a shell command and "$VAR" or
  * "${VAR}" reads an environment variable. A key that should be used as it
@@ -126,6 +207,48 @@ export function literalConfigValue(value: string): string {
 export function literalConfigValueText(stored: string): string {
   const unbanged = stored.startsWith("$!") ? `!${stored.slice(2)}` : stored;
   return unbanged.replace(/\$\$/g, "$");
+}
+
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const ENV_NAME_PREFIX = /^[A-Za-z_][A-Za-z0-9_]*/;
+
+/**
+ * The environment variable names a Pi config value reads, parsed as Pi's
+ * resolve-config-value.ts does: "$$" and "$!" are escapes, "${NAME}" and
+ * "$NAME" are references. A value refused for its form names none.
+ */
+export function configValueEnvNames(value: string): string[] {
+  if (value.startsWith("!")) return [];
+  const names: string[] = [];
+  let index = 0;
+  while (index < value.length) {
+    const dollar = value.indexOf("$", index);
+    if (dollar < 0) break;
+    const next = value[dollar + 1];
+    if (next === "$" || next === "!") {
+      index = dollar + 2;
+      continue;
+    }
+    if (next === "{") {
+      const end = value.indexOf("}", dollar + 2);
+      if (end < 0) {
+        index = dollar + 1;
+        continue;
+      }
+      const name = value.slice(dollar + 2, end);
+      if (ENV_NAME.test(name) && !names.includes(name)) names.push(name);
+      index = end + 1;
+      continue;
+    }
+    const match = value.slice(dollar + 1).match(ENV_NAME_PREFIX);
+    if (match) {
+      if (!names.includes(match[0])) names.push(match[0]);
+      index = dollar + 1 + match[0].length;
+      continue;
+    }
+    index = dollar + 1;
+  }
+  return names;
 }
 
 /** A model id a provider listing may register: short, printable, no spaces or control/bidi characters. */
@@ -189,9 +312,38 @@ export type UpsertIsolatedProviderResult = {
 };
 
 /**
+ * Runs a models.json writer's read, merge and write under the models.json lock
+ * (withModelsFileLock). When another process holds the lock past the wait, the
+ * writer answers `busy` instead (MODELS_JSON_BUSY) and writes nothing.
+ */
+function underModelsFileLock<T>(agentDir: string, busy: (path: string) => T, body: () => T): T {
+  try {
+    return withModelsFileLock(agentDir, body);
+  } catch (error) {
+    if (isModelsFileBusy(error)) return busy(isolatedModelsPath(agentDir));
+    throw error;
+  }
+}
+
+/**
+ * Why models.json at `path` can't be written over, when it is a link (a dangling
+ * one included): the write renames a new file over the path, which would replace
+ * the link unasked (#500, Q9). Undefined for a file, or for no file yet.
+ */
+function modelsJsonLinkRefusal(path: string): string | undefined {
+  try {
+    return lstatSync(path).isSymbolicLink() ? MODELS_JSON_LINK : undefined;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : "models.json can't be read";
+  }
+}
+
+/**
  * Merge a provider definition into the isolated models.json. Existing providers and
  * models are preserved; incoming fields win on conflict. Refuses to write over a
- * models.json that exists but cannot be parsed, so a hand-edited file is never lost.
+ * models.json that exists but cannot be parsed, so a hand-edited file is never lost,
+ * or one that is a link. The read, merge and write hold the models.json lock, so a
+ * write by another process in the meantime is never lost; a dry run reads only.
  */
 export function upsertIsolatedProvider(
   agentDir: string,
@@ -199,6 +351,22 @@ export function upsertIsolatedProvider(
   provider: IsolatedProviderConfig,
   options: { dryRun?: boolean; replace?: boolean; removeModelIds?: string[] } = {},
 ): UpsertIsolatedProviderResult {
+  if (options.dryRun) return upsertIsolatedProviderNow(agentDir, providerId, provider, options);
+  return underModelsFileLock(
+    agentDir,
+    (path) => ({ path, wrote: false, providerId, modelCount: 0, error: MODELS_JSON_BUSY }),
+    () => upsertIsolatedProviderNow(agentDir, providerId, provider, options),
+  );
+}
+
+function upsertIsolatedProviderNow(
+  agentDir: string,
+  providerId: string,
+  provider: IsolatedProviderConfig,
+  options: { dryRun?: boolean; replace?: boolean; removeModelIds?: string[] },
+): UpsertIsolatedProviderResult {
+  const linkRefusal = modelsJsonLinkRefusal(isolatedModelsPath(agentDir));
+  if (linkRefusal) return { path: isolatedModelsPath(agentDir), wrote: false, providerId, modelCount: 0, error: linkRefusal };
   const current = readIsolatedModelsConfig(agentDir);
   if (current.error) {
     return { path: current.path, wrote: false, providerId, modelCount: 0, error: current.error };
@@ -226,8 +394,21 @@ export function upsertIsolatedProvider(
   return { path: current.path, wrote: true, providerId, modelCount };
 }
 
-/** Removes a provider from the isolated models.json; refuses to rewrite a file that can't be parsed. */
+/**
+ * Removes a provider from the isolated models.json; refuses to rewrite a file that can't be parsed, or one that is a
+ * link. The read and write hold the models.json lock.
+ */
 export function removeIsolatedProvider(agentDir: string, providerId: string): { path: string; removed: boolean; error?: string } {
+  return underModelsFileLock(
+    agentDir,
+    (path) => ({ path, removed: false, error: MODELS_JSON_BUSY }),
+    () => removeIsolatedProviderNow(agentDir, providerId),
+  );
+}
+
+function removeIsolatedProviderNow(agentDir: string, providerId: string): { path: string; removed: boolean; error?: string } {
+  const linkRefusal = modelsJsonLinkRefusal(isolatedModelsPath(agentDir));
+  if (linkRefusal) return { path: isolatedModelsPath(agentDir), removed: false, error: linkRefusal };
   const current = readIsolatedModelsConfig(agentDir);
   if (current.error) return { path: current.path, removed: false, error: current.error };
   if (!Object.hasOwn(current.config.providers, providerId)) return { path: current.path, removed: false };
@@ -245,8 +426,21 @@ export function removeIsolatedProvider(agentDir: string, providerId: string): { 
  * model with an `input` keeps it. Writes nothing when nothing changes, and
  * refuses to rewrite a file that can't be parsed, or one that is a link (the
  * write renames a new file over it, which would replace the link unasked).
+ * The read and write hold the models.json lock.
  */
 export function recordIsolatedModelInputs(
+  agentDir: string,
+  providerId: string,
+  inputs: ReadonlyMap<string, Array<"text" | "image">>,
+): { path: string; recorded: string[]; error?: string } {
+  return underModelsFileLock(
+    agentDir,
+    (path) => ({ path, recorded: [], error: MODELS_JSON_BUSY }),
+    () => recordIsolatedModelInputsNow(agentDir, providerId, inputs),
+  );
+}
+
+function recordIsolatedModelInputsNow(
   agentDir: string,
   providerId: string,
   inputs: ReadonlyMap<string, Array<"text" | "image">>,
@@ -254,7 +448,7 @@ export function recordIsolatedModelInputs(
   const current = readIsolatedModelsConfig(agentDir);
   if (current.error) return { path: current.path, recorded: [], error: current.error };
   try {
-    if (lstatSync(current.path).isSymbolicLink()) return { path: current.path, recorded: [], error: "models.json is a link" };
+    if (lstatSync(current.path).isSymbolicLink()) return { path: current.path, recorded: [], error: MODELS_JSON_LINK };
   } catch {
     return { path: current.path, recorded: [], error: "models.json can't be read" };
   }
@@ -272,13 +466,37 @@ export function recordIsolatedModelInputs(
   return { path: current.path, recorded };
 }
 
+/**
+ * Puts back a models.json that `mindstone reset --keep-pi-auth` kept, byte for byte, under the models.json lock and
+ * with the same 0600 write as every other writer. Refuses a path that is a link.
+ */
+export function restoreIsolatedModelsFile(agentDir: string, content: Buffer): { path: string; restored: boolean; error?: string } {
+  return underModelsFileLock(
+    agentDir,
+    (path) => ({ path, restored: false, error: MODELS_JSON_BUSY }),
+    () => restoreIsolatedModelsFileNow(agentDir, content),
+  );
+}
+
+function restoreIsolatedModelsFileNow(agentDir: string, content: Buffer): { path: string; restored: boolean; error?: string } {
+  const path = isolatedModelsPath(agentDir);
+  const linkRefusal = modelsJsonLinkRefusal(path);
+  if (linkRefusal) return { path, restored: false, error: linkRefusal };
+  writeIsolatedModelsBytes(agentDir, path, content);
+  return { path, restored: true };
+}
+
 function writeIsolatedModelsConfig(agentDir: string, path: string, nextConfig: IsolatedModelsConfig): void {
+  writeIsolatedModelsBytes(agentDir, path, `${JSON.stringify(nextConfig, null, 2)}\n`);
+}
+
+function writeIsolatedModelsBytes(agentDir: string, path: string, content: string | Buffer): void {
   mkdirSync(agentDir, { recursive: true, mode: 0o700 });
   // Written to a new 0600 file and renamed over the old one, so a crash can't
   // leave a truncated models.json and the key is never in a wider-mode file.
   const temp = `${path}.tmp-${randomUUID().slice(0, 8)}`;
   try {
-    writeFileSync(temp, `${JSON.stringify(nextConfig, null, 2)}\n`, { mode: 0o600 });
+    writeFileSync(temp, content, { mode: 0o600 });
     chmodSync(temp, 0o600);
     renameSync(temp, path);
   } catch (error) {
@@ -536,6 +754,73 @@ export async function probeOpenAiCompatibleModels(params: {
   }
 }
 
+/** Where the key for a provider's registration listing comes from: a stored secret's value, or a variable's name. */
+export type ProviderProbeKey = { secret: string } | { env: string };
+
+/**
+ * A provider's model listing at registration (probeOpenAiCompatibleModels).
+ * For a provider whose key sources are pinned (providerKeyEnvNames: a local
+ * provider, Ollama Cloud), a key from a variable is read and sent only when the
+ * variable is one of its own: from any other variable nothing is read or sent,
+ * and the address isn't asked at all (`refused`). A stored secret's value, and
+ * every header value, is sent only when it isn't a copy of a stored secret the
+ * provider doesn't own (the stored secret ownership rule, crossOwnerSecretCopy,
+ * looked up in memory); otherwise nothing is sent (`refused`). Any other provider
+ * is asked with the key as given.
+ */
+export async function probeProviderModels(params: {
+  providerId: string;
+  baseUrl: string;
+  key?: ProviderProbeKey;
+  /** Extra request headers (an enterprise gateway's), sent with the key. */
+  headers?: Record<string, string>;
+  /** false: a redirect is an error, so the key and headers only reach this address. */
+  followRedirects?: boolean;
+  env?: NodeJS.ProcessEnv;
+  /** The data folder whose stored secrets the ownership rule reads (default: this process's runtime). */
+  dataDir?: string;
+  timeoutMs?: number;
+}): Promise<ProbeModelsResult & { refused?: true }> {
+  const key = providerProbeKeyValue(params.providerId, params.key, params.env);
+  if ("refused" in key) {
+    return { ok: false, baseUrl: normalizeBaseUrl(params.baseUrl), error: key.refused, refused: true };
+  }
+  // Loaded here, not at the top: secret-owners.ts reads this module's presets when it loads.
+  const { crossOwnerSecretCopy, crossOwnerCopyMessage } = await import("../security/secret-owners.js");
+  const dataDir = params.dataDir ?? runtimePathsFromEnv(params.env ?? process.env).dataDir;
+  const user = { kind: "provider" as const, id: params.providerId };
+  const sent: Array<[string, string]> = [
+    ...(params.key && "secret" in params.key ? [[`API key for provider "${params.providerId}"`, params.key.secret] as [string, string]] : []),
+    ...Object.entries(params.headers ?? {}).map(([name, value]) => [`provider "${params.providerId}" header "${name}"`, value] as [string, string]),
+  ];
+  for (const [description, value] of sent) {
+    // At registration: a copy the provider owns goes only to the address it was entered for, or binds to this one.
+    const copy = crossOwnerSecretCopy(dataDir, user, value, [], { address: params.baseUrl, allowUnbound: true });
+    if (copy) return { ok: false, baseUrl: normalizeBaseUrl(params.baseUrl), error: crossOwnerCopyMessage(description, user, copy), refused: true };
+  }
+  return probeOpenAiCompatibleModels({
+    baseUrl: params.baseUrl,
+    apiKey: key.apiKey,
+    ...(params.headers ? { headers: params.headers } : {}),
+    ...(params.followRedirects !== undefined ? { followRedirects: params.followRedirects } : {}),
+    ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+  });
+}
+
+/**
+ * The key a registration sends (the listing, and Ollama Cloud's keyed retry), read only from a source the
+ * provider allows: a stored secret's value as it is; a variable only when providerKeyEnvNames allows it for a
+ * provider whose key sources are pinned, else `refused` (with the rule) and nothing is read.
+ */
+export function providerProbeKeyValue(providerId: string, key: ProviderProbeKey | undefined, env: NodeJS.ProcessEnv = process.env): { apiKey?: string } | { refused: string } {
+  if (!key) return {};
+  if ("secret" in key) return { apiKey: key.secret };
+  const allowed = providerKeyEnvNames(providerId);
+  if (allowed && !allowed.includes(key.env)) return { refused: `the key can't come from that variable: ${providerKeyRule(providerId)}` };
+  const value = env[key.env];
+  return value === undefined ? {} : { apiKey: value };
+}
+
 export type IsolatedProviderStatus = {
   providerId: string;
   name?: string;
@@ -555,12 +840,13 @@ export type IsolatedModelsStatus = {
 
 function sanitizedAuthSummary(apiKey: string | undefined): string {
   if (!apiKey) return "none (uses isolated auth.json if present)";
-  const envVars = apiKey.match(/\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/g);
-  if (envVars?.length) return `env: ${envVars.map((entry) => entry.replace(/[${}]/g, "")).join(", ")}`;
+  if (apiKey.startsWith("!")) return "command (refused as a key source unless the host allows it)";
+  const envVars = configValueEnvNames(apiKey);
+  if (envVars.length) return `env: ${envVars.join(", ")}`;
   return "models.json key (stored)";
 }
 
-/** Sanitized view of custom providers in the isolated models.json for status/doctor. */
+/** Sanitized view of custom providers in the isolated models.json for the doctor. */
 export function getIsolatedModelsStatus(agentDir: string): IsolatedModelsStatus {
   const read = readIsolatedModelsConfig(agentDir);
   return {
