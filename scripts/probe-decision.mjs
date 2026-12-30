@@ -26,9 +26,9 @@
 // --set runs a labelled probe set (the learning decision): per case the answers, the kinds kept, pass or fail
 // (strict: every expected kind kept and nothing outside expect and allowExtra; scripts/probe-score.mjs) and the
 // kinds over and under, then the pass bar. --reply-for replaces one case's reply. Each pass starts with a header (the
-// model's digest from /api/tags, which must list it with a hex digest, and /api/version, both on the decisions' server
-// root with no redirect followed; the commit and whether the tree is dirty, both null outside a git repo; the
-// Definition's hash; the set's sha256); --log <file> writes it all as JSONL; --repeat N
+// model's digest from /api/tags, which must list it with 12 or more hex digits, and /api/version, both on the
+// decisions' server root with no redirect followed; the commit and whether the tree is dirty, both null outside a git
+// repo; the Definition's hash; the set's sha256); --log <file> writes it all as JSONL; --repeat N
 // runs the set N times and exits 2 when a case's kept kinds, pass or guard result differ between passes.
 //
 // --definition recall-relevance --set runs the recall check's labelled set (#317 PR C): each candidate asked in its own
@@ -344,7 +344,7 @@ if (arg("set")) {
   const header = async (pass) => {
     const id = await runIdentity();
     if (id.digest === "unknown") {
-      console.error(`stop: ${model} is not listed with a digest by ${ollamaServerRoot(base)}/api/tags (or the answer wasn't a 2xx within 10 s, was a redirect, or its digest isn't hex); nothing measured`);
+      console.error(`stop: ${model} is not listed with a digest by ${ollamaServerRoot(base)}/api/tags (or the answer wasn't JSON in a 2xx within 10 s, was a redirect, or its digest isn't 12 or more hex digits); ${pass === 1 ? "nothing measured" : `pass ${pass} not measured`}`);
       process.exit(1);
     }
     const h = {
