@@ -11,7 +11,7 @@
 //   node scripts/probe-decision.mjs --base ... --model ... --definition recall-relevance --set scripts/probe-sets/recall-relevance.json [--framing direct|useful|two_question|all]
 //   node scripts/probe-decision.mjs --base ... --model ... --definition recall-relevance --owner "..." --memory "..." [--title "..."] [--framing direct|useful|two_question]
 //   node scripts/probe-decision.mjs --base ... --model ... --definition experiential-weighting --set scripts/probe-sets/experiential-weighting.json \
-//        [--set scripts/probe-sets/experiential-weighting-search.json] [--sweep depended=0.55:0.80:0.05] [--record <dir> --run <n>]
+//        [--set scripts/probe-sets/experiential-weighting-search.json] [--sweep depended=0.55:0.80:0.05] [--record <dir> --run <n>] [--commit <sha>]
 //
 // --set runs a labelled probe set (the learning decision): per case the answers, the kinds kept, pass or fail
 // (strict: every expected kind kept and nothing outside expect and allowExtra; scripts/probe-score.mjs) and the
@@ -145,8 +145,9 @@ if (arg("set") && which === "experiential-weighting") {
   };
   const textsOf = (c) => { const owner = ownerOf(c); return owner ? { ownerMessage: owner, memoryText: c.memory.text, reply: c.reply } : undefined; };
   const digest = await ollamaModelDigest({ baseUrl: base, model, timeoutMs: 5_000 });
-  let commit = "unknown";
-  try { commit = (await import("node:child_process")).execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(); } catch { /* not a checkout */ }
+  // The commit measured: --commit when the tree was synced over another checkout (its HEAD isn't the code), else HEAD.
+  let commit = arg("commit", "unknown");
+  if (commit === "unknown") try { commit = (await import("node:child_process")).execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(); } catch { /* not a checkout */ }
   console.log(`model ${model}; digest ${digest.ok ? digest.digest : `unreadable (${digest.reason})`}; ${def.name} v${def.version} ${def.hash.slice(0, 12)}; bands used ${live.bands.used} depended ${live.bands.depended}; echo threshold ${live.echoThreshold}; commit ${commit}`);
   const sweepArg = arg("sweep");
   const sweepBands = (() => {

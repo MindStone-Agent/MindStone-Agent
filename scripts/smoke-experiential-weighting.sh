@@ -776,14 +776,14 @@ probe gold --set scripts/probe-sets/experiential-weighting.json --set scripts/pr
 grep -q "set experiential-weighting-search.json, group search" "${TEMP_RUNTIME}/probe-both.txt" && grep -q "false uses 0 of 18; uses found 12 of 12" "${TEMP_RUNTIME}/probe-both.txt" || { echo "FAIL U11 the search group's summary"; grep -A2 "group search" "${TEMP_RUNTIME}/probe-both.txt"; probe_failed=1; }
 # The sweep re-reads each band from the recorded answers, and --record writes numbers only.
 mkdir -p "${TEMP_RUNTIME}/records"
-probe sweep --set scripts/calibration-sets/experiential-weighting.json --sweep depended=0.70:0.80:0.05 --record "${TEMP_RUNTIME}/records" --run 1 >"${TEMP_RUNTIME}/probe-sweep.txt" 2>&1 || true
+probe sweep --set scripts/calibration-sets/experiential-weighting.json --sweep depended=0.70:0.80:0.05 --record "${TEMP_RUNTIME}/records" --run 1 --commit 0123456789abcdef >"${TEMP_RUNTIME}/probe-sweep.txt" 2>&1 || true
 grep -q "depended 0.70: false uses 0; found 40 of 40" "${TEMP_RUNTIME}/probe-sweep.txt" && grep -q "depended 0.80: false uses 0; found 0 of 40" "${TEMP_RUNTIME}/probe-sweep.txt" || { echo "FAIL U11 the sweep should re-read each band"; grep -E "^  depended" "${TEMP_RUNTIME}/probe-sweep.txt"; probe_failed=1; }
 node -e '
 const fs = require("fs"); const dir = process.argv[1];
 const files = fs.readdirSync(dir); const bad = [];
 if (files.length !== 1 || !/^calibration-sets-experiential-weighting-nodigest-[0-9a-f]{12}-run1\.json$/.test(files[0])) bad.push("the record file: " + files);
 const r = JSON.parse(fs.readFileSync(dir + "/" + files[0], "utf8"));
-if (r.set.path !== "scripts/calibration-sets/experiential-weighting.json" || !/^[0-9a-f]{64}$/.test(r.set.sha256) || Object.keys(r.answers).length !== 96) bad.push("the record: " + JSON.stringify({ set: r.set, n: Object.keys(r.answers).length }));
+if (r.set.path !== "scripts/calibration-sets/experiential-weighting.json" || !/^[0-9a-f]{64}$/.test(r.set.sha256) || Object.keys(r.answers).length !== 96 || r.commit !== "0123456789abcdef") bad.push("the record: " + JSON.stringify({ set: r.set, n: Object.keys(r.answers).length }));
 for (const a of Object.values(r.answers)) for (const v of Object.values(a)) if (Object.keys(v).sort().join() !== "probability,value") bad.push("an answer holds more than value and probability: " + JSON.stringify(v));
 const raw = fs.readFileSync(dir + "/" + files[0], "utf8");
 for (const word of ["Granite", "Sagebrush", "Pinecone", "timber-falls", "Corrin"]) if (raw.includes(word)) bad.push("the record holds text: " + word);
