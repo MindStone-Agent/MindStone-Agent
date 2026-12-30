@@ -411,18 +411,18 @@ import { createServer } from "node:http";
 const { handleOllamaDecisionRoutes, defaultAnswer, workingNoteNeeds } = await import(process.env.PROJECT_ROOT + "/scripts/stub-systemone.mjs");
 // Decisions keep nothing, except about a message holding a marker for that kind of job, which is kept (so the job writes
 // into the agent's store) and whose first request is answered after STUB_SLOW_MS (the job in flight):
-//   SLOW-MARK  learning (keep yes; the job writes a learned memory and an event)
+//   SLOW-MARK  learning (every keep_<kind> yes; from_owner, asked alone, is no: the job records not_owner and an event)
 //   SLOW-NOTE  the working note (every message question yes; the job writes the note and an event)
 //   SLOW-USE   the use check (used yes; the job writes the memory's weight and an event)
 const SLOW_MS = Number(process.env.STUB_SLOW_MS ?? 4000);
-const kindOf = (questions) => ("keep" in questions ? "learning" : Object.keys(questions).some((id) => /^m\d+_/.test(id)) ? "note" : "used" in questions ? "use" : "other");
+const kindOf = (questions) => ("keep_fact" in questions ? "learning" : Object.keys(questions).some((id) => /^m\d+_/.test(id)) ? "note" : "used" in questions ? "use" : "other");
 const MARKER = { learning: "SLOW-MARK", note: "SLOW-NOTE", use: "SLOW-USE" };
 const marked = (questions, state) => Boolean(MARKER[kindOf(questions)]) && JSON.stringify(state).includes(MARKER[kindOf(questions)]);
 const USE_NEEDS = { used: ["owner_message", "memory", "reply"], depended: ["owner_message", "memory", "reply"], contradicted: ["owner_message", "memory"] };
 const decisions = {
   needs: (id, state) => USE_NEEDS[id] ?? workingNoteNeeds(id, state),
   answer: ({ question, state, questions, id }) => (question.type === "noul" ? { noul: id !== "this_conversation_only" && !/^contradicted$|^depended$/.test(id) && marked(questions, state) ? 0.95 : 0.05 } : defaultAnswer({ question })),
-  delayMs: ({ state, questions }) => (state.probe !== true && marked(questions ?? {}, state) && ("keep" in questions || "used" in questions || "m1_rule" in questions || Object.keys(questions).some((id) => /^m1_/.test(id))) ? SLOW_MS : 0),
+  delayMs: ({ state, questions }) => (state.probe !== true && marked(questions ?? {}, state) && ("keep_fact" in questions || "used" in questions || "m1_rule" in questions || Object.keys(questions).some((id) => /^m1_/.test(id))) ? SLOW_MS : 0),
   record: (entry) => { if (entry.route === "systemone" && entry.state?.probe !== true) appendFileSync(process.env.STUB_RECORD, `${JSON.stringify({ role: "decision", kind: kindOf(entry.questions ?? {}), slow: marked(entry.questions ?? {}, entry.state ?? {}), at: Date.now() })}\n`); },
 };
 const textOf = (c) => (typeof c === "string" ? c : Array.isArray(c) ? c.map((p) => (typeof p === "string" ? p : p?.text ?? "")).join("") : "");

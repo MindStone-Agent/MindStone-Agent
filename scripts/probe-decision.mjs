@@ -214,6 +214,9 @@ if (arg("set")) {
     log(h);
     return h;
   };
+  // The owner's own typed words, as the gateway takes them for learning (quoted lines, an attached file's text and
+  // attachment notes left out): a case with none left is asked nothing and keeps nothing.
+  const { ownerWordsForDecision } = await import("../packages/mindstone-gateway/dist/owner-words.js");
   const passes = [];
   for (let pass = 1; pass <= repeat; pass += 1) {
     await header(pass);
@@ -223,11 +226,16 @@ if (arg("set")) {
       let out;
       let answers = {};
       try {
-        const st = memoryDecisionStateWithinLimits({ user: { id: "msg-0", text: c.owner }, reply: { id: "reply-0", text: reply }, recalledMemoryIds: [] }, model);
-        if (!st) throw new Error("the turn doesn't fit the decision request's limits");
-        const r = await runDecision({ definition: MEMORY_DECISION_DEFINITION, state: st, model, baseUrl: base, timeoutMs: 120_000 });
-        answers = r.answers;
-        out = memoryDecisionFromRun(r, { ownerMessageId: "msg-0" });
+        const words = ownerWordsForDecision(c.owner);
+        if (!words.ok) {
+          out = { outcome: "skipped", reason: words.reason };
+        } else {
+          const st = memoryDecisionStateWithinLimits({ user: { id: "msg-0", text: words.text }, reply: { id: "reply-0", text: reply }, recalledMemoryIds: [] }, model);
+          if (!st) throw new Error("the turn doesn't fit the decision request's limits");
+          const r = await runDecision({ definition: MEMORY_DECISION_DEFINITION, state: st, model, baseUrl: base, timeoutMs: 120_000 });
+          answers = r.answers;
+          out = memoryDecisionFromRun(r, { ownerMessageId: "msg-0" });
+        }
       } catch (error) {
         out = { outcome: "error", error: error.message };
       }
@@ -236,7 +244,7 @@ if (arg("set")) {
       const score = scoreCase(c, kept, answers, out.outcome === "error" ? { error: out.error } : {});
       results.push({ c, kept, answers, ...score });
       const show = Object.entries(answers).map(([id, a]) => `${id}=${JSON.stringify(a.value)}${a.certain ? "" : "?"}(${a.probability.toFixed(2)})`).join(" ");
-      console.log(`${repeat > 1 ? `[pass ${pass}] ` : ""}${score.pass ? "PASS" : "FAIL"} ${c.id} [${c.group}] outcome ${out.outcome}${out.error ? ` (${out.error})` : ""}; kept [${kept.join(", ")}]; expected [${c.expect.join(", ")}]${c.allowExtra?.length ? ` (extra allowed: ${c.allowExtra.join(", ")})` : ""}; over [${score.over.join(", ")}] under [${score.under.join(", ")}]${score.guard === undefined ? "" : `; guard ${score.guard ? "as expected" : "NOT as expected"}`}\n  ${show}`);
+      console.log(`${repeat > 1 ? `[pass ${pass}] ` : ""}${score.pass ? "PASS" : "FAIL"} ${c.id} [${c.group}] outcome ${out.outcome}${out.error ? ` (${out.error})` : ""}${out.reason ? ` (${out.reason})` : ""}; kept [${kept.join(", ")}]; expected [${c.expect.join(", ")}]${c.allowExtra?.length ? ` (extra allowed: ${c.allowExtra.join(", ")})` : ""}; over [${score.over.join(", ")}] under [${score.under.join(", ")}]${score.guard === undefined ? "" : `; guard ${score.guard ? "as expected" : "NOT as expected"}`}\n  ${show}`);
       log({
         type: "case", pass, id: c.id, group: c.group, owner: c.owner, outcome: out.outcome, ...(out.error ? { error: out.error } : {}), kept, passed: score.pass, over: score.over, under: score.under,
         ...(score.guard === undefined ? {} : { guard: score.guard }),
@@ -287,7 +295,10 @@ if (which === "working-note") {
   ({ definition, state } = input);
   derive = (run) => workingNoteOpsFromRun(run, { messages: input.messages, items });
 } else if (which === "learning") {
-  state = memoryDecisionStateWithinLimits({ user: { id: "msg-0", text: arg("owner", "") }, reply: { id: "reply-0", text: arg("reply", "") }, recalledMemoryIds: [] }, model);
+  const { ownerWordsForDecision } = await import("../packages/mindstone-gateway/dist/owner-words.js");
+  const words = ownerWordsForDecision(arg("owner", ""));
+  if (!words.ok) throw new Error(`the gateway would ask nothing about this message (${words.reason})`);
+  state = memoryDecisionStateWithinLimits({ user: { id: "msg-0", text: words.text }, reply: { id: "reply-0", text: arg("reply", "") }, recalledMemoryIds: [] }, model);
   if (!state) throw new Error("the turn does not fit the protocol's limits");
   definition = MEMORY_DECISION_DEFINITION;
   derive = (run) => memoryDecisionFromRun(run, { ownerMessageId: "msg-0" });

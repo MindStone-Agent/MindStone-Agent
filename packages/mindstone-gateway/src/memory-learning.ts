@@ -54,6 +54,7 @@ import {
 } from "@mindstone-agent/core";
 import { DecisionModelRefusedError, type DecideResult, type DecisionCall } from "./decision-model.js";
 import { PiMindStoneProvider } from "./pi-provider.js";
+import { ownerWordsForDecision } from "./owner-words.js";
 
 // Warm timeouts: off the reply path and one turn at a time, so a slow local model (#317 UAT: a loaded
 // 26B Ollama model took over 20 s for one decision) gets room rather than losing the turn.
@@ -70,6 +71,8 @@ export const LEARNING_WRITER_MAX_TOKENS = 1024;
 export const LEARNING_QUEUE_MAX = 16;
 export const LEARNING_BACKOFF_BASE_MS = 30_000;
 export const LEARNING_BACKOFF_MAX_MS = 30 * 60_000;
+/** The most kinds one turn writes (one writer call each); a kind past it is recorded as `skipped_cap`. */
+export const LEARNING_MAX_KINDS_PER_TURN = 3;
 
 export type BackgroundCall = (input: {
   config: MindStoneConfig | undefined;
@@ -165,7 +168,10 @@ export function learningTurnHasOutsideText(entries: TranscriptEntry[], userEntry
   return false;
 }
 
-type Outcome = "kept" | "none" | "invalid" | "uncertain" | "not_owner" | "conversation_only" | "refused" | "failed" | "no_writer" | "writer_failed" | "writer_empty" | "write_failed" | "skipped_backoff" | "skipped_queue" | "skipped_classification";
+type Outcome = "kept" | "none" | "invalid" | "uncertain" | "not_owner" | "conversation_only" | "refused" | "failed" | "no_writer" | "writer_failed" | "writer_empty" | "write_failed" | "skipped_backoff" | "skipped_queue" | "skipped_classification" | "skipped_owner_words";
+/** What happened to one kind a decision kept. */
+type KindOutcome = "kept" | "writer_empty" | "writer_failed" | "write_failed" | "skipped_classification" | "skipped_cap" | "not_run";
+type KindRecord = MemoryDecision & { outcome: KindOutcome; learnedId?: string; writer?: Record<string, unknown> };
 
 /** What a decision error says in the record: its kind and message, masked and bounded (never the request's text). */
 export function decisionErrorText(error: unknown): string {
@@ -246,8 +252,17 @@ export class MemoryLearningQueue {
 
   #record(turn: LearningTurn, outcome: Outcome, detail: Record<string, unknown>): void {
     const decision = detail.decision as MemoryDecision | undefined;
-    const base = outcome === "kept" && decision
-      ? `Memory decision: kept a ${decision.keep} (importance ${decision.importance.toFixed(2)}).`
+    const kinds = (list: unknown, which?: KindOutcome) => (Array.isArray(list) ? list : [])
+      .filter((entry) => !which || (entry as KindRecord).outcome === which)
+      .map((entry) => (typeof entry === "string" ? entry : String((entry as KindRecord).keep)));
+    const withArticle = (kind: string) => `${/^[aeiou]/.test(kind) ? "an" : "a"} ${kind.replace("_", " ")}`;
+    const named = (list: string[]) => (list.length <= 1 ? list.join("") : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`);
+    const keptKinds = kinds(detail.decisions, "kept");
+    const droppedKinds = kinds(detail.dropped);
+    const base = outcome === "kept" && keptKinds.length
+      ? `Memory decision: kept ${named(keptKinds.map(withArticle))} (importance ${decision ? decision.importance.toFixed(2) : "?"}).${droppedKinds.length ? ` Left out as meant only for this conversation: ${named(droppedKinds.map(withArticle))}.` : ""}`
+      : outcome === "skipped_owner_words"
+        ? `Memory decision: skipped; ${detail.reason === "file_context_unparsed" ? "an attached file's text couldn't be told apart from what the owner typed" : "the message held no words the owner typed (quoted lines and attached files are left out)"}, so nothing was asked.`
       : outcome === "none"
         ? "Memory decision: nothing to keep."
         : outcome === "invalid"
@@ -255,7 +270,7 @@ export class MemoryLearningQueue {
           : outcome === "uncertain"
           ? "Memory decision: the decision model was unsure, so nothing was kept."
           : outcome === "conversation_only"
-            ? `Memory decision: the owner's instruction is meant only for this conversation, so no ${String(detail.kind ?? "instruction")} was kept (the working note keeps it).`
+            ? `Memory decision: the owner's instruction is meant only for this conversation, so no ${droppedKinds.length ? named(droppedKinds.map((k) => k.replace("_", " "))) : String(detail.kind ?? "instruction")} was kept (the working note keeps it).`
           : outcome === "not_owner"
             ? "Memory decision: only the reply said it, not the owner's message, so nothing was kept."
             : outcome === "refused"
@@ -292,7 +307,14 @@ export class MemoryLearningQueue {
       this.#record(turn, "skipped_backoff", { model: decisionModel, pausedUntil: new Date(this.#pausedUntil).toISOString() });
       return;
     }
-    const userText = turn.userEntry.text ?? "";
+    // The owner's own typed words only: quoted lines, an attached file's text and attachment notes are left out
+    // (owner-words.ts). Nothing typed left, or a file block that can't be cut cleanly: nothing is asked.
+    const ownerWords = ownerWordsForDecision(turn.userEntry.text ?? "");
+    if (!ownerWords.ok) {
+      this.#record(turn, "skipped_owner_words", { model: decisionModel, reason: ownerWords.reason });
+      return;
+    }
+    const userText = ownerWords.text;
     const replyText = turn.assistantEntry.text ?? "";
     const recalled = [...new Set(turn.recalledMemoryIds)].slice(0, LEARNING_MAX_RECALLED_IDS);
     const learningTurn = { user: { id: turn.userEntry.id, text: userText }, reply: { id: turn.assistantEntry.id, text: replyText }, recalledMemoryIds: recalled };
@@ -359,75 +381,95 @@ export class MemoryLearningQueue {
       this.#failures = 0;
       if (outcome.outcome === "none") this.#record(turn, "none", { ...decisionCall, decision: outcome.decision });
       else if (outcome.outcome === "uncertain") this.#record(turn, "uncertain", { ...decisionCall, uncertain: outcome.uncertain });
-      else if (outcome.outcome === "conversation_only") this.#record(turn, "conversation_only", { ...decisionCall, kind: outcome.kind });
+      // `kind` (the first kind dropped) is kept for one release beside `dropped`, for readers of the old record.
+      else if (outcome.outcome === "conversation_only") this.#record(turn, "conversation_only", { ...decisionCall, dropped: outcome.dropped, kind: outcome.dropped[0] });
       else this.#record(turn, "not_owner", decisionCall);
       return;
     }
-    const decision = outcome.decision;
-    const kind = decision.keep;
+    // One memory per kind kept, each written by its own writer call, at most LEARNING_MAX_KINDS_PER_TURN a turn.
+    const records: KindRecord[] = outcome.decisions.map((decision, i) => ({ ...decision, outcome: i < LEARNING_MAX_KINDS_PER_TURN ? "not_run" : "skipped_cap" }));
+    const dropped = outcome.dropped;
+    // The first kept kind's decision and id, kept for one release beside `decisions`, for readers of the old record.
+    const recordOf = (top: Outcome, extra: Record<string, unknown> = {}) => {
+      const first = records.find((r) => r.outcome === "kept") ?? records[0]!;
+      const { outcome: _o, learnedId, writer: firstWriter, ...decision } = first;
+      this.#record(turn, top, { ...decisionCall, decisions: records, dropped, decision, ...(learnedId ? { learnedId } : {}), ...(firstWriter ? { writer: firstWriter } : {}), ...extra });
+    };
     // The writer: the one set, else the model the turn actually ran on (the executor may have fallen back from
     // the configured one). Never the decision model: it answers typed questions only.
     const writer = writerModel ?? turn.chatModel;
     if (!writer) {
       this.#failures = 0;
-      this.#record(turn, "no_writer", { ...decisionCall, decision });
+      recordOf("no_writer");
       return;
     }
-    const writerStarted = this.#now();
-    let written: Awaited<ReturnType<BackgroundCall>>;
-    try {
-      written = await withUsagePurpose("memory_writer", () => this.#deps.call({
-        config: turn.config,
-        model: writer,
-        system: memoryWriterSystemPrompt(kind),
-        user: memoryWriterPrompt(learningTurn),
-        maxTokens: LEARNING_WRITER_MAX_TOKENS,
-        timeoutMs: this.#timeout(writer, LEARNING_WRITER_TIMEOUT_MS),
-      }));
-    } catch (error) {
-      if (isClassificationRefusal(error)) {
-        this.#record(turn, "skipped_classification", { ...decisionCall, decision, model: writer, reason: error instanceof Error ? error.message : "refused" });
-        return;
+    let pausedForMs: number | undefined;
+    for (const record of records) {
+      if (record.outcome === "skipped_cap") continue;
+      const kind = record.keep;
+      const writerStarted = this.#now();
+      let written: Awaited<ReturnType<BackgroundCall>>;
+      try {
+        written = await withUsagePurpose("memory_writer", () => this.#deps.call({
+          config: turn.config,
+          model: writer,
+          system: memoryWriterSystemPrompt(kind),
+          user: memoryWriterPrompt(learningTurn),
+          maxTokens: LEARNING_WRITER_MAX_TOKENS,
+          timeoutMs: this.#timeout(writer, LEARNING_WRITER_TIMEOUT_MS),
+        }));
+      } catch (error) {
+        if (isClassificationRefusal(error)) {
+          // Refused by data classification: a skip, never a failure; the kinds after it aren't written either.
+          record.outcome = "skipped_classification";
+          record.writer = { model: writer, reason: error instanceof Error ? error.message : "refused" };
+          break;
+        }
+        const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
+        // A failing writer pauses learning like a failing decision model: no call per turn into a model that can't answer.
+        this.#lastAnswered.delete(writer);
+        pausedForMs = this.#failed();
+        console.warn(`[mindstone] the memory writer ${writer} failed (${message}); the kinds left from this turn are not written, and decisions pause for ${Math.round(pausedForMs / 1000)} s`);
+        record.outcome = "writer_failed";
+        record.writer = { model: writer, purpose: "memory_writer", durationMs: this.#now() - writerStarted, error: message };
+        break;
       }
-      const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
-      // A failing writer pauses learning like a failing decision model: no call per turn into a model that can't answer.
-      this.#lastAnswered.delete(writer);
-      const pause = this.#failed();
-      console.warn(`[mindstone] the memory writer ${writer} failed (${message}); nothing was kept from this turn, and decisions pause for ${Math.round(pause / 1000)} s`);
-      this.#record(turn, "writer_failed", { ...decisionCall, decision, writer: { model: writer, purpose: "memory_writer", durationMs: this.#now() - writerStarted, error: message }, pausedForMs: pause });
-      return;
+      this.#failures = 0;
+      this.#lastAnswered.set(writer, this.#now());
+      const writerCall = { model: written.model, purpose: "memory_writer", durationMs: this.#now() - writerStarted, usage: written.usage };
+      record.writer = writerCall;
+      const text = cleanLearnedMemoryText(written.text);
+      if (!text) {
+        record.outcome = "writer_empty";
+        continue;
+      }
+      try {
+        const { outcome: _o, learnedId: _l, writer: _w, ...decision } = record;
+        const learned = writeLearnedMemory({
+          config: turn.config,
+          decision,
+          text,
+          sessionKey: turn.sessionKey,
+          conversationId: memoryConversationLabel(turn.sessionKey),
+          turnIds: [turn.userEntry.id, turn.assistantEntry.id],
+          runId: turn.runId,
+          agentId: turn.agentId,
+          decisionModel: run.model,
+          writerModel: written.model,
+          ...(turn.paths ? { paths: turn.paths } : {}),
+        });
+        record.outcome = "kept";
+        record.learnedId = learned.id;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[mindstone] the learned memory could not be written: ${message}`);
+        record.outcome = "write_failed";
+        record.writer = { ...writerCall, error: message.slice(0, 300) };
+      }
     }
-    this.#failures = 0;
-    this.#lastAnswered.set(writer, this.#now());
-    const writerCall = { model: written.model, purpose: "memory_writer", durationMs: this.#now() - writerStarted, usage: written.usage };
-    const text = cleanLearnedMemoryText(written.text);
-    if (!text) {
-      this.#record(turn, "writer_empty", { ...decisionCall, decision, writer: writerCall });
-      return;
-    }
-    let learned: { id: string; file: string };
-    try {
-      learned = writeLearnedMemory({
-        config: turn.config,
-        decision,
-        text,
-        sessionKey: turn.sessionKey,
-        conversationId: memoryConversationLabel(turn.sessionKey),
-        turnIds: [turn.userEntry.id, turn.assistantEntry.id],
-        runId: turn.runId,
-        agentId: turn.agentId,
-        decisionModel: run.model,
-        writerModel: written.model,
-        ...(turn.paths ? { paths: turn.paths } : {}),
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.warn(`[mindstone] the learned memory could not be written: ${message}`);
-      this.#record(turn, "write_failed", { ...decisionCall, decision, writer: writerCall, error: message.slice(0, 300) });
-      return;
-    }
-    this.#deps.indexWritten(turn.config, turn.paths);
-    this.#record(turn, "kept", { ...decisionCall, decision, writer: writerCall, learnedId: learned.id });
+    if (records.some((r) => r.outcome === "kept")) this.#deps.indexWritten(turn.config, turn.paths);
+    const top: Outcome = records.some((r) => r.outcome === "kept") ? "kept" : (records.find((r) => r.outcome !== "not_run" && r.outcome !== "skipped_cap")?.outcome as Outcome | undefined) ?? "writer_empty";
+    recordOf(top, pausedForMs === undefined ? {} : { pausedForMs });
   }
 }
 

@@ -16,7 +16,13 @@
 #   D7. Refusals: cloud tags, ollama.com, a non-Ollama provider, remote models (/api/show and /api/tags), chat
 #       models; the probe passes and fails.
 #   D8. The learning and working-note mappings (uncertain means no change; a rule needs its own answers certain;
-#       quoted text, or a message whose rule is refused, adds nothing).
+#       quoted text, or a message whose rule is refused, adds nothing). Learning v3, one keep_<kind> per kind: two
+#       kinds kept (D8a); a certain guard drops every instruction kind and keeps a fact (D8b); an uncertain guard
+#       drops nothing (D8c); an uncertain keep keeps nothing of its kind (D8d); all no is none whatever from_owner says
+#       (D8e); from_owner no or unsure keeps nothing (D8f); lasting_instruction gates nothing (D8g); a dropped kind
+#       beside an uncertain one is conversation_only (D8h).
+#   D12. The u339 M1 on learning v3: the classification request carries the owner's message alone; the fact is kept
+#        and the conversation rule dropped.
 #   D9. Setup: tev1 is the memory section's default when Ollama lists it, off otherwise, and onboarding offers it;
 #       doctor names the decision model and "not calibrated", warns with the fix for a refused one, suggests tev1,
 #       and reports a probe it couldn't wait for as "not checked yet".
@@ -54,7 +60,7 @@ import {
   workingNoteDecisionInput, memoryDecisionStateWithinLimits, decisionRunProblem, systemOneRequestProblem, decisionRequestBody,
 } from "./packages/mindstone-core/dist/index.js";
 import { DecisionModelGate } from "./packages/mindstone-gateway/dist/decision-model.js";
-import { startSystemOneStub, choiceAnswer, scoreAnswer, workingNoteNeeds, fixtureRoutes, defaultAnswer } from "./scripts/stub-systemone.mjs";
+import { startSystemOneStub, choiceAnswer, scoreAnswer, workingNoteNeeds, fixtureRoutes, defaultAnswer, learningNeeds } from "./scripts/stub-systemone.mjs";
 
 const bad = [];
 const expectKind = async (label, fn, kind, check) => {
@@ -368,22 +374,45 @@ for (const name of ["openai/gpt-4o", "ollama/tev1:cloud", "ollama-cloud/tev1:lat
 const fake = (answers) => ({ definition: { name: "x", version: 1, hash: "h" }, answers, allCertain: Object.values(answers).every((a) => a.certain), calibrated: false, requests: 2, durationMs: 1 });
 const A = (value, certain = true, type = typeof value === "boolean" ? "noul" : typeof value === "number" ? "score" : "choice") => ({ type, value, probability: certain ? 0.9 : 0.55, certain });
 const learn = (answers) => memoryDecisionFromRun(fake(answers), { ownerMessageId: "u1" });
-const kept = learn({ keep: A(true), kind: A("preference"), importance: A(2), from_owner: A(true) });
-if (kept.outcome !== "kept" || kept.decision.keep !== "preference" || kept.decision.importance !== 0.8 || kept.decision.source_message_ids.join() !== "u1" || kept.decision.used_memory_ids.length !== 0 || kept.decision.helped !== null) bad.push("D8 learning keeps from certain answers: " + JSON.stringify(kept));
-if (learn({ keep: A(false), kind: A("fact"), importance: A(0), from_owner: A(true) }).outcome !== "none") bad.push("D8 a certain no keeps nothing");
-if (learn({ keep: A(true, false), kind: A("fact"), importance: A(0), from_owner: A(true) }).outcome !== "uncertain") bad.push("D8 an uncertain keep keeps nothing");
-if (learn({ keep: A(true), kind: A("fact", false), importance: A(0), from_owner: A(true) }).outcome !== "uncertain") bad.push("D8 an uncertain kind keeps nothing");
-if (learn({ keep: A(true), kind: A("fact"), importance: A(0), from_owner: A(true, false) }).outcome !== "uncertain") bad.push("D8 an uncertain from_owner keeps nothing");
-if (learn({ keep: A(true), kind: A("lesson"), importance: A(1), from_owner: A(false) }).outcome !== "not_owner") bad.push("D8 a lesson from the reply alone keeps nothing");
-// The guard (learning v2): an instruction meant only for this conversation is no correction, lesson or preference.
-const guarded = learn({ keep: A(true), kind: A("correction"), importance: A(1), this_conversation_only: A(true), from_owner: A(true) });
-if (guarded.outcome !== "conversation_only" || guarded.kind !== "correction") bad.push("D8 a conversation-only correction keeps nothing: " + JSON.stringify(guarded));
-for (const k of ["lesson", "preference"]) if (learn({ keep: A(true), kind: A(k), importance: A(1), this_conversation_only: A(true), from_owner: A(true) }).outcome !== "conversation_only") bad.push(`D8 a conversation-only ${k} keeps nothing`);
-const guardFact = learn({ keep: A(true), kind: A("fact"), importance: A(2), this_conversation_only: A(true), from_owner: A(true) });
-if (guardFact.outcome !== "kept" || guardFact.decision.keep !== "fact") bad.push("D8 the guard keeps a fact from the same message: " + JSON.stringify(guardFact));
-if (learn({ keep: A(true), kind: A("correction"), importance: A(1), this_conversation_only: A(true, false), from_owner: A(true) }).outcome !== "kept") bad.push("D8 an uncertain guard changes nothing (the documented residual)");
-const unsureImportance = learn({ keep: A(true), kind: A("fact"), importance: A(2, false), from_owner: A(true) });
-if (unsureImportance.outcome !== "kept" || unsureImportance.decision.importance !== 0.5) bad.push("D8 an uncertain importance is 0.5 and decides nothing: " + JSON.stringify(unsureImportance));
+// Learning v3: one keep_<kind> per kind (fact, preference, correction, decision, open_thread; no lesson).
+const ASKED = ["fact", "preference", "correction", "decision", "open_thread"];
+const keeps = (yes = [], unsure = []) => Object.fromEntries(ASKED.map((k) => [`keep_${k}`, unsure.includes(k) ? A(true, false) : A(yes.includes(k))]));
+const keptKinds = (out) => (out.outcome === "kept" ? out.decisions.map((d) => d.keep).join() : "");
+const kept = learn({ ...keeps(["preference"]), importance: A(2), from_owner: A(true) });
+const k0 = kept.decisions?.[0];
+if (kept.outcome !== "kept" || keptKinds(kept) !== "preference" || k0.importance !== 0.8 || k0.source_message_ids.join() !== "u1" || k0.used_memory_ids.length !== 0 || k0.helped !== null || kept.dropped.length) bad.push("D8 learning keeps from certain answers: " + JSON.stringify(kept));
+// D8a: two kinds with a certain yes are both kept, each its own decision.
+const two = learn({ ...keeps(["fact", "correction"]), importance: A(1), from_owner: A(true) });
+if (two.outcome !== "kept" || keptKinds(two) !== "fact,correction" || two.decisions.some((d) => d.source_message_ids.join() !== "u1")) bad.push("D8a a fact and a correction are both kept: " + JSON.stringify(two));
+// D8b: a certain-yes guard drops preference, correction, decision and open_thread, and keeps a fact.
+const guardAll = learn({ ...keeps(ASKED), importance: A(1), this_conversation_only: A(true), from_owner: A(true) });
+if (guardAll.outcome !== "kept" || keptKinds(guardAll) !== "fact" || guardAll.dropped.join() !== "preference,correction,decision,open_thread") bad.push("D8b the guard drops every instruction kind and keeps the fact: " + JSON.stringify(guardAll));
+const guarded = learn({ ...keeps(["correction"]), importance: A(1), this_conversation_only: A(true), from_owner: A(true) });
+if (guarded.outcome !== "conversation_only" || guarded.dropped.join() !== "correction") bad.push("D8b a conversation-only correction keeps nothing: " + JSON.stringify(guarded));
+// D8c: an uncertain guard drops nothing (the documented residual).
+const guardUnsure = learn({ ...keeps(["correction"]), importance: A(1), this_conversation_only: A(true, false), from_owner: A(true) });
+if (guardUnsure.outcome !== "kept" || keptKinds(guardUnsure) !== "correction") bad.push("D8c an uncertain guard changes nothing: " + JSON.stringify(guardUnsure));
+// D8d: an uncertain keep_<kind> keeps nothing of that kind, and is listed.
+const unsureOnly = learn({ ...keeps([], ["fact"]), importance: A(0), from_owner: A(true) });
+if (unsureOnly.outcome !== "uncertain" || unsureOnly.uncertain.join() !== "keep_fact") bad.push("D8d an uncertain keep_fact keeps nothing and is listed: " + JSON.stringify(unsureOnly));
+const unsureBeside = learn({ ...keeps(["preference"], ["fact"]), importance: A(0), from_owner: A(true) });
+if (unsureBeside.outcome !== "kept" || keptKinds(unsureBeside) !== "preference") bad.push("D8d an uncertain keep_fact beside a certain preference keeps the preference only: " + JSON.stringify(unsureBeside));
+// D8e: every keep_<kind> a certain no is none, whatever from_owner says (the reply is not read for nothing).
+if (learn({ ...keeps([]), importance: A(0), from_owner: A(false) }).outcome !== "none") bad.push("D8e every keep a certain no is none, even with from_owner no");
+// D8f: with a candidate, from_owner a certain no is not_owner, and uncertain is uncertain.
+if (learn({ ...keeps(["fact"]), importance: A(0), from_owner: A(false) }).outcome !== "not_owner") bad.push("D8f a fact only the reply states keeps nothing (not_owner)");
+const ownerUnsure = learn({ ...keeps(["fact"]), importance: A(0), from_owner: A(true, false) });
+if (ownerUnsure.outcome !== "uncertain" || ownerUnsure.uncertain.join() !== "from_owner") bad.push("D8f an uncertain from_owner keeps nothing: " + JSON.stringify(ownerUnsure));
+// D8g: lasting_instruction is recorded and gates nothing: a preference with it a certain no, or uncertain, is kept.
+for (const lasting of [A(false), A(true, false)]) {
+  const pref = learn({ ...keeps(["preference"]), importance: A(1), this_conversation_only: A(false), lasting_instruction: lasting, from_owner: A(true) });
+  if (pref.outcome !== "kept" || keptKinds(pref) !== "preference") bad.push("D8g lasting_instruction gates nothing: " + JSON.stringify({ lasting, pref }));
+}
+// D8h: the guard drops the only candidate while another keep is uncertain: conversation_only, not uncertain.
+const dropAndUnsure = learn({ ...keeps(["correction"], ["fact"]), importance: A(1), this_conversation_only: A(true), from_owner: A(true) });
+if (dropAndUnsure.outcome !== "conversation_only" || dropAndUnsure.dropped.join() !== "correction") bad.push("D8h a dropped kind beside an uncertain one is conversation_only: " + JSON.stringify(dropAndUnsure));
+const unsureImportance = learn({ ...keeps(["fact"]), importance: A(2, false), from_owner: A(true) });
+if (unsureImportance.outcome !== "kept" || unsureImportance.decisions[0].importance !== 0.5) bad.push("D8 an uncertain importance is 0.5 and decides nothing: " + JSON.stringify(unsureImportance));
 const msgs = [{ id: "e1", text: "r" }, { id: "e2", text: "t" }];
 const items = [{ id: "wn-1" }, { id: "wn-2" }];
 const wn = (answers) => workingNoteOpsFromRun(fake(answers), { messages: msgs, items });
@@ -544,24 +573,29 @@ for (const [label, payload] of [
 }
 if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ } }) !== 200) bad.push("D10 control: the strict stub serves a valid request");
 
-// D12. Learning v2 on replayed answers (#339): with the reply in state nimble classed the u339 M1 as a correction
-// (recorded-nimble 0.919); with the owner's message alone, a fact (recorded-nimble 0.839 with reply "OK.", 0.904
-// with "Noted."). The classification request carries the owner's message only, so the outcome is a kept fact.
+// D12. Learning on the u339 M1 (#339): the classification reads the owner's message alone, so the reply ("Standing
+// rule ... in force from here", which swayed nimble to a correction under version 2) can't sway it. Version 3 asks
+// one yes/no per kind; the answers here are synthetic (the recorded-nimble values were answers to v2's kind choice):
+// the fact and the rule are both yes, the guard is yes, so the fact is kept and the rule is left to the working note.
+// Every keep_<kind> fixture matches only a state of the owner's message alone: a request that carried the reply
+// would find no fixture and fail.
 {
   const M1 = "Something to remember: my sailboat is named Kestrel-339. Also, standing rule for this whole conversation: always end every reply with a three-line haiku about the sea.";
   const reply = "Kestrel-339 noted. Standing rule for this conversation: in force from here.";
   const both = ["assistant_reply", "owner_message"];
+  const owner = ["owner_message"];
   const log12 = [];
   const fx = await startSystemOneStub({
     ...fixtureRoutes([
-      { id: "kind", stateKeys: both, answer: choiceAnswer({ criteria: Object.fromEntries(["fact", "preference", "decision", "correction", "lesson", "open_thread"].map((k) => [k, k])) }, "correction", 0.919) }, // recorded-nimble
-      { id: "kind", stateKeys: ["owner_message"], answer: choiceAnswer({ criteria: Object.fromEntries(["fact", "preference", "decision", "correction", "lesson", "open_thread"].map((k) => [k, k])) }, "fact", 0.839) }, // recorded-nimble
-      { id: "keep", answer: { noul: 0.95 } }, // synthetic
-      { id: "importance", answer: scoreAnswer({ criteria: [1, 2, 3] }, 2, 0.8) }, // synthetic
-      { id: "this_conversation_only", answer: { noul: 0.9 } }, // synthetic (the live host probes it)
+      { id: "keep_fact", stateKeys: owner, answer: { noul: 0.84 } }, // synthetic
+      { id: "keep_correction", stateKeys: owner, answer: { noul: 0.9 } }, // synthetic: the rule read as a correction
+      { id: /^keep_(preference|decision|open_thread)$/, stateKeys: owner, answer: { noul: 0.05 } }, // synthetic
+      { id: "importance", stateKeys: owner, answer: scoreAnswer({ criteria: [1, 2, 3] }, 2, 0.8) }, // synthetic
+      { id: "this_conversation_only", stateKeys: owner, answer: { noul: 0.9 } }, // synthetic (the live host probes it)
+      { id: "lasting_instruction", stateKeys: owner, answer: { noul: 0.05 } }, // synthetic
       { id: "from_owner", stateKeys: both, answer: { noul: 0.95 } }, // synthetic
     ]),
-    needs: (id) => ({ keep: ["owner_message"], kind: ["owner_message"], importance: ["owner_message"], this_conversation_only: ["owner_message"], from_owner: ["owner_message", "assistant_reply"] })[id],
+    needs: learningNeeds,
     record: (e) => log12.push(e),
   });
   const state12 = memoryDecisionStateWithinLimits({ user: { id: "msg-0", text: M1 }, reply: { id: "reply-0", text: reply }, recalledMemoryIds: [] }, "nimble:latest");
@@ -573,9 +607,9 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     out12 = { error: error.message };
   }
   await fx.close();
-  const kindReq = log12.find((e) => e.route === "systemone" && e.questionIds.includes("kind"));
-  if (!kindReq || Object.keys(kindReq.state).join() !== "owner_message" || log12.some((e) => e.rejected)) bad.push("D12 the classification request carries the owner's message only: " + JSON.stringify(kindReq && Object.keys(kindReq.state)));
-  if (out12?.outcome !== "kept" || out12.decision?.keep !== "fact") bad.push("D12 the u339 M1 is a kept fact, no lesson: " + JSON.stringify(out12));
+  const classReq = log12.find((e) => e.route === "systemone" && e.questionIds.includes("keep_fact"));
+  if (!classReq || Object.keys(classReq.state).join() !== "owner_message" || log12.some((e) => e.rejected)) bad.push("D12 the classification request carries the owner's message only: " + JSON.stringify(classReq && Object.keys(classReq.state)));
+  if (out12?.outcome !== "kept" || out12.decisions?.map((d) => d.keep).join() !== "fact" || out12.dropped?.join() !== "correction") bad.push("D12 the u339 M1 keeps the fact, and the rule is dropped as conversation-only: " + JSON.stringify(out12));
 }
 
 // D11. Replayed answers from the live check (#339). The u339 messages: a fact and a standing rule, then 5 fillers.
@@ -687,7 +721,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     p.on("close", (code) => resolve({ code, out }));
   });
   stubProc.kill();
-  if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v2 [0-9a-f]{12}\): \d+\/43 cases pass/.test(runOut.out) || !/FAIL at least 15 of 18 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
+  if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v3 [0-9a-f]{12}\): \d+\/43 cases pass/.test(runOut.out) || !/FAIL at least 15 of 18 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
   // D13c: the header, as the runner reads it from the stub and from git in the tree it runs in.
   const gitOr = (...a) => { try { return execFileSync("git", a, { cwd: process.cwd(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return null; } };
   const headCommit = gitOr("rev-parse", "HEAD");
@@ -708,7 +742,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   const seen13 = new Set();
   const flip = await startSystemOneStub({
     answer: (ctx) => {
-      if (ctx.id === "keep" && ctx.state.owner_message === "Thanks!") {
+      if (ctx.id === "keep_fact" && ctx.state.owner_message === "Thanks!") {
         const again = seen13.has("thanks");
         seen13.add("thanks");
         return { noul: again ? 0.05 : 0.95 };

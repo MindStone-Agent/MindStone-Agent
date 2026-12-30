@@ -74,8 +74,8 @@ export function systemOneViolation(body, parsed, needs, rawBytes = Buffer.byteLe
   return undefined;
 }
 
-/** The learning Definition's needs (MEMORY_DECISION_DEFINITION v2: the classification reads the owner's message alone). */
-export const learningNeeds = (id) => ({ keep: ["owner_message"], kind: ["owner_message"], importance: ["owner_message"], this_conversation_only: ["owner_message"], from_owner: ["owner_message", "assistant_reply"] })[id];
+/** The learning Definition's needs (MEMORY_DECISION_DEFINITION v3: every question but from_owner reads the owner's message alone). */
+export const learningNeeds = (id) => (/^keep_[a-z_]+$/.test(id) ? ["owner_message"] : { importance: ["owner_message"], this_conversation_only: ["owner_message"], lasting_instruction: ["owner_message"], from_owner: ["owner_message", "assistant_reply"] }[id]);
 
 /** The working-note Definition's needs (workingNoteDefinition): a message's questions read it; a close reads its item and every message. */
 export function workingNoteNeeds(id, state) {
