@@ -37,7 +37,7 @@
 #        that differs between passes (D13c); --record's numbers-only record per pass, keyed by case id or by place,
 #        none for a pass with an errored case or a --record that can't be written (D13e).
 #        --from-log: the same records rebuilt from a scored run's --log, byte for byte, refused on a Definition hash
-#        that isn't the log's, a dirty tree, the bands' file changed since the logged commit, one certain flag or kept
+#        that isn't the log's, a digest short of 64 hex, a dirty tree, the bands' file changed since the logged commit, one certain flag or kept
 #        kind that doesn't follow, or an errored case (D13f).
 #   D10. The byte budget: 12 messages of 2,000 CJK characters (and JSON escapes) fit under 65,536 bytes by a
 #        shorter cut or a smaller slice; the strict stub answers 400 to every protocol breach.
@@ -882,6 +882,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   // The last case of pass 2 is edited, so pass 1 (valid) must not be written either.
   const lastCase = (ls) => ls.filter((l) => l.type === "case" && l.pass === 2).at(-1);
   const askedCase = (ls) => ls.filter((l) => l.type === "case" && l.pass === 2 && Object.keys(l.answers ?? {}).length).at(-1);
+  await refusedWith("a digest that isn't the full 64 hex is refused", (ls) => { ls.find((l) => l.type === "header" && l.pass === 2).digest = "7e5700000000"; return ls; }, /pass 2's digest 7e5700000000 isn't the full 64 hex/);
   await refusedWith("a Definition hash that isn't the log's is refused", (ls) => { ls.find((l) => l.type === "header" && l.pass === 2).definition.hash = "0".repeat(64); return ls; }, /Definition hash 000000000000 isn't this checkout's/);
   await refusedWith("one certain flag that doesn't follow from its probability and band refuses the whole replay", (ls) => { const a = askedCase(ls).answers.keep_fact; a.certain = !a.certain; return ls; }, /an answer to keep_fact is logged (certain|uncertain) at p .*against this band of 0\.7/);
   await refusedWith("kept kinds that don't follow from the answers are refused", (ls) => { askedCase(ls).kept = ["correction"]; return ls; }, /logged kept kinds don't follow from its answers here/);

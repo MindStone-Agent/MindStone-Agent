@@ -234,6 +234,8 @@ if (arg("from-log")) {
   const headers = lines.filter((l) => l?.type === "header");
   if (headers.length === 0) refuse("the log has no header");
   const live = MEMORY_DECISION_DEFINITION;
+  // The digest the table matches on is the full 64 hex (the shared reader's); a log with less can't make a record.
+  for (const h of headers) if (typeof h.digest !== "string" || !/^[0-9a-f]{64}$/.test(h.digest)) refuse(`pass ${h.pass}'s digest ${String(h.digest).slice(0, 16)} isn't the full 64 hex`);
   for (const h of headers) if (h.definition?.hash !== live.hash) refuse(`pass ${h.pass}'s Definition hash ${String(h.definition?.hash).slice(0, 12)} isn't this checkout's ${live.hash.slice(0, 12)}`);
   const head = git("rev-parse", "HEAD");
   const status = head.ok ? git("status", "--porcelain", "--untracked-files=no") : { ok: false, out: "" };
