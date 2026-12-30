@@ -38,6 +38,9 @@
 #      with a byte order mark and CRLF line endings, and whose gateway image is gone (the early read can't tell): the
 #      check in the image just built refuses it, and .env, gateway.env, compose.yml and librechat.yaml are byte for
 #      byte as they were (the rollback puts .env and the stack's files back from the copies made at the fetch)
+#   I17 an install whose compose.override.yml gives the gateway its own image name, taken down with its local images
+#      and run again, read after the build (the verifier check can't run): Users' agents are read with that image, as
+#      off (the install goes ahead and starts) or as on (refused with the on sentence), never as unreadable (#842)
 #   What changes (#555): the check prints what the plan does, by its actions: turning on prints core's
 #   turnOnBeforeFirstStart (turnOn without the restart sentence: nothing runs yet), and off on a new volume (the
 #   default, so no action) prints nothing (I1, I2); a refusal prints none (I3, I4); the installer shows them after the
@@ -236,7 +239,8 @@ case "$*" in
   "compose version --short") echo 2.33.1; exit 0 ;;
   "volume inspect "*) [[ -d "${VOLROOT}/$3" ]]; exit $? ;;
   "image inspect -f {{.Id}} "*) echo "Error response from daemon: No such image: $5" >&2; exit 1 ;;
-  "image inspect "*) [[ -d "${VOLROOT}/${3%-gateway}_gateway-runtime.image" ]]; exit $? ;;
+  # Compose's own name (<project>-gateway, built as <volume>.image), or a name compose.override.yml gives (#842).
+  "image inspect "*) [[ -d "${VOLROOT}/${3%-gateway}_gateway-runtime.image" || -d "${VOLROOT}/image-${3//[\/:]/_}" ]]; exit $? ;;
   "ps "*) exit 0 ;;
 esac
 if [[ "$1" == run ]]; then
@@ -251,6 +255,9 @@ dir=""; prev=""
 for a in "$@"; do [[ "${prev}" != "--project-directory" ]] || dir="${a}"; prev="${a}"; done
 project="$(env_value "${dir}/.env" COMPOSE_PROJECT_NAME)"
 rt="${VOLROOT}/${project}_gateway-runtime"
+# A gateway image: line in compose.override.yml (#842): the resolved config names it, and the build makes that image.
+override_image=""
+[[ ! -f "${dir}/compose.override.yml" ]] || override_image="$(sed -n 's/^ *image: *//p' "${dir}/compose.override.yml" | head -n 1)"
 # The gateway container's environment: the image's paths with the volume's folder, gateway.env, then each `run -e`
 # (which wins over gateway.env, as in Compose: env sets them in order, so the last one stands).
 gw_env=(PATH="${PATH}" HOME="${HOME}" MINDSTONE_AGENT_RUNTIME_DIR="${rt}/runtime" MINDSTONE_AGENT_DATA_DIR="${rt}/data" PI_CODING_AGENT_DIR="${rt}/pi-agent" PI_CODING_AGENT_SESSION_DIR="${rt}/pi-sessions")
@@ -258,7 +265,12 @@ while IFS= read -r line; do [[ ! "${line}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || gw_
 prev=""
 for a in "$@"; do [[ "${prev}" != "-e" ]] || gw_env+=("${a}"); prev="${a}"; done
 case "$*" in
-  *" build") mkdir -p "${rt}.image"; exit 0 ;;
+  *" build") if [[ -n "${override_image}" ]]; then mkdir -p "${VOLROOT}/image-${override_image//[\/:]/_}"; else mkdir -p "${rt}.image"; fi; exit 0 ;;
+  # The resolved config, as Compose prints it (two spaces a level): the gateway's image: when the override names one.
+  *" config --format json --no-env-resolution" | *" config --no-env-resolution --format json")
+    [[ -n "${override_image}" ]] || exit 0
+    printf '{\n  "services": {\n    "gateway": {\n      "image": "%s"\n    }\n  }\n}\n' "${override_image}"
+    exit 0 ;;
   # `compose run` makes the service's volumes.
   *" run --rm --no-deps -T --entrypoint node gateway -") mkdir -p "${rt}"; [[ ! -e "${UNCHECKED}" ]] || exit 1; script="$(cat)"; cd "${TREE}" && exec env -i PATH="${PATH}" node -e "${script}" ;;
   *" run --rm --no-deps -T --entrypoint node console -")
@@ -450,6 +462,35 @@ check I16 "--users-agents off is refused by the check in the image just built, w
 check I16 ".env (its byte order mark and CRLF included), gateway.env, compose.yml and librechat.yaml are byte for byte as they were" '[[ "$(four_sums)" == "${before}" ]]'
 check I16 "the volume is unchanged" '[[ "$(tree_sum "${VOLROOT}/ua16_gateway-runtime")" == "${vol_before}" ]]'
 rm -f "${CONSOLE_SIGNS}"
+
+echo "== I17 an install whose compose.override.yml names the gateway's image, read after the build (#842) =="
+# As a user gets there: an install, then an image: for the gateway in compose.override.yml, then the stack taken down
+# with its local images (and, for the off case, its volumes), then the installer again. The verifier check can't run,
+# so Users' agents are read after the build, with the image just built: the override's name. Compose's own name,
+# <project>-gateway, is taken off with the old images and not built again.
+GW_IMAGE="registry.example.com/team/mindstone-gateway:842"
+GW_IMAGE_DIR="${VOLROOT}/image-registry.example.com_team_mindstone-gateway_842"
+: >"${CONSOLE_SIGNS}"
+install "${TMP_DIR}/i17" ua17
+check I17 "the first install finishes" '[[ "${rc}" == 0 ]]'
+printf 'services:\n  gateway:\n    image: %s\n' "${GW_IMAGE}" >"${TMP_DIR}/i17/compose.override.yml"
+# docker compose down -v --rmi local: the volumes and the local images go.
+rm -rf "${VOLROOT}/ua17_gateway-runtime" "${VOLROOT}/ua17_gateway-runtime.image"
+: >"${UNCHECKED}"
+install "${TMP_DIR}/i17" ua17
+check I17 "the trigger holds: the override's image was built, and Compose's own name was not" '[[ -d "${GW_IMAGE_DIR}" && ! -e "${VOLROOT}/ua17_gateway-runtime.image" ]]'
+check I17 "Users' agents read as off with the override's image, so the install goes ahead (no key) and starts; never refused as unreadable" '[[ "${rc}" == 0 ]] && grep -qF -- "docker run --rm -i --network none --entrypoint node -v ua17_gateway-runtime:/v:ro ${GW_IMAGE} -" "${CALLS}" && started && [[ "${out}" != *"couldn'"'"'t be read from the gateway'"'"'s config.json"* ]]'
+rm -f "${UNCHECKED}"
+# The on case: an install with Users' agents on, then the override, then docker compose down --rmi local (the volume,
+# with its config, stays). Its own build makes the override's image again (the first case's is removed first).
+install "${TMP_DIR}/i17b" ua17b --users-agents on
+check I17 "the first install with Users' agents on finishes" '[[ "${rc}" == 0 && -f "${VOLROOT}/ua17b_gateway-runtime/data/config.json" ]]'
+printf 'services:\n  gateway:\n    image: %s\n' "${GW_IMAGE}" >"${TMP_DIR}/i17b/compose.override.yml"
+rm -rf "${VOLROOT}/ua17b_gateway-runtime.image" "${GW_IMAGE_DIR}"
+: >"${UNCHECKED}"
+install "${TMP_DIR}/i17b" ua17b
+check I17 "Users' agents read as on with the override's image: refused with the on sentence, not as unreadable, and nothing starts" '[[ "${rc}" == 1 && "${out}" == *"The MindStone-Agent image just built couldn'"'"'t be checked for signed identity (docker compose run gateway failed; see above), which Users'"'"' agents need."* && "${out}" != *"couldn'"'"'t be read from the gateway'"'"'s config.json"* ]] && grep -qF -- "docker run --rm -i --network none --entrypoint node -v ua17b_gateway-runtime:/v:ro ${GW_IMAGE} -" "${CALLS}" && [[ -d "${GW_IMAGE_DIR}" && ! -e "${VOLROOT}/ua17b_gateway-runtime.image" ]] && ! started'
+rm -f "${CONSOLE_SIGNS}" "${UNCHECKED}"
 
 completed=1
 if [[ "${FAILED}" -gt 0 ]]; then echo "Installer users agents smoke test failed: ${FAILED} check(s)."; exit 1; fi
