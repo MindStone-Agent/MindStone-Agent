@@ -595,7 +595,9 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
 // mark is written at that same instant, so last_applied stays equal and only the count can move the rank.
 {
   const { recordOwnerFeedback } = core;
-  const T = "2026-12-01T00:00:00.000Z";
+  // Pinned in the future: the ranker's age clamps at 0, so both get exactly the full recency whatever the clock reads
+  // while ranking (a past instant would age each hit by its own Date.now(), a few ms apart, and break the tie).
+  const T = "2099-01-01T00:00:00.000Z";
   const ranked = async (query) => {
     const docs = discoverFileMemoryDocuments({ paths }).filter((d) => d.id.startsWith(`memory:${rankDir}/`));
     const result = await recallMindStoneMemory({ agentId: "default", entries: [{ role: "user", text: query }], provider: createLocalMemoryRecallProvider(docs), config: { minScore: 0.05, maxResults: 8, maxPromptTokens: 4000 } });
