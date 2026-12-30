@@ -63,7 +63,7 @@ a --json-out write that fails after the run goes uncaught|scripts/probe-decision
 a slice cut short to fit is scored|scripts/probe-decision.mjs|      if (!input {PIPE}{PIPE} input.messages.length !== messages.length) throw new Error(|      if (!input) throw new Error(
 the digest follows a redirect|scripts/probe-decision.mjs|{ redirect: "error", signal: AbortSignal.timeout(10_000) }|{ signal: AbortSignal.timeout(10_000) }
 the digest read from a non-2xx answer|scripts/probe-decision.mjs|    if (!response.ok) return "unknown";|    void response.ok;
-the digest not checked for shape|scripts/probe-decision.mjs|    return /^[0-9a-f]{12,}$/i.test(digest) ? digest.slice(0, 12).toLowerCase() : "unknown";|    return digest ? digest.slice(0, 12).toLowerCase() : "unknown";
+the digest not checked for shape|scripts/probe-decision.mjs|    return /^[0-9a-f]{12,}$/i.test(digest) ? digest.toLowerCase() : "unknown";|    return digest ? digest.toLowerCase() : "unknown";
 the digest read from the base, not the decisions' server root|scripts/probe-decision.mjs|fetch(`${ollamaServerRoot(base)}/api/tags`, {|fetch(new URL("/api/tags", base), {
 spurious adds on nothing slices not counted|scripts/probe-score.mjs|  const spuriousOnNothing = nothingSlice ? spurious.length : 0;|  const spuriousOnNothing = 0;
 the nothing line leaves out passing slices|scripts/probe-score.mjs|export const WORKING_NOTE_NOTHING_KINDS = ["nothing", "passing"];|export const WORKING_NOTE_NOTHING_KINDS = ["nothing"];

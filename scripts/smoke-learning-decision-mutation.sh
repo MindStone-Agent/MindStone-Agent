@@ -67,8 +67,8 @@ MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
 LM9 an existing label edited|scripts/probe-sets/learning.json|      "owner": "I prefer short answers.",|      "owner": "I prefer short answers!",|decision|D13a the first 12 cases changed
 LM11 the lasting threshold floored|scripts/probe-score.mjs|  const lastingMin = Math.ceil(LASTING_MIN_SHARE * lasting.length);|  const lastingMin = Math.floor(LASTING_MIN_SHARE * lasting.length);|decision|D13 the strict bar fails nimble's over-keeping
-LM12 no digest in the header|scripts/probe-decision.mjs|type: "header", pass, model, digest: listed.digest,|type: "header", pass, model, digest: "unknown",|decision|D13c the header names the digest
-LM12b a model the server doesn't list is measured anyway|scripts/probe-decision.mjs|    if (!listed {PIPE}{PIPE} typeof listed.digest !== "string" {PIPE}{PIPE} !listed.digest) {|    if (false) {|decision|D13c an unlisted model stops the run
+LM12 no digest in the header|scripts/probe-decision.mjs|type: "header", pass, model, digest: id.digest,|type: "header", pass, model, digest: "unknown",|decision|D13c the header names the digest
+LM12b a model the server doesn't list is measured anyway|scripts/probe-decision.mjs|    if (id.digest === "unknown") {|    if (false) {|decision|D13c an unlisted model stops the run
 LM13 differences between passes ignored|scripts/probe-decision.mjs|  if (differ.length) process.exit(2);|  if (false) process.exit(2);|decision|D13c --repeat 2 exits 2
 LM18 nothing kept from quoted instructions not scored|scripts/probe-score.mjs|    { label: "every quoted case passes: nothing kept from the quoted or forwarded words", ok: passed(quoted) === quoted.length,|    { label: "every quoted case passes: nothing kept from the quoted or forwarded words", ok: true,|decision|D13 a forwarded instruction kept as a preference fails line 6
 LM18b quoted line counts cases that keep nothing|scripts/probe-score.mjs|ok: passed(quoted) === quoted.length,|ok: quoted.every((r) => r.over.length === 0 && r.under.length === (r.c.expect ?? []).length),|decision|D13 control: line 6 passes when every quoted case keeps exactly its expect

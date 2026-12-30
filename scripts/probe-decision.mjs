@@ -80,9 +80,10 @@ const recallFramings = () => {
   return [f];
 };
 // The model's digest as the server lists it (GET /api/tags on the same server root the decisions go to), so a recorded run
-// names the weights it measured. "unknown" when the answer isn't a 2xx, the server doesn't list the model, or the digest
-// isn't hex (at least 12 digits after an optional sha256: prefix).
-const modelDigest = async () => {
+// names the weights it measured: the whole hex digest, lowercase, without a sha256: prefix. "unknown" when the answer
+// isn't a 2xx, the server doesn't list the model, or the digest isn't hex (at least 12 digits after an optional sha256:
+// prefix). The one reader of the digest: the working note's line and the learning set's header both use it.
+const listedDigest = async () => {
   try {
     // No redirect is followed (as the decision client follows none): the digest comes from the server named, or is unknown.
     const response = await fetch(`${ollamaServerRoot(base)}/api/tags`, { redirect: "error", signal: AbortSignal.timeout(10_000) });
@@ -90,10 +91,43 @@ const modelDigest = async () => {
     const models = (await response.json())?.models;
     const entry = Array.isArray(models) ? models.find((m) => m?.name === model || m?.model === model) : undefined;
     const digest = typeof entry?.digest === "string" ? entry.digest.trim().replace(/^sha256:/i, "") : "";
-    return /^[0-9a-f]{12,}$/i.test(digest) ? digest.slice(0, 12).toLowerCase() : "unknown";
+    return /^[0-9a-f]{12,}$/i.test(digest) ? digest.toLowerCase() : "unknown";
   } catch {
     return "unknown";
   }
+};
+// The working note's line names the digest's first 12 digits, as `ollama list` does.
+const modelDigest = async () => {
+  const digest = await listedDigest();
+  return digest === "unknown" ? digest : digest.slice(0, 12);
+};
+// What a recorded run measured, read in one place: the digest (listedDigest), the server's version (GET /api/version on
+// the same server root, no redirect followed; null when it can't be read), and the commit and whether the tracked tree
+// is dirty (both null outside a git repo).
+const runIdentity = async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { dirname } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const git = (...gitArgs) => {
+    try {
+      return execFileSync("git", gitArgs, { cwd: dirname(fileURLToPath(import.meta.url)), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    } catch {
+      return null;
+    }
+  };
+  const digest = await listedDigest();
+  const ollamaVersion = await fetch(`${ollamaServerRoot(base)}/api/version`, { redirect: "error", signal: AbortSignal.timeout(5_000) })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((v) => (typeof v?.version === "string" ? v.version : null))
+    .catch(() => null);
+  const commit = git("rev-parse", "HEAD");
+  const status = commit === null ? null : git("status", "--porcelain", "--untracked-files=no");
+  return {
+    digest,
+    ollamaVersion,
+    commit,
+    dirty: status === null ? null : status !== "",
+  };
 };
 const showAnswers = (def, r) => def.questions.map((q) => { const a = r.answers[q.id]; return `${q.id}=${JSON.stringify(a.value)}${a.certain ? "" : "?"}(p=${a.probability.toFixed(3)})`; }).join(" ");
 
@@ -295,10 +329,7 @@ if (arg("set")) {
   // is printed and exits 2 (p is logged, not compared).
   const { scoreCase, passBar, spuriousInstructionLine } = await import("./probe-score.mjs");
   const { createHash } = await import("node:crypto");
-  const { execFileSync } = await import("node:child_process");
   const { appendFileSync, writeFileSync } = await import("node:fs");
-  const { dirname } = await import("node:path");
-  const { fileURLToPath } = await import("node:url");
   const setFile = arg("set");
   const setBytes = readFileSync(setFile);
   const set = JSON.parse(setBytes.toString("utf8"));
@@ -307,26 +338,14 @@ if (arg("set")) {
   const logFile = arg("log");
   if (logFile) writeFileSync(logFile, "");
   const log = (entry) => { if (logFile) appendFileSync(logFile, `${JSON.stringify(entry)}\n`); };
-  const root = (url) => new URL(url, base.endsWith("/") ? base : `${base}/`).href;
-  const git = (...gitArgs) => {
-    try {
-      return execFileSync("git", gitArgs, { cwd: dirname(fileURLToPath(import.meta.url)), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-    } catch {
-      return null;
-    }
-  };
   const header = async (pass) => {
-    const tags = await fetch(root("api/tags")).then((r) => r.json()).catch(() => undefined);
-    const listed = tags?.models?.find((m) => m.name === model || m.model === model);
-    if (!listed || typeof listed.digest !== "string" || !listed.digest) {
-      console.error(`stop: ${model} is not listed with a digest by ${root("api/tags")}; nothing measured`);
+    const id = await runIdentity();
+    if (id.digest === "unknown") {
+      console.error(`stop: ${model} is not listed with a digest by ${ollamaServerRoot(base)}/api/tags; nothing measured`);
       process.exit(1);
     }
-    const version = await fetch(root("api/version")).then((r) => r.json()).then((v) => (typeof v?.version === "string" ? v.version : null)).catch(() => null);
-    const commit = git("rev-parse", "HEAD");
-    const status = commit === null ? null : git("status", "--porcelain", "--untracked-files=no");
     const h = {
-      type: "header", pass, model, digest: listed.digest, ollamaVersion: version, commit, dirty: status === null ? null : status !== "",
+      type: "header", pass, model, digest: id.digest, ollamaVersion: id.ollamaVersion, commit: id.commit, dirty: id.dirty,
       definition: { name: MEMORY_DECISION_DEFINITION.name, version: MEMORY_DECISION_DEFINITION.version, hash: MEMORY_DECISION_DEFINITION.hash },
       set: { file: setFile, sha256: createHash("sha256").update(setBytes).digest("hex"), cases: set.cases.length }, at: new Date().toISOString(),
     };
