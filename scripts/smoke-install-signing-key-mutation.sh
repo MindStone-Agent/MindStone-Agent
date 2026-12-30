@@ -101,7 +101,7 @@ anchors_only || CLEAN_SWITCH_JS_SUM="$(shasum -a 256 "${SWITCH_JS}" | cut -d' ' 
 completed=""
 cleanup() {
   local status=$?
-  # A second stop must not cut the put-back short.
+  # A second stop must not cut the source put-back short.
   trap '' HUP INT TERM
   cp "${T}/doctor.ts.orig" "${DOCTOR}"
   cp "${T}/switch.ts.orig" "${SWITCH}"
