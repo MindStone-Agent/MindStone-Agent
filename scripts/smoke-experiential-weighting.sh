@@ -16,15 +16,34 @@
 #       (runMemorySearch) and weights:false stay raw; a KB hit is untouched.
 #   U7. The use check's Definition and reading: only a certain yes to BOTH used and depended is a use; one request per
 #       memory with only its state; invalid, error and refused change nothing.
-#   U8. Settings: the use check is off by default and turning it on needs the advanced permission; the default-on
+#   U7b. textHolds (the core "does text A already hold text B" helper) and the echo reading: the owner's typed words
+#        holding what the reply took from the memory make a both-yes an echo (no change); topic words alone, a negation
+#        the memory adds (said another way in the reply) and no shared words do not; the threshold is a parameter.
+#   U7c. The candidates: injected, then what the search showed or a read opened, one per memory, the fullest text the
+#        agent saw; search hits left out on a digest not measured for them; at most 12 asked a turn, injected first.
+#   U7d. On by default, the digest first: a classification skip is recorded only on a measured digest; on an unmeasured
+#        one nothing is asked or recorded and the turn's deferred reads count as reads.
+#   U8. Settings: the switch is three-state (false off, true on by hand, absent the per-digest default); true, or
+#       removing an explicit false, needs the advanced permission; false and removing true are free; the default-on
 #       writers are free to switch.
+#   U8b. The digest read (/api/tags): a listed 64-hex digest reads; a missing model, an HTTP error, a remote entry and
+#        a malformed digest don't. The measured table matches on the digest and the live Definition, bands and echo
+#        threshold, not on the tag's name.
 #   U9. memory_feedback: offered only on the owner's own trusted Console turn (not a bare service-token caller's, a
 #       connector's, a non-owner's, a delegated child's, an edit's, or with it switched off); an unknown memory and
 #       another person's chat-derived memory are refused with the same words; a read of another person's memory is not
 #       counted; the tools statement carries the when-to-use line.
 #   U10. The weight log: every field change, source, ids, deltas or values, time; no text from any memory or message.
 #   U11. The probe set is well formed; probe-decision.mjs --definition experiential-weighting --set passes a gold stub
-#        and fails a stub that answers one false use.
+#        and fails a stub that answers one false use; fails a stub that finds 6 of 13 uses (the found line) and passes
+#        one that finds 7; reads an echo as an echo, not a false use; scores the search group; the sweep re-reads each
+#        band; --record writes numbers only. The sets' own check (scripts/check-use-check-sets.mjs, with its self-test)
+#        passes: kinds as planned, a why on every case, the calibration set apart from the probe sets, the echo
+#        threshold the rule's choice. The script's header names only npm scripts that exist.
+#   U12. The measured table and its evidence: every entry's Definition hash, bands and echo threshold are the live
+#        ones and its two answer records per group re-read to pass the bar case for case; the depended band is the
+#        rule's choice on the committed calibration records (0.8 with none); MEMORY_STRATEGY.md states the bar's lines
+#        and names the measured digests (or that none has passed).
 #   Gateway (token auth, pi-session, a stub with chat and decision models, recall over memory files):
 #   G1. Default on: an admin's Console turn is offered memory_feedback with its when-to-use line; a non-admin's is not.
 #   G2. memory_feedback helped and prevented write the front matter (body untouched), log source agent, event with
@@ -39,6 +58,13 @@
 #   G7. The use check on: one request per injected memory with only its state; only both-yes counts; event and log
 #       hold no text; usage ledger rows under experiential_weighting.
 #   G8. The admin API: the use check on needs the advanced permission; agentFeedback false removes the tool; doctor.
+#   G10. On by default per digest (a test table stands the stub's digest in for a measured one): a measured digest
+#        checks a default turn (the event names the digest and byDefault); another digest, /api/tags failing, and false
+#        don't; doctor says which, on the CLI and GET /admin/doctor.
+#   G11. Search hits and reads as candidates: a search hit the reply uses and depends on counts (via search, asked with
+#        the snippet shown); one it doesn't use doesn't; on a digest measured for recall only, search hits aren't asked;
+#        while the check runs a read is judged by it (a not-depended read doesn't count); with the check off a read
+#        counts as before (G3, and with the switch false at once).
 # Binds gateway port base+82; the model stub picks a free port.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -79,9 +105,11 @@ const {
   experientialLogPath, experientialStatePath, rankMemoryHitsWithScri, recentWeightChanges,
   weightingConversationKey, adminMayManageMemory, learnedMemoryOwnerKey, experientialStateProblem,
   recordLastRecalled, readLastRecalled,
+  textHolds, holdTokens, readWeightingOutcome, USE_CHECK_ECHO_THRESHOLD, useCheckLive, useCheckDigestPassed, USE_CHECK_MEASURED,
+  experientialWeightingSwitch, ollamaModelDigest, upsertIsolatedProvider,
 } = core;
 const { consoleConversationSessionKey } = await import("./packages/mindstone-gateway/dist/index.js");
-const { memoryFeedbackToolForTurn, countMemoryRead } = await import("./packages/mindstone-gateway/dist/experiential-weighting.js");
+const { memoryFeedbackToolForTurn, countMemoryRead, useCheckCandidates, ExperientialWeightingQueue } = await import("./packages/mindstone-gateway/dist/experiential-weighting.js");
 const { toolsStatement } = await import("./packages/mindstone-gateway/dist/pi-tools-statement-extension.js");
 const { isAdvancedChange } = await import("./packages/mindstone-gateway/dist/admin-api.js");
 const bad = [];
@@ -413,10 +441,132 @@ for (const [label, settings] of [["critical", { critical: true }], ["evergreen",
   if (states.some((s) => Object.keys(s).sort().join() !== "memory,owner_message,reply") || states.some((s) => s.memory.includes("Cafe") && s.memory.includes("4471"))) bad.push("U7 each request holds only its own memory");
 }
 
+// U7b. textHolds and the echo reading.
+{
+  // The helper itself: its own threshold (a parameter), normalization, negations, nothing considered.
+  const h = (holder, text, within, threshold) => textHolds({ holder, text, ...(within !== undefined ? { within } : {}), threshold });
+  if (!h("the heron dock gate code", "Heron dock gate code", undefined, 1).held) bad.push("U7b a text the holder has word for word is held");
+  const half = h("heron gate", "heron gate quay pier", undefined, 0.5);
+  if (!half.held || half.share !== 0.5 || half.considered !== 4 || h("heron gate", "heron gate quay pier", undefined, 0.6).held) bad.push("U7b the threshold is the caller's: " + JSON.stringify(half));
+  if (!holdTokens("It doesn’t open; WON'T close").has("not") || holdTokens("doesn't").has("doesn") || !holdTokens("Larkin’s ＨＯＵＳＥ").has("house") || !holdTokens("Larkin's").has("larkin") || holdTokens("Larkin's").has("s")) bad.push("U7b normalization: " + JSON.stringify([...holdTokens("It doesn’t open; WON'T close"), ...holdTokens("Larkin’s ＨＯＵＳＥ")]));
+  if (h("anything", "Quay pier", "nothing alike", 0).held || h("anything", "Quay pier", "nothing alike", 0).considered !== 0) bad.push("U7b no word considered is not held");
+  // The echo reading: a certain both-yes.
+  const both = { answers: { used: { type: "noul", value: true, probability: 0.95, certain: true }, depended: { type: "noul", value: true, probability: 0.95, certain: true } } };
+  const read = (ownerMessage, memoryText, reply) => readWeightingOutcome(both, { ownerMessage, memoryText, reply });
+  if (read("The shed code is 5521; text it to the gardener.", "The shed code is 5521.", "Hi, the shed code is 5521.") !== "echo") bad.push("U7b the owner's own words, repeated: an echo");
+  if (read("What's the shed code?", "Shed code: 5521.", "The shed code is 5521.") !== "used") bad.push("U7b the owner's topic words only (the memory gives the value): a use");
+  if (read("Should I accept a meeting on Friday?", "The owner doesn't accept meetings on Friday.", "Since you don't accept anything on Friday, decline it.") !== "used") bad.push("U7b a negation the memory adds: a use");
+  if (read("Should I accept the Friday meeting?", "The owner doesn't accept meetings on Friday.", "Your Friday stays meeting-free, so decline; accept a Thursday slot instead.") !== "used") bad.push("U7b a negation the reply words another way: still a use");
+  if (read("Thanks.", "Quay pier lamp.", "You're welcome.") !== "used") bad.push("U7b no shared words: the model's answer stands");
+  if (USE_CHECK_ECHO_THRESHOLD <= 0.5 || USE_CHECK_ECHO_THRESHOLD > 1) bad.push("U7b the echo threshold");
+  // Through the runner: an echo candidate's outcome is echo, and its answers are still recorded.
+  const echoed = await weighInjectedMemories({
+    ownerMessage: "The shed code is 5521; text it to the gardener.", reply: "Hi, the shed code is 5521.", model: "decider",
+    candidates: [{ key: "e1", text: "The shed code is 5521." }],
+    decide: async () => ({ ...both, answers: { ...both.answers, contradicted: { type: "noul", value: false, probability: 0.9, certain: true } }, requests: 1 }),
+  });
+  if (echoed[0]?.outcome !== "echo" || echoed[0]?.answers?.used?.value !== true) bad.push("U7b the runner's echo: " + JSON.stringify(echoed));
+}
+
+// U7c. The candidates and the per-turn cap.
+{
+  const hit = (n, text = `Note ${n}.`) => ({ id: `memory:memory/ew-cand-${n}.md`, sourceId: `memory:memory/ew-cand-${n}.md`, chunkId: `memory:memory/ew-cand-${n}.md#0`, kind: "custom", text });
+  const shown = [{ via: "search", memory: hit("a", "snippet a") }, { via: "search", memory: hit("b", "snippet b") }, { via: "read", memory: hit("c", "read c") }, { via: "read", memory: hit("b", "read b whole") }, { via: "search", memory: hit("d", "snippet d") }];
+  const c1 = useCheckCandidates([hit("a", "injected a")], shown, { search: true });
+  if (c1.map((c) => `${c.memoryKey.slice(-7)}:${c.via}:${c.hit.text}`).join("|") !== "nd-a.md:recall:injected a|nd-b.md:read:read b whole|nd-c.md:read:read c|nd-d.md:search:snippet d") bad.push("U7c one per memory, the fullest text: " + JSON.stringify(c1.map((c) => [c.memoryKey, c.via, c.hit.text])));
+  const c2 = useCheckCandidates([hit("a", "injected a")], shown, { search: false });
+  if (c2.map((c) => c.via).join() !== "recall,read,read") bad.push("U7c search hits left out when not measured for them: " + JSON.stringify(c2.map((c) => [c.memoryKey, c.via])));
+  // The queue, on by hand: 10 injected and 5 search hits (all different memories), one also injected: 12 asked.
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  upsertIsolatedProvider(agentDir, "stub", { name: "Ollama stub", baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "k", models: [{ id: "decider" }] }, { replace: true });
+  for (let i = 0; i < 15; i += 1) fs.writeFileSync(path.join(paths.memoryDir, `ew-cand-${i}.md`), `Candidate note ${i}.\n`);
+  const asked = [];
+  const events = [];
+  const queue = new ExperientialWeightingQueue({ decide: async ({ state }) => { asked.push(state.memory); return { answers: { used: { type: "noul", value: false, probability: 0.95, certain: true }, depended: { type: "noul", value: false, probability: 0.95, certain: true }, contradicted: { type: "noul", value: false, probability: 0.95, certain: true } }, requests: 1 }; }, appendEvent: (e) => events.push(e), paths });
+  const injected = Array.from({ length: 10 }, (_, i) => hit(i, `Candidate note ${i}.`));
+  const searched = [...Array.from({ length: 5 }, (_, i) => ({ via: "search", memory: hit(10 + i, `snippet ${10 + i}`) })), { via: "search", memory: hit(0, "snippet 0") }];
+  queue.enqueue({ config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } }, memory: { experientialWeighting: { enabled: true } } }, paths, sessionKey: "agent:default:main", agentId: "default", runId: "r-cap", userEntry: { id: "u-cap", role: "user", text: "Which notes matter here?" }, assistantEntry: { id: "a-cap", role: "assistant", text: "These ones." }, callerKey: "install-owner", injected, shown: searched });
+  await queue.idle();
+  const e = events.at(-1)?.metadata;
+  const viaOf = (n) => e?.memories?.find((m) => m.memoryId === `memory:memory/ew-cand-${n}.md`);
+  if (asked.length !== 12 || e?.counts?.skippedPastMax !== 3 || viaOf(0)?.via !== "recall" || viaOf(10)?.via !== "search" || viaOf(11)?.via !== "search" || viaOf(12) || asked.filter((m) => m.includes("Candidate note 0.")).length !== 1) bad.push("U7c the cap: 12 asked, injected first, each memory once: " + JSON.stringify({ asked: asked.length, counts: e?.counts, memories: e?.memories?.map((m) => [m.memoryId, m.via]) }));
+  if (e?.byDefault !== false || e?.digest !== undefined) bad.push("U7c on by hand, with no digest read: " + JSON.stringify({ byDefault: e?.byDefault, digest: e?.digest }));
+}
+
+// U7d. On by default: a classification skip is recorded only once the digest shows the check would run; on an
+// unmeasured digest the turn's deferred reads count as reads, and nothing is asked or recorded.
+{
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  const D = "e".repeat(64);
+  const live = useCheckLive();
+  const prevTable = process.env.MINDSTONE_TEST_USE_CHECK_MEASURED;
+  process.env.MINDSTONE_TEST_USE_CHECK_MEASURED = JSON.stringify([{ tag: "stub/decider", digest: D, definition: { name: "experiential_weighting", version: 1, hash: live.hash }, bands: live.bands, echoThreshold: live.echoThreshold, commit: "u", measured: "u", groups: { recall: { falseUses: 0, notUses: 1, found: 1, goldUses: 1, records: ["u", "u"] } } }]);
+  const tagsFetch = (digest) => async () => new Response(JSON.stringify({ models: [{ name: "decider", model: "decider", digest }] }), { status: 200, headers: { "content-type": "application/json" } });
+  const run = async (digest, extra) => {
+    const asked = [];
+    const events = [];
+    const q = new ExperientialWeightingQueue({ decide: async () => { asked.push(1); throw new Error("not asked"); }, appendEvent: (ev) => events.push(ev), paths, fetchImpl: tagsFetch(digest) });
+    q.enqueue({ config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } } }, paths, sessionKey: "agent:default:u7d", agentId: "default", runId: "r-u7d", userEntry: { id: "u-u7d", role: "user", text: "Which notes matter?" }, assistantEntry: { id: "a-u7d", role: "assistant", text: "These." }, callerKey: "install-owner", injected: [{ id: "memory:memory/ew-cand-1.md", sourceId: "memory:memory/ew-cand-1.md", chunkId: "memory:memory/ew-cand-1.md#0", kind: "custom", text: "Candidate note 1." }], ...extra });
+    await q.idle();
+    return { asked, events };
+  };
+  const measured = await run(D, { classification: { skip: "above the decision model's level" } });
+  if (measured.asked.length || measured.events.at(-1)?.metadata?.outcome !== "skipped_classification" || measured.events.at(-1)?.metadata?.byDefault !== true || measured.events.at(-1)?.metadata?.digest !== D.slice(0, 12)) bad.push("U7d a measured digest's classification skip: " + JSON.stringify(measured.events.map((ev) => ev.metadata)));
+  const hitsBefore = readExperientialFields(resolveWeightableMemories(["memory:memory/ew-cand-2.md"], { paths }).get("memory:memory/ew-cand-2.md"), { paths }).hits ?? 0;
+  const unmeasured = await run("f".repeat(64), { classification: { skip: "above the decision model's level" }, shown: [{ via: "read", memory: { id: "memory:memory/ew-cand-2.md", sourceId: "memory:memory/ew-cand-2.md", chunkId: "memory:memory/ew-cand-2.md", kind: "custom", text: "Candidate note 2." } }], deferredReads: ["memory:memory/ew-cand-2.md"] });
+  const hitsAfter = readExperientialFields(resolveWeightableMemories(["memory:memory/ew-cand-2.md"], { paths }).get("memory:memory/ew-cand-2.md"), { paths }).hits ?? 0;
+  if (unmeasured.asked.length || unmeasured.events.length || hitsAfter !== hitsBefore + 1) bad.push("U7d an unmeasured digest: no event, nothing asked, the deferred read counted: " + JSON.stringify({ events: unmeasured.events.map((ev) => ev.metadata?.outcome), hitsBefore, hitsAfter }));
+  // With no measured digest at all (no table entry), a default turn doesn't ask for the digest.
+  delete process.env.MINDSTONE_TEST_USE_CHECK_MEASURED;
+  if (USE_CHECK_MEASURED.length === 0) {
+    let asked = 0;
+    const q = new ExperientialWeightingQueue({ decide: async () => { throw new Error("not asked"); }, appendEvent: () => undefined, paths, fetchImpl: async (...args) => { asked += 1; return tagsFetch(D)(...args); } });
+    q.enqueue({ config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } } }, paths, sessionKey: "agent:default:u7d2", agentId: "default", runId: "r-u7d2", userEntry: { id: "u-u7d2", role: "user", text: "Which notes matter?" }, assistantEntry: { id: "a-u7d2", role: "assistant", text: "These." }, callerKey: "install-owner", injected: [{ id: "memory:memory/ew-cand-1.md", sourceId: "memory:memory/ew-cand-1.md", chunkId: "memory:memory/ew-cand-1.md#0", kind: "custom", text: "Candidate note 1." }] });
+    await q.idle();
+    if (asked !== 0) bad.push(`U7d with no measured digest, /api/tags should not be asked (asked ${asked} times)`);
+  }
+  if (prevTable === undefined) delete process.env.MINDSTONE_TEST_USE_CHECK_MEASURED; else process.env.MINDSTONE_TEST_USE_CHECK_MEASURED = prevTable;
+}
+
 // U8. Settings.
-if (experientialWeightingOn(undefined) || experientialWeightingOn({ memory: { experientialWeighting: {} } }) || experientialWeightingSettings({ routing: { backgroundDecisionModel: "x/y" } }).on) bad.push("U8 the use check should be off by default");
-if (!isAdvancedChange("memory.experientialWeighting.enabled", { memory: { experientialWeighting: { enabled: true } } }, {})) bad.push("U8 turning the use check on should need the permission");
-if (isAdvancedChange("memory.experientialWeighting.enabled", { memory: { experientialWeighting: { enabled: false } } }, { memory: { experientialWeighting: { enabled: true } } })) bad.push("U8 off should be free");
+if (experientialWeightingOn(undefined) || experientialWeightingOn({ memory: { experientialWeighting: {} } }) || experientialWeightingSettings({ routing: { backgroundDecisionModel: "x/y" } }).on) bad.push("U8 no decision model that resolves: not on");
+if (experientialWeightingSwitch(undefined) !== "default" || experientialWeightingSwitch({ memory: { experientialWeighting: { enabled: false } } }) !== "off" || experientialWeightingSwitch({ memory: { experientialWeighting: { enabled: true } } }) !== "on") bad.push("U8 the three states");
+{
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  const withModel = (enabled) => ({ routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } }, memory: { experientialWeighting: enabled === undefined ? {} : { enabled } } });
+  const d = experientialWeightingSettings(withModel(undefined));
+  if (!d.on || d.byDefault !== true || !d.decision) bad.push("U8 absent with a decision model: may run, by default (a measured digest decides): " + JSON.stringify(d));
+  const off = experientialWeightingSettings(withModel(false));
+  if (off.on) bad.push("U8 false is off, whatever the digest");
+  const hand = experientialWeightingSettings(withModel(true));
+  if (!hand.on || hand.byDefault) bad.push("U8 true is on by hand: " + JSON.stringify(hand));
+}
+const ew = (enabled) => ({ memory: { experientialWeighting: enabled === undefined ? {} : { enabled } } });
+if (!isAdvancedChange("memory.experientialWeighting.enabled", ew(true), {})) bad.push("U8 turning the use check on by hand should need the permission");
+if (!isAdvancedChange("memory.experientialWeighting.enabled", ew(undefined), ew(false))) bad.push("U8 removing an explicit false (back to the default, which can be on) should need the permission");
+if (isAdvancedChange("memory.experientialWeighting.enabled", ew(false), ew(true)) || isAdvancedChange("memory.experientialWeighting.enabled", ew(false), {})) bad.push("U8 off should be free");
+if (isAdvancedChange("memory.experientialWeighting.enabled", ew(undefined), ew(true)) || isAdvancedChange("memory.experientialWeighting.enabled", ew(true), ew(true))) bad.push("U8 removing an explicit true, or leaving it, should be free");
+
+// U8b. The digest read and the measured table.
+{
+  const D1 = "a".repeat(64);
+  const tags = (body, status = 200) => async () => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const read = (fetchImpl, model = "decider") => ollamaModelDigest({ baseUrl: "http://127.0.0.1:9", model, fetchImpl });
+  const ok = await read(tags({ models: [{ name: "decider:latest", model: "decider:latest", digest: D1 }] }));
+  if (!ok.ok || ok.digest !== D1) bad.push("U8b a listed digest reads (decider is decider:latest): " + JSON.stringify(ok));
+  for (const [label, f] of [["a missing model", tags({ models: [{ name: "other", digest: D1 }] })], ["an HTTP error", tags({}, 500)], ["a remote entry", tags({ models: [{ name: "decider", digest: D1, remote_host: "https://ollama.com" }] })], ["a malformed digest", tags({ models: [{ name: "decider", digest: "sha256:" + D1 }] })], ["no listing", tags({})], ["a refused connection", async () => { throw new Error("ECONNREFUSED"); }]]) {
+    const r = await read(f);
+    if (r.ok || !r.reason) bad.push(`U8b ${label} should not read: ` + JSON.stringify(r));
+  }
+  const live = useCheckLive();
+  const entry = (over = {}) => ({ tag: "decider:latest", digest: D1, definition: { name: "experiential_weighting", version: EXPERIENTIAL_WEIGHTING_DEFINITION.version, hash: live.hash }, bands: { ...live.bands }, echoThreshold: live.echoThreshold, commit: "c", measured: "2027-01-01", groups: { recall: { falseUses: 0, notUses: 29, found: 7, goldUses: 13, records: ["a", "b"] } }, ...over });
+  if (!useCheckDigestPassed(D1, "recall", live, [entry()])) bad.push("U8b a measured digest passes");
+  if (useCheckDigestPassed(D1, "search", live, [entry()])) bad.push("U8b a digest measured for recall only does not pass for search hits");
+  if (useCheckDigestPassed("b".repeat(64), "recall", live, [entry()])) bad.push("U8b another digest does not pass");
+  if (useCheckDigestPassed(D1, "recall", live, [entry({ definition: { name: "experiential_weighting", version: 1, hash: "0".repeat(64) } })])) bad.push("U8b an entry for another Definition hash does not pass");
+  if (useCheckDigestPassed(D1, "recall", live, [entry({ bands: { used: live.bands.used, depended: live.bands.depended - 0.05 } })]) || useCheckDigestPassed(D1, "recall", live, [entry({ echoThreshold: live.echoThreshold - 0.1 })])) bad.push("U8b an entry for other bands or another echo threshold does not pass");
+  if (useCheckDigestPassed("decider:latest", "recall", live, [entry()]) || useCheckDigestPassed(undefined, "recall", live, [entry()])) bad.push("U8b a tag name or nothing is not a digest");
+}
 if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { experientialWeighting: { agentFeedback: false } } }, {}) || isAdvancedChange("memory.experientialWeighting.readCounts", { memory: { experientialWeighting: { readCounts: true } } }, { memory: { experientialWeighting: { readCounts: false } } })) bad.push("U8 the default-on writers should be free to switch");
 
 // U9. memory_feedback's gate and refusals; a read's owner rule.
@@ -495,6 +645,68 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   if (set.cases.length < 40) bad.push(`U11 the set has ${set.cases.length} cases`);
   for (const k of ["restated", "ignored", "other-memory", "contradicted", "generic", "tone-only"]) if (!kinds.has(k)) bad.push(`U11 no ${k} case`);
   if (new Set(set.cases.map((c) => c.id)).size !== set.cases.length) bad.push("U11 a repeated id");
+  // U11e. The probe script's header names only npm scripts that exist.
+  const header = fs.readFileSync("scripts/probe-decision.mjs", "utf8").split("\n").filter((l) => l.startsWith("//")).join("\n");
+  const scripts = JSON.parse(fs.readFileSync("package.json", "utf8")).scripts;
+  const named = [...header.matchAll(/npm run ([\w:.-]+)/g)].map((m) => m[1]);
+  if (!named.length || named.some((s) => !(s in scripts))) bad.push("U11e probe-decision.mjs's header names npm scripts that don't exist: " + JSON.stringify(named.filter((s) => !(s in scripts))));
+}
+
+// U12. The measured table and its evidence; the band rule; the docs.
+{
+  const { scoreWeightingAnswers, weightingPassBar, chooseDependedBand, WEIGHTING_BAR_LABELS, DEPENDED_BAND_DEFAULT } = await import("./scripts/probe-score.mjs");
+  const { quotableOwnerText } = core;
+  const { AGENT_SAVE_STAND_INS } = await import("./packages/mindstone-gateway/dist/agent-saves.js");
+  const { createHash } = await import("node:crypto");
+  const live = useCheckLive();
+  const textsOf = (c) => { const q = quotableOwnerText(c.owner, { standIns: AGENT_SAVE_STAND_INS }); const owner = q.ok ? q.text.replace(/\n{3,}/g, "\n\n").trim() : ""; return owner ? { ownerMessage: owner, memoryText: c.memory.text, reply: c.reply } : undefined; };
+  const readRecord = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+  const setOf = (record) => { const raw = fs.readFileSync(record.set.path, "utf8"); return { set: JSON.parse(raw), sha: createHash("sha256").update(raw).digest("hex") }; };
+  const score = (record, band = live.bands.depended) => { const { set } = setOf(record); return scoreWeightingAnswers(set, record.answers, { usedBand: live.bands.used, dependedBand: band, echoThreshold: live.echoThreshold, readOutcome: readWeightingOutcome, textsOf }); };
+  // Every "passed" claim re-read from its two records with the code as it runs now.
+  for (const e of USE_CHECK_MEASURED) {
+    if (e.definition?.hash !== live.hash || e.bands?.used !== live.bands.used || e.bands?.depended !== live.bands.depended || e.echoThreshold !== live.echoThreshold) bad.push(`U12 ${e.tag} ${e.digest.slice(0, 12)}: the entry is for another Definition, band or echo threshold than the code's`);
+    for (const [group, g] of Object.entries(e.groups ?? {})) {
+      const runs = g.records.map(readRecord);
+      if (runs.length !== 2) bad.push(`U12 ${e.tag} ${group}: two records`);
+      const scored = runs.map((r) => {
+        const { sha } = setOf(r);
+        if (r.digest !== e.digest || r.definition?.hash !== live.hash || r.set.sha256 !== sha) bad.push(`U12 ${e.tag} ${group}: a record for another digest, Definition or set (${r.set.path})`);
+        return score(r);
+      });
+      for (const [i, s] of scored.entries()) {
+        const t = s.groups[group];
+        if (!t || weightingPassBar(t).some((b) => !b.ok)) bad.push(`U12 ${e.tag} ${group} run ${i + 1} doesn't pass the bar re-read: ` + JSON.stringify(t));
+        if (i === 0 && t && (t.falseUses !== g.falseUses || t.found !== g.found || t.goldUses !== g.goldUses || t.notUses !== g.notUses)) bad.push(`U12 ${e.tag} ${group}: the table's counts aren't the record's: ` + JSON.stringify([g, t]));
+      }
+      if (scored.length === 2 && JSON.stringify(scored[0].readings) !== JSON.stringify(scored[1].readings)) bad.push(`U12 ${e.tag} ${group}: the two runs differ case for case`);
+    }
+  }
+  // The depended band is the rule's choice on the committed calibration records (the default with none).
+  const recDir = "scripts/measurements/experiential-weighting";
+  const calRecords = fs.existsSync(recDir) ? fs.readdirSync(recDir).filter((f) => f.endsWith(".json")).map((f) => readRecord(path.join(recDir, f))).filter((r) => r.set?.path === "scripts/calibration-sets/experiential-weighting.json" && r.definition?.hash === live.hash) : [];
+  const byDigest = new Map();
+  for (const r of calRecords) byDigest.set(r.digest, [...(byDigest.get(r.digest) ?? []), r]);
+  const chosen = chooseDependedBand([...byDigest].map(([digest, rs]) => ({ digest, runs: rs.map((r) => (band) => Object.values(score(r, band).groups).reduce((n, t) => n + t.falseUses, 0)) })));
+  if (chosen.band !== live.bands.depended) bad.push(`U12 the depended band ${live.bands.depended} is not the rule's choice ${chosen.band} on the ${calRecords.length} committed calibration records`);
+  if (!calRecords.length && live.bands.depended !== DEPENDED_BAND_DEFAULT) bad.push("U12 with no calibration record the band stays the default");
+  // The rule itself can choose: a digest safe from 0.65 (and at 0.60) is a candidate at 0.65; one with a false use everywhere isn't.
+  const rule = chooseDependedBand([{ digest: "x", runs: [(b) => (b >= 0.6 ? 0 : 1)] }, { digest: "y", runs: [() => 1] }]);
+  if (rule.band !== 0.65 || rule.candidates.length !== 1) bad.push("U12 the band rule: " + JSON.stringify(rule));
+  if (chooseDependedBand([{ digest: "x", runs: [(b) => (b >= 0.7 ? 0 : 1)] }, { digest: "z", runs: [(b) => (b >= 0.75 ? 0 : 1)] }]).band !== 0.8) bad.push("U12 the band is the highest candidate's");
+  // The docs: MEMORY_STRATEGY.md states the bar's lines and names the measured digests, or that none has passed.
+  const strategy = fs.readFileSync("docs/refactor/MEMORY_STRATEGY.md", "utf8");
+  const section = strategy.slice(strategy.indexOf("## Experiential weighting"), strategy.indexOf("## Working note"));
+  for (const label of Object.values(WEIGHTING_BAR_LABELS)) if (!section.includes(label)) bad.push(`U12 MEMORY_STRATEGY.md's use-check bar is missing the line "${label}"`);
+  if (!USE_CHECK_MEASURED.length && !section.includes("No decision model's digest has passed the use check's measurement yet")) bad.push("U12 MEMORY_STRATEGY.md should say no digest has passed yet");
+  for (const e of USE_CHECK_MEASURED) if (!section.includes(e.digest.slice(0, 12))) bad.push(`U12 MEMORY_STRATEGY.md doesn't name the measured digest ${e.digest.slice(0, 12)}`);
+  for (const doc of ["README.md", "docs/operations/LOCAL_MODELS.md"]) {
+    const text = fs.readFileSync(doc, "utf8");
+    for (const tag of ["tev1", "nimble"]) {
+      const claims = new RegExp(`use check[^.]*\\b${tag}\\b[^.]*passed|passed[^.]*\\b${tag}\\b[^.]*use check`, "i").test(text);
+      if (claims && !USE_CHECK_MEASURED.some((e) => e.tag.startsWith(tag))) bad.push(`U12 ${doc} says ${tag} passed the use check's measurement, and the table has no ${tag} entry`);
+    }
+  }
 }
 
 fs.rmSync(unitRoot, { recursive: true, force: true });
@@ -507,17 +719,32 @@ probe_failed=""
 node --input-type=module >"${TEMP_RUNTIME}/gold.json" <<'JS' &
 import fs from "node:fs";
 import { startSystemOneStub } from "./scripts/stub-systemone.mjs";
-import { recallCandidateMemoryText } from "./packages/mindstone-core/dist/index.js";
-const set = JSON.parse(fs.readFileSync("scripts/probe-sets/experiential-weighting.json", "utf8"));
-const gold = new Map(set.cases.map((c) => [recallCandidateMemoryText(c.memory.text, c.memory.title), c]));
-const firstNotUsed = set.cases.find((c) => !(c.used && c.depended));
+import { recallCandidateMemoryText, quotableOwnerText } from "./packages/mindstone-core/dist/index.js";
+import { AGENT_SAVE_STAND_INS } from "./packages/mindstone-gateway/dist/agent-saves.js";
+const files = ["scripts/probe-sets/experiential-weighting.json", "scripts/probe-sets/experiential-weighting-search.json", "scripts/calibration-sets/experiential-weighting.json"];
+const sets = files.map((f) => JSON.parse(fs.readFileSync(f, "utf8")).cases);
+const all = sets.flat();
+// A case is found by its owner's typed words and its memory, as the request carries them.
+const keyOf = (owner, memory) => `${owner}\u0000${memory}`;
+const typed = (c) => { const q = quotableOwnerText(c.owner, { standIns: AGENT_SAVE_STAND_INS }); return q.ok ? q.text.replace(/\n{3,}/g, "\n\n").trim() : ""; };
+const gold = new Map(all.map((c) => [keyOf(typed(c), recallCandidateMemoryText(c.memory.text, c.memory.title)), c]));
+const probe = sets[0];
+const firstNotUsed = probe.find((c) => !(c.used && c.depended));
+const goldUses = probe.filter((c) => c.used && c.depended);
 const { port } = await startSystemOneStub({
   needs: (id) => ({ used: ["owner_message", "memory", "reply"], depended: ["owner_message", "memory", "reply"], contradicted: ["owner_message", "memory"] })[id],
   answer: ({ model, state, id }) => {
-    const c = gold.get(state.memory);
+    const c = gold.get(keyOf(state.owner_message, state.memory));
     if (!c) return { noul: 0.5 };
+    const isUse = c.used && c.depended;
     // "spoil": one case that is not a use answered as a certain use (a false use).
     if (model === "spoil" && c === firstNotUsed && id !== "contradicted") return { noul: 0.97 };
+    // "spoil-echo": the probe set's echo-city (the owner says the city) answered as a certain use: the echo check reads it.
+    if (model === "spoil-echo" && c.id === "echo-city" && id !== "contradicted") return { noul: 0.97 };
+    // "found6" / "found7": only the first 6 or 7 gold uses answered as uses; the rest depended a certain no.
+    if ((model === "found6" || model === "found7") && isUse && id === "depended" && goldUses.indexOf(c) >= Number(model.slice(-1))) return { noul: 0.03 };
+    // "sweep": every gold use's depended a yes at 0.75 (between the 0.70 and 0.80 bands).
+    if (model === "sweep" && isUse && id === "depended") return { noul: 0.75 };
     const v = id === "used" ? c.used : id === "depended" ? c.depended : Boolean(c.contradicted);
     return { noul: v ? 0.97 : 0.03 };
   },
@@ -536,7 +763,34 @@ if node scripts/probe-decision.mjs --base "http://127.0.0.1:${GOLD_PORT}" --mode
   echo "FAIL U11 a stub with one false use should fail the probe set"; probe_failed=1
 fi
 grep -q "false uses 1 of" "${TEMP_RUNTIME}/probe-spoil.txt" && grep -q "FALSE USE" "${TEMP_RUNTIME}/probe-spoil.txt" || { echo "FAIL U11 the spoiled summary should count one false use"; tail -n 8 "${TEMP_RUNTIME}/probe-spoil.txt"; probe_failed=1; }
+probe() { node scripts/probe-decision.mjs --base "http://127.0.0.1:${GOLD_PORT}" --model "$1" --definition experiential-weighting "${@:2}"; }
+# The found line can fail: 6 of 13 gold uses found fails on it alone; 7 of 13 passes.
+if probe found6 --set scripts/probe-sets/experiential-weighting.json >"${TEMP_RUNTIME}/probe-found6.txt" 2>&1; then echo "FAIL U11 a stub finding 6 of 13 uses should fail the found line"; probe_failed=1; fi
+grep -q "FAIL at least half the gold uses found (6/13" "${TEMP_RUNTIME}/probe-found6.txt" && grep -q "PASS no false use" "${TEMP_RUNTIME}/probe-found6.txt" || { echo "FAIL U11 the found6 bar lines"; tail -n 8 "${TEMP_RUNTIME}/probe-found6.txt"; probe_failed=1; }
+probe found7 --set scripts/probe-sets/experiential-weighting.json >"${TEMP_RUNTIME}/probe-found7.txt" 2>&1 || { echo "FAIL U11 a stub finding 7 of 13 uses should pass"; tail -n 8 "${TEMP_RUNTIME}/probe-found7.txt"; probe_failed=1; }
+# An echo the model reads as a use is scored as the gateway reads it: an echo, not a false use.
+probe spoil-echo --set scripts/probe-sets/experiential-weighting.json >"${TEMP_RUNTIME}/probe-echo.txt" 2>&1 || { echo "FAIL U11 an echo answered as a use should be read as an echo (no false use)"; tail -n 8 "${TEMP_RUNTIME}/probe-echo.txt"; probe_failed=1; }
+grep -qE "^ok   echo-city .* echo$" "${TEMP_RUNTIME}/probe-echo.txt" && grep -q "echo 1;" "${TEMP_RUNTIME}/probe-echo.txt" || { echo "FAIL U11 the echo reading in the script"; grep -E "echo-city|echo [0-9]" "${TEMP_RUNTIME}/probe-echo.txt"; probe_failed=1; }
+# Both sets in one run, each scored with its own bar; the search group's summary is its own.
+probe gold --set scripts/probe-sets/experiential-weighting.json --set scripts/probe-sets/experiential-weighting-search.json >"${TEMP_RUNTIME}/probe-both.txt" 2>&1 || { echo "FAIL U11 the gold stub should pass both sets"; tail -n 12 "${TEMP_RUNTIME}/probe-both.txt"; probe_failed=1; }
+grep -q "set experiential-weighting-search.json, group search" "${TEMP_RUNTIME}/probe-both.txt" && grep -q "false uses 0 of 18; uses found 12 of 12" "${TEMP_RUNTIME}/probe-both.txt" || { echo "FAIL U11 the search group's summary"; grep -A2 "group search" "${TEMP_RUNTIME}/probe-both.txt"; probe_failed=1; }
+# The sweep re-reads each band from the recorded answers, and --record writes numbers only.
+mkdir -p "${TEMP_RUNTIME}/records"
+probe sweep --set scripts/calibration-sets/experiential-weighting.json --sweep depended=0.70:0.80:0.05 --record "${TEMP_RUNTIME}/records" --run 1 >"${TEMP_RUNTIME}/probe-sweep.txt" 2>&1 || true
+grep -q "depended 0.70: false uses 0; found 40 of 40" "${TEMP_RUNTIME}/probe-sweep.txt" && grep -q "depended 0.80: false uses 0; found 0 of 40" "${TEMP_RUNTIME}/probe-sweep.txt" || { echo "FAIL U11 the sweep should re-read each band"; grep -E "^  depended" "${TEMP_RUNTIME}/probe-sweep.txt"; probe_failed=1; }
+node -e '
+const fs = require("fs"); const dir = process.argv[1];
+const files = fs.readdirSync(dir); const bad = [];
+if (files.length !== 1 || !/^calibration-sets-experiential-weighting-nodigest-[0-9a-f]{12}-run1\.json$/.test(files[0])) bad.push("the record file: " + files);
+const r = JSON.parse(fs.readFileSync(dir + "/" + files[0], "utf8"));
+if (r.set.path !== "scripts/calibration-sets/experiential-weighting.json" || !/^[0-9a-f]{64}$/.test(r.set.sha256) || Object.keys(r.answers).length !== 96) bad.push("the record: " + JSON.stringify({ set: r.set, n: Object.keys(r.answers).length }));
+for (const a of Object.values(r.answers)) for (const v of Object.values(a)) if (Object.keys(v).sort().join() !== "probability,value") bad.push("an answer holds more than value and probability: " + JSON.stringify(v));
+const raw = fs.readFileSync(dir + "/" + files[0], "utf8");
+for (const word of ["Granite", "Sagebrush", "Pinecone", "timber-falls", "Corrin"]) if (raw.includes(word)) bad.push("the record holds text: " + word);
+if (bad.length) { console.error("FAIL U11 " + bad.slice(0, 5).join("; ")); process.exit(1); }' "${TEMP_RUNTIME}/records" || probe_failed=1
 kill "${gold_pid}" >/dev/null 2>&1 || true; wait "${gold_pid}" 2>/dev/null || true; gold_pid=""
+# The sets' own check: kinds as planned, a why each, the calibration set apart from the probe sets, the echo threshold.
+node scripts/check-use-check-sets.mjs --selftest >"${TEMP_RUNTIME}/sets.txt" 2>&1 || { echo "FAIL U11 the use check's sets:"; tail -n 12 "${TEMP_RUNTIME}/sets.txt"; probe_failed=1; }
 
 if [[ "${EW_UNITS_ONLY:-}" == "1" ]]; then
   if [[ -n "${units_failed}" || -n "${probe_failed}" ]]; then echo "FAIL: unit checks (see above)" >&2; exit 1; fi
@@ -548,6 +802,18 @@ fi
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
 export STUB_EW_RECORD="${TEMP_RUNTIME}/stub.jsonl"
 : >"${STUB_EW_RECORD}"
+# G10, G11: the stub's /api/tags listing (absent until a row writes it: then the decision model has no digest), and a
+# test table standing two stub digests in for measured ones (tests only; doctor names it): one measured for recall
+# and search hits, one for recall only.
+export STUB_EW_TAGS="${TEMP_RUNTIME}/tags.json"
+export EW_DIGEST_BOTH="$(printf 'b%.0s' $(seq 1 64))" EW_DIGEST_RECALL="$(printf 'c%.0s' $(seq 1 64))" EW_DIGEST_OTHER="$(printf 'd%.0s' $(seq 1 64))"
+MINDSTONE_TEST_USE_CHECK_MEASURED="$(node --input-type=module -e '
+import { useCheckLive, EXPERIENTIAL_WEIGHTING_DEFINITION as d } from "./packages/mindstone-core/dist/index.js";
+const live = useCheckLive();
+const g = { falseUses: 0, notUses: 1, found: 1, goldUses: 1, records: ["smoke", "smoke"] };
+const entry = (digest, groups) => ({ tag: "stub/decider", digest, definition: { name: d.name, version: d.version, hash: live.hash }, bands: live.bands, echoThreshold: live.echoThreshold, commit: "smoke", measured: "smoke", groups });
+console.log(JSON.stringify([entry(process.env.EW_DIGEST_BOTH, { recall: g, search: g }), entry(process.env.EW_DIGEST_RECALL, { recall: g })]));')"
+export MINDSTONE_TEST_USE_CHECK_MEASURED
 node scripts/stub-experiential-weighting.mjs >"${TEMP_RUNTIME}/stub.json" &
 stub_pid=$!
 for _ in $(seq 1 50); do [[ -s "${TEMP_RUNTIME}/stub.json" ]] && break; sleep 0.1; done
@@ -761,11 +1027,21 @@ if (stateAfterBroken !== "{ broken") bad.push("G4c an unreadable sidecar should 
 fs.writeFileSync(statePathLr, goodLr);
 if (brokenTurn && !eventsOf(brokenTurn.conv, "memory_recall_injected").length) bad.push("G4c the turn with an unreadable sidecar should still recall");
 
-// G3. A read is a use; a read loop in one turn counts once.
+// G3. With the use check off (here: the decision model's digest can't be read, so the default is off), a read is a use;
+// a read loop in one turn counts once. The read waits for the turn's check job, which counts it when the check doesn't run.
 const hitsBefore = Number(fm("ew-a-plain.md").hits ?? 0);
 await chat(`Read it.\nM-CALLS [["mindstone_memory_read",{"id":"${PLAIN}"}],["mindstone_memory_read",{"id":"${PLAIN}"}],["mindstone_memory_read",{"id":"${PLAIN}"}]]`, { conv: "ew-g3" });
+await waitFor(() => Number(fm("ew-a-plain.md").hits ?? 0) > hitsBefore, 5000);
+await waitFor(() => false, 500);
 if (Number(fm("ew-a-plain.md").hits ?? 0) !== hitsBefore + 1) bad.push("G3 a read loop should count once: " + JSON.stringify(fm("ew-a-plain.md")));
 if (!logLines().some((l) => l.memoryId === PLAIN && l.source === "auto" && l.reason === "memory_read")) bad.push("G3 the read's log line");
+if (eventsOf("ew-g3", "memory_experiential_weighting").length) bad.push("G3 the use check should not run with no readable digest");
+// G3b. The switch false: the check can't run, so a read counts at once, as before.
+setConfig((c) => { c.memory.experientialWeighting = { enabled: false }; });
+const hits3b = Number(fm("ew-a-plain.md").hits ?? 0);
+await chat(`Read it.\nM-CALL mindstone_memory_read {"id":"${PLAIN}"}`, { conv: "ew-g3b" });
+if (Number(fm("ew-a-plain.md").hits ?? 0) !== hits3b + 1) bad.push("G3b with the check switched off, a read counts at once: " + JSON.stringify(fm("ew-a-plain.md")));
+setConfig((c) => { delete c.memory.experientialWeighting; });
 
 // G5. Ownership: admin A's learned memory.
 const save = await chat(`My mooring buoy is painted orange.\nM-CALL memory_save {"kind":"fact","quote":"My mooring buoy is painted orange."}`, { conv: "ew-g5" });
@@ -809,17 +1085,20 @@ if (fm(learnedFileRel).prevented !== prevBefore || spoofEvents.some((e) => e.met
 // A service-token turn (no Console headers) that reads admin A's memory doesn't count it, and is never offered memory_feedback.
 const hitsBefore5 = fm(learnedFileRel).hits;
 const bareTurn = await chat(`Read.\nM-CALLS [["mindstone_memory_read",{"id":"${LEARNED}"}]]`, { bare: true });
+await waitFor(() => false, 800);
 if (bareTurn.tools.includes("memory_feedback") || fm(learnedFileRel).hits !== hitsBefore5) bad.push("G5b a service-token read of admin A's memory: " + JSON.stringify([bareTurn.tools, fm(learnedFileRel).hits, hitsBefore5]));
 if (!bareTurn.toolMessages.some((m) => /orange/.test(m))) bad.push("G5b the precondition: the service-token turn read the memory");
 // Test 1 (service-token spoof): a service-token turn whose metadata.sessionKey names admin A's session reads A's learned
 // memory; A's hits stay unchanged (who the turn is for never comes from the session key).
 const hitsBeforeSpoof = fm(learnedFileRel).hits;
 const spoofRead = await chat(`Read.\nM-CALLS [["mindstone_memory_read",{"id":"${LEARNED}"}]]`, { bare: true, metadata: { sessionKey: aSession } });
+await waitFor(() => false, 800);
 if (!spoofRead.toolMessages.some((m) => /orange/.test(m))) bad.push("G5b service-token spoof: the precondition, the turn read the memory");
 if (fm(learnedFileRel).hits !== hitsBeforeSpoof) bad.push("G5b service-token spoof: a service-token turn naming admin A's session bumped A's memory: " + JSON.stringify([hitsBeforeSpoof, fm(learnedFileRel).hits]));
 // Test 2: admin A reads their own learned memory through the gateway: hits +1.
 const hitsBeforeOwn = Number(fm(learnedFileRel).hits ?? 0);
 await chat(`Read.\nM-CALLS [["mindstone_memory_read",{"id":"${LEARNED}"}]]`, { conv: "ew-g5own-read" });
+await waitFor(() => Number(fm(learnedFileRel).hits ?? 0) > hitsBeforeOwn, 5000);
 if (Number(fm(learnedFileRel).hits ?? 0) !== hitsBeforeOwn + 1) bad.push("G5b admin A's own read of their memory should count: " + JSON.stringify([hitsBeforeOwn, fm(learnedFileRel).hits]));
 // Undo of admin A's memory by admin B is refused like an unknown id.
 const undo = (id, user) => fetch(`${process.env.BASE}/admin/memory/learned/${id}/undo`, { method: "POST", headers: adminAs(user), body: "{}" }).then(async (r) => ({ status: r.status, body: await r.json() }));
@@ -914,6 +1193,80 @@ const undoB2 = await undoAs(kayakEvent?.metadata?.learnedId, "admin-b");
 const undoUnknown = await undoAs("20260101T000000000Z-00000001", "admin-b");
 const undoA2 = await undoAs(kayakEvent?.metadata?.learnedId, "admin-a");
 if (undoA1.status !== 200 || undoB2.status !== 404 || undoB2.body.error !== undoUnknown.body.error || undoA2.status !== 409) bad.push("G7b undo of an undone memory: " + JSON.stringify([undoA1, undoB2, undoUnknown, undoA2]));
+
+// G10. On by default per digest: the stub's /api/tags gives the decision model a digest; the test table measures two.
+const setTags = (spec) => fs.writeFileSync(process.env.STUB_EW_TAGS, JSON.stringify(spec));
+const tagsFor = (digest) => setTags({ models: [{ name: "decider", model: "decider", digest }] });
+const checksSince = (n) => records().filter((r) => r.role === "check").length - n;
+const doctorCli = () => { try { return execFileSync("./scripts/mindstone", ["doctor"], { encoding: "utf8", env: process.env }).replace(/\n\s+/g, " "); } catch (error) { return String(error.stdout ?? "").replace(/\n\s+/g, " "); } };
+const ewLine = (doc) => doc.split("\n").filter((l) => /xperiential weighting: the automatic/.test(l)).join(" | ");
+setConfig((c) => { delete c.memory.experientialWeighting; });
+tagsFor(process.env.EW_DIGEST_BOTH);
+await chat("Tell me about the glacier trail", { conv: "ew-g10a" });
+await waitFor(() => eventsOf("ew-g10a", "memory_experiential_weighting").length > 0, 10000);
+const e10 = eventsOf("ew-g10a", "memory_experiential_weighting").at(-1)?.metadata;
+if (e10?.outcome !== "checked" || e10.byDefault !== true || e10.digest !== process.env.EW_DIGEST_BOTH.slice(0, 12) || by(e10, "ew-use-both") !== "counted") bad.push("G10 a measured digest checks a default turn: " + JSON.stringify({ outcome: e10?.outcome, byDefault: e10?.byDefault, digest: e10?.digest, memories: e10?.memories }));
+const doc10 = doctorCli();
+if (!/Experiential weighting: the automatic use check is on by default[^|]*digest bbbbbbbbbbbb[^|]*a test table is set/.test(doc10)) bad.push("G10 doctor (CLI) on by default: " + ewLine(doc10));
+const console10 = await fetch(`${process.env.BASE}/admin/doctor`, { headers: adminAs("admin-a") }).then((r) => r.json());
+const consoleLine = console10.report?.checks?.find((c) => c.id === "memory.experientialWeighting");
+if (!/on by default/.test(consoleLine?.title ?? "") || !/bbbbbbbbbbbb/.test(consoleLine?.detail ?? "")) bad.push("G10 doctor (GET /admin/doctor) on by default: " + JSON.stringify(consoleLine));
+for (const [label, act, conv, doctorWant] of [
+  ["another digest", () => tagsFor(process.env.EW_DIGEST_OTHER), "ew-g10b", /the automatic use check is off[^|]*digest dddddddddddd[^|]*has not passed the use check's measurement/],
+  ["/api/tags failing", () => setTags({ status: 500 }), "ew-g10c", /the automatic use check is off[^|]*its digest couldn't be read from its Ollama's \/api\/tags \(\/api\/tags answered HTTP 500\)/],
+  ["the switch false", () => { tagsFor(process.env.EW_DIGEST_BOTH); setConfig((c) => { c.memory.experientialWeighting = { enabled: false }; }); }, "ew-g10e", /the automatic use check is off[^|]*memory\.experientialWeighting\.enabled is false/],
+]) {
+  act();
+  const before = records().filter((r) => r.role === "check").length;
+  await chat("Tell me about the glacier trail", { conv });
+  await waitFor(() => false, 1500);
+  if (eventsOf(conv, "memory_experiential_weighting").length || checksSince(before) !== 0) bad.push(`G10 ${label}: no check should run on a default turn: ` + JSON.stringify(eventsOf(conv, "memory_experiential_weighting").map((e) => e.metadata?.outcome)));
+  const doc = doctorCli();
+  if (!doctorWant.test(doc)) bad.push(`G10 doctor with ${label}: ` + ewLine(doc));
+}
+setConfig((c) => { delete c.memory.experientialWeighting; });
+
+// G11. Search hits and reads as candidates (on by default on the measured digest; auto-recall off, so only the tools show them).
+// Longer than a search snippet (360 characters): the check is asked about the snippet the agent saw, not the whole note.
+fs.writeFileSync(memFile("ew-kayak-rack.md"), `Kayak rack straps EW-BOTH. ${"The straps are kept in the blue crate by the garage door. ".repeat(10)}TAILWORD-KAYAK.\n`);
+fs.writeFileSync(memFile("ew-tent-pole.md"), "Tent pole sleeve EW-USEDONLY.\n");
+const KAYAK_RACK = "memory:memory/ew-kayak-rack.md";
+const TENT = "memory:memory/ew-tent-pole.md";
+const viaOf = (event, id) => event?.memories?.find((m) => m.memoryId === id);
+setConfig((c) => { c.memory.autoRecall = false; });
+tagsFor(process.env.EW_DIGEST_BOTH);
+const checks11 = records().filter((r) => r.role === "check").length;
+await chat(`Find it.\nM-CALL mindstone_memory_search {"query":"kayak rack straps"}`, { conv: "ew-g11a" });
+await waitFor(() => eventsOf("ew-g11a", "memory_experiential_weighting").length > 0, 10000);
+const e11 = eventsOf("ew-g11a", "memory_experiential_weighting").at(-1)?.metadata;
+const kayakAsked = records().filter((r) => r.role === "check").slice(checks11).find((r) => String(r.state?.memory ?? "").includes("Kayak rack straps EW-BOTH."));
+if (!kayakAsked || String(kayakAsked.state.memory).includes("TAILWORD-KAYAK") || !String(kayakAsked.state.memory).includes("…")) bad.push("G11 a search hit is asked with the snippet the search showed: " + String(kayakAsked?.state?.memory ?? "").slice(-120));
+if (viaOf(e11, KAYAK_RACK)?.via !== "search" || viaOf(e11, KAYAK_RACK)?.outcome !== "counted" || fm("ew-kayak-rack.md").hits !== "1" || !kayakAsked) bad.push("G11 a search hit the reply used and depended on counts, asked with its snippet: " + JSON.stringify({ memories: e11?.memories, hits: fm("ew-kayak-rack.md").hits, asked: Boolean(kayakAsked) }));
+await chat(`Find it.\nM-CALL mindstone_memory_search {"query":"tent pole sleeve"}`, { conv: "ew-g11b" });
+await waitFor(() => eventsOf("ew-g11b", "memory_experiential_weighting").length > 0, 10000);
+const e11b = eventsOf("ew-g11b", "memory_experiential_weighting").at(-1)?.metadata;
+if (viaOf(e11b, TENT)?.outcome !== "not_depended" || fm("ew-tent-pole.md").hits !== undefined) bad.push("G11 a search hit not depended on doesn't count: " + JSON.stringify({ memories: e11b?.memories, hits: fm("ew-tent-pole.md").hits }));
+// A digest measured for recall only: search hits aren't asked.
+tagsFor(process.env.EW_DIGEST_RECALL);
+const checks11c = records().filter((r) => r.role === "check").length;
+await chat(`Find it.\nM-CALL mindstone_memory_search {"query":"kayak rack straps"}`, { conv: "ew-g11c" });
+await waitFor(() => eventsOf("ew-g11c", "memory_experiential_weighting").length > 0, 10000);
+const e11c = eventsOf("ew-g11c", "memory_experiential_weighting").at(-1)?.metadata;
+if (records().filter((r) => r.role === "check").slice(checks11c).some((r) => String(r.state?.memory ?? "").includes("Kayak rack")) || !(e11c?.counts?.searchNotAsked >= 1) || fm("ew-kayak-rack.md").hits !== "1") bad.push("G11 a digest measured for recall only asks no search hit: " + JSON.stringify({ counts: e11c?.counts, hits: fm("ew-kayak-rack.md").hits }));
+// While the check runs, a read is one of its candidates: a read it finds not depended on doesn't count, at once or later.
+tagsFor(process.env.EW_DIGEST_BOTH);
+await chat(`Read it.\nM-CALL mindstone_memory_read {"id":"${TENT}"}`, { conv: "ew-g11d" });
+await waitFor(() => eventsOf("ew-g11d", "memory_experiential_weighting").length > 0, 10000);
+await waitFor(() => false, 500);
+const e11d = eventsOf("ew-g11d", "memory_experiential_weighting").at(-1)?.metadata;
+if (viaOf(e11d, TENT)?.via !== "read" || viaOf(e11d, TENT)?.outcome !== "not_depended" || fm("ew-tent-pole.md").hits !== undefined || logLines().some((l) => l.memoryId === TENT)) bad.push("G11 a read the check finds not depended on doesn't count: " + JSON.stringify({ memories: e11d?.memories, hits: fm("ew-tent-pole.md").hits }));
+// And a read it finds used and depended on counts, once.
+await chat(`Read it.\nM-CALL mindstone_memory_read {"id":"${KAYAK_RACK}"}`, { conv: "ew-g11e" });
+await waitFor(() => eventsOf("ew-g11e", "memory_experiential_weighting").length > 0, 10000);
+const e11e = eventsOf("ew-g11e", "memory_experiential_weighting").at(-1)?.metadata;
+if (viaOf(e11e, KAYAK_RACK)?.via !== "read" || viaOf(e11e, KAYAK_RACK)?.outcome !== "counted" || fm("ew-kayak-rack.md").hits !== "2") bad.push("G11 a read the check finds used counts: " + JSON.stringify({ memories: e11e?.memories, hits: fm("ew-kayak-rack.md").hits }));
+setConfig((c) => { c.memory.autoRecall = true; });
+fs.rmSync(process.env.STUB_EW_TAGS, { force: true });
 
 // G8. The admin API and doctor.
 const patch = (body) => fetch(`${process.env.BASE}/admin/config/memory`, { method: "PATCH", headers: adminAs("admin-a"), body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) }));

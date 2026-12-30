@@ -397,7 +397,9 @@ c.routing = { mode: "pi-session", defaultAgentId: "default", defaultModel: "stub
 c.agents = { ...(c.agents ?? {}), default: { ...(c.agents?.default ?? {}), id: "default", defaultModel: "stub/chat" } };
 c.onboarding = { ...(c.onboarding ?? {}), identity: { mode: "defer" } };
 // Automatic recall on, no embedder: recall finds memories by their words.
-c.memory = { ...(c.memory ?? {}), vectorStore: "sqlite-vec", autoRecall: true };
+// The use check off (#199 part 1): absent, it reads the /api/tags of the decision model after each turn, and this smoke
+// counts every background call to the decision model.
+c.memory = { ...(c.memory ?? {}), vectorStore: "sqlite-vec", autoRecall: true, experientialWeighting: { enabled: false } };
 delete c.memory.embeddingProvider;
 // A loopback connector whose owner is owner1 (G14): an email-marked message and a quoted history.
 c.channels = { ...(c.channels ?? {}), loopback: { enabled: true, allowedSenders: ["owner1"], ownerSenders: ["owner1"], pollMs: 100 } };

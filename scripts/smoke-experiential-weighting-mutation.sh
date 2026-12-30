@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Mutation check for experiential weighting (#188, #199 part 1): each guard is turned off in a copy of the tree, the
-# copy is built, and scripts/smoke-experiential-weighting.sh must fail. A guard whose removal leaves the smoke green is reported
+# Mutation check for experiential weighting (#188, #199 part 1): each guard is turned off in a copy of the tree (in the
+# packages, or in the scripts and docs the smoke reads), the copy is built, and scripts/smoke-experiential-weighting.sh
+# must fail. A guard whose removal leaves the smoke green is reported
 # and fails this check. Every mutant must build (a mutant that doesn't compile is a failure of this check, never a
 # kill). The working tree is never changed: mutants are built in a temporary copy that links node_modules and
 # vendor. Binds the smoke's port (base+82), one mutant at a time. Takes a while.
@@ -47,7 +48,6 @@ use cap removed (reads and the decision)|packages/mindstone-core/src/memory/expe
 use cap removed (memory_feedback)|packages/mindstone-core/src/memory/experiential-weights.ts|preventedCapKey(input.conversationKey, now);\n  if (entry.caps?.[cap]) return|preventedCapKey(input.conversationKey, now);\n  if (false) return
 manual search reweighted|packages/mindstone-core/src/memory/search-tool.ts|import { logRecallUsage } from "./recall-usage.js";{AND}      timeZone,\n    },\n  });{AND}  const raw = await provider.search({|import { logRecallUsage } from "./recall-usage.js";\nimport { rankMemoryHitsWithScri as mutantRank } from "./scri-ranking.js";\nimport { overlayExperientialFields as mutantOverlay } from "./experiential-weights.js";\nconst mutantReweight = (h: MemoryHit[]) => mutantRank(mutantOverlay(h)).hits;{AND}      timeZone,\n    },\n  }));{AND}  const raw = mutantReweight(await provider.search({
 owner rule removed (anyone may weight a chat-derived memory)|packages/mindstone-core/src/memory/experiential-weights.ts|  return callerKey !== undefined && memory.ownerKey !== undefined && memory.ownerKey === callerKey;|  return true;
-the use check on by default|packages/mindstone-core/src/memory/experiential-weighting.ts|  return config?.memory?.experientialWeighting?.enabled === true;|  return config?.memory?.experientialWeighting?.enabled !== false;
 memory_feedback offered on any owner turn (trusted-turn gate removed)|packages/mindstone-gateway/src/experiential-weighting.ts|  if (!agentSaveTurnTrusted(turn)) return [];|  void agentSaveTurnTrusted;
 auto-recall ignores the live fields (overlay removed)|packages/mindstone-core/src/memory/recall.ts|input.weights === false ? thresholdHits : overlayExperientialFields(thresholdHits, input.paths ? { paths: input.paths } : {})|input.weights === false ? thresholdHits : thresholdHits
 the body is rewritten with the front matter|packages/mindstone-core/src/memory/experiential-weights.ts|  return `${bom}${text.slice(0, openLen)}${joined}${rest}`;|  return `${bom}${text.slice(0, openLen)}${joined}${rest.replace(/\s+$/, "")}`;
@@ -57,7 +57,38 @@ the learned listing shows every admin's memories|packages/mindstone-gateway/src/
 GET /admin/memory/weights without the owner rule|packages/mindstone-gateway/src/agent-data-routes.ts|  if (!memory {PIPE}{PIPE} !mayManage(store, memory, input.viewerKey)) {\n    return { status: 404, body: { ok: false, error: NO_WEIGHABLE_MEMORY } };|  if (!memory) {\n    return { status: 404, body: { ok: false, error: NO_WEIGHABLE_MEMORY } };
 POST /admin/memory/settings without the owner rule|packages/mindstone-gateway/src/agent-data-routes.ts|    if (!memory {PIPE}{PIPE} !mayManage(store, memory, input.viewerKey)) {\n      return refused(404|    if (!memory) {\n      return refused(404
 memory_feedback refusal names another person's memory differently|packages/mindstone-gateway/src/experiential-weighting.ts|      if (!memory {PIPE}{PIPE} !mayWeighMemory(memory, ownerKey)) return refuse("unknown_memory");|      if (!memory) return refuse("unknown_memory");\n      if (!mayWeighMemory(memory, ownerKey)) return refuse("bad_id");
-the use check on is free (isBool)|packages/mindstone-gateway/src/admin-api.ts|{ pattern: "memory.experientialWeighting.enabled", value: optInOffOrUnchanged },|{ pattern: "memory.experientialWeighting.enabled", value: isBool },
+the use check on is free (isBool)|packages/mindstone-gateway/src/admin-api.ts|{ pattern: "memory.experientialWeighting.enabled", value: perModelDefaultOffOrUnchanged },|{ pattern: "memory.experientialWeighting.enabled", value: isBool },
+removing an explicit false is free (the opt-in rule)|packages/mindstone-gateway/src/admin-api.ts|{ pattern: "memory.experientialWeighting.enabled", value: perModelDefaultOffOrUnchanged },|{ pattern: "memory.experientialWeighting.enabled", value: optInOffOrUnchanged },
+the found line dropped from the bar|scripts/probe-score.mjs|ok: share >= WEIGHTING_FOUND_MIN_SHARE,|ok: true,
+the doc's bar sentence loses its found line|docs/refactor/MEMORY_STRATEGY.md|no errors (a run with an error is not a measurement); at least half the gold uses found.|no errors (a run with an error is not a measurement).
+a calibration case without a why accepted|scripts/check-use-check-sets.mjs|    if (typeof c.why !== "string" {PIPE}{PIPE} c.why.trim().length < 8) bad.push(|    if (false) bad.push(
+the sweep reads with the Definition's band, not the swept one|scripts/probe-decision.mjs|dependedBand: band, echoThreshold|dependedBand: live.bands.depended + 0 * band, echoThreshold
+the depended band set below the rule's choice|packages/mindstone-core/src/memory/experiential-weighting.ts|      group: "memory",\n      abstainBelow: 0.8,\n    },\n    {\n      id: "contradicted",|      group: "memory",\n      abstainBelow: 0.75,\n    },\n    {\n      id: "contradicted",
+echo check removed|packages/mindstone-core/src/memory/experiential-weighting.ts|  return weightingEcho(texts, threshold) ? "echo" : "used";|  return weightingEcho(texts, threshold) && false ? "echo" : "used";
+echo ignores the owner's words (memory against reply only)|packages/mindstone-core/src/memory/experiential-weighting.ts|textHolds({ holder: texts.ownerMessage, text: texts.memoryText, within: texts.reply, threshold })|textHolds({ holder: texts.reply, text: texts.memoryText, within: texts.reply, threshold })
+negations not always considered|packages/mindstone-core/src/memory/text-holds.ts|filter((token) => within.has(token) {PIPE}{PIPE} HOLD_NEGATIONS.has(token))|filter((token) => within.has(token) {PIPE}{PIPE} HOLD_NEGATIONS.has(token + "-"))
+negative contractions not folded|packages/mindstone-core/src/memory/text-holds.ts|.replace(/n't\b/g, " not")|.replace(/n't\b/g, "n't")
+echo threshold ignored (any shared word is an echo)|packages/mindstone-core/src/memory/text-holds.ts|  return { held: share >= input.threshold, share, considered: considered.size };|  return { held: share > 0, share, considered: considered.size };
+the probe script reads without the echo check|scripts/probe-decision.mjs|readOutcome: readWeightingOutcome, textsOf });\n    for (const [group, t]|readOutcome: (run) => core.readWeightingAnswers(run), textsOf });\n    for (const [group, t]
+the echo threshold moved off the rule's value|packages/mindstone-core/src/memory/experiential-weighting.ts|export const USE_CHECK_ECHO_THRESHOLD = 0.8;|export const USE_CHECK_ECHO_THRESHOLD = 0.7;
+the table check ignores the Definition hash|packages/mindstone-core/src/memory/use-check-measurements.ts|    && entry.definition?.hash === live.hash\n|    && Boolean(entry.definition)\n
+a digest matched by its tag name|packages/mindstone-core/src/memory/use-check-measurements.ts|  if (typeof digest !== "string" {PIPE}{PIPE} !DIGEST.test(digest)) return undefined;{AND}    && entry.digest === digest\n|  if (typeof digest !== "string") return undefined;\n  void DIGEST;{AND}    && (entry.digest === digest {PIPE}{PIPE} entry.tag === digest)\n
+the default ignores an explicit false|packages/mindstone-core/src/memory/experiential-weighting.ts|  return enabled === true ? "on" : enabled === false ? "off" : "default";|  return enabled === true ? "on" : "default";
+an unreadable digest counts as passed|packages/mindstone-gateway/src/experiential-weighting.ts|            if (!state.passed.recall) {|            if (!state.passed.recall && state.digest) {
+on by default for any digest|packages/mindstone-gateway/src/experiential-weighting.ts|            if (!state.passed.recall) {|            if (!state.passed.recall && !state.digest) {
+the digest read once per gateway start|packages/mindstone-gateway/src/experiential-weighting.ts|export const WEIGHTING_QUEUE_MAX = 16;{AND}          const state = await useCheckDigestState(live.decision, this.#deps.fetchImpl ? { fetchImpl: this.#deps.fetchImpl } : {});|export const WEIGHTING_QUEUE_MAX = 16;\nlet digestOnce: ReturnType<typeof useCheckDigestState> {PIPE} undefined;{AND}          const state = await (digestOnce ??= useCheckDigestState(live.decision, this.#deps.fetchImpl ? { fetchImpl: this.#deps.fetchImpl } : {}));
+the digest asked for with no measured digest at all|packages/mindstone-gateway/src/experiential-weighting.ts|          if (live.byDefault && useCheckMeasuredTable().length === 0) {|          if (live.byDefault && useCheckMeasuredTable().length < 0) {
+a default-on classification skip recorded before the digest is read|packages/mindstone-gateway/src/experiential-weighting.ts|    if (turn.classification?.skip && !settings.byDefault) {|    if (turn.classification?.skip) {
+a read not counted when the check doesn't run|packages/mindstone-gateway/src/experiential-weighting.ts|            if (!state.passed.recall) {\n              this.#countDeferredReads(turn, config);\n              return;|            if (!state.passed.recall) {\n              return;
+a read bypasses the check while it's on|packages/mindstone-gateway/src/index.ts|            useCheckDeferredReads.push(documentId);\n            return;\n|            useCheckDeferredReads.splice(0);\n
+search hits counted without the check|packages/mindstone-gateway/src/index.ts|          for (const memory of memories) useCheckShown.push({ via: tool, memory });|          for (const memory of memories) { useCheckShown.push({ via: tool, memory }); if (tool === "search") countMemoryRead({ config: input.config, paths: agentPaths, sessionKey: input.sessionKey, callerKey: weightingCallerKeyOfTurn(input.metadata), documentId: memory.sourceId {PIPE}{PIPE} memory.id }); }
+search candidates dropped|packages/mindstone-gateway/src/index.ts|          if (!useCheckMayJudge) return;\n          for (const memory of memories)|          if (!useCheckMayJudge {PIPE}{PIPE} tool === "search") return;\n          for (const memory of memories)
+search candidates past the per-turn cap|packages/mindstone-gateway/src/experiential-weighting.ts|      if (ask.length >= WEIGHTING_MAX_MEMORIES) {|      if (ask.length >= WEIGHTING_MAX_MEMORIES && candidate.via !== "search") {
+a memory both injected and searched asked twice|packages/mindstone-gateway/src/experiential-weighting.ts|    const memoryKey = hit.sourceId {PIPE}{PIPE} hit.id;|    const memoryKey = via === "search" ? `${hit.sourceId {PIPE}{PIPE} hit.id}#search` : hit.sourceId {PIPE}{PIPE} hit.id;
+the search candidate sent with the full memory text|packages/mindstone-core/src/memory/search-tool.ts|text: truncateSnippet(redactSecrets(hit.text)), ...(hit.title|text: redactSecrets(hit.text), ...(hit.title
+the header names npm run build again|scripts/probe-decision.mjs|//   npm run build:pi && npm run build:mindstone\n//   node scripts/probe-decision.mjs|//   npm run build\n//   node scripts/probe-decision.mjs
+doctor silent on an unreadable digest|packages/mindstone-core/src/doctor/doctor.ts|    } else if (reading?.error) {|    } else if (reading?.error && false) {
+the Console doctor doesn't read the digest|packages/mindstone-gateway/src/index.ts|      withTimeout(useCheckDoctorReading(gateConfig.config, paths), DOCTOR_PROBE_MS, undefined),|      Promise.resolve(undefined && useCheckDoctorReading),
 the read-use rule ignores readCounts false|packages/mindstone-gateway/src/experiential-weighting.ts|  return config?.memory?.experientialWeighting?.readCounts !== false;|  return true;
 a non-owner transcript is weighable|packages/mindstone-core/src/memory/experiential-weights.ts|source.kind !== "transcript" {PIPE}{PIPE} source.metadata.audience === "non_owner"|source.kind !== "transcript"
 the memory index (MEMORY.md) is weighable|packages/mindstone-core/src/memory/experiential-weights.ts|      if (realPath === indexReal) return undefined;\n|      void indexReal;\n
@@ -106,9 +137,15 @@ EOT
 killed=0
 survived=()
 broken=()
+restore() {
+  rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+  # Mutants in the scripts (the probe script, the bar, the sets' check) and the docs (the bar sentence) are put back too.
+  rsync -a "${PROJECT_ROOT}/scripts/" "${WORK}/tree/scripts/"
+  rsync -a "${PROJECT_ROOT}/docs/" "${WORK}/tree/docs/"
+}
 while IFS='|' read -r name file find replace; do
   [[ -n "${name}" ]] || continue
-  rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+  restore
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import sys
 unescape = lambda value: value.replace("\\n", "\n").replace("{PIPE}", "|")
@@ -152,7 +189,7 @@ PY
   fi
 done <<<"${MUTANTS}"
 if anchors_only; then anchors_finish experiential-weighting "exactly once"; fi
-rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+restore
 
 if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
 if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 ]]; then

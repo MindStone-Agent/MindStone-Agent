@@ -623,7 +623,9 @@ c.contextManagement = { mode: "sliding_window", ceilingPercent: 50, floorPercent
 c.onboarding = { ...(c.onboarding ?? {}), identity: { mode: "defer" } };
 // Automatic recall on (word match), so the block can be seen before recall. Learning stays on (the note needs
 // it); its calls reach the stub as "learning" and keep nothing.
-c.memory = { ...(c.memory ?? {}), vectorStore: "sqlite-vec", autoRecall: true };
+// The use check off (#199 part 1): on a measured digest it would ask the decision model after each turn, and this
+// smoke counts every background request to it.
+c.memory = { ...(c.memory ?? {}), vectorStore: "sqlite-vec", autoRecall: true, experientialWeighting: { enabled: false } };
 delete c.memory.embeddingProvider;
 c.channels = { ...(c.channels ?? {}), loopback: { enabled: true, allowedSenders: ["owner1"], ownerSenders: ["owner1"], pollMs: 100 } };
 fs.writeFileSync(p, JSON.stringify(c, null, 2));'

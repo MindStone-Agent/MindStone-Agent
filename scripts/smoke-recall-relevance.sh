@@ -29,6 +29,8 @@
 #   G8. A chat model in the decision slot is refused (all kept, then refused, no check request); a non-Ollama
 #       provider is refused by config.
 #   G9. Through the admin API: on needs the advanced permission, off is free; doctor says on, not calibrated.
+#   U10. MEMORY_STRATEGY.md's recall-check measurements name each row's model digest and whether it met every bar; while
+#        no row of the newest table did, it and LOCAL_MODELS.md recommend no model (G1 and G9: nor does doctor).
 # Binds gateway port base+95; the model stub picks a free port.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -323,6 +325,31 @@ for (const c of set.cases) {
 if (set.cases.length < 40 || total < 200) bad.push(`U8 the set's size: ${set.cases.length} cases, ${total} candidates`);
 if (!set.cases.some((c) => c.candidates.some((x) => x.kind === "implied" && x.relevant))) bad.push("U8 no relevant-by-implication case");
 
+// U10. The recorded measurements: every recall-check table in MEMORY_STRATEGY.md names each row's model digest and
+// whether it met every bar; while no row of the newest table did, neither that doc nor LOCAL_MODELS.md recommends a model.
+{
+  const strategy = fs.readFileSync("docs/refactor/MEMORY_STRATEGY.md", "utf8");
+  const section = strategy.slice(strategy.indexOf("## Recall check"), strategy.indexOf("## Experiential weighting"));
+  const tables = [];
+  let current;
+  for (const line of section.split("\n")) {
+    if (line.startsWith("|")) { (current ??= []).push(line.split("|").slice(1, -1).map((cell) => cell.trim())); } else if (current) { tables.push(current); current = undefined; }
+  }
+  if (current) tables.push(current);
+  const measured = tables.filter((t) => t[0].some((h) => /Relevant wrongly dropped/.test(h)));
+  if (measured.length < 2) bad.push(`U10 the recall check's measured tables (today's and the earlier tags'): ${measured.length}`);
+  for (const t of measured) {
+    const d = t[0].indexOf("Digest");
+    const b = t[0].indexOf("Every bar");
+    if (d < 0 || b < 0) { bad.push("U10 a measured table without a Digest or an Every bar column: " + t[0].join(" | ")); continue; }
+    for (const row of t.slice(2)) if (!/^`?[0-9a-f]{12}`?$/.test(row[d]) || !/^(met|missed)$/.test(row[b])) bad.push("U10 a row without its digest or its bar: " + row.join(" | "));
+  }
+  const newest = measured[0];
+  const met = newest ? newest.slice(2).some((row) => row[newest[0].indexOf("Every bar")] === "met") : false;
+  const recommends = /\buse (tev1|nimble)\b|came closest|is the best measured/i;
+  if (!met) for (const [name, text] of [["MEMORY_STRATEGY.md's Recall check", section], ["LOCAL_MODELS.md", fs.readFileSync("docs/operations/LOCAL_MODELS.md", "utf8")]]) if (recommends.test(text)) bad.push(`U10 ${name} recommends a model for the recall check, and no row of the newest table met every bar: ${text.match(recommends)[0]}`);
+}
+
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 console.log("units ok");
 JS
@@ -384,7 +411,9 @@ c.agents = { ...(c.agents ?? {}), default: { ...(c.agents?.default ?? {}), id: "
 c.onboarding = { ...(c.onboarding ?? {}), identity: { mode: "defer" } };
 const doc = (id, text) => ({ id, kind: "memory", title: id, text });
 // Recall by words over local documents (no embedder, no index, no memory files): each test has its own word.
-c.memory = { ...(c.memory ?? {}), autoRecall: true, vectorStore: "memory", files: { enabled: false }, index: { enabled: false }, recall: { minScore: 0.05, maxResults: 8, maxPromptTokens: 4000 },
+// The use check off (#199 part 1): with its switch absent it reads the /api/tags of the decision model after each turn
+// to see whether its digest is a measured one, and this smoke counts every request to the decision model.
+c.memory = { ...(c.memory ?? {}), autoRecall: true, vectorStore: "memory", files: { enabled: false }, index: { enabled: false }, recall: { minScore: 0.05, maxResults: 8, maxPromptTokens: 4000 }, experientialWeighting: { enabled: false },
   localDocuments: [
     // No word of three letters or more is shared across groups ("the" included), so each query recalls only its own.
     doc("harbor-yes", "Harbor gate code is 4471 RC-YES."), doc("harbor-no", "Harbor cafe sells almond pastries RC-NO."), doc("harbor-unsure", "Harbor master retires in spring RC-UNSURE."),
@@ -475,6 +504,9 @@ for (const m of ["RC-YES", "RC-NO", "RC-UNSURE"]) if (!recallBlock(g1.system).in
 if (eventOf(g1.conv, "memory_recall_check")) bad.push("G1 off: a recall check event");
 const off1 = doctor().replace(/\n\s+/g, " ");
 if (!/The recall check is off[^|]*memory\.recallCheck\.enabled is not true/.test(off1)) bad.push("G1 doctor should say off: " + off1.split("\n").filter((l) => l.includes("recall check")).join(" | "));
+// Measured on today's tags, no model and framing passed: doctor recommends none.
+const recallLine1 = off1.split("\n").filter((l) => /recall check/i.test(l)).join(" | ");
+if (!/no decision model and framing has passed its probe set[^|]*so none is recommended/.test(recallLine1) || /use nimble|came closest/.test(recallLine1)) bad.push("G1 doctor should recommend no model for the recall check: " + recallLine1);
 const meadowOff = await chat("Tell me about the meadow");
 
 // G2. Turned on: the first turn finds the model not validated, probes it in the background, keeps everything.
@@ -601,6 +633,8 @@ const patch = (body) => fetch(`${process.env.BASE}/admin/config/memory`, { metho
 const grant = (on) => fetch(`${process.env.BASE}/admin/permissions/advanced`, { method: "POST", headers: admin, body: JSON.stringify(on ? { enabled: true, confirm: "enable advanced settings" } : { enabled: false }) }).then((r) => r.status);
 const on9 = doctor().replace(/\n\s+/g, " ");
 if (!/The recall check is on[^|]*decision model stub\/decider, framing useful, not calibrated/.test(on9)) bad.push("G9 doctor should say on: " + on9.split("\n").filter((l) => l.includes("recall check")).join(" | "));
+const recallLine9 = on9.split("\n").filter((l) => /recall check/i.test(l)).join(" | ");
+if (!/no decision model and framing has passed its probe set on the measured tags/.test(recallLine9) || /came closest|can't filter both/.test(recallLine9)) bad.push("G9 doctor's on line should say no model and framing passed, and recommend none: " + recallLine9);
 const off9 = await patch({ recallCheck: { enabled: false } });
 if (off9.status !== 200 || readConfig().memory.recallCheck?.enabled !== false) bad.push("G9 turning it off should be free: " + JSON.stringify(off9));
 const deny9 = await patch({ recallCheck: { enabled: true } });
