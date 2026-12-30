@@ -171,9 +171,7 @@ compose_mutant GM14 "(GI10) the sandbox's build takes GODOT_VERSION" '      args
 # === The doctor's sandbox.godot line ===================================================================================
 doctor_mutant D6 "(DG1) the sandbox has Godot: its version" '    if (godot?.ok && godot.version !== null) {' '    if (godot?.ok && godot.version === "x") {'
 doctor_mutant D7 "(DG2) no godot command in the sandbox" '    if (exit === 127 && /command not found/.test(output)) return { ok: true, version: null };' '    if (exit === -127) return { ok: true, version: null };'
-doctor_mutant D8 "(DG3) the sandbox refuses the command" '    } else if (godot?.ok) {
-      check(checks, "info", "sandbox.godot", "No Godot' '    } else if (godot) {
-      check(checks, "info", "sandbox.godot", "No Godot'
+doctor_mutant D8 "(DG3) the sandbox refuses the command" '      check(checks, "warn", "sandbox.godot", `Whether the sandbox has Godot couldn'"'"'t be checked (${godot.error})`' '      check(checks, "info", "sandbox.godot", `No Godot in the sandbox image (install-stack.sh --with-godot adds it)`'
 
 if anchors_only; then anchors_finish godot-installer "exactly once"; fi
 EXPECTED=17
