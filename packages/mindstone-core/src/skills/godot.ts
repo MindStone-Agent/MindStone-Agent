@@ -31,7 +31,7 @@ export const GODOT_SKILL: MindStoneSkillDefinition = {
     "Work only inside the project folder",
     "Don't download or install Godot or any add-on yourself; an Admin adds Godot with install-stack.sh --with-godot (install-stack.ps1 -WithGodot)",
     "Don't edit .godot/, addons/gut/ or the engine-written .uid and .import files by hand",
-    "Don't pull unlicensed assets, and record the source and licence of any asset you add",
+    "Don't pull unlicensed assets, and record the source and license of any asset you add",
     "Do not claim a pass the output does not show",
   ],
 };
@@ -90,5 +90,5 @@ Exports (no export templates), the editor, anything with a screen, audio or a di
 
 ## 8. Leave the tree as the owner expects
 
-New scripts with their .uid files, tests and scenes, and nothing else: nothing under \`.godot/\`, no logs, no copies. Don't pull an asset that is not licensed for this use; for each asset you add, record where it came from and its licence next to it.
+New scripts with their .uid files, tests and scenes, and nothing else: nothing under \`.godot/\`, no logs, no copies. Don't pull an asset that is not licensed for this use; for each asset you add, record where it came from and its license next to it.
 `;

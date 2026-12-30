@@ -52,7 +52,7 @@ no godot --version first step|S6|Run `godot --version`.
 no --with-godot message|S6|an Admin adds it by running the installer again with --with-godot (install-stack.ps1: -WithGodot)
 no ban on installing|S6|Do not try to download or install it.
 no not-available list|S6|Say so; do not improvise.
-no licence rule|S7|record where it came from and its licence next to it
+no license rule|S7|record where it came from and its license next to it
 no unlicensed rule|S7|Don't pull an asset that is not licensed for this use
 no deprecation note|S8|(wait_frames is deprecated)
 no must-fail rule|S8|A test that cannot fail is not a test
