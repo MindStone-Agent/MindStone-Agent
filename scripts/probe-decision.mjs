@@ -26,8 +26,9 @@
 // --set runs a labelled probe set (the learning decision): per case the answers, the kinds kept, pass or fail
 // (strict: every expected kind kept and nothing outside expect and allowExtra; scripts/probe-score.mjs) and the
 // kinds over and under, then the pass bar. --reply-for replaces one case's reply. Each pass starts with a header (the
-// model's digest from /api/tags, which must list it; /api/version; the commit and whether the tree is dirty, both
-// null outside a git repo; the Definition's hash; the set's sha256); --log <file> writes it all as JSONL; --repeat N
+// model's digest from /api/tags, which must list it with a hex digest, and /api/version, both on the decisions' server
+// root with no redirect followed; the commit and whether the tree is dirty, both null outside a git repo; the
+// Definition's hash; the set's sha256); --log <file> writes it all as JSONL; --repeat N
 // runs the set N times and exits 2 when a case's kept kinds, pass or guard result differ between passes.
 //
 // --definition recall-relevance --set runs the recall check's labelled set (#317 PR C): each candidate asked in its own
@@ -79,31 +80,35 @@ const recallFramings = () => {
   if (!RECALL_CHECK_FRAMINGS.includes(f)) throw new Error(`--framing is ${RECALL_CHECK_FRAMINGS.join(", ")} or all`);
   return [f];
 };
-// The model's digest as the server lists it (GET /api/tags on the same server root the decisions go to), so a recorded run
-// names the weights it measured: the whole hex digest, lowercase, without a sha256: prefix. "unknown" when the answer
-// isn't a 2xx, the server doesn't list the model, or the digest isn't hex (at least 12 digits after an optional sha256:
-// prefix). The one reader of the digest: the working note's line and the learning set's header both use it.
-const listedDigest = async () => {
+// One GET on the server root the decisions go to, for what a recorded run names: the JSON of a 2xx answer within 10 s,
+// else null. No redirect is followed (as the decision client follows none): what it reads comes from the server named.
+const serverJson = async (path) => {
   try {
-    // No redirect is followed (as the decision client follows none): the digest comes from the server named, or is unknown.
-    const response = await fetch(`${ollamaServerRoot(base)}/api/tags`, { redirect: "error", signal: AbortSignal.timeout(10_000) });
-    if (!response.ok) return "unknown";
-    const models = (await response.json())?.models;
-    const entry = Array.isArray(models) ? models.find((m) => m?.name === model || m?.model === model) : undefined;
-    const digest = typeof entry?.digest === "string" ? entry.digest.trim().replace(/^sha256:/i, "") : "";
-    return /^[0-9a-f]{12,}$/i.test(digest) ? digest.toLowerCase() : "unknown";
+    const response = await fetch(`${ollamaServerRoot(base)}${path}`, { redirect: "error", signal: AbortSignal.timeout(10_000) });
+    if (!response.ok) return null;
+    return await response.json();
   } catch {
-    return "unknown";
+    return null;
   }
+};
+// The model's digest as the server lists it (GET /api/tags), so a recorded run names the weights it measured: the whole
+// hex digest, lowercase, without a sha256: prefix. "unknown" when the tags can't be read (serverJson), the server doesn't
+// list the model, or the digest isn't hex (at least 12 digits after an optional sha256: prefix). The one reader of the
+// digest: the working note's line and the learning set's header both use it.
+const listedDigest = async () => {
+  const models = (await serverJson("/api/tags"))?.models;
+  const entry = Array.isArray(models) ? models.find((m) => m?.name === model || m?.model === model) : undefined;
+  const digest = typeof entry?.digest === "string" ? entry.digest.trim().replace(/^sha256:/i, "") : "";
+  return /^[0-9a-f]{12,}$/i.test(digest) ? digest.toLowerCase() : "unknown";
 };
 // The working note's line names the digest's first 12 digits, as `ollama list` does.
 const modelDigest = async () => {
   const digest = await listedDigest();
   return digest === "unknown" ? digest : digest.slice(0, 12);
 };
-// What a recorded run measured, read in one place: the digest (listedDigest), the server's version (GET /api/version on
-// the same server root, no redirect followed; null when it can't be read), and the commit and whether the tracked tree
-// is dirty (both null outside a git repo).
+// What a recorded run measured, read in one place: the digest (listedDigest), the server's version (GET /api/version
+// through serverJson; null when it can't be read), and the commit and whether the tracked tree is dirty (both null
+// outside a git repo).
 const runIdentity = async () => {
   const { execFileSync } = await import("node:child_process");
   const { dirname } = await import("node:path");
@@ -116,10 +121,8 @@ const runIdentity = async () => {
     }
   };
   const digest = await listedDigest();
-  const ollamaVersion = await fetch(`${ollamaServerRoot(base)}/api/version`, { redirect: "error", signal: AbortSignal.timeout(5_000) })
-    .then((r) => (r.ok ? r.json() : null))
-    .then((v) => (typeof v?.version === "string" ? v.version : null))
-    .catch(() => null);
+  const version = (await serverJson("/api/version"))?.version;
+  const ollamaVersion = typeof version === "string" ? version : null;
   const commit = git("rev-parse", "HEAD");
   const status = commit === null ? null : git("status", "--porcelain", "--untracked-files=no");
   return {
@@ -329,7 +332,7 @@ if (arg("set")) {
   // is printed and exits 2 (p is logged, not compared).
   const { scoreCase, passBar, spuriousInstructionLine } = await import("./probe-score.mjs");
   const { createHash } = await import("node:crypto");
-  const { appendFileSync, writeFileSync } = await import("node:fs");
+  const { appendFileSync } = await import("node:fs");
   const setFile = arg("set");
   const setBytes = readFileSync(setFile);
   const set = JSON.parse(setBytes.toString("utf8"));
@@ -341,7 +344,7 @@ if (arg("set")) {
   const header = async (pass) => {
     const id = await runIdentity();
     if (id.digest === "unknown") {
-      console.error(`stop: ${model} is not listed with a digest by ${ollamaServerRoot(base)}/api/tags; nothing measured`);
+      console.error(`stop: ${model} is not listed with a digest by ${ollamaServerRoot(base)}/api/tags (or the answer wasn't a 2xx within 10 s, was a redirect, or its digest isn't hex); nothing measured`);
       process.exit(1);
     }
     const h = {

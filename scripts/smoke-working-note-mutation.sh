@@ -62,9 +62,9 @@ the early --json-out check empties a prior file|scripts/probe-decision.mjs|     
 a --json-out write that fails after the run goes uncaught|scripts/probe-decision.mjs|the run above was not recorded`);\n      process.exit(3);|the run above was not recorded`);\n      throw error;
 a slice cut short to fit is scored|scripts/probe-decision.mjs|      if (!input {PIPE}{PIPE} input.messages.length !== messages.length) throw new Error(|      if (!input) throw new Error(
 the digest follows a redirect|scripts/probe-decision.mjs|{ redirect: "error", signal: AbortSignal.timeout(10_000) }|{ signal: AbortSignal.timeout(10_000) }
-the digest read from a non-2xx answer|scripts/probe-decision.mjs|    if (!response.ok) return "unknown";|    void response.ok;
-the digest not checked for shape|scripts/probe-decision.mjs|    return /^[0-9a-f]{12,}$/i.test(digest) ? digest.toLowerCase() : "unknown";|    return digest ? digest.toLowerCase() : "unknown";
-the digest read from the base, not the decisions' server root|scripts/probe-decision.mjs|fetch(`${ollamaServerRoot(base)}/api/tags`, {|fetch(new URL("/api/tags", base), {
+the digest read from a non-2xx answer|scripts/probe-decision.mjs|    if (!response.ok) return null;|    void response.ok;
+the digest not checked for shape|scripts/probe-decision.mjs|  return /^[0-9a-f]{12,}$/i.test(digest) ? digest.toLowerCase() : "unknown";|  return digest ? digest.toLowerCase() : "unknown";
+the digest read from the base, not the decisions' server root|scripts/probe-decision.mjs|fetch(`${ollamaServerRoot(base)}${path}`, {|fetch(new URL(path, base), {
 spurious adds on nothing slices not counted|scripts/probe-score.mjs|  const spuriousOnNothing = nothingSlice ? spurious.length : 0;|  const spuriousOnNothing = 0;
 the nothing line leaves out passing slices|scripts/probe-score.mjs|export const WORKING_NOTE_NOTHING_KINDS = ["nothing", "passing"];|export const WORKING_NOTE_NOTHING_KINDS = ["nothing"];
 real adds kept measured against 70%|scripts/probe-score.mjs|export const WORKING_NOTE_REAL_ADDS_MIN_SHARE = 0.8;|export const WORKING_NOTE_REAL_ADDS_MIN_SHARE = 0.7;
