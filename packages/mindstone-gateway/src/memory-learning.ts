@@ -49,6 +49,7 @@ import {
   redactSecrets,
   withUsagePurpose,
   type DecisionModelTarget,
+  type LearnedMemoryKind,
   type MemoryDecision,
   type MindStoneRuntimePaths,
 } from "@mindstone-agent/core";
@@ -171,7 +172,7 @@ export function learningTurnHasOutsideText(entries: TranscriptEntry[], userEntry
 type Outcome = "kept" | "none" | "invalid" | "uncertain" | "not_owner" | "conversation_only" | "refused" | "failed" | "no_writer" | "writer_failed" | "writer_empty" | "write_failed" | "skipped_backoff" | "skipped_queue" | "skipped_classification" | "skipped_owner_words";
 /** What happened to one kind a decision kept. */
 type KindOutcome = "kept" | "writer_empty" | "writer_failed" | "write_failed" | "skipped_classification" | "skipped_cap" | "not_run";
-type KindRecord = MemoryDecision & { outcome: KindOutcome; learnedId?: string; writer?: Record<string, unknown> };
+type KindRecord = MemoryDecision & { keep: LearnedMemoryKind; outcome: KindOutcome; learnedId?: string; writer?: Record<string, unknown> };
 
 /** What a decision error says in the record: its kind and message, masked and bounded (never the request's text). */
 export function decisionErrorText(error: unknown): string {
