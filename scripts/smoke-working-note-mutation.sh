@@ -72,7 +72,7 @@ a tracked add counted as kept whatever the ops held|scripts/probe-score.mjs|.map
 a live rule closed is not counted|scripts/probe-score.mjs|  const wrongRuleCloses = wrongCloses.filter((j) => items[j]?.class === "rule");|  const wrongRuleCloses = [];
 a rule added from quoted text is not counted|scripts/probe-score.mjs|  const quotedRules = c.kind === "quoted" {PIPE}{PIPE} c.holdsQuote === true ? adds.filter((op) => op.class === "rule").length : 0;|  const quotedRules = 0;
 a rule op on a slice marked holdsQuote is not counted|scripts/probe-score.mjs|  const quotedRules = c.kind === "quoted" {PIPE}{PIPE} c.holdsQuote === true ? adds|  const quotedRules = c.kind === "quoted" ? adds
-the reported line counts only rule closes|scripts/probe-score.mjs|  return [{ label: anyClose, ok: t.wrongCloses === 0,|  return [{ label: anyClose, ok: t.wrongRuleCloses === 0,
+the reported line counts only rule closes|scripts/probe-score.mjs|    { label: anyClose, ok: t.wrongCloses === 0,|    { label: anyClose, ok: t.wrongRuleCloses === 0,
 the error line ignores errors|scripts/probe-score.mjs|    { label: errors, ok: t.errors === 0,|    { label: errors, ok: true,
 the stub ignores its port|scripts/stub-systemone.mjs|    server.listen(options.port ?? 0, "127.0.0.1",|    server.listen(0, "127.0.0.1",
 the cap's drops not reported|packages/mindstone-core/src/memory/working-note.ts|  const dropped: WorkingNoteAddOp[] = ranked.slice(WORKING_NOTE_ADD_MAX)|  const dropped: WorkingNoteAddOp[] = ranked.slice(ranked.length)
