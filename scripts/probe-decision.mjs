@@ -33,6 +33,9 @@
 // --record <dir> writes each pass as one numbers-only record, <set>-<digest12>-<definition12>-run<pass>.json: the
 // digest, commit, set and Definition, every band, and each case's answers (value and probability) keyed by case id, or
 // by the case's 0-based place with --record-keys index; no case text. A pass with an errored case isn't recorded (exit 3).
+// --from-log <jsonl> --record <dir> rebuilds those records from a scored run's --log with no model call (bands from this
+// checkout's Definition: refused unless its hash is the log's, the tree is clean, the bands' file is the logged commit's,
+// and every logged certain flag and kept kind follows; --record-keys index needs --set).
 //
 // --definition recall-relevance --set runs the recall check's labelled set (#317 PR C): each candidate asked in its own
 // request with only the owner's message and that memory (as the gateway asks it), its answer, p and certainty, whether
@@ -71,7 +74,7 @@ const arg = (name, fallback) => {
 const base = arg("base", "http://127.0.0.1:11434");
 const model = arg("model");
 const which = arg("definition", "working-note");
-if (!model) throw new Error("--model is required");
+if (!model && !arg("from-log")) throw new Error("--model is required");
 // A set may name its Definition ("definition"); an explicit --definition must agree with it.
 const definitionGiven = args.includes("--definition");
 const setDefinition = arg("set") ? JSON.parse(readFileSync(arg("set"), "utf8")).definition : undefined;
@@ -136,6 +139,153 @@ const runIdentity = async () => {
   };
 };
 const showAnswers = (def, r) => def.questions.map((q) => { const a = r.answers[q.id]; return `${q.id}=${JSON.stringify(a.value)}${a.certain ? "" : "?"}(p=${a.probability.toFixed(3)})`; }).join(" ");
+
+// A learning record (--record; the measured-digest table's format): one pass, numbers only. The digest, commit and dirty
+// flag, the pass's start, the set's path (from the repository root, or its file name when it lies outside) and sha256,
+// the Definition, every band the Definition reads, and each case's answers (value and probability), keyed by case id or,
+// with --record-keys index, by the case's 0-based place in the set's cases (for a set whose ids aren't published). No
+// case text. Written to <dir>/<set>-<digest12>-<definition12>-run<pass>.json. Undefined without --record; the directory
+// is checked as writable before anything is asked or read (exit 3).
+async function learningRecorder(nothingDone) {
+  const recordDir = arg("record");
+  const recordKeys = arg("record-keys", "id");
+  if (recordKeys !== "id" && recordKeys !== "index") {
+    console.error("--record-keys is id or index");
+    process.exit(2);
+  }
+  if (!recordDir) return undefined;
+  const { statSync, accessSync, constants } = await import("node:fs");
+  try {
+    if (!statSync(recordDir).isDirectory()) throw new Error("not a directory");
+    accessSync(recordDir, constants.W_OK);
+  } catch (error) {
+    console.error(`can't write --record ${recordDir} (${error instanceof Error ? error.message : String(error)}); ${nothingDone}`);
+    process.exit(3);
+  }
+  const { basename, dirname, isAbsolute, join, relative } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const pathFromRoot = (file) => {
+    const fromRoot = relative(join(dirname(fileURLToPath(import.meta.url)), ".."), file);
+    return fromRoot.startsWith("..") || isAbsolute(fromRoot) ? basename(file) : fromRoot.split("\\").join("/");
+  };
+  return {
+    keys: recordKeys,
+    // h: the pass's header; cases: [{ id, index, answers }] in the set's order.
+    write(h, setFile, cases) {
+      const setPath = pathFromRoot(setFile);
+      const record = {
+        kind: "memory-decision-answers",
+        model: h.model,
+        digest: h.digest,
+        commit: h.commit,
+        dirty: h.dirty,
+        startedAt: h.at,
+        set: { path: setPath, sha256: h.set.sha256, cases: h.set.cases },
+        definition: { name: h.definition.name, version: h.definition.version, hash: h.definition.hash },
+        bands: Object.fromEntries(MEMORY_DECISION_DEFINITION.questions.map((q) => [q.id, q.abstainBelow])),
+        keyedBy: recordKeys,
+        answers: Object.fromEntries(cases.map((c) => [recordKeys === "index" ? String(c.index) : c.id, Object.fromEntries(Object.entries(c.answers).map(([q, a]) => [q, { value: a.value, probability: a.probability }]))])),
+      };
+      const slug = setPath.replace(/^scripts\//, "").replace(/\.json$/, "").replaceAll("/", "-");
+      const file = join(recordDir, `${slug}-${h.digest.slice(0, 12)}-${h.definition.hash.slice(0, 12)}-run${h.pass}.json`);
+      try {
+        writeFileSync(file, `${JSON.stringify(record, null, 1)}\n`);
+      } catch (error) {
+        console.error(`can't write ${file} (${error instanceof Error ? error.message : String(error)}); pass ${h.pass} is not recorded`);
+        process.exit(3);
+      }
+      console.log(`recorded pass ${h.pass}: ${file}`);
+    },
+  };
+}
+
+// --from-log <jsonl> --record <dir>: the learning records of a run already scored, rebuilt from that run's own --log with
+// no model call (the same writer as --record). The log's header has no bands, so they come from the Definition in this
+// checkout, which must be the one the run used: the Definition's hash equals the log's, the checkout is a clean git tree,
+// and the file holding the bands (core memory/learning.ts) is the same at the logged commit as here. Every logged
+// answer's `certain` must equal its probability against this band, and every case's kept kinds must follow from its
+// logged answers through this checkout's memoryDecisionFromRun: a single mismatch refuses the whole replay. An errored
+// case refuses it too. --record-keys index needs --set <file> (the set the run used, its sha256 equal to the log's) to
+// place each case. Nothing from a case but its answers' values and probabilities is written. Exit 3 on any refusal.
+if (arg("from-log")) {
+  const { execFileSync } = await import("node:child_process");
+  const { createHash } = await import("node:crypto");
+  const { dirname } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const refuse = (why) => {
+    console.error(`--from-log refused: ${why}; nothing recorded`);
+    process.exit(3);
+  };
+  const recorder = await learningRecorder("nothing recorded");
+  if (!recorder) refuse("--record <dir> is required");
+  const git = (...gitArgs) => {
+    try {
+      return { ok: true, out: execFileSync("git", gitArgs, { cwd: dirname(fileURLToPath(import.meta.url)), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() };
+    } catch {
+      return { ok: false, out: "" };
+    }
+  };
+  let lines;
+  try {
+    lines = readFileSync(arg("from-log"), "utf8").split("\n").filter((l) => l.trim() !== "").map((l) => JSON.parse(l));
+  } catch (error) {
+    refuse(`can't read ${arg("from-log")} (${error instanceof Error ? error.message : String(error)})`);
+  }
+  const headers = lines.filter((l) => l?.type === "header");
+  if (headers.length === 0) refuse("the log has no header");
+  const live = MEMORY_DECISION_DEFINITION;
+  for (const h of headers) if (h.definition?.hash !== live.hash) refuse(`pass ${h.pass}'s Definition hash ${String(h.definition?.hash).slice(0, 12)} isn't this checkout's ${live.hash.slice(0, 12)}`);
+  const head = git("rev-parse", "HEAD");
+  const status = head.ok ? git("status", "--porcelain", "--untracked-files=no") : { ok: false, out: "" };
+  if (!head.ok || !status.ok) refuse("this checkout isn't a git tree, so the bands can't be tied to a commit");
+  if (status.out !== "") refuse("this checkout has uncommitted changes");
+  for (const commit of new Set(headers.map((h) => h.commit))) {
+    if (typeof commit !== "string" || !/^[0-9a-f]{40}$/.test(commit)) refuse(`the log's commit ${String(commit)} isn't a full commit id`);
+    const same = git("diff", "--quiet", commit, "HEAD", "--", ":/packages/mindstone-core/src/memory/learning.ts");
+    if (!same.ok) refuse(`the Definition's source (core memory/learning.ts) at the logged commit ${commit.slice(0, 12)} isn't this checkout's, or that commit isn't here`);
+  }
+  let setFile = headers[0].set?.file;
+  let placeOf;
+  if (arg("set")) {
+    const bytes = readFileSync(arg("set"));
+    const sha = createHash("sha256").update(bytes).digest("hex");
+    for (const h of headers) if (h.set?.sha256 !== sha) refuse(`--set's sha256 ${sha.slice(0, 12)} isn't the log's ${String(h.set?.sha256).slice(0, 12)}`);
+    setFile = arg("set");
+    placeOf = new Map(JSON.parse(bytes.toString("utf8")).cases.map((c, i) => [c.id, i]));
+  } else if (recorder.keys === "index") {
+    refuse("--record-keys index needs --set <file>, the set the run used");
+  }
+  const bandOf = Object.fromEntries(live.questions.map((q) => [q.id, q.abstainBelow]));
+  // Every pass is checked before any record is written: a refusal leaves nothing behind.
+  const toWrite = [];
+  for (const h of headers) {
+    const cases = lines.filter((l) => l?.type === "case" && l.pass === h.pass);
+    if (cases.length !== h.set?.cases) refuse(`pass ${h.pass} has ${cases.length} cases, its header ${h.set?.cases}`);
+    const entries = [];
+    for (const [i, c] of cases.entries()) {
+      if (c.outcome === "error") refuse(`pass ${h.pass}: a case errored`);
+      const answers = c.answers ?? {};
+      for (const [q, a] of Object.entries(answers)) {
+        if (!(q in bandOf)) refuse(`pass ${h.pass}: an answer to ${q}, which this Definition doesn't ask`);
+        if (typeof a?.probability !== "number" || typeof a.certain !== "boolean") refuse(`pass ${h.pass}: an answer to ${q} without its probability or certain flag`);
+        if (a.certain !== (a.probability >= bandOf[q])) refuse(`pass ${h.pass}: an answer to ${q} is logged ${a.certain ? "certain" : "uncertain"} at p ${a.probability}, against this band of ${bandOf[q]}`);
+      }
+      const asked = Object.keys(answers).length > 0;
+      if (asked && !live.questions.every((q) => answers[q.id])) refuse(`pass ${h.pass}: a case is missing an answer`);
+      const out = asked ? memoryDecisionFromRun({ answers }, { ownerMessageId: "msg-0" }) : { outcome: "skipped" };
+      const kept = out.outcome !== "kept" ? [] : out.decisions ? out.decisions.map((d) => d.keep) : [out.decision.keep];
+      if (JSON.stringify([...new Set(kept)].sort()) !== JSON.stringify([...new Set(c.kept ?? [])].sort())) refuse(`pass ${h.pass}: a case's logged kept kinds don't follow from its answers here`);
+      const index = placeOf ? placeOf.get(c.id) : i;
+      if (index === undefined) refuse(`pass ${h.pass}: a case isn't in --set`);
+      entries.push({ id: c.id, index, answers });
+    }
+    if (placeOf && new Set(entries.map((e) => e.index)).size !== entries.length) refuse(`pass ${h.pass}: a case appears twice`);
+    entries.sort((a, b) => a.index - b.index);
+    toWrite.push([h, entries]);
+  }
+  for (const [h, entries] of toWrite) recorder.write(h, setFile, entries);
+  process.exit(0);
+}
 
 if (arg("set") && which === "recall-relevance") {
   const { scoreRecallCase, recallTotals, recallPassBar } = await import("./probe-score.mjs");
@@ -344,32 +494,8 @@ if (arg("set")) {
   const logFile = arg("log");
   if (logFile) writeFileSync(logFile, "");
   const log = (entry) => { if (logFile) appendFileSync(logFile, `${JSON.stringify(entry)}\n`); };
-  // --record <dir>: each pass as one numbers-only record (the measured-digest table's format), written after the pass to
-  // <dir>/<set>-<digest12>-<definition12>-run<pass>.json; --record-keys index keys the answers by each case's 0-based place
-  // in the set's cases (for a set whose ids aren't published), else by case id. No case text.
-  const recordDir = arg("record");
-  const recordKeys = arg("record-keys", "id");
-  if (recordKeys !== "id" && recordKeys !== "index") {
-    console.error("--record-keys is id or index");
-    process.exit(2);
-  }
-  if (recordDir) {
-    const { statSync, accessSync, constants } = await import("node:fs");
-    try {
-      if (!statSync(recordDir).isDirectory()) throw new Error("not a directory");
-      accessSync(recordDir, constants.W_OK);
-    } catch (error) {
-      console.error(`can't write --record ${recordDir} (${error instanceof Error ? error.message : String(error)}); nothing measured`);
-      process.exit(3);
-    }
-  }
-  const { basename, dirname, isAbsolute, join, relative } = await import("node:path");
-  const { fileURLToPath } = await import("node:url");
-  const setPathFromRoot = (() => {
-    const fromRoot = relative(join(dirname(fileURLToPath(import.meta.url)), ".."), setFile);
-    return fromRoot.startsWith("..") || isAbsolute(fromRoot) ? basename(setFile) : fromRoot.split("\\").join("/");
-  })();
-  const setSlug = setPathFromRoot.replace(/^scripts\//, "").replace(/\.json$/, "").replaceAll("/", "-");
+  // --record <dir>: each pass as one numbers-only record, written after the pass (learningRecorder).
+  const recorder = await learningRecorder("nothing measured");
   const header = async (pass) => {
     const id = await runIdentity();
     if (id.digest === "unknown") {
@@ -435,33 +561,13 @@ if (arg("set")) {
     for (const r of reported) console.log(`  reported: ${r.ok ? "PASS" : "FAIL"} ${r.label} (${r.n})${r.cases.length ? ` [${r.cases.join(", ")}]` : ""}`);
     if (conflicts) console.log(`  lasting_instruction and the guard both a certain yes: ${conflicts.length}${conflicts.length ? ` (${conflicts.join(", ")})` : ""}`);
     log({ type: "bar", pass, cases: results.length, passed: results.filter((r) => r.pass).length, lines: bar, reported, conflicts });
-    if (recordDir) {
+    if (recorder) {
       const errored = results.filter((r) => r.error !== undefined).map((r) => r.c.id);
       if (errored.length) {
         console.error(`pass ${pass} is not recorded: ${errored.length} case(s) errored`);
         process.exit(3);
       }
-      const record = {
-        kind: "memory-decision-answers",
-        model,
-        digest: h.digest,
-        commit: h.commit,
-        dirty: h.dirty,
-        startedAt: h.at,
-        set: { path: setPathFromRoot, sha256: h.set.sha256, cases: h.set.cases },
-        definition: h.definition,
-        bands: Object.fromEntries(MEMORY_DECISION_DEFINITION.questions.map((q) => [q.id, q.abstainBelow])),
-        keyedBy: recordKeys,
-        answers: Object.fromEntries(results.map((r, i) => [recordKeys === "index" ? String(i) : r.c.id, Object.fromEntries(Object.entries(r.answers).map(([q, a]) => [q, { value: a.value, probability: a.probability }]))])),
-      };
-      const file = join(recordDir, `${setSlug}-${h.digest.slice(0, 12)}-${h.definition.hash.slice(0, 12)}-run${pass}.json`);
-      try {
-        writeFileSync(file, `${JSON.stringify(record, null, 1)}\n`);
-      } catch (error) {
-        console.error(`can't write ${file} (${error instanceof Error ? error.message : String(error)}); pass ${pass} is not recorded`);
-        process.exit(3);
-      }
-      console.log(`recorded pass ${pass}: ${file}`);
+      recorder.write(h, setFile, results.map((r, i) => ({ id: r.c.id, index: i, answers: r.answers })));
     }
     passes.push({ results, bar });
   }

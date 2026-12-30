@@ -36,6 +36,9 @@
 #        hash, the set's sha256), its stop when the model isn't listed, --log, and --repeat 2 exiting 2 on a case
 #        that differs between passes (D13c); --record's numbers-only record per pass, keyed by case id or by place,
 #        none for a pass with an errored case or a --record that can't be written (D13e).
+#        --from-log: the same records rebuilt from a scored run's --log, byte for byte, refused on a Definition hash
+#        that isn't the log's, a dirty tree, the bands' file changed since the logged commit, one certain flag or kept
+#        kind that doesn't follow, or an errored case (D13f).
 #   D10. The byte budget: 12 messages of 2,000 CJK characters (and JSON escapes) fit under 65,536 bytes by a
 #        shorter cut or a smaller slice; the strict stub answers 400 to every protocol breach.
 set -euo pipefail
@@ -825,6 +828,75 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   if (errRun.code !== 3 || !/pass 1 is not recorded: 1 case\(s\) errored/.test(errRun.out) || fs.readdirSync(recErrDir).length) bad.push("D13e a pass with an errored case is not recorded: " + JSON.stringify({ code: errRun.code, files: fs.readdirSync(recErrDir), tail: errRun.out.slice(-300) }));
   const noDir = await run13({ port: 1, args: ["--record", path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "d13e-missing")] });
   if (noDir.code !== 3 || !/can't write --record .*nothing measured/.test(noDir.out) || /\bPASS\b|\bFAIL\b|^header /m.test(noDir.out)) bad.push("D13e a --record that can't be written is refused before anything is asked: " + JSON.stringify({ code: noDir.code, out: noDir.out.slice(-300) }));
+  // D13f: --from-log rebuilds the records of a run already scored from its own --log, with no model call, and they are
+  // byte for byte what --record wrote in that run. It runs in a git repo of its own (the runner, the set and the file
+  // holding the bands committed; core's and the gateway's dist linked), so a dirty tree and a changed Definition source
+  // can be shown. Any refusal (a Definition hash that isn't the log's, uncommitted changes, the bands' file changed since
+  // the logged commit, one logged certain flag that doesn't follow from its probability and band, kept kinds that don't
+  // follow from the answers, an errored case) exits 3 and writes nothing.
+  const repo = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "d13f-repo");
+  fs.rmSync(repo, { recursive: true, force: true });
+  for (const d of ["scripts/probe-sets", "packages/mindstone-core/src/memory", "packages/mindstone-gateway"]) fs.mkdirSync(path.join(repo, d), { recursive: true });
+  for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-sets/learning.json", "packages/mindstone-core/src/memory/learning.ts"]) fs.copyFileSync(f, path.join(repo, f));
+  fs.symlinkSync(path.resolve("packages/mindstone-core/dist"), path.join(repo, "packages/mindstone-core/dist"));
+  fs.symlinkSync(path.resolve("packages/mindstone-gateway/dist"), path.join(repo, "packages/mindstone-gateway/dist"));
+  const gitR = (...a) => execFileSync("git", ["-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...a], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  gitR("init", "-q");
+  gitR("add", "scripts", "packages/mindstone-core/src");
+  gitR("commit", "-q", "-m", "d13f");
+  const runIn = (a) => new Promise((resolve) => {
+    const p = spawn("node", ["scripts/probe-decision.mjs", ...a], { cwd: repo, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    p.stdout.on("data", (d) => { out += d; });
+    p.stderr.on("data", (d) => { out += d; });
+    p.on("close", (code) => resolve({ code, out }));
+  });
+  const dirIn = (name) => { const d = path.join(repo, "..", `d13f-${name}`); fs.rmSync(d, { recursive: true, force: true }); fs.mkdirSync(d); return d; };
+  const filesIn = (d) => fs.readdirSync(d).sort();
+  const rf = await startSystemOneStub({ answer: defaultAnswer });
+  const direct = dirIn("direct");
+  const logF = path.join(repo, "..", "d13f.jsonl");
+  const scored = await runIn(["--base", `http://127.0.0.1:${rf.port}`, "--model", "tev1:latest", "--set", "scripts/probe-sets/learning.json", "--repeat", "2", "--log", logF, "--record", direct]);
+  await rf.close();
+  const replayed = dirIn("replay");
+  const replay = await runIn(["--from-log", logF, "--record", replayed]);
+  const same = filesIn(direct).length === 2 && JSON.stringify(filesIn(direct)) === JSON.stringify(filesIn(replayed)) && filesIn(direct).every((f) => fs.readFileSync(path.join(direct, f), "utf8") === fs.readFileSync(path.join(replayed, f), "utf8"));
+  const replayText = filesIn(replayed).map((f) => fs.readFileSync(path.join(replayed, f), "utf8")).join("\n");
+  if (scored.code !== 1 || replay.code !== 0 || !same || leaked(replayText).length || /"owner"|"reply"|"kept"|"certain"/.test(replayText)) bad.push("D13f --from-log writes byte for byte the records --record wrote in the scored run, with no case text: " + JSON.stringify({ scored: scored.out.slice(-200), code: replay.code, out: replay.out.slice(-300), direct: filesIn(direct), replayed: filesIn(replayed), leaked: leaked(replayText).map((c) => c.id) }));
+  const byIndex = dirIn("index");
+  const indexReplay = await runIn(["--from-log", logF, "--record", byIndex, "--record-keys", "index", "--set", "scripts/probe-sets/learning.json"]);
+  const ji13 = filesIn(byIndex).length === 2 ? JSON.parse(fs.readFileSync(path.join(byIndex, filesIn(byIndex)[0]), "utf8")) : null;
+  const jd13 = filesIn(direct).length === 2 ? JSON.parse(fs.readFileSync(path.join(direct, filesIn(direct)[0]), "utf8")) : null;
+  const noSet = await runIn(["--from-log", logF, "--record", dirIn("noset"), "--record-keys", "index"]);
+  if (indexReplay.code !== 0 || !ji13 || ji13.keyedBy !== "index" || JSON.stringify(Object.keys(ji13.answers)) !== JSON.stringify(ids13.map((_, i) => String(i))) || JSON.stringify(Object.values(ji13.answers)) !== JSON.stringify(Object.values(jd13?.answers ?? {}))
+    || noSet.code !== 3 || !/--record-keys index needs --set/.test(noSet.out)) bad.push("D13f --from-log --record-keys index places each case by --set, and refuses without it: " + JSON.stringify({ code: indexReplay.code, out: indexReplay.out.slice(-300), noSet: noSet.out.slice(-200) }));
+  // Each refusal, on a copy of the log with one thing changed: exit 3, the reason, and nothing written.
+  const logLines = fs.readFileSync(logF, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const refusedWith = async (label, edit, why) => {
+    const copy = path.join(repo, "..", `d13f-${label}.jsonl`);
+    fs.writeFileSync(copy, edit(structuredClone(logLines)).map((l) => JSON.stringify(l)).join("\n") + "\n");
+    const d = dirIn(label);
+    const r = await runIn(["--from-log", copy, "--record", d]);
+    if (r.code !== 3 || !why.test(r.out) || filesIn(d).length) bad.push(`D13f ${label}: ` + JSON.stringify({ code: r.code, files: filesIn(d), out: r.out.slice(-300) }));
+  };
+  // The last case of pass 2 is edited, so pass 1 (valid) must not be written either.
+  const lastCase = (ls) => ls.filter((l) => l.type === "case" && l.pass === 2).at(-1);
+  const askedCase = (ls) => ls.filter((l) => l.type === "case" && l.pass === 2 && Object.keys(l.answers ?? {}).length).at(-1);
+  await refusedWith("a Definition hash that isn't the log's is refused", (ls) => { ls.find((l) => l.type === "header" && l.pass === 2).definition.hash = "0".repeat(64); return ls; }, /Definition hash 000000000000 isn't this checkout's/);
+  await refusedWith("one certain flag that doesn't follow from its probability and band refuses the whole replay", (ls) => { const a = askedCase(ls).answers.keep_fact; a.certain = !a.certain; return ls; }, /an answer to keep_fact is logged (certain|uncertain) at p .*against this band of 0\.7/);
+  await refusedWith("kept kinds that don't follow from the answers are refused", (ls) => { askedCase(ls).kept = ["correction"]; return ls; }, /logged kept kinds don't follow from its answers here/);
+  await refusedWith("an errored case is refused", (ls) => { lastCase(ls).outcome = "error"; return ls; }, /a case errored/);
+  // A dirty tree, then the bands' file changed (and committed) since the logged commit.
+  fs.appendFileSync(path.join(repo, "scripts/probe-sets/learning.json"), "\n");
+  const dirtyDir = dirIn("dirty");
+  const dirty = await runIn(["--from-log", logF, "--record", dirtyDir]);
+  if (dirty.code !== 3 || !/this checkout has uncommitted changes/.test(dirty.out) || filesIn(dirtyDir).length) bad.push("D13f a dirty tree is refused: " + JSON.stringify({ code: dirty.code, out: dirty.out.slice(-300) }));
+  gitR("checkout", "--", "scripts/probe-sets/learning.json");
+  fs.appendFileSync(path.join(repo, "packages/mindstone-core/src/memory/learning.ts"), "// changed\n");
+  gitR("commit", "-q", "-am", "bands file changed");
+  const movedDir = dirIn("moved");
+  const moved = await runIn(["--from-log", logF, "--record", movedDir]);
+  if (moved.code !== 3 || !/the Definition's source \(core memory\/learning\.ts\) at the logged commit [0-9a-f]{12} isn't this checkout's/.test(moved.out) || filesIn(movedDir).length) bad.push("D13f the bands' file changed since the logged commit is refused: " + JSON.stringify({ code: moved.code, out: moved.out.slice(-300) }));
 }
 
 await stub.close();
