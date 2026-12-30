@@ -687,7 +687,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     p.on("close", (code) => resolve({ code, out }));
   });
   stubProc.kill();
-  if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v2 [0-9a-f]{12}\): \d+\/47 cases pass/.test(runOut.out) || !/FAIL at least 15 of 18 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
+  if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v2 [0-9a-f]{12}\): \d+\/47 cases pass/.test(runOut.out) || !/FAIL at least 16 of 19 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
   // D13c: the header, as the runner reads it from the stub and from git in the tree it runs in.
   const gitOr = (...a) => { try { return execFileSync("git", a, { cwd: process.cwd(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return null; } };
   const headCommit = gitOr("rev-parse", "HEAD");
