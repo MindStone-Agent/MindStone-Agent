@@ -4,21 +4,28 @@
 # for that mutant (a failure on another check does not count as a kill). Needs the build (npm run build:mindstone). The
 # working tree is never changed; the dist copy lives in a temporary folder next to dist and is removed on exit. Counts its
 # mutants and refuses a run with fewer than there are.
+#
+# MUTATION_ANCHORS_ONLY=1 (scripts/lib/mutation-anchors.sh, #610): runs no smoke and copies no dist; each text mutant's
+# text must still be in the skill's text (read from the build) exactly once, and each dist mutant's in its built file.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-godot-skill-mutation.XXXXXX")"
 DIST_COPY="${PROJECT_ROOT}/packages/mindstone-core/dist-godot-mutant"
 trap 'rm -rf "${WORK}" "${DIST_COPY}"' EXIT
 cd "${PROJECT_ROOT}"
 echo "== Godot skill mutation check (bash ${BASH_VERSION}) =="
+if anchors_only; then anchors_need_built godot-skill packages/mindstone-core/dist/index.js packages/mindstone-core/dist/skills/godot.js; fi
 [[ -f packages/mindstone-core/dist/skills/godot.js ]] || { echo "FAIL: run npm run build:mindstone first" >&2; exit 1; }
 
 run_smoke() { SMOKE_SKIP_BUILD=1 GODOT_SKILL_TEXT_FILE="${1:-}" GODOT_CORE_DIST="${2:-}" "${BASH}" scripts/smoke-godot-skill.sh </dev/null >"${WORK}/smoke.log" 2>&1; }
 node --input-type=module -e 'import * as c from "./packages/mindstone-core/dist/index.js"; process.stdout.write(c.formatGodotSkillMarkdown());' >"${WORK}/text.md"
 [[ -s "${WORK}/text.md" ]] || { echo "FAIL: could not read the skill text" >&2; exit 1; }
-if ! run_smoke "${WORK}/text.md"; then echo "the unmutated text fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated: smoke passes"
+if ! anchors_only; then
+  if ! run_smoke "${WORK}/text.md"; then echo "the unmutated text fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+  echo "unmutated: smoke passes"
+fi
 
 tried=0; killed=0
 expect_kill() { # <name> <check id> (the smoke log is in ${WORK}/smoke.log)
@@ -58,7 +65,7 @@ while IFS= read -r line; do
   [[ -n "${line}" ]] || continue
   tried=$((tried + 1))
   name="${line%%|*}"; rest="${line#*|}"; id="${rest%%|*}"; remove="${rest#*|}"
-  REMOVE="${remove}" IN="${WORK}/text.md" OUT="${WORK}/m.md" python3 -I - <<'PY' || { echo "FAIL: mutant ${tried} (${name}): its text is not in the skill exactly once" >&2; exit 1; }
+  REMOVE="${remove}" IN="${WORK}/text.md" OUT="${WORK}/m.md" python3 -I - <<'PY' || { if anchors_only; then anchors_stale "${name}" "its text is not in the skill exactly once"; continue; fi; echo "FAIL: mutant ${tried} (${name}): its text is not in the skill exactly once" >&2; exit 1; }
 import os, sys
 s = open(os.environ["IN"]).read()
 r = os.environ["REMOVE"]
@@ -66,6 +73,7 @@ if s.count(r) != 1:
     sys.exit(1)
 open(os.environ["OUT"], "w").write(s.replace(r, ""))
 PY
+  if anchors_only; then anchors_ok; continue; fi
   if run_smoke "${WORK}/m.md"; then :; fi
   expect_kill "${name}" "${id}"
 done <<<"${TEXT_MUTANTS}"
@@ -73,6 +81,7 @@ done <<<"${TEXT_MUTANTS}"
 # Mutants of the built-in itself: a copy of core's dist, one line changed.
 mutate_dist() { # <name> <id> <file under dist> <find> <replace>
   tried=$((tried + 1))
+  if anchors_only; then anchors_edit "packages/mindstone-core/dist/$3" "$4" "$5"; anchors_mutant "$1"; return 0; fi
   rm -rf "${DIST_COPY}"; cp -R packages/mindstone-core/dist "${DIST_COPY}"
   FILE="${DIST_COPY}/$3" FIND="$4" REPL="$5" python3 -I - <<'PY' || { echo "FAIL: dist mutant (${1}): its text is not in the file exactly once" >&2; exit 1; }
 import os, sys
@@ -88,6 +97,7 @@ mutate_dist "the built-in ships a file" S1 skills/artifacts.js "skillMarkdown: f
 mutate_dist "godot is one of the skills earlier releases turned on" S2 skills/defaults.js 'export const PRE_462_DEFAULT_SKILL_IDS = Object.freeze([' 'export const PRE_462_DEFAULT_SKILL_IDS = Object.freeze(["godot",'
 mutate_dist "godot has no needs entry" S1 skills/describe-tool.js '--with-godot option) and the shell tools turned on' 'nothing'
 mutate_dist "the text has a non-ASCII character" S1 skills/godot.js 'Work on a Godot 4' 'Work on a Godot 4 café'
+if anchors_only; then anchors_finish godot-skill "exactly once"; fi
 
 EXPECTED=27
 [[ "${tried}" == "${EXPECTED}" && "${killed}" == "${EXPECTED}" ]] || { echo "FAIL: ${tried} mutants tried and ${killed} killed, expected ${EXPECTED}" >&2; exit 1; }

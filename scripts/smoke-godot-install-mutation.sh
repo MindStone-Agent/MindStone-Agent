@@ -8,9 +8,13 @@
 # Not mutated, and why: the non-empty-download test in verify_archive. An empty file has a valid hash only if it is
 # pinned, and unzip refuses an empty file right after, so removing the test changes no outcome (the smoke's empty case
 # is refused either way). It is a message, not a control.
+#
+# MUTATION_ANCHORS_ONLY=1 (scripts/lib/mutation-anchors.sh, #610): runs no smoke; each mutant's text and each self-test's
+# injection text must still be in its file exactly once, as the full run requires.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-godot-install-mutation.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
@@ -24,8 +28,10 @@ run_smoke() { # <script path> <pin path> [<Dockerfile path>]
 }
 
 # The baseline must reach the smoke's own final line: bash 3.2 can exit 0 after a crash, and an exit status alone is not a pass.
-if ! run_smoke "${PROJECT_ROOT}/${SCRIPT}" "${PROJECT_ROOT}/${PIN}" || ! grep -qx 'PASS: godot install smoke test' "${WORK}/smoke.log"; then echo "the unmutated files fail the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated files: smoke passes (final PASS line seen)"
+if ! anchors_only; then
+  if ! run_smoke "${PROJECT_ROOT}/${SCRIPT}" "${PROJECT_ROOT}/${PIN}" || ! grep -qx 'PASS: godot install smoke test' "${WORK}/smoke.log"; then echo "the unmutated files fail the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+  echo "unmutated files: smoke passes (final PASS line seen)"
+fi
 
 # Self-test (runs under the same bash): a copy of each smoke with an unset variable injected must exit non-zero and print
 # no final PASS line. Without the smokes' end marker, bash 3.2 exits 0 here.
@@ -33,13 +39,14 @@ selftest() { # <name> <smoke file> <injection: text to find, exactly once> <repl
   local name="$1" src="$2" find_text="$3" repl="$4" dir="${WORK}/selftest-${1}" rc=0
   mkdir -p "${dir}/scripts"; ln -s "${PROJECT_ROOT}/scripts/lib" "${dir}/scripts/lib"; ln -s "${PROJECT_ROOT}/scripts/fixtures" "${dir}/scripts/fixtures"
   ln -s "${PROJECT_ROOT}/sandbox" "${dir}/sandbox"; ln -s "${PROJECT_ROOT}/deploy" "${dir}/deploy"
-  FILE="${dir}/scripts/$(basename "${src}")" SRC="${src}" FIND="${find_text}" REPL="${repl}" python3 -I - <<'PY' || { echo "FAIL: self-test ${name}: its text is not in the smoke exactly once" >&2; exit 1; }
+  FILE="${dir}/scripts/$(basename "${src}")" SRC="${src}" FIND="${find_text}" REPL="${repl}" python3 -I - <<'PY' || { if anchors_only; then anchors_stale "self-test ${name}" "its text is not in the smoke exactly once"; return 0; fi; echo "FAIL: self-test ${name}: its text is not in the smoke exactly once" >&2; exit 1; }
 import os, sys
 s = open(os.environ["SRC"]).read()
 if s.count(os.environ["FIND"]) != 1:
     sys.exit(1)
 open(os.environ["FILE"], "w").write(s.replace(os.environ["FIND"], os.environ["REPL"]))
 PY
+  if anchors_only; then anchors_ok; return 0; fi
   "${BASH}" -n "${dir}/scripts/$(basename "${src}")" || { echo "FAIL: self-test ${name}: the crash copy does not parse" >&2; exit 1; }
   (cd "${dir}" && "${BASH}" "scripts/$(basename "${src}")" </dev/null >"${WORK}/selftest.log" 2>&1) || rc=$?
   if [[ "${rc}" == "0" ]] || grep -q '^PASS: godot .* smoke test$' "${WORK}/selftest.log"; then echo "FAIL: self-test ${name}: a smoke that crashed on an unset variable exited ${rc} or printed its PASS line" >&2; tail -5 "${WORK}/selftest.log" >&2; exit 1; fi
@@ -98,7 +105,7 @@ while IFS= read -r line; do
   file="${WORK}/m${tried}/install-godot.sh"; orig="${SCRIPT}"
   [[ "${target}" == "pin" ]] && { file="${WORK}/m${tried}/godot-sha512.txt"; orig="${PIN}"; }
   [[ "${target}" == "docker" ]] && { file="${WORK}/m${tried}/Dockerfile"; orig="${DOCKERFILE}"; }
-  FIND="${find_text}" REPL="${replace_text}" FILE="${file}" python3 -I - <<'PY' || { echo "FAIL: mutant ${tried} (${name}): its text is not in the file exactly once" >&2; exit 1; }
+  FIND="${find_text}" REPL="${replace_text}" FILE="${file}" python3 -I - <<'PY' || { if anchors_only; then anchors_stale "${name}" "its text is not in ${orig} exactly once"; continue; fi; echo "FAIL: mutant ${tried} (${name}): its text is not in the file exactly once" >&2; exit 1; }
 import os, sys
 f = os.environ["FILE"]
 s = open(f).read()
@@ -108,7 +115,11 @@ if s.count(find) != 1:
     sys.exit(1)
 open(f, "w").write(s.replace(find, repl))
 PY
-  if cmp -s "${file}" "${orig}"; then echo "FAIL: mutant ${tried} (${name}) changed nothing" >&2; exit 1; fi
+  if cmp -s "${file}" "${orig}"; then
+    if anchors_only; then anchors_stale "${name}" "the mutant changed nothing"; continue; fi
+    echo "FAIL: mutant ${tried} (${name}) changed nothing" >&2; exit 1
+  fi
+  if anchors_only; then anchors_ok; continue; fi
   "${BASH}" -n "${WORK}/m${tried}/install-godot.sh" || { echo "FAIL: mutant ${tried} (${name}) does not parse" >&2; exit 1; }
   if run_smoke "${WORK}/m${tried}/install-godot.sh" "${WORK}/m${tried}/godot-sha512.txt" "${WORK}/m${tried}/Dockerfile"; then
     echo "FAIL: mutant survived (the smoke passed): ${name}" >&2; exit 1
@@ -116,6 +127,7 @@ PY
   if grep -q "^FAIL: ${id} " "${WORK}/smoke.log"; then killed=$((killed + 1)); echo "  killed: ${name} (${id})"
   else echo "FAIL: mutant ${name} failed the smoke, but not on ${id}:" >&2; grep '^FAIL' "${WORK}/smoke.log" >&2; exit 1; fi
 done <<<"${MUTANTS}"
+if anchors_only; then anchors_finish godot-install "exactly once"; fi
 
 EXPECTED=34
 [[ "${tried}" == "${EXPECTED}" && "${killed}" == "${EXPECTED}" ]] || { echo "FAIL: ${tried} mutants tried and ${killed} killed, expected ${EXPECTED}" >&2; exit 1; }
