@@ -91,6 +91,8 @@ open(path, "w").write(text)
 PY
   then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
   if anchors_only; then anchors_ok; continue; fi
+  # The parse sweep: a script mutant must parse (a TypeScript one must build, below), so a kill is never a crash.
+  if [[ "${file}" == *.mjs ]] && ! node --check "${WORK}/tree/${file}" 2>"${WORK}/check.log"; then broken+=("${name} (does not parse)"); cat "${WORK}/check.log"; continue; fi
   if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; continue; fi
   # The mutant is in what was built (or, for a script, in the file run): the replacement is there and the original not.
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
