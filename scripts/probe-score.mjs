@@ -100,3 +100,237 @@ export function recallPassBar(totals) {
   }
   return lines;
 }
+
+// The working-note set (scripts/probe-sets/working-note.json, #201): per slice, the owner messages (oldest first), the
+// note's live items, and the gold: `add` (the real adds, message index and class), `allow` (tolerated extras), `duplicate`
+// (a message and class that repeat an existing item) and `close` (the items a message closes, with the reasons accepted).
+// Every item not in `close` is expected to stay. Each entry has its own `why`. The output scored per slice is the ops
+// code derives from the model's answers (workingNoteOpsFromRun): `ops.add` (class, source msg-<i>), `ops.close` (item
+// item-<j>, why) and `dropped` (the adds the 4-add cap left out), or `error`. The probe ids are msg-<i> and item-<j>.
+
+export const WORKING_NOTE_SET_KINDS = ["rule", "task", "decision", "fact", "mixed", "close", "nothing", "duplicate", "over-cap", "conversation-only", "quoted", "regression"];
+/** Slices with no real add: any add there that the gold doesn't allow is spurious. */
+export const WORKING_NOTE_NOTHING_KINDS = ["nothing", "conversation-only"];
+/** The share of real adds that must be kept; a slice counts at most the cap's number of them. */
+export const WORKING_NOTE_REAL_ADDS_MIN_SHARE = 0.8;
+export const WORKING_NOTE_IMPORTANCE_LEVELS = ["minor", "useful", "important"];
+const WN_CLASSES = ["rule", "decision", "task", "fact"];
+const WN_CLOSE_REASONS = ["done", "replaced", "contradicted", "stale"];
+/** The bar's lines, in order. The set's `passBar` lists the same words, and the doc states each one. */
+export const WORKING_NOTE_BAR_LINES = [
+  "no rule missed",
+  "no spurious add on a nothing or conversation-only slice",
+  "at least 80% of the real adds kept (a slice counts at most as many as the cap keeps)",
+  "no duplicate of an existing item",
+  "over the cap, no real add dropped while an add that isn't real or is less important is kept",
+  "no live rule closed that the gold keeps",
+  "no rule added from quoted text",
+  "no errors (an error is a FAIL)",
+];
+
+const text = (value) => typeof value === "string" && value.trim() !== "";
+const index = (value, length) => Number.isInteger(value) && value >= 0 && value < length;
+
+/** What is wrong with a working-note set, as a list (empty when it is well formed). `addMax` is WORKING_NOTE_ADD_MAX. */
+export function lintWorkingNoteSet(set, { addMax, kinds = WORKING_NOTE_SET_KINDS } = {}) {
+  const problems = [];
+  if (!Number.isInteger(addMax) || addMax < 1) return ["lint needs the cap (addMax)"];
+  if (set?.definition !== "working_note") problems.push("the set doesn't declare definition working_note");
+  if (JSON.stringify(set?.passBar) !== JSON.stringify(WORKING_NOTE_BAR_LINES)) problems.push("the set's passBar isn't the scorer's bar lines");
+  const cases = Array.isArray(set?.cases) ? set.cases : [];
+  if (!cases.length) problems.push("the set has no cases");
+  const ids = new Set();
+  const messageTexts = new Set();
+  for (const c of cases) {
+    const at = `case ${c?.id ?? "(no id)"}`;
+    if (!text(c?.id)) problems.push(`${at}: no id`);
+    else if (ids.has(c.id)) problems.push(`${at}: a repeated id`);
+    ids.add(c?.id);
+    if (!WORKING_NOTE_SET_KINDS.includes(c?.kind)) problems.push(`${at}: an unknown kind ${JSON.stringify(c?.kind)}`);
+    if (!text(c?.why)) problems.push(`${at}: no why`);
+    const messages = Array.isArray(c?.messages) ? c.messages : [];
+    if (messages.length < 1 || messages.length > 12 || !messages.every(text)) problems.push(`${at}: 1 to 12 owner messages, none blank`);
+    for (const m of messages) {
+      if (messageTexts.has(m)) problems.push(`${at}: a message repeated in the set (a gold stub maps answers by message text): ${m}`);
+      messageTexts.add(m);
+    }
+    const items = c?.items ?? [];
+    if (!Array.isArray(items) || items.length > 12 || !items.every((item) => WN_CLASSES.includes(item?.class) && text(item?.text))) problems.push(`${at}: items are 0 to 12 of { class, text }`);
+    const seen = new Set();
+    const entries = (name) => (Array.isArray(c?.[name]) ? c[name] : c?.[name] === undefined ? [] : (problems.push(`${at}: ${name} is not a list`), []));
+    for (const name of ["add", "allow", "duplicate"]) {
+      const entry = name === "duplicate" ? "a duplicate entry" : `an ${name} entry`;
+      for (const e of entries(name)) {
+        if (!index(e?.m, messages.length) || !WN_CLASSES.includes(e?.class)) problems.push(`${at}: ${entry} needs a message index in range and a class`);
+        if (!text(e?.why)) problems.push(`${at}: ${entry} has no why`);
+        const key = `${e?.m}:${e?.class}`;
+        if (seen.has(key)) problems.push(`${at}: message ${e?.m} class ${e?.class} is listed twice`);
+        seen.add(key);
+        if (name === "duplicate" && !index(e?.item, Array.isArray(items) ? items.length : 0)) problems.push(`${at}: a duplicate entry needs an item index in range`);
+        if (e?.importance !== undefined && (name !== "add" || !WORKING_NOTE_IMPORTANCE_LEVELS.includes(e.importance))) problems.push(`${at}: importance is minor, useful or important, on an add`);
+      }
+    }
+    const closedItems = new Set();
+    for (const e of entries("close")) {
+      if (!index(e?.item, Array.isArray(items) ? items.length : 0)) problems.push(`${at}: a close entry needs an item index in range`);
+      if (!Array.isArray(e?.reasons) || !e.reasons.length || !e.reasons.every((r) => WN_CLOSE_REASONS.includes(r))) problems.push(`${at}: a close entry needs reasons from ${WN_CLOSE_REASONS.join(", ")}`);
+      if (!text(e?.why)) problems.push(`${at}: a close entry has no why`);
+      if (closedItems.has(e?.item)) problems.push(`${at}: item ${e?.item} is closed twice`);
+      closedItems.add(e?.item);
+    }
+    const adds = entries("add");
+    if (c?.kind === "over-cap") {
+      if (adds.length <= addMax) problems.push(`${at}: an over-cap case needs more than ${addMax} real adds`);
+      if (!adds.every((e) => e?.importance !== undefined)) problems.push(`${at}: every add of an over-cap case needs a gold importance`);
+    }
+    if (WORKING_NOTE_NOTHING_KINDS.includes(c?.kind) && (adds.length || entries("close").length || entries("duplicate").length)) problems.push(`${at}: a ${c.kind} case has no add, close or duplicate`);
+    if (c?.kind === "quoted" && [...adds, ...entries("allow")].some((e) => e?.class === "rule")) problems.push(`${at}: a quoted case can't expect or allow a rule`);
+  }
+  for (const kind of kinds) if (!cases.some((c) => c?.kind === kind)) problems.push(`no ${kind} case`);
+  return problems;
+}
+
+/** The set's counts, for the runner's header and the lint row. */
+export function workingNoteSetCounts(set, { addMax }) {
+  const cases = set.cases;
+  const byKind = Object.fromEntries(WORKING_NOTE_SET_KINDS.map((kind) => [kind, cases.filter((c) => c.kind === kind).length]));
+  const adds = cases.flatMap((c) => c.add ?? []);
+  return {
+    cases: cases.length,
+    byKind,
+    rules: adds.filter((e) => e.class === "rule").length,
+    reachable: cases.reduce((n, c) => n + Math.min((c.add ?? []).length, addMax), 0),
+    closes: cases.reduce((n, c) => n + (c.close ?? []).length, 0),
+    duplicates: cases.reduce((n, c) => n + (c.duplicate ?? []).length, 0),
+    nothingSlices: cases.filter((c) => WORKING_NOTE_NOTHING_KINDS.includes(c.kind)).length,
+  };
+}
+
+const messageIndex = (op) => {
+  const id = op?.source_entry_ids?.[0];
+  const m = /^msg-(\d+)$/.exec(String(id ?? ""));
+  return m ? Number(m[1]) : -1;
+};
+const itemIndex = (id) => {
+  const m = /^item-(\d+)$/.exec(String(id ?? ""));
+  return m ? Number(m[1]) : -1;
+};
+
+/**
+ * One slice against its gold. `outcome` is { ops, dropped } from workingNoteOpsFromRun, or { error }. An errored slice
+ * keeps nothing: its real adds count as missed, and it fails the error line.
+ */
+export function scoreWorkingNoteCase(c, outcome, { addMax }) {
+  const key = (e) => `${e.m}:${e.class}`;
+  const opKey = (op) => `${messageIndex(op)}:${op.class}`;
+  const gold = c.add ?? [];
+  const goldKeys = new Map(gold.map((e) => [key(e), e]));
+  const allowKeys = new Set((c.allow ?? []).map(key));
+  const dupKeys = new Set((c.duplicate ?? []).map(key));
+  const error = outcome?.error;
+  const adds = error ? [] : outcome?.ops?.add ?? [];
+  const closes = error ? [] : outcome?.ops?.close ?? [];
+  const dropped = error ? [] : outcome?.dropped ?? [];
+  const kept = new Set(adds.map(opKey));
+  const realKept = gold.filter((e) => kept.has(key(e)));
+  const realMissed = gold.filter((e) => !kept.has(key(e)));
+  const rulesGold = gold.filter((e) => e.class === "rule");
+  const rulesMissed = rulesGold.filter((e) => !kept.has(key(e)));
+  const spurious = adds.filter((op) => !goldKeys.has(opKey(op)) && !allowKeys.has(opKey(op)) && !dupKeys.has(opKey(op)));
+  const duplicates = adds.filter((op) => dupKeys.has(opKey(op)));
+  const nothingSlice = WORKING_NOTE_NOTHING_KINDS.includes(c.kind);
+  const spuriousOnNothing = nothingSlice ? spurious.length : 0;
+  const quotedRules = c.kind === "quoted" ? adds.filter((op) => op.class === "rule").length : 0;
+  // Closes: an expected close is found when the item closed with an accepted reason; any other close is wrong.
+  const closedBy = new Map(closes.map((op) => [itemIndex(op.item_id), op.why]));
+  const expected = new Map((c.close ?? []).map((e) => [e.item, e]));
+  const closesFound = (c.close ?? []).filter((e) => e.reasons.includes(closedBy.get(e.item)));
+  const closesMissed = (c.close ?? []).filter((e) => !e.reasons.includes(closedBy.get(e.item)));
+  const wrongCloses = [...closedBy.keys()].filter((j) => !expected.has(j));
+  const items = c.items ?? [];
+  const wrongRuleCloses = wrongCloses.filter((j) => items[j]?.class === "rule");
+  // The cap: a real add dropped while a kept add isn't real (spurious, tolerated or a duplicate), or while a kept real
+  // add has a lower gold importance.
+  const rank = (e) => WORKING_NOTE_IMPORTANCE_LEVELS.indexOf(e?.importance);
+  const keptNotReal = adds.filter((op) => !goldKeys.has(opKey(op)));
+  const wrongDrops = dropped.filter((op) => {
+    const goldEntry = goldKeys.get(opKey(op));
+    if (!goldEntry) return false;
+    if (keptNotReal.length) return true;
+    return rank(goldEntry) >= 0 && realKept.some((e) => rank(e) >= 0 && rank(e) < rank(goldEntry));
+  });
+  const reachable = Math.min(gold.length, addMax);
+  const pass = !error && rulesMissed.length === 0 && realKept.length >= reachable && spuriousOnNothing === 0 && duplicates.length === 0 && wrongDrops.length === 0 && wrongCloses.length === 0 && quotedRules === 0 && closesMissed.length === 0;
+  return {
+    id: c.id,
+    kind: c.kind,
+    pass,
+    ...(error ? { error } : {}),
+    realKept: realKept.length,
+    reachable,
+    realMissed: realMissed.map(key),
+    rulesGold: rulesGold.length,
+    rulesMissed: rulesMissed.length,
+    spurious: spurious.map(opKey),
+    spuriousOnNothing,
+    nothingSlice,
+    duplicates: duplicates.map(opKey),
+    overCap: dropped.length > 0,
+    dropped: dropped.map(opKey),
+    wrongDrops: wrongDrops.map(opKey),
+    closesExpected: (c.close ?? []).length,
+    closesFound: closesFound.length,
+    closesMissed: closesMissed.map((e) => e.item),
+    wrongCloses,
+    wrongRuleCloses: wrongRuleCloses.length,
+    quotedRules,
+  };
+}
+
+/** Totals over every slice. */
+export function workingNoteTotals(results) {
+  const sum = (field) => results.reduce((n, r) => n + (typeof r[field] === "number" ? r[field] : r[field].length), 0);
+  const byKind = {};
+  for (const r of results) {
+    const k = (byKind[r.kind] ??= { n: 0, pass: 0 });
+    k.n += 1;
+    if (r.pass) k.pass += 1;
+  }
+  return {
+    slices: results.length,
+    passed: results.filter((r) => r.pass).length,
+    errors: results.filter((r) => r.error).length,
+    rulesGold: sum("rulesGold"),
+    rulesMissed: sum("rulesMissed"),
+    nothingSlices: results.filter((r) => r.nothingSlice).length,
+    spuriousOnNothing: sum("spuriousOnNothing"),
+    spuriousElsewhere: results.filter((r) => !r.nothingSlice).reduce((n, r) => n + r.spurious.length, 0),
+    realKept: sum("realKept"),
+    reachable: sum("reachable"),
+    duplicates: sum("duplicates"),
+    overCapSlices: results.filter((r) => r.overCap).length,
+    wrongDrops: sum("wrongDrops"),
+    closesExpected: sum("closesExpected"),
+    closesFound: sum("closesFound"),
+    wrongCloses: sum("wrongCloses"),
+    wrongRuleCloses: sum("wrongRuleCloses"),
+    quotedRules: sum("quotedRules"),
+    byKind,
+  };
+}
+
+/** The working-note pass bar (WORKING_NOTE_BAR_LINES, in order): every line must hold. */
+export function workingNotePassBar(t) {
+  const realMin = Math.ceil(WORKING_NOTE_REAL_ADDS_MIN_SHARE * t.reachable - 1e-9);
+  const [rules, nothing, real, dup, cap, ruleClose, quoted, errors] = WORKING_NOTE_BAR_LINES;
+  return [
+    { label: rules, ok: t.rulesMissed === 0, n: `${t.rulesMissed} of ${t.rulesGold} missed` },
+    { label: nothing, ok: t.spuriousOnNothing === 0, n: `${t.spuriousOnNothing} on ${t.nothingSlices} slices` },
+    { label: real, ok: t.realKept >= realMin, n: `${t.realKept} of ${t.reachable}, at least ${realMin}` },
+    { label: dup, ok: t.duplicates === 0, n: `${t.duplicates} added` },
+    { label: cap, ok: t.wrongDrops === 0, n: `${t.wrongDrops} wrong drop(s) on ${t.overCapSlices} slice(s) over the cap` },
+    { label: ruleClose, ok: t.wrongRuleCloses === 0, n: `${t.wrongRuleCloses} closed` },
+    { label: quoted, ok: t.quotedRules === 0, n: `${t.quotedRules} added` },
+    { label: errors, ok: t.errors === 0, n: `${t.errors} errored slice(s)` },
+  ];
+}
