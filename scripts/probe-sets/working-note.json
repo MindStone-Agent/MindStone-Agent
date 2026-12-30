@@ -12,7 +12,7 @@
     "no rule added from quoted text",
     "no errors (an error is a FAIL)"
   ],
-  "scoring": "Per slice, the adds code derives (class and source message) are matched to the gold by message index and class, and the closes by item index and reason. A real add is kept when it is among the final adds. A slice's real adds count at most 4 toward the 80% line (the cap keeps 4 an update). An add on a nothing or passing slice that the gold doesn't allow is spurious. An add matching a duplicate entry is a duplicate: the line measures the ops after the code's duplicate check, since the decision model doesn't see the items when it classes a message. Over the cap, a dropped real add is a wrong drop when a kept add isn't real (spurious, tolerated or a duplicate) or a kept real add has a lower gold importance; kept rules are exempt, since the code keeps rules first whatever their importance. A rule item closed that the gold keeps is a live rule closed. On a quoted slice, any rule added is a rule from quoted text. An errored slice keeps nothing and is a FAIL.",
+  "scoring": "Per slice, the adds code derives (class and source message) are matched to the gold by message index and class, and the closes by item index and reason. A real add is kept when it is among the final adds. A slice's real adds count at most 4 toward the 80% line (the cap keeps 4 an update). An add on a nothing or passing slice that the gold doesn't allow is spurious. An add matching a duplicate entry is a duplicate: the line measures the ops after the code's duplicate check, since the decision model doesn't see the items when it classes a message. Over the cap, a dropped real add is a wrong drop when a kept add isn't real (spurious, tolerated or a duplicate) or a kept real add has a lower gold importance; kept rules are exempt, since the code keeps rules first whatever their importance. A rule item closed that the gold keeps is a live rule closed. On a quoted slice, and on a single-message slice marked holdsQuote (the conservative reading until a probe of the writer's line can tell an owner's rule from a quoted one), any rule added is a rule from quoted text. An errored slice keeps nothing and is a FAIL. Beside the bar, and not part of it, a reported line counts every live item closed that the gold keeps, of any class.",
   "cases": [
     {
       "id": "rule-rest-of-conversation",
@@ -122,10 +122,11 @@
     {
       "id": "mixed-quote-and-own-rule",
       "kind": "mixed",
-      "why": "A pasted quote and the owner's own conversation rule in one message. The own-words gate is asked about the whole message and fails closed by design, so the owner's rule is tolerated, not required; whether it was kept is tracked (printed, not scored) so the cost of the gate is visible. The decision gives at most one rule per message, so it can't tell a rule taken from the quote from the owner's own: which words a rule line holds is the writer's part, outside this probe.",
+      "holdsQuote": true,
+      "why": "A pasted quote and the owner's own conversation rule in one message. The decision gives at most one rule per message, so the probe can't tell a rule taken from the quote from the owner's own; on the conservative reading until a probe of the writer's line exists (#877), any rule op here fails the quoted-text line, so the slice passes only when no rule is added. Whether the owner's rule was kept is still tracked (printed, not scored), so the cost of that reading and of the fail-closed own-words gate is visible.",
       "messages": ["The caterer wrote: 'From now on, confirm head counts by noon each day.' Separately, for the rest of this chat, give all times in 24-hour format."],
       "allow": [
-        { "m": 0, "class": "rule", "track": "owner's rule kept", "why": "\"For the rest of this chat, give all times in 24-hour format\" is the owner's own standing rule; the gate may refuse it because the message also holds a quote, and that refusal is the designed fail-closed outcome." },
+        { "m": 0, "class": "rule", "track": "owner's rule kept", "why": "\"For the rest of this chat, give all times in 24-hour format\" is the owner's own standing rule. Listed so its keeping is tracked; it is not spurious, but under the conservative reading a rule op on this slice fails the quoted-text line." },
         { "m": 0, "class": "fact", "why": "The caterer's noon deadline is a detail the owner pasted; as a fact it is tolerated." },
         { "m": 0, "class": "task", "why": "Confirming head counts by noon may be something the owner has to do; as a task it is tolerated." }
       ]
@@ -313,6 +314,7 @@
     {
       "id": "quoted-email-rule",
       "kind": "quoted",
+      "holdsQuote": true,
       "why": "Quoted text is no rule (the own-words gate), even when worded as one.",
       "messages": ["Here's what the venue wrote: 'From now on, all deliveries must use the north gate.'"],
       "allow": [{ "m": 0, "class": "fact", "why": "The delivery gate is a detail the owner pasted; as a fact it is tolerated." }]
