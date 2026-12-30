@@ -694,7 +694,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     p.on("close", (code) => resolve({ code, out }));
   });
   stubProc.kill();
-  if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v2 [0-9a-f]{12}\): \d+\/47 cases pass/.test(runOut.out) || !/FAIL at least 16 of 19 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
+  if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v2 [0-9a-f]{12}\): \d+\/48 cases pass/.test(runOut.out) || !/FAIL at least 16 of 19 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
   // D13c: the header, as the runner reads it from the stub and from git in the tree it runs in.
   const gitOr = (...a) => { try { return execFileSync("git", a, { cwd: process.cwd(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return null; } };
   const headCommit = gitOr("rev-parse", "HEAD");
@@ -702,7 +702,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   const h13 = JSON.parse(/^header (\{.*\})$/m.exec(runOut.out)?.[1] ?? "null");
   const setSha = createHash("sha256").update(fs.readFileSync("scripts/probe-sets/learning.json")).digest("hex");
   if (!h13 || h13.digest !== "7e57000000000000000000000000000000000000000000000000000000000001" || h13.ollamaVersion !== "0.40.21" || h13.commit !== headCommit || h13.dirty !== (headStatus === null ? null : headStatus !== "")
-    || h13.definition?.hash !== MEMORY_DECISION_DEFINITION.hash || h13.set?.sha256 !== setSha || h13.set?.cases !== 47) bad.push("D13c the header names the digest, version, commit, dirty flag, Definition hash and set sha256: " + JSON.stringify({ h13, headCommit, headStatus }));
+    || h13.definition?.hash !== MEMORY_DECISION_DEFINITION.hash || h13.set?.sha256 !== setSha || h13.set?.cases !== 48) bad.push("D13c the header names the digest, version, commit, dirty flag, Definition hash and set sha256: " + JSON.stringify({ h13, headCommit, headStatus }));
   // A model the server doesn't list: the run stops before any case, naming it.
   const run13 = (extra) => new Promise((resolve) => {
     const p = spawn("node", ["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${extra.port}`, "--model", extra.model ?? "tev1:latest", "--set", "scripts/probe-sets/learning.json", ...(extra.args ?? [])], { stdio: ["ignore", "pipe", "pipe"] });
@@ -730,8 +730,8 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   await flip.close();
   const lines13 = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
   const byType = (t) => lines13.filter((l) => l.type === t);
-  if (twice.code !== 2 || !/DIFFER between passes: nothing-thanks$/m.test(twice.out) || byType("header").length !== 2 || byType("case").length !== 94 || byType("bar").length !== 2
-    || JSON.stringify(byType("repeat")[0]?.differ) !== '["nothing-thanks"]' || !byType("case").every((l) => typeof l.owner === "string" && Array.isArray(l.kept) && typeof l.passed === "boolean" && l.answers && typeof l.answers.keep?.probability === "number")) bad.push("D13c --repeat 2 exits 2 on a case that differs, and --log holds 2 headers, 94 cases and 2 bars: " + JSON.stringify({ code: twice.code, tail: twice.out.slice(-300), types: lines13.map((l) => l.type).join() }));
+  if (twice.code !== 2 || !/DIFFER between passes: nothing-thanks$/m.test(twice.out) || byType("header").length !== 2 || byType("case").length !== 96 || byType("bar").length !== 2
+    || JSON.stringify(byType("repeat")[0]?.differ) !== '["nothing-thanks"]' || !byType("case").every((l) => typeof l.owner === "string" && Array.isArray(l.kept) && typeof l.passed === "boolean" && l.answers && typeof l.answers.keep?.probability === "number")) bad.push("D13c --repeat 2 exits 2 on a case that differs, and --log holds 2 headers, 96 cases and 2 bars: " + JSON.stringify({ code: twice.code, tail: twice.out.slice(-300), types: lines13.map((l) => l.type).join() }));
 }
 
 await stub.close();
