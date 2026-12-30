@@ -32,6 +32,7 @@ import {
   getMindStoneChannelCatalog,
   getMindStoneDoctorReport,
   sandboxProjectDoctorResult,
+  sandboxGodotDoctorResult,
   getMindStoneSystemStatus,
   getSqliteMemoryIndexStats,
   maintainSqliteMemoryIndex,
@@ -2422,9 +2423,11 @@ async function main(): Promise<void> {
     // The background decision model (#317 phase 2): the decision probe, with its full 120 s (a cold load is slow).
     const learningProbe = await probeLearningDecisionModel(loaded.config, { agentDir: loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir, timeoutMs: DECISION_PROBE_TIMEOUT_MS });
     // The project folder (#613): asked of the sandbox on a stack (in the gateway's container); nothing otherwise.
-    const sandboxProjectResult = await sandboxProjectDoctorResult(process.env);
+    // Godot in the sandbox (#656): godot --version asked of the sandbox, at the same time.
+    const [sandboxProjectResult, sandboxGodotResult] = await Promise.all([sandboxProjectDoctorResult(process.env), sandboxGodotDoctorResult(process.env)]);
     const report = getMindStoneDoctorReport({
       ...(sandboxProjectResult ? { sandboxProjectResult } : {}),
+      ...(sandboxGodotResult ? { sandboxGodotResult } : {}),
       providerDiscovery: {
         providerCount: discovery.providers.length,
         modelCount: discovery.models.length,

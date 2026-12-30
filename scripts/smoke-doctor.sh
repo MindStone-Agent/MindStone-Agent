@@ -357,4 +357,76 @@ line="$(MINDSTONE_PROJECT_DIR=/home/dev/game ./scripts/mindstone doctor 2>&1 | g
 if [[ -n "$line" ]]; then echo "FAIL: (D7) a native install has no project line"; exit 1; fi
 echo "ok: (D7) a native install has no project line"
 
+# Godot in the sandbox (#656): the doctor runs `godot --version` in the sandbox (POST /v1/exec, a stand-in here, which
+# records what it was asked) and reports one of three states. DG1 a version; DG2 none (the command isn't found); DG3 a
+# refusal (ENOPROJECT), DG4 the command timing out in the sandbox, DG5 a sandbox that doesn't answer in time and DG6 one
+# that is down: each "couldn't be checked", never "no Godot"; DG7 a native install has no Godot line.
+GODOT_STUB_PORT="$(( ${MINDSTONE_SMOKE_PORT_BASE:-19800} + 148 ))"
+GODOT_STATE="$TMP_DIR/godot-state"; GODOT_ASKED="$TMP_DIR/godot-asked.json"
+SANDBOX_TOKEN="$(cat "$TMP_DIR/sandbox-token")" GODOT_STATE="$GODOT_STATE" GODOT_ASKED="$GODOT_ASKED" PORT="$GODOT_STUB_PORT" node -e '
+const fs = require("fs");
+const b64 = (s) => Buffer.from(s).toString("base64");
+require("http").createServer((req, res) => {
+  let body = "";
+  req.on("data", (d) => { body += d; });
+  req.on("end", () => {
+    if (req.method !== "POST" || req.url !== "/v1/exec" || req.headers.authorization !== `Bearer ${process.env.SANDBOX_TOKEN}`) { res.writeHead(401); return res.end("{}"); }
+    fs.writeFileSync(process.env.GODOT_ASKED, body);
+    const state = fs.readFileSync(process.env.GODOT_STATE, "utf8").trim();
+    if (state === "refused") { res.writeHead(503, { "content-type": "application/json" }); return res.end(JSON.stringify({ error: "sandbox: the project folder is not mounted as expected", code: "ENOPROJECT" })); }
+    if (state === "hang") { res.writeHead(200, { "content-type": "application/x-ndjson" }); res.flushHeaders(); return; }
+    res.writeHead(200, { "content-type": "application/x-ndjson" });
+    const lines = [{ k: 1 }];
+    if (state === "version") lines.push({ o: b64("4.8.stable.official.6b1d9928d\n") }, { exit: 0 });
+    if (state === "none") lines.push({ o: b64("bash: line 1: godot: command not found\n") }, { exit: 127 });
+    if (state === "timeout") lines.push({ timeout: 10 });
+    res.end(lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+  });
+}).listen(Number(process.env.PORT), "127.0.0.1");
+' &
+godot_stub=$!
+trap 'kill "$godot_stub" "$sandbox_stub" "$systemone_pid" >/dev/null 2>&1 || true; rm -rf "$TMP_DIR"' EXIT
+for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$GODOT_STUB_PORT") 2>/dev/null && break; sleep 0.1; done
+# The doctor's Godot line as `mindstone doctor` builds it (sandboxGodotDoctorResult, then getMindStoneDoctorReport), asking
+# the stand-in with plain fetch, as for the project lines above. GODOT_TIMEOUT_MS shortens the wait for DG5 only.
+cat >"$TMP_DIR/godot-doctor.mjs" <<'JS'
+import { pathToFileURL } from "node:url";
+const core = await import(pathToFileURL(`${process.cwd()}/packages/mindstone-core/dist/index.js`).href);
+const timeout = process.env.GODOT_TIMEOUT_MS ? { timeoutMs: Number(process.env.GODOT_TIMEOUT_MS) } : {};
+const sandboxGodotResult = await core.sandboxGodotDoctorResult(process.env, { fetchImpl: fetch, ...timeout });
+const report = core.getMindStoneDoctorReport({ ...(sandboxGodotResult ? { sandboxGodotResult } : {}) });
+for (const check of report.checks) {
+  process.stdout.write(`[${check.severity}] ${check.id}: ${check.title}${check.detail ? `\n    ${check.detail}` : ""}\n`);
+}
+JS
+godot_doctor() { MINDSTONE_SANDBOX_TOKEN_FILE="$TMP_DIR/sandbox-token" MINDSTONE_SANDBOX_URL="http://127.0.0.1:$GODOT_STUB_PORT" "$@" node "$TMP_DIR/godot-doctor.mjs" 2>&1 | grep -E -A1 "sandbox\.godot" || true; }
+not_none() { if grep -q "No Godot in the sandbox image" <<<"$line"; then echo "FAIL: $1"; exit 1; fi; echo "ok: $1"; }
+echo version >"$GODOT_STATE"
+line="$(godot_doctor env)"; printf '%s\n' "$line"
+dcheck "(DG1) the sandbox has Godot: its version" '\[info\] sandbox\.godot: Godot in the sandbox: 4\.8\.stable\.official\.6b1d9928d'
+asked="$(node -e 'const b = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log([b.command, b.cwd, b.timeoutSeconds].join("|"))' "$GODOT_ASKED" 2>&1 || true)"
+if [[ "$asked" == "godot --version|/tmp|10" ]]; then echo "ok: (DG1) asked with the fixed command, from /tmp, with its own 10 s timeout"; else echo "FAIL: (DG1) asked with the fixed command, from /tmp, with its own 10 s timeout ($asked)"; exit 1; fi
+echo none >"$GODOT_STATE"
+line="$(godot_doctor env)"; printf '%s\n' "$line"
+dcheck "(DG2) no godot command in the sandbox: no Godot, and how to add it" '\[info\] sandbox\.godot: No Godot in the sandbox image \(install-stack\.sh --with-godot adds it\)'
+echo refused >"$GODOT_STATE"
+line="$(godot_doctor env)"; printf '%s\n' "$line"
+dcheck "(DG3) the sandbox refuses the command (ENOPROJECT): couldn't be checked, with the reason" "\\[warn\\] sandbox\\.godot: Whether the sandbox has Godot couldn't be checked \\(the sandbox refused godot --version \\(HTTP 503, ENOPROJECT\\)\\)"
+not_none "(DG3) and it isn't reported as no Godot"
+echo timeout >"$GODOT_STATE"
+line="$(godot_doctor env)"; printf '%s\n' "$line"
+dcheck "(DG4) the command times out in the sandbox: couldn't be checked, naming the timeout" "\\[warn\\] sandbox\\.godot: Whether the sandbox has Godot couldn't be checked \\(godot --version didn't finish within 10 s in the sandbox\\)"
+not_none "(DG4) and it isn't reported as no Godot"
+echo hang >"$GODOT_STATE"
+line="$(godot_doctor env GODOT_TIMEOUT_MS=1500)"; printf '%s\n' "$line"
+dcheck "(DG5) a sandbox that doesn't answer in time: couldn't be checked, naming the wait" "\\[warn\\] sandbox\\.godot: Whether the sandbox has Godot couldn't be checked \\(the sandbox didn't answer within 1\\.5 s\\)"
+not_none "(DG5) and it isn't reported as no Godot"
+kill "$godot_stub" 2>/dev/null || true; wait "$godot_stub" 2>/dev/null || true
+line="$(godot_doctor env)"; printf '%s\n' "$line"
+dcheck "(DG6) a sandbox that is down: couldn't be checked" "\\[warn\\] sandbox\\.godot: Whether the sandbox has Godot couldn't be checked \\(the sandbox can't be reached"
+not_none "(DG6) and it isn't reported as no Godot"
+line="$(./scripts/mindstone doctor 2>&1 | grep -E "sandbox\.godot" || true)"
+if [[ -n "$line" ]]; then echo "FAIL: (DG7) a native install has no Godot line"; exit 1; fi
+echo "ok: (DG7) a native install has no Godot line"
+
 echo "doctor smoke passed"

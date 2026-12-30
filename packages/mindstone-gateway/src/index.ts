@@ -386,6 +386,7 @@ import {
   stackAddressDoctorHosts,
   stackAddressDoctorResult,
   sandboxProjectDoctorResult,
+  sandboxGodotDoctorResult,
   type SandboxHookManager,
   probeMemoryEmbeddingProvider,
   displayEmbeddingUrl,
@@ -6265,8 +6266,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       if (!(error instanceof McpRegistryError)) throw error;
     }
     // The project folder (#613): what the sandbox has mounted, asked with its own short deadline.
-    const sandboxProjectResult = await sandboxProjectDoctorResult(process.env);
-    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals, ...(sandboxProjectResult ? { sandboxProjectResult } : {}) });
+    // Godot in the sandbox (#656): godot --version asked of the sandbox, at the same time.
+    const [sandboxProjectResult, sandboxGodotResult] = await Promise.all([sandboxProjectDoctorResult(process.env), sandboxGodotDoctorResult(process.env)]);
+    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals, ...(sandboxProjectResult ? { sandboxProjectResult } : {}), ...(sandboxGodotResult ? { sandboxGodotResult } : {}) });
     sendJson(res, 200, {
       ok: true,
       // The process that made this report (#555): a caller after a restart keeps only a report from the new one.
