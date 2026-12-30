@@ -19,8 +19,9 @@
 // the totals, the model's digest as the server lists it (GET /api/tags), the pass bar and the reported lines beside it
 // (not part of the bar). A set that isn't well formed is refused before anything is asked, and an errored slice is a
 // FAIL. --json-out writes the run as data: the bar, the reported lines, and per slice the raw answers, ops and score; a
-// path that can't be written is refused before anything is asked (exit 3). Exit codes: 0 every bar line holds, 1 a bar
-// line fails, 2 the set isn't well formed, 3 the --json-out path can't be written.
+// path that can't be written is refused before anything is asked (exit 3), and a write that fails after the run exits 3
+// too ("the run above was not recorded"). Exit codes: 0 every bar line holds, 1 a bar line fails, 2 the set isn't well
+// formed, 3 the --json-out path can't be written. The digest follows no redirect.
 //
 // --set runs a labelled probe set (the learning decision): per case the answers, the kinds kept, pass or fail
 // (strict: every expected kind kept and nothing outside expect and allowExtra; scripts/probe-score.mjs) and the
@@ -80,7 +81,8 @@ const recallFramings = () => {
 // isn't hex (at least 12 digits after an optional sha256: prefix).
 const modelDigest = async () => {
   try {
-    const response = await fetch(`${ollamaServerRoot(base)}/api/tags`, { signal: AbortSignal.timeout(10_000) });
+    // No redirect is followed (as the decision client follows none): the digest comes from the server named, or is unknown.
+    const response = await fetch(`${ollamaServerRoot(base)}/api/tags`, { redirect: "error", signal: AbortSignal.timeout(10_000) });
     if (!response.ok) return "unknown";
     const models = (await response.json())?.models;
     const entry = Array.isArray(models) ? models.find((m) => m?.name === model || m?.model === model) : undefined;
@@ -211,9 +213,10 @@ if (arg("set") && (setDefinition === "working_note" || (which === "working-note"
     process.exit(2);
   }
   // --json-out must be writable before anything is asked: a run that can't be recorded is refused (exit 3, not a bar failure).
+  // The check appends nothing, so a prior file keeps its content until this run's own write.
   if (arg("json-out")) {
     try {
-      writeFileSync(arg("json-out"), "");
+      writeFileSync(arg("json-out"), "", { flag: "a" });
     } catch (error) {
       console.error(`can't write --json-out ${arg("json-out")} (${error instanceof Error ? error.message : String(error)}); nothing was asked`);
       process.exit(3);
@@ -271,7 +274,12 @@ if (arg("set") && (setDefinition === "working_note" || (which === "working-note"
   for (const b of reported) console.log(`  REPORTED ${b.ok ? "PASS" : "FAIL"} ${b.label} (${b.n}; not a bar line)`);
   // --json-out <file>: the run as data, raw answers included, so a later scorer can re-score it without asking again.
   if (arg("json-out")) {
-    writeFileSync(arg("json-out"), `${JSON.stringify({ set: set.name, model, digest, definition: { name: def.name, version: def.version }, calibrated: false, bar: wnBar, reported, tracked: t.tracked, totals: t, slices: records }, null, 2)}\n`);
+    try {
+      writeFileSync(arg("json-out"), `${JSON.stringify({ set: set.name, model, digest, definition: { name: def.name, version: def.version }, calibrated: false, bar: wnBar, reported, tracked: t.tracked, totals: t, slices: records }, null, 2)}\n`);
+    } catch (error) {
+      console.error(`can't write --json-out ${arg("json-out")} (${error instanceof Error ? error.message : String(error)}); the run above was not recorded`);
+      process.exit(3);
+    }
   }
   process.exit(wnBar.every((line) => line.ok) ? 0 : 1);
 }
