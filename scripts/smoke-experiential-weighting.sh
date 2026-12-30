@@ -21,8 +21,15 @@
 #        the memory adds (said another way in the reply) and no shared words do not; the threshold is a parameter.
 #   U7c. The candidates: injected, then what the search showed or a read opened, one per memory, the fullest text the
 #        agent saw; search hits left out on a digest not measured for them; at most 12 asked a turn, injected first.
-#   U7d. On by default, the digest first: a classification skip is recorded only on a measured digest; on an unmeasured
-#        one nothing is asked or recorded and the turn's deferred reads count as reads.
+#   U7d. The queue with a measured table injected through its constructor: a classification skip is recorded only on a
+#        measured digest; a tag changed to an unmeasured digest (read anew each job) asks and records nothing and the
+#        turn's deferred reads count as reads; a digest measured for recall only asks no search hit; with the real,
+#        empty table the digest isn't asked for.
+#   U7e. The classification a turn's check runs under (the line index.ts passes to the queue): the same for a check that
+#        may run by default as for one on by hand; none when it can't run or classification is off.
+#   U8c. The run decision (useCheckRunFor, pure) in each state with an injected table: off; on by hand on any digest;
+#        by default only on a digest measured for recall (search hits only when measured for them), off with nothing
+#        measured, an unreadable or unmeasured digest, or an entry for another Definition.
 #   U8. Settings: the switch is three-state (false off, true on by hand, absent the per-digest default); true, or
 #       removing an explicit false, needs the advanced permission; false and removing true are free; the default-on
 #       writers are free to switch.
@@ -60,13 +67,15 @@
 #   G7. The use check on: one request per injected memory with only its state; only both-yes counts; event and log
 #       hold no text; usage ledger rows under experiential_weighting.
 #   G8. The admin API: the use check on needs the advanced permission; agentFeedback false removes the tool; doctor.
-#   G10. On by default per digest (a test table stands the stub's digest in for a measured one): a measured digest
-#        checks a default turn (the event names the digest and byDefault); another digest, /api/tags failing, and false
-#        don't; doctor says which, on the CLI and GET /admin/doctor.
-#   G11. Search hits and reads as candidates: a search hit the reply uses and depends on counts (via search, asked with
-#        the snippet shown); one it doesn't use doesn't; on a digest measured for recall only, search hits aren't asked;
-#        while the check runs a read is judged by it (a not-depended read doesn't count); with the check off a read
-#        counts as before (G3, and with the switch false at once).
+#   G10. The three states on the real path (the gateway's own table, nothing added): by default on an unmeasured digest
+#        the check stays off (no request, no event; with nothing measured the digest isn't even asked for), and so with
+#        /api/tags failing and with false; on, forced by hand, the check runs end to end on the same unmeasured digest
+#        (the event names it, byDefault false). Doctor says which, on the CLI and GET /admin/doctor.
+#   G10f. Data classification on the check's job: a Confidential turn, the decision model cleared for Internal only,
+#         records skipped_classification and asks the decision model nothing.
+#   G11. Search hits and reads as candidates (the check on by hand): a search hit the reply uses and depends on counts
+#        (via search, asked with the snippet shown); one it doesn't use doesn't; while the check runs a read is judged
+#        by it (a not-depended read doesn't count); with the check off a read counts as before (G3, G3b, G5c).
 # Binds gateway port base+82; the model stub picks a free port.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -108,10 +117,10 @@ const {
   weightingConversationKey, adminMayManageMemory, learnedMemoryOwnerKey, experientialStateProblem,
   recordLastRecalled, readLastRecalled,
   textHolds, holdTokens, readWeightingOutcome, USE_CHECK_ECHO_THRESHOLD, useCheckLive, useCheckDigestPassed, USE_CHECK_MEASURED,
-  experientialWeightingSwitch, ollamaModelDigest, upsertIsolatedProvider,
+  experientialWeightingSwitch, ollamaModelDigest, upsertIsolatedProvider, useCheckRunFor, useCheckNeedsDigest,
 } = core;
 const { consoleConversationSessionKey } = await import("./packages/mindstone-gateway/dist/index.js");
-const { memoryFeedbackToolForTurn, countMemoryRead, useCheckCandidates, ExperientialWeightingQueue } = await import("./packages/mindstone-gateway/dist/experiential-weighting.js");
+const { memoryFeedbackToolForTurn, countMemoryRead, useCheckCandidates, ExperientialWeightingQueue, useCheckTurnClassification } = await import("./packages/mindstone-gateway/dist/experiential-weighting.js");
 const { toolsStatement } = await import("./packages/mindstone-gateway/dist/pi-tools-statement-extension.js");
 const { isAdvancedChange } = await import("./packages/mindstone-gateway/dist/admin-api.js");
 const bad = [];
@@ -501,33 +510,89 @@ for (const [label, settings] of [["critical", { critical: true }], ["evergreen",
   const agentDir = process.env.PI_CODING_AGENT_DIR;
   const D = "e".repeat(64);
   const live = useCheckLive();
-  const prevTable = process.env.MINDSTONE_TEST_USE_CHECK_MEASURED;
-  process.env.MINDSTONE_TEST_USE_CHECK_MEASURED = JSON.stringify([{ tag: "stub/decider", digest: D, definition: { name: "experiential_weighting", version: 1, hash: live.hash }, bands: live.bands, echoThreshold: live.echoThreshold, commit: "u", measured: "u", groups: { recall: { falseUses: 0, notUses: 1, found: 1, goldUses: 1, records: ["u", "u"] } } }]);
-  const tagsFetch = (digest) => async () => new Response(JSON.stringify({ models: [{ name: "decider", model: "decider", digest }] }), { status: 200, headers: { "content-type": "application/json" } });
-  const run = async (digest, extra) => {
-    const asked = [];
-    const events = [];
-    const q = new ExperientialWeightingQueue({ decide: async () => { asked.push(1); throw new Error("not asked"); }, appendEvent: (ev) => events.push(ev), paths, fetchImpl: tagsFetch(digest) });
-    q.enqueue({ config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } } }, paths, sessionKey: "agent:default:u7d", agentId: "default", runId: "r-u7d", userEntry: { id: "u-u7d", role: "user", text: "Which notes matter?" }, assistantEntry: { id: "a-u7d", role: "assistant", text: "These." }, callerKey: "install-owner", injected: [{ id: "memory:memory/ew-cand-1.md", sourceId: "memory:memory/ew-cand-1.md", chunkId: "memory:memory/ew-cand-1.md#0", kind: "custom", text: "Candidate note 1." }], ...extra });
-    await q.idle();
-    return { asked, events };
-  };
-  const measured = await run(D, { classification: { skip: "above the decision model's level" } });
-  if (measured.asked.length || measured.events.at(-1)?.metadata?.outcome !== "skipped_classification" || measured.events.at(-1)?.metadata?.byDefault !== true || measured.events.at(-1)?.metadata?.digest !== D.slice(0, 12)) bad.push("U7d a measured digest's classification skip: " + JSON.stringify(measured.events.map((ev) => ev.metadata)));
-  const hitsBefore = readExperientialFields(resolveWeightableMemories(["memory:memory/ew-cand-2.md"], { paths }).get("memory:memory/ew-cand-2.md"), { paths }).hits ?? 0;
-  const unmeasured = await run("f".repeat(64), { classification: { skip: "above the decision model's level" }, shown: [{ via: "read", memory: { id: "memory:memory/ew-cand-2.md", sourceId: "memory:memory/ew-cand-2.md", chunkId: "memory:memory/ew-cand-2.md", kind: "custom", text: "Candidate note 2." } }], deferredReads: ["memory:memory/ew-cand-2.md"] });
-  const hitsAfter = readExperientialFields(resolveWeightableMemories(["memory:memory/ew-cand-2.md"], { paths }).get("memory:memory/ew-cand-2.md"), { paths }).hits ?? 0;
-  if (unmeasured.asked.length || unmeasured.events.length || hitsAfter !== hitsBefore + 1) bad.push("U7d an unmeasured digest: no event, nothing asked, the deferred read counted: " + JSON.stringify({ events: unmeasured.events.map((ev) => ev.metadata?.outcome), hitsBefore, hitsAfter }));
-  // With no measured digest at all (no table entry), a default turn doesn't ask for the digest.
-  delete process.env.MINDSTONE_TEST_USE_CHECK_MEASURED;
+  // A measured table injected through the queue's constructor (unit tests only; the gateway passes none, so it reads
+  // USE_CHECK_MEASURED, and nothing outside the code adds to that).
+  const entry = (digest, groups) => ({ tag: "stub/decider", digest, definition: { name: "experiential_weighting", version: 1, hash: live.hash }, bands: live.bands, echoThreshold: live.echoThreshold, commit: "u", measured: "u", groups });
+  const g = { falseUses: 0, notUses: 1, found: 1, goldUses: 1, records: ["u", "u"] };
+  const table = [entry(D, { recall: g })];
+  // One queue, the digest its fetch lists changed between turns (a tag pulled): each job reads it anew.
+  let listed = D;
+  let tagsAsked = 0;
+  const tagsFetch = async () => { tagsAsked += 1; return new Response(JSON.stringify({ models: [{ name: "decider", model: "decider", digest: listed }] }), { status: 200, headers: { "content-type": "application/json" } }); };
+  const asked = [];
+  const events = [];
+  const q = new ExperientialWeightingQueue({ decide: async ({ state }) => { asked.push(state.memory); return { answers: { used: { type: "noul", value: false, probability: 0.95, certain: true }, depended: { type: "noul", value: false, probability: 0.95, certain: true }, contradicted: { type: "noul", value: false, probability: 0.95, certain: true } }, requests: 1 }; }, appendEvent: (ev) => events.push(ev), paths, fetchImpl: tagsFetch, measuredTable: table });
+  const turn = (n, extra = {}) => ({ config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } } }, paths, sessionKey: `agent:default:u7d-${n}`, agentId: "default", runId: `r-u7d-${n}`, userEntry: { id: `u-u7d-${n}`, role: "user", text: "Which notes matter?" }, assistantEntry: { id: `a-u7d-${n}`, role: "assistant", text: "These." }, callerKey: "install-owner", injected: [{ id: "memory:memory/ew-cand-1.md", sourceId: "memory:memory/ew-cand-1.md", chunkId: "memory:memory/ew-cand-1.md#0", kind: "custom", text: "Candidate note 1." }], ...extra });
+  q.enqueue(turn(1, { classification: { skip: "above the decision model's level" } }));
+  await q.idle();
+  const e1 = events.at(-1)?.metadata;
+  if (asked.length || e1?.outcome !== "skipped_classification" || e1?.byDefault !== true || e1?.digest !== D.slice(0, 12)) bad.push("U7d a measured digest's classification skip: " + JSON.stringify(events.map((ev) => ev.metadata)));
+  // The tag now names an unmeasured digest: no event, nothing asked, the deferred read counted as a read.
+  listed = "f".repeat(64);
+  const n1 = events.length;
+  const hitsOf = () => readExperientialFields(resolveWeightableMemories(["memory:memory/ew-cand-2.md"], { paths }).get("memory:memory/ew-cand-2.md"), { paths }).hits ?? 0;
+  const hitsBefore = hitsOf();
+  q.enqueue(turn(2, { classification: { skip: "above the decision model's level" }, shown: [{ via: "read", memory: { id: "memory:memory/ew-cand-2.md", sourceId: "memory:memory/ew-cand-2.md", chunkId: "memory:memory/ew-cand-2.md", kind: "custom", text: "Candidate note 2." } }], deferredReads: ["memory:memory/ew-cand-2.md"] }));
+  await q.idle();
+  if (asked.length || events.length !== n1 || hitsOf() !== hitsBefore + 1) bad.push("U7d an unmeasured digest: no event, nothing asked, the deferred read counted: " + JSON.stringify({ events: events.slice(n1).map((ev) => ev.metadata?.outcome), hitsBefore, hitsAfter: hitsOf() }));
+  // Measured for recall only: the injected memory is asked, the search hit isn't (counted on the event).
+  listed = D;
+  q.enqueue(turn(3, { shown: [{ via: "search", memory: { id: "memory:memory/ew-cand-3.md", sourceId: "memory:memory/ew-cand-3.md", chunkId: "memory:memory/ew-cand-3.md#0", kind: "custom", text: "snippet 3" } }] }));
+  await q.idle();
+  const e3 = events.at(-1)?.metadata;
+  if (asked.length !== 1 || e3?.counts?.searchNotAsked !== 1 || e3?.byDefault !== true || e3?.memories?.some((m) => m.via === "search")) bad.push("U7d a digest measured for recall only asks no search hit: " + JSON.stringify({ asked: asked.length, counts: e3?.counts }));
+  // With nothing measured (the real, empty table), a default turn doesn't ask for the digest.
   if (USE_CHECK_MEASURED.length === 0) {
-    let asked = 0;
-    const q = new ExperientialWeightingQueue({ decide: async () => { throw new Error("not asked"); }, appendEvent: () => undefined, paths, fetchImpl: async (...args) => { asked += 1; return tagsFetch(D)(...args); } });
-    q.enqueue({ config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } } }, paths, sessionKey: "agent:default:u7d2", agentId: "default", runId: "r-u7d2", userEntry: { id: "u-u7d2", role: "user", text: "Which notes matter?" }, assistantEntry: { id: "a-u7d2", role: "assistant", text: "These." }, callerKey: "install-owner", injected: [{ id: "memory:memory/ew-cand-1.md", sourceId: "memory:memory/ew-cand-1.md", chunkId: "memory:memory/ew-cand-1.md#0", kind: "custom", text: "Candidate note 1." }] });
-    await q.idle();
-    if (asked !== 0) bad.push(`U7d with no measured digest, /api/tags should not be asked (asked ${asked} times)`);
+    const before = tagsAsked;
+    const q0 = new ExperientialWeightingQueue({ decide: async () => { throw new Error("not asked"); }, appendEvent: () => undefined, paths, fetchImpl: tagsFetch });
+    q0.enqueue(turn(4));
+    await q0.idle();
+    if (tagsAsked !== before) bad.push(`U7d with no measured digest, /api/tags should not be asked (asked ${tagsAsked - before} times)`);
   }
-  if (prevTable === undefined) delete process.env.MINDSTONE_TEST_USE_CHECK_MEASURED; else process.env.MINDSTONE_TEST_USE_CHECK_MEASURED = prevTable;
+}
+
+// U7e. The classification a turn's check job runs under: the same for a check that may run by default as for one on
+// by hand (the line index.ts passes to the queue), none when the check can't run or classification is off.
+{
+  const { classificationPolicyFor } = core;
+  const loaded = classificationPolicyFor({ classification: { enabled: true, models: { clearance: [{ match: "*", level: "internal" }] } } });
+  const ledger = (level) => ({ level, labels: [], reasons: [], added: { level, reasons: [] } });
+  const classified = { loaded, ledger: ledger("confidential"), fullLedger: ledger("confidential") };
+  const forSettings = (settings) => useCheckTurnClassification({ classified, settings, sessionKey: "agent:default:u7e" });
+  const byDefault = forSettings({ on: true, byDefault: true, decisionModel: "stub/decider" });
+  const byHand = forSettings({ on: true, decisionModel: "stub/decider" });
+  if (!byDefault?.skip || !byHand?.skip) bad.push("U7e a Confidential turn's check is skipped, on by default as on by hand: " + JSON.stringify({ byDefault, byHand }));
+  if (forSettings({ on: false, decisionModel: "stub/decider" }) !== undefined || useCheckTurnClassification({ settings: { on: true, byDefault: true, decisionModel: "stub/decider" }, sessionKey: "s" }) !== undefined) bad.push("U7e none when the check can't run or classification is off");
+}
+
+// U8c. The run decision (pure), each state with an injected measured table.
+{
+  const live = useCheckLive();
+  const D = "a".repeat(64);
+  const S = "9".repeat(64);
+  const entry = (digest, groups, over = {}) => ({ tag: "x", digest, definition: { name: "experiential_weighting", version: 1, hash: live.hash }, bands: live.bands, echoThreshold: live.echoThreshold, commit: "u", measured: "u", groups, ...over });
+  const g = { falseUses: 0, notUses: 1, found: 1, goldUses: 1, records: ["u", "u"] };
+  const table = [entry(D, { recall: g }), entry(S, { recall: g, search: g })];
+  const decision = { name: "stub/decider", providerId: "stub", model: "decider", baseUrl: "http://127.0.0.1:9" };
+  const off = { on: false };
+  const hand = { on: true, decision };
+  const def = { on: true, byDefault: true, decision };
+  const read = (digest) => ({ ok: true, digest });
+  const unreadable = { ok: false, reason: "down" };
+  const cases = [
+    ["off", useCheckRunFor(off, read(D), table), { run: false, why: "off" }],
+    ["on by hand, unmeasured digest", useCheckRunFor(hand, read("b".repeat(64)), table), { run: true, byDefault: false, digest: "b".repeat(64), search: true }],
+    ["on by hand, nothing measured, digest unreadable", useCheckRunFor(hand, unreadable, []), { run: true, byDefault: false, search: true }],
+    ["default, nothing measured", useCheckRunFor(def, read(D), []), { run: false, why: "no_measured_digest" }],
+    ["default, digest unreadable", useCheckRunFor(def, unreadable, table), { run: false, why: "digest_unreadable" }],
+    ["default, digest not read", useCheckRunFor(def, undefined, table), { run: false, why: "digest_unreadable" }],
+    ["default, unmeasured digest", useCheckRunFor(def, read("b".repeat(64)), table), { run: false, why: "digest_not_measured" }],
+    ["default, measured for recall only", useCheckRunFor(def, read(D), table), { run: true, byDefault: true, digest: D, search: false }],
+    ["default, measured for both", useCheckRunFor(def, read(S), table), { run: true, byDefault: true, digest: S, search: true }],
+    ["default, an entry for another Definition", useCheckRunFor(def, read(D), [entry(D, { recall: g }, { definition: { name: "experiential_weighting", version: 1, hash: "0".repeat(64) } })]), { run: false, why: "digest_not_measured" }],
+  ];
+  for (const [label, got, want] of cases) if (JSON.stringify(got) !== JSON.stringify(want)) bad.push(`U8c ${label}: ` + JSON.stringify(got) + " not " + JSON.stringify(want));
+  if (useCheckNeedsDigest(def, []) || !useCheckNeedsDigest(def, table) || !useCheckNeedsDigest(hand, []) || useCheckNeedsDigest(off, table)) bad.push("U8c whether the digest is read: by hand always, by default only with something measured, off never");
 }
 
 // U8. Settings.
@@ -804,18 +869,10 @@ fi
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
 export STUB_EW_RECORD="${TEMP_RUNTIME}/stub.jsonl"
 : >"${STUB_EW_RECORD}"
-# G10, G11: the stub's /api/tags listing (absent until a row writes it: then the decision model has no digest), and a
-# test table standing two stub digests in for measured ones (tests only; doctor names it): one measured for recall
-# and search hits, one for recall only.
+# G10: the stub's /api/tags listing (absent until a row writes it: then the decision model has no digest). The
+# gateway reads the real measured table only; the smoke adds nothing to it.
 export STUB_EW_TAGS="${TEMP_RUNTIME}/tags.json"
-export EW_DIGEST_BOTH="$(printf 'b%.0s' $(seq 1 64))" EW_DIGEST_RECALL="$(printf 'c%.0s' $(seq 1 64))" EW_DIGEST_OTHER="$(printf 'd%.0s' $(seq 1 64))"
-MINDSTONE_TEST_USE_CHECK_MEASURED="$(node --input-type=module -e '
-import { useCheckLive, EXPERIENTIAL_WEIGHTING_DEFINITION as d } from "./packages/mindstone-core/dist/index.js";
-const live = useCheckLive();
-const g = { falseUses: 0, notUses: 1, found: 1, goldUses: 1, records: ["smoke", "smoke"] };
-const entry = (digest, groups) => ({ tag: "stub/decider", digest, definition: { name: d.name, version: d.version, hash: live.hash }, bands: live.bands, echoThreshold: live.echoThreshold, commit: "smoke", measured: "smoke", groups });
-console.log(JSON.stringify([entry(process.env.EW_DIGEST_BOTH, { recall: g, search: g }), entry(process.env.EW_DIGEST_RECALL, { recall: g })]));')"
-export MINDSTONE_TEST_USE_CHECK_MEASURED
+export EW_DIGEST_OTHER="$(printf 'd%.0s' $(seq 1 64))"
 node scripts/stub-experiential-weighting.mjs >"${TEMP_RUNTIME}/stub.json" &
 stub_pid=$!
 for _ in $(seq 1 50); do [[ -s "${TEMP_RUNTIME}/stub.json" ]] && break; sleep 0.1; done
@@ -861,7 +918,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
-import { runtimePathsFromEnv, parseMarkdown, experientialLogPath, EXPERIENTIAL_WEIGHTING_DEFINITION } from "./packages/mindstone-core/dist/index.js";
+import { runtimePathsFromEnv, parseMarkdown, experientialLogPath, EXPERIENTIAL_WEIGHTING_DEFINITION, USE_CHECK_MEASURED } from "./packages/mindstone-core/dist/index.js";
+const USE_CHECK_MEASURED_LENGTH = USE_CHECK_MEASURED.length;
 const root = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
 const paths = runtimePathsFromEnv();
 const configPath = `${root}/mindstone/config.json`;
@@ -1206,47 +1264,75 @@ const undoUnknown = await undoAs("20260101T000000000Z-00000001", "admin-b");
 const undoA2 = await undoAs(kayakEvent?.metadata?.learnedId, "admin-a");
 if (undoA1.status !== 200 || undoB2.status !== 404 || undoB2.body.error !== undoUnknown.body.error || undoA2.status !== 409) bad.push("G7b undo of an undone memory: " + JSON.stringify([undoA1, undoB2, undoUnknown, undoA2]));
 
-// G10. On by default per digest: the stub's /api/tags gives the decision model a digest; the test table measures two.
+// G10. The three states on the real path (the gateway's own measured table; the smoke adds nothing to it). The stub's
+// /api/tags gives the decision model an unmeasured digest.
 const setTags = (spec) => fs.writeFileSync(process.env.STUB_EW_TAGS, JSON.stringify(spec));
 const tagsFor = (digest) => setTags({ models: [{ name: "decider", model: "decider", digest }] });
-const checksSince = (n) => records().filter((r) => r.role === "check").length - n;
+const roleCount = (role) => records().filter((r) => r.role === role).length;
 const doctorCli = () => { try { return execFileSync("./scripts/mindstone", ["doctor"], { encoding: "utf8", env: process.env }).replace(/\n\s+/g, " "); } catch (error) { return String(error.stdout ?? "").replace(/\n\s+/g, " "); } };
 const ewLine = (doc) => doc.split("\n").filter((l) => /xperiential weighting: the automatic/.test(l)).join(" | ");
+const consoleEwLine = async () => (await fetch(`${process.env.BASE}/admin/doctor`, { headers: adminAs("admin-a") }).then((r) => r.json())).report?.checks?.find((c) => c.id === "memory.experientialWeighting");
+// Default, an unmeasured digest: the check stays off (no request, no event), and with nothing measured the job doesn't
+// even ask for the digest. Doctor (CLI and Console) reads it and says it hasn't passed.
 setConfig((c) => { delete c.memory.experientialWeighting; });
-tagsFor(process.env.EW_DIGEST_BOTH);
-await chat("Tell me about the glacier trail", { conv: "ew-g10a" });
-await waitFor(() => eventsOf("ew-g10a", "memory_experiential_weighting").length > 0, 10000);
-const e10 = eventsOf("ew-g10a", "memory_experiential_weighting").at(-1)?.metadata;
-if (e10?.outcome !== "checked" || e10.byDefault !== true || e10.digest !== process.env.EW_DIGEST_BOTH.slice(0, 12) || by(e10, "ew-use-both") !== "counted") bad.push("G10 a measured digest checks a default turn: " + JSON.stringify({ outcome: e10?.outcome, byDefault: e10?.byDefault, digest: e10?.digest, memories: e10?.memories }));
-const doc10 = doctorCli();
-if (!/Experiential weighting: the automatic use check is on by default[^|]*digest bbbbbbbbbbbb[^|]*a test table is set/.test(doc10)) bad.push("G10 doctor (CLI) on by default: " + ewLine(doc10));
-const console10 = await fetch(`${process.env.BASE}/admin/doctor`, { headers: adminAs("admin-a") }).then((r) => r.json());
-const consoleLine = console10.report?.checks?.find((c) => c.id === "memory.experientialWeighting");
-if (!/on by default/.test(consoleLine?.title ?? "") || !/bbbbbbbbbbbb/.test(consoleLine?.detail ?? "")) bad.push("G10 doctor (GET /admin/doctor) on by default: " + JSON.stringify(consoleLine));
+tagsFor(process.env.EW_DIGEST_OTHER);
+{
+  const checks0 = roleCount("check");
+  const tags0 = roleCount("tags");
+  await chat("Tell me about the glacier trail", { conv: "ew-g10a" });
+  await waitFor(() => false, 1500);
+  if (eventsOf("ew-g10a", "memory_experiential_weighting").length || roleCount("check") !== checks0) bad.push("G10 default on an unmeasured digest: no check should run: " + JSON.stringify(eventsOf("ew-g10a", "memory_experiential_weighting").map((e) => e.metadata?.outcome)));
+  if (USE_CHECK_MEASURED_LENGTH === 0 && roleCount("tags") !== tags0) bad.push("G10 default with nothing measured: the job should not ask for the digest");
+  const doc = doctorCli();
+  if (!/the automatic use check is off[^|]*digest dddddddddddd[^|]*has not passed the use check's measurement/.test(doc)) bad.push("G10 doctor (CLI) on an unmeasured digest: " + ewLine(doc));
+  const consoleLine = await consoleEwLine();
+  if (!/is off/.test(consoleLine?.title ?? "") || !/dddddddddddd[^|]*has not passed/.test(consoleLine?.detail ?? "")) bad.push("G10 doctor (GET /admin/doctor) on an unmeasured digest: " + JSON.stringify(consoleLine));
+}
 for (const [label, act, conv, doctorWant] of [
-  ["another digest", () => tagsFor(process.env.EW_DIGEST_OTHER), "ew-g10b", /the automatic use check is off[^|]*digest dddddddddddd[^|]*has not passed the use check's measurement/],
   ["/api/tags failing", () => setTags({ status: 500 }), "ew-g10c", /the automatic use check is off[^|]*its digest couldn't be read from its Ollama's \/api\/tags \(\/api\/tags answered HTTP 500\)/],
-  ["the switch false", () => { tagsFor(process.env.EW_DIGEST_BOTH); setConfig((c) => { c.memory.experientialWeighting = { enabled: false }; }); }, "ew-g10e", /the automatic use check is off[^|]*memory\.experientialWeighting\.enabled is false/],
+  ["the switch false", () => { tagsFor(process.env.EW_DIGEST_OTHER); setConfig((c) => { c.memory.experientialWeighting = { enabled: false }; }); }, "ew-g10e", /the automatic use check is off[^|]*memory\.experientialWeighting\.enabled is false/],
 ]) {
   act();
-  const before = records().filter((r) => r.role === "check").length;
+  const before = roleCount("check");
   await chat("Tell me about the glacier trail", { conv });
   await waitFor(() => false, 1500);
-  if (eventsOf(conv, "memory_experiential_weighting").length || checksSince(before) !== 0) bad.push(`G10 ${label}: no check should run on a default turn: ` + JSON.stringify(eventsOf(conv, "memory_experiential_weighting").map((e) => e.metadata?.outcome)));
+  if (eventsOf(conv, "memory_experiential_weighting").length || roleCount("check") !== before) bad.push(`G10 ${label}: no check should run: ` + JSON.stringify(eventsOf(conv, "memory_experiential_weighting").map((e) => e.metadata?.outcome)));
   const doc = doctorCli();
   if (!doctorWant.test(doc)) bad.push(`G10 doctor with ${label}: ` + ewLine(doc));
 }
-setConfig((c) => { delete c.memory.experientialWeighting; });
+// On, forced by hand, the same unmeasured digest: the check runs end to end with no measured claim (the event names
+// the digest and byDefault false), and doctor warns.
+setConfig((c) => { c.memory.experientialWeighting = { enabled: true }; });
+tagsFor(process.env.EW_DIGEST_OTHER);
+await chat("Tell me about the glacier trail", { conv: "ew-g10on" });
+await waitFor(() => eventsOf("ew-g10on", "memory_experiential_weighting").length > 0, 10000);
+const e10on = eventsOf("ew-g10on", "memory_experiential_weighting").at(-1)?.metadata;
+if (e10on?.outcome !== "checked" || e10on.byDefault !== false || e10on.digest !== "dddddddddddd" || by(e10on, "ew-use-both") !== "counted") bad.push("G10 on by hand on an unmeasured digest runs: " + JSON.stringify({ outcome: e10on?.outcome, byDefault: e10on?.byDefault, digest: e10on?.digest, memories: e10on?.memories }));
+const doc10on = doctorCli();
+if (!/Experiential weighting: the automatic use check is on by hand, on a digest that has not passed its measurement[^|]*digest dddddddddddd/.test(doc10on)) bad.push("G10 doctor on by hand on an unmeasured digest: " + ewLine(doc10on));
 
-// G11. Search hits and reads as candidates (on by default on the measured digest; auto-recall off, so only the tools show them).
+// G10f. Data classification on the check's job (the line index.ts passes to the queue): a Confidential turn, with the
+// decision model cleared for Internal only, records skipped_classification and sends the decision model nothing.
+setConfig((c) => { c.classification = { enabled: true, models: { clearance: [{ match: "stub/chat", level: "restricted" }, { match: "*", level: "internal" }] } }; });
+{
+  const checks0 = roleCount("check");
+  const res = await fetch(`${process.env.BASE}/v1/chat/completions`, { method: "POST", headers: { ...auth, "content-type": "application/json", "x-mindstone-user-role": "admin", "x-mindstone-user-id": "admin-a", "x-mindstone-conversation-id": "ew-g10f" }, body: JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: "Tell me about the glacier trail" }], mindstone: { classification: "confidential" } }) });
+  const raw = await res.text();
+  await waitFor(() => eventsOf("ew-g10f", "memory_experiential_weighting").length > 0, 10000);
+  const e10f = eventsOf("ew-g10f", "memory_experiential_weighting").at(-1)?.metadata;
+  if (res.status !== 200 || e10f?.outcome !== "skipped_classification" || roleCount("check") !== checks0) bad.push("G10f a Confidential turn's check is skipped by classification, nothing sent: " + JSON.stringify({ status: res.status, raw: raw.slice(0, 200), event: e10f, checks: roleCount("check") - checks0 }));
+}
+setConfig((c) => { delete c.classification; delete c.memory.experientialWeighting; });
+fs.rmSync(process.env.STUB_EW_TAGS, { force: true });
+
+// G11. Search hits and reads as candidates (the check on by hand; auto-recall off, so only the tools show them).
 // Longer than a search snippet (360 characters): the check is asked about the snippet the agent saw, not the whole note.
 fs.writeFileSync(memFile("ew-kayak-rack.md"), `Kayak rack straps EW-BOTH. ${"The straps are kept in the blue crate by the garage door. ".repeat(10)}TAILWORD-KAYAK.\n`);
 fs.writeFileSync(memFile("ew-tent-pole.md"), "Tent pole sleeve EW-USEDONLY.\n");
 const KAYAK_RACK = "memory:memory/ew-kayak-rack.md";
 const TENT = "memory:memory/ew-tent-pole.md";
 const viaOf = (event, id) => event?.memories?.find((m) => m.memoryId === id);
-setConfig((c) => { c.memory.autoRecall = false; });
-tagsFor(process.env.EW_DIGEST_BOTH);
+setConfig((c) => { c.memory.autoRecall = false; c.memory.experientialWeighting = { enabled: true }; });
 const checks11 = records().filter((r) => r.role === "check").length;
 await chat(`Find it.\nM-CALL mindstone_memory_search {"query":"kayak rack straps"}`, { conv: "ew-g11a" });
 await waitFor(() => eventsOf("ew-g11a", "memory_experiential_weighting").length > 0, 10000);
@@ -1258,15 +1344,8 @@ await chat(`Find it.\nM-CALL mindstone_memory_search {"query":"tent pole sleeve"
 await waitFor(() => eventsOf("ew-g11b", "memory_experiential_weighting").length > 0, 10000);
 const e11b = eventsOf("ew-g11b", "memory_experiential_weighting").at(-1)?.metadata;
 if (viaOf(e11b, TENT)?.outcome !== "not_depended" || fm("ew-tent-pole.md").hits !== undefined) bad.push("G11 a search hit not depended on doesn't count: " + JSON.stringify({ memories: e11b?.memories, hits: fm("ew-tent-pole.md").hits }));
-// A digest measured for recall only: search hits aren't asked.
-tagsFor(process.env.EW_DIGEST_RECALL);
-const checks11c = records().filter((r) => r.role === "check").length;
-await chat(`Find it.\nM-CALL mindstone_memory_search {"query":"kayak rack straps"}`, { conv: "ew-g11c" });
-await waitFor(() => eventsOf("ew-g11c", "memory_experiential_weighting").length > 0, 10000);
-const e11c = eventsOf("ew-g11c", "memory_experiential_weighting").at(-1)?.metadata;
-if (records().filter((r) => r.role === "check").slice(checks11c).some((r) => String(r.state?.memory ?? "").includes("Kayak rack")) || !(e11c?.counts?.searchNotAsked >= 1) || fm("ew-kayak-rack.md").hits !== "1") bad.push("G11 a digest measured for recall only asks no search hit: " + JSON.stringify({ counts: e11c?.counts, hits: fm("ew-kayak-rack.md").hits }));
+// (A digest measured for recall only asks no search hit: U7d and U8c, with an injected table.)
 // While the check runs, a read is one of its candidates: a read it finds not depended on doesn't count, at once or later.
-tagsFor(process.env.EW_DIGEST_BOTH);
 await chat(`Read it.\nM-CALL mindstone_memory_read {"id":"${TENT}"}`, { conv: "ew-g11d" });
 await waitFor(() => eventsOf("ew-g11d", "memory_experiential_weighting").length > 0, 10000);
 await waitFor(() => false, 500);
@@ -1277,8 +1356,7 @@ await chat(`Read it.\nM-CALL mindstone_memory_read {"id":"${KAYAK_RACK}"}`, { co
 await waitFor(() => eventsOf("ew-g11e", "memory_experiential_weighting").length > 0, 10000);
 const e11e = eventsOf("ew-g11e", "memory_experiential_weighting").at(-1)?.metadata;
 if (viaOf(e11e, KAYAK_RACK)?.via !== "read" || viaOf(e11e, KAYAK_RACK)?.outcome !== "counted" || fm("ew-kayak-rack.md").hits !== "2") bad.push("G11 a read the check finds used counts: " + JSON.stringify({ memories: e11e?.memories, hits: fm("ew-kayak-rack.md").hits }));
-setConfig((c) => { c.memory.autoRecall = true; });
-fs.rmSync(process.env.STUB_EW_TAGS, { force: true });
+setConfig((c) => { c.memory.autoRecall = true; delete c.memory.experientialWeighting; });
 
 // G8. The admin API and doctor.
 const patch = (body) => fetch(`${process.env.BASE}/admin/config/memory`, { method: "PATCH", headers: adminAs("admin-a"), body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) }));
