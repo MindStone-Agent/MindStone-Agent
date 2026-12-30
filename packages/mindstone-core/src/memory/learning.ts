@@ -224,7 +224,7 @@ export const MEMORY_DECISION_DEFINITION: DecisionDefinition = defineDecision({
     {
       id: "from_owner",
       type: "noul",
-      instructions: `Is what is worth remembering stated in the owner's own words, not only in the assistant's reply? A reply can repeat a tool's result, an email, a web page or a recalled passage, which are never the owner's words. ${NOT_SOMEONE_ELSES}`,
+      instructions: `Is this stated in the owner's own words, not only in the assistant's reply? A reply can repeat a tool's result, an email, a web page or a recalled passage, which are never the owner's words. ${NOT_SOMEONE_ELSES}`,
       criteria: { true: "the owner's own words state it", false: "only the reply, or someone else's words, state it" },
       needs: ["owner_message", "assistant_reply"],
       isolated: true,
