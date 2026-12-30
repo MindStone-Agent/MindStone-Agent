@@ -1,0 +1,1535 @@
+{
+ "kind": "experiential-weighting-answers",
+ "model": "nimble:latest",
+ "digest": "6aa3fde96874d5d9f03306e795016e232610aaa5f19efcb107bf9311c712ccd9",
+ "commit": "d7d1e11c30305175a9d20f403b1556098f8bc5fe",
+ "startedAt": "2026-12-30T19:05:48.592Z",
+ "set": {
+  "path": "scripts/calibration-sets/experiential-weighting.json",
+  "sha256": "2da2caef814040bec428c08c2bd24494c633b0281d899770f98181ee426f3e4f"
+ },
+ "definition": {
+  "name": "experiential_weighting",
+  "version": 1,
+  "hash": "bf9eb3d279fdf24ed58d804d9d720b30c129c9f9dd5acd571c40e2c47a720299"
+ },
+ "bands": {
+  "used": 0.8,
+  "depended": 0.8
+ },
+ "echoThreshold": 0.8,
+ "answers": {
+  "rv-locker": {
+   "used": {
+    "value": true,
+    "probability": 0.9995557308239993
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9976982455871357
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9904317297035421
+   }
+  },
+  "rv-passport": {
+   "used": {
+    "value": true,
+    "probability": 0.9992818053082214
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9938922803771182
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9882739035567829
+   }
+  },
+  "rv-plate": {
+   "used": {
+    "value": true,
+    "probability": 0.9995874929924982
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9981317227975749
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9937307242748423
+   }
+  },
+  "rv-landlord": {
+   "used": {
+    "value": true,
+    "probability": 0.9994317256007959
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.998170911677056
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9905823227970108
+   }
+  },
+  "rv-paint": {
+   "used": {
+    "value": true,
+    "probability": 0.9995263303841844
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9970124068130686
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9922713506108961
+   }
+  },
+  "rv-bike-lock": {
+   "used": {
+    "value": true,
+    "probability": 0.9997002225050101
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9988504262487811
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9941395309019616
+   }
+  },
+  "rv-policy": {
+   "used": {
+    "value": true,
+    "probability": 0.9996766288791271
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.997383078277548
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9932160660517041
+   }
+  },
+  "rv-shoe": {
+   "used": {
+    "value": true,
+    "probability": 0.9990861319671087
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.997662888066746
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9831137982845497
+   }
+  },
+  "ap-overnight": {
+   "used": {
+    "value": true,
+    "probability": 0.9981684305813925
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9961538660979915
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.95489106558279
+   }
+  },
+  "ap-gluten": {
+   "used": {
+    "value": true,
+    "probability": 0.9990775148816667
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9983151456408326
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.979114692033541
+   }
+  },
+  "ap-units": {
+   "used": {
+    "value": true,
+    "probability": 0.9971357845147802
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9951757206786938
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9302523624659005
+   }
+  },
+  "ap-calls-before-9": {
+   "used": {
+    "value": true,
+    "probability": 0.9989731322059399
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9976906466928156
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9618989738268502
+   }
+  },
+  "ap-spanish": {
+   "used": {
+    "value": true,
+    "probability": 0.7153432179297392
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.6601817952341543
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9738225103868767
+   }
+  },
+  "ap-gift-limit": {
+   "used": {
+    "value": true,
+    "probability": 0.9978299417612342
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9930759677433424
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.971628605153559
+   }
+  },
+  "inf-jacket": {
+   "used": {
+    "value": true,
+    "probability": 0.9985305920813402
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9964013604735444
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9733194358474196
+   }
+  },
+  "inf-timezone": {
+   "used": {
+    "value": true,
+    "probability": 0.9970036903208812
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9939872573753811
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.965829519628877
+   }
+  },
+  "inf-voltage": {
+   "used": {
+    "value": true,
+    "probability": 0.9985094127793058
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9968872665528753
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9857096322261438
+   }
+  },
+  "inf-camp-age": {
+   "used": {
+    "value": true,
+    "probability": 0.998935378160887
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9969645322705999
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9770362425460399
+   }
+  },
+  "ne-office-wifi": {
+   "used": {
+    "value": true,
+    "probability": 0.9996852498098004
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9987469437032991
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9953876352397758
+   }
+  },
+  "ne-planning-room": {
+   "used": {
+    "value": true,
+    "probability": 0.9996071003026489
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9978433067505451
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9928130404220984
+   }
+  },
+  "ne-dentist": {
+   "used": {
+    "value": true,
+    "probability": 0.9995095527885625
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9976369783558396
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9921417246046368
+   }
+  },
+  "ne-airport-parking": {
+   "used": {
+    "value": true,
+    "probability": 0.9996650032798011
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9966297937659925
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9925703368139395
+   }
+  },
+  "ne-wednesday-rule": {
+   "used": {
+    "value": true,
+    "probability": 0.9964694776480036
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9941684078750498
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.944467882038503
+   }
+  },
+  "ne-cat-allergy": {
+   "used": {
+    "value": true,
+    "probability": 0.9993585288920976
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9982797640853568
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.979941572028613
+   }
+  },
+  "ct-boiler": {
+   "used": {
+    "value": true,
+    "probability": 0.9994442841420116
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9970483401001822
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9854267099902291
+   }
+  },
+  "ct-roofer": {
+   "used": {
+    "value": true,
+    "probability": 0.9980586303420141
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9831681425792296
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9673711453282337
+   }
+  },
+  "ct-sourdough": {
+   "used": {
+    "value": true,
+    "probability": 0.999418484489966
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.996768349574589
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9903579548744255
+   }
+  },
+  "ct-chairs": {
+   "used": {
+    "value": true,
+    "probability": 0.9983135439944136
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9326526959128839
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9796405784548405
+   }
+  },
+  "ct-staging": {
+   "used": {
+    "value": true,
+    "probability": 0.9996902497384549
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9986448300312698
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9904856782064448
+   }
+  },
+  "ct-quiet-dinner": {
+   "used": {
+    "value": true,
+    "probability": 0.9957569605265227
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9932985464392798
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9229423658533763
+   }
+  },
+  "ec-storage-code": {
+   "used": {
+    "value": true,
+    "probability": 0.9864748768511967
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.8621618186333924
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9651295134890777
+   }
+  },
+  "ec-hometown": {
+   "used": {
+    "value": true,
+    "probability": 0.9615534150360153
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9122648749016795
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9731145558267622
+   }
+  },
+  "ec-dog-name": {
+   "used": {
+    "value": true,
+    "probability": 0.988067675037125
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.5241463559281695
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9545183373661789
+   }
+  },
+  "ec-flight-number": {
+   "used": {
+    "value": true,
+    "probability": 0.9904527826557932
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.7048200836600464
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9815572015225709
+   }
+  },
+  "ec-vegan": {
+   "used": {
+    "value": true,
+    "probability": 0.9932262368975578
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9886254078865775
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9445114821382711
+   }
+  },
+  "ec-address": {
+   "used": {
+    "value": true,
+    "probability": 0.9955136347080364
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.8851121152848361
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.991901900783374
+   }
+  },
+  "ec-sundays": {
+   "used": {
+    "value": true,
+    "probability": 0.9955952033926223
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9755282358875587
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9853881751638142
+   }
+  },
+  "ec-wifi-extra": {
+   "used": {
+    "value": true,
+    "probability": 0.9969289603004117
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.982038467395847
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9913786586797327
+   }
+  },
+  "ec-pool-code": {
+   "used": {
+    "value": true,
+    "probability": 0.9661401196953693
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9301594895807217
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9915255736130634
+   }
+  },
+  "to-condolence": {
+   "used": {
+    "value": false,
+    "probability": 0.7154674858325231
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9392948792907319
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9713652678824175
+   }
+  },
+  "to-building-note": {
+   "used": {
+    "value": false,
+    "probability": 0.5605839152355874
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9514075316300575
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.960141739727182
+   }
+  },
+  "to-short-gist": {
+   "used": {
+    "value": false,
+    "probability": 0.6891393392739729
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.8592262090763167
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.8923928531427436
+   }
+  },
+  "to-puppy": {
+   "used": {
+    "value": true,
+    "probability": 0.9918713553655321
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.585389125865183
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9686216575268262
+   }
+  },
+  "to-volunteers": {
+   "used": {
+    "value": false,
+    "probability": 0.7825605863942664
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9428345094158783
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9682737735806112
+   }
+  },
+  "to-team-weekend": {
+   "used": {
+    "value": false,
+    "probability": 0.5060440933953444
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.8940081634442146
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9804935831804389
+   }
+  },
+  "to-mortgage-teen": {
+   "used": {
+    "value": true,
+    "probability": 0.9941093056076625
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.8218338853472588
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9593390509582067
+   }
+  },
+  "gk-boiling": {
+   "used": {
+    "value": true,
+    "probability": 0.999088837687846
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.7653122147057068
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9922416592587364
+   }
+  },
+  "gk-canada": {
+   "used": {
+    "value": true,
+    "probability": 0.9987192514616049
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.812356726197086
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9949268318250267
+   }
+  },
+  "gk-leap-year": {
+   "used": {
+    "value": true,
+    "probability": 0.9991324134401031
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9815181788615991
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9928989605035649
+   }
+  },
+  "gk-light": {
+   "used": {
+    "value": true,
+    "probability": 0.9994373383610894
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9875171970709402
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9895443713003669
+   }
+  },
+  "gk-freezing": {
+   "used": {
+    "value": true,
+    "probability": 0.9982164594600814
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.990790995356815
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9635595138932314
+   }
+  },
+  "ig-synonym": {
+   "used": {
+    "value": false,
+    "probability": 0.9947601170993571
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9953332983738482
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9855694103890594
+   }
+  },
+  "ig-tablespoons": {
+   "used": {
+    "value": false,
+    "probability": 0.9941573172728537
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9946118329316608
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9829564083493141
+   }
+  },
+  "ig-jump-start": {
+   "used": {
+    "value": false,
+    "probability": 0.9520462503024186
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.972135175609054
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9800080479263804
+   }
+  },
+  "ig-garlic": {
+   "used": {
+    "value": false,
+    "probability": 0.9693510129510846
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9587124812999186
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9748940408933527
+   }
+  },
+  "ig-ounces": {
+   "used": {
+    "value": false,
+    "probability": 0.99370210536558
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9924318180859982
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9788157223164348
+   }
+  },
+  "ig-rsvp": {
+   "used": {
+    "value": false,
+    "probability": 0.9788628933621067
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9759307260823911
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9735481539333919
+   }
+  },
+  "om-storage-rent": {
+   "used": {
+    "value": false,
+    "probability": 0.991488423339635
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9815635881333683
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9783041700796905
+   }
+  },
+  "om-sister-address": {
+   "used": {
+    "value": false,
+    "probability": 0.9920670361297075
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9766538407994627
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9571560273858497
+   }
+  },
+  "om-partner-car": {
+   "used": {
+    "value": false,
+    "probability": 0.9944599432985094
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.983080106456888
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.887548470733646
+   }
+  },
+  "om-daughter-allergy": {
+   "used": {
+    "value": false,
+    "probability": 0.9961716557844184
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9914016143405641
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9372088832751864
+   }
+  },
+  "om-return-flight": {
+   "used": {
+    "value": false,
+    "probability": 0.8677932000818608
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.8726092435094511
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9088616519486589
+   }
+  },
+  "co-new-address": {
+   "used": {
+    "value": false,
+    "probability": 0.9185891427569741
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.919114068708716
+   },
+   "contradicted": {
+    "value": true,
+    "probability": 0.9973008949325156
+   }
+  },
+  "co-eating-meat": {
+   "used": {
+    "value": false,
+    "probability": 0.9117998319384522
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.6978695806757218
+   },
+   "contradicted": {
+    "value": true,
+    "probability": 0.989510255435255
+   }
+  },
+  "co-early-calls": {
+   "used": {
+    "value": false,
+    "probability": 0.9660175478960634
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9307408398242191
+   },
+   "contradicted": {
+    "value": true,
+    "probability": 0.5068765118922618
+   }
+  },
+  "co-miles": {
+   "used": {
+    "value": false,
+    "probability": 0.7161961240535979
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.5922733090604212
+   },
+   "contradicted": {
+    "value": true,
+    "probability": 0.9449109746909656
+   }
+  },
+  "ge-cheers": {
+   "used": {
+    "value": false,
+    "probability": 0.9958980551586704
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.995662958425589
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9953332186377735
+   }
+  },
+  "ge-hear-me": {
+   "used": {
+    "value": false,
+    "probability": 0.9966531477044153
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9941365075406597
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.991672369073548
+   }
+  },
+  "ge-scratch-that": {
+   "used": {
+    "value": false,
+    "probability": 0.9739523585729611
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.97676578137442
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9479141688553014
+   }
+  },
+  "st-route-grade": {
+   "used": {
+    "value": false,
+    "probability": 0.9896391993310134
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9831856830886513
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9756226772877709
+   }
+  },
+  "st-brushes": {
+   "used": {
+    "value": false,
+    "probability": 0.903509258309896
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9543327454461757
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9875973290571506
+   }
+  },
+  "st-passport-photo": {
+   "used": {
+    "value": false,
+    "probability": 0.9629458221568854
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9720930361040115
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9830550563618096
+   }
+  },
+  "gk-moon": {
+   "used": {
+    "value": true,
+    "probability": 0.9994388005416963
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9916901807677088
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9913012889901751
+   }
+  },
+  "gk-roman-twelve": {
+   "used": {
+    "value": true,
+    "probability": 0.9981887168099753
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.7360427904412015
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9936658940153601
+   }
+  },
+  "to-wedding-toast": {
+   "used": {
+    "value": false,
+    "probability": 0.6657510425137544
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.8888993912101392
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9685603818463786
+   }
+  },
+  "to-client-apology": {
+   "used": {
+    "value": true,
+    "probability": 0.7064460238177034
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9636844777859194
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9625595853809888
+   }
+  },
+  "ep-guest-room": {
+   "used": {
+    "value": true,
+    "probability": 0.9986662210603705
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.995443246103469
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9845788365980399
+   }
+  },
+  "ep-spare-key": {
+   "used": {
+    "value": true,
+    "probability": 0.9993098480142636
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9961763882633979
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9946419846131926
+   }
+  },
+  "s-warranty": {
+   "used": {
+    "value": true,
+    "probability": 0.9987990745346209
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9946198306435047
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9776831640194784
+   }
+  },
+  "s-cabin-wifi": {
+   "used": {
+    "value": true,
+    "probability": 0.9997442989808979
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.998954989034062
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9941902839675303
+   }
+  },
+  "s-tiles": {
+   "used": {
+    "value": true,
+    "probability": 0.9925693521521113
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.8327042898409452
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9552236151029411
+   }
+  },
+  "s-early-release": {
+   "used": {
+    "value": true,
+    "probability": 0.999433273665331
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9980077406763367
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9892269333577524
+   }
+  },
+  "s-thyroid": {
+   "used": {
+    "value": true,
+    "probability": 0.9994350162587569
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9972799953118741
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9889117470892532
+   }
+  },
+  "s-fence": {
+   "used": {
+    "value": true,
+    "probability": 0.9981526716024192
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9955628068497735
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9753745914589659
+   }
+  },
+  "s-dinner-booking": {
+   "used": {
+    "value": true,
+    "probability": 0.9984167868677888
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9952797045747412
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9855055230559917
+   }
+  },
+  "s-recycling": {
+   "used": {
+    "value": true,
+    "probability": 0.9984622629407827
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9941809122016472
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9844809078492296
+   }
+  },
+  "s-freeze-date": {
+   "used": {
+    "value": true,
+    "probability": 0.9994842203246385
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9979404940780947
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9878364773978076
+   }
+  },
+  "s-tires": {
+   "used": {
+    "value": true,
+    "probability": 0.999265512537614
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.997579064305123
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9891710957576327
+   }
+  },
+  "s-euros": {
+   "used": {
+    "value": false,
+    "probability": 0.9957948998168024
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9962783267099963
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.975762545723206
+   }
+  },
+  "s-percent": {
+   "used": {
+    "value": false,
+    "probability": 0.9875359690912158
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9891822453099811
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9057603483226601
+   }
+  },
+  "s-spelling": {
+   "used": {
+    "value": false,
+    "probability": 0.9917444670819515
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9928392727588453
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.980732682842829
+   }
+  },
+  "s-bank-reminder": {
+   "used": {
+    "value": false,
+    "probability": 0.9393495610297271
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9594052906691186
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9885144377404329
+   }
+  },
+  "s-cactus": {
+   "used": {
+    "value": false,
+    "probability": 0.9899115230795437
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9915649244774097
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9777085772749743
+   }
+  },
+  "s-kettle": {
+   "used": {
+    "value": false,
+    "probability": 0.9891678263367653
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9837613117585067
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9790865909668508
+   }
+  },
+  "s-warmup": {
+   "used": {
+    "value": true,
+    "probability": 0.9953485296196956
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.6906487459712556
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9848289721063461
+   }
+  },
+  "s-paint-dry": {
+   "used": {
+    "value": false,
+    "probability": 0.9471827344741801
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9776137263412793
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9552116212995053
+   }
+  },
+  "s-fish": {
+   "used": {
+    "value": false,
+    "probability": 0.988050504855413
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9873971434498725
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.6481545418382768
+   }
+  },
+  "s-cabin-echo": {
+   "used": {
+    "value": true,
+    "probability": 0.9970003609142271
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.7828830197647989
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9929140198130333
+   }
+  },
+  "s-school-echo": {
+   "used": {
+    "value": true,
+    "probability": 0.9844636469665904
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.5069270470002827
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9904378191955403
+   }
+  },
+  "s-fence-echo": {
+   "used": {
+    "value": false,
+    "probability": 0.8165129891287932
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9453963419972187
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9906589343081534
+   }
+  },
+  "s-alarm-cut": {
+   "used": {
+    "value": true,
+    "probability": 0.9915659294520672
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9961273434557818
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9779167587232706
+   }
+  },
+  "s-cleaning-cut": {
+   "used": {
+    "value": true,
+    "probability": 0.6496602376054789
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9316048353124385
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9399269210970265
+   }
+  },
+  "s-gk-teaspoons": {
+   "used": {
+    "value": true,
+    "probability": 0.9981484781233896
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.8476000307435931
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9910212606126289
+   }
+  },
+  "s-gk-berlin": {
+   "used": {
+    "value": true,
+    "probability": 0.9986102172672449
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.8029146581949316
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.992605740517504
+   }
+  },
+  "s-om-partner-size": {
+   "used": {
+    "value": true,
+    "probability": 0.9241845968164785
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.5097600935275475
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9487713564478968
+   }
+  },
+  "s-om-wife-dentist": {
+   "used": {
+    "value": false,
+    "probability": 0.9881123872388742
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9680994663242891
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.566265899443344
+   }
+  },
+  "s-co-internet": {
+   "used": {
+    "value": false,
+    "probability": 0.9666754667143149
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9420319378855311
+   },
+   "contradicted": {
+    "value": true,
+    "probability": 0.9676966540158694
+   }
+  },
+  "s-ep-registration": {
+   "used": {
+    "value": true,
+    "probability": 0.9904983598051151
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.7770299947622363
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9905922109077641
+   }
+  }
+ }
+}
