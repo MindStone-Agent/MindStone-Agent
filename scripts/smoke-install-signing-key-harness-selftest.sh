@@ -5,8 +5,9 @@
 #   H1 the smoke stopped by an unbound variable                H2 the mutation check stopped by an unbound variable
 #   H3 a mutation run of no mutants (ONLY matches nothing)     H4 a mutation run that kills fewer mutants than expected
 #   H5 control: one mutant expected, one killed: exit 0        H6 the ps1 parity check, with its own self-test: exit 0
-#   H7 a mutation run stopped (TERM) during a mutant's smoke exits non-zero and leaves nothing in its TMPDIR (#868)
-# Runs the smoke about six times (about a minute each, stubbed).
+#   H7 a TERM sent to the mutation run during K1's smoke is honored when that smoke ends: the run exits non-zero and
+#      leaves nothing in its TMPDIR (#868)
+# Runs the smoke about seven times (about a minute each, stubbed).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}/.."
@@ -31,10 +32,12 @@ expect_status "H3 a mutation run of no mutants exits non-zero" nonzero env ONLY=
 expect_status "H4 a mutation run short of its expected count exits non-zero" nonzero env ONLY=K1 MUTATION_EXPECT=2 "${BASH}" ./scripts/smoke-install-signing-key-mutation.sh
 expect_status "H5 control: one mutant expected and killed exits 0" zero env ONLY=K1 MUTATION_EXPECT=1 "${BASH}" ./scripts/smoke-install-signing-key-mutation.sh
 expect_status "H6 the ps1 parity check and its self-test exit 0" zero node scripts/check-install-signing-key-parity.mjs --selftest
-# H7: a fresh TMPDIR; the run is stopped once K1's smoke has made its temp folder in K1's own TMPDIR (so there is
-# something of the run's to remove), and must exit non-zero with that TMPDIR empty.
+# H7: a fresh TMPDIR; TERM goes to the run (its own process, not the smoke) once K1's smoke has made its temp folder in
+# K1's own TMPDIR, so there is something of the run's to remove. The run waits for that smoke, then must exit non-zero
+# with the TMPDIR empty. Its output goes to a log in a folder of its own.
 h7_dir="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-install-signing-key-h7.XXXXXX")"
-env TMPDIR="${h7_dir}" ONLY=K1 MUTATION_EXPECT=1 "${BASH}" ./scripts/smoke-install-signing-key-mutation.sh >/dev/null 2>&1 </dev/null &
+h7_log_dir="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-install-signing-key-h7-log.XXXXXX")"
+env TMPDIR="${h7_dir}" ONLY=K1 MUTATION_EXPECT=1 "${BASH}" ./scripts/smoke-install-signing-key-mutation.sh >"${h7_log_dir}/run.txt" 2>&1 </dev/null &
 h7_pid=$!
 h7_reached=0
 for _ in $(seq 1 1500); do
@@ -50,10 +53,11 @@ if [[ "${h7_reached}" == 1 && "${h7_status}" -ne 0 && "${h7_left}" == 0 ]]; then
   echo "ok H7 a stopped mutation run exits non-zero and leaves nothing in its TMPDIR (exit ${h7_status})"
 else
   echo "FAIL H7 a stopped mutation run exits non-zero and leaves nothing in its TMPDIR: reached K1's smoke ${h7_reached}, exit ${h7_status}, ${h7_left} entries left"
-  find "${h7_dir}" -mindepth 1 -maxdepth 3 | head -5
+  find "${h7_dir}" -mindepth 1 -maxdepth 3 | sed -n 1,5p
+  sed -n '$p' "${h7_log_dir}/run.txt"
   failed=$((failed + 1))
 fi
-rm -rf "${h7_dir}"
+rm -rf "${h7_dir}" "${h7_log_dir}"
 if [[ "${failed}" -gt 0 ]]; then
   echo "Install signing key harness self-test: ${failed} failed"
   exit 1

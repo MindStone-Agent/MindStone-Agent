@@ -80,6 +80,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 source "${ROOT}/scripts/lib/mutation-anchors.sh"
 T="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-install-signing-key-mutation.XXXXXX")"
+# The run folder goes on exit from here on (#868), until the full cleanup below replaces this; a stop exits through the
+# EXIT trap (on every bash).
+trap 'rm -rf "${T}"' EXIT
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
 export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-45800}"
 DOCTOR="packages/mindstone-core/src/doctor/doctor.ts"
 DOCTOR_JS="packages/mindstone-core/dist/doctor/doctor.js"
@@ -97,26 +101,26 @@ anchors_only || CLEAN_SWITCH_JS_SUM="$(shasum -a 256 "${SWITCH_JS}" | cut -d' ' 
 completed=""
 cleanup() {
   local status=$?
+  # A second stop must not cut the put-back short.
+  trap '' HUP INT TERM
   cp "${T}/doctor.ts.orig" "${DOCTOR}"
   cp "${T}/switch.ts.orig" "${SWITCH}"
+  rm -rf "${T}"
   if [[ "$(shasum -a 256 "${DOCTOR}" | cut -d' ' -f1)" != "${DOCTOR_SUM}" ]]; then echo "ERROR: ${DOCTOR} was not put back" >&2; status=1; fi
   if [[ "$(shasum -a 256 "${SWITCH}" | cut -d' ' -f1)" != "${SWITCH_SUM}" ]]; then echo "ERROR: ${SWITCH} was not put back" >&2; status=1; fi
   build_core || status=1
   if [[ "$(shasum -a 256 "${DOCTOR_JS}" | cut -d' ' -f1)" != "${CLEAN_JS_SUM}" ]]; then echo "ERROR: the built doctor differs from the clean build after the run" >&2; status=1; fi
   if [[ "$(shasum -a 256 "${SWITCH_JS}" | cut -d' ' -f1)" != "${CLEAN_SWITCH_JS_SUM}" ]]; then echo "ERROR: the built switch differs from the clean build after the run" >&2; status=1; fi
-  rm -rf "${T}"
   if [[ -z "${completed}" && "${status}" -eq 0 ]]; then echo "ERROR: the mutation check stopped before its end" >&2; status=1; fi
   exit "${status}"
 }
-if anchors_only; then trap 'rm -rf "${T}"' EXIT; else trap cleanup EXIT; fi
-# A stop runs the EXIT trap too (on every bash): the run folder goes with it.
-trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+anchors_only || trap cleanup EXIT
 # Each smoke run gets a TMPDIR of its own under the run folder (#868): a mutant's installer can keep its rollback folder
 # (mindstone-install-files.*) or the smoke's temp folder, and those went to the caller's TMPDIR, about 61 a run.
 RUN_TMP="${T}/tmp"
 OUTER_TMP="${TMPDIR:-/tmp}"
 mkdir -p "${RUN_TMP}"
-count_rollback_dirs() { find "$1" -maxdepth 1 -type d -name 'mindstone-install-files.*' 2>/dev/null | wc -l | tr -d ' '; }
+count_rollback_dirs() { find -H "$1" -maxdepth 1 -type d -name 'mindstone-install-files.*' 2>/dev/null | wc -l | tr -d ' '; }
 outer_before="$(count_rollback_dirs "${OUTER_TMP}")"
 left_in_run_tmp=0
 # run_smoke ID COMMAND...: one smoke run, its TMPDIR "${RUN_TMP}/ID", its output in `out` and exit status in `mrc`. The
@@ -138,13 +142,14 @@ rc=0
 if ! anchors_only; then
   run_smoke base bash scripts/smoke-install-signing-key.sh
   base_out="${out}"; rc="${mrc}"
-  if [[ "${left_in_run_tmp}" != 0 ]]; then echo "ERROR: (tmp) the smoke on the real files left ${left_in_run_tmp} rollback folder(s) in its TMPDIR" >&2; exit 1; fi
 fi
 if ! anchors_only && [[ "${rc}" != 0 || "${base_out}" != *"Install signing key smoke passed."* ]]; then
   printf '%s\n' "${base_out}" | tail -n 8 >&2
   echo "REFUSED: the smoke does not pass whole on the real files (exit ${rc}), so a killed mutant would prove nothing." >&2
+  [[ "${left_in_run_tmp}" == 0 ]] || echo "ERROR: (tmp) the smoke on the real files left ${left_in_run_tmp} rollback folder(s) in its TMPDIR" >&2
   exit 1
 fi
+if [[ "${left_in_run_tmp}" != 0 ]]; then echo "ERROR: (tmp) the smoke on the real files left ${left_in_run_tmp} rollback folder(s) in its TMPDIR" >&2; exit 1; fi
 anchors_only || echo "base: the smoke passes whole on the real files"
 
 cat >"${T}/mutate.py" <<'PY'
