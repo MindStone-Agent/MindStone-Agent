@@ -754,7 +754,9 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     p.stderr.on("data", (d) => { out += d; });
     p.on("close", (code) => resolve({ code, out }));
   });
-  // In process: "Thanks!" is kept as a fact the first time it is asked and not the second, so pass 2 differs.
+  // In process: "Thanks!" is kept as a fact the first time it is asked and not the second, so pass 2 differs. And
+  // nothing-summary's keep_open_thread is a certain no the first time and an uncertain no the second: its outcome
+  // doesn't change, so it is no DIFFER, but the answer's flip is reported.
   const seen13 = new Set();
   const flip = await startSystemOneStub({
     answer: (ctx) => {
@@ -762,6 +764,11 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
         const again = seen13.has("thanks");
         seen13.add("thanks");
         return { noul: again ? 0.05 : 0.95 };
+      }
+      if (ctx.id === "keep_open_thread" && String(ctx.state.owner_message).startsWith("Summarize this in two sentences")) {
+        const again = seen13.has("summary");
+        seen13.add("summary");
+        return { noul: again ? 0.4 : 0.05 };
       }
       return defaultAnswer(ctx);
     },
@@ -773,6 +780,8 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   await flip.close();
   const lines13 = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
   const byType = (t) => lines13.filter((l) => l.type === t);
+  const flips13 = byType("repeat")[0]?.answerFlips ?? [];
+  if (!flips13.some((f) => f.id === "nothing-summary" && f.question === "keep_open_thread" && f.states.join() === "false,false?") || !/^  nothing-summary keep_open_thread: false -> false\?$/m.test(twice.out) || JSON.stringify(byType("repeat")[0]?.differ) !== '["nothing-thanks"]') bad.push("D13c an answer's certainty flipping is reported, not counted as a differing case: " + JSON.stringify({ flips13, tail: twice.out.slice(-600) }));
   if (twice.code !== 2 || !/DIFFER between passes: nothing-thanks$/m.test(twice.out) || byType("header").length !== 2 || byType("case").length !== 94 || byType("bar").length !== 2 || !byType("bar").every((l) => Array.isArray(l.reported) && l.reported[0]?.label === "no preference or correction kept that the gold doesn't list or allow")
     || JSON.stringify(byType("repeat")[0]?.differ) !== '["nothing-thanks"]' || !byType("case").every((l) => typeof l.owner === "string" && Array.isArray(l.kept) && typeof l.passed === "boolean" && l.answers && (l.outcome === "skipped" || MEMORY_DECISION_DEFINITION.questions.every((q) => typeof l.answers[q.id]?.probability === "number")))) bad.push("D13c --repeat 2 exits 2 on a case that differs, and --log holds 2 headers, 94 cases and 2 bars: " + JSON.stringify({ code: twice.code, tail: twice.out.slice(-300), types: lines13.map((l) => l.type).join() }));
 }

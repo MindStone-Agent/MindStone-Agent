@@ -269,9 +269,21 @@ if (arg("set")) {
   // Case for case across passes: kept kinds (as a set), pass, and guard.
   const key = (r) => JSON.stringify([[...new Set(r.kept)].sort(), r.pass, r.guard ?? null]);
   const differ = passes.length < 2 ? [] : passes[0].results.filter((r, i) => passes.some((p) => key(p.results[i]) !== key(r))).map((r) => r.c.id);
+  // Every answer's state across passes (its value and whether it is certain): a flip is reported even when the case's
+  // outcome stays the same (an answer at its band's edge), for calibration to see. It doesn't change the exit code.
+  const stateOf = (a) => (a ? `${JSON.stringify(a.value)}${a.certain ? "" : "?"}` : "-");
+  const answerFlips = passes.length < 2 ? [] : passes[0].results.flatMap((r, i) => {
+    const ids = [...new Set(passes.flatMap((p) => Object.keys(p.results[i].answers ?? {})))];
+    return ids.flatMap((question) => {
+      const states = passes.map((p) => stateOf(p.results[i].answers?.[question]));
+      return states.every((s) => s === states[0]) ? [] : [{ id: r.c.id, question, states }];
+    });
+  });
   if (passes.length > 1) {
     console.log(differ.length ? `\nDIFFER between passes: ${differ.join(", ")}` : `\nevery case the same in all ${passes.length} passes`);
-    log({ type: "repeat", passes: passes.length, differ });
+    console.log(`answer flips between passes: ${answerFlips.length}`);
+    for (const f of answerFlips) console.log(`  ${f.id} ${f.question}: ${f.states.join(" -> ")}`);
+    log({ type: "repeat", passes: passes.length, differ, answerFlips });
   }
   if (differ.length) process.exit(2);
   process.exit(passes.every((p) => p.bar.every((b) => b.ok)) ? 0 : 1);
