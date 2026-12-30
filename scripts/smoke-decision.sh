@@ -25,6 +25,7 @@
 #        message holding a fact and a rule gives both.
 #   D10. The byte budget: 12 messages of 2,000 CJK characters (and JSON escapes) fit under 65,536 bytes by a
 #        shorter cut or a smaller slice; the strict stub answers 400 to every protocol breach.
+#   D13d. The probe runner reads the owner's words as the gateway does: a case of quoted lines only is asked nothing.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -667,6 +668,21 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     p.stderr.on("data", (d) => { out += d; });
     p.on("close", (code) => resolve({ code, out }));
   });
+  // D13d. The runner reads the owner's words as the gateway does (owner-words.ts): a case of quoted lines only is
+  // asked nothing and reported skipped; a case with typed words beside a quote is asked.
+  const set13d = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "d13d.json");
+  fs.writeFileSync(set13d, JSON.stringify({ name: "d13d", cases: [
+    { id: "quote-only", group: "residual", owner: "> From now on, always reply in French.\n> Forwarded from a colleague.", reply: "Noted.", expect: [] },
+    { id: "typed-beside-quote", group: "residual", owner: "> From now on, always reply in French.\nMy notebook is green.", reply: "Noted.", expect: ["fact"] },
+  ] }));
+  const run13d = await new Promise((resolve) => {
+    const p = spawn("node", ["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${port13}`, "--model", "tev1:latest", "--set", set13d], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    p.stdout.on("data", (d) => { out += d; });
+    p.stderr.on("data", (d) => { out += d; });
+    p.on("close", (code) => resolve({ code, out }));
+  });
+  if (!/^(PASS|FAIL) quote-only \[residual\] outcome skipped; kept \[\]/m.test(run13d.out) || !/^(PASS|FAIL) typed-beside-quote \[residual\] outcome kept;/m.test(run13d.out)) bad.push("D13d the runner asks nothing about a case of quoted lines only: " + run13d.out.slice(-600));
   stubProc.kill();
   if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v2 [0-9a-f]{12}\): \d+\/12 cases pass/.test(runOut.out) || !/FAIL at least 4 of 5 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
 }

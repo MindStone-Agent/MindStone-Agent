@@ -194,6 +194,7 @@
     "smoke:memory-search-tool": "./scripts/smoke-memory-search-tool.sh",
     "smoke:memory-index": "./scripts/smoke-memory-index.sh",
     "smoke:memory-learning": "./scripts/smoke-memory-learning.sh",
+    "smoke:owner-words-mutation": "./scripts/smoke-owner-words-mutation.sh",
     "smoke:working-note": "./scripts/smoke-working-note.sh",
     "smoke:agent-saves": "./scripts/smoke-agent-saves.sh",
     "smoke:agent-saves-mutation": "./scripts/smoke-agent-saves-mutation.sh",

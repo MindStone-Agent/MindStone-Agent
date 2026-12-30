@@ -17,6 +17,7 @@
 //     LEARN-MIXED          the u339 M1: kind correction 0.919 if the reply is in state, fact 0.839 if not (recorded-
 //                       nimble); this_conversation_only yes; its writer keeps to the fact only when told to
 //     LEARN-CONVRULE    kind correction, this_conversation_only yes (nothing kept: conversation_only)
+//     LEARN-TYPEDFACT   kind fact (the typed part beside a quoted line)
 //     anything else     keep no
 //   decider-slow: every probe hangs 20 s; decider-once: its first probe answers, later ones hang 20 s.
 //   /api/show: "decider..." models are decision models; "chat" is a chat model; "...nope" is missing.
@@ -74,7 +75,7 @@ const probesSeen = new Map();
 
 function decisionAnswer({ state, id, question }) {
   const marker = /LEARN-[A-Z]+/.exec(String(state.owner_message ?? ""))?.[0] ?? "none";
-  const keepYes = ["LEARN-FACT", "LEARN-UNSURE", "LEARN-KINDUNSURE", "LEARN-REPLYONLY", "LEARN-LESSONREPLY", "LEARN-LESSON", "LEARN-MIXED", "LEARN-CONVRULE"].includes(marker);
+  const keepYes = ["LEARN-FACT", "LEARN-UNSURE", "LEARN-KINDUNSURE", "LEARN-REPLYONLY", "LEARN-LESSONREPLY", "LEARN-LESSON", "LEARN-MIXED", "LEARN-CONVRULE", "LEARN-TYPEDFACT"].includes(marker);
   // The u339 M1 (a fact and a conversation rule): recorded-nimble, kind correction 0.919 with the reply in state,
   // fact 0.839 with the owner's message alone; the guard yes (synthetic).
   if (marker === "LEARN-MIXED" && id === "kind") return "assistant_reply" in state ? choiceAnswer(question, "correction", 0.919) : choiceAnswer(question, "fact", 0.839);
