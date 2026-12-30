@@ -50,6 +50,35 @@ fail() {
   exit 1
 }
 
+# sgit: the one way this installer runs git, sealed as install-stack.sh's sgit is (the same line, byte for byte;
+# scripts/smoke-git-seal.sh checks it): no system or user git configuration, no hooks from a hooks folder, fsmonitor,
+# template, credential helper, SSH command, password program, pager or ext:: transport, so none of the settings it
+# turns off can run a program, and the commands it runs fire none of the others (scripts/smoke-git-seal.sh; its update
+# of its own checkout aside: see update_checkout). It runs from /: every path given to it is absolute.
+sgit() { ( cd / && exec env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_CEILING_DIRECTORIES -u GIT_ALLOW_PROTOCOL -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_SSH_COMMAND -u GIT_PROXY_COMMAND GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TEMPLATE_DIR= GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= GIT_NO_LAZY_FETCH=1 GIT_PAGER=cat git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= -c core.sshCommand= -c protocol.ext.allow=never "$@" ); }
+
+# restore_generated DIR: files an earlier install rewrites (npm's lockfiles, and Pi's model lists, which older installs
+# regenerated from live provider APIs) would block the fast-forward pull or break the build: the committed copies are
+# restored first; npm install below brings the lockfiles up to date again.
+restore_generated() {
+  sgit -C "$1" checkout -- package-lock.json vendor/pi/package-lock.json \
+    vendor/pi/packages/ai/src/models.generated.ts vendor/pi/packages/ai/src/image-models.generated.ts 2>/dev/null || true
+}
+
+# update_checkout DIR BRANCH: DIR's checkout fetched and fast-forwarded to BRANCH of its origin. This update, and
+# restore_generated's, are outside the seal's guarantee: git here reads the checkout's own configuration, and a setting
+# there can name a program git runs (docs/operations/SANDBOX.md).
+update_checkout() {
+  sgit -C "$1" fetch origin "$2"
+  sgit -C "$1" checkout "$2" 2>/dev/null || sgit -C "$1" checkout -B "$2" "origin/$2"
+  sgit -C "$1" pull --ff-only origin "$2"
+}
+
+# clone_checkout REPO BRANCH DIR: a clone of REPO at BRANCH in DIR.
+clone_checkout() {
+  sgit clone --branch "$2" "$1" "$3"
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dir)
@@ -104,6 +133,8 @@ process.exit(1);
 NODE
 
 INSTALL_DIR="$(python3 -c 'import os,sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "${INSTALL_DIR}" 2>/dev/null || printf '%s' "${INSTALL_DIR}")"
+# A repository given as a folder here is named by its full path (sgit runs git from /).
+if [[ "${REPO}" != *://* && "${REPO}" != /* && "${REPO}" != *@*:* && -d "${REPO}" ]]; then REPO="$(cd "${REPO}" && pwd)"; fi
 
 log "Repository: ${REPO}"
 log "Branch/ref: ${BRANCH}"
@@ -112,25 +143,19 @@ log "Install dir: ${INSTALL_DIR}"
 if [[ -d "${INSTALL_DIR}/.git" ]]; then
   log "Existing checkout found."
   cd "${INSTALL_DIR}"
-  # Files an earlier install rewrites (npm's lockfiles, and Pi's model lists, which older installs
-  # regenerated from live provider APIs) would block the fast-forward pull or break the build.
-  # Restore the committed copies first; npm install below brings the lockfiles up to date again.
-  git checkout -- package-lock.json vendor/pi/package-lock.json \
-    vendor/pi/packages/ai/src/models.generated.ts vendor/pi/packages/ai/src/image-models.generated.ts 2>/dev/null || true
+  restore_generated "${INSTALL_DIR}"
   if [[ "${UPDATE_EXISTING}" == "1" ]]; then
     log "Updating existing checkout..."
-    git fetch origin "${BRANCH}"
-    git checkout "${BRANCH}" 2>/dev/null || git checkout -B "${BRANCH}" "origin/${BRANCH}"
-    git pull --ff-only origin "${BRANCH}"
+    update_checkout "${INSTALL_DIR}" "${BRANCH}"
   else
-    log "Skipping checkout update because --no-update was supplied."
+    log "Skipping the fetch and fast-forward because --no-update was supplied."
   fi
 elif [[ -e "${INSTALL_DIR}" && -n "$(find "${INSTALL_DIR}" -mindepth 1 -maxdepth 1 2>/dev/null | head -n 1)" ]]; then
   fail "Install directory exists and is not an empty git checkout: ${INSTALL_DIR}"
 else
   log "Cloning MindStone-Agent..."
   mkdir -p "$(dirname "${INSTALL_DIR}")"
-  git clone --branch "${BRANCH}" "${REPO}" "${INSTALL_DIR}"
+  clone_checkout "${REPO}" "${BRANCH}" "${INSTALL_DIR}"
   cd "${INSTALL_DIR}"
 fi
 
