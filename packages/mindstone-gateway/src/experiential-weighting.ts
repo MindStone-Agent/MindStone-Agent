@@ -3,15 +3,19 @@
  * experiential-weights.ts holds the stores, the cap and the log).
  *
  * Three sources, all deterministic code paths (never text a model wrote into a reply):
- * - A memory read: `mindstone_memory_read` opening a memory is a use (hits +1, last_applied now). On by default
+ * - A memory read: `mindstone_memory_read` opening a memory. On a turn the use check could judge (see below), the read
+ *   is one of its candidates and counts only when the check finds it used and depended on; on any other turn, or when
+ *   the check turns out not to run, a read is a use (hits +1, last_applied now). On by default
  *   (`memory.experientialWeighting.readCounts` false turns it off). The memory tools are offered on the owner's own
  *   unscoped turns only (memory-tools.ts).
  * - The agent's `memory_feedback` tool: helped (a use) or prevented (prevented +1, last_applied now). On by default
  *   (`memory.experientialWeighting.agentFeedback` false turns it off), offered only on the turns that get the agent's
  *   save tools (agentSaveTurnTrusted: the owner's own Console turn, not a connector's, a non-owner's, a tenant's, a
  *   scoped run's, a delegated child's, an edit or a regenerate).
- * - The automatic use check (opt-in, `memory.experientialWeighting.enabled` and a decision model): after the reply,
- *   off the reply path, one decision per memory auto-recall injected; a certain yes to `used` and `depended` is a use.
+ * - The automatic use check (on by default on a measured decision model's digest; `memory.experientialWeighting.enabled`
+ *   true turns it on by hand, false off): after the reply, off the reply path, one decision per memory the turn showed
+ *   the agent (auto-recall injected it, its search showed it, it read it); a certain yes to `used` and `depended`, not
+ *   an echo of the owner's own words, is a use. A search hit doesn't count on its own.
  *
  * Every source applies the owner rule: a memory is changed only when it is shared (a memory file or local document)
  * or comes from the turn's own person's conversations (core's mayWeighMemory). A use, from any source, is capped at
@@ -34,6 +38,8 @@ import {
   redactSecrets,
   resolveWeightableMemories,
   useCapReached,
+  useCheckDigestState,
+  useCheckMeasuredTable,
   weighInjectedMemories,
   withClassificationScope,
   withUsagePurpose,
@@ -43,8 +49,10 @@ import {
   type MemoryToolResult,
   type MindStoneConfig,
   type MindStoneRuntimePaths,
+  type ShownMemory,
   type TranscriptEntry,
   type WeightingOutcome,
+  type WeightingVia,
 } from "@mindstone-agent/core";
 import { AGENT_SAVE_STAND_INS, agentSaveTurnTrusted, type AgentSaveAppendEvent, type AgentSaveTurn } from "./agent-saves.js";
 import type { DecisionCall } from "./decision-model.js";
@@ -189,7 +197,38 @@ export function memoryFeedbackToolForTurn(turn: AgentSaveTurn, deps: {
   }];
 }
 
-// --- The automatic use check (opt-in) ---------------------------------------------------------------------------
+// --- The automatic use check (on by default per measured decision model) ------------------------------------------
+
+type CandidateHit = Pick<MemoryHit, "id" | "chunkId" | "sourceId" | "kind" | "text" | "title" | "timestamp" | "metadata">;
+/** What the agent's memory tools showed in the turn, in order: a search's snippets, a read's document. */
+export type WeightingShown = { via: "search" | "read"; memory: ShownMemory };
+export type UseCheckCandidate = { memoryKey: string; hit: CandidateHit; via: WeightingVia };
+
+/**
+ * The memories a turn's use check asks about, one per memory (its id, else its chunk's), in order: what auto-recall
+ * injected (in the prompt's order), then what the agent's search showed or it read, in the order it saw them. The
+ * text asked with is the fullest the agent saw: a read's document, else the injected chunk, else the search snippet.
+ * `search: false` leaves out a memory only a search showed (a digest measured for recall but not for search hits).
+ */
+export function useCheckCandidates(injected: ReadonlyArray<CandidateHit>, shown: ReadonlyArray<WeightingShown>, options: { search: boolean }): UseCheckCandidate[] {
+  const order: string[] = [];
+  const byKey = new Map<string, UseCheckCandidate>();
+  const rank: Record<WeightingVia, number> = { read: 3, recall: 2, search: 1 };
+  const offer = (hit: CandidateHit, via: WeightingVia) => {
+    if (via === "search" && !options.search) return;
+    const memoryKey = hit.sourceId || hit.id;
+    const before = byKey.get(memoryKey);
+    if (!before) {
+      order.push(memoryKey);
+      byKey.set(memoryKey, { memoryKey, hit, via });
+    } else if (rank[via] > rank[before.via]) {
+      byKey.set(memoryKey, { memoryKey, hit, via });
+    }
+  };
+  for (const hit of injected) offer(hit, "recall");
+  for (const entry of shown) offer(entry.memory, entry.via);
+  return order.map((key) => byKey.get(key)!);
+}
 
 export type WeightingTurn = {
   config: MindStoneConfig | undefined;
@@ -203,7 +242,15 @@ export type WeightingTurn = {
   /** Who the turn is for, from what the gateway trusts (weightingCallerKey), never from the session key. */
   callerKey: string;
   /** What auto-recall put in this turn's prompt (after the recall check). */
-  injected: ReadonlyArray<Pick<MemoryHit, "id" | "chunkId" | "sourceId" | "kind" | "text" | "title" | "timestamp" | "metadata">>;
+  injected: ReadonlyArray<CandidateHit>;
+  /** What the agent's memory search showed and its reads opened this turn, in order. */
+  shown?: ReadonlyArray<WeightingShown>;
+  /**
+   * The documents `mindstone_memory_read` opened that were not counted as a use when read, because the check could
+   * run: they are judged here, or counted as a read when the check turns out not to run (switched off, or the
+   * decision model's digest isn't a measured one or can't be read).
+   */
+  deferredReads?: ReadonlyArray<string>;
   source?: TranscriptEntry["source"];
   /** Data classification: skip (nothing sent), or the scope the decisions run in. Absent with classification off. */
   classification?: { skip?: string; scope?: ClassificationCallScope };
@@ -220,13 +267,20 @@ export type WeightingDeps = {
    */
   inStore?: <T>(paths: MindStoneRuntimePaths | undefined, work: () => Promise<T>) => Promise<T | undefined>;
   now?: () => Date;
+  /** How the decision model's /api/tags is asked for its digest (tests stand in a fetch). Absent: the global fetch. */
+  fetchImpl?: typeof fetch;
 };
 
-type MemoryResult = { memoryId: string; chunkId: string; outcome: WeightingOutcome | "capped" | "not_weightable" | "counted"; answers?: Record<string, { value: boolean; probability: number; certain: boolean }>; contradicted?: boolean };
+type MemoryResult = { memoryId: string; chunkId: string; via: WeightingVia; outcome: WeightingOutcome | "capped" | "not_weightable" | "counted"; answers?: Record<string, { value: boolean; probability: number; certain: boolean }>; contradicted?: boolean };
+
+/** How a job runs: on by default (a measured digest) or by hand, the digest it read, and whether search hits are asked. */
+type WeighMode = { byDefault: boolean; digest?: string; search: boolean };
 
 /**
  * After an owner's reply, one turn at a time on a later tick, at most WEIGHTING_QUEUE_MAX waiting. Nothing runs unless
- * the check is on (in the config as it is when the turn's job starts) and its decision model is set and not refused.
+ * the check may run (in the config as it is when the turn's job starts: not switched off, a decision model set and not
+ * refused) and, on by default, the decision model's digest (read from its Ollama's /api/tags as each job starts) is a
+ * measured one. When it doesn't run, the turn's deferred reads count as reads did before (no event is written).
  */
 export class ExperientialWeightingQueue {
   readonly #deps: WeightingDeps;
@@ -247,11 +301,27 @@ export class ExperientialWeightingQueue {
     return turn.paths ?? this.#deps.paths;
   }
 
-  /** Never throws, never waits. */
+  /** The turn's deferred reads, counted as a read is when the check doesn't judge them. Returns how many counted. */
+  #countDeferredReads(turn: WeightingTurn, config: MindStoneConfig | undefined): number {
+    let counted = 0;
+    const turnId = turn.userEntry.id;
+    for (const documentId of turn.deferredReads ?? []) {
+      const outcome = countMemoryRead({ config, sessionKey: turn.sessionKey, callerKey: turn.callerKey, documentId, ...(turnId ? { turnId } : {}), ...(this.#pathsOf(turn) ? { paths: this.#pathsOf(turn) } : {}), ...(this.#deps.now ? { now: this.#deps.now() } : {}) });
+      if (outcome === "counted") counted += 1;
+    }
+    return counted;
+  }
+
+  /** Doesn't throw or wait. */
   enqueue(turn: WeightingTurn): void {
     const settings = experientialWeightingSettings(turn.config);
-    if (!settings.on || !settings.decision || turn.injected.length === 0) return;
-    if (turn.classification?.skip) {
+    if (!settings.on || !settings.decision) {
+      this.#countDeferredReads(turn, turn.config);
+      return;
+    }
+    if (turn.injected.length === 0 && !(turn.shown?.length)) return;
+    // On by hand, a classification skip is recorded now; on by default, only once the digest shows the check runs.
+    if (turn.classification?.skip && !settings.byDefault) {
       this.#record(turn, "skipped_classification", { model: settings.decisionModel, reason: turn.classification.skip });
       return;
     }
@@ -264,11 +334,40 @@ export class ExperientialWeightingQueue {
       .then(async () => {
         await new Promise<void>((resolve) => setImmediate(resolve));
         const config = this.#deps.liveConfig ? this.#deps.liveConfig() : turn.config;
-        const live = experientialWeightingSettings(config);
-        if (!live.on || !live.decision) return;
-        const scope = turn.classification?.scope;
-        const run = () => (scope ? withClassificationScope(scope, () => this.#weigh({ ...turn, config }, live.decision!)) : this.#weigh({ ...turn, config }, live.decision!));
-        await (this.#deps.inStore ? this.#deps.inStore(this.#pathsOf(turn), run) : run()); // use check job
+        const job = async (): Promise<void> => {
+          const live = experientialWeightingSettings(config);
+          if (!live.on || !live.decision) {
+            this.#countDeferredReads(turn, config);
+            return;
+          }
+          // On by default with no measured digest at all: nothing can pass, so the digest isn't asked for.
+          if (live.byDefault && useCheckMeasuredTable().length === 0) {
+            this.#countDeferredReads(turn, config);
+            return;
+          }
+          // The digest, read as each job starts (a tag pulled since the last turn is seen at once).
+          const state = await useCheckDigestState(live.decision, this.#deps.fetchImpl ? { fetchImpl: this.#deps.fetchImpl } : {});
+          let mode: WeighMode;
+          if (live.byDefault) {
+            // On by default only on a digest measured for recall; otherwise off, as with the switch off.
+            if (!state.passed.recall) {
+              this.#countDeferredReads(turn, config);
+              return;
+            }
+            mode = { byDefault: true, ...(state.digest ? { digest: state.digest } : {}), search: Boolean(state.passed.search) };
+            if (turn.classification?.skip) {
+              // The check would run, but data classification skips this turn: nothing is sent (the digest read sent none of it).
+              this.#record(turn, "skipped_classification", { model: live.decision.name, reason: turn.classification.skip, byDefault: true, ...(state.digest ? { digest: state.digest.slice(0, 12) } : {}) });
+              return;
+            }
+          } else {
+            // On by hand: every candidate is asked, whatever the digest (doctor warns about an unmeasured one).
+            mode = { byDefault: false, ...(state.digest ? { digest: state.digest } : {}), search: true };
+          }
+          const scope = turn.classification?.scope;
+          await (scope ? withClassificationScope(scope, () => this.#weigh({ ...turn, config }, live.decision!, mode)) : this.#weigh({ ...turn, config }, live.decision!, mode));
+        };
+        await (this.#deps.inStore ? this.#deps.inStore(this.#pathsOf(turn), job) : job()); // use check job
       })
       .catch((error: unknown) => {
         console.warn(`[mindstone] the automatic use check failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -281,7 +380,7 @@ export class ExperientialWeightingQueue {
   #record(turn: WeightingTurn, outcome: string, detail: Record<string, unknown>): void {
     const counts = detail.counts as Record<string, number> | undefined;
     const base = outcome === "checked"
-      ? `Use check: ${counts?.counted ?? 0} of ${counts?.memories ?? 0} injected memories counted as used${counts?.capped ? `, ${counts.capped} already counted today` : ""}${counts?.notWeightable ? `, ${counts.notWeightable} not weighable` : ""}.`
+      ? `Use check: ${counts?.counted ?? 0} of ${counts?.memories ?? 0} memories the turn showed the agent counted as used${counts?.capped ? `, ${counts.capped} already counted today` : ""}${counts?.notWeightable ? `, ${counts.notWeightable} not weighable` : ""}.`
       : outcome === "refused"
         ? "Use check: the decision model is refused, so nothing was counted (see doctor)."
         : outcome === "skipped_classification"
@@ -313,39 +412,35 @@ export class ExperientialWeightingQueue {
     }
   }
 
-  async #weigh(turn: WeightingTurn, target: NonNullable<ReturnType<typeof experientialWeightingSettings>["decision"]>): Promise<void> {
+  async #weigh(turn: WeightingTurn, target: NonNullable<ReturnType<typeof experientialWeightingSettings>["decision"]>, mode: WeighMode): Promise<void> {
     const started = Date.now();
+    const modeDetail = { byDefault: mode.byDefault, ...(mode.digest ? { digest: mode.digest.slice(0, 12) } : {}) };
     const quotable = quotableOwnerText(turn.userEntry.text ?? "", { standIns: AGENT_SAVE_STAND_INS });
     const ownerText = quotable.ok ? quotable.text.replace(/\n{3,}/g, "\n\n").trim() : "";
     if (!ownerText) {
-      this.#record(turn, quotable.ok ? "skipped_no_typed_text" : "skipped_file_context_unparsed", { model: target.name });
+      this.#record(turn, quotable.ok ? "skipped_no_typed_text" : "skipped_file_context_unparsed", { model: target.name, ...modeDetail });
       return;
     }
     const ownerKey = turn.callerKey;
     const conversationKey = weightingConversationKey(turn.sessionKey);
     const now = () => this.#deps.now?.() ?? new Date();
-    // One per memory (its first injected chunk), in the prompt's order.
-    const seen = new Set<string>();
-    const hits = turn.injected.filter((hit) => {
-      const id = hit.sourceId || hit.id;
-      if (seen.has(id)) return false;
-      seen.add(id);
-      return true;
-    });
-    const resolved = resolveWeightableMemories(hits.map((hit) => hit.sourceId || hit.id), { config: turn.config, ...(this.#pathsOf(turn) ? { paths: this.#pathsOf(turn) } : {}) });
+    // One per memory, injected first, then what the agent's search showed or it read (useCheckCandidates).
+    const candidates = useCheckCandidates(turn.injected, turn.shown ?? [], { search: mode.search });
+    const searchNotAsked = mode.search ? 0 : useCheckCandidates(turn.injected, turn.shown ?? [], { search: true }).length - candidates.length;
+    const resolved = resolveWeightableMemories(candidates.map((c) => c.memoryKey), { config: turn.config, ...(this.#pathsOf(turn) ? { paths: this.#pathsOf(turn) } : {}) });
     const results: MemoryResult[] = [];
-    const ask: typeof hits = [];
+    const ask: UseCheckCandidate[] = [];
     let skippedPastMax = 0;
-    for (const hit of hits) {
-      const id = hit.sourceId || hit.id;
-      const memory = resolved.get(id);
+    for (const candidate of candidates) {
+      const { hit, via } = candidate;
+      const memory = resolved.get(candidate.memoryKey);
       if (!memory || !mayWeighMemory(memory, ownerKey)) {
-        results.push({ memoryId: id, chunkId: hit.chunkId, outcome: "not_weightable" });
+        results.push({ memoryId: candidate.memoryKey, chunkId: hit.chunkId, via, outcome: "not_weightable" });
         continue;
       }
       // Already counted today in this conversation: nothing to ask (the cap would stop the bump anyway).
       if (useCapReached(memory.memoryId, conversationKey, { ...(this.#pathsOf(turn) ? { paths: this.#pathsOf(turn) } : {}), now: now() })) {
-        results.push({ memoryId: memory.memoryId, chunkId: hit.chunkId, outcome: "capped" });
+        results.push({ memoryId: memory.memoryId, chunkId: hit.chunkId, via, outcome: "capped" });
         continue;
       }
       if (ask.length >= WEIGHTING_MAX_MEMORIES) {
@@ -353,14 +448,14 @@ export class ExperientialWeightingQueue {
         skippedPastMax += 1;
         continue;
       }
-      ask.push(hit);
+      ask.push(candidate);
     }
     let requests = 0;
     let refused: DecisionModelRefusedError | undefined;
     const answered = await weighInjectedMemories({
       ownerMessage: ownerText,
       reply: turn.assistantEntry.text ?? "",
-      candidates: ask.map((hit) => ({ key: hit.chunkId, text: hit.text, label: recallCandidateLabel(hit) })),
+      candidates: ask.map(({ hit, via }) => ({ key: hit.chunkId, text: hit.text, label: recallCandidateLabel(hit), via })),
       model: target.model,
       isRefusal: (error) => isClassificationRefusal(error) || error instanceof DecisionModelRefusedError,
       decide: async ({ state }) => {
@@ -381,9 +476,9 @@ export class ExperientialWeightingQueue {
       },
     });
     for (const [index, answer] of answered.entries()) {
-      const hit = ask[index]!;
-      const memory = resolved.get(hit.sourceId || hit.id)!;
-      const entry: MemoryResult = { memoryId: memory.memoryId, chunkId: hit.chunkId, outcome: answer.outcome, ...(answer.answers ? { answers: answer.answers } : {}), ...(answer.contradicted ? { contradicted: true } : {}) };
+      const { hit, via, memoryKey } = ask[index]!;
+      const memory = resolved.get(memoryKey)!;
+      const entry: MemoryResult = { memoryId: memory.memoryId, chunkId: hit.chunkId, via, outcome: answer.outcome, ...(answer.answers ? { answers: answer.answers } : {}), ...(answer.contradicted ? { contradicted: true } : {}) };
       if (answer.outcome === "used") {
         try {
           const use = recordAutomaticUse({ memory, reason: "decision_used_and_depended", conversationKey, turnId: turn.assistantEntry.id, chunkId: hit.chunkId, ...(answer.answers ? { answers: answer.answers } : {}), definitionHash: EXPERIENTIAL_WEIGHTING_DEFINITION.hash, ...(this.#pathsOf(turn) ? { paths: this.#pathsOf(turn) } : {}), now: now() });
@@ -399,12 +494,13 @@ export class ExperientialWeightingQueue {
       const key = `${target.name}|${refused.message}`;
       if (this.#refusalRecorded === key) return;
       this.#refusalRecorded = key;
-      this.#record(turn, "refused", { model: target.name, error: redactSecrets(refused.message).slice(0, 300) });
+      this.#record(turn, "refused", { model: target.name, ...modeDetail, error: redactSecrets(refused.message).slice(0, 300) });
       return;
     }
     const count = (outcome: MemoryResult["outcome"]) => results.filter((r) => r.outcome === outcome).length;
     this.#record(turn, "checked", {
       model: target.name,
+      ...modeDetail,
       requests,
       durationMs: Date.now() - started,
       counts: {
@@ -412,6 +508,7 @@ export class ExperientialWeightingQueue {
         counted: count("counted"),
         notUsed: count("not_used"),
         notDepended: count("not_depended"),
+        echo: count("echo"),
         uncertain: count("uncertain"),
         errors: count("error"),
         invalid: count("invalid"),
@@ -420,9 +517,10 @@ export class ExperientialWeightingQueue {
         notWeightable: count("not_weightable"),
         contradicted: results.filter((r) => r.contradicted).length,
         skippedPastMax,
+        searchNotAsked,
       },
-      // Ids, outcomes and answer labels only: never a memory's, the message's or the reply's text.
-      memories: results.map((r) => ({ memoryId: r.memoryId, chunkId: r.chunkId, outcome: r.outcome, ...(r.answers ? { answers: r.answers } : {}), ...(r.contradicted ? { contradicted: true } : {}) })),
+      // Ids, where the agent saw each, outcomes and answer labels only: no memory's, message's or reply's text.
+      memories: results.map((r) => ({ memoryId: r.memoryId, chunkId: r.chunkId, via: r.via, outcome: r.outcome, ...(r.answers ? { answers: r.answers } : {}), ...(r.contradicted ? { contradicted: true } : {}) })),
     });
   }
 }

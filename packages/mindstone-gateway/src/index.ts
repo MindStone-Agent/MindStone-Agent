@@ -63,7 +63,7 @@ import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText,
 import { WorkingNoteMaintainer } from "./working-note.js";
 import { DecisionModelGate } from "./decision-model.js";
 import { recallCheckEventText, recallCheckForTurn } from "./recall-check.js";
-import { ExperientialWeightingQueue, countMemoryRead, memoryFeedbackToolForTurn } from "./experiential-weighting.js";
+import { ExperientialWeightingQueue, countMemoryRead, memoryFeedbackToolForTurn, type WeightingShown } from "./experiential-weighting.js";
 import { workingNoteRewindChange } from "./working-note-rewind.js";
 import { todoPromptFor, todoToolsForTurn } from "./todo-tool.js";
 import { skillDescribeForTurn, skillLoadToolsForTurn, skillsCatalogForTurn } from "./skill-tool.js";
@@ -348,6 +348,7 @@ import {
   workingNoteSettings,
   memoryLearningSettings,
   experientialWeightingSettings,
+  useCheckDoctorReading,
   mayWeighMemory,
   consoleUserOwnerKey,
   consoleSessionKeyPart,
@@ -2431,8 +2432,9 @@ const memoryLearning = new MemoryLearningQueue({
 });
 
 /**
- * The automatic use check (#199 part 1, opt-in; experiential-weighting.ts): after an owner's reply, one decision per
- * memory auto-recall injected, through the decision gate. Off unless memory.experientialWeighting.enabled.
+ * The automatic use check (#199 part 1; experiential-weighting.ts): after an owner's reply, one decision per memory
+ * the turn showed the agent, through the decision gate. On by default only on a measured decision model's digest;
+ * memory.experientialWeighting.enabled true turns it on by hand, false off.
  */
 const experientialWeighting = new ExperientialWeightingQueue({
   decide: decisionGate.decide,
@@ -4375,6 +4377,17 @@ async function runConfiguredRouteUncounted(input: {
     // runs with its parent's audience and scope, so a non-owner's or tenant's child gets none either.
     // The owner's own unscoped pi-session turn (#317 phase 2): it may be learned from, and it carries the working note.
     const ownerLearningTurn = memoryLearningEligible({ mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild });
+    // The automatic use check (#199 part 1): whether it could judge this turn's memories (the rule it is queued by after
+    // the reply, and the check not switched off with a decision model set), and what the memory tools show the agent.
+    // On such a turn a read is one of its candidates, not a use at once; the queue counts it as a read if it doesn't run.
+    const useCheckOwnerWords = (() => {
+      if ((input.audience !== "owner" && input.audience !== "agent_owner") || input.scope || delegateChild) return false;
+      const owner = [...entries].reverse().find((entry) => entry.role === "user");
+      return Boolean(owner && learningSourceAllowed(owner.source) && !learningTurnHasOutsideText(entries, owner));
+    })();
+    const useCheckMayJudge = useCheckOwnerWords && experientialWeightingSettings(input.config).on;
+    const useCheckShown: WeightingShown[] = [];
+    const useCheckDeferredReads: string[] = [];
     // The working note's retraction for a settled rewind (#201, #359), shared by the reply path and the catch: the
     // taken-back owner messages leave the note's queue and an item made only from them closes. Returns whether a
     // regenerate's citations moved to this turn's entry.
@@ -4424,9 +4437,18 @@ async function runConfiguredRouteUncounted(input: {
         scope: input.scope,
         agentId: input.agentId,
         paths: agentPaths,
-        // Experiential weighting (#188): a memory the agent reads is a use (hits +1, last_applied), capped, owner rule.
+        // Experiential weighting (#188): a memory the agent reads is a use (hits +1, last_applied), capped, owner rule;
+        // on a turn the use check could judge, it is a candidate of the check instead (#199 part 1).
         onRead: (documentId) => {
+          if (useCheckMayJudge) {
+            useCheckDeferredReads.push(documentId);
+            return;
+          }
           countMemoryRead({ config: input.config, paths: agentPaths, sessionKey: input.sessionKey, callerKey: weightingCallerKeyOfTurn(input.metadata), documentId, ...(currentTurnOwnerEntryId(entries) ? { turnId: currentTurnOwnerEntryId(entries)! } : {}) });
+        },
+        onShown: ({ tool, memories }) => {
+          if (!useCheckMayJudge) return;
+          for (const memory of memories) useCheckShown.push({ via: tool, memory });
         },
       }),
       // kb_search (#342 item 7): the knowledge bases this turn's recall would use, for the audiences KB recall serves.
@@ -5066,9 +5088,10 @@ async function runConfiguredRouteUncounted(input: {
         });
       }
     }
-    // The automatic use check (#199 part 1, opt-in): the owner's own unscoped turn from the Console or the chat APIs,
-    // not a delegated child's, with memories injected; queued after the reply (experiential-weighting.ts).
-    if ((input.audience === "owner" || input.audience === "agent_owner") && !input.scope && !delegateChild && route.memoryRecall?.hits.length) {
+    // The automatic use check (#199 part 1): the owner's own unscoped turn from the Console or the chat APIs, not a
+    // delegated child's, with memories injected or shown by the memory tools; queued after the reply
+    // (experiential-weighting.ts), which also counts this turn's deferred reads when the check doesn't run.
+    if ((input.audience === "owner" || input.audience === "agent_owner") && !input.scope && !delegateChild && (route.memoryRecall?.hits.length || useCheckShown.length)) {
       const weighUser = [...entries].reverse().find((entry) => entry.role === "user");
       if (weighUser && learningSourceAllowed(weighUser.source) && !learningTurnHasOutsideText(entries, weighUser)) {
         const weighSettings = experientialWeightingSettings(input.config);
@@ -5081,7 +5104,9 @@ async function runConfiguredRouteUncounted(input: {
           userEntry: weighUser,
           assistantEntry,
           callerKey: weightingCallerKeyOfTurn(input.metadata),
-          injected: route.memoryRecall.hits,
+          injected: route.memoryRecall?.hits ?? [],
+          shown: useCheckShown,
+          deferredReads: useCheckDeferredReads,
           source,
           ...(classified && weighSettings.on ? { classification: backgroundClassification({ classified, models: [weighSettings.decisionModel], purpose: "experiential_weighting", sessionKey: input.sessionKey, memoryCap: true }) } : {}),
         });
@@ -6279,7 +6304,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const timedOut = `timed out after ${DOCTOR_PROBE_MS / 1000} s`;
     // The stack addresses are checked here, without waiting on the doctor's child process.
     const stackAddressChecks = Promise.all(stackAddressDoctorHosts().map(async ({ host, label }) => [host, await stackAddressDoctorResult(host, label)] as const));
-    const [providerDiscovery, embeddingProbe, learningProbe, webSearchProbe] = await Promise.all([
+    const [providerDiscovery, embeddingProbe, learningProbe, webSearchProbe, useCheckDigest] = await Promise.all([
       withTimeout(
         (async () => {
           try {
@@ -6302,6 +6327,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       withTimeout(probeLearningDecisionModel(gateConfig.config, { agentDir, timeoutMs: DOCTOR_PROBE_MS }), DOCTOR_PROBE_MS, decisionGateDoctorState(gateConfig.config)),
       // The web search provider (#342), capped like the others.
       withTimeout(probeWebSearch(gateConfig.config, webSearchKeyReader(paths)), DOCTOR_PROBE_MS, { ok: false, error: timedOut }),
+      // The use check's decision model digest (#199 part 1, /api/tags), capped like the others.
+      withTimeout(useCheckDoctorReading(gateConfig.config, paths), DOCTOR_PROBE_MS, undefined),
     ]);
     const stackAddressResults = Object.fromEntries(await stackAddressChecks);
     // Provider key sources (GHSA-95v5-rhf2-g45c): a provider value reading a variable that holds a gateway credential is flagged too.
@@ -6324,7 +6351,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     // The project folder (#613): what the sandbox has mounted, asked with its own short deadline.
     const sandboxProjectResult = await sandboxProjectDoctorResult(process.env);
-    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals, ...(sandboxProjectResult ? { sandboxProjectResult } : {}) });
+    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), ...(useCheckDigest ? { useCheckDigest } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals, ...(sandboxProjectResult ? { sandboxProjectResult } : {}) });
     sendJson(res, 200, {
       ok: true,
       // The process that made this report (#555): a caller after a restart keeps only a report from the new one.

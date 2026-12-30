@@ -126,16 +126,20 @@ export type MindStoneMemoryConfig = {
   };
   /**
    * Experiential weighting (#188, #199 part 1). The agent's `memory_feedback` tool and a `mindstone_memory_read`
-   * counting as a use are always on (owner turns only). `enabled` true adds the automatic use check: after an owner's
-   * reply, the decision model (`routing.backgroundDecisionModel`) is asked of each memory auto-recall injected whether
-   * the reply used it and depended on it; a certain yes to both counts as a use (hits +1, last_applied now, capped).
-   * Off unless true: opt-in and unmeasured until it passes scripts/probe-sets/experiential-weighting.json. Turning it
-   * on needs the advanced-settings permission; off is free.
+   * counting as a use are on unless turned off (owner turns only). The automatic use check: after an owner's reply,
+   * the decision model (`routing.backgroundDecisionModel`) is asked of each memory the turn showed the agent
+   * (injected by auto-recall, shown by its memory search, or read) whether the reply used it and depended on it; a
+   * certain yes to both, not an echo of the owner's own words, counts as a use (hits +1, last_applied now, capped).
+   * While it runs, a read is judged by it instead of counting at once.
    */
   experientialWeighting?: {
-    /** The automatic use check: on only when true. */
+    /**
+     * The automatic use check. Absent: on only when the decision model's digest (Ollama's /api/tags) is one the
+     * labeled probe sets passed on (use-check-measurements.ts). True: on by hand (the advanced-settings permission).
+     * False: off (free). Removing an explicit false needs the permission.
+     */
     enabled?: boolean;
-    /** A `mindstone_memory_read` counts as a use (hits +1, last_applied now): on unless false. */
+    /** A `mindstone_memory_read` counts as a use (hits +1, last_applied now) when the use check doesn't judge it: on unless false. */
     readCounts?: boolean;
     /** The agent's `memory_feedback` tool on the owner's own Console turns: on unless false. */
     agentFeedback?: boolean;
@@ -247,7 +251,8 @@ export type MindStoneRoutingConfig = {
    * owner's own unscoped pi-session turns it decides, in structured output only (a JSON object,
    * never prose), whether the turn holds something to remember. Unset: no decision runs, so
    * learning is off whatever `memory.learning.enabled` says. A small local model is the intended
-   * choice: most turns cost one short structured call.
+   * choice: most turns cost one short structured call. When its digest is a measured one, the
+   * automatic use check (#199 part 1, memory.experientialWeighting) runs on it by default.
    */
   backgroundDecisionModel?: string;
   /**

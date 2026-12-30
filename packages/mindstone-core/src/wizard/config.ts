@@ -1537,7 +1537,8 @@ async function chooseEmbeddingProvider(prompter: MindStonePrompter, current?: st
 }
 
 /**
- * The background decision model (#317 phase 2): learning and the working note run only once one is chosen.
+ * The background decision model (#317 phase 2): learning and the working note run only once one is chosen, and the
+ * automatic use check (#199 part 1) runs on it by default when its digest is a measured one.
  * A decision model (tev1, nimble) answers typed questions over Ollama's /v1/systemone; a chat model is
  * refused in this slot. tev1 is offered first, and is the default when the local Ollama lists it.
  */
@@ -1558,7 +1559,7 @@ async function chooseDecisionModel(prompter: MindStonePrompter, current: string 
     { value: "custom", label: "Another decision model", hint: "provider/model on a local Ollama provider; chat and cloud models are refused" },
   );
   const choice = await prompter.select<Choice>({
-    message: "Background decision model (used only once implicit learning is turned on; not calibrated)",
+    message: "Background decision model (the automatic use check runs on it when its digest has passed its measurement; implicit learning only once turned on; not calibrated)",
     options: choices,
     initialValue: current ? "current" : tev1Tag ? "tev1" : "off",
   });

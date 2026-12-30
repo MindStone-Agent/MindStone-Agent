@@ -22,6 +22,7 @@ import {
   discoverFileMemoryDocuments,
   selectMemoryRecallProvider,
   type MemoryToolDefinition,
+  type MemoryToolsOptions,
   type MindStoneConfig,
   type MindStoneRuntimePaths,
 } from "@mindstone-agent/core";
@@ -43,6 +44,11 @@ export function memoryToolsForTurn(input: {
    * into the tool: a failure here is logged and the read's result stands.
    */
   onRead?: (documentId: string) => void;
+  /**
+   * The automatic use check (#199 part 1): the memories a search showed (snippets) and the document a read opened,
+   * as candidates for the turn's check. Text reaches only this callback, not the tool result's details.
+   */
+  onShown?: MemoryToolsOptions["onShown"];
 }): MemoryToolDefinition[] {
   const { config } = input;
   if (config?.routing?.mode !== "pi-session") return [];
@@ -67,6 +73,7 @@ export function memoryToolsForTurn(input: {
     documents: () => [...localDocuments, ...discoverFileMemoryDocuments({ config, ...(paths ? { paths } : {}) })],
     agentId: input.agentId,
     ...(paths ? { paths } : {}),
+    ...(input.onShown ? { onShown: input.onShown } : {}),
   });
   const onRead = input.onRead;
   if (!onRead) return tools;

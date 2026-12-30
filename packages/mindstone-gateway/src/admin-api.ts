@@ -472,6 +472,12 @@ const autoRecallOffOrUnchanged: Check = (value, previous) =>
 /** An opt-in that is off when absent: off (false or removed) is free, leaving it on is free, on from off is not. */
 const optInOffOrUnchanged: Check = (value, previous) => value === false || value === undefined || (value === true && previous === true);
 /**
+ * A switch whose absence means "the default", which can be on (#199 part 1: the use check on a measured decision
+ * model's digest): false is free; true needs the permission unless it was already true; removing it is free unless it
+ * was false, since removing an explicit false can turn it on.
+ */
+const perModelDefaultOffOrUnchanged: Check = (value, previous) => value === false || (value === true && previous === true) || (value === undefined && previous !== false);
+/**
  * The web tools are on unless `enabled` is false (#342), so a missing value is on: turning them off is
  * free, and so is keeping them on; anything that turns them on from off (true, null, or removing the
  * key or the whole block) needs the permission.
@@ -525,7 +531,10 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "routing.availableModels", value: (value) => value === undefined || modelAllowlist({ routing: { availableModels: value as string[] } }).kind === "list" },
   // The background decision model and writer (#317 phase 2): each sends every owner turn to its
   // model's provider in the background, so setting or changing one needs the permission, like a
-  // provider. Clearing one is free (no decision model means learning is off).
+  // provider. Clearing one is free (no decision model means learning is off). A decision model whose
+  // digest is a measured one also turns the use check on by default (#199 part 1), which sends it the
+  // owner's typed words, the reply and the memories the turn showed the agent; it is local only (a cloud or
+  // remote model is refused in this slot).
   { pattern: "routing.backgroundDecisionModel", value: onlyCleared },
   { pattern: "routing.backgroundWriterModel", value: onlyCleared },
   { pattern: "routing.defaultAgentId", value: isId },
@@ -599,9 +608,10 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "memory.recallCheck.enabled", value: optInOffOrUnchanged },
   // How the recall check asks (#317 PR C): which Definition, not whether anything is sent, so it is free.
   { pattern: "memory.recallCheck.framing", value: oneOf("direct", "useful", "two_question") },
-  // Experiential weighting (#188, #199 part 1): the automatic use check is opt-in like the recall check (it sends the
-  // owner's messages, replies and recalled memories to the decision model); off is free, on needs the permission.
-  { pattern: "memory.experientialWeighting.enabled", value: optInOffOrUnchanged },
+  // Experiential weighting (#188, #199 part 1): the automatic use check sends the owner's typed words, the reply and
+  // the memories the turn showed the agent to the local decision model. Absent, it runs on a measured digest only;
+  // false is free; true, or removing an explicit false, needs the permission.
+  { pattern: "memory.experientialWeighting.enabled", value: perModelDefaultOffOrUnchanged },
   // The default-on writers (a memory read counts as a use; the agent's memory_feedback tool) send nothing anywhere:
   // changing either is free.
   { pattern: "memory.experientialWeighting.readCounts", value: isBool },
