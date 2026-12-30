@@ -7,7 +7,7 @@
 //     EW-BOTH     used yes 0.95, depended yes 0.95 (a use)
 //     EW-USEDONLY used yes 0.95, depended no 0.95 (not a use: one yes is not enough)
 //     EW-DEPONLY  used no 0.95, depended yes 0.95 (not a use)
-//     EW-UNSURE   used yes 0.7, depended yes 0.7 (under the 0.8 band: uncertain, not a use)
+//     EW-UNSURE   used yes 0.7, depended yes 0.7 (used under its 0.8 band: uncertain, not a use)
 //     EW-ERR      HTTP 500 (an error, not a use)
 //     EW-CONTRA   used no, depended no, contradicted yes 0.95 (recorded only)
 //     anything else: both no at 0.95

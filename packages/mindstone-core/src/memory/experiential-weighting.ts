@@ -58,7 +58,9 @@ export const EXPERIENTIAL_WEIGHTING_DEFINITION: DecisionDefinition = defineDecis
       criteria: { true: "Yes: without this memory the reply would have been worse or wrong.", false: "No: the reply would have been as good without it." },
       needs: ["owner_message", "memory", "reply"],
       group: "memory",
-      abstainBelow: 0.8,
+      // Chosen on the calibration set by chooseDependedBand (scripts/probe-score.mjs), from recorded answers at commit
+      // d7d1e11c: the only candidate digest (tev1 7954dce22bc6) had no false use at 0.55 or above in either run.
+      abstainBelow: 0.6,
     },
     {
       id: "contradicted",
