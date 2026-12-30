@@ -27,7 +27,7 @@
 #        and fails a stub that answers one false use.
 #   U12. The person's own helped and prevented (recordOwnerFeedback): hits or prevented +1 and last_applied, logged
 #        source owner with reason owner_helped or owner_prevented; the owner's own caps, apart from the read, agent and
-#        use-check caps; a sidecar memory and a chunk id; an unreadable state refuses; memory_tool_found is not indexed.
+#        use-check caps in both directions (they first, or the person first); a sidecar memory and a chunk id; an unreadable state refuses; memory_tool_found is not indexed.
 #   U13. The recall test with recency held equal: two memories equal in every field, last_applied pinned, the mark
 #        written at that same instant; the count alone moves the target ahead (helped, then prevented).
 #   U14. No agent tool reaches the owner source: a source scan of packages/*/src, with its own seeded rows.
@@ -557,6 +557,19 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
     const ownPrevented = recordOwnerFeedback({ memory, outcome: "prevented", conversationKey: conv, paths, now: at(5) });
     const f = readExperientialFields(memory, { paths });
     if (!read.applied || agentHelped.applied || !ownHelped.applied || !agentPrevented.applied || !ownPrevented.applied || f.hits !== 5 || f.prevented !== 3) bad.push("U12 the owner's caps should be apart from the read, agent and use-check caps: " + JSON.stringify({ read: read.applied, agentHelped: agentHelped.applied, ownHelped: ownHelped.applied, agentPrevented: agentPrevented.applied, ownPrevented: ownPrevented.applied, f }));
+  }
+  // The other direction: the person's clicks first leave the read (the use cap, which the use check shares) and the
+  // agent's prevented applying in that conversation that day, and, in another, the agent's helped.
+  {
+    const conv = "conv-o3b";
+    const at = (h) => new Date(`2026-12-13T0${h}:00:00.000Z`);
+    const ownHelped = recordOwnerFeedback({ memory, outcome: "helped", conversationKey: conv, paths, now: at(1) });
+    const ownPrevented = recordOwnerFeedback({ memory, outcome: "prevented", conversationKey: conv, paths, now: at(2) });
+    const read = recordAutomaticUse({ memory, reason: "memory_read", conversationKey: conv, paths, now: at(3) });
+    const agentPrevented = recordAgentFeedback({ memory, outcome: "prevented", conversationKey: conv, paths, now: at(4) });
+    const ownHelped2 = recordOwnerFeedback({ memory, outcome: "helped", conversationKey: "conv-o3c", paths, now: at(5) });
+    const agentHelped2 = recordAgentFeedback({ memory, outcome: "helped", conversationKey: "conv-o3c", paths, now: at(6) });
+    if (!ownHelped.applied || !ownPrevented.applied || !read.applied || !agentPrevented.applied || !ownHelped2.applied || !agentHelped2.applied) bad.push("U12 the person's clicks first should leave the read and the agent's calls applying: " + JSON.stringify({ ownHelped: ownHelped.applied, ownPrevented: ownPrevented.applied, read: read.applied, agentPrevented: agentPrevented.applied, ownHelped2: ownHelped2.applied, agentHelped2: agentHelped2.applied }));
   }
   // A chunk id is logged as the chunk; a sidecar memory (a local document) keeps its counts in the sidecar.
   {
