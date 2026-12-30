@@ -135,7 +135,7 @@ export type MindStoneMemoryConfig = {
   experientialWeighting?: {
     /**
      * The automatic use check. Absent: on only when the decision model's digest (Ollama's /api/tags) is one the
-     * labeled probe sets passed on (use-check-measurements.ts). True: on by hand (the advanced-settings permission).
+     * labeled probe sets passed on (the shared table, decision/measured-digests.ts). True: on by hand (the advanced-settings permission).
      * False: off (free). Removing an explicit false needs the permission.
      */
     enabled?: boolean;

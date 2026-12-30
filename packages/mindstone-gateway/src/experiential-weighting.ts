@@ -38,9 +38,9 @@ import {
   redactSecrets,
   resolveWeightableMemories,
   useCapReached,
-  USE_CHECK_MEASURED,
+  MEASURED_DIGESTS,
   backgroundClassification,
-  ollamaModelDigest,
+  readModelDigest,
   useCheckNeedsDigest,
   useCheckRunFor,
   weighInjectedMemories,
@@ -56,7 +56,7 @@ import {
   type ExperientialWeightingSettings,
   type TranscriptEntry,
   type TurnClassification,
-  type UseCheckMeasurement,
+  type MeasuredDigest,
   type WeightingOutcome,
   type WeightingVia,
 } from "@mindstone-agent/core";
@@ -275,8 +275,8 @@ export type WeightingDeps = {
   now?: () => Date;
   /** How the decision model's /api/tags is asked for its digest (tests stand in a fetch). Absent: the global fetch. */
   fetchImpl?: typeof fetch;
-  /** The measured table (unit tests stand one in through this constructor argument). Absent: USE_CHECK_MEASURED. */
-  measuredTable?: readonly UseCheckMeasurement[];
+  /** The measured table (unit tests stand one in through this constructor argument). Absent: the shared MEASURED_DIGESTS. */
+  measuredTable?: readonly MeasuredDigest[];
 };
 
 /**
@@ -358,11 +358,11 @@ export class ExperientialWeightingQueue {
             this.#countDeferredReads(turn, config);
             return;
           }
-          const table = this.#deps.measuredTable ?? USE_CHECK_MEASURED;
+          const table = this.#deps.measuredTable ?? MEASURED_DIGESTS;
           // The digest, read as each job starts (a tag pulled since the last turn is seen at once); not asked for on by
           // default while nothing is measured, since nothing can pass.
           const reading = useCheckNeedsDigest(live, table)
-            ? await ollamaModelDigest({ baseUrl: live.decision.baseUrl, model: live.decision.model, timeoutMs: 3_000, ...(this.#deps.fetchImpl ? { fetchImpl: this.#deps.fetchImpl } : {}) })
+            ? await readModelDigest(live.decision, this.#deps.fetchImpl ? { fetchImpl: this.#deps.fetchImpl } : {})
             : undefined;
           // Off by default on a digest that isn't measured (or can't be read): as with the switch off, the reads count.
           const decision = useCheckRunFor(live, reading, table);

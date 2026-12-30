@@ -16,7 +16,7 @@ import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
-import { displayEmbeddingUrl, hostSetOllamaEmbeddingAddress, openAiEmbeddingAddressElsewhere, OPENAI_BASE_URL_NOT_READ, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialStateProblem, USE_CHECK_MEASURED, type UseCheckDoctorReading } from "../memory/index.js";
+import { displayEmbeddingUrl, hostSetOllamaEmbeddingAddress, openAiEmbeddingAddressElsewhere, OPENAI_BASE_URL_NOT_READ, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialStateProblem, useCheckMeasurements, type UseCheckDoctorReading } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { USER_AGENT_ID_PREFIX, agentIdCaseTwins, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
 import { unlistedUserAgentFolders } from "../paths/user-agent-index.js";
@@ -937,8 +937,8 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   if (stateProblem) {
     check(checks, "warn", "memory.experientialWeighting.state", "Experiential weighting is paused: its state file can't be read", `${stateProblem}. No memory read, memory_feedback call or use check changes a weight until <dataDir>/memory-weights/state.json is fixed or moved aside (moving it aside loses the transcript chunks' and local documents' counts and the day's caps).`);
   }
-  // The digests the use check is measured on (use-check-measurements.ts), as doctor names them.
-  const useCheckTable = USE_CHECK_MEASURED;
+  // The digests the use check is measured on (its entries in the shared table, decision/measured-digests.ts).
+  const useCheckTable = useCheckMeasurements();
   const measuredText = useCheckTable.length
     ? `the measured digests: ${useCheckTable.map((e) => `${e.tag} ${e.digest.slice(0, 12)} (${Object.keys(e.groups ?? {}).join(" and ")})`).join("; ")}`
     : "no decision model's digest has passed the use check's measurement yet";
@@ -947,7 +947,10 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   const measuredOf = (digest: string | undefined) => {
     const entry = useCheckTable.find((e) => e.digest === digest);
     if (!entry) return "";
-    const g = (name: "recall" | "search") => entry.groups?.[name] ? `${name === "recall" ? "recalled and read memories" : "search hits"}: ${entry.groups[name]!.falseUses} false uses of ${entry.groups[name]!.notUses}, ${entry.groups[name]!.found} of ${entry.groups[name]!.goldUses} uses found` : undefined;
+    const g = (name: "recall" | "search") => {
+      const c = entry.groups?.[name]?.counts;
+      return c ? `${name === "recall" ? "recalled and read memories" : "search hits"}: ${c.falseUses} false uses of ${c.notUses}, ${c.found} of ${c.goldUses} uses found` : undefined;
+    };
     return `${[g("recall"), g("search")].filter(Boolean).join("; ")}; each twice, at commit ${entry.commit.slice(0, 12)}`;
   };
   const asks = "after an owner's reply, each memory the turn showed the agent (injected by auto-recall, shown by its memory search or read) is asked whether the reply used it and depended on it, and only a certain yes to both, not an echo of the owner's own words, counts as a use";

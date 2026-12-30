@@ -10,19 +10,21 @@
  * - `contradicted` (does the owner's message contradict or replace this memory?) is asked in the same request and
  *   recorded on the turn's event only: it changes no weight (a flag for later review).
  * - On by default per decision model: with `memory.experientialWeighting.enabled` absent, it runs only when the
- *   decision model's digest (Ollama's /api/tags) is one the labeled probe sets passed on (use-check-measurements.ts).
+ *   decision model's digest (Ollama's /api/tags) is one the labeled probe sets passed on (the shared table,
+ *   decision/measured-digests.ts).
  *   `enabled` true turns it on by hand (the advanced-settings permission); false turns it off.
  */
 import type { MindStoneConfig } from "../config/index.js";
 import type { MindStoneRuntimePaths } from "../paths/runtime.js";
 import { defineDecision, type DecisionDefinition } from "../decision/definition.js";
-import { ollamaModelDigest, type DecisionModelTarget, type OllamaDigestReading } from "../decision/model.js";
+import { type DecisionModelTarget, type OllamaDigestReading } from "../decision/model.js";
+import { MEASURED_DIGESTS, readModelDigest, type MeasuredDigest } from "../decision/measured-digests.js";
 import { decisionRunProblem, type DecisionRun } from "../decision/runner.js";
 import { decisionModelSettings } from "./learning.js";
 import { recallCandidateMemoryText, recallCheckBounded } from "./recall-check.js";
 import { redactSecrets } from "./redact.js";
 import { textHolds } from "./text-holds.js";
-import { USE_CHECK_MEASURED, useCheckDigestPassed, type UseCheckGroup, type UseCheckMeasurement } from "./use-check-measurements.js";
+import { useCheckDigestPassed, useCheckMeasurements, type UseCheckGroup } from "./use-check-measurements.js";
 
 /** The most of the reply a request carries (masked first); over it, its head and tail. */
 export const WEIGHTING_REPLY_MAX_CHARS = 4_000;
@@ -119,14 +121,14 @@ export function experientialWeightingSettings(config: MindStoneConfig | undefine
 }
 
 /** The decision model's digest, and the measured entry per group it matches (none when the digest can't be read). */
-export type UseCheckDigestState = { digest?: string; error?: string; passed: Partial<Record<UseCheckGroup, UseCheckMeasurement>> };
+export type UseCheckDigestState = { digest?: string; error?: string; passed: Partial<Record<UseCheckGroup, MeasuredDigest>> };
 
-/** Reads the decision model's digest from its Ollama (/api/tags) and matches it against the measured table. */
-export async function useCheckDigestState(target: Pick<DecisionModelTarget, "baseUrl" | "model">, options: { timeoutMs?: number; fetchImpl?: typeof fetch; table?: readonly UseCheckMeasurement[] } = {}): Promise<UseCheckDigestState> {
-  const reading = await ollamaModelDigest({ baseUrl: target.baseUrl, model: target.model, timeoutMs: options.timeoutMs ?? 3_000, ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}) });
+/** Reads the decision model's digest (the shared reader) and matches it against the shared measured table. */
+export async function useCheckDigestState(target: Pick<DecisionModelTarget, "baseUrl" | "model">, options: { timeoutMs?: number; fetchImpl?: typeof fetch; table?: readonly MeasuredDigest[] } = {}): Promise<UseCheckDigestState> {
+  const reading = await readModelDigest(target, options);
   if (!reading.ok) return { error: reading.reason, passed: {} };
   const live = useCheckLive();
-  const table = options.table ?? USE_CHECK_MEASURED;
+  const table = options.table ?? MEASURED_DIGESTS;
   const passed: UseCheckDigestState["passed"] = {};
   for (const group of ["recall", "search"] as const) {
     const entry = useCheckDigestPassed(reading.digest, group, live, table);
@@ -141,8 +143,8 @@ export type UseCheckRun =
   | { run: false; why: "off" | "no_measured_digest" | "digest_unreadable" | "digest_not_measured" };
 
 /** Whether the job needs the digest at all: on by hand (for the record), or on by default with something measured. */
-export function useCheckNeedsDigest(settings: ExperientialWeightingSettings, table: readonly UseCheckMeasurement[] = USE_CHECK_MEASURED): boolean {
-  return settings.on && (!settings.byDefault || table.length > 0);
+export function useCheckNeedsDigest(settings: ExperientialWeightingSettings, table: readonly MeasuredDigest[] = MEASURED_DIGESTS): boolean {
+  return settings.on && (!settings.byDefault || useCheckMeasurements(table).length > 0);
 }
 
 /**
@@ -152,11 +154,11 @@ export function useCheckNeedsDigest(settings: ExperientialWeightingSettings, tab
  * Definition, bands and echo threshold); search hits only when it is listed for them too. Nothing measured, a digest
  * that can't be read, or one not listed: not run.
  */
-export function useCheckRunFor(settings: ExperientialWeightingSettings, reading: OllamaDigestReading | undefined, table: readonly UseCheckMeasurement[] = USE_CHECK_MEASURED, live = useCheckLive()): UseCheckRun {
+export function useCheckRunFor(settings: ExperientialWeightingSettings, reading: OllamaDigestReading | undefined, table: readonly MeasuredDigest[] = MEASURED_DIGESTS, live = useCheckLive()): UseCheckRun {
   if (!settings.on || !settings.decision) return { run: false, why: "off" };
   const digest = reading?.ok ? reading.digest : undefined;
   if (!settings.byDefault) return { run: true, byDefault: false, ...(digest ? { digest } : {}), search: true };
-  if (table.length === 0) return { run: false, why: "no_measured_digest" };
+  if (useCheckMeasurements(table).length === 0) return { run: false, why: "no_measured_digest" };
   if (!digest) return { run: false, why: "digest_unreadable" };
   if (!useCheckDigestPassed(digest, "recall", live, table)) return { run: false, why: "digest_not_measured" };
   return { run: true, byDefault: true, digest, search: Boolean(useCheckDigestPassed(digest, "search", live, table)) };

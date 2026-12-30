@@ -116,9 +116,11 @@ const {
   experientialLogPath, experientialStatePath, rankMemoryHitsWithScri, recentWeightChanges,
   weightingConversationKey, adminMayManageMemory, learnedMemoryOwnerKey, experientialStateProblem,
   recordLastRecalled, readLastRecalled,
-  textHolds, holdTokens, readWeightingOutcome, USE_CHECK_ECHO_THRESHOLD, useCheckLive, useCheckDigestPassed, USE_CHECK_MEASURED,
+  textHolds, holdTokens, readWeightingOutcome, USE_CHECK_ECHO_THRESHOLD, useCheckLive, useCheckDigestPassed,
   experientialWeightingSwitch, ollamaModelDigest, upsertIsolatedProvider, useCheckRunFor, useCheckNeedsDigest,
+  MEASURED_DIGESTS, measuredDigestFor, readModelDigest, USE_CHECK_FEATURE, useCheckParameters, useCheckMeasurements,
 } = core;
+const USE_CHECK_MEASURED = useCheckMeasurements();
 const { consoleConversationSessionKey } = await import("./packages/mindstone-gateway/dist/index.js");
 const { memoryFeedbackToolForTurn, countMemoryRead, useCheckCandidates, ExperientialWeightingQueue, useCheckTurnClassification } = await import("./packages/mindstone-gateway/dist/experiential-weighting.js");
 const { toolsStatement } = await import("./packages/mindstone-gateway/dist/pi-tools-statement-extension.js");
@@ -511,9 +513,9 @@ for (const [label, settings] of [["critical", { critical: true }], ["evergreen",
   const D = "e".repeat(64);
   const live = useCheckLive();
   // A measured table injected through the queue's constructor (unit tests only; the gateway passes none, so it reads
-  // USE_CHECK_MEASURED, and nothing outside the code adds to that).
-  const entry = (digest, groups) => ({ tag: "stub/decider", digest, definition: { name: "experiential_weighting", version: 1, hash: live.hash }, bands: live.bands, echoThreshold: live.echoThreshold, commit: "u", measured: "u", groups });
-  const g = { falseUses: 0, notUses: 1, found: 1, goldUses: 1, records: ["u", "u"] };
+  // the shared MEASURED_DIGESTS, and nothing outside the code adds to that).
+  const entry = (digest, groups) => ({ feature: USE_CHECK_FEATURE, tag: "stub/decider", digest, definition: { name: "experiential_weighting", version: 1, hash: live.hash }, parameters: useCheckParameters(live), commit: "u", measured: "u", groups });
+  const g = { counts: { falseUses: 0, notUses: 1, found: 1, goldUses: 1 }, records: ["u", "u"] };
   const table = [entry(D, { recall: g })];
   // One queue, the digest its fetch lists changed between turns (a tag pulled): each job reads it anew.
   let listed = D;
@@ -570,8 +572,8 @@ for (const [label, settings] of [["critical", { critical: true }], ["evergreen",
   const live = useCheckLive();
   const D = "a".repeat(64);
   const S = "9".repeat(64);
-  const entry = (digest, groups, over = {}) => ({ tag: "x", digest, definition: { name: "experiential_weighting", version: 1, hash: live.hash }, bands: live.bands, echoThreshold: live.echoThreshold, commit: "u", measured: "u", groups, ...over });
-  const g = { falseUses: 0, notUses: 1, found: 1, goldUses: 1, records: ["u", "u"] };
+  const entry = (digest, groups, over = {}) => ({ feature: USE_CHECK_FEATURE, tag: "x", digest, definition: { name: "experiential_weighting", version: 1, hash: live.hash }, parameters: useCheckParameters(live), commit: "u", measured: "u", groups, ...over });
+  const g = { counts: { falseUses: 0, notUses: 1, found: 1, goldUses: 1 }, records: ["u", "u"] };
   const table = [entry(D, { recall: g }), entry(S, { recall: g, search: g })];
   const decision = { name: "stub/decider", providerId: "stub", model: "decider", baseUrl: "http://127.0.0.1:9" };
   const off = { on: false };
@@ -625,14 +627,24 @@ if (isAdvancedChange("memory.experientialWeighting.enabled", ew(undefined), ew(t
     const r = await read(f);
     if (r.ok || !r.reason) bad.push(`U8b ${label} should not read: ` + JSON.stringify(r));
   }
+  // The shared reader (decision/measured-digests.ts) reads the same as ollamaModelDigest.
+  const shared = await readModelDigest({ baseUrl: "http://127.0.0.1:9", model: "decider" }, { fetchImpl: tags({ models: [{ name: "decider", digest: D1 }] }) });
+  if (!shared.ok || shared.digest !== D1) bad.push("U8b the shared digest reader: " + JSON.stringify(shared));
+  // The shared table's entries: a feature, named parameters, free-form groups with counts (no use-check names in the shape).
   const live = useCheckLive();
-  const entry = (over = {}) => ({ tag: "decider:latest", digest: D1, definition: { name: "experiential_weighting", version: EXPERIENTIAL_WEIGHTING_DEFINITION.version, hash: live.hash }, bands: { ...live.bands }, echoThreshold: live.echoThreshold, commit: "c", measured: "2027-01-01", groups: { recall: { falseUses: 0, notUses: 29, found: 7, goldUses: 13, records: ["a", "b"] } }, ...over });
+  const params = useCheckParameters(live);
+  const entry = (over = {}) => ({ feature: USE_CHECK_FEATURE, tag: "decider:latest", digest: D1, definition: { name: "experiential_weighting", version: EXPERIENTIAL_WEIGHTING_DEFINITION.version, hash: live.hash }, parameters: { ...params }, commit: "c", measured: "2027-01-01", groups: { recall: { counts: { falseUses: 0, notUses: 29, found: 7, goldUses: 13 }, records: ["a", "b"] } }, ...over });
   if (!useCheckDigestPassed(D1, "recall", live, [entry()])) bad.push("U8b a measured digest passes");
   if (useCheckDigestPassed(D1, "search", live, [entry()])) bad.push("U8b a digest measured for recall only does not pass for search hits");
   if (useCheckDigestPassed("b".repeat(64), "recall", live, [entry()])) bad.push("U8b another digest does not pass");
   if (useCheckDigestPassed(D1, "recall", live, [entry({ definition: { name: "experiential_weighting", version: 1, hash: "0".repeat(64) } })])) bad.push("U8b an entry for another Definition hash does not pass");
-  if (useCheckDigestPassed(D1, "recall", live, [entry({ bands: { used: live.bands.used, depended: live.bands.depended - 0.05 } })]) || useCheckDigestPassed(D1, "recall", live, [entry({ echoThreshold: live.echoThreshold - 0.1 })])) bad.push("U8b an entry for other bands or another echo threshold does not pass");
+  if (useCheckDigestPassed(D1, "recall", live, [entry({ parameters: { ...params, depended: params.depended - 0.05 } })]) || useCheckDigestPassed(D1, "recall", live, [entry({ parameters: { ...params, echoThreshold: params.echoThreshold - 0.1 } })])) bad.push("U8b an entry for other bands or another echo threshold does not pass");
   if (useCheckDigestPassed("decider:latest", "recall", live, [entry()]) || useCheckDigestPassed(undefined, "recall", live, [entry()])) bad.push("U8b a tag name or nothing is not a digest");
+  // Another feature's entry for the same digest (implicit learning, say) is not the use check's, and the reverse.
+  const other = entry({ feature: "memory_decision" });
+  if (useCheckDigestPassed(D1, "recall", live, [other]) || useCheckMeasurements([other]).length !== 0) bad.push("U8b another feature's entry does not pass for the use check");
+  if (!measuredDigestFor(D1, "recall", { feature: "memory_decision", hash: live.hash, parameters: params }, [other])) bad.push("U8b the shared matcher finds another feature's own entry");
+  if (MEASURED_DIGESTS.some((e) => typeof e.feature !== "string" || !e.parameters || Object.values(e.groups ?? {}).some((g) => !g.counts || g.records?.length !== 2))) bad.push("U8b a shared table entry without a feature, parameters, or counts and two records per group");
 }
 if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { experientialWeighting: { agentFeedback: false } } }, {}) || isAdvancedChange("memory.experientialWeighting.readCounts", { memory: { experientialWeighting: { readCounts: true } } }, { memory: { experientialWeighting: { readCounts: false } } })) bad.push("U8 the default-on writers should be free to switch");
 
@@ -732,7 +744,7 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   const score = (record, band = live.bands.depended) => { const { set } = setOf(record); return scoreWeightingAnswers(set, record.answers, { usedBand: live.bands.used, dependedBand: band, echoThreshold: live.echoThreshold, readOutcome: readWeightingOutcome, textsOf }); };
   // Every "passed" claim re-read from its two records with the code as it runs now.
   for (const e of USE_CHECK_MEASURED) {
-    if (e.definition?.hash !== live.hash || e.bands?.used !== live.bands.used || e.bands?.depended !== live.bands.depended || e.echoThreshold !== live.echoThreshold) bad.push(`U12 ${e.tag} ${e.digest.slice(0, 12)}: the entry is for another Definition, band or echo threshold than the code's`);
+    if (e.definition?.hash !== live.hash || JSON.stringify(e.parameters) !== JSON.stringify(useCheckParameters(live))) bad.push(`U12 ${e.tag} ${e.digest.slice(0, 12)}: the entry is for another Definition, band or echo threshold than the code's`);
     for (const [group, g] of Object.entries(e.groups ?? {})) {
       const runs = g.records.map(readRecord);
       if (runs.length !== 2) bad.push(`U12 ${e.tag} ${group}: two records`);
@@ -744,7 +756,7 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
       for (const [i, s] of scored.entries()) {
         const t = s.groups[group];
         if (!t || weightingPassBar(t).some((b) => !b.ok)) bad.push(`U12 ${e.tag} ${group} run ${i + 1} doesn't pass the bar re-read: ` + JSON.stringify(t));
-        if (i === 0 && t && (t.falseUses !== g.falseUses || t.found !== g.found || t.goldUses !== g.goldUses || t.notUses !== g.notUses)) bad.push(`U12 ${e.tag} ${group}: the table's counts aren't the record's: ` + JSON.stringify([g, t]));
+        if (i === 0 && t && (t.falseUses !== g.counts?.falseUses || t.found !== g.counts?.found || t.goldUses !== g.counts?.goldUses || t.notUses !== g.counts?.notUses)) bad.push(`U12 ${e.tag} ${group}: the table's counts aren't the record's: ` + JSON.stringify([g, t]));
       }
       if (scored.length === 2 && JSON.stringify(scored[0].readings) !== JSON.stringify(scored[1].readings)) bad.push(`U12 ${e.tag} ${group}: the two runs differ case for case`);
     }
@@ -918,8 +930,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
-import { runtimePathsFromEnv, parseMarkdown, experientialLogPath, EXPERIENTIAL_WEIGHTING_DEFINITION, USE_CHECK_MEASURED } from "./packages/mindstone-core/dist/index.js";
-const USE_CHECK_MEASURED_LENGTH = USE_CHECK_MEASURED.length;
+import { runtimePathsFromEnv, parseMarkdown, experientialLogPath, EXPERIENTIAL_WEIGHTING_DEFINITION, useCheckMeasurements } from "./packages/mindstone-core/dist/index.js";
+const USE_CHECK_MEASURED_LENGTH = useCheckMeasurements().length;
 const root = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
 const paths = runtimePathsFromEnv();
 const configPath = `${root}/mindstone/config.json`;
