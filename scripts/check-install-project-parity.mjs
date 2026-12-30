@@ -107,7 +107,20 @@ function checks(sh, ps, readme = README) {
   add("both download the project files from the ref's deploy/docker", sh.includes('download "${msa_files}/deploy/docker/compose.project.yml"') && sh.includes('download "${msa_files}/deploy/docker/compose.project-caseless.yml"') && ps.includes('Save-Download "$msaFiles/deploy/docker/$projectFile" $projectPath'));
   const shUninstall = block(sh, 'if [[ "${uninstall}" == "1" ]]; then', "    exit 0\n");
   const psUninstall = block(ps, "if ($uninstallMode) {", "            return\n");
-  add("both uninstalls remove the project files and the four keys, never the folder", FILES.every((file) => shUninstall.includes(file) && psUninstall.includes(file)) && APPROVAL_KEYS.every((key) => shUninstall.includes(`env_unset "\${ENV_FILE}" ${key}`) && psUninstall.includes(`'${key}'`)) && !/rm -rf[^\n]*PROJECT/.test(shUninstall));
+  // ps1 -NoProject: the folder setting is cleared, and nothing else runs (the folder is never resolved or opened).
+  const psNoProject = block(ps, "        if ($NoProject) {\n", "        } elseif ($Project) {");
+  // ps1 -Uninstall: the stored folder is read only to be named in the log line, and the only file it removes is a
+  // project file in the install folder. A delete, move, copy or write of anything else fails this.
+  const PS_FILE_OPS = /Remove-Item|Rename-Item|Move-Item|Copy-Item|New-Item|Set-Content|Add-Content|Clear-Content|Out-File|\[IO\.(File|Directory|FileInfo|DirectoryInfo)\]::(Delete|Move|Copy|Create|Write|Append|Replace|Open)/g;
+  const psUninstallOps = psUninstall.match(PS_FILE_OPS) ?? [];
+  const psFolderLeft =
+    psNoProject.trim() === "if ($NoProject) {\n            $S.ProjectDir = ''" &&
+    psUninstallOps.length === 1 && psUninstall.includes("[IO.File]::Delete($projectPath)") &&
+    psUninstall.includes("$projectPath = [IO.Path]::Combine($S.InstallDir, $projectFile)") &&
+    (psUninstall.match(/\$hadProject/g) ?? []).length === 3 &&
+    psUninstall.includes("$hadProject = Get-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_DIR'") &&
+    psUninstall.includes('if ($hadProject) { Write-InstallLog "The project folder\'s approval is removed ($hadProject itself is untouched)');
+  add("both uninstalls remove the project files and the four keys, never the folder", FILES.every((file) => shUninstall.includes(file) && psUninstall.includes(file)) && APPROVAL_KEYS.every((key) => shUninstall.includes(`env_unset "\${ENV_FILE}" ${key}`) && psUninstall.includes(`'${key}'`)) && !/rm -rf[^\n]*PROJECT/.test(shUninstall) && psFolderLeft);
   add("both settle the folder before anything is written", order(sh, ['check_project_dir "${arg_project}"', "make_install_dir\n", 'env_set "${ENV_FILE}" MINDSTONE_PROJECT_DIR']) && order(ps, ["Resolve-ProjectDir \"-Project $Project\" $Project", "Initialize-InstallDir", "Write-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_DIR' $S.ProjectDir"]));
   add("neither reads a shell variable for the folder", !/\$\{?MINDSTONE_PROJECT_DIR:-/.test(sh.split("main() {")[1] ?? "") && !ps.includes("$env:MINDSTONE_PROJECT_DIR"));
   add("both tell the Compose project name from the folder in their help", sh.includes("with MINDSTONE_PROJECT below, the Docker Compose project name") && sh.includes("It isn't the project folder: only --project sets that") && ps.includes("to be confused with MINDSTONE_PROJECT below, the Compose project name") && ps.includes("It isn't the project folder: only -Project sets that"));
