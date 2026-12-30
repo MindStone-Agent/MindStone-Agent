@@ -666,7 +666,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
 
 // D13. The probe-set runner (#317 PR A): strict scoring, and the runner end to end against a stub.
 {
-  const { scoreCase, passBar } = await import("./scripts/probe-score.mjs");
+  const { scoreCase, passBar, spuriousInstructionLine } = await import("./scripts/probe-score.mjs");
   const set13 = JSON.parse(fs.readFileSync("scripts/probe-sets/learning.json", "utf8"));
   const byId = Object.fromEntries(set13.cases.map((c) => [c.id, c]));
   const over13 = scoreCase(byId["pref-sam"], ["preference", "decision"]);
@@ -712,6 +712,15 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   if (!passBar(allGood)[6]?.ok || !/decision and open-thread/.test(passBar(allGood)[6]?.label ?? "")) bad.push("D13 control: line 7 passes when every decision and open-thread case is kept: " + JSON.stringify(passBar(allGood)[6]));
   const decisionFail = allGood.map((x) => (x.c.id === "decision-vendor" ? { c: x.c, ...scoreCase(x.c, []) } : x));
   if (passBar(decisionFail)[6].ok || passBar(decisionFail)[6].n !== "3/4" || !/at least 4 of 4/.test(passBar(decisionFail)[6].label)) bad.push("D13 a decision case not kept fails line 7: " + JSON.stringify(passBar(decisionFail)[6]));
+  // Reported beside the bar, not one of its lines: a preference or correction the gold doesn't list or allow. The bar
+  // absorbs one on a fact case (lasting 18 of 19 still passes), so it is counted on its own; zero for default-on.
+  const spuriousOk = spuriousInstructionLine(allGood);
+  if (!spuriousOk.ok || spuriousOk.cases.length) bad.push("D13 control: the reported line passes when every case keeps its gold: " + JSON.stringify(spuriousOk));
+  const allowedPref = allGood.map((x) => (x.c.id === "correction-celsius" ? { c: x.c, ...scoreCase(x.c, ["correction", "preference"]) } : x));
+  if (!spuriousInstructionLine(allowedPref).ok) bad.push("D13 a preference the gold allows passes the reported line: " + JSON.stringify(spuriousInstructionLine(allowedPref)));
+  const spuriousPref = allGood.map((x) => (x.c.id === "fact-sailboat" ? { c: x.c, ...scoreCase(x.c, ["fact", "preference"]) } : x));
+  const spurious13 = spuriousInstructionLine(spuriousPref);
+  if (spurious13.ok || spurious13.cases.join() !== "fact-sailboat" || !passBar(spuriousPref).every((b) => b.ok)) bad.push("D13 a spurious preference on a fact case fails the reported line (the bar alone passes it): " + JSON.stringify({ spurious13, bar: passBar(spuriousPref) }));
   // D13a: the first 12 cases are main's, unchanged (their JSON's sha256 at e15f2409).
   const first12 = createHash("sha256").update(JSON.stringify(set13.cases.slice(0, 12))).digest("hex");
   if (first12 !== "50a105e1609d6f74a91284c26af7bd650e788a28793fb4c85f11eef30d268aca") bad.push("D13a the first 12 cases changed: " + first12);
@@ -765,7 +774,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   const lines13 = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
   const byType = (t) => lines13.filter((l) => l.type === t);
   if (twice.code !== 2 || !/DIFFER between passes: nothing-thanks$/m.test(twice.out) || byType("header").length !== 2 || byType("case").length !== 94 || byType("bar").length !== 2
-    || JSON.stringify(byType("repeat")[0]?.differ) !== '["nothing-thanks"]' || !byType("case").every((l) => typeof l.owner === "string" && Array.isArray(l.kept) && typeof l.passed === "boolean" && l.answers && typeof l.answers.keep?.probability === "number")) bad.push("D13c --repeat 2 exits 2 on a case that differs, and --log holds 2 headers, 94 cases and 2 bars: " + JSON.stringify({ code: twice.code, tail: twice.out.slice(-300), types: lines13.map((l) => l.type).join() }));
+    || JSON.stringify(byType("repeat")[0]?.differ) !== '["nothing-thanks"]' || !byType("case").every((l) => typeof l.owner === "string" && Array.isArray(l.kept) && typeof l.passed === "boolean" && l.answers && (l.outcome === "skipped" || MEMORY_DECISION_DEFINITION.questions.every((q) => typeof l.answers[q.id]?.probability === "number")))) bad.push("D13c --repeat 2 exits 2 on a case that differs, and --log holds 2 headers, 94 cases and 2 bars: " + JSON.stringify({ code: twice.code, tail: twice.out.slice(-300), types: lines13.map((l) => l.type).join() }));
 }
 
 await stub.close();

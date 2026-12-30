@@ -47,6 +47,18 @@ export function passBar(results) {
   ];
 }
 
+/**
+ * A reported line beside the bar (not one of its lines, so not part of the merge gate; zero is required for default-on):
+ * a preference or correction kept that a case's gold neither lists nor allows. Such a kind changes how the assistant
+ * acts in every later conversation, and on a fact, decision or open-thread case it fails only that one case, which the
+ * lasting line's share can absorb. Counted from the strict per-case results (`over`).
+ */
+export const SPURIOUS_INSTRUCTION_KINDS = ["preference", "correction"];
+export function spuriousInstructionLine(results) {
+  const spurious = results.filter((r) => r.over.some((kind) => SPURIOUS_INSTRUCTION_KINDS.includes(kind)));
+  return { label: "no preference or correction kept that the gold doesn't list or allow", ok: spurious.length === 0, n: `${spurious.length} of ${results.length}`, cases: spurious.map((r) => r.c.id) };
+}
+
 // The recall-relevance set (scripts/probe-sets/recall-relevance.json, #317 PR C): per candidate the check's
 // reading (relevant, not_relevant, uncertain, error, or skipped when the owner message has no typed words to ask
 // with, which keeps everything). A candidate is KEPT unless the answer is a certain no (not_relevant); an error is a

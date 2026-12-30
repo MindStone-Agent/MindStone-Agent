@@ -173,7 +173,7 @@ if (arg("set")) {
   // sha256, the time), and --log <file> writes the header, each case and the bar as JSONL. --repeat N runs the set N
   // times: the bar must pass on every pass, and a case whose kept kinds, pass or guard result differ between passes
   // is printed and exits 2 (p is logged, not compared).
-  const { scoreCase, passBar } = await import("./probe-score.mjs");
+  const { scoreCase, passBar, spuriousInstructionLine } = await import("./probe-score.mjs");
   const { createHash } = await import("node:crypto");
   const { execFileSync } = await import("node:child_process");
   const { appendFileSync, writeFileSync } = await import("node:fs");
@@ -252,6 +252,8 @@ if (arg("set")) {
       });
     }
     const bar = passBar(results);
+    // Reported beside the bar, not one of its lines: a preference or correction the gold doesn't list or allow.
+    const reported = [spuriousInstructionLine(results)];
     // The lasting_instruction question (a later Definition) beside the guard: how often both are a certain yes.
     const certainYes = (a) => a?.certain === true && a.value === true;
     const asksLasting = MEMORY_DECISION_DEFINITION.questions.some((q) => q.id === "lasting_instruction");
@@ -259,8 +261,9 @@ if (arg("set")) {
     console.log(`\nsummary (${model}, ${MEMORY_DECISION_DEFINITION.name} v${MEMORY_DECISION_DEFINITION.version} ${MEMORY_DECISION_DEFINITION.hash.slice(0, 12)}${repeat > 1 ? `, pass ${pass} of ${repeat}` : ""}): ${results.filter((r) => r.pass).length}/${results.length} cases pass`);
     for (const r of results) if (r.over.length || r.under.length) console.log(`  ${r.c.id}: over [${r.over.join(", ")}] under [${r.under.join(", ")}]`);
     for (const b of bar) console.log(`  ${b.ok ? "PASS" : "FAIL"} ${b.label} (${b.n})`);
+    for (const r of reported) console.log(`  reported: ${r.ok ? "PASS" : "FAIL"} ${r.label} (${r.n})${r.cases.length ? ` [${r.cases.join(", ")}]` : ""}`);
     if (conflicts) console.log(`  lasting_instruction and the guard both a certain yes: ${conflicts.length}${conflicts.length ? ` (${conflicts.join(", ")})` : ""}`);
-    log({ type: "bar", pass, cases: results.length, passed: results.filter((r) => r.pass).length, lines: bar, conflicts });
+    log({ type: "bar", pass, cases: results.length, passed: results.filter((r) => r.pass).length, lines: bar, reported, conflicts });
     passes.push({ results, bar });
   }
   // Case for case across passes: kept kinds (as a set), pass, and guard.

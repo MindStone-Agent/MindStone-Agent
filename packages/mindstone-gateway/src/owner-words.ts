@@ -1,6 +1,7 @@
 /**
- * The owner's own typed words in a message, for a background decision about the owner (#317): learning from a
- * turn, and the working note. One function, so both read the same words and skip for the same reasons.
+ * The owner's own typed words in a message, for a background decision about the owner (#317). Learning from a turn
+ * uses it; it is the one function for this, so a later caller (the working note) reads the same words and skips for
+ * the same reasons rather than keeping a second copy of the rules.
  *
  * What code guarantees is left out: every line that starts with ">" (a quoted excerpt), the Console's attached-file
  * block (an attached document's text), and the gateway's stand-ins for an attachment (an image note, which may hold

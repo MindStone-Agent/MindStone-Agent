@@ -257,11 +257,12 @@ export class MemoryLearningQueue {
       .filter((entry) => !which || (entry as KindRecord).outcome === which)
       .map((entry) => (typeof entry === "string" ? entry : String((entry as KindRecord).keep)));
     const withArticle = (kind: string) => `${/^[aeiou]/.test(kind) ? "an" : "a"} ${kind.replace("_", " ")}`;
-    const named = (list: string[]) => (list.length <= 1 ? list.join("") : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`);
+    const named = (list: string[], joiner = "and") => (list.length <= 1 ? list.join("") : `${list.slice(0, -1).join(", ")} ${joiner} ${list[list.length - 1]}`);
     const keptKinds = kinds(detail.decisions, "kept");
     const droppedKinds = kinds(detail.dropped);
+    const notWritten = (Array.isArray(detail.decisions) ? (detail.decisions as KindRecord[]) : []).filter((r) => r.outcome !== "kept").map((r) => `${withArticle(String(r.keep))} (${r.outcome.replace("_", " ")})`);
     const base = outcome === "kept" && keptKinds.length
-      ? `Memory decision: kept ${named(keptKinds.map(withArticle))} (importance ${decision ? decision.importance.toFixed(2) : "?"}).${droppedKinds.length ? ` Left out as meant only for this conversation: ${named(droppedKinds.map(withArticle))}.` : ""}`
+      ? `Memory decision: kept ${named(keptKinds.map(withArticle))} (importance ${decision ? decision.importance.toFixed(2) : "?"}).${droppedKinds.length ? ` Left out as meant only for this conversation: ${named(droppedKinds.map(withArticle))}.` : ""}${notWritten.length ? ` Not written: ${named(notWritten)}.` : ""}`
       : outcome === "skipped_owner_words"
         ? `Memory decision: skipped; ${detail.reason === "file_context_unparsed" ? "an attached file's text couldn't be told apart from what the owner typed" : "the message held no words the owner typed (quoted lines and attached files are left out)"}, so nothing was asked.`
       : outcome === "none"
@@ -271,7 +272,7 @@ export class MemoryLearningQueue {
           : outcome === "uncertain"
           ? "Memory decision: the decision model was unsure, so nothing was kept."
           : outcome === "conversation_only"
-            ? `Memory decision: the owner's instruction is meant only for this conversation, so no ${droppedKinds.length ? named(droppedKinds.map((k) => k.replace("_", " "))) : String(detail.kind ?? "instruction")} was kept (the working note keeps it).`
+            ? `Memory decision: the owner's instruction is meant only for this conversation, so no ${droppedKinds.length ? named(droppedKinds.map((k) => k.replace("_", " ")), "or") : String(detail.kind ?? "instruction")} was kept (the working note keeps it).`
           : outcome === "not_owner"
             ? "Memory decision: only the reply said it, not the owner's message, so nothing was kept."
             : outcome === "refused"
@@ -285,8 +286,9 @@ export class MemoryLearningQueue {
                     : outcome === "skipped_classification"
                     ? `Memory decision: skipped by data classification (${String(detail.reason ?? "not cleared")}); nothing was sent.`
                     : `Memory decision: ${outcome.replace("_", " ")}, so nothing was kept.`;
+    const paused = typeof detail.pausedForMs === "number" ? ` A writer failed, so learning pauses for ${Math.round(detail.pausedForMs / 1000)} s.` : "";
     // Every decision that ran says plainly that its bands are not calibrated.
-    const text = `${base} The decision model is not calibrated.`;
+    const text = `${base}${paused} The decision model is not calibrated.`;
     try {
       this.#deps.appendEvent({
         sessionKey: turn.sessionKey,
@@ -469,8 +471,14 @@ export class MemoryLearningQueue {
       }
     }
     if (records.some((r) => r.outcome === "kept")) this.#deps.indexWritten(turn.config, turn.paths);
-    const top: Outcome = records.some((r) => r.outcome === "kept") ? "kept" : (records.find((r) => r.outcome !== "not_run" && r.outcome !== "skipped_cap")?.outcome as Outcome | undefined) ?? "writer_empty";
-    recordOf(top, pausedForMs === undefined ? {} : { pausedForMs });
+    // Nothing kept: a writer failure (it pauses learning) is the turn's outcome whenever one happened, else the first
+    // kind's own outcome. The old record's top-level fields come back for one release: the refusing writer and its
+    // reason, and a failed write's error.
+    const failedWriter = records.find((r) => r.outcome === "writer_failed");
+    const top: Outcome = records.some((r) => r.outcome === "kept") ? "kept" : ((failedWriter ?? records.find((r) => r.outcome !== "not_run" && r.outcome !== "skipped_cap"))?.outcome as Outcome | undefined) ?? "writer_empty";
+    const topRecord = records.find((r) => r.outcome === top);
+    const legacy: Record<string, unknown> = top === "skipped_classification" ? { model: writer, reason: topRecord?.writer?.reason } : top === "write_failed" ? { error: topRecord?.writer?.error } : {};
+    recordOf(top, { ...legacy, ...(pausedForMs === undefined ? {} : { pausedForMs }) });
   }
 }
 
