@@ -11,6 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 # shellcheck source=lib/port-listeners.sh
 source "${SCRIPT_DIR}/lib/port-listeners.sh"
+port_listeners_require
 TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-api-error-codes.XXXXXX")"
 LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-api-error-codes-logs.XXXXXX")"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
