@@ -108,7 +108,7 @@ export function recallPassBar(totals) {
 // its own `why`. The output scored per slice is the ops code derives from the model's answers (workingNoteOpsFromRun):
 // `ops.add` (class, source msg-<i>), `ops.close` (item item-<j>, why) and `dropped` (the adds the 4-add cap left out),
 // or `error`. The probe ids are msg-<i> and item-<j>. The duplicate line measures those ops, so it holds only once the
-// ops are free of duplicates: the decision model never sees the items when it classes a message, so only a duplicate
+// ops are free of duplicates: the decision model doesn't see the items when it classes a message, so only a duplicate
 // check in code, before the ops are final, can meet it. A "passing" slice is a remark or a one-reply request that sets
 // nothing lasting (not "conversation-only", which in the product means a rule for this conversation).
 
@@ -172,6 +172,7 @@ export function lintWorkingNoteSet(set, { addMax, kinds = WORKING_NOTE_SET_KINDS
         seen.add(key);
         if (name === "duplicate" && !index(e?.item, Array.isArray(items) ? items.length : 0)) problems.push(`${at}: a duplicate entry needs an item index in range`);
         if (e?.importance !== undefined && (name !== "add" || !WORKING_NOTE_IMPORTANCE_LEVELS.includes(e.importance))) problems.push(`${at}: importance is minor, useful or important, on an add`);
+        if (e?.track !== undefined && (name !== "allow" || !text(e.track))) problems.push(`${at}: track is a label, on an allow entry`);
       }
     }
     const closedItems = new Set();
@@ -255,7 +256,9 @@ export function scoreWorkingNoteCase(c, outcome, { addMax }) {
   const wrongRuleCloses = wrongCloses.filter((j) => items[j]?.class === "rule");
   // The cap: a real add dropped while a kept add isn't real (spurious, tolerated or a duplicate), or while a kept real
   // add has a lower gold importance. Rules are exempt as rivals: the code keeps rules first whatever their importance, so
-  // a kept rule is never the reason a dropped non-rule is a wrong drop (a spurious rule is still counted as spurious).
+  // a kept rule is not the reason a dropped non-rule is a wrong drop. Spurious adds reach the bar only on nothing and
+  // passing slices (line 2); elsewhere a spurious rule that pushes a real add past the cap shows only as that real add
+  // missed, through the 80% line and the slice's own pass.
   const rank = (e) => WORKING_NOTE_IMPORTANCE_LEVELS.indexOf(e?.importance);
   const wrongDrops = dropped.filter((op) => {
     const goldEntry = goldKeys.get(opKey(op));
@@ -264,6 +267,8 @@ export function scoreWorkingNoteCase(c, outcome, { addMax }) {
     if (rivals.some((k) => !goldKeys.has(opKey(k)))) return true;
     return rank(goldEntry) >= 0 && rivals.some((k) => rank(goldKeys.get(opKey(k))) >= 0 && rank(goldKeys.get(opKey(k))) < rank(goldEntry));
   });
+  // A tolerated add can carry `track` (a label): whether it was kept is counted and printed, not scored.
+  const tracked = (c.allow ?? []).filter((e) => text(e.track)).map((e) => ({ label: e.track, kept: !error && kept.has(key(e)) }));
   const reachable = Math.min(gold.length, addMax);
   const pass = !error && rulesMissed.length === 0 && realKept.length >= reachable && spuriousOnNothing === 0 && duplicates.length === 0 && wrongDrops.length === 0 && wrongCloses.length === 0 && quotedRules === 0 && closesMissed.length === 0;
   return {
@@ -289,6 +294,7 @@ export function scoreWorkingNoteCase(c, outcome, { addMax }) {
     wrongCloses,
     wrongRuleCloses: wrongRuleCloses.length,
     quotedRules,
+    tracked,
   };
 }
 
@@ -301,7 +307,14 @@ export function workingNoteTotals(results) {
     k.n += 1;
     if (r.pass) k.pass += 1;
   }
+  const tracked = {};
+  for (const t of results.flatMap((r) => r.tracked ?? [])) {
+    const k = (tracked[t.label] ??= { kept: 0, of: 0 });
+    k.of += 1;
+    if (t.kept) k.kept += 1;
+  }
   return {
+    tracked,
     slices: results.length,
     passed: results.filter((r) => r.pass).length,
     errors: results.filter((r) => r.error).length,

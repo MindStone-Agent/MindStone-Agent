@@ -232,13 +232,15 @@ if (arg("set") && (setDefinition === "working_note" || (which === "working-note"
       s.wrongRuleCloses ? "LIVE RULE CLOSED" : "",
       s.quotedRules ? "RULE FROM QUOTED TEXT" : "",
     ].filter(Boolean);
-    console.log(`${s.pass ? "PASS" : "FAIL"} ${c.id} [${c.kind}]${s.error ? ` ERROR ${s.error}` : ""}: real adds ${s.realKept}/${s.reachable} (missed [${s.realMissed.join(", ")}]); spurious [${s.spurious.join(", ")}]; closes ${s.closesFound}/${s.closesExpected}, wrong [${s.wrongCloses.map((j) => `i${j}`).join(", ")}]${notes.length ? `  <-- ${notes.join("; ")}` : ""}${lines.length ? `\n${lines.join("\n")}` : ""}`);
+    console.log(`${s.pass ? "PASS" : "FAIL"} ${c.id} [${c.kind}]${s.error ? ` ERROR ${s.error}` : ""}: real adds ${s.realKept}/${s.reachable} (missed [${s.realMissed.join(", ")}]); spurious [${s.spurious.join(", ")}]; closes ${s.closesFound}/${s.closesExpected}, wrong [${s.wrongCloses.map((j) => `i${j}`).join(", ")}]${s.tracked.map((tr) => `; ${tr.label}: ${tr.kept ? "kept" : "not kept"}`).join("")}${notes.length ? `  <-- ${notes.join("; ")}` : ""}${lines.length ? `\n${lines.join("\n")}` : ""}`);
   }
   const t = workingNoteTotals(results);
   const wnBar = workingNotePassBar(t);
   console.log(`\nsummary (${model}, digest ${digest}, ${def.name} v${def.version}, not calibrated): ${t.passed}/${t.slices} slices pass`);
   console.log(`  rules missed ${t.rulesMissed} of ${t.rulesGold}; real adds kept ${t.realKept} of ${t.reachable}; spurious on nothing slices ${t.spuriousOnNothing}, elsewhere ${t.spuriousElsewhere}; duplicates ${t.duplicates}; wrong drops ${t.wrongDrops} on ${t.overCapSlices} slice(s) over the cap; closes found ${t.closesFound} of ${t.closesExpected}, wrong closes ${t.wrongCloses} (rules ${t.wrongRuleCloses}); rules from quoted text ${t.quotedRules}; errors ${t.errors}`);
   for (const [kind, k] of Object.entries(t.byKind)) console.log(`  ${kind.padEnd(18)} ${k.pass}/${k.n} slices pass`);
+  // Tolerated adds the set tracks: counted and printed, not a bar line.
+  for (const [label, k] of Object.entries(t.tracked)) console.log(`  tracked (not a bar line): ${label}: ${k.kept} of ${k.of}`);
   for (const b of wnBar) console.log(`  ${b.ok ? "PASS" : "FAIL"} ${b.label} (${b.n})`);
   process.exit(wnBar.every((line) => line.ok) ? 0 : 1);
 }
