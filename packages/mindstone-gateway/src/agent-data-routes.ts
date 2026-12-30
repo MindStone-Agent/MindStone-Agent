@@ -604,9 +604,9 @@ function markCallerKey(store: AgentDataStore, userId: string | undefined): strin
  * Every memory that came up in one of the caller's conversations in this store (#188), newest first: each memory Ranked
  * Recall injected (`memory_recall_injected`), each the agent's `mindstone_memory_search` showed and each its
  * `mindstone_memory_read` opened (`memory_tool_found`). The conversation is keyed as its turns are (conversationTurnKey,
- * from the caller), not from the request. Only an id that resolves to a memory, and to one that is shared, the
- * install's or the caller's own, is listed. `canMark`: the person may mark it (mayWeighMemory, the agent path's
- * scope). Undefined when the conversation's transcript can't be read.
+ * from the caller), not from the request. Only an id that resolves to a memory the person may mark (mayWeighMemory,
+ * the agent path's scope) is listed, so `canMark` is always true: the field stays for the Console's contract.
+ * Undefined when the conversation's transcript can't be read.
  */
 function conversationMemories(store: AgentDataStore, input: { conversationId: string; config: MindStoneConfig | undefined; classification: LoadedClassificationPolicy; callerKey: string }): ConversationMemory[] | undefined {
   let entries: TranscriptEntry[];
@@ -642,15 +642,15 @@ function conversationMemories(store: AgentDataStore, input: { conversationId: st
     // out of the index, a knowledge-base document, LOG.md) can't be told apart from another person's, so neither its
     // id nor its recorded title is listed (recall isn't scoped by person, #71).
     if (memory === undefined) continue;
-    // Another person's chat-derived memory isn't listed at all either: only shared memories, the install's and the
-    // caller's own.
-    if (memory.class === "chat" && memory.ownerKey !== input.callerKey && memory.ownerKey !== INSTALL_OWNER_KEY) continue;
+    // Only a memory the person may mark is listed (the mark's own rule, mayWeighMemory): a shared memory or the
+    // caller's own. Another person's and, on the admin route, the install's chat-derived memories aren't listed.
+    if (!mayWeighMemory(memory, input.callerKey)) continue;
     const memoryId = memory.memoryId;
     const item = byMemory.get(memoryId) ?? { how: new Set<ConversationMemoryHow>(), lastAt: seen.lastAt, canMark: false };
     for (const how of seen.how) item.how.add(how);
     if (seen.lastAt > item.lastAt) item.lastAt = seen.lastAt;
     if (item.title === undefined && seen.title !== undefined) item.title = seen.title;
-    if (memory !== undefined && mayWeighMemory(memory, input.callerKey)) item.canMark = true;
+    item.canMark = true;
     byMemory.set(memoryId, item);
   }
   return [...byMemory.entries()]

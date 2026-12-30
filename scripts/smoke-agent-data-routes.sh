@@ -76,8 +76,9 @@ set -euo pipefail
 #      User one's helped, capped second click and prevented change ua-a1's files only, logged as the owner's with its
 #      reason and audited with the agent's id; a conversation that didn't recall the memory, a made-up one, another
 #      store's memory and the install's local document are the one 404; User two and the Admin get the agent_unavailable
-#      404, and the Admin's admin route doesn't reach ua-a1; on the default store, canMark mirrors the admin route (the
-#      install's learned memory isn't markable, the install's memory file is); each wrong method is 405
+#      404, and the Admin's admin route doesn't reach ua-a1; on the default store, the install's learned memory isn't
+#      listed for the Admin and its mark is the one 404, the install's memory file is listed and markable; across every
+#      list the group fetches (admin and User routes), no listed memory has canMark false; each wrong method is 405
 #   X  one answer for an agent the caller can't use: for User one, User two and the Admin, the others' agents, an
 #      unknown id, a removed one and malformed ones get the same status, body and headers (compared byte for byte, with
 #      only Date left out) on GET, DELETE and PUT of the plan route, GET, POST, DELETE and PUT of the working note route,
@@ -763,19 +764,31 @@ const runMF = () => group("MF", async () => {
   const changedBy = (was) => { const now = JSON.parse(snapshot(MEMORY_DIRS)); const old = JSON.parse(was); return [...new Set([...Object.keys(old), ...Object.keys(now)])].filter((f) => old[f] !== now[f]); };
   const logOf = (store) => { const p = join(D, store === "default" ? "logs/memory-weights.jsonl" : `agents/${store}/logs/memory-weights.jsonl`); return existsSync(p) ? readFileSync(p, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []; };
   const A1 = MEM["ua-a1"].memoryId;
+  // Every list this group fetches, admin and User routes alike, is checked as it arrives: no listed memory has canMark
+  // false, so nothing the person can't act on is listed.
+  let listsSeen = 0;
+  const listOf = async (target, headers) => {
+    const r = await raw("GET", target, headers);
+    if (Array.isArray(r.json?.memories)) {
+      listsSeen += 1;
+      const unmarkable = r.json.memories.filter((m) => m?.canMark !== true);
+      if (unmarkable.length) F("MF", `a listed memory isn't markable (${target}): ${JSON.stringify(unmarkable).slice(0, 300)}`);
+    }
+    return r;
+  };
   // An id that no longer resolves is listed with neither its id nor its title: admin one's learned memory recalled in
   // admin two's c1 and since undone (D0), and admin one's transcript chunk out of the index.
   if (existsSync(MEM["default-admin-undo"].file)) F("MF", "the precondition: D0 undid admin one's memory");
-  const two = await raw("GET", "/admin/conversations/c1/memories", as("admin-two", "admin"));
+  const two = await listOf("/admin/conversations/c1/memories", as("admin-two", "admin"));
   if (two.status !== 200 || two.text.includes(MEM["default-admin-undo"].memoryId) || two.text.includes("TITLE-UNDONE-ADMIN-ONE")) F("MF", `admin two's list names admin one's undone memory: ${two.status} ${two.text.slice(0, 300)}`);
   if (two.text.includes("gone-admin-one") || two.text.includes("TITLE-TRANSCRIPT-ADMIN-ONE") || JSON.stringify(two.json?.memories) !== "[]") F("MF", `admin two's list names a transcript chunk that no longer resolves: ${two.text.slice(0, 300)}`);
   // Each owner lists their own agent's conversation: its recalled memory, markable.
   for (const [who, headers, id] of [["User one", ONE, "ua-a1"], ["User two", TWO, "ua-b1"], ["the Admin", ADMIN, "ua-c1"]]) {
-    const list = await raw("GET", convMemoriesOf(id, "c1"), headers);
+    const list = await listOf(convMemoriesOf(id, "c1"), headers);
     const entry = list.json?.memories?.find((m) => m.memoryId === MEM[id].memoryId);
     if (list.status !== 200 || list.json?.memories?.length !== 1 || entry?.canMark !== true || JSON.stringify(entry?.how) !== '["injected"]' || list.text.includes("MARK")) F("MF", `${who} listing their own agent's conversation: ${list.status} ${list.text.slice(0, 300)}`);
   }
-  const empty = await raw("GET", convMemoriesOf("ua-a1", "c2"), ONE);
+  const empty = await listOf(convMemoriesOf("ua-a1", "c2"), ONE);
   if (empty.status !== 200 || JSON.stringify(empty.json?.memories) !== "[]") F("MF", `a conversation that recalled nothing: ${empty.status} ${empty.text}`);
   // User one marks it helped: only ua-a1's files change; the line is the owner's with its reason, in ua-a1's log.
   const before = snapshot(MEMORY_DIRS);
@@ -808,17 +821,22 @@ const runMF = () => group("MF", async () => {
   const adminOnA1 = await raw("POST", "/admin/memory/feedback", { ...ADMIN, "content-type": "application/json" }, { body: { memoryId: A1, conversationId: "c1", outcome: "helped" } });
   if (adminOnA1.status !== 404 || adminOnA1.json?.error !== NO_MARKABLE) F("MF", `the Admin marking ua-a1's memory on the admin route: ${adminOnA1.status} ${adminOnA1.text}`);
   if (snapshot(MEMORY_DIRS) !== was) F("MF", "a mark by someone else changed a store");
-  // The default store's conversation: the Admin's own memory and the install's memory file are markable; the install's
-  // learned memory (no Console session) isn't (the agent path's scope), and canMark says so.
-  const adminList = await raw("GET", "/admin/conversations/c1/memories", ADMIN);
+  // The default store's conversation: the Admin's own memory and the install's memory file are listed and markable; the
+  // install's learned memory (no Console session), recalled there too, isn't listed, since an admin can't mark it.
+  const adminList = await listOf("/admin/conversations/c1/memories", ADMIN);
   const canMark = (memoryId) => adminList.json?.memories?.find((m) => m.memoryId === memoryId)?.canMark;
-  if (adminList.status !== 200 || canMark(MEM["default-admin"].memoryId) !== true || canMark(installFileId) !== true || canMark(MEM["default-install"].memoryId) !== false) F("MF", `the Admin's conversation on the admin route: ${adminList.status} ${adminList.text.slice(0, 400)}`);
+  if (adminList.status !== 200 || canMark(MEM["default-admin"].memoryId) !== true || canMark(installFileId) !== true) F("MF", `the Admin's conversation on the admin route: ${adminList.status} ${adminList.text.slice(0, 400)}`);
+  if (adminList.json?.memories?.some((m) => m.memoryId === MEM["default-install"].memoryId)) F("MF", `the Admin's list names the install's learned memory: ${adminList.text.slice(0, 400)}`);
+  const installMark = await raw("POST", "/admin/memory/feedback", ADMIN, { body: { memoryId: MEM["default-install"].memoryId, conversationId: "c1", outcome: "prevented" } });
+  if (installMark.status !== 404 || installMark.json?.error !== NO_MARKABLE) F("MF", `the Admin's mark on the install's learned memory: ${installMark.status} ${installMark.text}`);
   // LOG.md, recalled there too, isn't weighable, so it isn't listed.
   if (adminList.text.includes("LOG.md")) F("MF", `the Admin's list names LOG.md, which isn't a memory to mark: ${adminList.text.slice(0, 400)}`);
+  // Every listed memory can be marked: each click applies.
   for (const item of adminList.json?.memories ?? []) {
     const r = await raw("POST", "/admin/memory/feedback", ADMIN, { body: { memoryId: item.memoryId, conversationId: "c1", outcome: "prevented" } });
-    if (item.canMark ? r.status !== 200 || r.json?.result !== "applied" : r.status !== 404 || r.json?.error !== NO_MARKABLE) F("MF", `canMark ${item.canMark} for ${item.memoryId}, the admin route answered ${r.status} ${r.text}`);
+    if (r.status !== 200 || r.json?.result !== "applied") F("MF", `a listed memory (${item.memoryId}) should be markable; the admin route answered ${r.status} ${r.text}`);
   }
+  if (listsSeen < 6) F("MF", `the precondition: the lists checked for canMark (${listsSeen})`);
   if (logOf("default").filter((l) => l.source === "owner" && l.reason === "owner_prevented").length !== 2) F("MF", "the default store's log should hold the Admin's two marks");
   for (const [method, route] of [["GET", feedbackOf("ua-a1")], ["POST", convMemoriesOf("ua-a1", "c1")], ["DELETE", convMemoriesOf("ua-a1", "c1")]]) {
     const r = await raw(method, route, ONE);

@@ -52,7 +52,9 @@
 #   G12. The owner's caps: a second click is 200 capped; prevented has its own; a memory found by the agent's search,
 #        or read by it, is listed as such and markable; a read or the agent's helped earlier doesn't swallow the click.
 #   G13. Scope: a memory that didn't come up in the conversation, a made-up conversation, another admin's memory and
-#        the install's learned memory are the unknown 404; canMark mirrors the route; no user id 400, a non-admin 403.
+#        the install's learned memory are the unknown 404, and the last isn't listed; every listed memory is markable;
+#        no user id 400, a non-admin 403.
+#   G16. Across every list the checks above fetch, no listed memory has canMark false.
 #   G14. Bodies: each wrong shape is 400 with nothing written; a chunk id reads as its memory; an unreadable weights
 #        state is 409, an unreadable transcript 503 on both routes.
 #   G15. Only a click writes an owner count; the agent's call writes source agent; with agentFeedback and agentSaves
@@ -1077,7 +1079,21 @@ if (JSON.stringify(listA3).includes('"turnId"') || JSON.stringify(await weights(
 const auditPath = path.join(paths.dataDir, "admin", "audit.jsonl");
 const auditLines = () => fs.existsSync(auditPath) ? fs.readFileSync(auditPath, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
 const feedback = (body, headers = adminAs("admin-a")) => fetch(`${process.env.BASE}/admin/memory/feedback`, { method: "POST", headers, body: typeof body === "string" ? body : JSON.stringify(body) }).then(async (r) => { const text = await r.text(); let json; try { json = JSON.parse(text); } catch { json = {}; } return { status: r.status, text, body: json }; });
-const memoriesOf = (conv, headers = adminAs("admin-a")) => fetch(`${process.env.BASE}/admin/conversations/${encodeURIComponent(conv)}/memories`, { headers }).then(async (r) => ({ status: r.status, body: await r.json() }));
+// Every list this smoke fetches is checked as it arrives (G16): no listed memory has canMark false, so nothing the person
+// can't act on is ever listed.
+let listsSeen = 0;
+let itemsSeen = 0;
+const memoriesOf = (conv, headers = adminAs("admin-a")) => fetch(`${process.env.BASE}/admin/conversations/${encodeURIComponent(conv)}/memories`, { headers }).then(async (r) => {
+  const answer = { status: r.status, body: await r.json() };
+  if (Array.isArray(answer.body?.memories)) {
+    listsSeen += 1;
+    for (const item of answer.body.memories) {
+      itemsSeen += 1;
+      if (item?.canMark !== true) bad.push(`G16 a listed memory isn't markable (conversation ${conv}): ` + JSON.stringify(item));
+    }
+  }
+  return answer;
+});
 const entryOf = (list, id) => list.body?.memories?.find((m) => m.memoryId === id);
 const BELL = "memory:memory/ew-own-z-bell.md";
 const BELL_PLAIN = "memory:memory/ew-own-a-bell.md";
@@ -1172,14 +1188,18 @@ if (!rankOf("ew-g5recall-b", LEARNED)) bad.push("G13 the precondition: admin B's
 // Admin A's view of the same conversation: it isn't A's, so it lists nothing (the key is the caller's).
 const listA13 = await memoriesOf("ew-g5recall-b");
 if (listA13.status !== 200 || listA13.body.memories?.length !== 0) bad.push("G13 another admin's conversation should list nothing for A: " + JSON.stringify(listA13.body));
-// The install's learned memory (no Console session) and a shared memory, recalled in A's conversation.
+// The install's learned memory (no Console session) and a shared memory, both recalled in A's conversation: only the
+// shared one is listed, since an admin can't mark the install's chat-derived memories, and its mark is the unknown 404.
 await chat("Where is the workshop key?", { conv: "ew-own-inst" });
+if (!rankOf("ew-own-inst", INSTALL_ID) || !rankOf("ew-own-inst", WORKSHOP)) bad.push("G13 the precondition: the turn recalled the install's learned memory and the shared one: " + JSON.stringify(eventsOf("ew-own-inst", "memory_recall_injected").at(-1)?.metadata?.hits?.map((h) => h.id)));
 const list13 = await memoriesOf("ew-own-inst");
-if (entryOf(list13, INSTALL_ID)?.canMark !== false || entryOf(list13, WORKSHOP)?.canMark !== true) bad.push("G13 the precondition and canMark (the install's false, a shared one true): " + JSON.stringify(list13.body));
-// canMark mirrors the route: every listed memory's click answers 200 when canMark, else the unknown 404.
+if (entryOf(list13, INSTALL_ID) !== undefined || entryOf(list13, WORKSHOP)?.canMark !== true) bad.push("G13 the install's learned memory isn't listed for an admin; the shared one is: " + JSON.stringify(list13.body));
+const installTry = await feedback({ memoryId: INSTALL_ID, conversationId: "ew-own-inst", outcome: "prevented" });
+if (installTry.status !== 404 || installTry.text !== unknown13.text) bad.push("G13 an admin's mark on the install's learned memory should be the unknown 404: " + JSON.stringify(installTry));
+// Every listed memory can be marked: each click answers 200.
 for (const item of list13.body.memories ?? []) {
   const answer = await feedback({ memoryId: item.memoryId, conversationId: "ew-own-inst", outcome: "prevented" });
-  if (item.canMark ? answer.status !== 200 : answer.status !== 404 || answer.text !== unknown13.text) bad.push(`G13 canMark ${item.canMark} for ${item.memoryId}, the route answered ${answer.status}`);
+  if (answer.status !== 200) bad.push(`G13 a listed memory (${item.memoryId}) should be markable; the route answered ${answer.status}`);
 }
 // Who may call: the admin role with no user id is 400; a Console user who isn't an admin, or no role at all, is
 // refused by the admin gate.
@@ -1242,6 +1262,9 @@ const g15off = await chat("Where is the ibis quarry ledge?", { conv: "ew-own-q6"
 const off15 = await feedback({ memoryId: QUARRY, conversationId: "ew-own-q6", outcome: "prevented" });
 setConfig((c) => { delete c.memory.experientialWeighting; delete c.memory.agentSaves; });
 if (g15off.tools.includes("memory_feedback") || off15.status !== 200 || off15.body.result !== "applied") bad.push("G15 with agentFeedback and agentSaves off, the person's click should apply: " + JSON.stringify([g15off.tools, off15]));
+
+// G16. Across every list fetched above (each checked as it arrived): at least these were seen, so the check ran.
+if (listsSeen < 6 || itemsSeen < 5) bad.push(`G16 the precondition: the lists checked (${listsSeen} lists, ${itemsSeen} items)`);
 
 // G6. Thanks writes nothing; the use check is off by default.
 const linesBefore = logLines().length;
