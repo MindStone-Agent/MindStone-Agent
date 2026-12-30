@@ -12,6 +12,11 @@
 //   node scripts/probe-decision.mjs --base ... --model ... --definition recall-relevance --owner "..." --memory "..." [--title "..."] [--framing direct|useful|two_question]
 //   node scripts/probe-decision.mjs --base ... --model ... --definition experiential-weighting --set scripts/probe-sets/experiential-weighting.json
 //   node scripts/probe-decision.mjs --base ... --model ... --definition working-note --set scripts/probe-sets/working-note.json [--json-out run.json]
+//   node scripts/probe-decision.mjs --cases-hash <set>
+//
+// --cases-hash <set> prints the set file's sha256 and its cases sha256 (scripts/probe-set-hash.mjs: the set's canonical
+// JSON with only its free-text prose left out) and names the keys it left out. It needs no model and no server, and
+// exits 0, or 2 when the file can't be read as JSON.
 //
 // --definition working-note --set (or a set that declares "definition": "working_note") runs the working note's
 // labeled set (#201): each slice's owner messages and items asked as the maintainer asks them, the ops code derives
@@ -63,6 +68,24 @@ const arg = (name, fallback) => {
 const base = arg("base", "http://127.0.0.1:11434");
 const model = arg("model");
 const which = arg("definition", "working-note");
+// --cases-hash <set>: the set's file sha256 and cases sha256 (scripts/probe-set-hash.mjs, the one reference
+// implementation) and the prose keys left out. No model and no server: nothing is asked.
+const casesHashPath = arg("cases-hash");
+if (casesHashPath) {
+  const { describeLeftOut, probeSetHashesOfFile } = await import("./probe-set-hash.mjs");
+  let hashes;
+  try {
+    hashes = probeSetHashesOfFile(casesHashPath);
+  } catch (error) {
+    console.error(`can't hash ${casesHashPath} (${error instanceof Error ? error.message : String(error)})`);
+    process.exit(2);
+  }
+  console.log(`set ${casesHashPath}`);
+  console.log(`file sha256 ${hashes.fileSha256}`);
+  console.log(`cases sha256 ${hashes.casesSha256}`);
+  console.log(`left out: ${describeLeftOut(hashes.leftOut)}`);
+  process.exit(0);
+}
 if (!model) throw new Error("--model is required");
 // A set may name its Definition ("definition"); an explicit --definition must agree with it.
 const definitionGiven = args.includes("--definition");

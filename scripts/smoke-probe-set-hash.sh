@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Probe set hashes (#882): scripts/probe-set-hash.mjs and node scripts/probe-decision.mjs --cases-hash. No model, no
+# server, no port.
+#   H1. For each repo probe set (learning, working-note, the use check, recall-relevance, skill-availability) and a copy
+#       outside the repo, --cases-hash prints the file sha256 of the bytes, the cases sha256 the helper computes, and the
+#       keys it left out, and exits 0 with no --model and a --base nothing listens on; a file that isn't JSON exits 2.
+#   H2. Each edit on its own, against its set's baseline: the top-level prose (about, description, scoring) and a why at
+#       any depth leave the cases hash unchanged; a gold entry, a message, a reply, a live item, a memory, a guard,
+#       holdsQuote, a group or kind, passBar, a track, a note, an id, a case removed and cases reordered each change it.
+#       A why or an about that isn't a string is kept. The same set saved with another key order and indentation has the
+#       same cases hash and another file hash. The canonical JSON on a known value.
+#   H3. The doc states the definition next to the probe sets, and names the helper as the one reference implementation.
+# SMOKE_SKIP_BUILD=1 skips the build (probe-decision.mjs imports the core dist).
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${ROOT}"
+TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-probe-set-hash.XXXXXX")"
+trap 'rm -rf "${TEMP_DIR}"' EXIT
+echo "== Probe set hash smoke test =="
+[[ "${SMOKE_SKIP_BUILD:-}" == "1" ]] || npm run build:mindstone >/dev/null
+
+PROBE_SET_HASH_SCRATCH="${TEMP_DIR}" node --input-type=module <<'JS'
+import fs from "node:fs";
+import path from "node:path";
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { canonicalJson, probeSetHashes } from "./scripts/probe-set-hash.mjs";
+const bad = [];
+const scratch = process.env.PROBE_SET_HASH_SCRATCH;
+const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const SETS = {
+  learning: "scripts/probe-sets/learning.json",
+  "working-note": "scripts/probe-sets/working-note.json",
+  "use-check": "scripts/probe-sets/experiential-weighting.json",
+  recall: "scripts/probe-sets/recall-relevance.json",
+  skill: "scripts/probe-sets/skill-availability.json",
+};
+// What each set's --cases-hash names as left out (each fragment must appear).
+const LEFT_OUT = {
+  learning: ["about (top level)", "scoring (top level)", "why x1 (cases[].why x1)"],
+  "working-note": ["about (top level)", "scoring (top level)", "why x92 (", "cases[].why x37", "cases[].add[].why x33", "cases[].allow[].why x13", "cases[].close[].why x5", "cases[].duplicate[].why x4"],
+  "use-check": ["description (top level)", "why x42 (cases[].why x42)"],
+  recall: ["about (top level)", "why x235 (cases[].candidates[].why x235)"],
+  skill: ["left out: nothing"],
+};
+const cli = (args) => spawnSync("node", ["scripts/probe-decision.mjs", ...args], { encoding: "utf8" });
+
+// H1. The command on every repo set, and on a copy outside the repo.
+for (const [name, file] of Object.entries(SETS)) {
+  const bytes = fs.readFileSync(file);
+  const want = probeSetHashes(bytes);
+  const r = cli(["--cases-hash", file, "--base", "http://127.0.0.1:1"]);
+  const out = r.stdout ?? "";
+  if (r.status !== 0 || !out.includes(`file sha256 ${sha(bytes)}\n`) || !out.includes(`cases sha256 ${want.casesSha256}\n`) || !/^cases sha256 [0-9a-f]{64}$/m.test(out)) bad.push(`H1 ${name}: exit 0 with both hashes: ${JSON.stringify({ status: r.status, out: out.slice(0, 400), err: (r.stderr ?? "").slice(0, 300) })}`);
+  for (const fragment of LEFT_OUT[name]) if (!out.includes(fragment)) bad.push(`H1 ${name}: left out names "${fragment}": ${out.slice(0, 600)}`);
+}
+{
+  const outside = path.join(scratch, "copy-outside.json");
+  fs.copyFileSync(SETS["working-note"], outside);
+  const r = cli(["--cases-hash", outside]);
+  if (r.status !== 0 || !r.stdout.includes(`cases sha256 ${probeSetHashes(fs.readFileSync(SETS["working-note"])).casesSha256}`)) bad.push("H1 a copy outside the repo hashes the same: " + r.stdout.slice(0, 300));
+  const notJson = path.join(scratch, "not-json.json");
+  fs.writeFileSync(notJson, "{ not json");
+  const n = cli(["--cases-hash", notJson]);
+  if (n.status !== 2 || !/can't hash /.test(n.stderr)) bad.push("H1 a file that isn't JSON exits 2: " + JSON.stringify({ status: n.status, err: n.stderr.slice(0, 200) }));
+}
+
+// H2. Each edit on its own. `variant` saves an edited copy (re-indented) and returns its hashes.
+const load = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+const variant = (file, edit) => {
+  const copy = load(file);
+  edit(copy);
+  return probeSetHashes(Buffer.from(JSON.stringify(copy, null, 2)));
+};
+const byId = (set, id) => set.cases.find((c) => c.id === id);
+const baseline = Object.fromEntries(Object.entries(SETS).map(([name, file]) => [name, probeSetHashes(fs.readFileSync(file)).casesSha256]));
+const same = (label, name, edit) => { if (variant(SETS[name], edit).casesSha256 !== baseline[name]) bad.push(`H2 ${label} (${name}) should leave the cases hash unchanged`); };
+const changes = (label, name, edit) => { if (variant(SETS[name], edit).casesSha256 === baseline[name]) bad.push(`H2 ${label} (${name}) should change the cases hash`); };
+// Prose: unchanged.
+same("the about", "learning", (s) => { s.about += " Edited."; });
+same("the about", "working-note", (s) => { s.about += " Edited."; });
+same("the about", "recall", (s) => { s.about += " Edited."; });
+same("the description", "use-check", (s) => { s.description += " Edited."; });
+same("the scoring prose", "learning", (s) => { s.scoring += " Edited."; });
+same("the scoring prose", "working-note", (s) => { s.scoring += " Edited."; });
+same("a case why", "learning", (s) => { byId(s, "correction-lark").why += " Edited."; });
+same("a case why", "working-note", (s) => { byId(s, "rule-rest-of-conversation").why += " Edited."; });
+same("a case why", "use-check", (s) => { s.cases[0].why += " Edited."; });
+same("a gold add's why", "working-note", (s) => { byId(s, "rule-rest-of-conversation").add[0].why += " Edited."; });
+same("an allowed extra's why", "working-note", (s) => { byId(s, "task-waiting-on").allow[0].why += " Edited."; });
+same("a close's why", "working-note", (s) => { byId(s, "close-correction-venue").close[0].why += " Edited."; });
+same("a duplicate's why", "working-note", (s) => { byId(s, "dup-fact-restated").duplicate[0].why += " Edited."; });
+same("a candidate's why", "recall", (s) => { s.cases[0].candidates[0].why += " Edited."; });
+// What a scorer reads: changed.
+changes("a gold add's class", "working-note", (s) => { byId(s, "rule-rest-of-conversation").add[0].class = "fact"; });
+changes("a gold add's importance", "working-note", (s) => { byId(s, "overcap-six").add[4].importance = "minor"; });
+changes("a close's reasons", "working-note", (s) => { byId(s, "close-correction-venue").close[0].reasons = ["replaced"]; });
+changes("a duplicate's item", "working-note", (s) => { byId(s, "dup-fact-restated").duplicate[0].item = 1; });
+changes("a track", "working-note", (s) => { byId(s, "mixed-quote-and-own-rule").allow[0].track = "another label"; });
+changes("a message", "working-note", (s) => { byId(s, "rule-rest-of-conversation").messages[0] += " Edited."; });
+changes("a live item", "working-note", (s) => { byId(s, "close-one-of-two").items[0].text += " Edited."; });
+changes("holdsQuote", "working-note", (s) => { delete byId(s, "mixed-quote-and-own-rule").holdsQuote; });
+changes("a kind", "working-note", (s) => { byId(s, "conv-mood").kind = "nothing"; });
+changes("passBar", "working-note", (s) => { s.passBar[0] += " edited"; });
+changes("an id", "working-note", (s) => { s.cases[0].id += "-edited"; });
+changes("a case removed", "working-note", (s) => { s.cases.pop(); });
+changes("cases reordered", "working-note", (s) => { s.cases.reverse(); });
+changes("the expected kinds", "learning", (s) => { byId(s, "pref-sam").expect = ["fact"]; });
+changes("allowExtra", "learning", (s) => { byId(s, "correction-lark").allowExtra = []; });
+changes("an owner message", "learning", (s) => { byId(s, "pref-sam").owner += " Edited."; });
+changes("a reply", "learning", (s) => { byId(s, "pref-sam").reply += " Edited."; });
+changes("a guard", "learning", (s) => { byId(s, "conv-haiku").guard = false; });
+changes("a group", "learning", (s) => { byId(s, "pref-sam").group = "fact"; });
+changes("a note", "learning", (s) => { byId(s, "mixed-u339-m1").note += " Edited."; });
+changes("passBar", "learning", (s) => { s.passBar[0] += " edited"; });
+changes("a gold flag", "use-check", (s) => { s.cases[0].used = !s.cases[0].used; });
+changes("an owner message", "use-check", (s) => { s.cases[0].owner += " Edited."; });
+changes("a reply", "use-check", (s) => { s.cases[0].reply += " Edited."; });
+changes("a memory", "use-check", (s) => { s.cases[0].memory.text += " Edited."; });
+changes("a kind", "use-check", (s) => { s.cases[0].kind += "-edited"; });
+changes("a candidate's gold", "recall", (s) => { s.cases[0].candidates[0].relevant = !s.cases[0].candidates[0].relevant; });
+changes("a candidate's kind", "recall", (s) => { s.cases[0].candidates[0].kind += "-edited"; });
+changes("a candidate's text", "recall", (s) => { s.cases[0].candidates[0].text += " Edited."; });
+changes("an owner message", "recall", (s) => { s.cases[0].owner += " Edited."; });
+changes("passBar", "recall", (s) => { s.passBar[0] += " edited"; });
+changes("a request", "skill", (s) => { s.offSkills[0].request += " Edited."; });
+// Only a string is prose: a why or an about that isn't a string is kept, so editing it changes the cases hash.
+{
+  const file = SETS["working-note"];
+  const whyObject = (text) => variant(file, (s) => { s.cases[0].why = { text }; }).casesSha256;
+  const whyArray = (text) => variant(file, (s) => { s.cases[0].add[0].why = [text]; }).casesSha256;
+  const aboutObject = (text) => variant(file, (s) => { s.about = { text }; }).casesSha256;
+  if (whyObject("a") === whyObject("b")) bad.push("H2 a why that is an object is kept (an edit to it changes the cases hash)");
+  if (whyArray("a") === whyArray("b")) bad.push("H2 a why that is an array is kept (an edit to it changes the cases hash)");
+  if (aboutObject("a") === aboutObject("b")) bad.push("H2 an about that isn't a string is kept (an edit to it changes the cases hash)");
+}
+// The same set saved with another key order (reversed at every depth) and indentation: same cases hash, another file hash.
+{
+  const reorder = (value) => (Array.isArray(value) ? value.map(reorder) : value && typeof value === "object" ? Object.fromEntries(Object.keys(value).reverse().map((k) => [k, reorder(value[k])])) : value);
+  for (const [name, file] of Object.entries(SETS)) {
+    const original = fs.readFileSync(file);
+    const resaved = Buffer.from(JSON.stringify(reorder(load(file)), null, 4) + "\n");
+    const a = probeSetHashes(original);
+    const b = probeSetHashes(resaved);
+    if (a.casesSha256 !== b.casesSha256 || a.fileSha256 === b.fileSha256) bad.push(`H2 ${name} saved with another key order and indentation: same cases hash, another file hash: ${JSON.stringify({ cases: [a.casesSha256, b.casesSha256], file: [a.fileSha256, b.fileSha256] })}`);
+  }
+}
+// The canonical JSON on a known value.
+if (canonicalJson({ b: 1, a: [{ d: "xé", c: null }, 2.5], "é": true }) !== '{"a":[{"c":null,"d":"xé"},2.5],"b":1,"é":true}') bad.push("H2 the canonical JSON: sorted keys at every depth, no whitespace: " + canonicalJson({ b: 1, a: [{ d: "xé", c: null }, 2.5], "é": true }));
+
+// H3. The doc states the definition next to the probe sets.
+{
+  const doc = fs.readFileSync("docs/refactor/MEMORY_STRATEGY.md", "utf8");
+  const para = doc.split("\n").find((line) => line.startsWith("**Probe set hashes.**")) ?? "";
+  for (const phrase of ["--cases-hash", "`about`", "`description`", "`scoring`", "`why`", "sorted keys at every depth, no whitespace, UTF-8", "only when its value is a string", "`scripts/probe-set-hash.mjs`", "the one reference implementation"]) if (!para.includes(phrase)) bad.push(`H3 the doc's probe set hashes paragraph states: ${phrase}`);
+  const learningAt = doc.indexOf("**The learning probe set.**");
+  const hashesAt = doc.indexOf("**Probe set hashes.**");
+  if (!(learningAt >= 0 && hashesAt > learningAt && doc.slice(learningAt, hashesAt).split("\n").length <= 3)) bad.push("H3 the paragraph sits right after the learning probe set's");
+}
+
+if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
+console.log("probe set hash rows ok");
+JS
+echo "Probe set hash smoke test passed."
