@@ -107,13 +107,15 @@ function checks(sh, ps, readme = README) {
   add("both download the project files from the ref's deploy/docker", sh.includes('download "${msa_files}/deploy/docker/compose.project.yml"') && sh.includes('download "${msa_files}/deploy/docker/compose.project-caseless.yml"') && ps.includes('Save-Download "$msaFiles/deploy/docker/$projectFile" $projectPath'));
   const shUninstall = block(sh, 'if [[ "${uninstall}" == "1" ]]; then', "    exit 0\n");
   const psUninstall = block(ps, "if ($uninstallMode) {", "            return\n");
-  // ps1 -NoProject: the folder setting is cleared, and nothing else runs (the folder is never resolved or opened).
+  // ps1 -NoProject: its block only clears the folder setting (the folder isn't resolved or opened there). Only that block
+  // is read, not the code -NoProject runs after it.
   const psNoProject = block(ps, "        if ($NoProject) {\n", "        } elseif ($Project) {");
-  // ps1 -Uninstall: the stored folder is read only to be named in the log line, and the only file it removes is a
-  // project file in the install folder. A delete, move, copy or write of anything else fails this.
-  // Residual: a static tripwire, not a proof. It catches the cmdlets and [IO.*] calls PS_FILE_OPS lists, and any extra
-  // use of the stored folder's variable ($hadProject), not every way PowerShell can write a file. No run of the ps1
-  // checks it yet, and ps1 refuses -Project on every host for now.
+  // ps1 -Uninstall: the stored folder is read only to be named in the log line, and the only file operation PS_FILE_OPS
+  // finds there is the delete of a project file in the install folder. Another of those operations, or another use of
+  // the stored folder's variable ($hadProject), fails this.
+  // Residual: a static tripwire, not a proof. It misses a call PS_FILE_OPS doesn't list (an alias such as del or rm,
+  // [System.IO.*], a redirection) on a path read some other way. No run of the ps1 checks it yet, and ps1 refuses
+  // -Project on every host for now.
   const PS_FILE_OPS = /Remove-Item|Rename-Item|Move-Item|Copy-Item|New-Item|Set-Content|Add-Content|Clear-Content|Out-File|\[IO\.(File|Directory|FileInfo|DirectoryInfo)\]::(Delete|Move|Copy|Create|Write|Append|Replace|Open)/g;
   const psUninstallOps = psUninstall.match(PS_FILE_OPS) ?? [];
   const psFolderLeft =

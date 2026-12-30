@@ -536,7 +536,7 @@ installer_mutant I150 "(P16) no folder: .env" 'ROLLBACK_FILES=(compose.yml libre
 # --no-project leaves the stored folder as it was (P7): a copy that writes into it must fail the row.
 installer_mutant I153 "(P7) --no-project never touches the folder" '  if [[ "${no_project}" == "1" ]]; then
     PROJECT_DIR=""' '  if [[ "${no_project}" == "1" ]]; then
-    PROJECT_DIR=""; d="$(env_get "${ENV_FILE}" MINDSTONE_PROJECT_DIR)"; [[ -z "${d}" ]] || : >"${d}/.touched"'
+    PROJECT_DIR=""; d="$(env_get "${ENV_FILE}" MINDSTONE_PROJECT_DIR)"; [[ ! -d "${d}" ]] || : >"${d}/.touched"'
 # The folder's device and inode that can't be read: a refusal naming it, not a stop without a reason.
 installer_mutant I154 "(P6) ino-unreadable: refused" ' || project_refuse "its device and inode can'"'"'t be read"' ''
 # A git that can't say its version (P17): each read of it falls back to no version, or the run stops without a reason.
