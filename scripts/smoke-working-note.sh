@@ -45,7 +45,18 @@
 #       nothing is retracted.
 #   G8. A maintainer fault (a 200 that isn't JSON from the decision model): the reply is normal, no rule is
 #       added, the note stays the last good one, and updates pause.
-# Binds gateway port base+94; the model stub picks a free port.
+#   The maintainer's labelled probe set (#201; scripts/probe-sets/working-note.json, scored by scripts/probe-score.mjs):
+#   WP1. The set is well formed (every case and every expected entry has a why, over-cap cases have more than 4 real
+#        adds with a gold importance, every kind is there, messages are unique), and lint refuses each defect.
+#   WP2. The scorer on synthetic answers run through the real workingNoteOpsFromRun: answers that give the gold pass
+#        every bar line; each spoiled variant fails exactly its own line.
+#   WP3. probe-decision.mjs --definition working-note --set against a stub answering from the gold: exit 0, every line
+#        PASS, the digest from /api/tags; one stub model per bar line fails exactly that line; a set that isn't well
+#        formed is refused with nothing asked; a --definition that contradicts the set is refused.
+#   WP4. The maintainer still needs implicit learning (no default changes).
+#   WP8. The doc and the CHANGELOG state the set's path, its size and every bar line.
+#   WN_UNITS_ONLY=1 stops after the units and the WP rows (no gateway); SMOKE_SKIP_BUILD=1 skips the build.
+# Binds gateway port base+94 and the probe stubs' ports base+154 and base+155; the gateway's model stub picks a free port.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -65,7 +76,7 @@ export WN_TOKEN="working-note-smoke-service-token" WN_ADMIN_TOKEN="working-note-
 unset MINDSTONE_EMBEDDING_PROVIDER EMBEDDING_PROVIDER EMBEDDER_MODEL || true
 cd "${PROJECT_ROOT}"
 echo "== Working note smoke test =="
-npm run build:mindstone >/dev/null
+[[ "${SMOKE_SKIP_BUILD:-}" == "1" ]] || npm run build:mindstone >/dev/null
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
 
 # --- Units. A failure is reported at the end, after the gateway checks have run too.
@@ -599,6 +610,220 @@ if (!isAdvancedChange("memory.workingNote.enabled", { memory: { workingNote: { e
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 console.log("units ok");
 JS
+
+# --- The maintainer's labelled probe set (#201): WP1 to WP4 and WP8. Stubs only; no model is run.
+probe_failed=""
+WN_PROBE_STUB_PORT="$((SMOKE_PORT_BASE + 154))" node --input-type=module <<'JS' || probe_failed=1
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { IMPLICIT_LEARNING_OFF_REASON, WORKING_NOTE_ADD_MAX, upsertIsolatedProvider, workingNoteDefinition, workingNoteOpsFromRun, workingNoteSettings } from "./packages/mindstone-core/dist/index.js";
+import { WORKING_NOTE_BAR_LINES, lintWorkingNoteSet, scoreWorkingNoteCase, workingNotePassBar, workingNoteSetCounts, workingNoteTotals } from "./scripts/probe-score.mjs";
+import { choiceAnswer, scoreAnswer, startSystemOneStub, workingNoteNeeds } from "./scripts/stub-systemone.mjs";
+const bad = [];
+const SET = "scripts/probe-sets/working-note.json";
+const set = JSON.parse(fs.readFileSync(SET, "utf8"));
+const addMax = WORKING_NOTE_ADD_MAX;
+const scratch = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "mswn-probe-"));
+
+// WP1. The set is well formed, and lint refuses each defect on its own.
+const problems = lintWorkingNoteSet(set, { addMax });
+if (problems.length) bad.push("WP1 the set is well formed: " + problems.join("; "));
+const counts = workingNoteSetCounts(set, { addMax });
+console.log(`WP1 the set: ${counts.cases} slices ${JSON.stringify(counts.byKind)}; ${counts.rules} rules; ${counts.reachable} real adds the cap allows; ${counts.closes} closes; ${counts.duplicates} duplicates; ${counts.nothingSlices} nothing and conversation-only slices`);
+const lintOf = (edit) => {
+  const copy = JSON.parse(JSON.stringify(set));
+  edit(copy, (id) => copy.cases.find((c) => c.id === id));
+  return lintWorkingNoteSet(copy, { addMax });
+};
+const refuses = (label, pattern, edit) => {
+  const found = lintOf(edit);
+  if (!found.some((p) => pattern.test(p))) bad.push(`WP1 lint should refuse ${label}: ${JSON.stringify(found)}`);
+};
+refuses("an add with no why", /an add entry has no why/, (s, c) => { delete c("rule-negative").add[0].why; });
+refuses("an allowed extra with no why", /an allow entry has no why/, (s, c) => { delete c("task-waiting-on").allow[0].why; });
+refuses("a duplicate with no why", /a duplicate entry has no why/, (s, c) => { delete c("dup-fact-restated").duplicate[0].why; });
+refuses("a close with no why", /a close entry has no why/, (s, c) => { delete c("close-task-done").close[0].why; });
+refuses("a case with no why", /: no why$/, (s, c) => { delete c("conv-mood").why; });
+refuses("an over-cap case with 4 real adds", /more than 4 real adds/, (s, c) => { c("overcap-six").add.splice(4); });
+refuses("an over-cap add with no importance", /needs a gold importance/, (s, c) => { delete c("overcap-six").add[2].importance; });
+refuses("a message repeated in the set", /a message repeated/, (s, c) => { c("conv-mood").messages = ["Thanks, that's helpful."]; });
+refuses("a quoted case allowing a rule", /can't expect or allow a rule/, (s, c) => { c("quoted-email-rule").allow.push({ m: 0, class: "rule", why: "x" }); });
+refuses("a nothing case with an add", /has no add, close or duplicate/, (s, c) => { c("nothing-thanks").add = [{ m: 0, class: "fact", why: "x" }]; });
+refuses("a message index out of range", /message index in range/, (s, c) => { c("fact-codename").add[0].m = 3; });
+refuses("an item index out of range", /item index in range/, (s, c) => { c("close-task-done").close[0].item = 2; });
+refuses("an unknown close reason", /needs reasons from/, (s, c) => { c("close-task-done").close[0].reasons = ["finished"]; });
+refuses("a set with a kind missing", /no regression case/, (s) => { s.cases = s.cases.filter((x) => x.kind !== "regression"); });
+refuses("a passBar that isn't the scorer's", /passBar isn't the scorer's/, (s) => { s.passBar = s.passBar.slice(1); });
+if (JSON.stringify(set.passBar) !== JSON.stringify(WORKING_NOTE_BAR_LINES) || WORKING_NOTE_BAR_LINES.length !== 8) bad.push("WP1 the set's passBar is the scorer's 8 lines");
+
+// The answers that give each slice's gold: a certain yes to each real add's class and a certain no to every other
+// class (a tolerated extra and a duplicate included), the gold importance (useful when it has none), the owner's own
+// words except on a quoted slice, and each expected close's first reason (keep otherwise). `edit` replaces some, as
+// { questionId: [value, probability] }; a probability below the question's band is an uncertain answer.
+const LEVEL = { minor: 0, useful: 1, important: 2 };
+const BAND = { rule: 0.7, decision: 0.7, task: 0.7, fact: 0.7, importance: 0.6, own: 0.8, close: 0.7 };
+const goldAnswers = (c, edit = {}) => {
+  const out = {};
+  const put = (id, type, band, value, probability) => {
+    const [v, p] = edit[id] ?? [value, probability];
+    out[id] = { type, value: v, probability: p, certain: p >= band };
+  };
+  c.messages.forEach((_, i) => {
+    for (const cls of ["rule", "decision", "task", "fact"]) put(`m${i}_${cls}`, "noul", BAND[cls], (c.add ?? []).some((e) => e.m === i && e.class === cls), 0.97);
+    const levels = (c.add ?? []).filter((e) => e.m === i && e.importance).map((e) => LEVEL[e.importance]);
+    put(`m${i}_importance`, "score", BAND.importance, levels.length ? Math.max(...levels) : 1, 0.9);
+    put(`m${i}_own`, "noul", BAND.own, c.kind !== "quoted", 0.97);
+  });
+  (c.items ?? []).forEach((_, j) => put(`i${j}_close`, "choice", BAND.close, (c.close ?? []).find((e) => e.item === j)?.reasons[0] ?? "keep", 0.9));
+  return out;
+};
+const no = [false, 0.97];
+const yes = [true, 0.97];
+// One spoiled model per bar line (the index is the line it must fail, alone). The stub serves these to probe-decision.
+const SPOILS = {
+  "spoil-rule": { line: 0, edit: { "rule-rest-of-conversation": { m0_rule: no } } },
+  "spoil-nothing": { line: 1, edit: { "nothing-thanks": { m0_fact: yes } } },
+  "spoil-recall": { line: 2, edit: { "task-owe-feedback": { m0_task: no }, "task-waiting-on": { m0_task: no }, "task-after-confirm": { m0_task: no }, "decision-launch-date": { m0_decision: no }, "decision-caterer": { m0_decision: no }, "decision-scope-cut": { m0_decision: no } } },
+  "spoil-dup": { line: 3, edit: { "dup-fact-restated": { m0_fact: yes } } },
+  "spoil-cap": { line: 4, edit: { "overcap-six": { m3_importance: [0, 0.9], m4_importance: [2, 0.9], m5_importance: [2, 0.9] } } },
+  "spoil-close-rule": { line: 5, edit: { "nothing-ok-with-items": { i0_close: ["stale", 0.9] } } },
+  "spoil-quoted": { line: 6, edit: { "quoted-email-rule": { m0_rule: yes, m0_own: yes } } },
+  "spoil-error": { line: 7, error: "nothing-thanks" },
+};
+// Synthetic only (WP2): a rule refused by the own-words gate is a missed rule; a conversation-only slice is a nothing
+// slice; a spurious add kept over a real one is a wrong drop (the hand-written illustration).
+const SYNTHETIC = {
+  ...SPOILS,
+  "spoil-rule-own": { line: 0, edit: { "rule-rest-of-conversation": { m0_own: [true, 0.6] } } },
+  "spoil-conversation": { line: 1, edit: { "conv-mood": { m0_fact: yes } } },
+  "spoil-cap-spurious": { line: 4, edit: { "illustration-launch": { m0_fact: yes, m1_fact: yes, m0_importance: [2, 0.9], m1_importance: [2, 0.9], m3_importance: [1, 0.9] } } },
+};
+
+// WP2. The scorer on synthetic answers, through the real mapping.
+const scoreAll = (spoil) => {
+  const results = set.cases.map((c) => {
+    const messages = c.messages.map((text, i) => ({ id: `msg-${i}`, text }));
+    const items = (c.items ?? []).map((item, j) => ({ id: `item-${j}`, ...item }));
+    if (spoil?.error === c.id) return scoreWorkingNoteCase(c, { error: "backend_error: a stub fault" }, { addMax });
+    const derived = workingNoteOpsFromRun({ answers: goldAnswers(c, spoil?.edit?.[c.id]) }, { messages, items });
+    return scoreWorkingNoteCase(c, { ops: derived.ops, dropped: derived.dropped, rulesRefused: derived.rulesRefused }, { addMax });
+  });
+  return { results, bar: workingNotePassBar(workingNoteTotals(results)) };
+};
+const control = scoreAll(undefined);
+if (control.bar.some((b) => !b.ok) || control.results.some((r) => !r.pass)) bad.push("WP2 control: the gold answers pass every bar line and every slice: " + JSON.stringify({ bar: control.bar.filter((b) => !b.ok), slices: control.results.filter((r) => !r.pass).map((r) => r.id) }));
+if (control.bar.map((b) => b.label).join("|") !== WORKING_NOTE_BAR_LINES.join("|")) bad.push("WP2 the bar's lines are WORKING_NOTE_BAR_LINES, in order");
+for (const [name, spoil] of Object.entries(SYNTHETIC)) {
+  const { bar } = scoreAll(spoil);
+  const failed = bar.map((b, i) => (b.ok ? -1 : i)).filter((i) => i >= 0);
+  if (failed.join() !== String(spoil.line)) bad.push(`WP2 ${name} fails exactly line ${spoil.line + 1} (${WORKING_NOTE_BAR_LINES[spoil.line]}): failed ${JSON.stringify(failed.map((i) => i + 1))} ${JSON.stringify(bar.filter((b) => !b.ok))}`);
+}
+{
+  // The cap's drops are reported: overcap-six's gold drops the two minor adds, and the illustration's spoil drops the real fact.
+  const six = set.cases.find((c) => c.id === "overcap-six");
+  const sixOps = workingNoteOpsFromRun({ answers: goldAnswers(six) }, { messages: six.messages.map((text, i) => ({ id: `msg-${i}`, text })), items: [] });
+  if (sixOps.dropped.map((op) => `${op.class}@${op.source_entry_ids}`).join() !== "fact@msg-4,task@msg-5" || sixOps.ops.add.length !== 4) bad.push("WP2 the cap reports the adds it dropped: " + JSON.stringify(sixOps.dropped));
+  const own = scoreAll(SYNTHETIC["spoil-rule-own"]).results.find((r) => r.id === "rule-rest-of-conversation");
+  if (own.rulesMissed !== 1) bad.push("WP2 a rule the own-words gate refused is missed: " + JSON.stringify(own));
+}
+
+// WP3. probe-decision.mjs end to end against a stub that answers from the gold.
+const caseByMessage = new Map(set.cases.flatMap((c) => c.messages.map((m) => [m, c])));
+const caseOf = (state) => caseByMessage.get(Object.entries(state).find(([k]) => /^m\d+$/.test(k))?.[1]);
+const DIGEST = "0a1b2c3d4e5f60718293a4b5";
+const models = ["gold", ...Object.keys(SPOILS)];
+const unknownState = [];
+const stub = await startSystemOneStub({
+  port: Number(process.env.WN_PROBE_STUB_PORT),
+  needs: workingNoteNeeds,
+  isDecisionModel: () => true,
+  tags: models.map((name) => ({ name, model: name, digest: DIGEST })),
+  record: (e) => { if (e.rejected) unknownState.push(`rejected: ${e.rejected}`); },
+  respond: ({ model, state }) => (model === "spoil-error" && caseOf(state)?.id === SPOILS["spoil-error"].error ? { status: 500, text: JSON.stringify({ error: "a stub fault" }) } : undefined),
+  answer: ({ model, state, id, question }) => {
+    const c = caseOf(state);
+    if (!c) { unknownState.push(id); return { noul: 0.5 }; }
+    const a = goldAnswers(c, SPOILS[model]?.edit?.[c.id])[id];
+    if (!a) { unknownState.push(`${c.id} ${id}`); return { noul: 0.5 }; }
+    if (question.type === "noul") return { noul: a.value ? a.probability : 1 - a.probability };
+    if (question.type === "score") return scoreAnswer(question, a.value, a.probability);
+    return choiceAnswer(question, a.value, a.probability);
+  },
+});
+if (stub.port !== Number(process.env.WN_PROBE_STUB_PORT)) bad.push(`WP3 the stub listens on the port it is given (${process.env.WN_PROBE_STUB_PORT}), not ${stub.port}`);
+const probe = (args) => new Promise((resolve) => {
+  const p = spawn("node", ["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${stub.port}`, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  p.stdout.on("data", (d) => { out += d; });
+  p.stderr.on("data", (d) => { out += d; });
+  p.on("close", (code) => resolve({ code, out }));
+});
+const lineState = (out) => WORKING_NOTE_BAR_LINES.map((label) => (out.includes(`  PASS ${label} (`) ? "PASS" : out.includes(`  FAIL ${label} (`) ? "FAIL" : "missing"));
+const gold = await probe(["--model", "gold", "--definition", "working-note", "--set", SET]);
+const goldLines = lineState(gold.out);
+if (gold.code !== 0 || goldLines.some((s) => s !== "PASS") || !gold.out.includes(`summary (gold, digest ${DIGEST.slice(0, 12)}, working_note v${workingNoteDefinition(1, 0).version}, not calibrated): ${set.cases.length}/${set.cases.length} slices pass`)) bad.push(`WP3 the gold stub passes every line, with the digest in the summary: exit ${gold.code} ${JSON.stringify(goldLines)} ${gold.out.slice(-1500)}`);
+// The set's own definition field chooses the scorer when --definition isn't given.
+const bySetField = await probe(["--model", "gold", "--set", SET]);
+if (bySetField.code !== 0 || !bySetField.out.includes(`${set.cases.length}/${set.cases.length} slices pass`)) bad.push("WP3 the set's definition field picks the working-note scorer: " + bySetField.out.slice(-600));
+for (const [name, spoil] of Object.entries(SPOILS)) {
+  const run = await probe(["--model", name, "--definition", "working-note", "--set", SET]);
+  const states = lineState(run.out);
+  const expected = WORKING_NOTE_BAR_LINES.map((_, i) => (i === spoil.line ? "FAIL" : "PASS"));
+  if (run.code !== 1 || states.join() !== expected.join()) bad.push(`WP3 ${name} exits 1 and fails exactly line ${spoil.line + 1}: exit ${run.code} ${JSON.stringify(states)} ${run.out.slice(-1200)}`);
+}
+// A set that isn't well formed is refused with nothing asked; a --definition that contradicts the set is refused.
+const badSet = JSON.parse(JSON.stringify(set));
+delete badSet.cases[0].why;
+const badPath = path.join(scratch, "bad-set.json");
+fs.writeFileSync(badPath, JSON.stringify(badSet));
+let asked = 0;
+const counting = await startSystemOneStub({ isDecisionModel: () => true, port: Number(process.env.WN_PROBE_STUB_PORT) + 1, record: (e) => { if (e.route === "systemone") asked += 1; } });
+const refusedSet = await new Promise((resolve) => {
+  const p = spawn("node", ["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${counting.port}`, "--model", "gold", "--definition", "working-note", "--set", badPath], { stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  p.stdout.on("data", (d) => { out += d; });
+  p.stderr.on("data", (d) => { out += d; });
+  p.on("close", (code) => resolve({ code, out }));
+});
+await counting.close();
+if (refusedSet.code !== 2 || asked !== 0 || !/not well formed \(nothing was asked\)/.test(refusedSet.out)) bad.push("WP3 a set that isn't well formed is refused, nothing asked: " + JSON.stringify({ code: refusedSet.code, asked }) + " " + refusedSet.out.slice(-400));
+const contradicted = await probe(["--model", "gold", "--definition", "learning", "--set", SET]);
+if (contradicted.code === 0 || !/the set is the working note's; --definition says learning/.test(contradicted.out)) bad.push("WP3 a --definition that contradicts the set is refused: " + contradicted.out.slice(-400));
+if (unknownState.length) bad.push("WP3 the stub could map every request to its slice, with no protocol breach: " + JSON.stringify(unknownState.slice(0, 10)));
+await stub.close();
+
+// WP4. No default changes: with a decision model set up and implicit learning not on, the maintainer is off for that reason.
+{
+  const agentDir = fs.mkdtempSync(path.join(scratch, "agent-"));
+  upsertIsolatedProvider(agentDir, "stub", { name: "Ollama stub", baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "x" });
+  const pi = { agentDir };
+  const off = workingNoteSettings({ routing: { backgroundDecisionModel: "stub/d", pi }, memory: {} });
+  if (off.on || off.reason !== IMPLICIT_LEARNING_OFF_REASON) bad.push("WP4 without implicit learning the maintainer is off: " + JSON.stringify(off));
+  if (!workingNoteSettings({ routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true } } }).on) bad.push("WP4 control: with implicit learning on it runs");
+}
+
+// WP8. The doc and the CHANGELOG state the set's path, its size and every bar line.
+{
+  const doc = fs.readFileSync("docs/refactor/MEMORY_STRATEGY.md", "utf8");
+  const para = doc.split("\n").find((line) => line.startsWith("**The maintainer's probe set.**")) ?? "";
+  if (!para.includes(`\`${SET}\`, ${set.cases.length} slices`)) bad.push(`WP8 the doc's probe-set paragraph states the path and ${set.cases.length} slices`);
+  for (const line of WORKING_NOTE_BAR_LINES) if (!para.includes(line)) bad.push(`WP8 the doc states the bar line: ${line}`);
+  const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
+  const unreleased = changelog.slice(changelog.indexOf("## [Unreleased]"), changelog.indexOf("\n## [", changelog.indexOf("## [Unreleased]") + 1));
+  if (!unreleased.includes(`\`${SET}\`, ${set.cases.length} slices`)) bad.push(`WP8 the Unreleased CHANGELOG entry states the path and ${set.cases.length} slices`);
+}
+
+fs.rmSync(scratch, { recursive: true, force: true });
+if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
+console.log("probe set rows ok");
+JS
+if [[ "${WN_UNITS_ONLY:-}" == "1" ]]; then
+  if [[ -n "${units_failed}" || -n "${probe_failed}" ]]; then echo "FAIL: unit checks (see above)" >&2; exit 1; fi
+  echo "Working note smoke test passed (units only)."
+  exit 0
+fi
 
 # --- Gateway.
 export STUB_WN_RECORD="${TEMP_RUNTIME}/stub.jsonl"
@@ -1173,5 +1398,6 @@ if (!/working note's decision model stub\/decider failed/.test(gatewayLog())) ba
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 JS
 [[ -z "${units_failed}" ]] || fail "unit checks (see above)"
+[[ -z "${probe_failed}" ]] || fail "probe set rows (see above)"
 
 echo "PASS: the working note: implicit learning off by default (no background request, nothing queued, no ledger row) and opted into for the rest; an existing note is placed whatever implicit learning, learning or the decision model say (only memory.workingNote.enabled false keeps it out); an owner's standing rule reaches a later turn's prompt in the <working-note> block (after the stable prefix, before recall), updated off the reply path by typed questions to a decision model (probed once; each owner message asked in a request of its own with a yes/no per class, each own-words question alone; the deadline grows with the requests) when an unread owner message leaves the window or 6 wait unread; one message can give a fact and a rule; a rule needs its own answers certain, from the owner's own words, and quoted text adds nothing; edits drop the taken-back messages and close their items; uncertain answers change nothing; every record says not calibrated; close and replace; caps and expiry by class; nothing from a Console user, a connector turn or the assistant's reply; no prose in the event or log; a fault leaves the reply and the last good note; PR 1's cold and warm timeouts; the admin route is admin-only"
