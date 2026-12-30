@@ -23,6 +23,8 @@
 #       so and returns 3, never an empty answer
 #   S0  every smoke that looks up a port (lsof, ss, fuser, netstat, /proc/net/tcp or the helper) is on this check's
 #       list, calls port_listeners_require, and runs no lookup tool itself
+#   S0b on a copy of the smokes, planted smokes off the list (one runs lsof itself, one runs ss, one only calls
+#       require_port_free): S0's comparison fails and names each (#863)
 #   S1  each smoke on the list, run with lsof and ss hidden: exits 1 within 5 s (before it builds or starts anything)
 #       with the helper's message, and never hangs past CHECK_SMOKE_SECONDS (default 60) or passes
 # The tools are hidden by a PATH of links to every other program on it; the stand-ins are small scripts on a scratch
@@ -37,7 +39,7 @@ cleanup() {
   rm -rf "${TEMP}"
 }
 trap cleanup EXIT
-SMOKES=(admin-api agent-removed agents-write-api local-provider-keys models-json-lock ollama-cloud-vision provider-key-sources stored-secret-owner)
+SMOKES=(admin-api agent-removed agents-write-api local-provider-keys models-json-lock ollama-cloud-vision project-folder-mutation provider-key-sources provider-missing-key sandbox-confinement stored-secret-owner teams-approval-cards teams-files teams-images teams-links teams-progress users-agents-switch)
 MESSAGE="neither lsof nor ss is on the PATH"
 LOOKUP='lsof|(^|[^[:alnum:]_.-])(ss +-[a-zA-Z]|fuser |netstat )|/proc/net/tcp'
 failures=0
@@ -45,13 +47,39 @@ fail() { failures=$((failures + 1)); echo "FAIL $1: $2" >&2; }
 ok() { echo "ok: $1"; }
 
 # S0: every smoke that looks up a port, by any tool or through the helper, is in SMOKES, so a new one can't be missed.
-listed="$(grep -l -E "${LOOKUP}|port_listener|stop_port_listeners|require_port_free" scripts/smoke-*.sh | sed -e 's#scripts/smoke-##' -e 's#\.sh$##' | LC_ALL=C sort)"
+# The smokes under a root that look up a port, by name, sorted.
+port_smokes() { (cd "$1" && grep -l -E "${LOOKUP}|port_listener|stop_port_listeners|require_port_free" scripts/smoke-*.sh | sed -e 's#scripts/smoke-##' -e 's#\.sh$##' | LC_ALL=C sort); }
 expected="$(printf '%s\n' "${SMOKES[@]}" | LC_ALL=C sort)"
-if [[ "${listed}" != "${expected}" ]]; then fail "S0 list" "the smokes that look up ports aren't the ones this check runs: found [$(echo ${listed})], checking [$(echo ${expected})]"; else ok "S0: the ${#SMOKES[@]} smokes that look up ports are the ones checked"; fi
+# S0's comparison, for the tree and for S0b's copy: passes when the smokes under a root that look up a port are SMOKES,
+# and otherwise prints what it found and fails.
+s0_list() {
+  local listed
+  listed="$(port_smokes "$1")"
+  [[ "${listed}" == "${expected}" ]] && return 0
+  echo "found [$(echo ${listed})], checking [$(echo ${expected})]"
+  return 1
+}
+if out="$(s0_list "${PROJECT_ROOT}")"; then ok "S0: the ${#SMOKES[@]} smokes that look up ports are the ones checked"; else fail "S0 list" "the smokes that look up ports aren't the ones this check runs: ${out}"; fi
 for smoke in "${SMOKES[@]}"; do
-  grep -q '^port_listeners_require$' "scripts/smoke-${smoke}.sh" || fail "S0 ${smoke}" "smoke-${smoke}.sh doesn't call port_listeners_require"
+  # A smoke with a mode that runs no smoke (the mutation check's anchors mode) may skip the call in that mode only.
+  grep -q -E '^(anchors_only \|\| )?port_listeners_require$' "scripts/smoke-${smoke}.sh" || fail "S0 ${smoke}" "smoke-${smoke}.sh doesn't call port_listeners_require"
   if grep -v '^[[:space:]]*#' "scripts/smoke-${smoke}.sh" | grep -E "${LOOKUP}" >/dev/null; then fail "S0 ${smoke}" "smoke-${smoke}.sh still looks up ports itself"; fi
 done
+# S0b: a smoke left off the list fails S0's comparison, whether it runs lsof itself or only calls the helper.
+mkdir -p "${TEMP}/s0b/scripts"
+cp scripts/smoke-*.sh "${TEMP}/s0b/scripts/"
+printf '%s\n' '#!/usr/bin/env bash' 'for pid in $(lsof -t -nP -iTCP:19999 -sTCP:LISTEN); do kill "${pid}"; done' > "${TEMP}/s0b/scripts/smoke-planted-own-lookup.sh"
+printf '%s\n' '#!/usr/bin/env bash' 'ss -ltnp "sport = :19999"' > "${TEMP}/s0b/scripts/smoke-planted-ss.sh"
+printf '%s\n' '#!/usr/bin/env bash' 'source scripts/lib/port-listeners.sh' 'require_port_free 19999' > "${TEMP}/s0b/scripts/smoke-planted-helper-only.sh"
+s0b=0
+if out="$(s0_list "${TEMP}/s0b")"; then fail "S0b" "S0's comparison passes with three planted smokes that look up a port and aren't on the list"; s0b=1
+else
+  found="${out#found [}"; found="${found%%]*}"
+  for name in planted-own-lookup planted-ss planted-helper-only; do
+    [[ " ${found} " == *" ${name} "* ]] || { fail "S0b ${name}" "S0's comparison failed without naming ${name}, which looks up a port: ${out}"; s0b=1; }
+  done
+fi
+if [[ "${s0b}" == 0 ]]; then ok "S0b: a smoke off the list that runs lsof or ss itself, or calls only the helper, fails S0's comparison"; fi
 
 # A PATH with every program but lsof and ss.
 HIDDEN="${TEMP}/bin"
@@ -170,7 +198,7 @@ limit="${CHECK_SMOKE_SECONDS:-60}"
 for smoke in "${SMOKES[@]}"; do
   started="$(date +%s)"
   rc=0
-  PORT_LISTENERS_TIMEOUT="${limit}" port_listeners_timed env PATH="${HIDDEN}" bash "scripts/smoke-${smoke}.sh" > "${TEMP}/${smoke}.log" 2>&1 || rc=$?
+  PORT_LISTENERS_TIMEOUT="${limit}" port_listeners_timed env PATH="${HIDDEN}" MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}" bash "scripts/smoke-${smoke}.sh" > "${TEMP}/${smoke}.log" 2>&1 || rc=$?
   took=$(( $(date +%s) - started ))
   if [[ "${rc}" == 142 ]]; then fail "S1 ${smoke}" "smoke-${smoke}.sh was still running after ${limit} s with no lsof or ss: it hangs"
   elif [[ "${rc}" == 0 ]]; then fail "S1 ${smoke}" "smoke-${smoke}.sh passed with no lsof or ss"

@@ -54,6 +54,22 @@ export type MindStonePiExtensionFactoryOptions = {
   noExtensions?: boolean;
 };
 
+/**
+ * What the sliding window did to one model call (#510): the messages it was given and the messages it sent, and its
+ * own estimate of the request before and after the cut (system prompt, tool schemas, messages and the reply's
+ * reservation, with the margin; #519).
+ */
+export type MindStoneWindowCutReport = {
+  messagesBefore: number;
+  messagesAfter: number;
+  usedBefore: number;
+  usedAfter: number;
+  contextWindowTokens: number;
+  ceilingPercent: number;
+  floorPercent: number;
+  minRecentMessages: number;
+};
+
 export type MindStonePiFileOperations = {
   read?: Iterable<string>;
   edited?: Iterable<string>;
@@ -496,6 +512,22 @@ export function createMindStoneContextPruningExtension(
       const sentMessageTokens = cut ? cut.messageTokensAfter : sent.reduce((total, message) => total + estimateMessageTokens(message), 0);
       rememberRequest(sessionKey, modelKey, counts.systemTokens + counts.toolTokens + sentMessageTokens, newestReplyTime(event.messages));
       if (!cut) return undefined;
+      // What the window left out, to the turn running in this session, for its transcript event (#510).
+      const runtime = sessionKey ? compactionRuntimes.get(sessionKey) : undefined;
+      try {
+        runtime?.windowCut?.({
+          messagesBefore: cut.messagesBefore,
+          messagesAfter: cut.messagesAfter,
+          usedBefore: cut.usedBefore,
+          usedAfter: cut.usedAfter,
+          contextWindowTokens: contextWindow,
+          ceilingPercent: policy.ceilingPercent,
+          floorPercent: policy.floorPercent,
+          minRecentMessages: policy.minRecentMessages,
+        });
+      } catch {
+        // Reporting never changes what is sent.
+      }
       // One line per cut: what QA reads to see the window at work (#519).
       console.info(`[mindstone] [window] left out ${cut.messagesBefore - cut.messagesAfter} of ${cut.messagesBefore} messages: estimated ${cut.usedAfter} of ${contextWindow} (system ${counts.systemTokens}, tools ${counts.toolTokens}, messages ${cut.messageTokensAfter}, reply ${counts.replyTokens}; margin ${counts.marginSource} ${counts.margin.toFixed(2)})`);
       return { messages: withCurrentUsage(cut.messages, counts) };
@@ -562,7 +594,8 @@ export function createMindStoneCompactionSafeguardExtension(
           summary,
           firstKeptEntryId: preparation?.firstKeptEntryId,
           tokensBefore: preparation?.tokensBefore,
-          details: { readFiles, modifiedFiles },
+          // mindstoneSafeguard: older messages were left out with no summary (#510 reads it for the transcript event).
+          details: { readFiles, modifiedFiles, mindstoneSafeguard: true },
         },
       };
     });
@@ -690,6 +723,8 @@ export type MindStoneCompactionRuntime = {
    * and the turn is answered with the too-long note. `reason` is what started the compaction, for the log line.
    */
   requestTooLarge?(size: { tokens: number; window: number }, reason?: string): void;
+  /** The sliding window left messages out of one of this session's model calls (#510). */
+  windowCut?(report: MindStoneWindowCutReport): void;
 };
 
 const compactionRuntimes = new Map<string, MindStoneCompactionRuntime>();

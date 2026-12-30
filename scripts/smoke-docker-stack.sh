@@ -46,11 +46,25 @@ echo "ok: auth, chat completions and admin digest set; routing untouched"
 check "token file holds the token" '[[ "$(cat "${RT}/data/secrets/gateway-token")" == "${GW_TOKEN}" ]]'
 check "token file is 600" '[[ "$(mode "${RT}/data/secrets/gateway-token")" == 600 ]]'
 check "the runtime dir exists" '[[ -d "${RT}" ]]'
-# The sandbox's token (#218): generated once, 600, 64 hex; kept on the next start; not without the variable.
+# The sandbox's token (#218): generated once, 64 hex; kept on the next start; not without the variable. It is 640 in
+# a 750 folder, group the gateway's (#613): the sandbox, running as a project folder's owner, reads it through that group.
 SBX_TOKEN="${TMP_DIR}/sandbox/token"
 MINDSTONE_SANDBOX_TOKEN_FILE="${SBX_TOKEN}" entry "${GW_TOKEN}" "${ADMIN_SHA}" >/dev/null
 check "the sandbox token is generated: 64 hex characters" '[[ "$(cat "${SBX_TOKEN}")" =~ ^[0-9a-f]{64}$ ]]'
-check "the sandbox token file is 600" '[[ "$(mode "${SBX_TOKEN}")" == 600 ]]'
+group() { stat -c '%g' "$1" 2>/dev/null || stat -f '%g' "$1"; }
+check "the sandbox token file is 640 and its folder 750 (#613)" '[[ "$(mode "${SBX_TOKEN}")" == 640 && "$(mode "${TMP_DIR}/sandbox")" == 750 ]]'
+check "the token and its folder belong to the gateway's group (#613)" '[[ "$(group "${SBX_TOKEN}")" == "$(id -g)" && "$(group "${TMP_DIR}/sandbox")" == "$(id -g)" ]]'
+# An install from before #613 (600 and 700) is put right on its next start, keeping the token.
+chmod 600 "${SBX_TOKEN}"; chmod 700 "${TMP_DIR}/sandbox"
+kept_sbx="$(cat "${SBX_TOKEN}")"
+MINDSTONE_SANDBOX_TOKEN_FILE="${SBX_TOKEN}" entry "${GW_TOKEN}" "${ADMIN_SHA}" >/dev/null
+check "an existing 600 token in a 700 folder becomes 640 in 750 on the next start, the same token (#613)" '[[ "$(mode "${SBX_TOKEN}")" == 640 && "$(mode "${TMP_DIR}/sandbox")" == 750 && "$(cat "${SBX_TOKEN}")" == "${kept_sbx}" ]]'
+# A token whose group isn't the gateway's (here: another group this user is in) is given the gateway's.
+other_gid="$(id -G | tr ' ' '\n' | grep -vx "$(id -g)" | head -n 1 || true)"
+if [[ -n "${other_gid}" ]] && chgrp "${other_gid}" "${SBX_TOKEN}" 2>/dev/null; then
+  MINDSTONE_SANDBOX_TOKEN_FILE="${SBX_TOKEN}" entry "${GW_TOKEN}" "${ADMIN_SHA}" >/dev/null
+  check "a token in another group is given the gateway's group again (#613)" '[[ "$(group "${SBX_TOKEN}")" == "$(id -g)" ]]'
+fi
 first_sbx="$(cat "${SBX_TOKEN}")"
 MINDSTONE_SANDBOX_TOKEN_FILE="${SBX_TOKEN}" entry "${GW_TOKEN}" "${ADMIN_SHA}" >/dev/null
 check "a restart keeps the sandbox token" '[[ "$(cat "${SBX_TOKEN}")" == "${first_sbx}" ]]'
