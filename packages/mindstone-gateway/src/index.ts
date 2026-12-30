@@ -6209,7 +6209,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const conversationId = conversationIdOf(conversationMemoriesPath[1]!);
     if (!userId || conversationId === undefined) {
-      sendJson(res, 400, { ok: false, error: "a conversation's memories need x-mindstone-user-id and a conversation id", code: userId ? "conversation_invalid" : "user_id_required" });
+      sendJson(res, 400, { ok: false, error: "a conversation's memories need x-mindstone-user-id and a conversation id", code: !userId ? "user_id_required" : "conversation_invalid" });
       return;
     }
     const answer = conversationMemoriesAnswer(data.store, { conversationId, userId, config: gateConfig.config, classification: classificationPolicyFor(gateConfig.config) });
