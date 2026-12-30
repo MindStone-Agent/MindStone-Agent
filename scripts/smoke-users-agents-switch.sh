@@ -102,6 +102,7 @@ trap 'status=$?; cleanup; if [[ "${status}" -eq 0 && "${SMOKE_REACHED_END:-}" !=
 fail() { echo "FAIL $1: $2" >&2; exit 1; }
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/port-listeners.sh"
+port_listeners_require
 
 RAND="$(node -e 'console.log(require("node:crypto").randomBytes(12).toString("hex"))')"
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"

@@ -219,7 +219,7 @@ export {
 export { openPiSessionManager, repairPiSessionTreeInMemory, reservePiSessionIds, type PiSessionTreeRepairStats } from "./pi-session-tree-repair.js";
 export { PiSessionMindStoneProvider, buildPiSessionPromptParts, createPiSessionEventCapture, piSessionFileForKey, summarizePiSessionEvent } from "./pi-session-provider.js";
 export { PiSessionAgentRunner } from "./pi-session-runner.js";
-export { SANDBOX_TOOL_NAMES, SANDBOX_WORKSPACE_ROOT, assertSandboxTools, createSandboxOperations, createSandboxToolDefinitions, readSandboxToken, sandboxToolNames, sandboxWorkdirForSession, type PiSessionSandboxOptions } from "./sandbox-tools.js";
+export { SANDBOX_TOOL_NAMES, SANDBOX_WORKSPACE_ROOT, SANDBOX_PROJECT_ROOT, SANDBOX_SCRATCH_ROOT, assertSandboxTools, createSandboxOperations, createSandboxToolDefinitions, readSandboxToken, sandboxToolNames, sandboxWorkdirForSession, type PiSessionSandboxOptions } from "./sandbox-tools.js";
 export { GatewayRunManager } from "./run-manager.js";
 export { LOOPBACK_CONNECTOR } from "./connectors/loopback.js";
 export { CONNECTOR_ENDPOINTS, CONNECTOR_STUB_ENV, CONSOLE_TOKEN_FILES, connectorEndpointProblem, connectorWriteProblems } from "./connectors/endpoints.js";
@@ -386,6 +386,8 @@ import {
   getMindStoneDoctorReport,
   stackAddressDoctorHosts,
   stackAddressDoctorResult,
+  sandboxProjectDoctorResult,
+  type SandboxHookManager,
   probeMemoryEmbeddingProvider,
   displayEmbeddingUrl,
   DEFAULT_OLLAMA_EMBEDDING_BASE_URL,
@@ -1662,6 +1664,10 @@ export function gatewaySandboxOptions(config: MindStoneConfig | undefined, env: 
     ...(env.MINDSTONE_EGRESS_ALLOW_FILE ? { egress: { allow: sandboxEgressAllowList(config).allow } } : {}),
     // Installed skills' files (#403), read-only at /skills, when the gateway mirrors them.
     ...(env.MINDSTONE_SKILL_FILES_DIR ? { skillFiles: true } : {}),
+    // The Admin-approved project folder (#613): set by the installer on the host (MINDSTONE_PROJECT_DIR in .env),
+    // never by the config, for the reason the URL and token aren't. The gateway only learns that there is one;
+    // the sandbox has it at /workspace/project, and refuses writes there when it isn't mounted.
+    ...(env.MINDSTONE_PROJECT_DIR ? { project: true as const } : {}),
   };
 }
 
@@ -1831,6 +1837,57 @@ async function appendAutoCompactTranscriptEvent(input: {
     source: input.source,
     metadata,
   }, { paths });
+}
+
+/**
+ * The context events of a pi-session turn (#510), from what the executor reports in the result: the sliding
+ * window's cut (the last model call it cut, with how many calls it cut) and each compaction Pi finished. A
+ * compaction that was cancelled or failed isn't one. The window's token counts are its own estimate of the whole
+ * request (system prompt, tool schemas, messages and the reply's reservation, with its margin; #519).
+ */
+export function piSessionContextEvents(raw: unknown): Array<{ text: string; metadata: Record<string, unknown> }> {
+  const piSession = raw && typeof raw === "object" ? (raw as { piSession?: { contextPruned?: unknown; compactions?: unknown } }).piSession : undefined;
+  const out: Array<{ text: string; metadata: Record<string, unknown> }> = [];
+  const prunes = Array.isArray(piSession?.contextPruned) ? (piSession.contextPruned as Array<Record<string, number>>) : [];
+  const last = prunes.at(-1);
+  if (last) {
+    const left = last.messagesBefore - last.messagesAfter;
+    out.push({
+      text: `Context window pruned: ${left} of ${last.messagesBefore} messages left out of what the model was sent (${last.usedBefore} to ${last.usedAfter} estimated tokens of ${last.contextWindowTokens}). Transcript preserved.`,
+      metadata: {
+        event: "context_window_pruned",
+        mode: "sliding_window",
+        source: "pi-session",
+        tokensBefore: last.usedBefore,
+        tokensAfter: last.usedAfter,
+        contextWindowTokens: last.contextWindowTokens,
+        ceilingPercent: last.ceilingPercent,
+        floorPercent: last.floorPercent,
+        minRecentMessages: last.minRecentMessages,
+        prunedMessages: left,
+        keptMessages: last.messagesAfter,
+        modelCallsPruned: prunes.length,
+      },
+    });
+  }
+  const compactions = Array.isArray(piSession?.compactions) ? (piSession.compactions as Array<{ reason?: string; aborted?: boolean; failed?: boolean; willRetry?: boolean; fallback?: boolean }>) : [];
+  for (const compaction of compactions) {
+    if (compaction.aborted || compaction.failed) continue;
+    const retried = compaction.willRetry === true;
+    const fallback = compaction.fallback === true;
+    // What happened to the older messages: summarized, or left out without one (the gateway's fallback or the compaction
+    // safeguard's).
+    const done = fallback ? "older messages were left out without a summary" : "Pi summarized older messages";
+    out.push({
+      text: compaction.reason === "overflow"
+        ? retried
+          ? `The request didn't fit the model's limit; ${done}, and the request was retried. Transcript preserved.`
+          : `The request was over the model's limit; ${done}. Transcript preserved.`
+        : `The conversation neared the model's limit; ${done}. Transcript preserved.`,
+      metadata: { event: "pi_compaction", source: "pi-session", reason: compaction.reason ?? "unknown", retried, ...(fallback ? { fallback: true } : {}) },
+    });
+  }
+  return out;
 }
 
 function maybeRecordPromptWindowEvent(input: {
@@ -4627,7 +4684,14 @@ async function runConfiguredRouteUncounted(input: {
       }, { paths: agentPaths });
     }
 
-    if (route.promptWindow.pruneEvent) {
+    // The context events say what happened to what the model was sent (#510). On the pi-session route the model
+    // is sent Pi's session, cut by the Pi-side sliding window and summarized by Pi: those are recorded. The core
+    // window above measures the MindStone transcript, which isn't what was sent, so it records nothing there.
+    if (provider.id === "pi-session") {
+      for (const entry of piSessionContextEvents(route.result.raw)) {
+        appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: entry.text, runId: run.id, source, metadata: entry.metadata }, { paths: agentPaths });
+      }
+    } else if (route.promptWindow.pruneEvent) {
       appendTranscriptEntry({
         sessionKey: input.sessionKey,
         agentId: input.agentId,
@@ -5706,8 +5770,24 @@ function sandboxAvailability(): { available: boolean; reason?: string } {
 }
 
 /**
+ * The approved project folder (#613), read-only: the host path the installer approved (MINDSTONE_PROJECT_DIR in the
+ * gateway's environment) and whether the sandbox has it mounted as the installer mounts it (null when the sandbox
+ * can't be asked). Nothing here or anywhere in the admin API sets it: a folder is approved on the host only
+ * (install-stack.sh --project).
+ */
+export async function projectFolderView(): Promise<{ folder: string | null; mounted: boolean | null; problem?: string; hookManagers?: SandboxHookManager[] | null }> {
+  const folder = (process.env.MINDSTONE_PROJECT_DIR || "").trim() || null;
+  const result = await sandboxProjectDoctorResult(process.env, { timeoutMs: 2000 });
+  if (!result || !result.ok) return { folder, mounted: null };
+  const mounted = result.project !== null && result.mounted && result.gitReadOnly && !result.problem;
+  // Hook managers in the folder's .git/hooks (#613): named, never refused. null when the sandbox can't read .git/hooks.
+  return { folder, mounted, ...(result.problem ? { problem: result.problem } : {}), ...(result.hookManagers !== undefined ? { hookManagers: result.hookManagers } : {}) };
+}
+
+/**
  * Shell tools for the agent (admin only, through the Console's admin proxy): GET /admin/tools/shell
- * answers `{ ok, mode, tools, terminalTools, carryOver, sandbox: { available, reason? } }`.
+ * answers `{ ok, mode, tools, terminalTools, carryOver, sandbox: { available, reason? }, project: { folder, mounted } }`
+ * (project: the approved project folder, #613, read-only).
  * PUT /admin/tools/shell `{ mode: "off" | "sandbox" | "server" }` writes sandbox.enabled and
  * routing.pi.gatewayBuiltinTools together (core applyShellToolsMode). Every change needs the
  * advanced-settings permission (so does each of those settings through PATCH /admin/config) and, under
@@ -5727,7 +5807,7 @@ async function handleShellToolsRequest(
       sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
-    sendJson(res, 200, view(loaded.config));
+    sendJson(res, 200, { ...view(loaded.config), project: await projectFolderView() });
     return;
   }
   if (req.method !== "PUT") {
@@ -6255,7 +6335,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     } catch (error) {
       if (!(error instanceof McpRegistryError)) throw error;
     }
-    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals });
+    // The project folder (#613): what the sandbox has mounted, asked with its own short deadline.
+    const sandboxProjectResult = await sandboxProjectDoctorResult(process.env);
+    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals, ...(sandboxProjectResult ? { sandboxProjectResult } : {}) });
     sendJson(res, 200, {
       ok: true,
       // The process that made this report (#555): a caller after a restart keeps only a report from the new one.
