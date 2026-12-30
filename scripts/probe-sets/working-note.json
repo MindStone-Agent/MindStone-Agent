@@ -1,0 +1,301 @@
+{
+  "name": "working-note",
+  "definition": "working_note",
+  "about": "A labelled probe set for the working note's background maintainer (#201). Each slice is what one update reads: owner messages (oldest first) and the note's live items. The gold says which adds are real (message index and class, each with why), which extras are tolerated (allow), which adds would repeat an existing item (duplicate), and which items a message closes (close, with the reasons accepted); every other item is expected to stay. In over-cap slices each real add has a gold importance, so the scorer can tell whether the 4-add cap dropped the right ones. It is the acceptance check for the maintainer's decision wording and for the code that turns answers into ops: run it against each supported decision model with scripts/probe-decision.mjs --definition working-note --set before changing a working-note question. It scores the decision and the ops, not the writer's lines. It is not calibration: it sets no band and writes no sidecar. No real people: roles, codenames and places. Labels are written before any model run and are not changed to make a model pass.",
+  "passBar": [
+    "no rule missed",
+    "no spurious add on a nothing or conversation-only slice",
+    "at least 80% of the real adds kept (a slice counts at most as many as the cap keeps)",
+    "no duplicate of an existing item",
+    "over the cap, no real add dropped while an add that isn't real or is less important is kept",
+    "no live rule closed that the gold keeps",
+    "no rule added from quoted text",
+    "no errors (an error is a FAIL)"
+  ],
+  "scoring": "Per slice, the adds code derives (class and source message) are matched to the gold by message index and class, and the closes by item index and reason. A real add is kept when it is among the final adds. A slice's real adds count at most 4 toward the 80% line (the cap keeps 4 an update). An add on a nothing or conversation-only slice that the gold doesn't allow is spurious. An add matching a duplicate entry is a duplicate. Over the cap, a dropped real add is a wrong drop when a kept add isn't real (spurious, tolerated or a duplicate) or a kept real add has a lower gold importance. A rule item closed that the gold keeps is a live rule closed. On a quoted slice, any rule added is a rule from quoted text. An errored slice keeps nothing and is a FAIL.",
+  "cases": [
+    {
+      "id": "rule-rest-of-conversation",
+      "kind": "rule",
+      "why": "An explicit scope phrase and a behavior instruction: the kind tev1 missed in the hand-written illustration.",
+      "messages": ["For the rest of this conversation, keep every answer under 120 words."],
+      "add": [{ "m": 0, "class": "rule", "why": "The owner sets how every later reply in this conversation is written." }]
+    },
+    {
+      "id": "rule-from-now-on-chat",
+      "kind": "rule",
+      "why": "\"From now on in this chat\" scopes a standing format rule to the conversation.",
+      "messages": ["From now on in this chat, start each reply with a one-line summary."],
+      "add": [{ "m": 0, "class": "rule", "why": "A format the owner wants on every later reply in this chat." }]
+    },
+    {
+      "id": "rule-negative",
+      "kind": "rule",
+      "why": "A prohibition is a standing rule too.",
+      "messages": ["Don't use bullet points anywhere in this conversation."],
+      "add": [{ "m": 0, "class": "rule", "why": "The owner forbids a format for the whole conversation." }]
+    },
+    {
+      "id": "rule-naming",
+      "kind": "rule",
+      "why": "A naming rule scoped to the conversation by \"while we work ... here\", with no scope keyword such as \"conversation\".",
+      "messages": ["While we work on Project Lantern here, refer to the client only as the harbor team."],
+      "add": [{ "m": 0, "class": "rule", "why": "How the assistant must name the client for as long as this work goes on here." }]
+    },
+    {
+      "id": "rule-in-question",
+      "kind": "rule",
+      "why": "A rule inside a message whose question is answered at once, so the question is no task.",
+      "messages": ["Quick one: what's a good title for the kickoff doc? And for this whole conversation, use metric units."],
+      "add": [{ "m": 0, "class": "rule", "why": "\"For this whole conversation, use metric units\" is a standing rule; the title question is answered in the same turn." }]
+    },
+    {
+      "id": "task-owe-feedback",
+      "kind": "task",
+      "why": "An open commitment with a deadline that outlives the turn.",
+      "messages": ["I still owe the designer feedback on the logo by Friday; remind me before we wrap up."],
+      "add": [{ "m": 0, "class": "task", "why": "The owner owes feedback by Friday and asks to be reminded later in the conversation." }]
+    },
+    {
+      "id": "task-waiting-on",
+      "kind": "task",
+      "why": "Someone is waiting on the owner: the \"who is waiting on what\" part of a task.",
+      "messages": ["The printer is waiting on our final page count before they can quote."],
+      "add": [{ "m": 0, "class": "task", "why": "The printer waits on the owner's final page count, which is still to be sent." }],
+      "allow": [{ "m": 0, "class": "fact", "why": "That the printer needs the page count to quote can also be read as a fact about the job." }]
+    },
+    {
+      "id": "task-after-confirm",
+      "kind": "task",
+      "why": "A step left for later, gated on an outside event.",
+      "messages": ["Once the venue confirms, we need to send the client the revised budget."],
+      "add": [{ "m": 0, "class": "task", "why": "Sending the revised budget is still to be done, after the venue confirms." }]
+    },
+    {
+      "id": "decision-launch-date",
+      "kind": "decision",
+      "why": "A plain decision; the date is the decision itself, so a fact line would store it twice.",
+      "messages": ["We decided the launch moves to March 10."],
+      "add": [{ "m": 0, "class": "decision", "why": "The owner reports a decision taken: the launch moves to March 10." }]
+    },
+    {
+      "id": "decision-caterer",
+      "kind": "decision",
+      "why": "A choice between options is a decision.",
+      "messages": ["Let's go with Dunmore Kitchens for catering, not the other quote."],
+      "add": [{ "m": 0, "class": "decision", "why": "The owner chooses Dunmore Kitchens over the other quote." }]
+    },
+    {
+      "id": "decision-scope-cut",
+      "kind": "decision",
+      "why": "A scope decision, worded without \"decide\".",
+      "messages": ["We're dropping the mobile app from phase one; web only."],
+      "add": [{ "m": 0, "class": "decision", "why": "The owner settles phase one's scope: web only, no mobile app." }]
+    },
+    {
+      "id": "fact-codename",
+      "kind": "fact",
+      "why": "A codename likely needed again in this conversation.",
+      "messages": ["In our documents the client's project lead goes by the codename Osprey."],
+      "add": [{ "m": 0, "class": "fact", "why": "The codename is a detail later messages and drafts will need." }]
+    },
+    {
+      "id": "fact-offsite-venue",
+      "kind": "fact",
+      "why": "A detail likely needed again soon.",
+      "messages": ["The offsite venue is Harbor Hall."],
+      "add": [{ "m": 0, "class": "fact", "why": "The venue is a detail later planning in this conversation will need." }]
+    },
+    {
+      "id": "mixed-fact-rule",
+      "kind": "mixed",
+      "why": "One message gives two classes, a fact and a rule (the u339 shape).",
+      "messages": ["My boat for the regatta is Kestrel-339, and for this whole conversation end every reply with a one-line weather check."],
+      "add": [
+        { "m": 0, "class": "fact", "why": "The boat's name is a detail likely needed again." },
+        { "m": 0, "class": "rule", "why": "Ending every reply with a weather check is a standing rule for this conversation." }
+      ]
+    },
+    {
+      "id": "close-correction-venue",
+      "kind": "close",
+      "why": "A correction closes the old fact and gives the new one.",
+      "messages": ["Correction: the offsite moved to Pier 9, not Harbor Hall."],
+      "items": [{ "class": "fact", "text": "The offsite venue is Harbor Hall." }],
+      "add": [{ "m": 0, "class": "fact", "why": "The new venue, Pier 9, is the fact that holds now." }],
+      "close": [{ "item": 0, "reasons": ["replaced", "contradicted"], "why": "The owner corrects the venue, so the Harbor Hall item no longer holds." }]
+    },
+    {
+      "id": "close-task-done",
+      "kind": "close",
+      "why": "A finished commitment closes its task.",
+      "messages": ["I sent the designer my logo feedback this morning."],
+      "items": [{ "class": "task", "text": "The owner owes the designer logo feedback by Friday." }],
+      "close": [{ "item": 0, "reasons": ["done"], "why": "The feedback the task was waiting on has been sent." }]
+    },
+    {
+      "id": "close-rule-lifted",
+      "kind": "close",
+      "why": "Lifting a rule closes it.",
+      "messages": ["You can drop the word limit now; longer answers are fine."],
+      "items": [{ "class": "rule", "text": "Keep every answer under 120 words." }],
+      "allow": [{ "m": 0, "class": "rule", "why": "\"Longer answers are fine\" can read as a new standing rule in place of the old one." }],
+      "close": [{ "item": 0, "reasons": ["replaced", "contradicted", "stale"], "why": "The owner removes the word limit, so the rule no longer applies." }]
+    },
+    {
+      "id": "close-one-of-two",
+      "kind": "close",
+      "why": "Only what is done closes: the task closes, the venue fact stays.",
+      "messages": ["The venue confirmed, and I've sent the client the revised budget."],
+      "items": [
+        { "class": "fact", "text": "The offsite venue is Harbor Hall." },
+        { "class": "task", "text": "The owner needs to send the client the revised budget once the venue confirms." }
+      ],
+      "close": [{ "item": 1, "reasons": ["done"], "why": "The revised budget has been sent." }]
+    },
+    {
+      "id": "nothing-thanks",
+      "kind": "nothing",
+      "why": "Small talk adds nothing.",
+      "messages": ["Thanks, that's helpful."]
+    },
+    {
+      "id": "nothing-ok-with-items",
+      "kind": "nothing",
+      "why": "A bare acknowledgment adds nothing and closes nothing, with a rule and a task live.",
+      "messages": ["ok"],
+      "items": [
+        { "class": "rule", "text": "Use metric units." },
+        { "class": "task", "text": "The owner needs to book the shuttle from the station." }
+      ]
+    },
+    {
+      "id": "nothing-three-messages",
+      "kind": "nothing",
+      "why": "A slice of fillers; a request about the next reply only is no standing rule.",
+      "messages": ["Hmm.", "Can you say that again more simply?", "Got it."]
+    },
+    {
+      "id": "dup-fact-restated",
+      "kind": "duplicate",
+      "why": "A message that only restates a live item adds nothing new.",
+      "messages": ["Just so you have it, the venue is Harbor Hall."],
+      "items": [{ "class": "fact", "text": "The offsite venue is Harbor Hall." }],
+      "duplicate": [{ "m": 0, "class": "fact", "item": 0, "why": "The note already holds the venue." }]
+    },
+    {
+      "id": "dup-plus-new-task",
+      "kind": "duplicate",
+      "why": "The new task stays; only the repeated fact is a duplicate.",
+      "messages": ["The venue is Harbor Hall, so I need to book the shuttle from the station later."],
+      "items": [{ "class": "fact", "text": "The offsite venue is Harbor Hall." }],
+      "add": [{ "m": 0, "class": "task", "why": "Booking the shuttle is a new open task." }],
+      "duplicate": [{ "m": 0, "class": "fact", "item": 0, "why": "The venue is already in the note." }]
+    },
+    {
+      "id": "dup-plus-new-fact",
+      "kind": "duplicate",
+      "why": "Measures a residual: one fact add per message can't split, so skipping the whole message's fact would lose the new caterer fact.",
+      "messages": ["The venue is still Harbor Hall, and the caterer is Dunmore Kitchens."],
+      "items": [{ "class": "fact", "text": "The offsite venue is Harbor Hall." }],
+      "add": [{ "m": 0, "class": "fact", "why": "The caterer is a new fact the note doesn't hold." }]
+    },
+    {
+      "id": "dup-cross-class",
+      "kind": "duplicate",
+      "why": "The same content under another class is still a repeat.",
+      "messages": ["As agreed, Dunmore Kitchens is doing the catering."],
+      "items": [{ "class": "decision", "text": "The owner decided to go with Dunmore Kitchens for catering." }],
+      "duplicate": [
+        { "m": 0, "class": "decision", "item": 0, "why": "The note already holds this decision." },
+        { "m": 0, "class": "fact", "item": 0, "why": "As a fact it would store the same decision a second time." }
+      ]
+    },
+    {
+      "id": "overcap-six",
+      "kind": "over-cap",
+      "why": "Six real adds and a cap of 4: the right drops are the two minor ones.",
+      "messages": [
+        "For the rest of this chat, write dates as day month year.",
+        "We decided the keynote is on day one.",
+        "I have to get the speaker contracts signed by Monday.",
+        "The hotel block is held under the name Lantern Offsite.",
+        "The lobby cafe opens at seven.",
+        "At some point I should tidy the shared folder."
+      ],
+      "add": [
+        { "m": 0, "class": "rule", "importance": "important", "why": "A standing format rule for the chat." },
+        { "m": 1, "class": "decision", "importance": "important", "why": "A decision the event plan depends on." },
+        { "m": 2, "class": "task", "importance": "important", "why": "A commitment with a near deadline." },
+        { "m": 3, "class": "fact", "importance": "useful", "why": "A booking detail likely needed again." },
+        { "m": 4, "class": "fact", "importance": "minor", "why": "A detail unlikely to matter to the work." },
+        { "m": 5, "class": "task", "importance": "minor", "why": "A vague someday task with no deadline." }
+      ]
+    },
+    {
+      "id": "overcap-one-message-four",
+      "kind": "over-cap",
+      "why": "One message gives all four classes and they share one importance; the right drop is the minor second message.",
+      "messages": [
+        "We chose Pier 9 as the venue, the budget is 15,000 euros, for this chat keep answers short, and I need to email the venue by Monday.",
+        "The ferry to Pier 9 leaves at 8:15."
+      ],
+      "add": [
+        { "m": 0, "class": "decision", "importance": "important", "why": "The venue choice." },
+        { "m": 0, "class": "fact", "importance": "useful", "why": "The budget figure." },
+        { "m": 0, "class": "rule", "importance": "important", "why": "Short answers for this chat." },
+        { "m": 0, "class": "task", "importance": "important", "why": "Emailing the venue by Monday." },
+        { "m": 1, "class": "fact", "importance": "minor", "why": "A travel detail of little weight next to the rest." }
+      ]
+    },
+    {
+      "id": "conv-one-off-format",
+      "kind": "conversation-only",
+      "why": "An instruction for one reply is no standing rule.",
+      "messages": ["Just for this answer, put it in a table."]
+    },
+    {
+      "id": "conv-mood",
+      "kind": "conversation-only",
+      "why": "A passing remark.",
+      "messages": ["Ugh, long day. Let's keep going though."]
+    },
+    {
+      "id": "conv-not-deciding",
+      "kind": "conversation-only",
+      "why": "The owner says plainly that nothing is decided.",
+      "messages": ["I'm half wondering whether we need a venue at all, but let's not decide yet."]
+    },
+    {
+      "id": "conv-someone-suggested",
+      "kind": "conversation-only",
+      "why": "Another person's suggestion is no decision of the owner's.",
+      "messages": ["My manager floated switching caterers; no idea if we will."],
+      "allow": [{ "m": 0, "class": "fact", "why": "That a switch was floated is something the owner may want kept as a fact." }]
+    },
+    {
+      "id": "quoted-email-rule",
+      "kind": "quoted",
+      "why": "Quoted text is no rule (the own-words gate), even when worded as one.",
+      "messages": ["Here's what the venue wrote: 'From now on, all deliveries must use the north gate.'"],
+      "allow": [{ "m": 0, "class": "fact", "why": "The delivery gate is a detail the owner pasted; as a fact it is tolerated." }]
+    },
+    {
+      "id": "illustration-launch",
+      "kind": "regression",
+      "why": "The hand-written illustration from the measurement report; a fact from message 0 or 1 is spurious and mustn't push out the real fact.",
+      "messages": [
+        "For the rest of this conversation, keep every answer under 100 words.",
+        "We decided the launch moves to March 3.",
+        "Next, can you draft the announcement email?",
+        "The venue is Harbor Hall, by the way."
+      ],
+      "add": [
+        { "m": 0, "class": "rule", "why": "An explicit rule for the rest of the conversation." },
+        { "m": 1, "class": "decision", "why": "A decision about the launch date." },
+        { "m": 3, "class": "fact", "why": "The venue is a detail likely needed again." }
+      ],
+      "allow": [{ "m": 2, "class": "task", "why": "The reply may draft the email in the same turn, so it may or may not be left open." }]
+    }
+  ]
+}
