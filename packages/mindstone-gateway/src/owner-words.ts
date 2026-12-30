@@ -1,7 +1,7 @@
 /**
  * The owner's own typed words in a message, for a background decision about the owner (#317). Learning from a turn
- * uses it; it is the one function for this, so a later caller (the working note) reads the same words and skips for
- * the same reasons rather than keeping a second copy of the rules.
+ * uses it, and a later caller (the working note) should too, so both read the same words and skip for the same
+ * reasons. (Experiential weighting and the recall check apply quotableOwnerText with the same stand-ins themselves.)
  *
  * What code guarantees is left out: every line that starts with ">" (a quoted excerpt), the Console's attached-file
  * block (an attached document's text), and the gateway's stand-ins for an attachment (an image note, which may hold
