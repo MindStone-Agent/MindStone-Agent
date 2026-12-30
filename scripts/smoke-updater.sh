@@ -64,6 +64,8 @@ echo "services: {}" > "${DIR}/compose.yml"
 echo "services: {}" > "${DIR}/compose.project.yml"
 echo "services: {}" > "${DIR}/compose.project-caseless.yml"
 echo "MINDSTONE_PROJECT_DIR=/home/dev/game" >> "${DIR}/.env"
+# An install with Godot in the sandbox image (#656): the release's installer, run without a Godot flag, keeps it from .env.
+echo "MINDSTONE_GODOT_VERSION=4.8" >> "${DIR}/.env"
 cat > "${DIR}/updater/updater.conf" <<CONF
 COOLDOWN_MINUTES=30
 HEALTH_TIMEOUT_SECONDS=4
@@ -219,6 +221,10 @@ BK="$(field "${S}/status.json" backup)"
 # U1 (#613): the installer got no project flag (the exact arguments are checked above), and the folder is still in .env.
 grep -q -- "--project\|--no-project" "${T}/installs.log" && { echo "U1: the updater should never pass a project flag: $(cat "${T}/installs.log")" >&2; exit 1; }
 grep -qx "MINDSTONE_PROJECT_DIR=/home/dev/game" "${DIR}/.env" || { echo "U1: the project folder should still be in .env" >&2; exit 1; }
+# U3 (#656): the installer got no Godot flag, and Godot's version is still in .env, unchanged.
+grep -q -- "--with-godot\|--without-godot" "${T}/installs.log" && { echo "U3: the updater should never pass a Godot flag: $(cat "${T}/installs.log")" >&2; exit 1; }
+[[ "$(grep -c '^MINDSTONE_GODOT_VERSION=' "${DIR}/.env")" == 1 ]] && grep -qx "MINDSTONE_GODOT_VERSION=4.8" "${DIR}/.env" || { echo "U3: an update should keep MINDSTONE_GODOT_VERSION=4.8 in .env" >&2; exit 1; }
+echo "ok: U3 an update keeps MINDSTONE_GODOT_VERSION in .env and passes no Godot flag"
 [[ "$(stat -c '%a' "${BK}" 2>/dev/null || stat -f '%Lp' "${BK}")" == 700 ]] || { echo "the backup should be private (700)" >&2; exit 1; }
 grep -q '"outcome": "succeeded"' "${S}/history.jsonl" || { echo "the history should record the update" >&2; exit 1; }
 grep -q "^request /repos/MindStone-Agent/MindStone-Agent/releases/tags/v0.3.0-beta " "${T}/stub.log" || { echo "the release should be asked of the updater's own repo" >&2; exit 1; }

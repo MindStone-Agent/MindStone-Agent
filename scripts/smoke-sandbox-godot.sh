@@ -4,7 +4,8 @@ set -euo pipefail
 # The sandbox image with Godot (#443, #449). Needs Docker (a build and `docker run`, no Compose project is started).
 # Runs on a Docker host, not in the laptop smoke list. What it shows, by leg (GODOT_SMOKE_LEGS picks, default all):
 #   build      G1  the image builds with GODOT_VERSION, godot --headless --version is the pinned build, the link works,
-#                  nothing is missing at load time, the archive is in no layer, the image still ends as uid 1000
+#                  nothing is missing at load time, the archive is in no layer, the image still ends as uid 1000,
+#                  and it has no java or keytool on its PATH
 #   tamper     G2  the same build with one digit of this architecture's pin changed fails, naming both hashes
 #   versions   G3  4.9, 4.8.1 (not pinned), 4.8-rc1, ../x, 4.8;touch /x, 04.8 each fail before any download
 #   empty      G4  with no GODOT_VERSION the image equals the base revision's image (packages, environment, user, command,
@@ -131,6 +132,11 @@ if leg build; then
   [[ "${hist}" != *".zip"* ]] || { echo "  an archive name is in the image's history"; s=1; }
   [[ "$(docker inspect --format '{{.Config.User}}' "${IMG}:godot")" == "1000:1000" ]] || { echo "  the image does not end as 1000:1000"; s=1; }
   record G1 "the link resolves, nothing is missing at load time, no archive is left, the image ends as 1000:1000" "${s}"
+  # SANDBOX.md says the sandbox image has no Java (Godot's first editor start can run keytool when JAVA_HOME is set).
+  s=0
+  out="$(docker run --rm --entrypoint bash "${IMG}:godot" -c 'command -v java keytool || echo none' 2>&1)" || s=1
+  [[ "${out}" == "none" ]] || { echo "  java or keytool is in the Godot image: ${out}"; s=1; }
+  record G1 "the Godot image has no java and no keytool on its PATH" "${s}"
 fi
 
 # --- tamper, G2 ---
