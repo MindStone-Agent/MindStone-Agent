@@ -472,5 +472,5 @@ export async function handleAdminAgentsRequest(req: IncomingMessage, res: Server
   // One agent: `PATCH` and `DELETE /admin/agents/<id>` change and remove it (agents-write.ts, which answers 404 not_found
   // for an id it doesn't list, a User agent's included). Anything else here is the admin API's unknown endpoint.
   if (deps.write && /^\/admin\/agents\/[^/]+$/.test(route) && (req.method === "PATCH" || req.method === "DELETE")) return deps.write(req, res, url, context);
-  deps.sendJson(res, 404, { ok: false, error: "unknown admin endpoint" });
+  deps.sendJson(res, 404, { ok: false, error: "unknown admin endpoint", code: "endpoint_not_found" });
 }
