@@ -533,13 +533,13 @@ installer_mutant I49 "(P13) MINDSTONE_PROJECT_DIR in the shell" '  [[ -z "${arg_
   [[ -z "${arg_project}" || "${no_project}" == 0 ]] || fail'
 # A stop after the fetch and before the build (#612's put-back) brings the project files back too.
 installer_mutant I150 "(P16) no folder: .env" 'ROLLBACK_FILES=(compose.yml librechat.yaml console.env.example compose.project.yml compose.project-caseless.yml)' 'ROLLBACK_FILES=(compose.yml librechat.yaml console.env.example)'
-# A git that can't say its version (P17): each read of it falls back to no version, or the run stops without a reason.
 # --no-project leaves the stored folder as it was (P7): a copy that writes into it must fail the row.
 installer_mutant I153 "(P7) --no-project never touches the folder" '  if [[ "${no_project}" == "1" ]]; then
     PROJECT_DIR=""' '  if [[ "${no_project}" == "1" ]]; then
     PROJECT_DIR=""; d="$(env_get "${ENV_FILE}" MINDSTONE_PROJECT_DIR)"; [[ -z "${d}" ]] || : >"${d}/.touched"'
 # The folder's device and inode that can't be read: a refusal naming it, not a stop without a reason.
 installer_mutant I154 "(P6) ino-unreadable: refused" ' || project_refuse "its device and inode can'"'"'t be read"' ''
+# A git that can't say its version (P17): each read of it falls back to no version, or the run stops without a reason.
 installer_mutant I151 "(P17) git-no-version:" "\\3/p')\" || v=\"\"" "\\3/p')\""
 installer_mutant I152 "(P6) cfg-unreadable-no-version: refused" "\\2/p')\" || a=\"\"" "\\2/p')\""
 

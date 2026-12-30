@@ -970,9 +970,10 @@ check "(P7) and the compose calls no longer carry it" '! grep "^docker compose "
 # --no-project on an install whose approved folder is there: the folder is left exactly as it was.
 N7="${S}/p7-no-project"
 run "${N7}" --project "${GAME16}"
+n7_approve_rc="${rc}"; n7_approved="$(value "${N7}" MINDSTONE_PROJECT_DIR)"
 before_game16="$(tree_hash "${GAME16}")"
 run "${N7}" --no-project
-check "(P7) --no-project never touches the folder" '[[ "${rc}" == 0 && ! -e "${N7}/compose.project.yml" && "$(tree_hash "${GAME16}")" == "${before_game16}" ]]'
+check "(P7) --no-project never touches the folder" '[[ "${n7_approve_rc}" == 0 && "${n7_approved}" == "${GAME16}" && "${rc}" == 0 && ! -e "${N7}/compose.project.yml" && "$(tree_hash "${GAME16}")" == "${before_game16}" ]]'
 before_game="$(tree_hash "${GAME}")"
 run "${A}" --uninstall
 check "(P7) --uninstall stops the stack with the project's files, so the sandbox is found" '[[ "${rc}" == 0 ]] && grep "^docker compose " "${CALLS}" | grep -q "compose.project.yml.* down"'

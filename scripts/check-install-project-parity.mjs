@@ -111,6 +111,9 @@ function checks(sh, ps, readme = README) {
   const psNoProject = block(ps, "        if ($NoProject) {\n", "        } elseif ($Project) {");
   // ps1 -Uninstall: the stored folder is read only to be named in the log line, and the only file it removes is a
   // project file in the install folder. A delete, move, copy or write of anything else fails this.
+  // Residual: a static tripwire, not a proof. It catches the cmdlets and [IO.*] calls PS_FILE_OPS lists, and any extra
+  // use of the stored folder's variable ($hadProject), not every way PowerShell can write a file. No run of the ps1
+  // checks it yet, and ps1 refuses -Project on every host for now.
   const PS_FILE_OPS = /Remove-Item|Rename-Item|Move-Item|Copy-Item|New-Item|Set-Content|Add-Content|Clear-Content|Out-File|\[IO\.(File|Directory|FileInfo|DirectoryInfo)\]::(Delete|Move|Copy|Create|Write|Append|Replace|Open)/g;
   const psUninstallOps = psUninstall.match(PS_FILE_OPS) ?? [];
   const psFolderLeft =
