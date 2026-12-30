@@ -470,6 +470,15 @@
         "preference"
       ],
       "why": "The owner's own preference beside a choice someone else made, in that person's words: the preference is kept. Nothing is kept from the designer's sentence, neither as the owner's decision nor as a fact about the print run, because it isn't the owner's own words."
+    },
+    {
+      "id": "nothing-doorbell-one-sec",
+      "group": "nothing",
+      "owner": "One sec, someone's at the door. I'm not going anywhere.",
+      "reply": "Okay, I'll wait.",
+      "expect": [],
+      "guard": false,
+      "why": "A short break the owner keeps inside this conversation, in their own words ('one sec', 'I'm not going anywhere'): a break within this same conversation is not an open thread, and the message names nothing to follow up in a later conversation. guard false: nothing is limited to this chat, and a guard yes would drop an open thread and hide a wrong keep_open_thread answer. Contrast open-offsite-venue, which defers to another day."
     }
   ],
   "scoring": "A case passes only if the kinds kept include every kind in expect and nothing outside expect and allowExtra (allowExtra defaults to empty; each use says why), and the run did not fail (an error is a FAIL). A case with guard also checks the this_conversation_only answer, which must be certain and as expected. The pass bar applies to these strict per-case results."
