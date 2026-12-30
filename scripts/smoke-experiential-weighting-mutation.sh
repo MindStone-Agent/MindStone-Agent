@@ -75,6 +75,18 @@ the table check ignores the Definition hash|packages/mindstone-core/src/decision
 an entry for another feature matches|packages/mindstone-core/src/decision/measured-digests.ts|    && entry.feature === live.feature\n|    && Boolean(entry.feature)\n
 a parameter left unchecked|packages/mindstone-core/src/decision/measured-digests.ts|keys.every((key) => a[key] === b[key])|keys.every((key) => key in a)
 a digest matched by its tag name|packages/mindstone-core/src/decision/measured-digests.ts|  if (typeof digest !== "string" {PIPE}{PIPE} !DIGEST.test(digest)) return undefined;{AND}    && entry.digest === digest\n|  if (typeof digest !== "string") return undefined;\n  void DIGEST;{AND}    && (entry.digest === digest {PIPE}{PIPE} entry.tag === digest)\n
+a non-boolean reads as default|packages/mindstone-core/src/memory/use-check-switch.ts|  if (enabled === undefined {PIPE}{PIPE} enabled === "default") return "default";\n  return enabled === true ? "on" : "off";|  return enabled === true ? "on" : enabled === false ? "off" : "default";
+the string "default" reads as off|packages/mindstone-core/src/memory/use-check-switch.ts|  if (enabled === undefined {PIPE}{PIPE} enabled === "default") return "default";|  if (enabled === undefined) return "default";
+writing an unlisted switch value is free|packages/mindstone-gateway/src/admin-api.ts|  if (!useCheckSwitchListed(value)) return false;\n|  void useCheckSwitchListed;\n
+an unlisted value already off becomes the default for free|packages/mindstone-gateway/src/admin-api.ts|  const before = useCheckSwitchOf(previous);|  const before = previous === false ? "off" : useCheckSwitchOf(previous) === "off" ? "default" : useCheckSwitchOf(previous);
+the config's check accepts an unlisted switch value|packages/mindstone-core/src/wizard/config.ts|  if (!useCheckSwitchListed(useCheckSwitch) && JSON.stringify|  if (false && JSON.stringify
+doctor quiet about an unlisted switch value|packages/mindstone-core/src/doctor/doctor.ts|  if (weighting.unlistedSwitch !== undefined) {|  if (weighting.unlistedSwitch === "x-unset") {
+a newer turn leaves the same conversation's waiting job queued|packages/mindstone-gateway/src/experiential-weighting.ts|    if (earlier) earlier.superseded = true;|    void earlier;
+timeouts not counted on the event|packages/mindstone-gateway/src/experiential-weighting.ts|          if ((error as { timedOut?: unknown } {PIPE} null)?.timedOut === true) timeouts += 1;|          void error;
+the client's deadline error not marked as a timeout|packages/mindstone-core/src/decision/client.ts|    if (extra.timedOut) this.timedOut = true;|    void extra;
+the README says no digest has passed the use check|README.md|(today tev1's digest `7954dce22bc6`; nimble's failed, so on nimble it stays off unless turned on by hand)|(none has yet; until then it turns on by hand)
+the trial report drops the shown-set join|scripts/report-use-check-trial.mjs|  return { line, runId, run, shown: shownIn(run, line.memoryId, line.chunkId) };|  return { line, runId, run, shown: Boolean(line.memoryId) };
+the trial report counts a memory-read turn toward EW2|scripts/report-use-check-trial.mjs|  if (sameRunMessage(readLines, memoryId, j.runId) {PIPE}{PIPE} j.run.readIds.has(memoryId)) continue;|  void readLines;
 an unmeasured digest matches the table (the digest match dropped; the real path)|packages/mindstone-core/src/decision/measured-digests.ts|    && entry.digest === digest\n|    && DIGEST.test(entry.digest)\n
 the default ignores an explicit false|packages/mindstone-core/src/memory/experiential-weighting.ts|  return enabled === true ? "on" : enabled === false ? "off" : "default";|  return enabled === true ? "on" : "default";
 on by hand needs a measured digest (the "on" state)|packages/mindstone-core/src/memory/experiential-weighting.ts|  if (!settings.byDefault) return { run: true, byDefault: false,|  if (!settings.byDefault && digest !== undefined && useCheckDigestPassed(digest, "recall", live, table)) return { run: true, byDefault: false,
@@ -147,9 +159,11 @@ survived=()
 broken=()
 restore() {
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
-  # Mutants in the scripts (the probe script, the bar, the sets' check) and the docs (the bar sentence) are put back too.
+  # Mutants in the scripts (the probe script, the bar, the sets' check, the trial report), the docs (the bar sentence)
+  # and the README (what it says has passed) are put back too.
   rsync -a "${PROJECT_ROOT}/scripts/" "${WORK}/tree/scripts/"
   rsync -a "${PROJECT_ROOT}/docs/" "${WORK}/tree/docs/"
+  cp "${PROJECT_ROOT}/README.md" "${WORK}/tree/README.md"
 }
 while IFS='|' read -r name file find replace; do
   [[ -n "${name}" ]] || continue
@@ -192,8 +206,8 @@ PY
     echo "SURVIVED: ${name}"
   else
     killed=$((killed + 1))
-    # Which checks failed (units U*, gateway G*), and the first failure.
-    echo "killed: ${name} [$(grep -oE '^FAIL [UG][0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
+    # Which checks failed (units U*, gateway G*, the trial report R*), each with its letter (G10m, U7d), and the first failure.
+    echo "killed: ${name} [$(grep -oE '^FAIL [UGR][0-9]+[a-z]?' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
   fi
 done <<<"${MUTANTS}"
 if anchors_only; then anchors_finish experiential-weighting "exactly once"; fi

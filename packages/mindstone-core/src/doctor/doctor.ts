@@ -16,7 +16,7 @@ import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
-import { displayEmbeddingUrl, hostSetOllamaEmbeddingAddress, openAiEmbeddingAddressElsewhere, OPENAI_BASE_URL_NOT_READ, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialStateProblem, useCheckMeasurements, type UseCheckDoctorReading } from "../memory/index.js";
+import { displayEmbeddingUrl, hostSetOllamaEmbeddingAddress, openAiEmbeddingAddressElsewhere, OPENAI_BASE_URL_NOT_READ, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingSwitch, experientialStateProblem, useCheckMeasurements, type UseCheckDoctorReading } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { USER_AGENT_ID_PREFIX, agentIdCaseTwins, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
 import { unlistedUserAgentFolders } from "../paths/user-agent-index.js";
@@ -954,10 +954,13 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     return `${[g("recall"), g("search")].filter(Boolean).join("; ")}; each twice, at commit ${entry.commit.slice(0, 12)}`;
   };
   const asks = "after an owner's reply, each memory the turn showed the agent (injected by auto-recall, shown by its memory search or read) is asked whether the reply used it and depended on it, and only a certain yes to both, not an echo of the owner's own words, counts as a use";
-  if (weighting.refused) {
+  if (weighting.unlistedSwitch !== undefined) {
+    // A value the docs don't list reads as off (it fails closed); doctor says so, since the owner meant something else.
+    check(checks, "warn", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off, memory.experientialWeighting.enabled holds a value it doesn't know", `${writersText}. ${weighting.reason}. Fix: set it to true, false or "default", or remove it (removing it or "default" is the per-digest default, which needs the advanced-settings permission when it was off)`);
+  } else if (weighting.refused) {
     check(checks, "warn", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off, the decision model is refused", `${writersText}. Decision model ${weighting.decisionModel} (${calibration}): ${weighting.refused.reason}. Fix: ${weighting.refused.fix}`);
   } else if (!weighting.on) {
-    const howOn = weighting.decisionModel || config?.memory?.experientialWeighting?.enabled === false ? "" : `; it runs by default on a decision model (routing.backgroundDecisionModel) whose digest has passed its measurement (${measuredText})`;
+    const howOn = weighting.decisionModel || experientialWeightingSwitch(config) === "off" ? "" : `; it runs by default on a decision model (routing.backgroundDecisionModel) whose digest has passed its measurement (${measuredText})`;
     check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off", `${writersText}. ${weighting.reason ?? "off"}${howOn}`);
   } else if (weighting.byDefault) {
     if (reading?.passed.includes("recall")) {

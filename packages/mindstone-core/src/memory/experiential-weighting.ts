@@ -24,6 +24,7 @@ import { decisionModelSettings } from "./learning.js";
 import { recallCandidateMemoryText, recallCheckBounded } from "./recall-check.js";
 import { redactSecrets } from "./redact.js";
 import { textHolds } from "./text-holds.js";
+import { useCheckSwitchListed, useCheckSwitchOf } from "./use-check-switch.js";
 import { useCheckDigestPassed, useCheckMeasurements, type UseCheckGroup } from "./use-check-measurements.js";
 
 /** The most of the reply a request carries (masked first); over it, its head and tail. */
@@ -88,10 +89,10 @@ export function useCheckLive(): { hash: string; bands: { used: number; depended:
   return { hash: EXPERIENTIAL_WEIGHTING_DEFINITION.hash, bands: { used: band("used"), depended: band("depended") }, echoThreshold: USE_CHECK_ECHO_THRESHOLD };
 }
 
-/** The switch: "on" (true, by hand), "off" (false) or "default" (absent: on only for a measured digest). */
+export { useCheckSwitchOf, useCheckSwitchListed };
+/** The switch: "on" (true, by hand), "off" (false, or a value not listed) or "default" (absent or "default"). */
 export function experientialWeightingSwitch(config: MindStoneConfig | undefined): "on" | "off" | "default" {
-  const enabled = config?.memory?.experientialWeighting?.enabled;
-  return enabled === true ? "on" : enabled === false ? "off" : "default";
+  return useCheckSwitchOf(config?.memory?.experientialWeighting?.enabled);
 }
 /** Whether the switch is on by hand (`enabled` true). */
 export function experientialWeightingOn(config: MindStoneConfig | undefined): boolean {
@@ -105,16 +106,34 @@ export type ExperientialWeightingSettings = {
   /** With `on`: the switch is absent, so each job runs only when the decision model's digest is a measured one. */
   byDefault?: boolean;
   reason?: string;
+  /** The switch holds a value the docs don't list (shown bounded, as JSON): read as off, and doctor warns. */
+  unlistedSwitch?: string;
   decisionModel?: string;
   decision?: DecisionModelTarget;
   refused?: { reason: string; fix: string };
 };
+
+/** A switch value as doctor and the reason show it: JSON, at most 40 characters. */
+function shownSwitchValue(value: unknown): string {
+  let shown: string;
+  try {
+    shown = JSON.stringify(value) ?? String(value);
+  } catch {
+    shown = typeof value;
+  }
+  return shown.length > 40 ? `${shown.slice(0, 39)}…` : shown;
+}
 
 /** Whether the automatic use check may run (see `on`), and why not. A default one still needs a measured digest. */
 export function experientialWeightingSettings(config: MindStoneConfig | undefined, paths?: MindStoneRuntimePaths): ExperientialWeightingSettings {
   const configured = typeof config?.routing?.backgroundDecisionModel === "string" && config.routing.backgroundDecisionModel.trim() ? config.routing.backgroundDecisionModel.trim() : undefined;
   const base = configured ? { decisionModel: configured } : {};
   const toggle = experientialWeightingSwitch(config);
+  const enabled = config?.memory?.experientialWeighting?.enabled;
+  if (toggle === "off" && !useCheckSwitchListed(enabled)) {
+    const shown = shownSwitchValue(enabled);
+    return { on: false, reason: `the automatic use check is off: memory.experientialWeighting.enabled is ${shown}, which isn't true, false or "default" (only true turns it on by hand; absent or "default" is the per-digest default; any other value is off)`, unlistedSwitch: shown, ...base };
+  }
   if (toggle === "off") return { on: false, reason: EXPERIENTIAL_WEIGHTING_OFF_REASON, ...base };
   const decision = decisionModelSettings(config, paths);
   if (!decision) return { on: false, reason: "no background decision model is set (routing.backgroundDecisionModel)", ...base };

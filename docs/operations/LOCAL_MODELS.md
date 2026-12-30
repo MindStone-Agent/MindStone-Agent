@@ -472,7 +472,7 @@ or set `routing.backgroundDecisionModel` to `ollama/tev1:latest` (or `ollama/nim
 decisions (implicit learning and the working note's updates) run only once `memory.implicitLearning.enabled` is
 also true. That is opt-in and unmeasured until it passes the labeled probe set, and turning it on through the admin
 API needs the advanced-settings permission (the memory section asks for it after you choose a model). The decision
-model alone turns on one thing: the automatic use check (`memory.experientialWeighting.enabled` absent), and only
+model alone turns on one thing: the automatic use check (`memory.experientialWeighting.enabled` absent or `"default"`), and only
 when the model's digest, as your Ollama lists it in `/api/tags`, is one its labeled probe sets passed on. It then
 sends the decision model, after each owner turn that showed the agent a memory, the owner's typed words, the reply
 and those memories, and counts a memory as used only when the model is sure the reply used it and depended on it.
@@ -481,7 +481,8 @@ request carries nothing from the turn. One digest has passed: tev1 `7954dce22bc6
 `ollama/tev1:latest` on that digest the use check is on by default. nimble `6aa3fde96874` did not pass (it called
 some memories used that the reply didn't depend on), so on nimble, or on any other digest, including a tev1 tag
 pulled again to different weights, it stays off unless turned on by hand (`enabled` true, the advanced-settings
-permission). `memory.experientialWeighting.enabled` false keeps it off. `mindstone doctor` names
+permission). `memory.experientialWeighting.enabled` false keeps it off, and so does any value other than true, false
+or `"default"` (doctor warns about one). `mindstone doctor` names
 the decision model, says whether it answers on `/v1/systemone`, reports it as "not calibrated", and says whether the
 use check runs on its digest and why; with none set it suggests a tev1 tag your Ollama lists. How the decisions are
 asked is in `docs/refactor/MEMORY_STRATEGY.md`, "Decision models" and "Experiential weighting".

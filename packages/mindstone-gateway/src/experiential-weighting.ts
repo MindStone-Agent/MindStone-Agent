@@ -295,7 +295,8 @@ type MemoryResult = { memoryId: string; chunkId: string; via: WeightingVia; outc
 type WeighMode = { byDefault: boolean; digest?: string; search: boolean };
 
 /**
- * After an owner's reply, one turn at a time on a later tick, at most WEIGHTING_QUEUE_MAX waiting. Nothing runs unless
+ * After an owner's reply, one turn at a time on a later tick, at most WEIGHTING_QUEUE_MAX waiting and at most one
+ * waiting per conversation (a newer turn's job supersedes one that hasn't started: skipped_superseded). Nothing runs unless
  * the check may run (in the config as it is when the turn's job starts: not switched off, a decision model set and not
  * refused) and, on by default, the decision model's digest (read from its Ollama's /api/tags as each job starts) is a
  * measured one. When it doesn't run, the turn's deferred reads count as reads did before (no event is written).
@@ -304,6 +305,8 @@ export class ExperientialWeightingQueue {
   readonly #deps: WeightingDeps;
   #tail: Promise<void> = Promise.resolve();
   #waiting = 0;
+  /** Per conversation, the job waiting to start (at most one; a newer turn's job supersedes it). */
+  readonly #waitingByConversation = new Map<string, { superseded: boolean }>();
   #refusalRecorded: string | undefined;
 
   constructor(deps: WeightingDeps) {
@@ -347,11 +350,26 @@ export class ExperientialWeightingQueue {
       this.#record(turn, "skipped_queue", { model: settings.decisionModel });
       return;
     }
+    // At most one job per conversation waits (and one job runs at a time in all): a newer turn's job takes the place of
+    // the same conversation's job that hasn't started, so a slow decision model can't pile up one conversation's turns.
+    const conversation = weightingConversationKey(turn.sessionKey);
+    const earlier = this.#waitingByConversation.get(conversation);
+    if (earlier) earlier.superseded = true;
+    const slot = { superseded: false };
+    this.#waitingByConversation.set(conversation, slot);
     this.#waiting += 1;
     this.#tail = this.#tail
       .then(async () => {
         await new Promise<void>((resolve) => setImmediate(resolve));
+        if (this.#waitingByConversation.get(conversation) === slot) this.#waitingByConversation.delete(conversation);
         const config = this.#deps.liveConfig ? this.#deps.liveConfig() : turn.config;
+        if (slot.superseded) {
+          // A newer turn of this conversation was queued before this job started: its check runs instead. This turn's
+          // reads count as reads, as when the check doesn't run; nothing is sent.
+          this.#countDeferredReads(turn, config);
+          this.#record(turn, "skipped_superseded", { model: settings.decisionModel });
+          return;
+        }
         const job = async (): Promise<void> => {
           const live = experientialWeightingSettings(config);
           if (!live.on || !live.decision) {
@@ -463,6 +481,7 @@ export class ExperientialWeightingQueue {
       ask.push(candidate);
     }
     let requests = 0;
+    let timeouts = 0;
     let refused: DecisionModelRefusedError | undefined;
     const answered = await weighInjectedMemories({
       ownerMessage: ownerText,
@@ -476,6 +495,8 @@ export class ExperientialWeightingQueue {
           requests += run.requests;
           return run;
         } catch (error) {
+          // A request whose deadline (WEIGHTING_DECISION_TIMEOUT_MS) ran out: an error like any other, counted apart too.
+          if ((error as { timedOut?: unknown } | null)?.timedOut === true) timeouts += 1;
           if (isClassificationRefusal(error)) {
             // Data classification: the decision model isn't cleared for this turn's data. No change, and the refusal is
             // cleared from the job's scope so nothing else reads it as the turn's own.
@@ -523,6 +544,7 @@ export class ExperientialWeightingQueue {
         echo: count("echo"),
         uncertain: count("uncertain"),
         errors: count("error"),
+        timeouts,
         invalid: count("invalid"),
         refused: count("refused"),
         capped: count("capped"),

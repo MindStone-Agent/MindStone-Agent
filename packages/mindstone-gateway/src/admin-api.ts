@@ -24,6 +24,8 @@ import {
   type MindStoneConfig,
   BUILT_IN_MINDSTONE_PROFILES,
   isSetupIncomplete,
+  useCheckSwitchListed,
+  useCheckSwitchOf,
 } from "@mindstone-agent/core";
 
 export type AdminGateDecision = { allowed: true; admin: boolean } | { allowed: false; status: number; error: string };
@@ -472,11 +474,18 @@ const autoRecallOffOrUnchanged: Check = (value, previous) =>
 /** An opt-in that is off when absent: off (false or removed) is free, leaving it on is free, on from off is not. */
 const optInOffOrUnchanged: Check = (value, previous) => value === false || value === undefined || (value === true && previous === true);
 /**
- * A switch whose absence means "the default", which can be on (#199 part 1: the use check on a measured decision
- * model's digest): false is free; true needs the permission unless it was already true; removing it is free unless it
- * was false, since removing an explicit false can turn it on.
+ * A switch whose absence (or "default") means the per-digest default, which can be on (#199 part 1: the use check on a
+ * measured decision model's digest): false is free; true needs the permission unless it was already on; the default
+ * (removed, or "default") is free unless it was off, since leaving off can turn it on. The previous value is read as
+ * the check reads it, so an unlisted value there counts as off. A value the docs don't list isn't free (and the
+ * config's own check refuses it).
  */
-const perModelDefaultOffOrUnchanged: Check = (value, previous) => value === false || (value === true && previous === true) || (value === undefined && previous !== false);
+const perModelDefaultOffOrUnchanged: Check = (value, previous) => {
+  if (!useCheckSwitchListed(value)) return false;
+  const next = useCheckSwitchOf(value);
+  const before = useCheckSwitchOf(previous);
+  return next === "off" || (next === "on" && before === "on") || (next === "default" && before !== "off");
+};
 /**
  * The web tools are on unless `enabled` is false (#342), so a missing value is on: turning them off is
  * free, and so is keeping them on; anything that turns them on from off (true, null, or removing the

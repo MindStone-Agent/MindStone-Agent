@@ -10,6 +10,7 @@ import { webToolsConfigIssues } from "../tools/web-config.js";
 import { kbSearchConfigIssues } from "../tools/kb-search-config.js";
 import { todoConfigIssues } from "../tools/todo.js";
 import { skillsConfigIssues } from "../skills/prompt.js";
+import { useCheckSwitchListed } from "../memory/use-check-switch.js";
 import { classificationPolicyFor } from "../classification/ledger.js";
 import { loadMindStoneConfig, resolveConfigPath, resolvePathRelativeToConfig } from "../config/load.js";
 import { configWriteTarget, writeFileAtomicSync } from "../config/write.js";
@@ -271,6 +272,13 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
   const identityMode = config.onboarding?.identity?.mode;
   if (identityMode !== undefined && !["defer", "seed", "custom"].includes(identityMode)) {
     issues.push("onboarding.identity.mode must be defer, seed, or custom");
+  }
+  // The use check's switch (#199 part 1): a value the docs don't list reads as off; a write that sets one is refused
+  // (one already in the file doesn't block an unrelated save, and doctor warns about it).
+  const useCheckSwitch = config.memory?.experientialWeighting?.enabled as unknown;
+  const useCheckSwitchBefore = (options.before as { memory?: { experientialWeighting?: { enabled?: unknown } } } | undefined)?.memory?.experientialWeighting?.enabled;
+  if (!useCheckSwitchListed(useCheckSwitch) && JSON.stringify(useCheckSwitch) !== JSON.stringify(useCheckSwitchBefore)) {
+    issues.push('memory.experientialWeighting.enabled must be true, false or "default" (or removed)');
   }
 
   const routingMode = config.routing?.mode;

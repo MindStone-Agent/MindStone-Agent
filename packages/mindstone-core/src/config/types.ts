@@ -134,11 +134,12 @@ export type MindStoneMemoryConfig = {
    */
   experientialWeighting?: {
     /**
-     * The automatic use check. Absent: on only when the decision model's digest (Ollama's /api/tags) is one the
-     * labeled probe sets passed on (the shared table, decision/measured-digests.ts). True: on by hand (the advanced-settings permission).
-     * False: off (free). Removing an explicit false needs the permission.
+     * The automatic use check. Absent or "default": on only when the decision model's digest (Ollama's /api/tags) is
+     * one the labeled probe sets passed on (the shared table, decision/measured-digests.ts). True: on by hand (the
+     * advanced-settings permission). False: off (free). Any other value is off, and doctor warns. Removing an explicit
+     * false, or setting "default" over it, needs the permission.
      */
-    enabled?: boolean;
+    enabled?: boolean | "default";
     /** A `mindstone_memory_read` counts as a use (hits +1, last_applied now) when the use check doesn't judge it: on unless false. */
     readCounts?: boolean;
     /** The agent's `memory_feedback` tool on the owner's own Console turns: on unless false. */
