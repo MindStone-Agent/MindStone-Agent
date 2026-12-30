@@ -18,6 +18,7 @@
 import {
   createMemoryTools,
   MEMORY_READ_TOOL_NAME,
+  MEMORY_SEARCH_TOOL_NAME,
   createSqliteMemoryRecallProvider,
   discoverFileMemoryDocuments,
   selectMemoryRecallProvider,
@@ -43,6 +44,12 @@ export function memoryToolsForTurn(input: {
    * into the tool: a failure here is logged and the read's result stands.
    */
   onRead?: (documentId: string) => void;
+  /**
+   * The person's own marks (#188): called with the memory ids each `mindstone_memory_search` showed (its chunk ids) and
+   * the id of the document each `mindstone_memory_read` opened, after the result is made, so the conversation records
+   * which memories came up in it. Ids only. Never throws into the tool.
+   */
+  onFound?: (found: { tool: "search" | "read"; ids: string[] }) => void;
 }): MemoryToolDefinition[] {
   const { config } = input;
   if (config?.routing?.mode !== "pi-session") return [];
@@ -69,18 +76,35 @@ export function memoryToolsForTurn(input: {
     ...(paths ? { paths } : {}),
   });
   const onRead = input.onRead;
-  if (!onRead) return tools;
-  return tools.map((tool) => tool.name !== MEMORY_READ_TOOL_NAME ? tool : {
+  const onFound = input.onFound;
+  if (!onRead && !onFound) return tools;
+  const found = (tool: "search" | "read", ids: string[]) => {
+    if (!onFound || ids.length === 0) return;
+    try {
+      onFound({ tool, ids });
+    } catch (error) {
+      console.warn(`[mindstone] recording what a memory ${tool} found failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  return tools.map((tool) => tool.name !== MEMORY_READ_TOOL_NAME && tool.name !== MEMORY_SEARCH_TOOL_NAME ? tool : {
     ...tool,
     execute: async (toolCallId, params) => {
       const result = await tool.execute(toolCallId, params);
+      if (tool.name === MEMORY_SEARCH_TOOL_NAME) {
+        const shown = (result.details as { hitIds?: unknown } | undefined)?.hitIds;
+        found("search", Array.isArray(shown) ? shown.filter((id): id is string => typeof id === "string" && id.length > 0 && id.length <= 1024) : []);
+        return result;
+      }
       const details = result.details as { found?: unknown; id?: unknown } | undefined;
       if (details?.found === true && typeof details.id === "string") {
-        try {
-          onRead(details.id);
-        } catch (error) {
-          console.warn(`[mindstone] counting a memory read as a use failed: ${error instanceof Error ? error.message : String(error)}`);
+        if (onRead) {
+          try {
+            onRead(details.id);
+          } catch (error) {
+            console.warn(`[mindstone] counting a memory read as a use failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
         }
+        found("read", [details.id]);
       }
       return result;
     },

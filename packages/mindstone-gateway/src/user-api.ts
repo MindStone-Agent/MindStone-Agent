@@ -51,7 +51,7 @@ import {
   type UserAgentRecord,
 } from "@mindstone-agent/core";
 import { decideAdminAccess } from "./admin-api.js";
-import { classificationResetAnswer, conversationIdOf, learnedListAnswer, learnedUndoAnswer, memorySettingsAnswer, memoryWeightsAnswer, planAnswer, workingNoteAnswer, type AgentDataStore, type LoadedConfig, type RouteAnswer, type WorkingNoteSettings, workingNoteClearAnswer, workingNoteReplaceAnswer } from "./agent-data-routes.js";
+import { classificationResetAnswer, conversationIdOf, conversationMemoriesAnswer, learnedListAnswer, learnedUndoAnswer, memoryFeedbackAnswer, memorySettingsAnswer, memoryWeightsAnswer, planAnswer, workingNoteAnswer, type AgentDataStore, type LoadedConfig, type RouteAnswer, type WorkingNoteSettings, workingNoteClearAnswer, workingNoteReplaceAnswer } from "./agent-data-routes.js";
 import { forwardedIdentityOf, identityRefusal } from "./identity-signature.js";
 import { callerOwns, claimsUserAgent, type TurnCaller } from "./user-agents.js";
 import { issueTeamsLinkCode, refreshTeamsLinkRole, removeTeamsLinksOfUser, setTeamsLinkAgent, teamsConversationPart, teamsDefaultAgentId, teamsLinkOfUser, TeamsLinksError, type TeamsLinkRole } from "./teams-links.js";
@@ -191,6 +191,21 @@ const AGENT_DATA_ROUTES: ReadonlyArray<{ name: string; path: RegExp; run: AgentD
     const body = await deps.readBody(req, res);
     if (!body) return { status: 0, body: undefined, sent: true };
     return memorySettingsAnswer(store, { body, viewerKey: undefined, withLock: deps.withWriteLock, loadConfig: () => deps.loadConfigUnderLock(configPath), hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody });
+  } },
+  // The memories that came up in one of the owner's conversations on this agent (#188), each with whether they may mark it.
+  { name: "conversation-memories", path: /^\/conversations\/([^/]+)\/memories$/, run: (store, [segment], { req, config, deps }) => {
+    if (req.method !== "GET") return { status: 405, body: { ok: false, error: "This route takes GET.", code: "method_not_allowed" } };
+    const conversationId = conversationIdOf(segment!);
+    if (conversationId === undefined) return { status: 400, body: { ok: false, error: "a conversation's memories need a conversation id (one line, at most 256 characters)", code: "conversation_invalid" } };
+    return conversationMemoriesAnswer(store, { conversationId, userId: undefined, config, classification: deps.classification(config) });
+  } },
+  // The owner's own "This helped" or "This prevented a mistake" on a memory of this agent (#188): under the write lock,
+  // holding the store.
+  { name: "memory-feedback", path: /^\/memory\/feedback$/, run: async (store, _params, { req, res, configPath, deps }) => {
+    if (req.method !== "POST") return { status: 405, body: { ok: false, error: "This route takes POST.", code: "method_not_allowed" } };
+    const body = await deps.readBody(req, res);
+    if (!body) return { status: 0, body: undefined, sent: true };
+    return memoryFeedbackAnswer(store, { body, userId: undefined, classification: deps.classification, withLock: deps.withWriteLock, loadConfig: () => deps.loadConfigUnderLock(configPath), hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody });
   } },
 ];
 
