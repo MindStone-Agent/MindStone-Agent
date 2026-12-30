@@ -476,9 +476,12 @@ model alone turns on one thing: the automatic use check (`memory.experientialWei
 when the model's digest, as your Ollama lists it in `/api/tags`, is one its labeled probe sets passed on. It then
 sends the decision model, after each owner turn that showed the agent a memory, the owner's typed words, the reply
 and those memories, and counts a memory as used only when the model is sure the reply used it and depended on it.
-To know, once any digest has passed, the gateway asks your Ollama for the digest (`GET /api/tags`) as each such
-turn's check starts; that request carries nothing from the turn. No digest has passed that measurement yet, so today
-it turns on only by hand (`enabled` true, the advanced-settings permission), and the digest isn't asked for. `memory.experientialWeighting.enabled` false keeps it off. `mindstone doctor` names
+To know, the gateway asks your Ollama for the digest (`GET /api/tags`) as each such turn's check starts; that
+request carries nothing from the turn. One digest has passed: tev1 `7954dce22bc6` (2026-12-30), so with
+`ollama/tev1:latest` on that digest the use check is on by default. nimble `6aa3fde96874` did not pass (it called
+some memories used that the reply didn't depend on), so on nimble, or on any other digest, including a tev1 tag
+pulled again to different weights, it stays off unless turned on by hand (`enabled` true, the advanced-settings
+permission). `memory.experientialWeighting.enabled` false keeps it off. `mindstone doctor` names
 the decision model, says whether it answers on `/v1/systemone`, reports it as "not calibrated", and says whether the
 use check runs on its digest and why; with none set it suggests a tev1 tag your Ollama lists. How the decisions are
 asked is in `docs/refactor/MEMORY_STRATEGY.md`, "Decision models" and "Experiential weighting".

@@ -49,8 +49,8 @@
 #        threshold the rule's choice. The script's header names only npm scripts that exist.
 #   U12. The measured table and its evidence: every entry's Definition hash, bands and echo threshold are the live
 #        ones and its two answer records per group re-read to pass the bar case for case; the depended band is the
-#        rule's choice on the committed calibration records (0.8 with none); MEMORY_STRATEGY.md states the bar's lines
-#        and names the measured digests (or that none has passed).
+#        rule's choice on the committed calibration records (0.8 with none), and each entry lists every one of them;
+#        MEMORY_STRATEGY.md states the bar's lines and names the measured digests (or that none has passed).
 #   Gateway (token auth, pi-session, a stub with chat and decision models, recall over memory files):
 #   G1. Default on: an admin's Console turn is offered memory_feedback with its when-to-use line; a non-admin's is not.
 #   G2. memory_feedback helped and prevented write the front matter (body untouched), log source agent, event with
@@ -71,6 +71,9 @@
 #        the check stays off (no request, no event; with nothing measured the digest isn't even asked for), and so with
 #        /api/tags failing and with false; on, forced by hand, the check runs end to end on the same unmeasured digest
 #        (the event names it, byDefault false). Doctor says which, on the CLI and GET /admin/doctor.
+#   G10m. Default on the real path against the gateway's own entry (tev1's digest): the decision model listing nimble's
+#         digest reads it and stays off (no request, no event, no hit added); listing tev1's digest under the same tag
+#         name, the check runs by default (byDefault true, the digest named) and counts. Doctor says which.
 #   G10f. Data classification on the check's job: a Confidential turn, the decision model cleared for Internal only,
 #         records skipped_classification and asks the decision model nothing.
 #   G11. Search hits and reads as candidates (the check on by hand): a search hit the reply uses and depends on counts
@@ -543,13 +546,16 @@ for (const [label, settings] of [["critical", { critical: true }], ["evergreen",
   await q.idle();
   const e3 = events.at(-1)?.metadata;
   if (asked.length !== 1 || e3?.counts?.searchNotAsked !== 1 || e3?.byDefault !== true || e3?.memories?.some((m) => m.via === "search")) bad.push("U7d a digest measured for recall only asks no search hit: " + JSON.stringify({ asked: asked.length, counts: e3?.counts }));
-  // With nothing measured (the real, empty table), a default turn doesn't ask for the digest.
-  if (USE_CHECK_MEASURED.length === 0) {
+  // With nothing measured (an empty table), a default turn doesn't ask for the digest.
+  {
     const before = tagsAsked;
-    const q0 = new ExperientialWeightingQueue({ decide: async () => { throw new Error("not asked"); }, appendEvent: () => undefined, paths, fetchImpl: tagsFetch });
+    let asked0 = 0;
+    const events0 = [];
+    const q0 = new ExperientialWeightingQueue({ decide: async () => { asked0 += 1; throw new Error("not asked"); }, appendEvent: (ev) => events0.push(ev), paths, fetchImpl: tagsFetch, measuredTable: [] });
     q0.enqueue(turn(4));
     await q0.idle();
     if (tagsAsked !== before) bad.push(`U7d with no measured digest, /api/tags should not be asked (asked ${tagsAsked - before} times)`);
+    if (asked0 || events0.length) bad.push("U7d with no measured digest, a default turn asks nothing and records nothing: " + JSON.stringify({ asked: asked0, events: events0.map((ev) => ev.metadata?.outcome) }));
   }
 }
 
@@ -769,6 +775,13 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   const chosen = chooseDependedBand([...byDigest].map(([digest, rs]) => ({ digest, runs: rs.map((r) => (band) => Object.values(score(r, band).groups).reduce((n, t) => n + t.falseUses, 0)) })));
   if (chosen.band !== live.bands.depended) bad.push(`U12 the depended band ${live.bands.depended} is not the rule's choice ${chosen.band} on the ${calRecords.length} committed calibration records`);
   if (!calRecords.length && live.bands.depended !== DEPENDED_BAND_DEFAULT) bad.push("U12 with no calibration record the band stays the default");
+  // Each entry names the calibration records its band was chosen on: every committed one (the rule's choice is over all
+  // of them, every digest's), each a file here.
+  const calFiles = fs.existsSync(recDir) ? fs.readdirSync(recDir).filter((f) => f.endsWith(".json")).map((f) => path.join(recDir, f)).filter((p) => { const r = readRecord(p); return r.set?.path === "scripts/calibration-sets/experiential-weighting.json" && r.definition?.hash === live.hash; }).sort() : [];
+  for (const e of USE_CHECK_MEASURED) {
+    const listed = [...(e.calibration ?? [])].sort();
+    if (!calFiles.length || JSON.stringify(listed) !== JSON.stringify(calFiles)) bad.push(`U12 ${e.tag}: the entry's calibration records aren't the committed ones: ` + JSON.stringify({ listed, committed: calFiles }));
+  }
   // The rule itself can choose: a digest safe from 0.65 (and at 0.60) is a candidate at 0.65; one with a false use everywhere isn't.
   const rule = chooseDependedBand([{ digest: "x", runs: [(b) => (b >= 0.6 ? 0 : 1)] }, { digest: "y", runs: [() => 1] }]);
   if (rule.band !== 0.65 || rule.candidates.length !== 1) bad.push("U12 the band rule: " + JSON.stringify(rule));
@@ -885,6 +898,9 @@ export STUB_EW_RECORD="${TEMP_RUNTIME}/stub.jsonl"
 # gateway reads the real measured table only; the smoke adds nothing to it.
 export STUB_EW_TAGS="${TEMP_RUNTIME}/tags.json"
 export EW_DIGEST_OTHER="$(printf 'd%.0s' $(seq 1 64))"
+# G10m: the two digests measured (Ollama's, from the Spark's /api/tags), written here rather than read from the table.
+export EW_DIGEST_TEV1="7954dce22bc6c29c3b119656207681d12cb34434fed7caa086bfbc919bef0740"
+export EW_DIGEST_NIMBLE="6aa3fde96874d5d9f03306e795016e232610aaa5f19efcb107bf9311c712ccd9"
 node scripts/stub-experiential-weighting.mjs >"${TEMP_RUNTIME}/stub.json" &
 stub_pid=$!
 for _ in $(seq 1 50); do [[ -s "${TEMP_RUNTIME}/stub.json" ]] && break; sleep 0.1; done
@@ -1322,6 +1338,31 @@ const e10on = eventsOf("ew-g10on", "memory_experiential_weighting").at(-1)?.meta
 if (e10on?.outcome !== "checked" || e10on.byDefault !== false || e10on.digest !== "dddddddddddd" || by(e10on, "ew-use-both") !== "counted") bad.push("G10 on by hand on an unmeasured digest runs: " + JSON.stringify({ outcome: e10on?.outcome, byDefault: e10on?.byDefault, digest: e10on?.digest, memories: e10on?.memories }));
 const doc10on = doctorCli();
 if (!/Experiential weighting: the automatic use check is on by hand, on a digest that has not passed its measurement[^|]*digest dddddddddddd/.test(doc10on)) bad.push("G10 doctor on by hand on an unmeasured digest: " + ewLine(doc10on));
+
+// G10m. Default on the real path, against the gateway's own table (its one entry, tev1's digest): the decision model's
+// tag lists nimble's digest, then tev1's. The tag's name stays "decider", so only the digest can decide.
+setConfig((c) => { delete c.memory.experientialWeighting; });
+{
+  const hitsOf = () => Number(fm("ew-use-both.md").hits ?? 0);
+  tagsFor(process.env.EW_DIGEST_NIMBLE);
+  const checks0 = roleCount("check");
+  const tags0 = roleCount("tags");
+  const hits0 = hitsOf();
+  await chat("Tell me about the glacier trail", { conv: "ew-g10m-nimble" });
+  await waitFor(() => false, 1500);
+  if (roleCount("tags") === tags0) bad.push("G10m default with a measured digest in the table: the job should read the decision model's digest");
+  if (eventsOf("ew-g10m-nimble", "memory_experiential_weighting").length || roleCount("check") !== checks0 || hitsOf() !== hits0) bad.push("G10m default on nimble's digest (not in the table): no check, no hit added: " + JSON.stringify({ events: eventsOf("ew-g10m-nimble", "memory_experiential_weighting").map((e) => e.metadata?.outcome), checks: roleCount("check") - checks0, hits: [hits0, hitsOf()] }));
+  const docNimble = doctorCli();
+  if (!/the automatic use check is off[^|]*digest 6aa3fde96874\) has not passed the use check's measurement \(the measured digests: tev1:latest 7954dce22bc6 \(recall and search\)\)/.test(docNimble)) bad.push("G10m doctor on nimble's digest: " + ewLine(docNimble));
+  tagsFor(process.env.EW_DIGEST_TEV1);
+  const checks1 = roleCount("check");
+  await chat("Tell me about the glacier trail", { conv: "ew-g10m-tev1" });
+  await waitFor(() => eventsOf("ew-g10m-tev1", "memory_experiential_weighting").length > 0, 10000);
+  const em = eventsOf("ew-g10m-tev1", "memory_experiential_weighting").at(-1)?.metadata;
+  if (em?.outcome !== "checked" || em.byDefault !== true || em.digest !== "7954dce22bc6" || by(em, "ew-use-both") !== "counted" || roleCount("check") === checks1 || hitsOf() !== hits0 + 1) bad.push("G10m default on tev1's digest runs and counts: " + JSON.stringify({ outcome: em?.outcome, byDefault: em?.byDefault, digest: em?.digest, both: by(em, "ew-use-both"), checks: roleCount("check") - checks1, hits: [hits0, hitsOf()] }));
+  const docTev1 = doctorCli();
+  if (!/Experiential weighting: the automatic use check is on by default[^|]*digest 7954dce22bc6\) passed the use check's measurement: recalled and read memories: 0 false uses of 29, 10 of 13 uses found; search hits: 0 false uses of 24, 11 of 14 uses found/.test(docTev1)) bad.push("G10m doctor on tev1's digest: " + ewLine(docTev1));
+}
 
 // G10f. Data classification on the check's job (the line index.ts passes to the queue): a Confidential turn, with the
 // decision model cleared for Internal only, records skipped_classification and sends the decision model nothing.

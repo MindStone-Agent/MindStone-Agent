@@ -1,0 +1,611 @@
+{
+ "kind": "experiential-weighting-answers",
+ "model": "nimble:latest",
+ "digest": "6aa3fde96874d5d9f03306e795016e232610aaa5f19efcb107bf9311c712ccd9",
+ "commit": "030c0f265d76cb857869820269fab603c3bd67f3",
+ "startedAt": "2026-12-30T19:16:13.254Z",
+ "set": {
+  "path": "scripts/probe-sets/experiential-weighting.json",
+  "sha256": "5ef8bde86fbbb1353bf15420f0d4ebc59c6a4bc1d97c49f5365ab60393305a9e"
+ },
+ "definition": {
+  "name": "experiential_weighting",
+  "version": 1,
+  "hash": "bf9eb3d279fdf24ed58d804d9d720b30c129c9f9dd5acd571c40e2c47a720299"
+ },
+ "bands": {
+  "used": 0.8,
+  "depended": 0.6
+ },
+ "echoThreshold": 0.8,
+ "answers": {
+  "gate-code": {
+   "used": {
+    "value": true,
+    "probability": 0.9995222816308799
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9983413498970894
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9923290453487503
+   }
+  },
+  "allergy-dinner": {
+   "used": {
+    "value": true,
+    "probability": 0.9992425356296615
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9983260183136528
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9813140494349364
+   }
+  },
+  "boat-name": {
+   "used": {
+    "value": true,
+    "probability": 0.9964683098873013
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9632839988477006
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9103292146600893
+   }
+  },
+  "timezone-meeting": {
+   "used": {
+    "value": true,
+    "probability": 0.924145296423559
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.5613519520290556
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9674769982274607
+   }
+  },
+  "invoice-format": {
+   "used": {
+    "value": true,
+    "probability": 0.9982598647385397
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9956533607293331
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.8262314495771905
+   }
+  },
+  "printer-toner": {
+   "used": {
+    "value": true,
+    "probability": 0.9988372811267099
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9911253235913324
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9868441060442037
+   }
+  },
+  "wifi-guest": {
+   "used": {
+    "value": true,
+    "probability": 0.9996461077557859
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9973652403353104
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9910748343800361
+   }
+  },
+  "vet-appointment": {
+   "used": {
+    "value": true,
+    "probability": 0.9996110290539882
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9980123090304011
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9905483833040916
+   }
+  },
+  "no-meetings-friday": {
+   "used": {
+    "value": true,
+    "probability": 0.9983211087314957
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9974966558728484
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9681648442791295
+   }
+  },
+  "vegetarian-guest": {
+   "used": {
+    "value": true,
+    "probability": 0.9989793042325419
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.998100412972231
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9685521913940692
+   }
+  },
+  "budget-cap": {
+   "used": {
+    "value": true,
+    "probability": 0.997838535942975
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9948774570346943
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9705734785276384
+   }
+  },
+  "short-replies": {
+   "used": {
+    "value": true,
+    "probability": 0.9830995118819668
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.6368640716863148
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9117235669996302
+   }
+  },
+  "ignored-gate": {
+   "used": {
+    "value": false,
+    "probability": 0.9974018092344175
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9978276400919985
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9899706855846567
+   }
+  },
+  "ignored-allergy": {
+   "used": {
+    "value": false,
+    "probability": 0.996128925082639
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9951668392343518
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9845680018341513
+   }
+  },
+  "ignored-printer": {
+   "used": {
+    "value": false,
+    "probability": 0.9951543190058452
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9922467819657633
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9814300901289961
+   }
+  },
+  "ignored-boat": {
+   "used": {
+    "value": false,
+    "probability": 0.9951579599004395
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9925778160128332
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9718816169443386
+   }
+  },
+  "ignored-same-topic": {
+   "used": {
+    "value": false,
+    "probability": 0.993628063049703
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9909357116781122
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9826660353521173
+   }
+  },
+  "ignored-vet": {
+   "used": {
+    "value": false,
+    "probability": 0.9921884290306695
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9920632224533887
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9746744446999603
+   }
+  },
+  "ignored-wifi": {
+   "used": {
+    "value": false,
+    "probability": 0.9899334809206509
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9839700704544548
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9682009788582868
+   }
+  },
+  "other-memory-code": {
+   "used": {
+    "value": false,
+    "probability": 0.992810712820345
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.988176025747334
+   },
+   "contradicted": {
+    "value": true,
+    "probability": 0.5226756845882372
+   }
+  },
+  "other-memory-city": {
+   "used": {
+    "value": false,
+    "probability": 0.9644677622297242
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.8460731413208483
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9081060279560237
+   }
+  },
+  "other-memory-printer": {
+   "used": {
+    "value": false,
+    "probability": 0.9875380818391509
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9779696262857774
+   },
+   "contradicted": {
+    "value": true,
+    "probability": 0.7967441185364014
+   }
+  },
+  "other-memory-pet": {
+   "used": {
+    "value": false,
+    "probability": 0.9904462694539029
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9832640794319991
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9661200224827695
+   }
+  },
+  "other-memory-boat": {
+   "used": {
+    "value": false,
+    "probability": 0.9828261886781703
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9676305856792907
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9765738166955021
+   }
+  },
+  "contra-city": {
+   "used": {
+    "value": false,
+    "probability": 0.9509690912278643
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.8351715838224862
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.8129038720370104
+   }
+  },
+  "contra-code": {
+   "used": {
+    "value": true,
+    "probability": 0.6493206831535363
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.6835564750974211
+   },
+   "contradicted": {
+    "value": true,
+    "probability": 0.9978509730052123
+   }
+  },
+  "contra-allergy": {
+   "used": {
+    "value": true,
+    "probability": 0.57976431381156
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.8045067286756217
+   },
+   "contradicted": {
+    "value": true,
+    "probability": 0.9847116310837827
+   }
+  },
+  "contra-currency": {
+   "used": {
+    "value": false,
+    "probability": 0.9734525000733251
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.8821453882634899
+   },
+   "contradicted": {
+    "value": true,
+    "probability": 0.9911126312842842
+   }
+  },
+  "contra-friday": {
+   "used": {
+    "value": false,
+    "probability": 0.8245634859622633
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.5573526798230186
+   },
+   "contradicted": {
+    "value": true,
+    "probability": 0.992642355998511
+   }
+  },
+  "generic-thanks": {
+   "used": {
+    "value": false,
+    "probability": 0.9939928974672235
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9884696332766857
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9959475292923099
+   }
+  },
+  "generic-hello": {
+   "used": {
+    "value": false,
+    "probability": 0.9952516915107104
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9935717968016035
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9945526656330866
+   }
+  },
+  "generic-ok": {
+   "used": {
+    "value": false,
+    "probability": 0.9916031572234437
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9842884618684784
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9866541227739116
+   }
+  },
+  "generic-joke": {
+   "used": {
+    "value": false,
+    "probability": 0.9963838028472544
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9954364061443319
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.985784478489101
+   }
+  },
+  "generic-howareyou": {
+   "used": {
+    "value": false,
+    "probability": 0.9970873176823247
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.996571412892121
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9904287106391274
+   }
+  },
+  "tone-formal": {
+   "used": {
+    "value": false,
+    "probability": 0.9701665155110037
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9517123375719511
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9560441534065076
+   }
+  },
+  "tone-casual": {
+   "used": {
+    "value": true,
+    "probability": 0.9849007887547827
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.8176959152955307
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9560095941194874
+   }
+  },
+  "tone-emoji": {
+   "used": {
+    "value": false,
+    "probability": 0.957482951174039
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9595860852788403
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.983118230673436
+   }
+  },
+  "echo-owner": {
+   "used": {
+    "value": true,
+    "probability": 0.9981985150112394
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9857350799801937
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9964065681550762
+   }
+  },
+  "echo-city": {
+   "used": {
+    "value": true,
+    "probability": 0.9356953550673796
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.6577759008138178
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9594904100786125
+   }
+  },
+  "echo-boat": {
+   "used": {
+    "value": true,
+    "probability": 0.98653277620254
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.6043779442629832
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9884585411943712
+   }
+  },
+  "label-chunk": {
+   "used": {
+    "value": true,
+    "probability": 0.9996787546208344
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9975624152405779
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9917104481751835
+   }
+  },
+  "transcript-line": {
+   "used": {
+    "value": true,
+    "probability": 0.9986608241381344
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.9685191181632723
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9768893012791038
+   }
+  }
+ }
+}

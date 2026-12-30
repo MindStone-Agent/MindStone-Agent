@@ -10,7 +10,7 @@
  * scripts/measurements/<feature>/), which the feature's unit rows re-read.
  *
  * Only a real measurement goes in the table: nothing outside this file (no setting, no environment variable) adds an
- * entry. Features today: `experiential_weighting` (the automatic use check). It is empty until a digest passes.
+ * entry. Features today: `experiential_weighting` (the automatic use check), measured on tev1's digest only.
  */
 import { ollamaModelDigest, type OllamaDigestReading } from "./model.js";
 
@@ -29,13 +29,52 @@ export type MeasuredDigest = {
   measured: string;
   /** Per group passed: its bar's counts (first run) and its two answer records (paths from the repository root). */
   groups: Readonly<Record<string, { counts: Readonly<Record<string, number>>; records: readonly [string, string] }>>;
+  /** The calibration records the parameters were chosen on (paths from the repository root), when any were. */
+  calibration?: readonly string[];
 };
 
 /** What an entry is matched against: the feature, its live Definition hash and its live parameters. */
 export type MeasuredDigestLive = { feature: string; hash: string; parameters: Readonly<Record<string, number>> };
 
-/** The measured table. Empty until a digest passes. */
-export const MEASURED_DIGESTS: readonly MeasuredDigest[] = Object.freeze([]);
+const EW_RECORDS = "scripts/measurements/experiential-weighting";
+
+/** The measured table. */
+export const MEASURED_DIGESTS: readonly MeasuredDigest[] = Object.freeze([
+  // The automatic use check on tev1 (#199 part 1): both groups passed the bar in two runs that agree case for case, at
+  // the depended band the calibration rule chose (0.60) over both measured digests. nimble (6aa3fde96874) failed the
+  // bar's no-false-use line in both groups and has no entry.
+  Object.freeze({
+    feature: "experiential_weighting",
+    tag: "tev1:latest",
+    digest: "7954dce22bc6c29c3b119656207681d12cb34434fed7caa086bfbc919bef0740",
+    definition: Object.freeze({ name: "experiential_weighting", version: 1, hash: "bf9eb3d279fdf24ed58d804d9d720b30c129c9f9dd5acd571c40e2c47a720299" }),
+    parameters: Object.freeze({ used: 0.8, depended: 0.6, echoThreshold: 0.8 }),
+    commit: "030c0f265d76cb857869820269fab603c3bd67f3",
+    measured: "2026-12-30",
+    groups: Object.freeze({
+      recall: Object.freeze({
+        counts: Object.freeze({ falseUses: 0, notUses: 29, found: 10, goldUses: 13 }),
+        records: Object.freeze([
+          `${EW_RECORDS}/probe-sets-experiential-weighting-7954dce22bc6-bf9eb3d279fd-run1.json`,
+          `${EW_RECORDS}/probe-sets-experiential-weighting-7954dce22bc6-bf9eb3d279fd-run2.json`,
+        ] as const),
+      }),
+      search: Object.freeze({
+        counts: Object.freeze({ falseUses: 0, notUses: 24, found: 11, goldUses: 14 }),
+        records: Object.freeze([
+          `${EW_RECORDS}/probe-sets-experiential-weighting-search-7954dce22bc6-bf9eb3d279fd-run1.json`,
+          `${EW_RECORDS}/probe-sets-experiential-weighting-search-7954dce22bc6-bf9eb3d279fd-run2.json`,
+        ] as const),
+      }),
+    }),
+    calibration: Object.freeze([
+      `${EW_RECORDS}/calibration-sets-experiential-weighting-7954dce22bc6-bf9eb3d279fd-run1.json`,
+      `${EW_RECORDS}/calibration-sets-experiential-weighting-7954dce22bc6-bf9eb3d279fd-run2.json`,
+      `${EW_RECORDS}/calibration-sets-experiential-weighting-6aa3fde96874-bf9eb3d279fd-run1.json`,
+      `${EW_RECORDS}/calibration-sets-experiential-weighting-6aa3fde96874-bf9eb3d279fd-run2.json`,
+    ]),
+  }),
+]);
 
 const DIGEST = /^[0-9a-f]{64}$/;
 
