@@ -26,7 +26,7 @@
 #      --users-agents on; the override written and the installer run again with --users-agents on (the value it has),
 #      so the step reads the volume in the override's image just built: it finishes saying they are already on, and the
 #      gateway runs that image. Then the stack taken down with the override's image kept and Compose's own
-#      <project>-gateway removed, and the installer run with --users-agents off: Users' agents are read as on through
+#      <project>-gateway removed, and the installer run with --users-agents off: the config is read as present through
 #      the override's image before anything is written, so it is refused with the existing-install sentence before any
 #      build (an installer that reads only <project>-gateway can't read them there, and builds first); the volume's
 #      config is unchanged
@@ -226,13 +226,16 @@ P7="ua-docker-image-${RUN}"
 # The override's name starts with the project's, so the cleanup's tag match removes it with the project's images.
 GW7="${P7}-renamed-gateway:842"
 # vol_sum PROJECT PATH: the sha256 of a file in the gateway's volume (data folder), read without the stack, or "unread".
+# No volume: unread, and none is made (docker run -v would make one without the project label).
 vol_sum() {
   local tmp="${WORK}/vol_sum.out"
+  docker volume inspect "$1_gateway-runtime" >/dev/null 2>&1 || { echo unread; return 0; }
   if docker run --rm --network none -v "$1_gateway-runtime:/v:ro" --entrypoint cat node:24-bookworm-slim "/v/data/$2" >"${tmp}" 2>/dev/null && [[ -s "${tmp}" ]]; then shasum -a 256 <"${tmp}" | cut -c1-64; else echo unread; fi
   rm -f "${tmp}"
 }
 install "${P7}" "${CONSOLE}" 27 --users-agents on
 check D7 "the first install finishes, with Users' agents on" '[[ "${rc}" == 0 ]] && gw_file "${P7}" config.json | json "c.multiUser.enabled === true"'
+mkdir -p "${WORK}/${P7}"
 printf 'services:\n  gateway:\n    image: %s\n' "${GW7}" >"${WORK}/${P7}/compose.override.yml"
 install "${P7}" "${CONSOLE}" 27 --users-agents on
 check D7 "with the override, a rerun with --users-agents on finishes, saying they are already on and nothing was changed" '[[ "${rc}" == 0 && "${out}" == *"Users'"'"' agents are already on here (--users-agents), so nothing was changed."* && "${out}" != *"couldn'"'"'t be read"* ]]'
@@ -244,8 +247,8 @@ docker image rm "${P7}-gateway" >/dev/null 2>&1 || true
 cfg7="$(vol_sum "${P7}" config.json)"
 check D7 "the trigger holds: no container of the project, no <project>-gateway image, the override's image and the volume kept" '[[ -z "$(project_containers "${P7}")" ]] && ! docker image inspect "${P7}-gateway" >/dev/null 2>&1 && docker image inspect "${GW7}" >/dev/null 2>&1 && [[ "${cfg7}" != unread ]]'
 install "${P7}" "${CONSOLE}" 27 --users-agents off
-check D7 "--users-agents off is refused with the existing-install sentence before anything is written: Users' agents read as on through the override's image, and no build in this run" '[[ "${rc}" == 1 && "${out}" == *"--users-agents off: ${EXISTING}"* && "${out}" != *"Building and starting the stack"* && "${out}" != *"couldn'"'"'t be read"* ]]'
-check D7 "the volume's config is byte for byte as it was" '[[ "$(vol_sum "${P7}" config.json)" == "${cfg7}" ]]'
+check D7 "--users-agents off is refused with the existing-install sentence before anything is written: the config read as present through the override's image, so no build in this run" '[[ "${rc}" == 1 && "${out}" == *"--users-agents off: ${EXISTING}"* && "${out}" != *"Building and starting the stack"* && "${out}" != *"couldn'"'"'t be read"* ]]'
+check D7 "the volume's config is byte for byte as it was" '[[ "${cfg7}" != unread && "$(vol_sum "${P7}" config.json)" == "${cfg7}" ]]'
 fi
 
 if [[ -z "${ONLY}" ]]; then
