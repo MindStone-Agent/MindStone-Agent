@@ -70,6 +70,12 @@ set -euo pipefail
 #      the other User and the Admin reach none of it, with nothing changed; no store but the owner's changes; the
 #      install's local document and its memory folder's files are never a User agent's (the same 404 as an unknown
 #      memory); the admin memory routes never show a User agent's memory
+#   MF the person's own marks (#188): each owner lists their own agent's conversation's memories (each with canMark);
+#      User one's helped, capped second click and prevented change ua-a1's files only, logged as the owner's with its
+#      reason and audited with the agent's id; a conversation that didn't recall the memory, a made-up one, another
+#      store's memory and the install's local document are the one 404; User two and the Admin get the agent_unavailable
+#      404, and the Admin's admin route doesn't reach ua-a1; on the default store, canMark mirrors the admin route (the
+#      install's learned memory isn't markable, the install's memory file is); each wrong method is 405
 #   X  one answer for an agent the caller can't use: for User one, User two and the Admin, the others' agents, an
 #      unknown id, a removed one and malformed ones get the same status, body and headers (compared byte for byte, with
 #      only Date left out) on GET, DELETE and PUT of the plan route, GET, POST, DELETE and PUT of the working note route,
@@ -220,6 +226,12 @@ for (const [mark, entry] of Object.entries(memories)) {
   const paths = entry.store === "default" ? defaultPaths : userPaths(entry.store);
   if (!core.lookupSqliteMemorySource(entry.memoryId, paths)) { console.error(`FAIL setup: ${mark} isn't in its store's index`); process.exit(1); }
 }
+// The person's own marks (#188): conversation c1 of each store recalled that store's memories (a recall event, ids and
+// titles only). The default store's c1 (the Admin's) recalled the Admin's own, the install's learned one and the
+// install's memory file; c2 of ua-a1 recalled nothing.
+const recalled = (paths, agentId, sessionKey, ids) => core.appendTranscriptEntry({ sessionKey, agentId, role: "event", text: `Injected ${ids.length} recalled memory chunk(s) into prompt context.`, metadata: { event: "memory_recall_injected", hitCount: ids.length, hits: ids.map((id) => ({ id, title: "A recalled memory" })) } }, { paths });
+for (const id of ["ua-a1", "ua-b1", "ua-c1"]) recalled(userPaths(id), id, userKey(owners[id], id, "c1"), [memories[id].memoryId]);
+recalled(defaultPaths, "default", gateway.consoleConversationSessionKey("admin-one", "c1"), [memories["default-admin"].memoryId, memories["default-install"].memoryId, installFile.id]);
 writeFileSync(join(process.env.UNIT_DIR, "memories.json"), JSON.stringify({ memories, installFileId: installFile.id }));
 console.log("fixtures ok");
 process.exit(0);
@@ -336,6 +348,10 @@ const learnedOf = (id) => memRoute(id, "/learned");
 const weightsOf = (id, memoryId) => memRoute(id, `/weights?id=${encodeURIComponent(memoryId)}`);
 const settingsOf = (id) => memRoute(id, "/settings");
 const undoOf = (id, learnedId) => memRoute(id, `/learned/${learnedId}/undo`);
+// The person's own marks (#188): a conversation's memories, and the click.
+const convMemoriesOf = (id, conversation) => `/user/agents/${id}/conversations/${conversation}/memories`;
+const feedbackOf = (id) => memRoute(id, "/feedback");
+const NO_MARKABLE = "no memory you can mark came up in that conversation with that id (it may not exist, it may not be weighable, it may come from someone else's conversations, or it didn't come up in that conversation)";
 const marks = (r) => [...new Set(r.text.match(/LEARNED-MARK-[a-z0-9-]+/g) ?? [])].sort();
 const NO_WEIGHABLE = "no memory you can weight has that id (it may not exist, it may not be weighable, or it may come from someone else's conversations)";
 // Whether a request reached a store's memory: a 200, a mark, or an answer that only comes once the owner check passed (M).
@@ -345,7 +361,7 @@ const reachedMemory = (r) => r.status === 200 || r.text.includes("MARK") || AFTE
 const SOME_LEARNED = MEM["ua-a1"].id;
 // The working note's writes (#782), on the same rows as the reads (I, IB, X, OFF).
 const NOTE_WRITES = [["PUT", (id) => note(id, "c1")], ["DELETE", (id) => note(id, "c1")]];
-const MEMORY_PAIRS = [["GET", (id) => learnedOf(id)], ["POST", (id) => undoOf(id, SOME_LEARNED)], ["GET", (id) => weightsOf(id, MEM["ua-a1"].memoryId)], ["POST", (id) => settingsOf(id)]];
+const MEMORY_PAIRS = [["GET", (id) => learnedOf(id)], ["POST", (id) => undoOf(id, SOME_LEARNED)], ["GET", (id) => weightsOf(id, MEM["ua-a1"].memoryId)], ["POST", (id) => settingsOf(id)], ["GET", (id) => convMemoriesOf(id, "c1")], ["POST", (id) => feedbackOf(id)]];
 // A memory answer with the random part of learned ids and every time masked, for the base-vs-new comparison (D0).
 const masked = (text) => text.replace(/(\d{8}T\d{9}Z)-[0-9a-f]{8}/g, "$1-xxxxxxxx").replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z/g, "<time>");
 
@@ -733,6 +749,66 @@ await group("M", async () => {
     if (r.status !== 404 || r.json?.error !== NO_WEIGHABLE) F("M", `the admin weights route found ${id}'s memory: ${r.status} ${r.text}`);
     const u = await raw("POST", `/admin/memory/learned/${MEM[id].id}/undo`, ADMIN);
     if (u.status !== 404 || u.text.includes("MARK")) F("M", `the admin undo route found ${id}'s memory: ${u.status} ${u.text}`);
+  }
+});
+
+// --- MF: the person's own marks (#188): a conversation's memories, and "This helped" / "This prevented a mistake" ---
+await group("MF", async () => {
+  const changedBy = (was) => { const now = JSON.parse(snapshot(MEMORY_DIRS)); const old = JSON.parse(was); return [...new Set([...Object.keys(old), ...Object.keys(now)])].filter((f) => old[f] !== now[f]); };
+  const logOf = (store) => { const p = join(D, store === "default" ? "logs/memory-weights.jsonl" : `agents/${store}/logs/memory-weights.jsonl`); return existsSync(p) ? readFileSync(p, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []; };
+  const A1 = MEM["ua-a1"].memoryId;
+  // Each owner lists their own agent's conversation: its recalled memory, markable.
+  for (const [who, headers, id] of [["User one", ONE, "ua-a1"], ["User two", TWO, "ua-b1"], ["the Admin", ADMIN, "ua-c1"]]) {
+    const list = await raw("GET", convMemoriesOf(id, "c1"), headers);
+    const entry = list.json?.memories?.find((m) => m.memoryId === MEM[id].memoryId);
+    if (list.status !== 200 || list.json?.memories?.length !== 1 || entry?.canMark !== true || JSON.stringify(entry?.how) !== '["injected"]' || list.text.includes("MARK")) F("MF", `${who} listing their own agent's conversation: ${list.status} ${list.text.slice(0, 300)}`);
+  }
+  const empty = await raw("GET", convMemoriesOf("ua-a1", "c2"), ONE);
+  if (empty.status !== 200 || JSON.stringify(empty.json?.memories) !== "[]") F("MF", `a conversation that recalled nothing: ${empty.status} ${empty.text}`);
+  // User one marks it helped: only ua-a1's files change; the line is the owner's with its reason, in ua-a1's log.
+  const before = snapshot(MEMORY_DIRS);
+  const helped = await raw("POST", feedbackOf("ua-a1"), ONE, { body: { memoryId: A1, conversationId: "c1", outcome: "helped" } });
+  if (helped.status !== 200 || helped.json?.result !== "applied" || helped.json?.weights?.hits !== 1) F("MF", `User one marking their own agent's memory helped: ${helped.status} ${helped.text}`);
+  const changed = changedBy(before);
+  if (changed.length === 0 || changed.some((f) => !f.startsWith("agents/ua-a1/"))) F("MF", `User one's mark changed ${JSON.stringify(changed)}, not only ua-a1's files`);
+  const line = logOf("ua-a1").at(-1);
+  if (line?.memoryId !== A1 || line?.source !== "owner" || line?.reason !== "owner_helped" || line?.changes?.hits?.delta !== 1) F("MF", `ua-a1's log line: ${JSON.stringify(line)}`);
+  const again = await raw("POST", feedbackOf("ua-a1"), ONE, { body: { memoryId: A1, conversationId: "c1", outcome: "helped" } });
+  const prevented = await raw("POST", feedbackOf("ua-a1"), ONE, { body: { memoryId: A1, conversationId: "c1", outcome: "prevented" } });
+  if (again.json?.result !== "capped" || prevented.json?.result !== "applied" || prevented.json?.weights?.prevented !== 1) F("MF", `the second click and prevented: ${again.text} / ${prevented.text}`);
+  const ownerAudit = auditLines().filter((l) => l.action === "memory_feedback_recorded" && l.agentId === "ua-a1");
+  if (ownerAudit.length !== 3 || ownerAudit.some((l) => l.ownerKey !== core.consoleUserOwnerKey("user-one") || l.memoryId !== A1 || l.conversationId !== "c1") || JSON.stringify(ownerAudit).includes("MARK")) F("MF", `the marks' audit lines: ${JSON.stringify(ownerAudit)}`);
+  // Refused alike (the one 404): a conversation that didn't recall it, a made-up one, another store's memory, an unknown id.
+  const was = snapshot(MEMORY_DIRS);
+  const unknown = await raw("POST", feedbackOf("ua-a1"), ONE, { body: { memoryId: "memory:none.md", conversationId: "c1", outcome: "helped" } });
+  for (const [label, body] of [["a conversation that recalled nothing", { memoryId: A1, conversationId: "c2", outcome: "helped" }], ["a made-up conversation", { memoryId: A1, conversationId: "c-made-up", outcome: "helped" }], ["ua-b1's memory", { memoryId: MEM["ua-b1"].memoryId, conversationId: "c1", outcome: "helped" }], ["the install's local document", { memoryId: "local-install-doc", conversationId: "c1", outcome: "helped" }]]) {
+    const r = await raw("POST", feedbackOf("ua-a1"), ONE, { body });
+    if (r.status !== 404 || r.text !== unknown.text || r.json?.error !== NO_MARKABLE) F("MF", `User one, ${label}: ${r.status} ${r.text} (an unknown id: ${unknown.status} ${unknown.text})`);
+  }
+  if (snapshot(MEMORY_DIRS) !== was) F("MF", "a refused mark changed a store");
+  // Someone else's agent: the one agent_unavailable 404, nothing changed.
+  for (const [who, headers] of [["User two", TWO], ["the Admin", ADMIN]]) {
+    const list = await raw("GET", convMemoriesOf("ua-a1", "c1"), headers);
+    const mark = await raw("POST", feedbackOf("ua-a1"), headers, { body: { memoryId: A1, conversationId: "c1", outcome: "helped" } });
+    if (!unavailable(list) || !unavailable(mark)) F("MF", `${who} on ua-a1's conversation or mark: ${list.status} ${list.text} / ${mark.status} ${mark.text}`);
+  }
+  // The Admin's admin route reads the default store only: ua-a1's memory is the one 404 there, and ua-a1 is unchanged.
+  const adminOnA1 = await raw("POST", "/admin/memory/feedback", { ...ADMIN, "content-type": "application/json" }, { body: { memoryId: A1, conversationId: "c1", outcome: "helped" } });
+  if (adminOnA1.status !== 404 || adminOnA1.json?.error !== NO_MARKABLE) F("MF", `the Admin marking ua-a1's memory on the admin route: ${adminOnA1.status} ${adminOnA1.text}`);
+  if (snapshot(MEMORY_DIRS) !== was) F("MF", "a mark by someone else changed a store");
+  // The default store's conversation: the Admin's own memory and the install's memory file are markable; the install's
+  // learned memory (no Console session) isn't (the agent path's scope), and canMark says so.
+  const adminList = await raw("GET", "/admin/conversations/c1/memories", ADMIN);
+  const canMark = (memoryId) => adminList.json?.memories?.find((m) => m.memoryId === memoryId)?.canMark;
+  if (adminList.status !== 200 || canMark(MEM["default-admin"].memoryId) !== true || canMark(installFileId) !== true || canMark(MEM["default-install"].memoryId) !== false) F("MF", `the Admin's conversation on the admin route: ${adminList.status} ${adminList.text.slice(0, 400)}`);
+  for (const item of adminList.json?.memories ?? []) {
+    const r = await raw("POST", "/admin/memory/feedback", ADMIN, { body: { memoryId: item.memoryId, conversationId: "c1", outcome: "prevented" } });
+    if (item.canMark ? r.status !== 200 || r.json?.result !== "applied" : r.status !== 404 || r.json?.error !== NO_MARKABLE) F("MF", `canMark ${item.canMark} for ${item.memoryId}, the admin route answered ${r.status} ${r.text}`);
+  }
+  if (logOf("default").filter((l) => l.source === "owner" && l.reason === "owner_prevented").length !== 2) F("MF", "the default store's log should hold the Admin's two marks");
+  for (const [method, route] of [["GET", feedbackOf("ua-a1")], ["POST", convMemoriesOf("ua-a1", "c1")], ["DELETE", convMemoriesOf("ua-a1", "c1")]]) {
+    const r = await raw(method, route, ONE);
+    if (r.status !== 405) F("MF", `${method} ${route}: ${r.status} ${r.text}`);
   }
 });
 
@@ -1265,7 +1341,7 @@ await group("X", async () => {
   const before = snapshot(STORE_DIRS);
   // For each caller: the others' real agents first, then an unknown id, a removed one and malformed ones.
   const callers = [["User one", ONE, ["ua-b1", "ua-c1"]], ["User two", TWO, ["ua-a1", "ua-c1"]], ["the Admin", ADMIN, ["ua-a1", "ua-b1"]]];
-  const pairs = [["GET", (id) => plan(id, "c1")], ["DELETE", (id) => plan(id, "c1")], ["GET", (id) => note(id, "c1")], ["PUT", (id) => plan(id, "c1")], ["POST", (id) => note(id, "c1")], ["DELETE", (id) => note(id, "c1")], ...MEMORY_PAIRS, ["DELETE", (id) => learnedOf(id)], ["GET", (id) => settingsOf(id)], ["POST", (id) => `/user/agents/${id}/classification/reset`], ["GET", (id) => `/user/agents/${id}/classification/reset`]];
+  const pairs = [["GET", (id) => plan(id, "c1")], ["DELETE", (id) => plan(id, "c1")], ["GET", (id) => note(id, "c1")], ["PUT", (id) => plan(id, "c1")], ["POST", (id) => note(id, "c1")], ["DELETE", (id) => note(id, "c1")], ...MEMORY_PAIRS, ["DELETE", (id) => learnedOf(id)], ["GET", (id) => settingsOf(id)], ["GET", (id) => feedbackOf(id)], ["POST", (id) => convMemoriesOf(id, "c1")], ["POST", (id) => `/user/agents/${id}/classification/reset`], ["GET", (id) => `/user/agents/${id}/classification/reset`]];
   // The working note's PUT (#782); its DELETE is in the list above.
   pairs.push(["PUT", (id) => note(id, "c1")]);
   for (const [who, headers, others] of callers) {
@@ -1496,7 +1572,7 @@ const ts = createRequire(join(root, "package.json"))("typescript");
 const SRC = join(root, "packages/mindstone-gateway/src");
 // The helpers that read or write an agent's own data (the plan's and working note's core readers and writers
 // included), and defaultAgentPaths (the default store's paths).
-const HELPERS = new Set(["listLearnedMemories", "undoLearnedMemory", "restoreLearnedMemory", "unindexMemoryFiles", "resolveWeightableMemories", "readExperientialFields", "recentWeightChanges", "readLastRecalled", "setMemoryWeightSettings", "peekWorkingNote", "readWorkingNote", "writeWorkingNote", "workingNoteFile", "workingNoteDir", "addWorkingNotePending", "retractWorkingNoteSources", "todoForConsole", "clearTodo", "peekTodoState", "readTodoState", "writeTodoItems", "revertTodoForRewind", "todoFile", "readStoredFile", "removeStoredFile", "locateKbTarget", "storeKbTargetDocument", "readConversationSidecar", "readSidecarByConversation", "rotateConnectorSession", "lookupContentLevel", "readTranscriptEntries", "listTranscriptSessions", "defaultAgentPaths"]);
+const HELPERS = new Set(["listLearnedMemories", "undoLearnedMemory", "restoreLearnedMemory", "unindexMemoryFiles", "resolveWeightableMemories", "readExperientialFields", "recentWeightChanges", "readLastRecalled", "setMemoryWeightSettings", "recordOwnerFeedback", "peekWorkingNote", "readWorkingNote", "writeWorkingNote", "workingNoteFile", "workingNoteDir", "addWorkingNotePending", "retractWorkingNoteSources", "todoForConsole", "clearTodo", "peekTodoState", "readTodoState", "writeTodoItems", "revertTodoForRewind", "todoFile", "readStoredFile", "removeStoredFile", "locateKbTarget", "storeKbTargetDocument", "readConversationSidecar", "readSidecarByConversation", "rotateConnectorSession", "lookupContentLevel", "readTranscriptEntries", "listTranscriptSessions", "defaultAgentPaths"]);
 // Every use of a helper outside agent-data-routes.ts: file (under src), function, helper ("(reference)" when it is used
 // without being called), how many. One more anywhere fails. Each line says why that use may resolve its own store.
 // Later slices of #531 move the admin routes' lines into the sink.
@@ -1669,7 +1745,7 @@ export function scan(dir) {
   const noteBlock = each(index, (n) => ts.isIfStatement(n) && n.expression.getText(index).includes(`"/admin/memory/working-note"`));
   if (noteBlock.length !== 1 || firstCall(index, noteBlock[0].thenStatement.statements[0]) !== "agentDataStore") return "index.ts: the admin working note route doesn't call the sink first";
   // The admin memory routes (slice 2): the sink is each one's first statement, before its body or query is read.
-  for (const [label, test] of [["learned list", (t) => t.includes(`"/admin/memory/learned"`)], ["weights", (t) => t.includes(`"/admin/memory/weights"`)], ["settings", (t) => t.includes(`"/admin/memory/settings"`)], ["undo", (t) => t === `req.method === "POST" && learnedUndo`]]) {
+  for (const [label, test] of [["learned list", (t) => t.includes(`"/admin/memory/learned"`)], ["weights", (t) => t.includes(`"/admin/memory/weights"`)], ["settings", (t) => t.includes(`"/admin/memory/settings"`)], ["undo", (t) => t === `req.method === "POST" && learnedUndo`], ["feedback", (t) => t.includes(`"/admin/memory/feedback"`)], ["conversation memories", (t) => t === `req.method === "GET" && conversationMemoriesPath`]]) {
     const blocks = each(index, (n) => ts.isIfStatement(n) && test(n.expression.getText(index)));
     if (blocks.length !== 1 || !ts.isBlock(blocks[0].thenStatement) || firstCall(index, blocks[0].thenStatement.statements[0]) !== "agentDataStore") return `index.ts: the admin memory ${label} route doesn't call the sink first`;
   }
@@ -1719,6 +1795,9 @@ const SEEDS = [
   ["listLearnedMemories in the admin learned route", { "index.ts": ["    const answer = learnedListAnswer(data.store,", "    void listLearnedMemories({ config: gateConfig.config, paths });\n    const answer = learnedListAnswer(data.store,"] }, "index.ts handleAdminRequest listLearnedMemories: 1 use(s)"],
   ["resolveWeightableMemories inside memoryWeightsAnswer, no store", { "agent-data-routes.ts": ["  const id = input.id;\n", "  const id = input.id;\n  void resolveWeightableMemories([id], { config: input.config });\n"] }, "agent-data-routes.ts calls resolveWeightableMemories without the sink's store"],
   ["restoreLearnedMemory of an undo from no store", { "agent-data-routes.ts": ["      restoreLearnedMemory(undo);\n", "      restoreLearnedMemory(undo);\n      restoreLearnedMemory({ file: \"a\", undoneFile: \"b\" });\n"] }, "agent-data-routes.ts calls restoreLearnedMemory without the sink's store"],
+  ["recordOwnerFeedback inside memoryFeedbackAnswer, no store", { "agent-data-routes.ts": ["    const recorded = result.applied ? \"applied\" : \"capped\";\n", "    const recorded = result.applied ? \"applied\" : \"capped\";\n    void recordOwnerFeedback({ memory, outcome, conversationKey });\n"] }, "agent-data-routes.ts calls recordOwnerFeedback without the sink's store"],
+  ["readTranscriptEntries in the admin feedback route", { "index.ts": ["    const answer = await memoryFeedbackAnswer(data.store,", "    void readTranscriptEntries(\"x\");\n    const answer = await memoryFeedbackAnswer(data.store,"] }, "index.ts handleAdminRequest readTranscriptEntries: 1 use(s)"],
+  ["the admin conversation memories route reading its path before the sink", { "index.ts": ["    // only, through the one sink (#531): a User agent's are on /user/agents/<ua-id>/conversations/<id>/memories.\n    const data = agentDataStore(", "    // only, through the one sink (#531): a User agent's are on /user/agents/<ua-id>/conversations/<id>/memories.\n    void conversationIdOf(conversationMemoriesPath[1]!);\n    const data = agentDataStore("] }, "index.ts: the admin memory conversation memories route doesn't call the sink first"],
   ["the admin weights route reading its query before the sink", { "index.ts": ["    // The default store only, through the one sink (#531).\n    const data = agentDataStore(", "    // The default store only, through the one sink (#531).\n    void url.searchParams.get(\"id\");\n    const data = agentDataStore("] }, "index.ts: the admin memory weights route doesn't call the sink first"],
   ["a store forged with as any", { "seed-forge-any.ts": `import type { AgentDataStore } from "./agent-data-routes.js";\nexport function seed(fields: object): AgentDataStore { return fields as any; }\n` }, "an AgentDataStore is built outside the sink"],
   ["a store forged with as unknown as", { "seed-forge-unknown.ts": `import type { AgentDataStore } from "./agent-data-routes.js";\nexport function seed(fields: object) { return fields as unknown as AgentDataStore; }\n` }, "an AgentDataStore is built outside the sink"],
