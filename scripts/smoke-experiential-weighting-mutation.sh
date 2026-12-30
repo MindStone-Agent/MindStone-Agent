@@ -87,8 +87,8 @@ search candidates past the per-turn cap|packages/mindstone-gateway/src/experient
 a memory both injected and searched asked twice|packages/mindstone-gateway/src/experiential-weighting.ts|    const memoryKey = hit.sourceId {PIPE}{PIPE} hit.id;|    const memoryKey = via === "search" ? `${hit.sourceId {PIPE}{PIPE} hit.id}#search` : hit.sourceId {PIPE}{PIPE} hit.id;
 the search candidate sent with the full memory text|packages/mindstone-core/src/memory/search-tool.ts|text: truncateSnippet(redactSecrets(hit.text)), ...(hit.title|text: redactSecrets(hit.text), ...(hit.title
 the header names npm run build again|scripts/probe-decision.mjs|//   npm run build:pi && npm run build:mindstone\n//   node scripts/probe-decision.mjs|//   npm run build\n//   node scripts/probe-decision.mjs
-doctor silent on an unreadable digest|packages/mindstone-core/src/doctor/doctor.ts|    } else if (reading?.error) {|    } else if (reading?.error && false) {
-the Console doctor doesn't read the digest|packages/mindstone-gateway/src/index.ts|      withTimeout(useCheckDoctorReading(gateConfig.config, paths), DOCTOR_PROBE_MS, undefined),|      Promise.resolve(undefined && useCheckDoctorReading),
+doctor silent on an unreadable digest|packages/mindstone-core/src/doctor/doctor.ts|    } else if (reading?.error) {|    } else if (reading?.error && reading.error.length < 0) {
+the Console doctor doesn't read the digest|packages/mindstone-gateway/src/index.ts|      withTimeout(useCheckDoctorReading(gateConfig.config, paths), DOCTOR_PROBE_MS, undefined),|      Promise.resolve(void useCheckDoctorReading),
 the read-use rule ignores readCounts false|packages/mindstone-gateway/src/experiential-weighting.ts|  return config?.memory?.experientialWeighting?.readCounts !== false;|  return true;
 a non-owner transcript is weighable|packages/mindstone-core/src/memory/experiential-weights.ts|source.kind !== "transcript" {PIPE}{PIPE} source.metadata.audience === "non_owner"|source.kind !== "transcript"
 the memory index (MEMORY.md) is weighable|packages/mindstone-core/src/memory/experiential-weights.ts|      if (realPath === indexReal) return undefined;\n|      void indexReal;\n

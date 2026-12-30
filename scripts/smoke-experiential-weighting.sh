@@ -53,6 +53,8 @@
 #       the memory's rank.
 #   G5. Ownership: admin B can't bump, read or set admin A's learned memory (same 404 as an unknown id); A can, and
 #       sees it in their learned listing with its weights and weight changes; B's listing doesn't show it.
+#   G5c. With the use check off (a read counts at once): a service-token read naming admin A's session doesn't bump A's
+#        memory; A's own read does.
 #   G6. "thanks, that helped" with no tool call writes nothing; nothing ever asks the decision model while the use
 #       check is off.
 #   G7. The use check on: one request per injected memory with only its state; only both-yes counts; event and log
@@ -1100,6 +1102,16 @@ const hitsBeforeOwn = Number(fm(learnedFileRel).hits ?? 0);
 await chat(`Read.\nM-CALLS [["mindstone_memory_read",{"id":"${LEARNED}"}]]`, { conv: "ew-g5own-read" });
 await waitFor(() => Number(fm(learnedFileRel).hits ?? 0) > hitsBeforeOwn, 5000);
 if (Number(fm(learnedFileRel).hits ?? 0) !== hitsBeforeOwn + 1) bad.push("G5b admin A's own read of their memory should count: " + JSON.stringify([hitsBeforeOwn, fm(learnedFileRel).hits]));
+// G5c. The same with the use check switched off, where a read counts at once (not deferred to the check's job): a
+// service-token turn naming admin A's session doesn't bump A's memory, and admin A's own read does.
+setConfig((c) => { c.memory.experientialWeighting = { enabled: false }; });
+const hitsBefore5c = fm(learnedFileRel).hits;
+const spoof5c = await chat(`Read.\nM-CALLS [["mindstone_memory_read",{"id":"${LEARNED}"}]]`, { bare: true, metadata: { sessionKey: aSession } });
+if (!spoof5c.toolMessages.some((m) => /orange/.test(m)) || fm(learnedFileRel).hits !== hitsBefore5c) bad.push("G5c with the check off, a service-token turn naming admin A's session bumped A's memory: " + JSON.stringify([hitsBefore5c, fm(learnedFileRel).hits]));
+const own5c = Number(fm(learnedFileRel).hits ?? 0);
+await chat(`Read.\nM-CALLS [["mindstone_memory_read",{"id":"${LEARNED}"}]]`, { conv: "ew-g5c-own" });
+if (Number(fm(learnedFileRel).hits ?? 0) !== own5c + 1) bad.push("G5c with the check off, admin A's own read counts at once: " + JSON.stringify([own5c, fm(learnedFileRel).hits]));
+setConfig((c) => { delete c.memory.experientialWeighting; });
 // Undo of admin A's memory by admin B is refused like an unknown id.
 const undo = (id, user) => fetch(`${process.env.BASE}/admin/memory/learned/${id}/undo`, { method: "POST", headers: adminAs(user), body: "{}" }).then(async (r) => ({ status: r.status, body: await r.json() }));
 const undoB = await undo(savedEvent.learnedId, "admin-b");
