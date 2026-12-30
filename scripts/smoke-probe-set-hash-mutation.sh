@@ -49,7 +49,22 @@ keys hashed in file order|scripts/probe-set-hash.mjs|Object.keys(value).sort().m
 a why is left out only at the top of a case|scripts/probe-set-hash.mjs|  (key === PROBE_SET_ANY_DEPTH_PROSE_KEY && typeof value === "string")|  (key === PROBE_SET_ANY_DEPTH_PROSE_KEY && typeof value === "string" && depth <= 2)
 a why that isn't a string is left out|scripts/probe-set-hash.mjs|  (key === PROBE_SET_ANY_DEPTH_PROSE_KEY && typeof value === "string")|  (key === PROBE_SET_ANY_DEPTH_PROSE_KEY)
 a top-level prose key that isn't a string is left out|scripts/probe-set-hash.mjs|PROBE_SET_TOP_LEVEL_PROSE_KEYS.includes(key) && typeof value === "string")|PROBE_SET_TOP_LEVEL_PROSE_KEYS.includes(key))
---cases-hash needs a model|scripts/probe-decision.mjs|if (casesHashPath) {|if (casesHashPath && model) {
+--cases-hash needs a model|scripts/probe-decision.mjs|if (args.includes("--cases-hash")) {|if (args.includes("--cases-hash") && model) {
+a top-level prose key is left out at any depth|scripts/probe-set-hash.mjs|  {PIPE}{PIPE} (depth === 0 && PROBE_SET_TOP_LEVEL_PROSE_KEYS|  {PIPE}{PIPE} (PROBE_SET_TOP_LEVEL_PROSE_KEYS
+a number too large for a double hashes as null|scripts/probe-set-hash.mjs|  if (typeof value === "number" && !Number.isFinite(value)) throw new Error("a number too large for a double (JSON.stringify would write it as null)");\n|
+a __proto__ key is lost|scripts/probe-set-hash.mjs|      const kept = Object.create(null);|      const kept = {};
+a key path is printed raw|scripts/probe-set-hash.mjs|parts.push(`${printable(path)} (top level)`);{AND}group.paths.push(`${printable(path)} x${count}`);|parts.push(`${path} (top level)`);{AND}group.paths.push(`${path} x${count}`);
+the set path is printed raw|scripts/probe-decision.mjs|  console.log(`set ${printable(casesHashPath)}`);|  console.log(`set ${casesHashPath}`);
+--cases-hash with no path isn't named|scripts/probe-decision.mjs|  if (!casesHashPath) {|  if (false) {
+a path that isn't a regular file is read|scripts/probe-set-hash.mjs|  if (!statSync(path).isFile()) throw new Error("not a regular file");\n|
+--cases-hash loads the built core first|scripts/probe-decision.mjs|  const casesHashPath = arg("cases-hash");|  await import("../packages/mindstone-core/dist/index.js");\n  const casesHashPath = arg("cases-hash");
+strings normalized to NFC|scripts/probe-set-hash.mjs|  return JSON.stringify(value);\n}|  return JSON.stringify(typeof value === "string" ? value.normalize("NFC") : value);\n}
+strings trimmed|scripts/probe-set-hash.mjs|  return JSON.stringify(value);\n}|  return JSON.stringify(typeof value === "string" ? value.trim() : value);\n}
+strings lowercased|scripts/probe-set-hash.mjs|  return JSON.stringify(value);\n}|  return JSON.stringify(typeof value === "string" ? value.toLowerCase() : value);\n}
+a null is dropped|scripts/probe-set-hash.mjs|        if (isProse(key, item, depth)) {|        if (item === null {PIPE}{PIPE} isProse(key, item, depth)) {
+keys sorted by locale|scripts/probe-set-hash.mjs|Object.keys(value).sort().map(|Object.keys(value).sort((a, b) => a.localeCompare(b)).map(
+a line separator in a key is printed raw|scripts/probe-set-hash.mjs| {PIPE}{PIPE} code === 0x2028 {PIPE}{PIPE} code === 0x2029;|;
+the separators JSON.stringify leaves are printed raw|scripts/probe-set-hash.mjs|  return [...JSON.stringify(text)].map(|  return JSON.stringify(text);\n  [].map(
 EOT
 
 killed=0

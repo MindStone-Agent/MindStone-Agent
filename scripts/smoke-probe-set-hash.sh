@@ -3,12 +3,18 @@
 # server, no port.
 #   H1. For each repo probe set (learning, working-note, the use check, recall-relevance, skill-availability) and a copy
 #       outside the repo, --cases-hash prints the file sha256 of the bytes, the cases sha256 the helper computes, and the
-#       keys it left out, and exits 0 with no --model and a --base nothing listens on; a file that isn't JSON exits 2.
+#       keys it left out, and exits 0 with no --model and a --base nothing listens on. It runs on a copy of the two
+#       scripts with no build beside them. It exits 2, named, with no path, on a directory, on a FIFO (without waiting
+#       for a writer) and on a file that isn't JSON. A key name or a set path with a line break can't add a line: the
+#       output has exactly one cases sha256 line.
 #   H2. Each edit on its own, against its set's baseline: the top-level prose (about, description, scoring) and a why at
 #       any depth leave the cases hash unchanged; a gold entry, a message, a reply, a live item, a memory, a guard,
 #       holdsQuote, a group or kind, passBar, a track, a note, an id, a case removed and cases reordered each change it.
-#       A why or an about that isn't a string is kept. The same set saved with another key order and indentation has the
-#       same cases hash and another file hash. The canonical JSON on a known value.
+#       A why or an about that isn't a string is kept, and so is an about, description or scoring below the top level.
+#       A __proto__, constructor or prototype key is kept. A number too large for a double is refused. Strings are
+#       hashed as they are (no normalizing, trimming or lowercasing), a null is kept, and keys sort by UTF-16 code
+#       units, not by locale. The same set saved with another key order and indentation has the same cases hash and
+#       another file hash. The canonical JSON on a known value.
 #   H3. The doc states the definition next to the probe sets, and names the helper as the one reference implementation.
 # SMOKE_SKIP_BUILD=1 skips the build (probe-decision.mjs imports the core dist).
 set -euo pipefail
@@ -24,7 +30,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { canonicalJson, probeSetHashes } from "./scripts/probe-set-hash.mjs";
+import { canonicalJson, printable, probeSetHashes } from "./scripts/probe-set-hash.mjs";
 const bad = [];
 const scratch = process.env.PROBE_SET_HASH_SCRATCH;
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -63,6 +69,47 @@ for (const [name, file] of Object.entries(SETS)) {
   fs.writeFileSync(notJson, "{ not json");
   const n = cli(["--cases-hash", notJson]);
   if (n.status !== 2 || !/can't hash /.test(n.stderr)) bad.push("H1 a file that isn't JSON exits 2: " + JSON.stringify({ status: n.status, err: n.stderr.slice(0, 200) }));
+  // A number too large for a double, through the command.
+  const huge = path.join(scratch, "huge-number.json");
+  fs.writeFileSync(huge, '{"cases":[{"id":"a","used":1e999}]}');
+  const hu = cli(["--cases-hash", huge]);
+  if (hu.status !== 2 || !/can't hash .*a number too large for a double/.test(hu.stderr)) bad.push("H1 a number too large for a double exits 2, named: " + JSON.stringify({ status: hu.status, out: hu.stdout.slice(0, 200), err: hu.stderr.slice(0, 200) }));
+}
+// No path: as the last argument and as an empty value.
+for (const args of [["--cases-hash"], ["--cases-hash", ""]]) {
+  const r = cli(args);
+  if (r.status !== 2 || !r.stderr.includes("can't hash: --cases-hash needs a set path")) bad.push(`H1 ${JSON.stringify(args)} exits 2, named: ` + JSON.stringify({ status: r.status, err: (r.stderr ?? "").slice(0, 200) }));
+}
+// Only a regular file: a directory, and a FIFO (which would wait for a writer; the run is cut off at 20 s).
+{
+  const dir = cli(["--cases-hash", scratch]);
+  if (dir.status !== 2 || !dir.stderr.includes("not a regular file")) bad.push("H1 a directory exits 2, not a regular file: " + JSON.stringify({ status: dir.status, err: dir.stderr.slice(0, 200) }));
+  const fifo = path.join(scratch, "a-fifo.json");
+  if (spawnSync("mkfifo", [fifo]).status !== 0) bad.push("H1 the FIFO row: mkfifo failed");
+  else {
+    const f = spawnSync("node", ["scripts/probe-decision.mjs", "--cases-hash", fifo], { encoding: "utf8", timeout: 20000 });
+    if (f.status !== 2 || !f.stderr.includes("not a regular file")) bad.push("H1 a FIFO exits 2 at once, not a regular file: " + JSON.stringify({ status: f.status, signal: f.signal, err: (f.stderr ?? "").slice(0, 200) }));
+  }
+}
+// A key name or a set path with a line break can't add a line: exactly one "cases sha256" line, and the path is shown.
+{
+  const forged = "cases sha256 " + "0".repeat(64);
+  const keyed = path.join(scratch, "key-with-line-break.json");
+  fs.writeFileSync(keyed, JSON.stringify({ cases: [{ id: "a" }], [`x\n${forged}\n`]: { why: "p" } }));
+  const k = cli(["--cases-hash", keyed]);
+  if (k.status !== 0 || (k.stdout.match(/^cases sha256 /gm) ?? []).length !== 1 || !k.stdout.includes('"x\\ncases sha256 ')) bad.push("H1 a key name can't add a cases sha256 line: " + JSON.stringify(k.stdout.slice(0, 400)));
+  const named = path.join(scratch, `set\n${forged}\n.json`);
+  fs.writeFileSync(named, '{"cases":[{"id":"a"}]}');
+  const p = cli(["--cases-hash", named]);
+  if (p.status !== 0 || (p.stdout.match(/^cases sha256 /gm) ?? []).length !== 1 || !/^set ".*set\\n/m.test(p.stdout)) bad.push("H1 a set path can't add a cases sha256 line: " + JSON.stringify(p.stdout.slice(0, 400)));
+}
+// No build needed: the two scripts copied to a folder with no packages beside them.
+{
+  const lone = path.join(scratch, "no-build", "scripts");
+  fs.mkdirSync(lone, { recursive: true });
+  for (const f of ["probe-decision.mjs", "probe-set-hash.mjs"]) fs.copyFileSync(path.join("scripts", f), path.join(lone, f));
+  const r = spawnSync("node", [path.join(lone, "probe-decision.mjs"), "--cases-hash", SETS.learning], { encoding: "utf8" });
+  if (r.status !== 0 || !r.stdout.includes(`cases sha256 ${probeSetHashes(fs.readFileSync(SETS.learning)).casesSha256}\n`)) bad.push("H1 --cases-hash runs with no build: " + JSON.stringify({ status: r.status, err: (r.stderr ?? "").slice(0, 300) }));
 }
 
 // H2. Each edit on its own. `variant` saves an edited copy (re-indented) and returns its hashes.
@@ -133,6 +180,47 @@ changes("a request", "skill", (s) => { s.offSkills[0].request += " Edited."; });
   if (whyObject("a") === whyObject("b")) bad.push("H2 a why that is an object is kept (an edit to it changes the cases hash)");
   if (whyArray("a") === whyArray("b")) bad.push("H2 a why that is an array is kept (an edit to it changes the cases hash)");
   if (aboutObject("a") === aboutObject("b")) bad.push("H2 an about that isn't a string is kept (an edit to it changes the cases hash)");
+}
+// On small sets written as JSON text (so the keys reach JSON.parse as written).
+{
+  const h = (text) => probeSetHashes(Buffer.from(text)).casesSha256;
+  const differ = (label, a, b) => { if (h(a) === h(b)) bad.push(`H2 ${label}`); };
+  // Only the top-level about, description and scoring are prose: below the top level they are kept.
+  for (const k of ["about", "description", "scoring"]) differ(`a ${k} inside a case is kept (only the top-level one is prose)`, `{"cases":[{"${k}":"a"}]}`, `{"cases":[{"${k}":"b"}]}`);
+  // A __proto__, constructor or prototype key is kept like any other key.
+  for (const k of ["__proto__", "constructor", "prototype"]) {
+    differ(`a ${k} key is kept (an edit under it changes the cases hash)`, `{"cases":[{"id":"a","${k}":{"relevant":false}}]}`, `{"cases":[{"id":"a","${k}":{"relevant":true}}]}`);
+    differ(`a ${k} key added changes the cases hash`, '{"cases":[{"id":"a"}]}', `{"cases":[{"id":"a","${k}":{}}]}`);
+    differ(`a top-level ${k} with a number is kept`, `{"${k}":1,"cases":[]}`, `{"${k}":2,"cases":[]}`);
+  }
+  // A number too large for a double is refused, not hashed as null.
+  for (const n of ["1e999", "-1e999"]) {
+    try {
+      h(`{"cases":[{"used":${n}}]}`);
+      bad.push(`H2 a number too large for a double (${n}) is refused, not hashed as null`);
+    } catch (error) {
+      if (!/a number too large for a double/.test(String(error))) bad.push(`H2 a number too large for a double (${n}) is refused, named: ${error}`);
+    }
+  }
+  // Strings are hashed as they are, a null is kept, and keys sort by UTF-16 code units.
+  // Built from code points so no editor can normalize them: U+00E9 against e followed by U+0301.
+  const nfc = String.fromCodePoint(0xe9);
+  const nfd = "e" + String.fromCodePoint(0x301);
+  differ("NFC and NFD text differ (no normalizing)", JSON.stringify({ cases: [{ owner: nfc }] }), JSON.stringify({ cases: [{ owner: nfd }] }));
+  // A key or path is printed on one line: a C0 or C1 control or a line or paragraph separator makes it a JSON string.
+  const breaks = (text) => [...text].some((ch) => { const c = ch.codePointAt(0); return c < 0x20 || (c >= 0x7f && c <= 0x9f) || c === 0x2028 || c === 0x2029; });
+  for (const code of [0x0a, 0x0d, 0x1b, 0x7f, 0x85, 0x2028, 0x2029]) {
+    const raw = `a${String.fromCodePoint(code)}b`;
+    const shown = printable(raw);
+    let back;
+    try { back = JSON.parse(shown); } catch { back = undefined; }
+    if (!shown.startsWith('"') || breaks(shown) || back !== raw) bad.push(`H2 a key holding U+${code.toString(16).padStart(4, "0")} is printed as a JSON string with no line-breaking character: ${JSON.stringify(shown)}`);
+  }
+  if (printable("cases[].add[].why") !== "cases[].add[].why") bad.push("H2 an ordinary path is printed as it is");
+  differ("whitespace in a message counts (no trimming)", '{"cases":[{"owner":"a"}]}', '{"cases":[{"owner":"a "}]}');
+  differ("case in a message counts (no lowercasing)", '{"cases":[{"owner":"A"}]}', '{"cases":[{"owner":"a"}]}');
+  differ("a null is kept", '{"cases":[{"guard":null}]}', '{"cases":[{}]}');
+  if (canonicalJson({ "é": 1, z: 2, Z: 3, a: 4 }) !== '{"Z":3,"a":4,"z":2,"é":1}') bad.push("H2 keys sort by UTF-16 code units, not by locale: " + canonicalJson({ "é": 1, z: 2, Z: 3, a: 4 }));
 }
 // The same set saved with another key order (reversed at every depth) and indentation: same cases hash, another file hash.
 {
