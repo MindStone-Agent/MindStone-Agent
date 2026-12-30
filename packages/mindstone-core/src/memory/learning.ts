@@ -179,7 +179,7 @@ export const MEMORY_DECISION_DEFINITION: DecisionDefinition = defineDecision({
     {
       id: "keep_decision",
       type: "noul",
-      instructions: `Does the owner state a choice they made about their work or plans that later work should follow (for example a vendor, a plan or a date they picked)? How the owner wants the assistant to act or reply (a preference or instruction) is not a decision, and neither is anything limited to this conversation. ${NOT_SOMEONE_ELSES}`,
+      instructions: `Does the owner state a choice they made between options for their work or plans that later work should follow (for example a vendor, a plan or a date they picked)? How the owner wants the assistant to act or reply (a preference or instruction) is not a decision, and neither is anything limited to this conversation. ${NOT_SOMEONE_ELSES}`,
       criteria: { true: "the owner states a choice later work should follow", false: "no choice for later work" },
       needs: ["owner_message"],
       group: "owner",
