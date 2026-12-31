@@ -10,7 +10,7 @@
 // prints "bar 4 unverified" and exits 3.
 //
 // Exit codes: 0 the report, nothing failing; 1 a failing count (bar 1: a use-check hit NOT-SHOWN, or not counted on
-// its own turn's event; a turn that showed a memory with no use-check event); 2 an input error, with no report (a
+// its own turn's event; a due turn with no terminal event, or with more than one); 2 an input error, with no report (a
 // usage error, a file or folder not found, a line that isn't JSON: named on stderr); 3 the report, nothing failing,
 // bar 4 unverified (no --gateway-log).
 //
@@ -24,6 +24,11 @@
 // and a transcript chunk's id holds its session key, base64url-encoded (the Console user and conversation, or a
 // connector's sender). A labeler's brief and the report treat every id as the owner's text. It reads the default
 // agent's data dir; a User agent's store (<dataDir>/agents/<id>/) is out of its reach.
+//
+// The denominator: a turn is due a use check by the gateway's one definition (useCheckDue, gateway
+// experiential-weighting.ts), which marks the reply (`useCheckDue` on the assistant entry). Every due turn ends in
+// exactly one terminal event (`terminal`: checked, skipped with `skipReason`, or error with `errorClass`); coverage
+// counts from those events, and a due turn with none, or with two, fails.
 //
 // Windowing: turns by their reply's time (a run's assistant entry). Bar 1 joins every use-check hit in the weight log,
 // whatever its time: a hit is written after its turn's reply, so a turn inside the window can have its hit after --to
@@ -133,7 +138,7 @@ const runs = new Map();
 const runOf = (runId, sessionKey) => {
   let run = runs.get(runId);
   if (!run) {
-    run = { runId, sessionKey, docIds: new Set(), chunkIds: new Set(), recallHash: new Map(), recallDocs: new Set(), searches: [], readIds: new Set(), tools: { search: 0, read: 0 }, feedbackIds: new Set(), assistantId: undefined, assistantTs: undefined, checks: [] };
+    run = { runId, sessionKey, docIds: new Set(), chunkIds: new Set(), recallHash: new Map(), recallDocs: new Set(), searches: [], readIds: new Set(), tools: { search: 0, read: 0 }, feedbackIds: new Set(), assistantId: undefined, assistantTs: undefined, due: false, checks: [] };
     runs.set(runId, run);
   }
   return run;
@@ -155,6 +160,8 @@ for (const file of transcriptFiles) {
     if (entry.role === "assistant" && typeof entry.id === "string") {
       run.assistantId = entry.id;
       run.assistantTs = entry.timestamp;
+      // Due a use check: the gateway's one definition (useCheckDue, gateway experiential-weighting.ts), marked on the reply.
+      run.due = meta.useCheckDue === true;
       runOfReply.set(entry.id, entry.runId);
     }
     if (meta.event === "memory_recall_injected" && Array.isArray(meta.hits)) {
@@ -323,18 +330,30 @@ for (const intervals of byConversation.values()) {
   for (const [start] of intervals) maxInFlight = Math.max(maxInFlight, intervals.filter(([s, e]) => s <= start && start < e).length);
 }
 p(`health: events ${checks.length} (${[...outcomes].sort().map(([k, n]) => `${k} ${n}`).join(", ") || "none"}); requests answered ${sum((m) => m.requests)}; errors ${sum((m) => m.counts?.errors)}; timeouts ${sum((m) => m.counts?.timeouts)}`);
-// The denominator: every turn the check was due on, and what became of it. A turn replaced by a newer one of its
-// conversation (skipped_superseded) or dropped at the queue's cap (skipped_queue) was not checked: both count here,
-// beside the requests that timed out. Both fail closed (no hit); a replaced turn's reads count as reads, and a dropped
-// turn's reads are not counted. A turn in the window that showed a memory and has no use-check event at all is its own
-// category (no_event), and a failing count: no event says whether the check ran.
+// The denominator: every turn the check was due on (the reply's useCheckDue mark), and its one terminal event:
+// checked, skipped with its reason, or error. A turn replaced by a newer one of its conversation (skipped_superseded)
+// or dropped at the queue's cap (skipped_queue) was not checked: both count here, beside the requests that timed out.
+// Both fail closed (no hit); a replaced turn's reads count as reads, and a dropped turn's reads are not counted. A due
+// turn with no terminal event (no_event) or with more than one (doubled) is a failing count. An event on a turn not
+// marked due (a turn from before the mark) is shown, not failed.
 const outcomeCount = (outcome) => outcomes.get(outcome) ?? 0;
 const queueDropped = outcomeCount("skipped_queue");
 const replaced = outcomeCount("skipped_superseded");
-const noEvent = windowRuns.filter((run) => run.assistantId && (run.docIds.size > 0 || run.chunkIds.size > 0) && run.checks.length === 0);
-failing += noEvent.length;
-p(`coverage: checks due ${checks.length}: checked ${checked.length}; replaced by a newer turn (skipped_superseded) ${replaced}; dropped at the queue cap (skipped_queue) ${queueDropped}; other skips ${checks.length - checked.length - replaced - queueDropped}; requests timed out ${sum((m) => m.counts?.timeouts)}; no_event ${noEvent.length} (turns that showed a memory and have no use-check event)`);
+const terminalOf = (meta) => meta.terminal ?? (meta.outcome === "checked" ? "checked" : String(meta.outcome).startsWith("skipped_") ? "skipped" : "error");
+const dueRuns = windowRuns.filter((run) => run.due);
+const noEvent = dueRuns.filter((run) => run.checks.length === 0);
+const doubled = dueRuns.filter((run) => run.checks.length > 1);
+const unmarked = windowRuns.filter((run) => !run.due && run.checks.length > 0);
+failing += noEvent.length + doubled.length;
+const dueChecks = dueRuns.flatMap((run) => run.checks);
+const skipReasons = new Map();
+for (const c of dueChecks) if (terminalOf(c.meta) === "skipped") {
+  const reason = c.meta.skipReason ?? String(c.meta.outcome).slice("skipped_".length);
+  skipReasons.set(reason, (skipReasons.get(reason) ?? 0) + 1);
+}
+p(`coverage: turns due ${dueRuns.length}: checked ${dueChecks.filter((c) => terminalOf(c.meta) === "checked").length}; skipped ${dueChecks.filter((c) => terminalOf(c.meta) === "skipped").length} (${[...skipReasons].sort().map(([k, n]) => `${k} ${n}`).join(", ") || "none"}); error ${dueChecks.filter((c) => terminalOf(c.meta) === "error").length}; replaced by a newer turn (skipped_superseded) ${replaced}; dropped at the queue cap (skipped_queue) ${queueDropped}; requests timed out ${sum((m) => m.counts?.timeouts)}; no_event ${noEvent.length} (due, no terminal event); doubled ${doubled.length}; events on turns not marked due ${unmarked.length}`);
 for (const run of noEvent) p(`NO-EVENT ${json({ runId: run.runId, turnId: run.assistantId })}`);
+for (const run of doubled) p(`DOUBLED ${json({ runId: run.runId, turnId: run.assistantId, events: run.checks.length })}`);
 p(`health: max checks pending per conversation ${maxInFlight} (from reply to the check's event)`);
 p(`health: per check, ms p50 ${pct(own, 0.5)} p95 ${pct(own, 0.95)}; per answered request (a check's time over its requests), ms p50 ${pct(perRequest, 0.5)} p95 ${pct(perRequest, 0.95)}; reply to event, ms p50 ${pct(after, 0.5)} p95 ${pct(after, 0.95)}`);
 // The gateway log: what no event records (a job that threw, a hit or an event that couldn't be written, a found event

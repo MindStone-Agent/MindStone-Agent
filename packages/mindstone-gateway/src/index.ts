@@ -64,7 +64,7 @@ import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText,
 import { WorkingNoteMaintainer } from "./working-note.js";
 import { DecisionModelGate } from "./decision-model.js";
 import { recallCheckEventText, recallCheckForTurn } from "./recall-check.js";
-import { ExperientialWeightingQueue, countMemoryRead, memoryFeedbackToolForTurn, useCheckTurnClassification, type WeightingShown } from "./experiential-weighting.js";
+import { ExperientialWeightingQueue, countMemoryRead, memoryFeedbackToolForTurn, useCheckDue, useCheckTurnClassification, type WeightingShown } from "./experiential-weighting.js";
 import { workingNoteRewindChange } from "./working-note-rewind.js";
 import { todoPromptFor, todoToolsForTurn } from "./todo-tool.js";
 import { skillDescribeForTurn, skillLoadToolsForTurn, skillsCatalogForTurn } from "./skill-tool.js";
@@ -4990,6 +4990,9 @@ async function runConfiguredRouteUncounted(input: {
     // The route note is the gateway's own, after the reply, like the approvals note (§4.3). A delegated
     // child's reply goes to its parent model, not to a person: no note there.
     const replyNote = classified?.outcome.outcome === "route" && routeNotice && !delegateChild ? routeNotice : undefined;
+    // The automatic use check (#199 part 1): whether this turn is due one (useCheckDue, the one definition), marked on
+    // the reply so the trial's count script can match every due turn to its one terminal event.
+    const useCheckDueTurn = useCheckDue({ ownerTurn: useCheckOwnerWords, settings: experientialWeightingSettings(input.config), injected: route.memoryRecall?.hits.length ?? 0, shown: useCheckShown.length });
     const assistantEntry = appendTranscriptEntry({
       sessionKey: input.sessionKey,
       agentId: input.agentId,
@@ -5028,6 +5031,7 @@ async function runConfiguredRouteUncounted(input: {
             }
           : {}),
         ...(input.scope ? { scope: input.scope } : {}),
+        ...(useCheckDueTurn ? { useCheckDue: true } : {}),
         providerDiagnostics: maskDiagnosticErrors(providerDiagnosticsFromChatResult(route.result)),
       },
     }, { paths: agentPaths });
@@ -5105,12 +5109,13 @@ async function runConfiguredRouteUncounted(input: {
         });
       }
     }
-    // The automatic use check (#199 part 1): the owner's own unscoped turn from the Console or the chat APIs, not a
-    // delegated child's, with memories injected or shown by the memory tools; queued after the reply
-    // (experiential-weighting.ts), which also counts this turn's deferred reads when the check doesn't run.
-    if ((input.audience === "owner" || input.audience === "agent_owner") && !input.scope && !delegateChild && (route.memoryRecall?.hits.length || useCheckShown.length)) {
+    // The automatic use check (#199 part 1): a due turn (useCheckDue: the owner's own unscoped turn from the Console or
+    // the chat APIs, not a delegated child's, the check on, with memories injected or shown by the memory tools) is
+    // queued after the reply (experiential-weighting.ts), which ends it in one terminal event and counts this turn's
+    // deferred reads when the check doesn't run.
+    if (useCheckDueTurn) {
       const weighUser = [...entries].reverse().find((entry) => entry.role === "user");
-      if (weighUser && learningSourceAllowed(weighUser.source) && !learningTurnHasOutsideText(entries, weighUser)) {
+      if (weighUser) {
         const weighSettings = experientialWeightingSettings(input.config);
         // Data classification (#324 PR 3): the same for a check that may run by default as for one turned on by hand.
         const weighClassification = useCheckTurnClassification({ ...(classified ? { classified } : {}), settings: weighSettings, sessionKey: input.sessionKey });

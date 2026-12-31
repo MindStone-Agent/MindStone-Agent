@@ -35,6 +35,10 @@
 #          at most 2 jobs are live in the burst.
 #   U7f-c. At the cap (16 live jobs from 16 conversations, one running): a new conversation's turn is skipped_queue; a
 #          newer turn of a conversation whose job is waiting still fits, supersedes it and is checked.
+#   U7h. The invariant: every due turn ends in exactly one terminal event (terminal checked, skipped with skipReason, or
+#        error with errorClass only), across checked, both classification skips, the queue's cap, superseded, no typed
+#        words, switched off at the job's start, the digest unreadable and unmeasured, a refused model on two turns
+#        (one event each) and a job that throws. No event carries an error's message.
 #   U7g. Timeouts: a decision request past its deadline is a DecisionError marked timedOut, and the check's event
 #        counts timeouts apart from (and among) its errors.
 #   U8c. The run decision (useCheckRunFor, pure) in each state with an injected table: off; on by hand on any digest;
@@ -115,11 +119,13 @@
 #        422 "invalid" with the check's words, the file unchanged (not 200, not 403); a write that both fails the check
 #        and needs the permission is 422 "invalid"; the permission alone (recallCheck on) is 403 "advanced".
 #   G20. The three states on the real path (the gateway's own table, nothing added): by default on an unmeasured digest
-#        the check stays off (no request, no event; with nothing measured the digest isn't even asked for), and so with
-#        /api/tags failing and with false; on, forced by hand, the check runs end to end on the same unmeasured digest
+#        the check stays off (no request; one skipped_digest_unmeasured event; with nothing measured the digest isn't
+#        even asked for), and so with /api/tags failing (skipped_digest_unreadable); switched off, the turn isn't due
+#        (no event, no useCheckDue mark); on, forced by hand, the check runs end to end on the same unmeasured digest
 #        (the event names it, byDefault false). Doctor says which, on the CLI and GET /admin/doctor.
 #   G20m. Default on the real path against the gateway's own entry (tev1's digest): the decision model listing nimble's
-#         digest reads it and stays off (no request, no event, no hit added); listing tev1's digest under the same tag
+#         digest reads it and stays off (no request, one skipped_digest_unmeasured event naming the digest, no hit
+#         added); listing tev1's digest under the same tag
 #         name, the check runs by default (byDefault true, the digest named) and counts (one hit in all, so nimble's
 #         added none; its absence is checked after the tev1 turn's event, which can only follow its job). Doctor says which.
 #   G20v. The switch's values on tev1's digest, on the real path: only true, absent and "default" run; false, every
@@ -614,14 +620,15 @@ for (const [label, settings] of [["critical", { critical: true }], ["evergreen",
   await q.idle();
   const e1 = events.at(-1)?.metadata;
   if (asked.length || e1?.outcome !== "skipped_classification" || e1?.byDefault !== true || e1?.digest !== D.slice(0, 12)) bad.push("U7d a measured digest's classification skip: " + JSON.stringify(events.map((ev) => ev.metadata)));
-  // The tag now names an unmeasured digest: no event, nothing asked, the deferred read counted as a read.
+  // The tag now names an unmeasured digest: its one terminal event (skipped_digest_unmeasured), nothing asked, the
+  // deferred read counted as a read.
   listed = "f".repeat(64);
   const n1 = events.length;
   const hitsOf = () => readExperientialFields(resolveWeightableMemories(["memory:memory/ew-cand-2.md"], { paths }).get("memory:memory/ew-cand-2.md"), { paths }).hits ?? 0;
   const hitsBefore = hitsOf();
   q.enqueue(turn(2, { classification: { skip: "above the decision model's level" }, shown: [{ via: "read", memory: { id: "memory:memory/ew-cand-2.md", sourceId: "memory:memory/ew-cand-2.md", chunkId: "memory:memory/ew-cand-2.md", kind: "custom", text: "Candidate note 2." } }], deferredReads: ["memory:memory/ew-cand-2.md"] }));
   await q.idle();
-  if (asked.length || events.length !== n1 || hitsOf() !== hitsBefore + 1) bad.push("U7d an unmeasured digest: no event, nothing asked, the deferred read counted: " + JSON.stringify({ events: events.slice(n1).map((ev) => ev.metadata?.outcome), hitsBefore, hitsAfter: hitsOf() }));
+  if (asked.length || events.length !== n1 + 1 || events.at(-1)?.metadata?.outcome !== "skipped_digest_unmeasured" || events.at(-1)?.metadata?.digest !== "ffffffffffff" || hitsOf() !== hitsBefore + 1) bad.push("U7d an unmeasured digest: skipped_digest_unmeasured, nothing asked, the deferred read counted: " + JSON.stringify({ events: events.slice(n1).map((ev) => ev.metadata), hitsBefore, hitsAfter: hitsOf() }));
   // Measured for recall only: the injected memory is asked, the search hit isn't (counted on the event).
   listed = D;
   q.enqueue(turn(3, { shown: [{ via: "search", memory: { id: "memory:memory/ew-cand-3.md", sourceId: "memory:memory/ew-cand-3.md", chunkId: "memory:memory/ew-cand-3.md#0", kind: "custom", text: "snippet 3" } }] }));
@@ -637,7 +644,7 @@ for (const [label, settings] of [["critical", { critical: true }], ["evergreen",
     q0.enqueue(turn(4));
     await q0.idle();
     if (tagsAsked !== before) bad.push(`U7d with no measured digest, /api/tags should not be asked (asked ${tagsAsked - before} times)`);
-    if (asked0 || events0.length) bad.push("U7d with no measured digest, a default turn asks nothing and records nothing: " + JSON.stringify({ asked: asked0, events: events0.map((ev) => ev.metadata?.outcome) }));
+    if (asked0 || events0.length !== 1 || events0[0].metadata?.outcome !== "skipped_digest_unmeasured" || "digest" in events0[0].metadata) bad.push("U7d with no measured digest, a default turn asks nothing and records skipped_digest_unmeasured: " + JSON.stringify({ asked: asked0, events: events0.map((ev) => ev.metadata) }));
   }
 }
 
@@ -749,6 +756,107 @@ for (const [label, settings] of [["critical", { critical: true }], ["evergreen",
   await q.idle();
   const of = (n) => events.find((ev) => ev.runId === `r-u7fc-${n}`)?.metadata?.outcome;
   if (liveAtCap !== 16 || of(16) !== "skipped_queue" || of(17) !== "checked" || of(5) !== "skipped_superseded" || liveAfterNewer !== 16 || q.liveJobs !== 0) bad.push("U7f-c at the cap, a newer turn of a conversation with a waiting job fits; a new conversation's doesn't: " + JSON.stringify({ liveAtCap, c16: of(16), c5newer: of(17), c5older: of(5), liveAfterNewer, liveAfter: q.liveJobs }));
+}
+
+// U7h. The invariant: every due turn ends in exactly one terminal use-check event. One queue, a run that mixes checked,
+// every skip reason it can reach here (classification by hand and by default, the queue's cap, superseded, no typed
+// words, switched off at the job's start, the digest unreadable, the digest unmeasured), a refused decision model on
+// two turns (one event each) and a job that throws (error, its class only). Due turns (each one enqueued) equal the
+// terminal events, one per turn: none missing, none doubled.
+{
+  const { DecisionModelRefusedError } = await import("./packages/mindstone-gateway/dist/decision-model.js");
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  const live = useCheckLive();
+  const D = "d".repeat(64);
+  const table = [{ feature: USE_CHECK_FEATURE, tag: "stub/decider", digest: D, definition: { name: "experiential_weighting", version: 1, hash: live.hash }, parameters: useCheckParameters(live), commit: "u", measured: "u", groups: { recall: { counts: { falseUses: 0, notUses: 1, found: 1, goldUses: 1 }, records: ["u", "u"] } } }];
+  const byHand = { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } }, memory: { experientialWeighting: { enabled: true } } };
+  const byDefault = { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } } };
+  const switchedOff = { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } }, memory: { experientialWeighting: { enabled: false } } };
+  // Per job, in order: the config its start reads (or a throw), and for a default job the /api/tags answer.
+  const configs = [];
+  const tagAnswers = [];
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const events = [];
+  const no = { type: "noul", value: false, probability: 0.95, certain: true };
+  const q = new ExperientialWeightingQueue({
+    decide: async ({ state }) => {
+      if (String(state.memory).includes("held")) await gate;
+      if (String(state.memory).includes("refuse")) throw new DecisionModelRefusedError("the decision model is refused SECRET-REFUSAL-TEXT");
+      return { answers: { used: no, depended: no, contradicted: no }, requests: 1 };
+    },
+    appendEvent: (ev) => events.push(ev),
+    paths,
+    // A job whose store wrapper throws after the job wrote its terminal event: no second event.
+    inStore: async (p, work) => {
+      const result = await work();
+      if (p?.throwAfter) throw new RangeError("SECRET-AFTER-TEXT");
+      return result;
+    },
+    liveConfig: () => {
+      const next = configs.shift();
+      if (next === "throw") throw new TypeError("SECRET-THROWN-TEXT");
+      return next;
+    },
+    fetchImpl: async () => {
+      const answer = tagAnswers.shift();
+      return answer === "down" ? new Response("{}", { status: 500 }) : new Response(JSON.stringify({ models: [{ name: "decider", model: "decider", digest: answer }] }), { status: 200, headers: { "content-type": "application/json" } });
+    },
+    measuredTable: table,
+  });
+  const due = [];
+  let n = 0;
+  const turn = (conv, config, text, extra = {}) => {
+    n += 1;
+    const t = { config, paths: extra.throwAfter ? { ...paths, throwAfter: true } : paths, sessionKey: `agent:default:u7h-${conv}`, agentId: "default", runId: `r-u7h-${n}`, userEntry: { id: `u-u7h-${n}`, role: "user", text: extra.owner ?? "Which notes matter?" }, assistantEntry: { id: `a-u7h-${n}`, role: "assistant", text: "These." }, callerKey: "install-owner", injected: [{ id: "memory:memory/ew-cand-12.md", sourceId: "memory:memory/ew-cand-12.md", chunkId: "memory:memory/ew-cand-12.md#0", kind: "custom", text }], ...(extra.classification ? { classification: extra.classification } : {}) };
+    due.push({ runId: t.runId, want: extra.want });
+    return t;
+  };
+  // Batch 1: the cap. A held job (checked), 15 waiting jobs of other conversations (checked, but c5's superseded), a
+  // new conversation's turn at the cap (skipped_queue), and a newer turn of c5 (checked).
+  q.enqueue(turn("c0", byHand, "held note.", { want: "checked" }));
+  configs.push(byHand);
+  for (let i = 0; i < 200 && configs.length; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  for (let c = 1; c <= 15; c += 1) {
+    q.enqueue(turn(`c${c}`, byHand, `c${c} note.`, { want: c === 5 ? "skipped_superseded" : "checked" }));
+    configs.push(byHand);
+  }
+  q.enqueue(turn("c16", byHand, "c16 note.", { want: "skipped_queue" }));
+  q.enqueue(turn("c5", byHand, "c5 newer note.", { want: "checked" }));
+  configs.push(byHand);
+  release();
+  await q.idle();
+  // Batch 2: every other path, one job each, in this order.
+  const plan = [
+    ["classification by hand", byHand, "note.", { classification: { skip: "above the decision model's level" }, want: "skipped_classification", noJob: true }],
+    ["no typed words", byHand, "note.", { owner: "> quoted only", want: "skipped_no_typed_text" }],
+    ["switched off at the job's start", byHand, "note.", { start: switchedOff, want: "skipped_switched_off" }],
+    ["the digest unreadable", byDefault, "note.", { tags: "down", want: "skipped_digest_unreadable" }],
+    ["the digest unmeasured", byDefault, "note.", { tags: "e".repeat(64), want: "skipped_digest_unmeasured" }],
+    ["classification by default", byDefault, "note.", { tags: D, classification: { skip: "above the decision model's level" }, want: "skipped_classification" }],
+    ["refused, first turn", byHand, "refuse note.", { want: "refused" }],
+    ["refused, second turn", byHand, "refuse note.", { want: "refused" }],
+    ["a job that throws", byHand, "note.", { start: "throw", want: "error" }],
+    ["a job that throws after its terminal event", byHand, "note.", { throwAfter: true, want: "checked" }],
+    ["checked by default", byDefault, "note.", { tags: D, want: "checked" }],
+  ];
+  for (const [label, config, text, extra] of plan) {
+    q.enqueue(turn(label.replace(/\W+/g, "-"), config, text, extra));
+    if (!extra.noJob) configs.push(extra.start ?? config);
+    if (extra.tags) tagAnswers.push(extra.tags);
+  }
+  await q.idle();
+  const byRun = new Map();
+  for (const ev of events) byRun.set(ev.runId, [...(byRun.get(ev.runId) ?? []), ev.metadata]);
+  const wrong = due.filter((d) => (byRun.get(d.runId) ?? []).length !== 1 || byRun.get(d.runId)[0].outcome !== d.want);
+  const kinds = events.map((ev) => ev.metadata?.terminal);
+  const strays = events.filter((ev) => !due.some((d) => d.runId === ev.runId));
+  const errorEvent = events.find((ev) => ev.metadata?.outcome === "error")?.metadata;
+  const refusedEvents = events.filter((ev) => ev.metadata?.outcome === "refused").map((ev) => ev.metadata);
+  if (wrong.length || events.length !== due.length || strays.length || kinds.some((k) => !["checked", "skipped", "error"].includes(k))) bad.push("U7h every due turn ends in exactly one terminal event: " + JSON.stringify({ due: due.length, events: events.length, wrong: wrong.map((d) => [d.runId, d.want, (byRun.get(d.runId) ?? []).map((m) => m.outcome)]) }));
+  if (errorEvent?.terminal !== "error" || errorEvent.errorClass !== "TypeError" || refusedEvents.length !== 2 || refusedEvents.some((m) => m.terminal !== "error" || m.errorClass !== "DecisionModelRefusedError") || events.some((ev) => ev.metadata?.terminal === "skipped" && ev.metadata.skipReason !== ev.metadata.outcome.slice("skipped_".length))) bad.push("U7h the terminal fields: error by its class, skipped by its reason: " + JSON.stringify({ errorEvent, refusedEvents }));
+  if (/SECRET/.test(JSON.stringify(events))) bad.push("U7h an event carries an error's message text: " + JSON.stringify(events.filter((ev) => /SECRET/.test(JSON.stringify(ev))).map((ev) => ev.metadata)));
+  if (q.liveJobs !== 0) bad.push(`U7h the queue drains (${q.liveJobs} live)`);
 }
 
 // U7g. Timeouts: the decision client marks a request whose deadline ran out (timedOut), and the check's event counts
@@ -1182,14 +1290,14 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   lines("transcripts/t0.jsonl", [
     { id: "u0", sessionKey: "agent:default:t0", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: "2026-11-30T10:00:00.000Z" },
     { id: "e0", sessionKey: "agent:default:t0", agentId: "default", role: "event", text: "x", timestamp: "2026-11-30T10:00:00.000Z", runId: "r0", metadata: { event: "memory_recall_injected", hits: [{ id: m(8), chunkId: `${m(8)}#0` }] } },
-    { id: "a0", sessionKey: "agent:default:t0", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: "2026-11-30T10:00:01.000Z", runId: "r0" },
+    { id: "a0", sessionKey: "agent:default:t0", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: "2026-11-30T10:00:01.000Z", runId: "r0", metadata: { useCheckDue: true } },
     { id: "e0b", sessionKey: "agent:default:t0", agentId: "default", role: "event", text: "x", timestamp: "2026-11-30T10:00:02.000Z", runId: "r0", metadata: { event: "memory_experiential_weighting", outcome: "checked", turnId: "a0", requests: 1, durationMs: 9, counts: { errors: 0 }, memories: counted([m(8), "recall"]) } },
   ]);
   lines("transcripts/t1.jsonl", [
     { id: "u1", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(10) },
     ev("r1", at(10), { event: "memory_recall_injected", query: Q, hits: [{ id: m(1), chunkId: `${m(1)}#0`, sha256: "sha-m1" }, { id: m(2), chunkId: `${m(2)}#0` }, { id: m(12), chunkId: `${m(12)}#0` }] }),
     ev("r1", at(10, 1), { event: core.MEMORY_TOOL_FOUND_EVENT, tool: "search", ids: [`${m(6)}#0`, `${NOTE}#0`] }),
-    { id: "a1", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(10, 1), runId: "r1" },
+    { id: "a1", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(10, 1), runId: "r1", metadata: { useCheckDue: true } },
     // R12. A prevented the cap stopped: no weight line, only the agent_memory_feedback event names m1.
     ev("r1", at(10, 2), { event: "agent_memory_feedback", outcome: "capped", feedback: "prevented", memoryId: m(1) }),
     ev("r1", at(10, 3), { event: "memory_experiential_weighting", outcome: "checked", turnId: "a1", requests: 3, durationMs: 1500, counts: { errors: 1, timeouts: 1 }, memories: counted([m(1), "recall"], [m(2), "recall"], [m(12), "recall", "not_used"], [m(6), "search"], [NOTE, "search"]) }),
@@ -1197,21 +1305,21 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
     // doc#1: a configured local document whose own id ends in "#<digits>" (its chunk doc#1#0).
     ev("r2", at(11), { event: "memory_recall_injected", query: Q, hits: [{ id: m(4), chunkId: `${m(4)}#0` }, { id: "doc#1", chunkId: "doc#1#0" }] }),
     ev("r2", at(11, 1), { event: core.MEMORY_TOOL_FOUND_EVENT, tool: "read", ids: [m(7)] }),
-    { id: "a2", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(11, 1), runId: "r2" },
+    { id: "a2", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(11, 1), runId: "r2", metadata: { useCheckDue: true } },
     ev("r2", at(11, 2), { event: "memory_experiential_weighting", outcome: "checked", turnId: "a2", requests: 2, durationMs: 800, counts: { errors: 0 }, memories: counted([m(4), "recall"], [m(7), "read"]) }),
     { id: "u3", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(12) },
     { id: "a3", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(12, 1), runId: "r3" },
     // Two turns the check was due on and didn't run: one dropped at the queue's cap, one replaced by a newer turn.
     { id: "u4", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(12, 10) },
-    { id: "a4", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(12, 11), runId: "r4" },
+    { id: "a4", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(12, 11), runId: "r4", metadata: { useCheckDue: true } },
     ev("r4", at(12, 12), { event: "memory_experiential_weighting", outcome: "skipped_queue", turnId: "a4" }),
     { id: "u5", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(12, 20) },
-    { id: "a5", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(12, 21), runId: "r5" },
+    { id: "a5", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(12, 21), runId: "r5", metadata: { useCheckDue: true } },
     ev("r5", at(12, 22), { event: "memory_experiential_weighting", outcome: "skipped_superseded", turnId: "a5" }),
     // R9. A turn that showed a memory and has no use-check event at all.
     { id: "u6", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(12, 29) },
     ev("r6", at(12, 29), { event: "memory_recall_injected", query: Q, hits: [{ id: m(5), chunkId: `${m(5)}#0` }] }),
-    { id: "a6", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(12, 30), runId: "r6" },
+    { id: "a6", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(12, 30), runId: "r6", metadata: { useCheckDue: true } },
   ]);
   const hit = (memoryId, turnId, extra = {}) => ({ ts: at(13), memoryId, source: "auto", reason: "decision_used_and_depended", turnId, changes: { hits: { delta: 1, total: 1 } }, ...extra });
   lines("logs/memory-weights.jsonl", [
@@ -1259,7 +1367,7 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   // on the turn), m4 (memory_feedback on a2), m7 (opened by the read) don't; m8's turn is outside the window.
   if (!has("EW2: 3 distinct memories")) bad.push("R3 the trial report's EW2 leaves out a memory read or given feedback on the turn: " + out);
   // R5. The denominator: the turns the check was due on, with the ones replaced and the ones dropped at the cap.
-  if (!has("coverage: checks due 4: checked 2; replaced by a newer turn (skipped_superseded) 1; dropped at the queue cap (skipped_queue) 1; other skips 0; requests timed out 1; no_event 1 (turns that showed a memory and have no use-check event)")) bad.push("R5 the trial report counts the turns replaced and dropped at the cap beside the timeouts: " + out);
+  if (!has("coverage: turns due 5: checked 2; skipped 2 (queue 1, superseded 1); error 0; replaced by a newer turn (skipped_superseded) 1; dropped at the queue cap (skipped_queue) 1; requests timed out 1; no_event 1 (due, no terminal event); doubled 0; events on turns not marked due 0")) bad.push("R5 the trial report counts the turns replaced and dropped at the cap beside the timeouts: " + out);
   // R6. Search and read hits join through #879's memory_tool_found (core's event name, and its shape: tool and ids on
   // the turn's run): m6 and notes#2 (a search's chunk ids) and m7 (a read's document id) each join their turn's shown
   // set, so none of them is NOT-SHOWN.
@@ -1296,12 +1404,16 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
     put(clean, "transcripts/c1.jsonl", [
       { id: "u1", sessionKey: "agent:default:c1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(10) },
       { id: "e1", sessionKey: "agent:default:c1", agentId: "default", role: "event", text: "x", timestamp: at(10), runId: "r1", metadata: { event: "memory_recall_injected", hits: ids.map((id) => ({ id, chunkId: `${id}#0`, sha256: "h" })) } },
-      { id: "a1", sessionKey: "agent:default:c1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(10, 1), runId: "r1" },
-      { id: "e2", sessionKey: "agent:default:c1", agentId: "default", role: "event", text: "x", timestamp: at(10, 2), runId: "r1", metadata: { event: "memory_experiential_weighting", outcome: "checked", turnId: "a1", requests: ids.length, durationMs: 10, counts: { errors: 0, timeouts: 0 }, memories: ids.map((id) => ({ memoryId: id, chunkId: `${id}#0`, via: "recall", outcome: "counted" })) } },
+      { id: "a1", sessionKey: "agent:default:c1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(10, 1), runId: "r1", metadata: { useCheckDue: true } },
+      { id: "e2", sessionKey: "agent:default:c1", agentId: "default", role: "event", text: "x", timestamp: at(10, 2), runId: "r1", metadata: { event: "memory_experiential_weighting", outcome: "checked", terminal: "checked", turnId: "a1", requests: ids.length, durationMs: 10, counts: { errors: 0, timeouts: 0 }, memories: ids.map((id) => ({ memoryId: id, chunkId: `${id}#0`, via: "recall", outcome: "counted" })) } },
+      ...(opts.doubled ? [{ id: "e3", sessionKey: "agent:default:c1", agentId: "default", role: "event", text: "x", timestamp: at(10, 3), runId: "r1", metadata: { event: "memory_experiential_weighting", outcome: "skipped_queue", terminal: "skipped", skipReason: "queue", turnId: "a1" } }] : []),
     ]);
     put(clean, "logs/memory-weights.jsonl", ids.map((id) => ({ ts: at(10, 3), memoryId: id, source: "auto", reason: "decision_used_and_depended", turnId: "a1", chunkId: `${id}#0`, changes: { hits: { delta: 1, total: 1 } } })));
     return run(["--data", clean, "--from", "2026-12-01T00:00:00Z", "--to", "2026-12-02T00:00:00Z", ...(opts.args ?? [])]);
   };
+  // R9b. A due turn with two terminal events is DOUBLED, a failing count (exit 1).
+  const twice = cleanRun([m(1)], { args: ["--gateway-log", gwLog], doubled: true });
+  if (twice.status !== 1 || JSON.stringify(rowsOf(twice.stdout, "DOUBLED ")) !== JSON.stringify([{ runId: "r1", turnId: "a1", events: 2 }])) bad.push("R9 a due turn with two terminal events is DOUBLED: " + JSON.stringify([twice.status, twice.stdout]));
   const withLog = cleanRun([m(1)], { args: ["--gateway-log", gwLog] });
   const withoutLog = cleanRun([m(1)]);
   if (withLog.status !== 0 || withLog.stdout.includes("bar 4 unverified") || withoutLog.status !== 3 || !withoutLog.stdout.includes("health: bar 4 unverified: no --gateway-log")) bad.push("R10 without --gateway-log the report says bar 4 is unverified and exits 3; with it, 0: " + JSON.stringify([withLog.status, withoutLog.status, withoutLog.stdout.slice(-300)]));
@@ -2262,22 +2374,26 @@ tagsFor(process.env.EW_DIGEST_OTHER);
   const tags0 = roleCount("tags");
   await chat("Tell me about the glacier trail", { conv: "ew-g10a" });
   await waitFor(() => false, 1500);
-  if (eventsOf("ew-g10a", "memory_experiential_weighting").length || roleCount("check") !== checks0) bad.push("G20 default on an unmeasured digest: no check should run: " + JSON.stringify(eventsOf("ew-g10a", "memory_experiential_weighting").map((e) => e.metadata?.outcome)));
+  const g20a = eventsOf("ew-g10a", "memory_experiential_weighting").map((e) => e.metadata);
+  if (g20a.length !== 1 || g20a[0].outcome !== "skipped_digest_unmeasured" || g20a[0].terminal !== "skipped" || roleCount("check") !== checks0) bad.push("G20 default on an unmeasured digest: no check runs, one skipped_digest_unmeasured event: " + JSON.stringify(g20a));
   if (USE_CHECK_MEASURED_LENGTH === 0 && roleCount("tags") !== tags0) bad.push("G20 default with nothing measured: the job should not ask for the digest");
   const doc = doctorCli();
   if (!/the automatic use check is off[^|]*digest dddddddddddd[^|]*has not passed the use check's measurement/.test(doc)) bad.push("G20 doctor (CLI) on an unmeasured digest: " + ewLine(doc));
   const consoleLine = await consoleEwLine();
   if (!/is off/.test(consoleLine?.title ?? "") || !/dddddddddddd[^|]*has not passed/.test(consoleLine?.detail ?? "")) bad.push("G20 doctor (GET /admin/doctor) on an unmeasured digest: " + JSON.stringify(consoleLine));
 }
-for (const [label, act, conv, doctorWant] of [
-  ["/api/tags failing", () => setTags({ status: 500 }), "ew-g10c", /the automatic use check is off[^|]*the digest couldn't be read \(\/api\/tags answered HTTP 500\), so it counts as not measured for the use check; the check stays off until it can be read/],
-  ["the switch false", () => { tagsFor(process.env.EW_DIGEST_OTHER); setConfig((c) => { c.memory.experientialWeighting = { enabled: false }; }); }, "ew-g10e", /the automatic use check is off[^|]*memory\.experientialWeighting\.enabled is false/],
+for (const [label, act, conv, doctorWant, wantEvents] of [
+  ["/api/tags failing", () => setTags({ status: 500 }), "ew-g10c", /the automatic use check is off[^|]*the digest couldn't be read \(\/api\/tags answered HTTP 500\), so it counts as not measured for the use check; the check stays off until it can be read/, ["skipped_digest_unreadable"]],
+  // Switched off: the turn isn't due, so it has no event (and its reply carries no useCheckDue mark).
+  ["the switch false", () => { tagsFor(process.env.EW_DIGEST_OTHER); setConfig((c) => { c.memory.experientialWeighting = { enabled: false }; }); }, "ew-g10e", /the automatic use check is off[^|]*memory\.experientialWeighting\.enabled is false/, []],
 ]) {
   act();
   const before = roleCount("check");
   await chat("Tell me about the glacier trail", { conv });
   await waitFor(() => false, 1500);
-  if (eventsOf(conv, "memory_experiential_weighting").length || roleCount("check") !== before) bad.push(`G20 ${label}: no check should run: ` + JSON.stringify(eventsOf(conv, "memory_experiential_weighting").map((e) => e.metadata?.outcome)));
+  const got = eventsOf(conv, "memory_experiential_weighting").map((e) => e.metadata?.outcome);
+  const marked = entriesOf(conv).filter((e) => e.role === "assistant" && e.metadata?.useCheckDue === true).length;
+  if (JSON.stringify(got) !== JSON.stringify(wantEvents) || marked !== wantEvents.length || roleCount("check") !== before) bad.push(`G20 ${label}: no check runs; the due turns' events ${JSON.stringify(wantEvents)}: ` + JSON.stringify({ got, marked }));
   const doc = doctorCli();
   if (!doctorWant.test(doc)) bad.push(`G20 doctor with ${label}: ` + ewLine(doc));
 }
@@ -2311,7 +2427,8 @@ setConfig((c) => { delete c.memory.experientialWeighting; });
   tagsFor(process.env.EW_DIGEST_TEV1);
   await chat("Tell me about the glacier trail", { conv: "ew-g10m-tev1" });
   await waitFor(() => eventsOf("ew-g10m-tev1", "memory_experiential_weighting").length > 0, 10000);
-  if (eventsOf("ew-g10m-nimble", "memory_experiential_weighting").length) bad.push("G20m default on nimble's digest (not in the table): no check, no event: " + JSON.stringify(eventsOf("ew-g10m-nimble", "memory_experiential_weighting").map((e) => e.metadata?.outcome)));
+  const nimbleEvents = eventsOf("ew-g10m-nimble", "memory_experiential_weighting").map((e) => e.metadata);
+  if (nimbleEvents.length !== 1 || nimbleEvents[0].outcome !== "skipped_digest_unmeasured" || nimbleEvents[0].digest !== "6aa3fde96874") bad.push("G20m default on nimble's digest (not in the table): no check, one skipped_digest_unmeasured event naming the digest: " + JSON.stringify(nimbleEvents));
   const em = eventsOf("ew-g10m-tev1", "memory_experiential_weighting").at(-1)?.metadata;
   // Exactly one hit added in all: the tev1 turn's (a check on the nimble turn would add a second).
   if (em?.outcome !== "checked" || em.byDefault !== true || em.digest !== "7954dce22bc6" || by(em, "ew-use-both") !== "counted" || roleCount("check") === checks0 || hitsOf() !== hits0 + 1) bad.push("G20m default on tev1's digest runs and counts, and nimble's added no hit: " + JSON.stringify({ outcome: em?.outcome, byDefault: em?.byDefault, digest: em?.digest, both: by(em, "ew-use-both"), checks: roleCount("check") - checks0, hits: [hits0, hitsOf()] }));

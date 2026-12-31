@@ -38,7 +38,6 @@ import {
   recallCandidateLabel,
   recordAgentFeedback,
   recordAutomaticUse,
-  redactSecrets,
   resolveWeightableMemories,
   useCapReached,
   MEASURED_DIGESTS,
@@ -298,12 +297,47 @@ type MemoryResult = { memoryId: string; chunkId: string; via: WeightingVia; outc
 type WeighMode = { byDefault: boolean; digest?: string; search: boolean };
 
 /**
+ * Whether a turn is due a use check: the one definition. Due: the owner's own turn the check may judge (`ownerTurn`:
+ * index.ts, the owner's unscoped turn from the Console or the chat APIs, not a delegated child's, typed by the owner
+ * with no outside text), the check on in the turn's config (not switched off, a decision model set and not refused),
+ * and at least one memory injected or shown by the memory tools. index.ts marks a due turn's reply (`useCheckDue` on
+ * its assistant entry, which the trial's count script reads) and queues only due turns; the queue checks it again.
+ * Every due turn ends in exactly one terminal use-check event (`terminal`: checked, skipped with its `skipReason`, or
+ * error with its `errorClass`), except a User agent's turn whose store was removed before its job ran (the job is
+ * dropped with the store).
+ */
+export function useCheckDue(input: { ownerTurn: boolean; settings: ExperientialWeightingSettings; injected: number; shown: number }): boolean {
+  return input.ownerTurn && input.settings.on && Boolean(input.settings.decision) && (input.injected > 0 || input.shown > 0);
+}
+
+/** A due turn's key while its job is live. */
+function terminalKey(turn: { sessionKey: string; runId: string; assistantEntry: { id: string } }): string {
+  return `${turn.sessionKey}\u0000${turn.runId}\u0000${turn.assistantEntry.id}`;
+}
+
+/** An error's class, as code names it (no message text): the constructor's name when it is a plain identifier. */
+function errorClassOf(error: unknown): string {
+  const name = error instanceof Error ? error.constructor?.name : undefined;
+  return typeof name === "string" && /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/.test(name) ? name : error instanceof Error ? "Error" : "NonError";
+}
+
+/** The terminal kind of a use-check outcome, and a skip's reason: one place, so every event says which. */
+function terminalOf(outcome: string): { terminal: "checked" | "skipped" | "error"; skipReason?: string } {
+  if (outcome === "checked") return { terminal: "checked" };
+  if (outcome.startsWith("skipped_")) return { terminal: "skipped", skipReason: outcome.slice("skipped_".length) };
+  return { terminal: "error" };
+}
+
+/**
  * After an owner's reply, one turn at a time on a later tick, at most WEIGHTING_QUEUE_MAX live jobs and at most one
  * waiting per conversation (a newer turn's job supersedes one that hasn't started, which gives its place back at once
- * and records skipped_superseded). Nothing runs unless
- * the check may run (in the config as it is when the turn's job starts: not switched off, a decision model set and not
- * refused) and, on by default, the decision model's digest (read from its Ollama's /api/tags as each job starts) is a
- * measured one. When it doesn't run, the turn's deferred reads count as reads did before (no event is written).
+ * and records skipped_superseded). Nothing is asked unless the check may run (in the config as it is when the turn's
+ * job starts: not switched off, a decision model set and not refused) and, on by default, the decision model's digest
+ * (read from its Ollama's /api/tags as each job starts) is a measured one. Every due turn (useCheckDue) ends in exactly
+ * one terminal event: checked; skipped (classification, no typed text, a file block it can't cut, the queue's cap,
+ * superseded, switched off by the job's start, the digest unreadable or unmeasured); or error (a refused decision
+ * model, a job that threw), with its error class only. When the check doesn't run, the turn's deferred reads count as
+ * reads did before.
  */
 export class ExperientialWeightingQueue {
   readonly #deps: WeightingDeps;
@@ -311,7 +345,8 @@ export class ExperientialWeightingQueue {
   #waiting = 0;
   /** Per conversation, the job waiting to start (at most one; a newer turn's job supersedes it). */
   readonly #waitingByConversation = new Map<string, { superseded: boolean }>();
-  #refusalRecorded: string | undefined;
+  /** Per live job (its turn's key): whether its terminal event is written, so a job that throws after one writes none. */
+  readonly #terminalWritten = new Map<string, boolean>();
 
   constructor(deps: WeightingDeps) {
     this.#deps = deps;
@@ -345,11 +380,11 @@ export class ExperientialWeightingQueue {
   /** Doesn't throw or wait. */
   enqueue(turn: WeightingTurn): void {
     const settings = experientialWeightingSettings(turn.config);
-    if (!settings.on || !settings.decision) {
+    // Not due (useCheckDue, the one definition; index.ts queues only due turns): no event, the reads count as reads.
+    if (!useCheckDue({ ownerTurn: true, settings, injected: turn.injected.length, shown: turn.shown?.length ?? 0 })) {
       this.#countDeferredReads(turn, turn.config);
       return;
     }
-    if (turn.injected.length === 0 && !(turn.shown?.length)) return;
     // On by hand, a classification skip is recorded now; on by default, only once the digest shows the check runs.
     if (turn.classification?.skip && !settings.byDefault) {
       this.#record(turn, "skipped_classification", { model: settings.decisionModel, reason: turn.classification.skip });
@@ -372,6 +407,7 @@ export class ExperientialWeightingQueue {
     const slot = { superseded: false };
     this.#waitingByConversation.set(conversation, slot);
     this.#waiting += 1;
+    this.#terminalWritten.set(terminalKey(turn), false);
     this.#tail = this.#tail
       .then(async () => {
         await new Promise<void>((resolve) => setImmediate(resolve));
@@ -387,7 +423,9 @@ export class ExperientialWeightingQueue {
         const job = async (): Promise<void> => {
           const live = experientialWeightingSettings(config);
           if (!live.on || !live.decision) {
+            // Switched off (or its decision model cleared or refused) between the reply and the job's start.
             this.#countDeferredReads(turn, config);
+            this.#record(turn, "skipped_switched_off", { model: settings.decisionModel });
             return;
           }
           const table = this.#deps.measuredTable ?? MEASURED_DIGESTS;
@@ -400,6 +438,9 @@ export class ExperientialWeightingQueue {
           const decision = useCheckRunFor(live, reading, table);
           if (!decision.run) {
             this.#countDeferredReads(turn, config);
+            // Ids only: the digest's first 12 hex when one was read, never the reader's error text.
+            const readDigest = reading?.ok && !reading.remote ? { digest: reading.digest.slice(0, 12) } : {};
+            this.#record(turn, decision.why === "digest_unreadable" ? "skipped_digest_unreadable" : "skipped_digest_unmeasured", { model: live.decision.name, byDefault: true, ...readDigest });
             return;
           }
           if (decision.byDefault && turn.classification?.skip) {
@@ -415,14 +456,19 @@ export class ExperientialWeightingQueue {
       })
       .catch((error: unknown) => {
         console.warn(`[mindstone] the automatic use check failed: ${error instanceof Error ? error.message : String(error)}`);
+        // The turn's terminal event, unless one was written before the throw: the error's class only, no message.
+        if (this.#terminalWritten.get(terminalKey(turn)) !== true) this.#record(turn, "error", { model: settings.decisionModel, errorClass: errorClassOf(error) });
       })
       .finally(() => {
+        this.#terminalWritten.delete(terminalKey(turn));
         // A superseded job gave its place back when it was superseded.
         if (!slot.superseded) this.#waiting -= 1;
       });
   }
 
   #record(turn: WeightingTurn, outcome: string, detail: Record<string, unknown>): void {
+    const key = terminalKey(turn);
+    if (this.#terminalWritten.has(key)) this.#terminalWritten.set(key, true);
     const counts = detail.counts as Record<string, number> | undefined;
     const base = outcome === "checked"
       ? `Use check: ${counts?.counted ?? 0} of ${counts?.memories ?? 0} memories the turn showed the agent counted as used${counts?.capped ? `, ${counts.capped} already counted today` : ""}${counts?.notWeightable ? `, ${counts.notWeightable} not weighable` : ""}.`
@@ -432,7 +478,9 @@ export class ExperientialWeightingQueue {
           ? `Use check: skipped by data classification (${String(detail.reason ?? "not cleared")}); nothing was sent.`
           : outcome === "skipped_no_typed_text"
             ? "Use check: skipped (no typed words of the owner's own to ask with); nothing was counted."
-            : `Use check: ${outcome.replace(/_/g, " ")}; nothing was counted.`;
+            : outcome === "error"
+              ? `Use check: the job failed (${String(detail.errorClass ?? "Error")}); nothing was counted.`
+              : `Use check: ${outcome.replace(/_/g, " ")}; nothing was counted.`;
     try {
       this.#deps.appendEvent({
         sessionKey: turn.sessionKey,
@@ -444,6 +492,7 @@ export class ExperientialWeightingQueue {
           event: "memory_experiential_weighting",
           purpose: "experiential_weighting",
           outcome,
+          ...terminalOf(outcome),
           turnId: turn.assistantEntry.id,
           definition: { name: EXPERIENTIAL_WEIGHTING_DEFINITION.name, version: EXPERIENTIAL_WEIGHTING_DEFINITION.version, hash: EXPERIENTIAL_WEIGHTING_DEFINITION.hash },
           calibrated: false,
@@ -539,10 +588,8 @@ export class ExperientialWeightingQueue {
       results.push(entry);
     }
     if (refused && answered.every((a) => a.outcome === "refused" || a.outcome === "invalid")) {
-      const key = `${target.name}|${refused.message}`;
-      if (this.#refusalRecorded === key) return;
-      this.#refusalRecorded = key;
-      this.#record(turn, "refused", { model: target.name, ...modeDetail, error: redactSecrets(refused.message).slice(0, 300) });
+      // Every turn's own terminal event: an error, by its class only (doctor says why the model is refused).
+      this.#record(turn, "refused", { model: target.name, ...modeDetail, errorClass: errorClassOf(refused) });
       return;
     }
     const count = (outcome: MemoryResult["outcome"]) => results.filter((r) => r.outcome === outcome).length;
