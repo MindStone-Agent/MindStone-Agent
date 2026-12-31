@@ -48,7 +48,7 @@ export type MeasuredDigestLive = { feature: string; hash: string; parameters: Re
  * stays opt-in and off by default.
  */
 export const MEASURED_DIGESTS: readonly MeasuredDigest[] = Object.freeze([
-  Object.freeze({
+  Object.freeze<MeasuredDigest>({
     feature: "implicit_learning",
     tag: "nimble:latest",
     digest: "6aa3fde96874d5d9f03306e795016e232610aaa5f19efcb107bf9311c712ccd9",
