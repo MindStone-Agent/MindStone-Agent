@@ -2,25 +2,30 @@
 // npm run check:changelog-readers (#888): a script that checks a CHANGELOG entry reads it through
 // scripts/lib/changelog-sections.mjs, which looks in Unreleased and every released section, so a release that moves
 // an entry out of Unreleased keeps the check green.
-// Scanned: every regular file under scripts/ (node_modules skipped) whose name ends .sh, .bash, .zsh, .mjs, .cjs,
-// .js, .jsx, .ts, .mts, .cts, .tsx, .py, .ps1 or .psm1, or that has no extension and a first line starting "#!",
-// except the helper and this check.
-// Not scanned: files outside scripts/; data and other files (.json, .md, binaries and any other extension);
-// extensionless files whose first line isn't a shebang; symbolic links (not followed).
+// Scanned: every regular file under scripts/ (node_modules skipped) whose name ends .sh, .bash, .zsh, .bats, .mjs,
+// .cjs, .js, .jsx, .ts, .mts, .cts, .tsx, .py, .ps1 or .psm1, or, whatever its name, whose first line starts "#!"
+// (after an optional byte-order mark and blank lines), except the helper and this check.
+// Not scanned: files outside scripts/; files with none of those extensions and no shebang (.json, .md, binaries and
+// the like); symbolic links (not followed).
 // It fails, naming the file:
 //   - on a line that names the Unreleased heading: "unreleased", in any case, with a "[" or "]" right before it or a
 //     "]" right after it (spaces and a regex's backslash allowed between), so "[Unreleased", "\[Unreleased",
 //     "[[]Unreleased" and "Unreleased]" are all caught;
-//   - on a file that names CHANGELOG.md without naming the helper, unless NOT_READERS lists it with its reason;
-//   - on a NOT_READERS entry whose file is gone, no longer names CHANGELOG.md, or now names the helper.
-// Not caught: a script that spells the heading some other way (built from pieces, "\x5b", "## .Unreleased") and
-// reaches CHANGELOG.md by a path that doesn't name it, or a script that imports the helper and also slices the text
-// itself.
+//   - on a file that names CHANGELOG.md without importing the helper, unless NOT_READERS lists it with its reason.
+//     An import is a line that isn't a comment line (one starting //, /*, * or #) and holds
+//     `from "<...>lib/changelog-sections.mjs"` or `import("<...>lib/changelog-sections.mjs")`. A .sh, .py or .ps1
+//     file passes only when it runs node with such an import, as the working-note smoke does. The path in a comment or
+//     a plain string doesn't count;
+//   - on a NOT_READERS entry whose file is gone, no longer names CHANGELOG.md, or now imports the helper.
+// Not caught: a script that reaches the CHANGELOG by a path that doesn't name CHANGELOG.md (built from pieces, a
+// glob) and either spells the heading some other way (built from pieces, "\x5b", "## .Unreleased") or doesn't name it
+// at all (a slice from the first "## ["); a script that imports the helper and also slices the text itself; an import
+// that never runs (in a dead branch, say), or import text inside a string.
 //   node scripts/check-changelog-readers.mjs             checks scripts/
 //   node scripts/check-changelog-readers.mjs --selftest  also shows the check firing on seeded scripts and passing on
 //                                                        seeded files it allows, and the helper's rows
 // Prints one line per check; exit 1 when one fails. Ends with "changelog readers check passed." only at its end.
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,17 +35,40 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const HELPER = "scripts/lib/changelog-sections.mjs";
 /** The helper (the one reader) and this check (its seeds name the heading) aren't scanned. */
 const ALLOWED = new Set([HELPER, "scripts/check-changelog-readers.mjs"]);
-const CODE = /\.(sh|bash|zsh|mjs|cjs|js|jsx|ts|mts|cts|tsx|py|ps1|psm1)$/;
+const CODE = /\.(sh|bash|zsh|bats|mjs|cjs|js|jsx|ts|mts|cts|tsx|py|ps1|psm1)$/;
 const NAMES_UNRELEASED = /[[\]]\s*\\?\s*unreleased|unreleased\s*\\?\s*\]/i;
 const NAMES_CHANGELOG = /changelog\.md/i;
-const USES_HELPER = /lib\/changelog-sections\.mjs/;
+/** An import of the helper on one line: `from "<...>lib/changelog-sections.mjs"` or `import("<...>")`. */
+const IMPORTS_HELPER = /(?:\bfrom\s*|\bimport\s*\(\s*)["'`][^"'`\n]*lib\/changelog-sections\.mjs["'`]/;
+/** A comment line: one starting //, /*, * or # (after indentation). */
+const COMMENT_LINE = /^\s*(?:\/\/|\/\*|\*|#)/;
+/** Whether a file's text imports the helper on a line that isn't a comment line. */
+const importsHelper = (text) => text.split("\n").some((line) => !COMMENT_LINE.test(line) && IMPORTS_HELPER.test(line));
+const BOM = String.fromCharCode(0xfeff);
+/** A first line starting "#!" after blank lines (the text read with any byte-order mark taken off). */
+const SHEBANG = /^(?:[ \t]*\r?\n)*#!/;
 /** Code files that name CHANGELOG.md without reading its entries: path, then the reason it isn't a reader. */
 const NOT_READERS = new Map([
   ["scripts/smoke-model-control-tokens.sh", "CHANGELOG.md appears only in stub tool-call text; the file isn't read"],
 ]);
 
-/** A code file: a listed extension, or no extension and a "#!" first line. */
-const isCode = (full, name) => CODE.test(name) || (!name.includes(".") && readFileSync(full, "utf8").startsWith("#!"));
+/** The first 512 bytes of a file, as text. */
+function head(full) {
+  const fd = openSync(full, "r");
+  try {
+    const buffer = Buffer.alloc(512);
+    return buffer.subarray(0, readSync(fd, buffer, 0, 512, 0)).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** A code file: a listed extension, or, whatever its name, a shebang first line (after a byte-order mark and blank lines). */
+const isCode = (full, name) => {
+  if (CODE.test(name)) return true;
+  const text = head(full);
+  return SHEBANG.test(text.startsWith(BOM) ? text.slice(1) : text);
+};
 
 /** Every code file under <root>/scripts, as a path relative to root with "/" separators (node_modules skipped). */
 function codeFiles(root) {
@@ -58,7 +86,7 @@ function codeFiles(root) {
 }
 
 /** Each finding under <root>/scripts, outside ALLOWED: "file:line" for a line naming the heading, and a file naming
- * CHANGELOG.md without the helper. */
+ * CHANGELOG.md without importing the helper. */
 function offenders(root) {
   const out = [];
   for (const rel of codeFiles(root)) {
@@ -67,12 +95,12 @@ function offenders(root) {
     text.split("\n").forEach((line, i) => {
       if (NAMES_UNRELEASED.test(line)) out.push(`${rel}:${i + 1}`);
     });
-    if (NAMES_CHANGELOG.test(text) && !USES_HELPER.test(text) && !NOT_READERS.has(rel)) out.push(`${rel}: names CHANGELOG.md but doesn't read it through ${HELPER}`);
+    if (NAMES_CHANGELOG.test(text) && !importsHelper(text) && !NOT_READERS.has(rel)) out.push(`${rel}: names CHANGELOG.md but doesn't import ${HELPER}`);
   }
   return out;
 }
 
-/** Each NOT_READERS entry that is stale under <root>: the file is gone, or no longer names CHANGELOG.md, or now names
+/** Each NOT_READERS entry that is stale under <root>: the file is gone, or no longer names CHANGELOG.md, or now imports
  * the helper. A stale entry would excuse whatever file later takes that path, so it fails the check. */
 function staleNotReaders(root) {
   const out = [];
@@ -80,7 +108,7 @@ function staleNotReaders(root) {
     let text;
     try { text = readFileSync(join(root, rel), "utf8"); } catch { out.push(`${rel}: listed as a non-reader but missing`); continue; }
     if (!NAMES_CHANGELOG.test(text)) out.push(`${rel}: listed as a non-reader but no longer names CHANGELOG.md`);
-    else if (USES_HELPER.test(text)) out.push(`${rel}: listed as a non-reader but now reads through the helper`);
+    else if (importsHelper(text)) out.push(`${rel}: listed as a non-reader but now imports the helper`);
   }
   return out;
 }
@@ -89,9 +117,9 @@ const results = [];
 const check = (name, ok, detail = "") => results.push({ name, ok, detail });
 
 const found = offenders(ROOT);
-check(`no script under scripts/ names the Unreleased heading, or names CHANGELOG.md without ${HELPER}`, found.length === 0, found.join(", "));
+check(`no script under scripts/ names the Unreleased heading, or names CHANGELOG.md without importing ${HELPER}`, found.length === 0, found.join(", "));
 const stale = staleNotReaders(ROOT);
-check(`each listed non-reader (${[...NOT_READERS.keys()].join(", ")}) still names CHANGELOG.md without the helper`, stale.length === 0, stale.join(", "));
+check(`each listed non-reader (${[...NOT_READERS.keys()].join(", ")}) still names CHANGELOG.md without importing the helper`, stale.length === 0, stale.join(", "));
 
 if (process.argv.includes("--selftest")) {
   // Seeded trees: each holds one file under scripts/; the check must name it, or pass it.
@@ -107,9 +135,18 @@ if (process.argv.includes("--selftest")) {
     ["a first-heading slice that doesn't name Unreleased", "scripts/seeded-first.mjs", 'const t = readFileSync("CHANGELOG.md", "utf8"); const a = t.indexOf("\\n## ["); const top = t.slice(a, t.indexOf("\\n## [", a + 1));\n', true],
     ["a regex class for the bracket", "scripts/seeded-class.mjs", "const at = text.search(/## [[]Unreleased/);\n", true],
     ["the heading without its opening bracket", "scripts/seeded-bracketless.sh", 'grep -n "Unreleased]" "$1"\n', true],
+    ["the helper's path in a comment only, with its own slice", "scripts/seeded-comment.mjs", '// unlike scripts/lib/changelog-sections.mjs, this reads the top section\nconst t = readFileSync("CHANGELOG.md", "utf8"); const a = t.indexOf("\\n## ["); const top = t.slice(a, t.indexOf("\\n## [", a + 1));\n', true],
+    ["the helper's path in a string only, with its own slice", "scripts/seeded-string.mjs", 'const reader = "./lib/changelog-sections.mjs";\nconst top = readFileSync("CHANGELOG.md", "utf8").split("\\n## [")[1];\n', true],
+    ["a commented-out import of the helper, with its own slice", "scripts/seeded-commented.mjs", '// import { changelogEntries } from "./lib/changelog-sections.mjs";\nconst top = readFileSync("CHANGELOG.md", "utf8").split("\\n## [")[1];\n', true],
+    ["a .sh that only mentions the helper's path", "scripts/seeded-mention.sh", "# reads through scripts/lib/changelog-sections.mjs\nsed -n '1,40p' CHANGELOG.md\n", true],
+    ["a .bats file", "scripts/seeded.bats", "@test \"top section\" { grep -c '^## \\[Unreleased\\]' CHANGELOG.md; }\n", true],
+    ["a shebang after a byte-order mark, with an unlisted extension", "scripts/seeded.local", `${BOM}#!/usr/bin/env bash\nsed -n '/^## \\[Unreleased\\]/p' CHANGELOG.md\n`, true],
+    ["a shebang after a blank line", "scripts/seeded-blank", "\n\n#!/usr/bin/env bash\nsed -n '/^## \\[Unreleased\\]/p' CHANGELOG.md\n", true],
     ["a non-reader's text at another path", "scripts/smoke-seeded-tokens.sh", 'echo "CHANGELOG.md: a stub tool result"\n', true],
     ["the helper's own text at another path", "scripts/lib/changelog-copy.mjs", helperText, true],
     ["a script that names CHANGELOG.md and reads it through the helper", "scripts/seeded-ok.mjs", 'import { changelogSectionHolding } from "./lib/changelog-sections.mjs";\nconsole.log(changelogSectionHolding(readFileSync("CHANGELOG.md", "utf8"), "(#1)"));\n', false],
+    ["a script that names CHANGELOG.md and imports the helper dynamically", "scripts/seeded-dynamic.mjs", 'const { changelogEntries } = await import("./lib/changelog-sections.mjs");\nconsole.log(changelogEntries(readFileSync("CHANGELOG.md", "utf8")));\n', false],
+    ["a .sh that runs node with an import of the helper", "scripts/seeded-node.sh", "node --input-type=module <<'JS'\nimport { changelogEntries } from \"./scripts/lib/changelog-sections.mjs\";\nconsole.log(changelogEntries(fs.readFileSync(\"CHANGELOG.md\", \"utf8\")));\nJS\n", false],
     ["a listed non-reader at its own path", "scripts/smoke-model-control-tokens.sh", 'echo "CHANGELOG.md: a stub tool result"\n', false],
     ["a data file holding the heading's text", "scripts/probe-sets/seeded.json", '{ "text": "## [Unreleased] in CHANGELOG.md" }\n', false],
     ["an extensionless file with no shebang", "scripts/seeded-notes", "## [Unreleased] in CHANGELOG.md\n", false],
@@ -125,11 +162,13 @@ if (process.argv.includes("--selftest")) {
       const named = hits.some((hit) => hit.startsWith(`${rel}:`));
       check(`selftest: ${what} ${fires ? "is named" : "passes"}`, fires ? named : hits.length === 0, hits.join(", "));
     });
-    // A stale allowlist entry fails: its file missing, or no longer naming CHANGELOG.md; a current one passes.
+    // A stale allowlist entry fails: its file missing, no longer naming CHANGELOG.md, or now importing the helper; a
+    // current one passes.
     const [listed] = NOT_READERS.keys();
     const staleSeeds = [
       ["a listed non-reader that no longer exists", null, true],
       ["a listed non-reader that no longer names CHANGELOG.md", 'echo "a stub tool result"\n', true],
+      ["a listed non-reader that now imports the helper", 'node --input-type=module -e \'import { changelogEntries } from "./scripts/lib/changelog-sections.mjs"; console.log(changelogEntries(fs.readFileSync("CHANGELOG.md", "utf8")));\'\n', true],
       ["a listed non-reader that still names CHANGELOG.md", 'echo "CHANGELOG.md: a stub tool result"\n', false],
     ];
     staleSeeds.forEach(([what, text, fails], i) => {

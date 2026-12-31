@@ -1309,8 +1309,8 @@ All three checks run at every merged head. `check:port-listeners` (#705, #863; s
 fails when a smoke that looks up a port isn't on its list, so a new one is caught in the PR that adds it.
 
 `check:changelog-readers` (#888) fails when a code file under `scripts/` names the CHANGELOG's Unreleased heading, or
-names `CHANGELOG.md` without reading it through `scripts/lib/changelog-sections.mjs`, the one reader, which looks in
-Unreleased and every released section. Its `--selftest` shows it firing on seeded scripts. It needs no build and takes
+names `CHANGELOG.md` without importing `scripts/lib/changelog-sections.mjs`, the one reader, which looks in Unreleased
+and every released section. Its `--selftest` shows it firing on seeded scripts. It needs no build and takes
 under a second.
 
 `check:mutation-anchors` (#610) runs every `scripts/smoke-*-mutation.sh` with `MUTATION_ANCHORS_ONLY=1`: each suite builds
