@@ -213,6 +213,44 @@ export async function ollamaTagNames(options: { baseUrl: string; timeoutMs?: num
   }
 }
 
+/** A model's digest as its Ollama server lists it, or why it can't be read. */
+export type OllamaDigestReading = { ok: true; digest: string; remote: boolean } | { ok: false; reason: string };
+
+/** A digest as /api/tags may give it: 12 or more hex digits after an optional `sha256:` prefix. */
+const LISTED_DIGEST = /^(?:sha256:)?([0-9a-f]{12,})$/i;
+
+/**
+ * A model's digest as its Ollama server lists it: `GET /api/tags` at the decisions' own server root (ollamaServerRoot;
+ * `/api/show` carries no digest), the one reader every caller shares. The rules: a 2xx answer only; no redirect
+ * followed (getJson), so the digest comes from the server named or not at all; the entry matched by its name or model,
+ * exactly or by Ollama's tag rule (a name without a tag is `:latest`); and hex only, 12 or more digits after an
+ * optional `sha256:` prefix, returned lowercase without the prefix. `remote` says Ollama marks the entry as served
+ * remotely; the reader doesn't refuse one, its caller decides. Not ok, with the reason, otherwise.
+ */
+export async function ollamaModelDigest(options: { baseUrl: string; model: string; timeoutMs?: number; fetchImpl?: typeof fetch }): Promise<OllamaDigestReading> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 3_000);
+  try {
+    const tags = await getJson(options.fetchImpl ?? fetch, `${ollamaServerRoot(options.baseUrl)}/api/tags`, { method: "GET" }, controller.signal);
+    if (tags.status < 200 || tags.status > 299) return { ok: false, reason: `/api/tags answered HTTP ${tags.status}` };
+    const models = (tags.body as { models?: unknown } | undefined)?.models;
+    if (!Array.isArray(models)) return { ok: false, reason: "/api/tags gave no model list" };
+    const tagsOf = (m: unknown) => [(m as { name?: unknown }).name, (m as { model?: unknown }).model].filter((tag): tag is string => typeof tag === "string");
+    const listed = models.filter((m) => m && typeof m === "object");
+    const wanted = normalizeOllamaTag(options.model);
+    const entry = listed.find((m) => tagsOf(m).includes(options.model)) ?? listed.find((m) => tagsOf(m).some((tag) => normalizeOllamaTag(tag) === wanted));
+    if (!entry) return { ok: false, reason: `/api/tags does not list ${options.model}` };
+    const digest = (entry as { digest?: unknown }).digest;
+    const hex = typeof digest === "string" ? LISTED_DIGEST.exec(digest.trim())?.[1] : undefined;
+    if (!hex) return { ok: false, reason: `/api/tags gives no hex digest for ${options.model}` };
+    return { ok: true, digest: hex.toLowerCase(), remote: ollamaMarksRemote(entry) };
+  } catch (error) {
+    return { ok: false, reason: `/api/tags could not be read (${error instanceof Error ? error.message : String(error)})` };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** The tev1 tag a listing holds (tev1:latest first), or undefined. Never a cloud tag. */
 export function suggestedDecisionTag(tags: readonly string[]): string | undefined {
   const tev1 = tags.filter((tag) => /^tev1(?::|$)/i.test(tag) && !isCloudDecisionModelName(tag));
