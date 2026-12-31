@@ -143,7 +143,8 @@
 #         exactly from the JSON rows (R11); a memory_feedback event alone keeps a memory out of EW2 (R12); the samples
 #         match golden lines (R13); a hit its own turn's event doesn't list as counted fails (R14); a document id
 #         ending in "#<digits>" is matched whole (R15); the gateway log's five failure texts, windowed by their own
-#         time when they carry one (R16).
+#         time when they carry one (R16); the shown sample is weightable memories on due turns, the rest counted by
+#         why (not_weightable, turn_not_due) (R17).
 #   P1 to P5. The labeler's packet script: each row's user message, the memory as shown (an injected chunk verified by
 #         its hash, a search snippet, a document as read) and the reply; a marker in each thing taken out (hits and
 #         last_applied, use-check and feedback events, memory_feedback tool calls) never reaches it; an unverified chunk
@@ -1331,7 +1332,14 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
     { id: "u6", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(12, 29) },
     ev("r6", at(12, 29), { event: "memory_recall_injected", query: Q, hits: [{ id: m(5), chunkId: `${m(5)}#0` }] }),
     { id: "a6", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(12, 30), runId: "r6", metadata: { useCheckDue: true } },
+    // R17. A turn not due a check (say a non-owner's) that showed m3: left out of the shown sample (turn_not_due).
+    { id: "u7", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(12, 40) },
+    ev("r7", at(12, 40), { event: "memory_recall_injected", query: Q, hits: [{ id: m(3), chunkId: `${m(3)}#0` }] }),
+    { id: "a7", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(12, 41), runId: "r7" },
   ]);
+  // The memory files the shown sample resolves (weightable); doc#1 is no configured document, so it isn't.
+  fs.mkdirSync(path.join(dataDir, "memory"));
+  for (const id of [m(1), m(2), m(3), m(4), m(5), m(6), m(7), m(12), NOTE]) fs.writeFileSync(path.join(dataDir, "memory", id.slice("memory:memory/".length)), "---\nname: x\n---\n\nSECRET-MEMORY-TEXT\n");
   const hit = (memoryId, turnId, extra = {}) => ({ ts: at(13), memoryId, source: "auto", reason: "decision_used_and_depended", turnId, changes: { hits: { delta: 1, total: 1 } }, ...extra });
   lines("logs/memory-weights.jsonl", [
     hit(m(1), "a1"),
@@ -1367,7 +1375,7 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   const rowsOf = (text, prefix) => text.split("\n").filter((l) => l.startsWith(prefix)).map((l) => JSON.parse(l.slice(l.indexOf("{"))));
   // R1. Counts (turns by their reply's time); the fixture has failing hits, so the exit is 1.
   if (res.status !== 1) bad.push(`R1 the trial report with failing counts exits 1 (got ${res.status}): ` + res.stderr);
-  for (const line of ["turns: auto-recall 3; with an injected memory 2; replies in the transcripts 6", "injected: lines 3; distinct memories 3", "shown by the memory tools: search 2; read 1", "hits: agent/- 1", "hits: auto/decision_used_and_depended 13", "hits: auto/memory_read 1", "health: events 4 (checked 2, skipped_queue 1, skipped_superseded 1); requests answered 5; errors 1; timeouts 1", "health: max checks pending per conversation 1 (from reply to the check's event)", "health: per check, ms p50 800 p95 1500; per answered request (a check's time over its requests), ms p50 400 p95 500; reply to event, ms p50 1000 p95 2000", "note: ids can carry the owner's words or identifiers (memory:memory/<name>.md, a transcript chunk's session key): treat them as the owner's text"]) if (!has(line)) bad.push(`R1 the trial report should print "${line}": ` + out);
+  for (const line of ["turns: auto-recall 3; with an injected memory 2; replies in the transcripts 7", "injected: lines 3; distinct memories 3", "shown by the memory tools: search 2; read 1", "hits: agent/- 1", "hits: auto/decision_used_and_depended 13", "hits: auto/memory_read 1", "health: events 4 (checked 2, skipped_queue 1, skipped_superseded 1); requests answered 5; errors 1; timeouts 1", "health: max checks pending per conversation 1 (from reply to the check's event)", "health: per check, ms p50 800 p95 1500; per answered request (a check's time over its requests), ms p50 400 p95 500; reply to event, ms p50 1000 p95 2000", "note: ids can carry the owner's words or identifiers (memory:memory/<name>.md, a transcript chunk's session key): treat them as the owner's text"]) if (!has(line)) bad.push(`R1 the trial report should print "${line}": ` + out);
   // R2. The join, to the hit's own turn only: a memory no turn showed (m9), a reply no transcript holds (m10), a memory
   // shown on another turn of the conversation (m4, shown on a2, hit naming a1) are NOT-SHOWN; a file named with a "#"
   // matches its own searched chunk. Every hit in the log is joined (bar 1), the old hit on a0 (before the window) too.
@@ -1404,6 +1412,10 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   const r1row = allRows.find((s) => s.memoryId === m(1));
   if (JSON.stringify(r6row?.searchPositions) !== JSON.stringify([{ search: 1, position: 1 }]) || JSON.stringify(r6row?.via) !== JSON.stringify(["search"]) || JSON.stringify(r1row?.recallSha256) !== JSON.stringify(["sha-m1"]) || JSON.stringify(r1row?.via) !== JSON.stringify(["recall"])) bad.push("R4 a sample row carries via, chunk ids, the recall hash and the search position: " + JSON.stringify([sm6, r6row, r1row]));
   if (/SECRET/.test(out + report("8").stdout + res.stderr)) bad.push("R4 the trial report printed text");
+  // R17. The shown sample: weightable memories on due turns only; doc#1 (not weightable) and m3 (shown on a turn not
+  // due) are left out, and counted by why.
+  const shownAll = rowsOf(all.stdout, "sample-shown ").map((s) => s.memoryId);
+  if (!all.stdout.split("\n").includes("sample-shown population: 8 weightable memories shown on due turns (left out: not_weightable 1, turn_not_due 1)") || shownAll.length !== 8 || shownAll.includes("doc#1") || shownAll.includes(m(3))) bad.push("R17 the shown sample is weightable memories on due turns: " + JSON.stringify(shownAll) + " " + all.stdout.split("\n").find((l) => l.startsWith("sample-shown population")));
   // R10. A clean install (one turn, its hit counted on its event): exit 0 with --gateway-log, and without it "bar 4
   // unverified" and exit 3.
   const clean = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "ew-trial-clean-"));
@@ -1411,6 +1423,9 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   fs.mkdirSync(path.join(clean, "transcripts"));
   const put = (dir, file, rows) => fs.writeFileSync(path.join(dir, file), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
   const cleanRun = (ids, opts = {}) => {
+    fs.rmSync(path.join(clean, "memory"), { recursive: true, force: true });
+    fs.mkdirSync(path.join(clean, "memory"));
+    for (const id of ids) fs.writeFileSync(path.join(clean, "memory", id.slice("memory:memory/".length)), "---\nname: x\n---\n\nSECRET-MEMORY-TEXT\n");
     put(clean, "logs/recall-usage.jsonl", [{ ts: at(10), path: "auto", query: Q, source_type: "custom", source_path: "memory/x.md", chunk_id: `${ids[0]}#0`, rank: 1, injected: true }]);
     put(clean, "transcripts/c1.jsonl", [
       { id: "u1", sessionKey: "agent:default:c1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(10) },
@@ -1429,7 +1444,7 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   const withoutLog = cleanRun([m(1)]);
   if (withLog.status !== 0 || withLog.stdout.includes("bar 4 unverified") || withoutLog.status !== 3 || !withoutLog.stdout.includes("health: bar 4 unverified: no --gateway-log")) bad.push("R10 without --gateway-log the report says bar 4 is unverified and exits 3; with it, 0: " + JSON.stringify([withLog.status, withoutLog.status, withoutLog.stdout.slice(-300)]));
   // R11. Odd ids, each injected and hit on one turn: every sample row parses back to exactly the ids, by code unit.
-  const odd = ["memory:memory/plan turn=a9 run=r9.md", "memory:memory/forged.md turn=a1 run=r1\nsample-hit 9 memory=memory:memory/x.md", "memory:memory/café.md", "memory:memory/café.md", "memory:memory/‮evil.md"];
+  const odd = ["memory:memory/plan turn=a9 run=r9.md", "memory:memory/forged.md turn=a1 run=r1\nsample-hit 9 memory=x.md", "memory:memory/café.md", "memory:memory/café.md", "memory:memory/‮evil.md"];
   const oddOut = cleanRun(odd, { args: ["--gateway-log", gwLog, "--sample", "10"] });
   const oddHits = rowsOf(oddOut.stdout, "sample-hit ").map((r) => r.memoryId).sort();
   const oddShown = rowsOf(oddOut.stdout, "sample-shown ").map((r) => r.memoryId).sort();

@@ -113,6 +113,8 @@ the packet writes an injected chunk whose hash doesn't match|scripts/use-check-l
 the packet writes into the data dir|scripts/use-check-label-packet.mjs|if (inside(outReal, dataReal) {PIPE}{PIPE} inside(dataReal, outReal)) fail(|if (false) fail(
 the packet follows a symbolic link for its folder|scripts/use-check-label-packet.mjs|if (outKind === "link") fail(|if (outKind === "link-not") fail(
 the packet writes into a folder that holds files|scripts/use-check-label-packet.mjs|if (outKind === "dir" && readdirSync(out).length > 0) fail(|if (outKind === "dir" && readdirSync(out).length < 0) fail(
+the trial report's shown sample takes memories that aren't weightable|scripts/report-use-check-trial.mjs|  else if (!weightable.has(s.memoryId)) excluded.not_weightable += 1;|  else if (weightable.size < 0) excluded.not_weightable += 1;
+the trial report's shown sample takes turns not due|scripts/report-use-check-trial.mjs|  if (!s.run.due) excluded.turn_not_due += 1;|  if (s.run.due === "never") excluded.turn_not_due += 1;
 the trial report drops the doubled count|scripts/report-use-check-trial.mjs|const doubled = dueRuns.filter((run) => run.checks.length > 1);|const doubled = [];
 the check writes no event on an unreadable or unmeasured digest|packages/mindstone-gateway/src/experiential-weighting.ts|            this.#record(turn, decision.why === "digest_unreadable" ? "skipped_digest_unreadable" : "skipped_digest_unmeasured", { model: live.decision.name, byDefault: true, ...readDigest });|            void readDigest;
 the check writes no event when switched off by the job's start|packages/mindstone-gateway/src/experiential-weighting.ts|            this.#record(turn, "skipped_switched_off", { model: settings.decisionModel });|            void settings;

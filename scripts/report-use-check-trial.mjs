@@ -48,6 +48,10 @@
 //     cut, so a document id ending in "#<digits>" names only itself;
 //   - each use-check hit is also checked against its own turn's event: the event lists the memory as `counted`.
 //
+// The shown sample is drawn from weightable memories (core's resolveWeightableMemories, against the install's files
+// and recall index, read only) shown on turns the check was due on; those left out are counted by why (not_weightable,
+// turn_not_due). It reads the built core (npm run build:mindstone first).
+//
 // Sample rows are one JSON object each after "sample-hit <n> " or "sample-shown <n> " (and NOT-SHOWN rows after
 // "NOT-SHOWN "), every character past ASCII escaped (\uXXXX), so `JSON.parse(line.slice(line.indexOf("{")))` gives the
 // ids back exactly: sample (hit or shown), memoryId, turnId, runId, via (recall, search, read: every way the turn showed
@@ -55,7 +59,7 @@
 // each search that showed it: the found event's ordinal in the turn and the chunk's place in its ids, from 1). Ids and
 // hashes only.
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const USAGE = "usage: node scripts/report-use-check-trial.mjs --data <dataDir> --from <iso with zone> --to <iso with zone> --gateway-log <file> [--sample 30] [--seed <0..2^32-1>] [--transcripts <dir>]";
 const fail = (message) => {
@@ -116,6 +120,18 @@ if (kindOf(recallFile) !== "file") missing.push(recallFile);
 if (kindOf(transcriptDir) !== "dir") missing.push(`${transcriptDir} (the transcripts folder)`);
 if (gatewayLog !== undefined && kindOf(gatewayLog) !== "file") missing.push(`${gatewayLog} (the gateway log)`);
 if (missing.length) fail(`not found: ${missing.join("; ")}`);
+// The built core (npm run build:mindstone): which shown memories are weightable. The install's default layout under
+// --data, and its config.json when there is one; the environment's MINDSTONE_AGENT_*_DIR overrides aren't applied.
+const core = await import(new URL("../packages/mindstone-core/dist/index.js", import.meta.url));
+const installPaths = core.runtimePathsFromEnv({ MINDSTONE_AGENT_DATA_DIR: data, MINDSTONE_AGENT_RUNTIME_DIR: dirname(data), MINDSTONE_AGENT_ROOT: dirname(dirname(data)) });
+let installConfig;
+if (kindOf(join(data, "config.json")) === "file") {
+  try {
+    installConfig = JSON.parse(readFileSync(join(data, "config.json"), "utf8"));
+  } catch {
+    fail(`unreadable: ${join(data, "config.json")} isn't JSON; nothing is reported`);
+  }
+}
 const filesRead = [];
 const jsonl = (file) => {
   const out = [];
@@ -406,7 +422,20 @@ const byKey = (key) => (x, y) => byText(key(x), key(y));
 const row = (kind, memoryId, run, turnId) => ({ sample: kind, memoryId, turnId: turnId ?? null, runId: run?.runId ?? null, ...(run ? howShown(run, memoryId) : { via: [], chunkIds: [], recallSha256: [], searchPositions: [] }) });
 const hitRows = inWindowHits.map((j) => ({ key: `${j.line.ts}\u0000${j.line.memoryId}`, value: row("hit", j.line.memoryId, j.run, j.line.turnId) })).sort(byKey((h) => h.key));
 for (const [i, h] of sample(hitRows, generator(seed)).entries()) p(`sample-hit ${i + 1} ${json(h.value)}`);
-const pairs = windowRuns.flatMap((run) => [...new Set([...run.docIds, ...[...run.chunkIds].map(base)])].map((memoryId) => ({ key: `${run.runId}\u0000${memoryId}`, value: row("shown", memoryId, run, run.assistantId) }))).sort(byKey((s) => s.key));
+// The shown sample's population: weightable memories (core's resolveWeightableMemories, against this install's files
+// and recall index, read only) shown on turns the check was due on. The rest is counted by why it was left out.
+const shownPairs = windowRuns.flatMap((run) => [...new Set([...run.docIds, ...[...run.chunkIds].map(base)])].map((memoryId) => ({ run, memoryId })));
+const dueIds = [...new Set(shownPairs.filter((s) => s.run.due).map((s) => s.memoryId))];
+const weightable = dueIds.length ? core.resolveWeightableMemories(dueIds, { config: installConfig, paths: installPaths }) : new Map();
+const excluded = { not_weightable: 0, turn_not_due: 0 };
+const pairs = [];
+for (const s of shownPairs) {
+  if (!s.run.due) excluded.turn_not_due += 1;
+  else if (!weightable.has(s.memoryId)) excluded.not_weightable += 1;
+  else pairs.push({ key: `${s.run.runId}\u0000${s.memoryId}`, value: row("shown", s.memoryId, s.run, s.run.assistantId) });
+}
+pairs.sort(byKey((s) => s.key));
+p(`sample-shown population: ${pairs.length} weightable memories shown on due turns (left out: not_weightable ${excluded.not_weightable}, turn_not_due ${excluded.turn_not_due})`);
 for (const [i, s] of sample(pairs, generator(seed + 1)).entries()) p(`sample-shown ${i + 1} ${json(s.value)}`);
 p(`read: ${filesRead.map(([file, n]) => `${file} (${n} lines)`).join("; ")}${duplicateLines ? `; exact duplicate weight lines counted once: ${duplicateLines}` : ""}`);
 console.log(out.join("\n"));
