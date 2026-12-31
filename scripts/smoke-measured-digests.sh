@@ -189,7 +189,7 @@ const table = [entryOf()];
 // MD5. One reader.
 {
   const src = fs.readFileSync("scripts/probe-decision.mjs", "utf8");
-  if (!/readModelDigest\(\{ baseUrl: base, model \}/.test(src) || /api\/tags`/.test(src) || /ollamaServerRoot\(/.test(src)) bad.push("MD5 probe-decision.mjs should read the digest through readModelDigest and ask /api/tags nothing itself");
+  if (!/readModelDigest\(\{ baseUrl: base, model \}/.test(src) || /api\/tags`/.test(src) || /fetch\([^\n]*api\/tags/.test(src) || /serverJson\(\s*["'`]\/api\/tags/.test(src)) bad.push("MD5 probe-decision.mjs should read the digest through readModelDigest and ask /api/tags nothing itself");
 }
 
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }

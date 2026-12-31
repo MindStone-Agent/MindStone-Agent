@@ -897,7 +897,10 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     const support = probe?.support;
     const suggested = learningSuggestedModel();
     const measured = support?.state === "measured" ? `; ${measuredDigestStatusText(support, "learning")}` : support ? "" : "; its digest not checked against learning's measurement";
-    if (support && support.state !== "measured" && !probe?.refused) {
+    // A model that is refused, or doesn't answer, is reported as such below; this is for one that answers (or whose digest
+    // is listed and isn't measured).
+    const reachable = probe?.ok === true || support?.state === "unsupported";
+    if (support && support.state !== "measured" && !probe?.refused && reachable) {
       check(checks, "warn", "memory.learning", "Learning from conversations is off for this decision model", `learning runs only on a decision model whose digest passed its measurement, and for ${learning.decisionModel} ${measuredDigestStatusText(support, "learning")}, so no turn is learned from. Fix: ${suggested ? `set routing.backgroundDecisionModel to ${suggested} (measured; on the Ollama host: ollama pull ${suggested}) to learn from conversations` : "none: no decision model is measured for learning yet"}; ${calibration}, ${writer}${where}`);
     } else if (!probe) {
       check(checks, where || writerBroken ? "warn" : "info", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} (not checked), ${calibration}, ${writer}${where}`);
