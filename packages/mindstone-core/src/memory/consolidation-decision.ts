@@ -11,8 +11,9 @@
  *
  * Every note is masked and bounded by the recall check's own path (recallCandidateMemoryText): a note is kept whole up
  * to 2,000 characters, and over that its first 1,400 and last 500 with a marker between; a label line of at most 200
- * characters goes first. The bands (same_subject 0.95, relation 0.90, time_bound 0.95, passed 0.95) are the ones the
- * band rule chose from the calibration records under scripts/measurements/memory_consolidation/; both Definitions stay
+ * characters goes first. The bands are what the band rule gives over the calibration records under
+ * scripts/measurements/memory_consolidation/: relation 0.90 from tev1's calibration runs, and same_subject, time_bound
+ * and passed 0.95, the rule's default when no digest is a candidate (not bands measured as safe). Both Definitions stay
  * `calibrated: false` until a digest passes the acceptance bar.
  *
  * Reading (readMemoryPair, readMemoryStale), code and not the model:
