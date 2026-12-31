@@ -60,15 +60,22 @@ port_listeners_require
 TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-memory-learning-smoke.XXXXXX")"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 93))"
-# On a failure the gateway's and the stub's logs are kept (copied before the runtime is removed), under
-# MINDSTONE_SMOKE_EVIDENCE_DIR or ${TMPDIR:-/tmp}/mindstone-smoke-evidence, and the path is printed.
+# On a failure the logs so far (the gateway's, init's and the stub's) are kept, copied before the runtime is removed,
+# into a new folder of this run's own: under MINDSTONE_SMOKE_EVIDENCE_DIR when set (the mutation checks set it under
+# their work folder), else in TMPDIR (or /tmp). The folder and the files kept are printed.
 cleanup() {
   local status=$?
   for pid in ${gateway_pid:-} ${stub_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; done
-  if [[ ${status} -ne 0 ]]; then
-    local kept
-    kept="${MINDSTONE_SMOKE_EVIDENCE_DIR:-${TMPDIR:-/tmp}/mindstone-smoke-evidence}/memory-learning-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-    if mkdir -p "${kept}" && cp -p "${TEMP_RUNTIME}"/*.log "${TEMP_RUNTIME}"/stub.json* "${kept}/" 2>/dev/null; then echo "kept the logs in ${kept}" >&2; else echo "could not keep the logs in ${kept}" >&2; fi
+  if [[ ${status} -ne 0 && -d "${TEMP_RUNTIME}" ]]; then
+    local base="${MINDSTONE_SMOKE_EVIDENCE_DIR:-${TMPDIR:-/tmp}}" kept file copied=()
+    if mkdir -p "${base}" && kept="$(mktemp -d "${base}/memory-learning-evidence.XXXXXX")"; then
+      for file in "${TEMP_RUNTIME}"/gateway.log "${TEMP_RUNTIME}"/init.log "${TEMP_RUNTIME}"/stub.json "${TEMP_RUNTIME}"/stub.jsonl; do
+        if [[ -f "${file}" ]] && cp -p "${file}" "${kept}/"; then copied+=("$(basename "${file}")"); fi
+      done
+      echo "kept the logs in ${kept}: ${copied[*]:-none were written yet}" >&2
+    else
+      echo "could not make a folder for the logs under ${base}" >&2
+    fi
   fi
   rm -rf "${TEMP_RUNTIME}"
 }
@@ -418,7 +425,8 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   const events = [];
   let hold;
   const q = new MemoryLearningQueue({
-    digestStatus: async (target) => { reads.push(target.model); if (hold) await hold; const s = statusOf.get(target.model); if (s === "throw") throw new Error("tags unreachable"); return s; },
+    // A reader that throws at once (not in a promise) when the status is "throw-now"; otherwise an async read.
+    digestStatus: (target) => { reads.push(target.model); if (statusOf.get(target.model) === "throw-now") throw new Error("tags refused at once"); return (async () => { if (hold) await hold; const s = statusOf.get(target.model); if (s === "throw") throw new Error("tags unreachable"); return s; })(); },
     // As the gate does: the model validated, then the caller's check, then the run.
     decide: async (req) => { await req.afterValidation?.(); decided.push(req.target.model); return fakeRun(false); },
     call: async () => { throw new Error("no writer expected"); },
@@ -456,6 +464,14 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   statusOf.set("e", { state: "measured", digest: "cd".repeat(32), entry: {} });
   clock += 1_000; q.enqueue(turn(8, "e")); await q.idle();
   if (decided.join() !== "e,e,e" || reads.filter((m) => m === "e").length !== 5) bad.push("U26 after a failed read, the next turn with a good read learns: " + JSON.stringify({ decided, reads }));
+  // A reader that throws at once (before any await) skips that turn only too, and the next good read proceeds: the
+  // failed read never stays in flight.
+  statusOf.set("e", "throw-now");
+  clock += 1_000; q.enqueue(turn(9, "e")); await q.idle();
+  const syncSkip = skips().at(-1)?.metadata;
+  statusOf.set("e", { state: "measured", digest: "cd".repeat(32), entry: {} });
+  clock += 1_000; q.enqueue(turn(10, "e")); await q.idle();
+  if (decided.join() !== "e,e,e,e" || syncSkip?.support !== "unreadable" || !/tags refused at once/.test(syncSkip?.reason ?? "")) bad.push("U26 a reader that throws at once skips that turn only, and the next read proceeds: " + JSON.stringify({ decided, syncSkip }));
   // Callers at the same moment share one read of a server and tag; once it is done, the next caller reads again.
   const at = (model) => ({ name: `stub/${model}`, providerId: "stub", model, baseUrl: "http://u26.invalid" });
   let release;

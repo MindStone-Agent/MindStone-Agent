@@ -192,9 +192,8 @@ export function decisionErrorText(error: unknown): string {
 /**
  * The learning status routes' words for a digest status (the Console shows them): `support` measured, unsupported,
  * not_measured, unreadable, or not_checked (learning hasn't read it yet); the digest's first 12 hex when known; the
- * measured models; and the model a person can switch to.
+ * measured models; the reason when unreadable; when it was read (`checkedAt`); and the model a person can switch to.
  */
-/** The learned route's word on the digest: the last read's status, and when it was read (`checkedAt`). */
 export function learningSupportBody(status: MeasuredDigestStatus | undefined, at?: number): Record<string, unknown> {
   const suggested = learningSuggestedModel();
   return {
@@ -230,7 +229,8 @@ export class MemoryLearningQueue {
   /**
    * Each decision model's last digest status for learning (measured, unsupported, not measured, unreadable), keyed by its
    * server and tag, with when it was read: for the learned-memory route and doctor to show. Learning never reuses it: the
-   * digest is read before every decision (a re-pull can change it under the same tag), and a failed read is never kept.
+   * digest is read before every decision (a re-pull can change it under the same tag), and no read, a failed one
+   * included, is reused for a decision.
    */
   readonly #lastRead = new Map<string, { status: MeasuredDigestStatus; at: number }>();
   /** A digest read in flight, per server and tag: callers at the same moment share it; none is reused once it is done. */

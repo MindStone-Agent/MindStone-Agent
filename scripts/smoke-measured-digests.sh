@@ -25,8 +25,9 @@
 #        of its own (the working-note smoke's WP3 runs its digest rules end to end); its server version through
 #        readModelServerVersion, with no /api/version request of its own. And it holds no network primitive at all:
 #        outside comments it names no fetch, undici, XMLHttpRequest or WebSocket, and no http, https, http2, net, tls,
-#        dgram or undici module (bare or node:). This catches an accidental second reader; a name built from pieces
-#        (globalThis["fe" + "tch"]) is out of its scope.
+#        dgram or undici module (bare or node:). This catches an accidental second reader; out of its scope are a name
+#        built from pieces (globalThis["fe" + "tch"]) and a request made by a subprocess (the runner runs git through
+#        child_process).
 #   MD6. The version reader (readModelServerVersion): the decisions' server root, a 2xx only, no redirect followed, and
 #        the version read as data (a short printable string); not ok, with the reason, otherwise.
 # Binds no fixed port.
@@ -209,9 +210,10 @@ const table = [entryOf()];
   const src = fs.readFileSync("scripts/probe-decision.mjs", "utf8");
   if (!/readModelDigest\(\{ baseUrl: base, model \}/.test(src) || /api\/tags`/.test(src) || /ollamaServerRoot\(/.test(src)) bad.push("MD5 probe-decision.mjs should read the digest through readModelDigest and ask /api/tags nothing itself");
   if (!/readModelServerVersion\(\{ baseUrl: base \}/.test(src) || /api\/version`/.test(src)) bad.push("MD5 probe-decision.mjs should read the server's version through readModelServerVersion and build no /api/version request itself");
-  // The sink, not the URL's spelling: the runner holds no network primitive at all (every server request goes through
-  // core's readers, and a decision's through runDecision). Comments are left out; strings and code are not. This catches
-  // an accidental second reader; a name built from pieces (globalThis["fe" + "tch"]) is out of its scope.
+  // The sink, not the URL's spelling: the runner names no network primitive of its own (every server request goes
+  // through core's readers, and a decision's through runDecision). Comments are left out; strings and code are not. This
+  // catches an accidental second reader; a name built from pieces (globalThis["fe" + "tch"]) and a request made by a
+  // subprocess (the runner runs git through child_process) are out of its scope.
   const codeOf = (text) => {
     let out = "";
     const stack = ["code"];

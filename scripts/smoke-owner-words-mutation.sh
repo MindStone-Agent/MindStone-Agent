@@ -10,6 +10,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-owner-words-mutation.XXXXXX")"
+# A failing smoke keeps its logs here, so every mutant's go with the work folder.
+export MINDSTONE_SMOKE_EVIDENCE_DIR="${WORK}/evidence"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
 source "${SCRIPT_DIR}/lib/mutation-anchors.sh"

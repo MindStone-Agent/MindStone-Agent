@@ -169,14 +169,16 @@ export type DecisionExchange = { status: number; questions: string[]; state: str
 
 /**
  * A fetch for runDecision (its `fetchImpl`) that keeps each exchange for a debugging print, so a caller such as the
- * probe runner holds no network primitive of its own. The request rules are runDecision's, unchanged.
+ * probe runner holds no network primitive of its own. The request rules are runDecision's, unchanged, and the
+ * recorded answer is read with the same size cap.
  */
 export function decisionExchangeRecorder(): { fetchImpl: typeof fetch; exchanges: DecisionExchange[] } {
   const exchanges: DecisionExchange[] = [];
   const fetchImpl: typeof fetch = async (input, init) => {
     const body = JSON.parse(String(init?.body)) as { questions?: Record<string, unknown>; state?: Record<string, unknown> };
     const response = await fetch(input, init);
-    const text = await response.clone().text();
+    // Read with runDecision's own cap, so a large answer is never buffered whole for the print.
+    const text = await readCapped(response.clone());
     exchanges.push({ status: response.status, questions: Object.keys(body.questions ?? {}), state: Object.keys(body.state ?? {}), response: text });
     return response;
   };

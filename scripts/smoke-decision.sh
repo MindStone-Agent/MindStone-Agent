@@ -36,7 +36,7 @@
 #        hash, the set's sha256), its stop when the model isn't listed, --log, and --repeat 2 exiting 2 on a case
 #        that differs between passes (D13c); --record's numbers-only record per pass, keyed by case id or by place,
 #        none for a pass with an errored case or a --record that can't be written, and a dirty tree or a pass's
-#        record already there refused before anything is asked (D13e).
+#        record already there refused before that pass is asked (D13e; so D13e needs tracked changes committed).
 #        --from-log: the same records rebuilt from a scored run's --log, byte for byte, refused on a Definition hash
 #        that isn't the log's, a digest short of 64 hex, a dirty tree or a pass run on one, the bands' file changed since the logged commit, one certain flag or kept
 #        kind that doesn't follow, an errored case, a set that isn't the one a pass read (pass 2's alone included), a
@@ -850,6 +850,9 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   fs.mkdirSync(recDir, { recursive: true });
   fs.mkdirSync(recIdx, { recursive: true });
   const recName = (pass) => `probe-sets-learning-7e5700000000-${MEMORY_DECISION_DEFINITION.hash.slice(0, 12)}-run${pass}.json`;
+  // --record refuses a tree with uncommitted changes, so these rows need the changes committed (a copy with no .git,
+  // as the mutation checks run, records with dirty null): said once, plainly, instead of every row failing.
+  if (headStatus) bad.push("D13e --record needs this checkout's tracked changes committed first (git status shows changes): commit, then run smoke:decision");
   const recRun = await run13({ port: rec.port, args: ["--repeat", "2", "--record", recDir] });
   const recIndexRun = await run13({ port: rec.port, args: ["--record", recIdx, "--record-keys", "index"] });
   const readRec = (dir, pass) => { try { return { text: fs.readFileSync(path.join(dir, recName(pass)), "utf8") }; } catch { return { text: "" }; } };

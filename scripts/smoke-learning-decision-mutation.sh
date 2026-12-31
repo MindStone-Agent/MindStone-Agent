@@ -10,6 +10,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-learning-decision-mutation.XXXXXX")"
+# A failing smoke keeps its logs here, so every mutant's go with the work folder.
+export MINDSTONE_SMOKE_EVIDENCE_DIR="${WORK}/evidence"
 trap 'rm -rf "${WORK}"' EXIT
 cd "${PROJECT_ROOT}"
 source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
@@ -100,6 +102,7 @@ LM69 --record takes a dirty tree|scripts/probe-decision.mjs|    if (tree.dirty) 
 LM70 --from-log takes a pass run on a dirty tree|scripts/probe-decision.mjs|  for (const h of headers) if (h.dirty !== false) refuse(|  for (const h of headers) if (false) refuse(|decision|D13f a pass run on a dirty tree is refused
 LM71 callers at the same moment each read on their own|packages/mindstone-gateway/src/memory-learning.ts|    if (inFlight) return inFlight;|    void inFlight;|memory-learning|U26 callers at the same moment share one read
 LM72 a live pass asked before its record is checked|scripts/probe-decision.mjs|    if (recorder) recorder.prepare(h, setFile);|    void recorder;|decision|D13e --record into a folder holding the pass's record stops before anything is asked
+LM73 a read that ends before it is in the map stays there|packages/mindstone-gateway/src/memory-learning.ts|      await null;\n|      void null;\n|memory-learning|U26 a reader that throws at once skips that turn only
 LM47 a refused replay leaves the passes before it|scripts/probe-decision.mjs|    toWrite.push([h, entries]);|    recorder.write(h, setFile, entries);|decision|D13f one certain flag that doesn't follow
 LM49 learning asks a model whose digest isn't measured|packages/mindstone-gateway/src/memory-learning.ts|          if (support.state !== "measured") throw new LearningUnsupportedModelError(support);|          if (support.state === ("no state is this" as string)) throw new LearningUnsupportedModelError(support);|memory-learning|U26 an unsupported digest asks nothing
 LM50 a digest status reused across turns|packages/mindstone-gateway/src/memory-learning.ts|    const inFlight = this.#reading.get(key);|    const inFlight = this.#reading.get(key) ?? this.#lastRead.get(key)?.status;|memory-learning|U26 a re-pull between two learning turns
