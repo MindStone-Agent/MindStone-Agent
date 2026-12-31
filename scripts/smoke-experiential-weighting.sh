@@ -775,6 +775,7 @@ for (const [label, settings] of [["critical", { critical: true }], ["evergreen",
   // Per job, in order: the config its start reads (or a throw), and for a default job the /api/tags answer.
   const configs = [];
   const tagAnswers = [];
+  let currentTags;
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
   const events = [];
@@ -793,15 +794,14 @@ for (const [label, settings] of [["critical", { critical: true }], ["evergreen",
       if (p?.throwAfter) throw new RangeError("SECRET-AFTER-TEXT");
       return result;
     },
+    // Each job's start reads its config here, and sets what /api/tags answers for that job (the reader may ask more than once).
     liveConfig: () => {
       const next = configs.shift();
+      currentTags = tagAnswers.shift();
       if (next === "throw") throw new TypeError("SECRET-THROWN-TEXT");
       return next;
     },
-    fetchImpl: async () => {
-      const answer = tagAnswers.shift();
-      return answer === "down" ? new Response("{}", { status: 500 }) : new Response(JSON.stringify({ models: [{ name: "decider", model: "decider", digest: answer }] }), { status: 200, headers: { "content-type": "application/json" } });
-    },
+    fetchImpl: async () => (currentTags === "down" ? new Response("{}", { status: 500 }) : new Response(JSON.stringify({ models: [{ name: "decider", model: "decider", digest: currentTags }] }), { status: 200, headers: { "content-type": "application/json" } })),
     measuredTable: table,
   });
   const due = [];
@@ -814,16 +814,20 @@ for (const [label, settings] of [["critical", { critical: true }], ["evergreen",
   };
   // Batch 1: the cap. A held job (checked), 15 waiting jobs of other conversations (checked, but c5's superseded), a
   // new conversation's turn at the cap (skipped_queue), and a newer turn of c5 (checked).
+  const job = (config) => {
+    configs.push(config);
+    tagAnswers.push(undefined);
+  };
   q.enqueue(turn("c0", byHand, "held note.", { want: "checked" }));
-  configs.push(byHand);
+  job(byHand);
   for (let i = 0; i < 200 && configs.length; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
   for (let c = 1; c <= 15; c += 1) {
     q.enqueue(turn(`c${c}`, byHand, `c${c} note.`, { want: c === 5 ? "skipped_superseded" : "checked" }));
-    configs.push(byHand);
+    job(byHand);
   }
   q.enqueue(turn("c16", byHand, "c16 note.", { want: "skipped_queue" }));
   q.enqueue(turn("c5", byHand, "c5 newer note.", { want: "checked" }));
-  configs.push(byHand);
+  job(byHand);
   release();
   await q.idle();
   // Batch 2: every other path, one job each, in this order.
@@ -842,8 +846,10 @@ for (const [label, settings] of [["critical", { critical: true }], ["evergreen",
   ];
   for (const [label, config, text, extra] of plan) {
     q.enqueue(turn(label.replace(/\W+/g, "-"), config, text, extra));
-    if (!extra.noJob) configs.push(extra.start ?? config);
-    if (extra.tags) tagAnswers.push(extra.tags);
+    if (!extra.noJob) {
+      configs.push(extra.start ?? config);
+      tagAnswers.push(extra.tags);
+    }
   }
   await q.idle();
   const byRun = new Map();
