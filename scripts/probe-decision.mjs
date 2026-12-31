@@ -58,12 +58,14 @@
 // key safety number: 0), the uses found (recall), and the pass bar.
 //
 // messages.json: a JSON array of owner message strings (oldest first). items.json: [{"class":"rule","text":"..."}].
-import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { describeLeftOut, printable, probeSetHashes } from "./probe-set-hash.mjs";
 
 // Every file the runner reads goes through readCapped, with a cap per kind of file: a regular file (a link is
-// followed; a FIFO or a device is refused before it is opened), at most its cap, read through one descriptor (fstat,
-// then at most its size and one byte more, so a file that grows while it is read is refused too). A refusal names the
+// followed; opened non-blocking, so a FIFO's open doesn't wait, and a FIFO or a device is refused by fstat on that
+// descriptor before anything is read), at most its cap, read through that one descriptor (at most its size and one byte
+// more, so a file that grows while it is read is refused, and so is one that gives fewer bytes than its size). A
+// --from-log set the log names is read once, from the real path checked to be in scripts/probe-sets. A refusal names the
 // file and why (its size against the cap, not a regular file, or the system's reason, which repeats the path), never
 // anything the file holds: a file that isn't JSON is "not JSON", without the parser's quote of it. The runner reads no
 // record: it checks only that a record's file isn't there yet.
@@ -74,9 +76,11 @@ const SET_MAX_BYTES = 4 * MIB;
 const LOG_MAX_BYTES = 64 * MIB;
 /** The working note's --messages and --items. */
 const INPUT_MAX_BYTES = 4 * MIB;
-function readCapped(file, cap) {
-  if (!statSync(file).isFile()) throw new Error("not a regular file");
-  const fd = openSync(file, "r");
+// The file is opened non-blocking (a FIFO's open returns at once instead of waiting for a writer) and every check is on
+// that one descriptor, so nothing can be swapped in between a check and the read. noFollow refuses a link as the last
+// part of the path (ELOOP), for a path already resolved and checked.
+function readCapped(file, cap, { noFollow = false } = {}) {
+  const fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | (noFollow ? fsConstants.O_NOFOLLOW : 0));
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) throw new Error("not a regular file");
@@ -88,6 +92,7 @@ function readCapped(file, cap) {
       n += got;
     }
     if (n > stat.size) throw new Error(`it grew past ${stat.size} bytes while it was read`);
+    if (n < stat.size) throw new Error(`it gave ${n} of its ${stat.size} bytes (it shrank while it was read, or it isn't a file on disk)`);
     return bytes.subarray(0, n);
   } finally {
     closeSync(fd);
@@ -112,15 +117,16 @@ const readJsonInput = (file, cap, what) => {
     process.exit(2);
   }
 };
-/** A set's two hashes (scripts/probe-set-hash.mjs) from its capped bytes. */
-const setHashesOf = (file) => {
-  const bytes = readCapped(file, SET_MAX_BYTES);
+/** A set's two hashes (scripts/probe-set-hash.mjs) from bytes already read. */
+const setHashesOfBytes = (bytes) => {
   try {
     return probeSetHashes(bytes);
   } catch (error) {
     throw error instanceof SyntaxError ? new Error("not JSON") : error;
   }
 };
+/** A set's two hashes from its capped bytes. */
+const setHashesOf = (file) => setHashesOfBytes(readCapped(file, SET_MAX_BYTES));
 
 const args = process.argv.slice(2);
 const arg = (name, fallback) => {
@@ -271,8 +277,9 @@ async function learningRecorder(nothingDone) {
     keys: recordKeys,
     // The set's cases-only hash (#883's probeSetHashes, over the capped bytes), from the set file itself, which must be the one the pass
     // read (its sha256 the pass's); and the pass a whole number whose record isn't there yet (nothing is overwritten, and
-    // nothing is written through a link). Exit 3 otherwise, before anything of the pass is written.
-    prepare(h, setFile) {
+    // nothing is written through a link). Exit 3 otherwise, before anything of the pass is written. setBytes, when given,
+    // are the set's bytes already read and checked (--from-log reads its set once), and the file isn't read again.
+    prepare(h, setFile, setBytes) {
       if (!Number.isInteger(h.pass) || h.pass < 1) {
         console.error("a pass isn't a whole number from 1; nothing of it is recorded");
         process.exit(3);
@@ -290,7 +297,7 @@ async function learningRecorder(nothingDone) {
       }
       let hashes;
       try {
-        hashes = setHashesOf(setFile);
+        hashes = setBytes ? setHashesOfBytes(setBytes) : setHashesOf(setFile);
       } catch (error) {
         const why = error instanceof Error ? error.message : String(error);
         console.error(`can't hash the set ${printable(setFile)} (${printable(why)}); pass ${h.pass} is not recorded`);
@@ -303,9 +310,9 @@ async function learningRecorder(nothingDone) {
       return hashes;
     },
     // h: the pass's header; cases: [{ id, index, answers }] in the set's order.
-    write(h, setFile, cases) {
+    write(h, setFile, cases, setBytes) {
       const setPath = pathFromRoot(setFile);
-      const hashes = this.prepare(h, setFile);
+      const hashes = this.prepare(h, setFile, setBytes);
       const record = {
         kind: "memory-decision-answers",
         model: h.model,
@@ -396,9 +403,12 @@ if (arg("from-log")) {
     if (!same.ok) refuse(`the Definition's source (core memory/learning.ts) at the logged commit ${commit.slice(0, 12)} isn't this checkout's, or that commit isn't here`);
   }
   let setFile = headers[0].set?.file;
+  // The set's bytes, read once: every pass is hashed from these, and the file isn't opened again.
+  let setBytes;
   let placeOf;
   if (arg("set")) {
     // The set given by the caller (read once above, capped).
+    setBytes = setInput.bytes;
     const sha = createHash("sha256").update(setInput.bytes).digest("hex");
     for (const h of headers) if (h.set?.sha256 !== sha) refuse(`--set's sha256 ${sha.slice(0, 12)} isn't the one the log's pass ${h.pass} read`);
     setFile = arg("set");
@@ -419,6 +429,13 @@ if (arg("from-log")) {
       real = undefined;
     }
     if (!real || !real.startsWith(`${setsDir}${sep}`)) refuse(`the log's set ${printable(setFile.slice(0, 200))} isn't a file in this checkout's scripts/probe-sets; give the set the run used with --set`);
+    // Read from the real path just checked, not the log's name, and refusing a link swapped in as its last part, so a
+    // file put there after the check can't be read in its place.
+    try {
+      setBytes = readCapped(real, SET_MAX_BYTES, { noFollow: true });
+    } catch (error) {
+      refuse(`can't read the log's set ${printable(setFile.slice(0, 200))} (${whyOf(error)})`);
+    }
   }
   const bandOf = Object.fromEntries(live.questions.map((q) => [q.id, q.abstainBelow]));
   // Every pass is checked before any record is written: a refusal leaves nothing behind.
@@ -448,8 +465,8 @@ if (arg("from-log")) {
     entries.sort((a, b) => a.index - b.index);
     toWrite.push([h, entries]);
   }
-  for (const [h] of toWrite) recorder.prepare(h, setFile);
-  for (const [h, entries] of toWrite) recorder.write(h, setFile, entries);
+  for (const [h] of toWrite) recorder.prepare(h, setFile, setBytes);
+  for (const [h, entries] of toWrite) recorder.write(h, setFile, entries, setBytes);
   process.exit(0);
 }
 
