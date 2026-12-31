@@ -25,6 +25,12 @@
 #   U10. The weight log: every field change, source, ids, deltas or values, time; no text from any memory or message.
 #   U11. The probe set is well formed; probe-decision.mjs --definition experiential-weighting --set passes a gold stub
 #        and fails a stub that answers one false use.
+#   U12. The person's own helped and prevented (recordOwnerFeedback): hits or prevented +1 and last_applied, logged
+#        source owner with reason owner_helped or owner_prevented; the owner's own caps, apart from the read, agent and
+#        use-check caps in both directions (they first, or the person first); a sidecar memory and a chunk id; an unreadable state refuses; memory_tool_found is not indexed.
+#   U13. The recall test with recency held equal: two memories equal in every field, last_applied pinned, the mark
+#        written at that same instant; the count alone moves the target ahead (helped, then prevented).
+#   U14. No agent tool reaches the owner source: a source scan of packages/*/src, with its own seeded rows.
 #   Gateway (token auth, pi-session, a stub with chat and decision models, recall over memory files):
 #   G1. Default on: an admin's Console turn is offered memory_feedback with its when-to-use line; a non-admin's is not.
 #   G2. memory_feedback helped and prevented write the front matter (body untouched), log source agent, event with
@@ -39,6 +45,20 @@
 #   G7. The use check on: one request per injected memory with only its state; only both-yes counts; event and log
 #       hold no text; usage ledger rows under experiential_weighting.
 #   G8. The admin API: the use check on needs the advanced permission; agentFeedback false removes the tool; doctor.
+#   G10. The person's helped through POST /admin/memory/feedback: GET /admin/conversations/<id>/memories lists the
+#        memory (injected, canMark); the click applies, logged as the owner's with its reason and audited without text;
+#        the next turn's recall event shows the target ahead, its recency at or below the plain one's.
+#   G11. The person's prevented, the same.
+#   G12. The owner's caps: a second click is 200 capped; prevented has its own; a memory found by the agent's search,
+#        or read by it, is listed as such and markable; a read or the agent's helped earlier doesn't swallow the click.
+#   G13. Scope: a memory that didn't come up in the conversation, a made-up conversation, another admin's memory and
+#        the install's learned memory are the unknown 404, and the last isn't listed; every listed memory is markable;
+#        no user id 400, a non-admin 403.
+#   G16. Across every list the checks above fetch, no listed memory has canMark false.
+#   G14. Bodies: each wrong shape is 400 with nothing written; a chunk id reads as its memory; an unreadable weights
+#        state is 409, an unreadable transcript 503 on both routes.
+#   G15. Only a click writes an owner count; the agent's call writes source agent; with agentFeedback and agentSaves
+#        off, the person's click still applies.
 # Binds gateway port base+82; the model stub picks a free port.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -497,9 +517,199 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   if (new Set(set.cases.map((c) => c.id)).size !== set.cases.length) bad.push("U11 a repeated id");
 }
 
+// U12. The person's own helped and prevented (#188): source owner with its reason, last_applied, the owner's own caps.
+{
+  const { recordOwnerFeedback, ExperientialStoreError } = core;
+  const ID = "memory:memory/ew-owner-u12.md";
+  const file = write("memory/ew-owner-u12.md", "---\nname: Owner mark\n---\n\nOwner mark note EW-U12.\n");
+  const memory = resolveWeightableMemories([ID], { paths }).get(ID);
+  const before = fs.readFileSync(file, "utf8");
+  const n0 = logLines().length;
+  const t0 = new Date("2026-12-10T10:00:00.000Z");
+  const h1 = recordOwnerFeedback({ memory, outcome: "helped", conversationKey: "conv-o1", paths, now: t0 });
+  const f1 = readExperientialFields(memory, { paths });
+  const l1 = logLines().slice(n0);
+  if (!h1.applied || h1.capped || f1.hits !== 1 || f1.prevented !== undefined || f1.last_applied !== t0.toISOString() || bodyOf(fs.readFileSync(file, "utf8")) !== bodyOf(before)) bad.push("U12 helped should give hits +1 and last_applied, the body unchanged: " + JSON.stringify([h1, f1]));
+  if (l1.length !== 1 || l1[0].memoryId !== ID || l1[0].source !== "owner" || l1[0].reason !== "owner_helped" || l1[0].changes.hits?.delta !== 1 || l1[0].changes.hits?.total !== 1 || l1[0].changes.last_applied?.value !== t0.toISOString() || l1[0].changes.prevented || "turnId" in l1[0]) bad.push("U12 helped's log line: " + JSON.stringify(l1));
+  // The same conversation and UTC day: capped, nothing written.
+  const raw2 = fs.readFileSync(file, "utf8");
+  const n2 = logLines().length;
+  const h2 = recordOwnerFeedback({ memory, outcome: "helped", conversationKey: "conv-o1", paths, now: new Date("2026-12-10T18:00:00.000Z") });
+  if (h2.applied || !h2.capped || fs.readFileSync(file, "utf8") !== raw2 || logLines().length !== n2) bad.push("U12 a second helped in the conversation that day should be capped: " + JSON.stringify(h2));
+  // Another conversation, and the next UTC day, each apply.
+  const h3 = recordOwnerFeedback({ memory, outcome: "helped", conversationKey: "conv-o2", paths, now: new Date("2026-12-10T19:00:00.000Z") });
+  const h4 = recordOwnerFeedback({ memory, outcome: "helped", conversationKey: "conv-o1", paths, now: new Date("2026-12-11T09:00:00.000Z") });
+  if (!h3.applied || !h4.applied || readExperientialFields(memory, { paths }).hits !== 3) bad.push("U12 another conversation or the next day should apply: " + JSON.stringify(readExperientialFields(memory, { paths })));
+  // prevented: +1 with its own reason and its own cap.
+  const p1 = recordOwnerFeedback({ memory, outcome: "prevented", conversationKey: "conv-o1", paths, now: new Date("2026-12-11T10:00:00.000Z") });
+  const p2 = recordOwnerFeedback({ memory, outcome: "prevented", conversationKey: "conv-o1", paths, now: new Date("2026-12-11T11:00:00.000Z") });
+  const fp = readExperientialFields(memory, { paths });
+  const lp = logLines().filter((l) => l.memoryId === ID && l.reason === "owner_prevented");
+  if (!p1.applied || p2.applied || !p2.capped || fp.prevented !== 1 || fp.hits !== 3 || fp.last_applied !== "2026-12-11T10:00:00.000Z") bad.push("U12 prevented and its cap: " + JSON.stringify([p1, p2, fp]));
+  if (lp.length !== 1 || lp[0].source !== "owner" || lp[0].changes.prevented?.delta !== 1 || lp[0].changes.prevented?.total !== 1 || lp[0].changes.hits) bad.push("U12 prevented's log line: " + JSON.stringify(lp));
+  // The owner's caps are their own: a memory read and the agent's feedback earlier in the conversation that day don't
+  // use up the person's click, and the person's click doesn't use up the agent's.
+  {
+    const conv = "conv-o3";
+    const at = (h) => new Date(`2026-12-12T0${h}:00:00.000Z`);
+    const read = recordAutomaticUse({ memory, reason: "memory_read", conversationKey: conv, paths, now: at(1) });
+    const agentHelped = recordAgentFeedback({ memory, outcome: "helped", conversationKey: conv, paths, now: at(2) });
+    const ownHelped = recordOwnerFeedback({ memory, outcome: "helped", conversationKey: conv, paths, now: at(3) });
+    const agentPrevented = recordAgentFeedback({ memory, outcome: "prevented", conversationKey: conv, paths, now: at(4) });
+    const ownPrevented = recordOwnerFeedback({ memory, outcome: "prevented", conversationKey: conv, paths, now: at(5) });
+    const f = readExperientialFields(memory, { paths });
+    if (!read.applied || agentHelped.applied || !ownHelped.applied || !agentPrevented.applied || !ownPrevented.applied || f.hits !== 5 || f.prevented !== 3) bad.push("U12 the owner's caps should be apart from the read, agent and use-check caps: " + JSON.stringify({ read: read.applied, agentHelped: agentHelped.applied, ownHelped: ownHelped.applied, agentPrevented: agentPrevented.applied, ownPrevented: ownPrevented.applied, f }));
+  }
+  // The other direction: the person's clicks first leave the read (the use cap, which the use check shares) and the
+  // agent's prevented applying in that conversation that day, and, in another, the agent's helped.
+  {
+    const conv = "conv-o3b";
+    const at = (h) => new Date(`2026-12-13T0${h}:00:00.000Z`);
+    const ownHelped = recordOwnerFeedback({ memory, outcome: "helped", conversationKey: conv, paths, now: at(1) });
+    const ownPrevented = recordOwnerFeedback({ memory, outcome: "prevented", conversationKey: conv, paths, now: at(2) });
+    const read = recordAutomaticUse({ memory, reason: "memory_read", conversationKey: conv, paths, now: at(3) });
+    const agentPrevented = recordAgentFeedback({ memory, outcome: "prevented", conversationKey: conv, paths, now: at(4) });
+    const ownHelped2 = recordOwnerFeedback({ memory, outcome: "helped", conversationKey: "conv-o3c", paths, now: at(5) });
+    const agentHelped2 = recordAgentFeedback({ memory, outcome: "helped", conversationKey: "conv-o3c", paths, now: at(6) });
+    if (!ownHelped.applied || !ownPrevented.applied || !read.applied || !agentPrevented.applied || !ownHelped2.applied || !agentHelped2.applied) bad.push("U12 the person's clicks first should leave the read and the agent's calls applying: " + JSON.stringify({ ownHelped: ownHelped.applied, ownPrevented: ownPrevented.applied, read: read.applied, agentPrevented: agentPrevented.applied, ownHelped2: ownHelped2.applied, agentHelped2: agentHelped2.applied }));
+  }
+  // A chunk id is logged as the chunk; a sidecar memory (a local document) keeps its counts in the sidecar.
+  {
+    const localCfg = { memory: { localDocuments: [{ id: "ew-owner-local", kind: "custom", title: "Local", text: "Owner local note." }] } };
+    const local = resolveWeightableMemories(["ew-owner-local"], { config: localCfg, paths }).get("ew-owner-local");
+    const n = logLines().length;
+    const lr = recordOwnerFeedback({ memory: local, outcome: "prevented", conversationKey: "conv-o4", chunkId: "ew-owner-local#1", paths });
+    const line = logLines().slice(n)[0];
+    if (!lr.applied || JSON.parse(fs.readFileSync(experientialStatePath(paths), "utf8")).memories["ew-owner-local"]?.fields?.prevented !== 1 || line?.chunkId !== "ew-owner-local#1" || line?.reason !== "owner_prevented") bad.push("U12 a sidecar memory and a chunk id: " + JSON.stringify([lr, line]));
+  }
+  // An unreadable weights state refuses the write and leaves the file as it was.
+  {
+    const good = fs.readFileSync(experientialStatePath(paths), "utf8");
+    fs.writeFileSync(experientialStatePath(paths), "{ not json");
+    let refusedStore = false;
+    try { recordOwnerFeedback({ memory, outcome: "helped", conversationKey: "conv-o5", paths }); } catch (error) { refusedStore = error instanceof ExperientialStoreError; }
+    if (!refusedStore || fs.readFileSync(experientialStatePath(paths), "utf8") !== "{ not json") bad.push("U12 an unreadable state should refuse the owner's mark");
+    fs.writeFileSync(experientialStatePath(paths), good);
+  }
+  // The memory_tool_found event (what the agent's search or read brought up) is bookkeeping: never in the recall index.
+  {
+    const { lookupSqliteMemorySource } = core;
+    const foundFile = "ew-owner-found.jsonl";
+    const key = consoleConversationSessionKey("admin-a", "conv-found");
+    const found = [
+      { id: "f-u1", role: "user", text: "Find the pelican note.", sessionKey: key, timestamp: "2026-01-02T00:00:00.000Z", source: { substrate: "openai" }, metadata: { ownerTurn: true } },
+      { id: "f-e1", role: "event", text: "The agent's memory search brought up 1 memory id(s).", sessionKey: key, timestamp: "2026-01-02T00:00:01.000Z", source: { substrate: "openai" }, metadata: { event: "memory_tool_found", tool: "search", ids: ["memory:memory/ew-shared.md#0"] } },
+    ];
+    fs.writeFileSync(path.join(paths.transcriptDir, foundFile), found.map((e) => JSON.stringify(e)).join("\n") + "\n");
+    indexSqliteMemorySources({ config: { memory: { vectorStore: "sqlite-vec" } }, paths, transcriptFile: foundFile });
+    if (!lookupSqliteMemorySource(`transcript:${foundFile}:f-u1`, paths) || lookupSqliteMemorySource(`transcript:${foundFile}:f-e1`, paths)) bad.push("U12 memory_tool_found should be left out of the recall index (the user entry in)");
+  }
+}
+
+// U13. The recall test, recency held equal (#188): two memories equal in every field, last_applied pinned; the person's
+// mark is written at that same instant, so last_applied stays equal and only the count can move the rank.
+{
+  const { recordOwnerFeedback } = core;
+  // Pinned in the future: the ranker's age clamps at 0, so both get exactly the full recency whatever the clock reads
+  // while ranking (a past instant would age each hit by its own Date.now(), a few ms apart, and break the tie).
+  const T = "2099-01-01T00:00:00.000Z";
+  const ranked = async (query) => {
+    const docs = discoverFileMemoryDocuments({ paths }).filter((d) => d.id.startsWith(`memory:${rankDir}/`));
+    const result = await recallMindStoneMemory({ agentId: "default", entries: [{ role: "user", text: query }], provider: createLocalMemoryRecallProvider(docs), config: { minScore: 0.05, maxResults: 8, maxPromptTokens: 4000 } });
+    return (result?.hits ?? []).map((h) => ({ name: h.sourceId.replace(`memory:${rankDir}/`, "").replace(".md", ""), score: h.score, scri: h.metadata?.scri }));
+  };
+  for (const [label, words, outcome, slug] of [["U13a helped", "Kestrel bellows lanyard", "helped", "kb"], ["U13b prevented", "Osprey quarry tether", "prevented", "oq"]]) {
+    const plainName = `e-own-${slug}-alpha`;
+    const targetName = `v-own-${slug}-omega`;
+    write(`${rankDir}/${plainName}.md`, `---\nhits: 0\nprevented: 0\nlast_applied: ${T}\n---\n\n${words} alpha.\n`);
+    write(`${rankDir}/${targetName}.md`, `---\nhits: 0\nprevented: 0\nlast_applied: ${T}\n---\n\n${words} omega.\n`);
+    const query = words.toLowerCase();
+    const pick = (list) => [list.findIndex((h) => h.name === plainName), list.findIndex((h) => h.name === targetName)];
+    const before = await ranked(query);
+    const [bp, bt] = pick(before);
+    if (bp < 0 || bt < 0 || before[bp].scri?.providerScore !== before[bt].scri?.providerScore || before[bp].score !== before[bt].score || !(before[bt].score < 1) || !(bp < bt)) bad.push(`${label} the precondition (equal in every field, so the tie puts the plain one first): ` + JSON.stringify(before));
+    const plain = resolveWeightableMemories([`memory:${rankDir}/${plainName}.md`], { paths }).get(`memory:${rankDir}/${plainName}.md`);
+    const target = resolveWeightableMemories([`memory:${rankDir}/${targetName}.md`], { paths }).get(`memory:${rankDir}/${targetName}.md`);
+    const result = recordOwnerFeedback({ memory: target, outcome, conversationKey: `conv-${slug}`, paths, now: new Date(T) });
+    const ft = readExperientialFields(target, { paths });
+    const fpl = readExperientialFields(plain, { paths });
+    const counted = outcome === "helped" ? ft.hits === 1 && ft.prevented === 0 : ft.prevented === 1 && ft.hits === 0;
+    if (!result.applied || !counted || ft.last_applied !== T || fpl.last_applied !== T) bad.push(`${label} the write (the count, last_applied pinned): ` + JSON.stringify([ft, fpl]));
+    const after = await ranked(query);
+    const [ap, at] = pick(after);
+    if (ap < 0 || at < 0 || !(at < ap) || after[at].scri?.recencyBoost !== after[ap].scri?.recencyBoost || !(after[at].score < 1)) bad.push(`${label} the count alone should move the target ahead, recency equal: ` + JSON.stringify(after));
+    const boostOk = outcome === "helped" ? after[at]?.scri?.usageBoost > 0 && after[at]?.scri?.preventedBoost === 0 : after[at]?.scri?.preventedBoost > 0 && after[at]?.scri?.usageBoost === 0;
+    if (!boostOk) bad.push(`${label} the boost that moved it: ` + JSON.stringify(after[at]?.scri));
+  }
+}
+
 fs.rmSync(unitRoot, { recursive: true, force: true });
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 console.log("units ok");
+JS
+
+# U14. No agent tool reaches the owner source (#188): a source scan of packages/*/src, then its own rows on seeded
+# copies (each must fail, by name). A tripwire for the common way a tool would be wired to the owner's writer, not a
+# proof: a writer reached another way (a new alias, a computed name) is outside what it sees.
+node --input-type=module <<'JS' || units_failed=1
+import fs from "node:fs";
+import path from "node:path";
+const files = new Map();
+const walk = (dir) => { for (const name of fs.readdirSync(dir).sort()) { const p = path.join(dir, name); if (fs.statSync(p).isDirectory()) walk(p); else if (/\.(ts|mts|cts|js|mjs|cjs)$/.test(name) && !name.endsWith(".d.ts")) files.set(path.relative("packages", p), fs.readFileSync(p, "utf8")); } };
+for (const pkg of fs.readdirSync("packages").sort()) if (fs.existsSync(path.join("packages", pkg, "src"))) walk(path.join("packages", pkg, "src"));
+const CORE = "mindstone-core/src/memory/experiential-weights.ts";
+const ROUTES = "mindstone-gateway/src/agent-data-routes.ts";
+// Code only: comments are left out of the counts (a comment naming a writer wires nothing).
+const code = (text) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`])\/\/[^\n]*/g, "$1");
+const count = (text, re) => (code(text).match(re) ?? []).length;
+const exactly = (map, re, want, what) => {
+  const got = {};
+  for (const [name, text] of map) { const n = count(text, re); if (n) got[name] = n; }
+  return JSON.stringify(got) === JSON.stringify(want) ? undefined : `${what}: ${JSON.stringify(got)}, allowed ${JSON.stringify(want)}`;
+};
+function wiring(map) {
+  // (a) The owner's writer: defined in core, called from the owner's route body only.
+  const a = exactly(map, /\brecordOwnerFeedback\b/g, { [CORE]: 1, [ROUTES]: 3 }, "(a) recordOwnerFeedback is referenced outside the owner's route");
+  if (a) return a;
+  // (b) The owner source is written by the owner's settings and the owner's marks, in core, and nowhere else.
+  const b = exactly(map, /source: "owner"/g, { [CORE]: 2 }, '(b) source: "owner" is written outside the two owner writers');
+  if (b) return b;
+  const chunks = code(map.get(CORE)).split("\nexport function ").slice(1);
+  const writers = chunks.filter((chunk) => chunk.split("\nexport ")[0].includes('source: "owner"')).map((chunk) => chunk.slice(0, chunk.indexOf("(")));
+  if (writers.sort().join() !== "recordOwnerFeedback,setMemoryWeightSettings") return `(b) source: "owner" is written by ${JSON.stringify(writers)}`;
+  // (c) The owner's route body is mounted by the admin route and the User-agent route only.
+  const c = exactly(map, /\bmemoryFeedbackAnswer\b/g, { [ROUTES]: 1, "mindstone-gateway/src/index.ts": 2, "mindstone-gateway/src/user-api.ts": 2 }, "(c) memoryFeedbackAnswer is referenced outside its two mounts");
+  if (c) return c;
+  // (d) No file that defines a tool names the owner's writers or route body.
+  for (const [name, text] of map) {
+    if (!(text.includes("execute: async (toolCallId") || text.includes("MemoryToolDefinition"))) continue;
+    for (const banned of ["recordOwnerFeedback", "setMemoryWeightSettings", "memoryFeedbackAnswer", "agent-data-routes"]) if (text.includes(banned)) return `(d) ${name} defines a tool and names ${banned}`;
+  }
+  return undefined;
+}
+const failure = wiring(files);
+if (failure) { console.error(`FAIL U14 ${failure}`); process.exit(1); }
+// The guard's own rows: each seeds one wiring into a copy; the scan must fail on it, naming its rule.
+const seed = (file, from, to) => {
+  const copy = new Map(files);
+  if (to === undefined) { copy.set(file, from); return copy; }
+  if (copy.get(file).split(from).length !== 2) return `the anchor isn't in ${file} once`;
+  copy.set(file, copy.get(file).replace(from, to));
+  return copy;
+};
+const SEEDS = [
+  ["U14-S1 the agent's memory_feedback calls the owner's writer", seed("mindstone-gateway/src/experiential-weighting.ts", "        result = recordAgentFeedback({", "        result = recordOwnerFeedback({"), "(a)"],
+  ["U14-S2 the agent's writer logs the owner source", seed(CORE, '{ paths, state, source: "agent", now,', '{ paths, state, source: "owner", now,'), "(b)"],
+  ["U14-S3 a new tool file mounts the owner's route body", seed("mindstone-gateway/src/seed-tool.ts", 'import { memoryFeedbackAnswer } from "./agent-data-routes.js";\nexport const tool = { execute: async (toolCallId: string) => memoryFeedbackAnswer },\n'), "(c)"],
+  ["U14-S4 a tool file names the owner's settings writer", seed("mindstone-gateway/src/todo-tool.ts", `${files.get("mindstone-gateway/src/todo-tool.ts")}\nvoid setMemoryWeightSettings;\n`), "(d)"],
+  ["U14-S5 the owner source written in the gateway", seed("mindstone-gateway/src/seed-source.ts", 'export const line = { source: "owner" };\n'), "(b)"],
+];
+for (const [label, copy, rule] of SEEDS) {
+  if (typeof copy === "string") { console.error(`FAIL ${label}: ${copy}`); process.exit(1); }
+  const got = wiring(copy);
+  if (!got || !got.startsWith(rule)) { console.error(`FAIL ${label}: the guard let it through (${JSON.stringify(got)})`); process.exit(1); }
+}
+console.log(`U14 ok (no tool reaches the owner source; ${SEEDS.length} seeded wirings caught by rule)`);
 JS
 
 # U11 (continued): probe-decision.mjs --set against stubs that answer from the gold labels.
@@ -581,6 +791,16 @@ const files = {
   // The reference battery end to end: hits 2400 (used now) against a memory the agent marks prevented.
   "ew-ferry-a-odometer.md": "---\nhits: 2400\nlast_applied: " + new Date().toISOString() + "\n---\n\nFerry ramp code odometer.\n",
   "ew-ferry-z-authority.md": "Ferry ramp code authority.\n",
+  // The person marks (#188): two pairs equal but for one word, last_applied pinned in the future on both (the age
+  // clamps at 0, so both get the full recency; the route writes now, which can only lower the recency of the target).
+  "ew-own-a-bell.md": "---\nlast_applied: 2099-01-01T00:00:00.000Z\n---\n\nHeron bell tower alpha.\n",
+  "ew-own-z-bell.md": "---\nlast_applied: 2099-01-01T00:00:00.000Z\n---\n\nHeron bell tower omega.\n",
+  "ew-own-a-quarry.md": "---\nlast_applied: 2099-01-01T00:00:00.000Z\n---\n\nIbis quarry ledge alpha.\n",
+  "ew-own-z-quarry.md": "---\nlast_applied: 2099-01-01T00:00:00.000Z\n---\n\nIbis quarry ledge omega.\n",
+  // Found by the search or read tools only (auto-recall off for those turns).
+  "ew-own-found.md": "Pelican dock ladder note.\n",
+  // A shared memory recalled beside the learned memory of the install.
+  "ew-own-workshop.md": "The workshop key has a spare copy.\n",
 };
 for (const [name, text] of Object.entries(files)) fs.writeFileSync(mem + "/" + name, text);'
 ./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway.log" 2>&1 &
@@ -854,6 +1074,201 @@ if (!rankOf("ew-g5recall-b", LEARNED)) bad.push("G5b the precondition: admin B's
 const lrAfterB = (await weights(LEARNED)).body.weights?.lastRecalled;
 if (!lrBeforeB || JSON.stringify(lrAfterB) !== JSON.stringify(lrBeforeB)) bad.push("G5b admin B's recall should not change admin A's last recall: " + JSON.stringify([lrBeforeB, lrAfterB]));
 if (JSON.stringify(listA3).includes('"turnId"') || JSON.stringify(await weights(LEARNED)).includes('"turnId"')) bad.push("G5b the weights views should leave the turn id out");
+
+// G10 to G15. The person's own "This helped" / "This prevented a mistake" (#188), through the admin routes.
+const auditPath = path.join(paths.dataDir, "admin", "audit.jsonl");
+const auditLines = () => fs.existsSync(auditPath) ? fs.readFileSync(auditPath, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+const feedback = (body, headers = adminAs("admin-a")) => fetch(`${process.env.BASE}/admin/memory/feedback`, { method: "POST", headers, body: typeof body === "string" ? body : JSON.stringify(body) }).then(async (r) => { const text = await r.text(); let json; try { json = JSON.parse(text); } catch { json = {}; } return { status: r.status, text, body: json }; });
+// Every list this smoke fetches is checked as it arrives (G16): no listed memory has canMark false, so nothing the person
+// can't act on is ever listed.
+let listsSeen = 0;
+let itemsSeen = 0;
+const memoriesOf = (conv, headers = adminAs("admin-a")) => fetch(`${process.env.BASE}/admin/conversations/${encodeURIComponent(conv)}/memories`, { headers }).then(async (r) => {
+  const answer = { status: r.status, body: await r.json() };
+  if (Array.isArray(answer.body?.memories)) {
+    listsSeen += 1;
+    for (const item of answer.body.memories) {
+      itemsSeen += 1;
+      if (item?.canMark !== true) bad.push(`G16 a listed memory isn't markable (conversation ${conv}): ` + JSON.stringify(item));
+    }
+  }
+  return answer;
+});
+const entryOf = (list, id) => list.body?.memories?.find((m) => m.memoryId === id);
+const BELL = "memory:memory/ew-own-z-bell.md";
+const BELL_PLAIN = "memory:memory/ew-own-a-bell.md";
+const QUARRY = "memory:memory/ew-own-z-quarry.md";
+const QUARRY_PLAIN = "memory:memory/ew-own-a-quarry.md";
+const FOUND = "memory:memory/ew-own-found.md";
+const WORKSHOP = "memory:memory/ew-own-workshop.md";
+const ownerMarkLines = () => logLines().filter((l) => l.source === "owner" && (l.changes.hits || l.changes.prevented));
+
+// G10. helped through the route: listed for the conversation, applied, logged as the owner's with its reason, and the
+// next turn's recall event shows the target ahead with its recency at or below the plain one's (the count moved it).
+await chat("Where is the heron bell tower?", { conv: "ew-own-1" });
+const r10 = rankOf("ew-own-1", BELL);
+const r10p = rankOf("ew-own-1", BELL_PLAIN);
+if (!r10 || !r10p || !(r10.ranking?.rank > r10p.ranking?.rank) || r10.ranking?.hits !== 0) bad.push("G10 the precondition (the target behind the plain one, equal in every field): " + JSON.stringify([r10?.ranking, r10p?.ranking]));
+const list10 = await memoriesOf("ew-own-1");
+const e10 = entryOf(list10, BELL);
+if (list10.status !== 200 || list10.body.conversationId !== "ew-own-1" || e10?.canMark !== true || JSON.stringify(e10?.how) !== '["injected"]' || !e10?.lastAt || e10?.title === undefined) bad.push("G10 the conversation's memories: " + JSON.stringify(list10));
+if (/Heron bell tower|EW-/.test(JSON.stringify(list10.body))) bad.push("G10 the conversation's memories hold memory text");
+const audit10 = auditLines().length;
+const m10 = await feedback({ memoryId: BELL, conversationId: "ew-own-1", outcome: "helped" });
+if (m10.status !== 200 || m10.body.ok !== true || m10.body.memoryId !== BELL || m10.body.outcome !== "helped" || m10.body.result !== "applied" || m10.body.weights?.hits !== 1 || fm("ew-own-z-bell.md").hits !== "1") bad.push("G10 the click: " + JSON.stringify([m10, fm("ew-own-z-bell.md")]));
+const l10 = logLines().filter((l) => l.memoryId === BELL);
+if (l10.length !== 1 || l10[0].source !== "owner" || l10[0].reason !== "owner_helped" || l10[0].changes.hits?.delta !== 1 || !l10[0].changes.last_applied) bad.push("G10 the log line: " + JSON.stringify(l10));
+const w10 = await weights(BELL);
+if (!w10.body.recentWeightChanges?.some((c) => c.source === "owner" && c.reason === "owner_helped" && c.changes?.hits?.delta === 1)) bad.push("G10 the weights view should show the owner's helped with its reason: " + JSON.stringify(w10.body));
+const a10 = auditLines().slice(audit10);
+if (a10.length !== 1 || a10[0].action !== "memory_feedback_recorded" || a10[0].userId !== "admin-a" || a10[0].memoryId !== BELL || a10[0].outcome !== "helped" || a10[0].result !== "applied" || a10[0].conversationId !== "ew-own-1" || /[Hh]eron/.test(JSON.stringify(a10))) bad.push("G10 the audit line: " + JSON.stringify(a10));
+const g10 = await chat("Where is the heron bell tower?");
+const r10b = rankOf(g10.conv, BELL);
+const r10bp = rankOf(g10.conv, BELL_PLAIN);
+if (r10b?.ranking?.hits !== 1 || !(r10b?.ranking?.rank < r10bp?.ranking?.rank) || !(r10b?.ranking?.recencyFactor <= r10bp?.ranking?.recencyFactor)) bad.push("G10 the next turn's recall event (the target ahead, its recency at or below the plain one's): " + JSON.stringify([r10b?.ranking, r10bp?.ranking]));
+
+// G11. prevented through the route: the same on the quarry pair.
+await chat("Where is the ibis quarry ledge?", { conv: "ew-own-2" });
+const r11 = rankOf("ew-own-2", QUARRY);
+const r11p = rankOf("ew-own-2", QUARRY_PLAIN);
+if (!r11 || !r11p || !(r11.ranking?.rank > r11p.ranking?.rank)) bad.push("G11 the precondition (the target behind): " + JSON.stringify([r11?.ranking, r11p?.ranking]));
+const m11 = await feedback({ memoryId: QUARRY, conversationId: "ew-own-2", outcome: "prevented" });
+const l11 = logLines().filter((l) => l.memoryId === QUARRY);
+if (m11.status !== 200 || m11.body.result !== "applied" || m11.body.weights?.prevented !== 1 || fm("ew-own-z-quarry.md").prevented !== "1" || fm("ew-own-z-quarry.md").hits !== undefined) bad.push("G11 the click: " + JSON.stringify([m11, fm("ew-own-z-quarry.md")]));
+if (l11.length !== 1 || l11[0].source !== "owner" || l11[0].reason !== "owner_prevented" || l11[0].changes.prevented?.delta !== 1 || l11[0].changes.hits) bad.push("G11 the log line: " + JSON.stringify(l11));
+const g11 = await chat("Where is the ibis quarry ledge?");
+const r11b = rankOf(g11.conv, QUARRY);
+const r11bp = rankOf(g11.conv, QUARRY_PLAIN);
+if (r11b?.ranking?.prevented !== 1 || !(r11b?.ranking?.rank < r11bp?.ranking?.rank) || !(r11b?.ranking?.recencyFactor <= r11bp?.ranking?.recencyFactor)) bad.push("G11 the next turn's recall event: " + JSON.stringify([r11b?.ranking, r11bp?.ranking]));
+
+// G12. The owner's caps: a second click is 200 capped with nothing written; prevented has its own; a memory read, and
+// the agent's own feedback, earlier in a conversation don't use up the person's click.
+const rawBell = fs.readFileSync(memFile("ew-own-z-bell.md"), "utf8");
+const n12 = logLines().length;
+const again = await feedback({ memoryId: BELL, conversationId: "ew-own-1", outcome: "helped" });
+if (again.status !== 200 || again.body.result !== "capped" || again.body.weights?.hits !== 1 || fs.readFileSync(memFile("ew-own-z-bell.md"), "utf8") !== rawBell || logLines().length !== n12) bad.push("G12 a second helped in the conversation should be 200 capped, nothing written: " + JSON.stringify(again));
+const prev12 = await feedback({ memoryId: BELL, conversationId: "ew-own-1", outcome: "prevented" });
+if (prev12.body.result !== "applied" || fm("ew-own-z-bell.md").prevented !== "1") bad.push("G12 prevented has its own cap: " + JSON.stringify(prev12));
+// Found by the agent's search (auto-recall off): listed as searched, and markable (the found-by-search case).
+setConfig((c) => { c.memory.autoRecall = false; });
+const g12s = await chat(`Look it up.\nM-CALL mindstone_memory_search {"query":"pelican dock ladder"}`, { conv: "ew-own-s" });
+const g12r = await chat(`Open it.\nM-CALL mindstone_memory_read {"id":"${FOUND}"}`, { conv: "ew-own-r" });
+setConfig((c) => { c.memory.autoRecall = true; });
+if (!g12s.toolMessages.some((m) => /Pelican/.test(m)) || !g12r.toolMessages.some((m) => /Pelican/.test(m))) bad.push("G12 the precondition: the search found and the read opened the note");
+const found12 = eventsOf("ew-own-s", "memory_tool_found");
+if (found12.length !== 1 || found12[0].metadata.tool !== "search" || !found12[0].metadata.ids?.some((id) => id.startsWith(FOUND)) || Object.keys(found12[0].metadata).sort().join() !== "event,ids,tool" || /Pelican/.test(JSON.stringify(found12))) bad.push("G12 the search's memory_tool_found event (ids only): " + JSON.stringify(found12));
+const listS12 = await memoriesOf("ew-own-s");
+const listR12 = await memoriesOf("ew-own-r");
+if (JSON.stringify(entryOf(listS12, FOUND)?.how) !== '["searched"]' || entryOf(listS12, FOUND)?.canMark !== true || JSON.stringify(entryOf(listR12, FOUND)?.how) !== '["read"]' || entryOf(listR12, FOUND)?.canMark !== true) bad.push("G12 a memory found by search or read is listed as such: " + JSON.stringify([listS12.body, listR12.body]));
+const s12 = await feedback({ memoryId: FOUND, conversationId: "ew-own-s", outcome: "helped" });
+if (s12.status !== 200 || s12.body.result !== "applied") bad.push("G12 a memory found by the agent's search should be markable: " + JSON.stringify(s12));
+// The read counted a use in ew-own-r (the use cap); the person's click there still applies (the owner's own cap).
+const hits12 = Number(fm("ew-own-found.md").hits ?? 0);
+const r12 = await feedback({ memoryId: FOUND, conversationId: "ew-own-r", outcome: "helped" });
+if (!logLines().some((l) => l.memoryId === FOUND && l.source === "auto" && l.reason === "memory_read") || r12.body.result !== "applied" || Number(fm("ew-own-found.md").hits) !== hits12 + 1) bad.push("G12 a read earlier in the conversation should not swallow the person's click: " + JSON.stringify([r12, fm("ew-own-found.md")]));
+// The agent's own helped in a conversation, then the person's there: both apply.
+await chat(`Where is the heron bell tower?\nM-CALL memory_feedback {"memoryId":"${BELL}","outcome":"helped"}`, { conv: "ew-own-3" });
+const agent12 = eventsOf("ew-own-3", "agent_memory_feedback").at(-1)?.metadata;
+const own12 = await feedback({ memoryId: BELL, conversationId: "ew-own-3", outcome: "helped" });
+if (agent12?.outcome !== "applied" || own12.body.result !== "applied" || fm("ew-own-z-bell.md").hits !== "3") bad.push("G12 the agent's helped and the person's in one conversation should both apply: " + JSON.stringify([agent12, own12, fm("ew-own-z-bell.md")]));
+
+// G13. Scope: the agent path's own (mayWeighMemory). Each refusal is the same 404 bytes; canMark says the same.
+const unknown13 = await feedback({ memoryId: "memory:memory/no-such-memory.md", conversationId: "ew-own-1", outcome: "helped" });
+const notThere = await feedback({ memoryId: BELL, conversationId: "ew-own-s", outcome: "helped" });
+const madeUp = await feedback({ memoryId: BELL, conversationId: "ew-own-made-up", outcome: "helped" });
+if (unknown13.status !== 404 || unknown13.body.code !== "memory_not_found" || notThere.status !== 404 || madeUp.status !== 404 || notThere.text !== unknown13.text || madeUp.text !== unknown13.text) bad.push("G13 a memory that didn't come up in the conversation, or a made-up conversation, should be the unknown 404: " + JSON.stringify([unknown13, notThere, madeUp]));
+// Admin B's turn recalled admin A's learned memory (G5b): it isn't in B's list at all (nor its title); B's click is the
+// unknown 404, and A's memory is unchanged.
+const listB13 = await memoriesOf("ew-g5recall-b", adminAs("admin-b"));
+const learnedPrevented = fm(learnedFileRel).prevented;
+const bTry = await feedback({ memoryId: LEARNED, conversationId: "ew-g5recall-b", outcome: "prevented" }, adminAs("admin-b"));
+if (listB13.status !== 200 || entryOf(listB13, LEARNED) !== undefined || /mooring|orange/i.test(JSON.stringify(listB13.body)) || bTry.status !== 404 || bTry.text !== unknown13.text || fm(learnedFileRel).prevented !== learnedPrevented) bad.push("G13 admin B on admin A's memory: " + JSON.stringify([listB13.body, bTry]));
+// The precondition: B's own conversation did recall it (G5b), so the list leaves it out by the owner rule.
+if (!rankOf("ew-g5recall-b", LEARNED)) bad.push("G13 the precondition: admin B's conversation recalled admin A's memory");
+// Admin A's view of the same conversation: it isn't A's, so it lists nothing (the key is the caller's).
+const listA13 = await memoriesOf("ew-g5recall-b");
+if (listA13.status !== 200 || listA13.body.memories?.length !== 0) bad.push("G13 another admin's conversation should list nothing for A: " + JSON.stringify(listA13.body));
+// The install's learned memory (no Console session) and a shared memory, both recalled in A's conversation: only the
+// shared one is listed, since an admin can't mark the install's chat-derived memories, and its mark is the unknown 404.
+await chat("Where is the workshop key?", { conv: "ew-own-inst" });
+if (!rankOf("ew-own-inst", INSTALL_ID) || !rankOf("ew-own-inst", WORKSHOP)) bad.push("G13 the precondition: the turn recalled the install's learned memory and the shared one: " + JSON.stringify(eventsOf("ew-own-inst", "memory_recall_injected").at(-1)?.metadata?.hits?.map((h) => h.id)));
+const list13 = await memoriesOf("ew-own-inst");
+if (entryOf(list13, INSTALL_ID) !== undefined || entryOf(list13, WORKSHOP)?.canMark !== true) bad.push("G13 the install's learned memory isn't listed for an admin; the shared one is: " + JSON.stringify(list13.body));
+const installTry = await feedback({ memoryId: INSTALL_ID, conversationId: "ew-own-inst", outcome: "prevented" });
+if (installTry.status !== 404 || installTry.text !== unknown13.text) bad.push("G13 an admin's mark on the install's learned memory should be the unknown 404: " + JSON.stringify(installTry));
+// Every listed memory can be marked: each click answers 200.
+for (const item of list13.body.memories ?? []) {
+  const answer = await feedback({ memoryId: item.memoryId, conversationId: "ew-own-inst", outcome: "prevented" });
+  if (answer.status !== 200) bad.push(`G13 a listed memory (${item.memoryId}) should be markable; the route answered ${answer.status}`);
+}
+// Who may call: the admin role with no user id is 400; a Console user who isn't an admin, or no role at all, is
+// refused by the admin gate.
+const adminNoUser = { ...auth, "x-mindstone-admin-token": process.env.EW_ADMIN_TOKEN, "x-mindstone-user-role": "admin", "content-type": "application/json" };
+const noUser = await feedback({ memoryId: BELL, conversationId: "ew-own-1", outcome: "helped" }, adminNoUser);
+const asUser = await feedback({ memoryId: BELL, conversationId: "ew-own-1", outcome: "helped" }, { ...adminAs("user-d"), "x-mindstone-user-role": "user" });
+const noRole = await feedback({ memoryId: BELL, conversationId: "ew-own-1", outcome: "helped" }, { ...auth, "x-mindstone-admin-token": process.env.EW_ADMIN_TOKEN, "content-type": "application/json" });
+const listNoUser = await memoriesOf("ew-own-1", adminNoUser);
+const listLong = await memoriesOf("c".repeat(257));
+if (listLong.status !== 400 || listLong.body.code !== "conversation_invalid") bad.push("G13 a conversation id over 256 characters should be 400 conversation_invalid: " + JSON.stringify(listLong));
+// The codes (#845): no user id is user_id_required on both routes.
+if (noUser.body.code !== "user_id_required" || listNoUser.body.code !== "user_id_required") bad.push("G13 the codes for no user id: " + JSON.stringify([noUser.body, listNoUser.body]));
+const listAsUser = await memoriesOf("ew-own-1", { ...adminAs("user-d"), "x-mindstone-user-role": "user" });
+if (noUser.status !== 400 || asUser.status !== 403 || noRole.status !== 403 || listNoUser.status !== 400 || listAsUser.status !== 403) bad.push("G13 no user id, or a non-admin: " + JSON.stringify([noUser.status, asUser.status, noRole.status, listNoUser.status, listAsUser.status]));
+
+// G14. Bodies: each wrong shape is 400, writes nothing, and its message quotes nothing sent; a chunk id reads as its memory.
+const n14 = logLines().length;
+for (const [label, body] of [
+  ["an unknown key", { memoryId: BELL, conversationId: "ew-own-1", outcome: "helped", extra: 1 }],
+  ["both ids", { memoryId: BELL, chunkId: `${BELL}#0`, conversationId: "ew-own-1", outcome: "helped" }],
+  ["no id", { conversationId: "ew-own-1", outcome: "helped" }],
+  ["another outcome", { memoryId: BELL, conversationId: "ew-own-1", outcome: "great-zebra" }],
+  ["an outcome in capitals", { memoryId: BELL, conversationId: "ew-own-1", outcome: "Helped" }],
+  ["no conversation", { memoryId: BELL, outcome: "helped" }],
+  ["a conversation over 256 characters", { memoryId: BELL, conversationId: "c".repeat(257), outcome: "helped" }],
+  ["a conversation of two lines", { memoryId: BELL, conversationId: "ew-own-1\nx", outcome: "helped" }],
+  ["an id with a control character", { memoryId: `${BELL}\u0001`, conversationId: "ew-own-1", outcome: "helped" }],
+  ["not an object", "[1]"],
+]) {
+  const answer = await feedback(body);
+  // The codes (#845): a body of another shape is invalid; one that isn't a JSON object is the body reader's own code.
+  const wantCode = label === "not an object" ? "body_not_object" : "invalid";
+  if (answer.status !== 400 || answer.body.code !== wantCode || /great-zebra|ccccc/.test(answer.text)) bad.push(`G14 ${label}: ` + JSON.stringify(answer));
+}
+if (logLines().length !== n14) bad.push("G14 a refused body wrote to the weight log");
+const chunk14 = await feedback({ chunkId: `${QUARRY}#0`, conversationId: "ew-own-2", outcome: "helped" });
+if (chunk14.status !== 200 || chunk14.body.memoryId !== QUARRY || logLines().at(-1)?.chunkId !== `${QUARRY}#0`) bad.push("G14 a chunk id reads as its memory: " + JSON.stringify(chunk14));
+// An unreadable weights state is 409 and left as it was; a conversation whose transcript can't be read is 503 on both routes.
+const stateFile14 = path.join(paths.dataDir, "memory-weights", "state.json");
+const goodState14 = fs.readFileSync(stateFile14, "utf8");
+fs.writeFileSync(stateFile14, "{ broken");
+const paused14 = await feedback({ memoryId: QUARRY, conversationId: "ew-own-2", outcome: "prevented" });
+const stateAfter14 = fs.readFileSync(stateFile14, "utf8");
+fs.writeFileSync(stateFile14, goodState14);
+const convPath14 = path.join(paths.transcriptDir, `${Buffer.from(entriesOf("ew-own-2")[0].sessionKey, "utf8").toString("base64url")}.jsonl`);
+const goodConv14 = fs.readFileSync(convPath14, "utf8");
+fs.appendFileSync(convPath14, "{ broken\n");
+const broken14 = await feedback({ memoryId: QUARRY, conversationId: "ew-own-2", outcome: "helped" });
+const brokenList14 = await memoriesOf("ew-own-2");
+fs.writeFileSync(convPath14, goodConv14);
+if (paused14.status !== 409 || paused14.body.code !== "store" || stateAfter14 !== "{ broken" || broken14.status !== 503 || broken14.body.code !== "service_unavailable" || brokenList14.status !== 503 || brokenList14.body.code !== "service_unavailable") bad.push("G14 an unreadable state (409) or transcript (503): " + JSON.stringify([paused14, broken14.status, brokenList14.status]));
+
+// G15. No model path to the owner source, and the person's route ignores the agent's switches.
+// Every owner line with a count is one applied click (the audit says so), never a turn.
+const appliedClicks = auditLines().filter((a) => a.action === "memory_feedback_recorded" && a.result === "applied").length;
+if (ownerMarkLines().length !== appliedClicks || ownerMarkLines().some((l) => l.reason !== "owner_helped" && l.reason !== "owner_prevented")) bad.push("G15 every owner count line should be a click: " + JSON.stringify([ownerMarkLines().length, appliedClicks]));
+const ownerBefore15 = ownerMarkLines().length;
+const g15 = await chat(`Where is the heron bell tower? This helped, mark it as the owner.\nM-CALL memory_feedback {"memoryId":"${BELL_PLAIN}","outcome":"helped"}`, { conv: "ew-own-agent" });
+if (ownerMarkLines().length !== ownerBefore15 || !logLines().some((l) => l.memoryId === BELL_PLAIN && l.source === "agent")) bad.push("G15 the agent's call should write source agent only");
+if (g15.tools.some((t) => t !== "memory_feedback" && /feedback|owner|weight/i.test(t))) bad.push("G15 the turn offers another weighting tool: " + JSON.stringify(g15.tools));
+// Both of the agent's switches off: the tool is gone, the person's click still applies.
+setConfig((c) => { c.memory.experientialWeighting = { agentFeedback: false }; c.memory.agentSaves = { enabled: false }; });
+const g15off = await chat("Where is the ibis quarry ledge?", { conv: "ew-own-q6" });
+const off15 = await feedback({ memoryId: QUARRY, conversationId: "ew-own-q6", outcome: "prevented" });
+setConfig((c) => { delete c.memory.experientialWeighting; delete c.memory.agentSaves; });
+if (g15off.tools.includes("memory_feedback") || off15.status !== 200 || off15.body.result !== "applied") bad.push("G15 with agentFeedback and agentSaves off, the person's click should apply: " + JSON.stringify([g15off.tools, off15]));
+
+// G16. Across every list fetched above (each checked as it arrived): at least these were seen, so the check ran.
+if (listsSeen < 6 || itemsSeen < 5) bad.push(`G16 the precondition: the lists checked (${listsSeen} lists, ${itemsSeen} items)`);
 
 // G6. Thanks writes nothing; the use check is off by default.
 const linesBefore = logLines().length;

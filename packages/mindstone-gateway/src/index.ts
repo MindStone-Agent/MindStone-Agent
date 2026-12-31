@@ -113,7 +113,7 @@ import {
 import { finishRemovalsAtStart, handleUserRequest, type UserApiDeps } from "./user-api.js";
 import { drainStoreWork, holdStoreFor, inLiveStore, releaseHolds, storeLive, testTurnPause } from "./store-work.js";
 import { confirmTeamsLinkCode, discardTeamsLinkCodes, teamsAgentCommandIn, teamsLinkCodesWithin, setTeamsLinkAgent, refreshTeamsLinkRole, listTeamsLinks, noteTeamsLinkConversation, removeTeamsLinksOfUser, resolveTeamsLink, teamsConversationPart, teamsDefaultAgentId, teamsLinkCodeIn, TeamsLinksError, type TeamsLink, type TeamsLinkRole } from "./teams-links.js";
-import { conversationIdOf, conversationTurnKey, learnedListAnswer, learnedUndoAnswer, memorySettingsAnswer, memoryWeightsAnswer, planAnswer, workingNoteAnswer, type AgentDataStore, type LoadedConfig, type WorkingNoteSettings } from "./agent-data-routes.js";
+import { conversationIdOf, conversationMemoriesAnswer, conversationTurnKey, learnedListAnswer, learnedUndoAnswer, memoryFeedbackAnswer, memorySettingsAnswer, memoryWeightsAnswer, planAnswer, workingNoteAnswer, type AgentDataStore, type LoadedConfig, type WorkingNoteSettings } from "./agent-data-routes.js";
 import { handleAdminAgentsRequest, nameOf, type AdminAgentsContext, type AdminAgentsDeps, type AdminModelListing } from "./agents-api.js";
 import { handleAdminAgentsWrite, refusalOf, renameConfiguredAgent, type AdminAgentsWriteDeps } from "./agents-write.js";
 import { adminAgentsWriteDepsWithLock, withAdminWriteLock } from "./admin-write-lock.js";
@@ -352,6 +352,7 @@ import {
   mayWeighMemory,
   consoleUserOwnerKey,
   consoleSessionKeyPart,
+  MEMORY_TOOL_FOUND_EVENT,
   weightingCallerKey,
   memoryOwnerKeyOfSession,
   recordLastRecalled,
@@ -4439,6 +4440,11 @@ async function runConfiguredRouteUncounted(input: {
         onRead: (documentId) => {
           countMemoryRead({ config: input.config, paths: agentPaths, sessionKey: input.sessionKey, callerKey: weightingCallerKeyOfTurn(input.metadata), documentId, ...(currentTurnOwnerEntryId(entries) ? { turnId: currentTurnOwnerEntryId(entries)! } : {}) });
         },
+        // The person's own marks (#188): which memories the agent's search showed or its read opened in this
+        // conversation, ids only, so the person can mark one (agent-data-routes.ts, conversationMemories).
+        onFound: (found) => {
+          appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: `The agent's memory ${found.tool} brought up ${found.ids.length} memory id(s).`, runId: run.id, source, metadata: { event: MEMORY_TOOL_FOUND_EVENT, tool: found.tool, ids: found.ids } }, { paths: agentPaths });
+        },
       }),
       // kb_search (#342 item 7): the knowledge bases this turn's recall would use, for the audiences KB recall serves.
       ...kbSearchToolsForTurn({
@@ -6187,6 +6193,26 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     const answer = memoryWeightsAnswer(data.store, { config: gateConfig.config, viewerKey: consoleUserOwnerKey(userId), id: url.searchParams.get("id") ?? "" });
+    sendJson(res, answer.status, answer.body);
+    return;
+  }
+  const conversationMemoriesPath = /^\/admin\/conversations\/([^/]+)\/memories$/.exec(url.pathname);
+  if (req.method === "GET" && conversationMemoriesPath) {
+    // The memories that came up in one of the asking admin's conversations (#188): recalled into a turn, shown by the
+    // agent's memory search or opened by its read, each with whether they may mark it. Read only. The default store
+    // only, through the one sink (#531): a User agent's are on /user/agents/<ua-id>/conversations/<id>/memories.
+    const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
+    if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
+    if (gateConfig.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const conversationId = conversationIdOf(conversationMemoriesPath[1]!);
+    if (!userId || conversationId === undefined) {
+      sendJson(res, 400, { ok: false, error: "a conversation's memories need x-mindstone-user-id and a conversation id", code: !userId ? "user_id_required" : "conversation_invalid" });
+      return;
+    }
+    const answer = conversationMemoriesAnswer(data.store, { conversationId, userId, config: gateConfig.config, classification: classificationPolicyFor(gateConfig.config) });
     sendJson(res, answer.status, answer.body);
     return;
   }
@@ -8532,6 +8558,25 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const body = await readAdminBody(req, res);
     if (!body) return;
     const answer = await memorySettingsAnswer(data.store, { body, viewerKey: consoleUserOwnerKey(userId), withLock: withAdminWriteLock, loadConfig: () => adminConfigUnderLock(configPath), hold: () => true, unavailable: AGENT_UNAVAILABLE_BODY });
+    if (answer.audit) appendAdminAudit(paths.dataDir, { userId, ...answer.audit });
+    sendJson(res, answer.status, answer.body);
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/admin/memory/feedback") {
+    // A person's own "This helped" or "This prevented a mistake" on a memory that came up in one of their conversations
+    // (#188): the agent's memory_feedback scope (the forwarded admin's own key), the owner's own caps. Free (no advanced
+    // permission). The default store only, through the one sink (#531): a User agent's are marked on its owner's
+    // /user/agents/<ua-id>/memory/feedback.
+    const data = agentDataStore({ surface: "admin", agentId: DEFAULT_AGENT_ID, config: gateConfig.config, caller: turnCallerOf(forwardedUser(req), roleHeaderSentOf(req)), consoleUser: { userId, owner: requestAudience(req) === "owner" } });
+    if (!data.ok) return sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
+    if (!userId) {
+      sendJson(res, 400, { ok: false, error: "marking a memory needs x-mindstone-user-id", code: "user_id_required" });
+      return;
+    }
+    const body = await readAdminBody(req, res);
+    if (!body) return;
+    const answer = await memoryFeedbackAnswer(data.store, { body, userId, classification: classificationPolicyFor, withLock: withAdminWriteLock, loadConfig: () => adminConfigUnderLock(configPath), hold: () => true, unavailable: AGENT_UNAVAILABLE_BODY });
     if (answer.audit) appendAdminAudit(paths.dataDir, { userId, ...answer.audit });
     sendJson(res, answer.status, answer.body);
     return;
