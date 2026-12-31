@@ -61,11 +61,11 @@
 #        digest is hex from a 2xx at the decisions' own server root, else unknown; a slice that can't be sent whole is
 #        a named error that fails line 8.)
 #   WP4. The maintainer still needs implicit learning (no default changes).
-#   WP8. The doc and the CHANGELOG state the set's path, its size and every bar line; the doc states the probe's limit on
-#        a message holding a quote and the owner's rule (WP2 checks the one-rule-per-message structure behind it). The
-#        CHANGELOG entry is found under Unreleased or in the released section that holds it (#888); small CHANGELOG
-#        texts show the entry under Unreleased and under a release heading passing, and none, or one only in the
-#        intro, failing.
+#   WP8. The doc states the set's path, its size, every bar line and the probe's limit on a message holding a quote and
+#        the owner's rule (WP2 checks the one-rule-per-message structure behind it); the CHANGELOG entry states the path
+#        and size. The CHANGELOG entry is found under Unreleased or in the released section that holds it (#888); small
+#        CHANGELOG texts show the entry under Unreleased and under a release heading passing, and none, one only in the
+#        intro (also an intro that quotes the Unreleased heading), and the entry with a stale count, failing.
 #   WN_UNITS_ONLY=1 stops after the units and the WP rows (no gateway); SMOKE_SKIP_BUILD=1 skips the build.
 # Binds gateway port base+94 and the probe stubs' ports base+154, base+155, base+158 and base+159; the gateway's model
 # stub picks a free port.
@@ -1062,7 +1062,7 @@ await stub.close();
   if (!workingNoteSettings({ routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true } } }).on) bad.push("WP4 control: with implicit learning on it runs");
 }
 
-// WP8. The doc and the CHANGELOG state the set's path, its size and every bar line.
+// WP8. The doc states the set's path, its size, every bar line and the probe's limit; the CHANGELOG entry states the path and size.
 {
   const doc = fs.readFileSync("docs/refactor/MEMORY_STRATEGY.md", "utf8");
   const para = doc.split("\n").find((line) => line.startsWith("**The maintainer's probe set.**")) ?? "";
@@ -1090,6 +1090,8 @@ await stub.close();
     ["the entry under a release heading passes", `${intro}${U}\n\n## [0.3.24-beta] - 2026-12-30\n\n### Added\n${entry}\n\n## [0.3.23-beta] - 2026-12-29\n\n### Added\n- another entry\n`, true],
     ["a CHANGELOG without the entry fails", `${intro}${U}\n\n## [0.3.24-beta] - 2026-12-30\n\n### Added\n- another entry\n`, false],
     ["the entry only in the intro above Unreleased fails", `# Changelog\n\n${entry}\n\n${U}\n\n## [0.3.24-beta] - 2026-12-30\n\n### Added\n- another entry\n`, false],
+    ["the entry in an intro that quotes the Unreleased heading fails", `# Changelog\n\nEach entry goes under \`${U}\` first.\n\n${entry}\n\n${U}\n\n## [0.3.24-beta] - 2026-12-30\n\n### Added\n- another entry\n`, false],
+    ["the entry with a stale slice count fails", `${intro}${U}\n\n## [0.3.24-beta] - 2026-12-30\n\n### Added\n${entry.replace(`${set.cases.length} slices`, `${set.cases.length + 1} slices`)}\n`, false],
   ];
   for (const [label, text, want] of shapes) if (changelogStatesTheSet(text) !== want) bad.push(`WP8 ${label}`);
 }

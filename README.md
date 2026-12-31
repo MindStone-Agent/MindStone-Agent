@@ -1302,11 +1302,16 @@ npm run build:mindstone
 Run this before every merge:
 
 ```bash
-npm ci && npm run build:pi && npm run build:mindstone && CI=1 npm run check:mutation-anchors && npm run check:port-listeners
+npm ci && npm run build:pi && npm run build:mindstone && CI=1 npm run check:mutation-anchors && npm run check:port-listeners && npm run check:changelog-readers
 ```
 
-Both checks run at every merged head. `check:port-listeners` (#705, #863; see "A host that runs the smokes" below)
+All three checks run at every merged head. `check:port-listeners` (#705, #863; see "A host that runs the smokes" below)
 fails when a smoke that looks up a port isn't on its list, so a new one is caught in the PR that adds it.
+
+`check:changelog-readers` (#888) fails when a code file under `scripts/` names the CHANGELOG's Unreleased heading, or
+names `CHANGELOG.md` without reading it through `scripts/lib/changelog-sections.mjs`, the one reader, which looks in
+Unreleased and every released section. Its `--selftest` shows it firing on seeded scripts. It needs no build and takes
+under a second.
 
 `check:mutation-anchors` (#610) runs every `scripts/smoke-*-mutation.sh` with `MUTATION_ANCHORS_ONLY=1`: each suite builds
 nothing and runs no smoke, applies each mutant's edits to a scratch copy through its own parsing, and names every

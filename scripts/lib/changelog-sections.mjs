@@ -7,10 +7,14 @@
 /** The heading the CHANGELOG's unreleased entries sit under. */
 export const UNRELEASED_HEADING = "## [Unreleased]";
 
-/** Unreleased and each released section of a CHANGELOG text, in order, each starting at its "## [" heading. */
+/**
+ * Unreleased and each released section of a CHANGELOG text, in order, each starting at a line that begins "## ["
+ * (a code fence isn't recognized). Unreleased is its heading at the start of a line, so an intro that quotes the
+ * heading doesn't start a section.
+ */
 export function changelogSections(text) {
-  const start = text.indexOf(UNRELEASED_HEADING);
-  return start < 0 ? [] : text.slice(start).split(/\n(?=## \[)/);
+  const heading = /^## \[Unreleased\]/m.exec(text);
+  return heading ? text.slice(heading.index).split(/\n(?=## \[)/) : [];
 }
 
 /** Everything from Unreleased to the end of the file: Unreleased and every released section, as one text. */

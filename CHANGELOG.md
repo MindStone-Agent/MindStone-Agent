@@ -7,7 +7,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ## [Unreleased]
 
 ### Fixed
-- **The working-note smoke's CHANGELOG row passes after a release (#888).** WP8 in `scripts/smoke-working-note.sh` read the working-note probe set's entry from Unreleased alone, so the 0.3.24-beta release, which moved that entry into its own section, turned the smoke red. It now finds the entry under Unreleased or in the released section that holds it, through `scripts/lib/changelog-sections.mjs`, which `scripts/check-local-provider-key-fix-docs.mjs` now uses too. `npm run check:changelog-readers` fails when any other script under `scripts/` names the Unreleased heading itself, and its `--selftest` shows it firing on seeded scripts.
+- **The working-note smoke's CHANGELOG row passes after a release (#888).** WP8 in `scripts/smoke-working-note.sh` read the working-note probe set's entry from Unreleased alone, so the 0.3.24-beta release, which moved that entry into its own section, turned the smoke red. It now finds the entry under Unreleased or in the released section that holds it, through `scripts/lib/changelog-sections.mjs`, which `scripts/check-local-provider-key-fix-docs.mjs` now uses too. `npm run check:changelog-readers`, now part of README's "Before merge" command, fails when a code file under `scripts/` names the Unreleased heading itself, or names `CHANGELOG.md` without reading it through that helper (a short list names the files that mention it without reading it), and its `--selftest` shows it firing on seeded scripts.
 
 ## [0.3.24-beta] - 2026-12-30
 
