@@ -173,7 +173,8 @@ mutate "${LOAD}" '  if (loaded.config) {
   }'
 run_mutant R1p "L a config that loads replaces the last one: the old token is refused" "L a config that loads replaces the last one: the new token is accepted"
 mutate "${GATEWAY}" '  if (!loadedConfig.config) {
-    sendJson(res, 503, { ok: false, error: NO_CONFIG_LOADED });
+    // #845: the code on /admin and /user only; other paths answer as they always have.
+    sendJson(res, 503, { ok: false, error: NO_CONFIG_LOADED, ...(codedApiResponses.has(res) ? { code: "config_not_loaded" } : {}) });
     return false;
   }
 ' ''

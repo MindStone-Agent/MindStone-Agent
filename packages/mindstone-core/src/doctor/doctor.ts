@@ -18,6 +18,7 @@ import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
 import { displayEmbeddingUrl, hostSetOllamaEmbeddingAddress, openAiEmbeddingAddressElsewhere, OPENAI_BASE_URL_NOT_READ, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingSwitch, experientialStateProblem, useCheckMeasurements, type UseCheckDoctorReading } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
+import { measuredDigestStatusText } from "../decision/measured-digests.js";
 import { USER_AGENT_ID_PREFIX, agentIdCaseTwins, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
 import { unlistedUserAgentFolders } from "../paths/user-agent-index.js";
 import { agentFolderIn } from "../paths/agent-folder.js";
@@ -937,22 +938,14 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   if (stateProblem) {
     check(checks, "warn", "memory.experientialWeighting.state", "Experiential weighting is paused: its state file can't be read", `${stateProblem}. No memory read, memory_feedback call or use check changes a weight until <dataDir>/memory-weights/state.json is fixed or moved aside (moving it aside loses the transcript chunks' and local documents' counts and the day's caps).`);
   }
-  // The digests the use check is measured on (its entries in the shared table, decision/measured-digests.ts).
+  // The digests the use check is measured on (its entries in the shared table, decision/measured-digests.ts), and the
+  // decision model's digest against them, in the shared table's words (measuredDigestStatusText).
   const useCheckTable = useCheckMeasurements();
   const measuredText = useCheckTable.length
-    ? `the measured digests: ${useCheckTable.map((e) => `${e.tag} ${e.digest.slice(0, 12)} (${Object.keys(e.groups ?? {}).join(" and ")})`).join("; ")}`
+    ? `measured: ${useCheckTable.map((e) => `${e.tag} ${e.digest.slice(0, 12)}`).join("; ")}`
     : "no decision model's digest has passed the use check's measurement yet";
   const reading = options.useCheckDigest;
-  const digestOf = (r: UseCheckDoctorReading | undefined) => (r?.digest ? `digest ${r.digest.slice(0, 12)}` : r?.error ? `digest unreadable: ${r.error}` : "digest not read");
-  const measuredOf = (digest: string | undefined) => {
-    const entry = useCheckTable.find((e) => e.digest === digest);
-    if (!entry) return "";
-    const g = (name: "recall" | "search") => {
-      const c = entry.groups?.[name]?.counts;
-      return c ? `${name === "recall" ? "recalled and read memories" : "search hits"}: ${c.falseUses} false uses of ${c.notUses}, ${c.found} of ${c.goldUses} uses found` : undefined;
-    };
-    return `${[g("recall"), g("search")].filter(Boolean).join("; ")}; each twice, at commit ${entry.commit.slice(0, 12)}`;
-  };
+  const statusText = (r: UseCheckDoctorReading, group: "recall" | "search") => measuredDigestStatusText(r.status[group], "the use check");
   const asks = "after an owner's reply, each memory the turn showed the agent (injected by auto-recall, shown by its memory search or read) is asked whether the reply used it and depended on it, and only a certain yes to both, not an echo of the owner's own words, counts as a use";
   if (weighting.unlistedSwitch !== undefined) {
     // A value the docs don't list reads as off (it fails closed); doctor says so, since the owner meant something else.
@@ -963,22 +956,23 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     const howOn = weighting.decisionModel || experientialWeightingSwitch(config) === "off" ? "" : `; it runs by default on a decision model (routing.backgroundDecisionModel) whose digest has passed its measurement (${measuredText})`;
     check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off", `${writersText}. ${weighting.reason ?? "off"}${howOn}`);
   } else if (weighting.byDefault) {
-    if (reading?.passed.includes("recall")) {
-      const search = reading.passed.includes("search") ? "" : "; search hits are not asked about on this digest (not measured for them)";
-      check(checks, "pass", "memory.experientialWeighting", "Experiential weighting: the automatic use check is on by default", `${writersText}. Decision model ${weighting.decisionModel} (${digestOf(reading)}) passed the use check's measurement: ${measuredOf(reading.digest)}; ${asks}${search}`);
-    } else if (reading?.error) {
-      check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off", `${writersText}. Decision model ${weighting.decisionModel}: its digest couldn't be read from its Ollama's /api/tags (${reading.error}), so the check stays off (${measuredText})`);
+    if (reading?.status.recall.state === "measured") {
+      const search = reading.status.search.state === "measured" ? "" : "; search hits are not asked about on this digest (not measured for them)";
+      check(checks, "pass", "memory.experientialWeighting", "Experiential weighting: the automatic use check is on by default", `${writersText}. Decision model ${weighting.decisionModel}: ${statusText(reading, "recall")}; ${asks}${search}`);
+    } else if (reading?.status.recall.state === "unreadable") {
+      check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off", `${writersText}. Decision model ${weighting.decisionModel}: ${statusText(reading, "recall")}`);
     } else if (reading) {
-      check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off", `${writersText}. Decision model ${weighting.decisionModel} (${digestOf(reading)}) has not passed the use check's measurement (${measuredText}); memory.experientialWeighting.enabled true turns it on by hand (the advanced-settings permission)`);
+      check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off", `${writersText}. Decision model ${weighting.decisionModel}: ${statusText(reading, "recall")}; memory.experientialWeighting.enabled true turns it on by hand (the advanced-settings permission)`);
     } else {
       check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check runs only on a measured digest", `${writersText}. Decision model ${weighting.decisionModel}: its digest was not read here, so this report can't say whether the check runs (${measuredText})`);
     }
   } else {
     const refusedByProbe = probe?.refused ? `; the decision model is refused (${probe.error ?? "not a decision model"}), so nothing is counted by it until it is fixed` : "";
-    if (reading?.passed.includes("recall")) {
-      check(checks, refusedByProbe ? "warn" : "pass", "memory.experientialWeighting", "Experiential weighting: the automatic use check is on", `${writersText}. Decision model ${weighting.decisionModel} (${digestOf(reading)}), turned on by hand, passed the use check's measurement: ${measuredOf(reading.digest)}; ${calibration}; ${asks}${refusedByProbe}`);
+    if (reading?.status.recall.state === "measured") {
+      check(checks, refusedByProbe ? "warn" : "pass", "memory.experientialWeighting", "Experiential weighting: the automatic use check is on", `${writersText}. Decision model ${weighting.decisionModel}, turned on by hand: ${statusText(reading, "recall")}; ${calibration}; ${asks}${refusedByProbe}`);
     } else {
-      check(checks, "warn", "memory.experientialWeighting", "Experiential weighting: the automatic use check is on by hand, on a digest that has not passed its measurement", `${writersText}. Decision model ${weighting.decisionModel} (${digestOf(reading)}): it may count uses that weren't (${measuredText}); ${asks}${refusedByProbe}`);
+      const why = reading ? statusText(reading, "recall") : `its digest was not read here (${measuredText})`;
+      check(checks, "warn", "memory.experientialWeighting", "Experiential weighting: the automatic use check is on by hand, on a digest that has not passed its measurement", `${writersText}. Decision model ${weighting.decisionModel}: ${why}; it may count uses that weren't; ${asks}${refusedByProbe}`);
     }
   }
 

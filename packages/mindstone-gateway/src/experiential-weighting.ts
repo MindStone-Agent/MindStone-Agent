@@ -17,6 +17,9 @@
  *   the agent (auto-recall injected it, its search showed it, it read it); a certain yes to `used` and `depended`, not
  *   an echo of the owner's own words, is a use. A search hit doesn't count on its own.
  *
+ * A person's own "This helped" or "This prevented a mistake" is not here and is no tool: it is one of the routes over
+ * an agent's own data (#531), with the same owner rule and its own caps.
+ *
  * Every source applies the owner rule: a memory is changed only when it is shared (a memory file or local document)
  * or comes from the turn's own person's conversations (core's mayWeighMemory). A use, from any source, is capped at
  * one bump per memory per conversation per UTC day.

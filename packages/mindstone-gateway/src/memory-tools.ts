@@ -18,12 +18,13 @@
 import {
   createMemoryTools,
   MEMORY_READ_TOOL_NAME,
+  MEMORY_SEARCH_TOOL_NAME,
   createSqliteMemoryRecallProvider,
   discoverFileMemoryDocuments,
   selectMemoryRecallProvider,
   type MemoryToolDefinition,
-  type MemoryToolsOptions,
   type MindStoneConfig,
+  type ShownMemory,
   type MindStoneRuntimePaths,
 } from "@mindstone-agent/core";
 
@@ -45,10 +46,14 @@ export function memoryToolsForTurn(input: {
    */
   onRead?: (documentId: string) => void;
   /**
-   * The automatic use check (#199 part 1): the memories a search showed (snippets) and the document a read opened,
-   * as candidates for the turn's check. Text reaches only this callback, not the tool result's details.
+   * What each memory tool brought up, one callback for both of its readers: called with the memory ids each
+   * `mindstone_memory_search` showed (its chunk ids) and the id of the document each `mindstone_memory_read` opened,
+   * after the result is made. The person's own marks (#188) record the ids in the conversation; the automatic use check
+   * (#199 part 1) takes `memories`, the same memories as shown (a search's snippets, a read's document), as candidates.
+   * Their text reaches only this callback, not the tool result's details. A failure here is logged; the tool's result
+   * stands.
    */
-  onShown?: MemoryToolsOptions["onShown"];
+  onFound?: (found: { tool: "search" | "read"; ids: string[]; memories: ShownMemory[] }) => void;
 }): MemoryToolDefinition[] {
   const { config } = input;
   if (config?.routing?.mode !== "pi-session") return [];
@@ -64,6 +69,12 @@ export function memoryToolsForTurn(input: {
   // No memory to search: no memory tools (a turn with no tools is told so, #290).
   if (!sqlite && !files && localDocuments.length === 0) return [];
   const paths = input.paths;
+  const onRead = input.onRead;
+  const onFound = input.onFound;
+  // The memories a tool showed, as core reports them during the call (with their text), by tool and id (a search's
+  // chunk id, a read's document id), taken when the call's ids are reported below.
+  const shownById = new Map<string, ShownMemory>();
+  const shownKey = (tool: "search" | "read", id: string) => `${tool}\u0000${id}`;
   const tools = createMemoryTools({
     provider: () => selectMemoryRecallProvider({
       sqlite: sqlite ? createSqliteMemoryRecallProvider({ config, ...(paths ? { paths } : {}) }) : undefined,
@@ -73,21 +84,44 @@ export function memoryToolsForTurn(input: {
     documents: () => [...localDocuments, ...discoverFileMemoryDocuments({ config, ...(paths ? { paths } : {}) })],
     agentId: input.agentId,
     ...(paths ? { paths } : {}),
-    ...(input.onShown ? { onShown: input.onShown } : {}),
+    ...(onFound
+      ? { onShown: ({ tool, memories }: { tool: "search" | "read"; memories: ShownMemory[] }) => { for (const memory of memories) shownById.set(shownKey(tool, tool === "search" ? memory.chunkId : memory.id), memory); } }
+      : {}),
   });
-  const onRead = input.onRead;
-  if (!onRead) return tools;
-  return tools.map((tool) => tool.name !== MEMORY_READ_TOOL_NAME ? tool : {
+  if (!onRead && !onFound) return tools;
+  const found = (tool: "search" | "read", ids: string[]) => {
+    if (!onFound || ids.length === 0) return;
+    const memories: ShownMemory[] = [];
+    for (const id of ids) {
+      const memory = shownById.get(shownKey(tool, id));
+      if (memory) memories.push(memory);
+      shownById.delete(shownKey(tool, id));
+    }
+    try {
+      onFound({ tool, ids, memories });
+    } catch (error) {
+      console.warn(`[mindstone] recording what a memory ${tool} found failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  return tools.map((tool) => tool.name !== MEMORY_READ_TOOL_NAME && tool.name !== MEMORY_SEARCH_TOOL_NAME ? tool : {
     ...tool,
     execute: async (toolCallId, params) => {
       const result = await tool.execute(toolCallId, params);
+      if (tool.name === MEMORY_SEARCH_TOOL_NAME) {
+        const shown = (result.details as { hitIds?: unknown } | undefined)?.hitIds;
+        found("search", Array.isArray(shown) ? shown.filter((id): id is string => typeof id === "string" && id.length > 0 && id.length <= 1024) : []);
+        return result;
+      }
       const details = result.details as { found?: unknown; id?: unknown } | undefined;
       if (details?.found === true && typeof details.id === "string") {
-        try {
-          onRead(details.id);
-        } catch (error) {
-          console.warn(`[mindstone] counting a memory read as a use failed: ${error instanceof Error ? error.message : String(error)}`);
+        if (onRead) {
+          try {
+            onRead(details.id);
+          } catch (error) {
+            console.warn(`[mindstone] counting a memory read as a use failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
         }
+        found("read", [details.id]);
       }
       return result;
     },

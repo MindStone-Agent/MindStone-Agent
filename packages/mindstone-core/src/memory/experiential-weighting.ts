@@ -18,14 +18,14 @@ import type { MindStoneConfig } from "../config/index.js";
 import type { MindStoneRuntimePaths } from "../paths/runtime.js";
 import { defineDecision, type DecisionDefinition } from "../decision/definition.js";
 import { type DecisionModelTarget, type OllamaDigestReading } from "../decision/model.js";
-import { MEASURED_DIGESTS, readModelDigest, type MeasuredDigest } from "../decision/measured-digests.js";
+import { MEASURED_DIGESTS, measuredDigestStatus, readModelDigest, type MeasuredDigest, type MeasuredDigestLive, type MeasuredDigestStatus } from "../decision/measured-digests.js";
 import { decisionRunProblem, type DecisionRun } from "../decision/runner.js";
 import { decisionModelSettings } from "./learning.js";
 import { recallCandidateMemoryText, recallCheckBounded } from "./recall-check.js";
 import { redactSecrets } from "./redact.js";
 import { textHolds } from "./text-holds.js";
 import { useCheckMalformedParent, useCheckSectionListed, useCheckSwitchListed, useCheckSwitchOf } from "./use-check-switch.js";
-import { useCheckDigestPassed, useCheckMeasurements, type UseCheckGroup } from "./use-check-measurements.js";
+import { USE_CHECK_FEATURE, useCheckDigestPassed, useCheckMeasurements, useCheckParameters, type UseCheckGroup } from "./use-check-measurements.js";
 
 /** The most of the reply a request carries (masked first); over it, its head and tail. */
 export const WEIGHTING_REPLY_MAX_CHARS = 4_000;
@@ -157,6 +157,8 @@ export type UseCheckDigestState = { digest?: string; error?: string; passed: Par
 export async function useCheckDigestState(target: Pick<DecisionModelTarget, "baseUrl" | "model">, options: { timeoutMs?: number; fetchImpl?: typeof fetch; table?: readonly MeasuredDigest[] } = {}): Promise<UseCheckDigestState> {
   const reading = await readModelDigest(target, options);
   if (!reading.ok) return { error: reading.reason, passed: {} };
+  // The shared reader marks a remote entry and leaves refusing it to its caller: the use check runs on a local model only.
+  if (reading.remote) return { error: "Ollama serves the model remotely", passed: {} };
   const live = useCheckLive();
   const table = options.table ?? MEASURED_DIGESTS;
   const passed: UseCheckDigestState["passed"] = {};
@@ -186,7 +188,8 @@ export function useCheckNeedsDigest(settings: ExperientialWeightingSettings, tab
  */
 export function useCheckRunFor(settings: ExperientialWeightingSettings, reading: OllamaDigestReading | undefined, table: readonly MeasuredDigest[] = MEASURED_DIGESTS, live = useCheckLive()): UseCheckRun {
   if (!settings.on || !settings.decision) return { run: false, why: "off" };
-  const digest = reading?.ok ? reading.digest : undefined;
+  // A remote entry's digest isn't the weights the decisions run on here: it reads as unreadable.
+  const digest = reading?.ok && !reading.remote ? reading.digest : undefined;
   if (!settings.byDefault) return { run: true, byDefault: false, ...(digest ? { digest } : {}), search: true };
   if (useCheckMeasurements(table).length === 0) return { run: false, why: "no_measured_digest" };
   if (!digest) return { run: false, why: "digest_unreadable" };
@@ -194,19 +197,32 @@ export function useCheckRunFor(settings: ExperientialWeightingSettings, reading:
   return { run: true, byDefault: true, digest, search: Boolean(useCheckDigestPassed(digest, "search", live, table)) };
 }
 
-/** For doctor: the use check's switch, its decision model and, when it has one, its digest state. */
-export type UseCheckDoctorReading = { model: string; digest?: string; error?: string; passed: UseCheckGroup[] };
+/**
+ * For doctor: the use check's decision model, its digest and, per group, the shared table's status for it
+ * (measuredDigestStatus: measured, unsupported, not measured, unreadable), which doctor words with measuredDigestStatusText.
+ */
+export type UseCheckDoctorReading = { model: string; digest?: string; error?: string; passed: UseCheckGroup[]; status: Record<UseCheckGroup, MeasuredDigestStatus> };
+
+/** The live values a measured entry for the use check is matched against (the shared matcher's `live`). */
+export function useCheckMatchLive(live = useCheckLive()): MeasuredDigestLive {
+  return { feature: USE_CHECK_FEATURE, hash: live.hash, parameters: useCheckParameters(live) };
+}
 
 /** Doctor's reading (`mindstone doctor` and GET /admin/doctor): undefined when the check can't run at all (off, no or a refused model). */
 export async function useCheckDoctorReading(config: MindStoneConfig | undefined, paths?: MindStoneRuntimePaths, options: { timeoutMs?: number; fetchImpl?: typeof fetch } = {}): Promise<UseCheckDoctorReading | undefined> {
   const settings = experientialWeightingSettings(config, paths);
   if (!settings.on || !settings.decision) return undefined;
+  let reading: OllamaDigestReading;
   try {
-    const state = await useCheckDigestState(settings.decision, options);
-    return { model: settings.decision.name, ...(state.digest ? { digest: state.digest } : {}), ...(state.error ? { error: state.error } : {}), passed: (Object.keys(state.passed) as UseCheckGroup[]) };
+    reading = await readModelDigest(settings.decision, options);
   } catch (error) {
-    return { model: settings.decision.name, error: error instanceof Error ? error.message : String(error), passed: [] };
+    reading = { ok: false, reason: error instanceof Error ? error.message : String(error) };
   }
+  const match = useCheckMatchLive();
+  const status = { recall: measuredDigestStatus(reading, "recall", match), search: measuredDigestStatus(reading, "search", match) };
+  const passed = (["recall", "search"] as const).filter((group) => status[group].state === "measured");
+  const error = !reading.ok ? reading.reason : reading.remote ? "Ollama serves the model remotely" : undefined;
+  return { model: settings.decision.name, ...(reading.ok ? { digest: reading.digest } : {}), ...(error ? { error } : {}), passed, status };
 }
 
 /** The reply as the model reads it: masked first, then cut (head and tail with a marker between). */

@@ -3,7 +3,8 @@
  * rename, describe, switch Ranked Recall for and remove them, the options the creation form needs, and the owner's
  * approvals queue for an agent's memory proposals.
  *
- * - Behind `multiUser.enabled` (host-only): off, every `/user/*` path is the gateway's plain "not found".
+ * - Behind `multiUser.enabled` (host-only): off, every `/user/*` path is the gateway's plain "not found" (code
+ *   `user_api_disabled`, #845).
  * - The Console server calls these with the admin credential and forwards who is asking (`x-mindstone-user-id`,
  *   `x-mindstone-user-role`); any role passes, an Admin included (an Admin may own User agents too). The owner is
  *   always the forwarded user's owner key, never anything in the body. Who is asking is read from the identity check's
@@ -51,7 +52,7 @@ import {
   type UserAgentRecord,
 } from "@mindstone-agent/core";
 import { decideAdminAccess } from "./admin-api.js";
-import { classificationResetAnswer, conversationIdOf, learnedListAnswer, learnedUndoAnswer, memorySettingsAnswer, memoryWeightsAnswer, planAnswer, workingNoteAnswer, type AgentDataStore, type LoadedConfig, type RouteAnswer, type WorkingNoteSettings, workingNoteClearAnswer, workingNoteReplaceAnswer } from "./agent-data-routes.js";
+import { classificationResetAnswer, conversationIdOf, conversationMemoriesAnswer, learnedListAnswer, learnedUndoAnswer, memoryFeedbackAnswer, memorySettingsAnswer, memoryWeightsAnswer, planAnswer, workingNoteAnswer, type AgentDataStore, type LoadedConfig, type RouteAnswer, type WorkingNoteSettings, workingNoteClearAnswer, workingNoteReplaceAnswer } from "./agent-data-routes.js";
 import { forwardedIdentityOf, identityRefusal } from "./identity-signature.js";
 import { callerOwns, claimsUserAgent, type TurnCaller } from "./user-agents.js";
 import { issueTeamsLinkCode, refreshTeamsLinkRole, removeTeamsLinksOfUser, setTeamsLinkAgent, teamsConversationPart, teamsDefaultAgentId, teamsLinkOfUser, TeamsLinksError, type TeamsLinkRole } from "./teams-links.js";
@@ -192,6 +193,21 @@ const AGENT_DATA_ROUTES: ReadonlyArray<{ name: string; path: RegExp; run: AgentD
     if (!body) return { status: 0, body: undefined, sent: true };
     return memorySettingsAnswer(store, { body, viewerKey: undefined, withLock: deps.withWriteLock, loadConfig: () => deps.loadConfigUnderLock(configPath), hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody });
   } },
+  // The memories that came up in one of the owner's conversations on this agent (#188), each with whether they may mark it.
+  { name: "conversation-memories", path: /^\/conversations\/([^/]+)\/memories$/, run: (store, [segment], { req, config, deps }) => {
+    if (req.method !== "GET") return { status: 405, body: { ok: false, error: "This route takes GET.", code: "method_not_allowed" } };
+    const conversationId = conversationIdOf(segment!);
+    if (conversationId === undefined) return { status: 400, body: { ok: false, error: "a conversation's memories need a conversation id (one line, at most 256 characters)", code: "conversation_invalid" } };
+    return conversationMemoriesAnswer(store, { conversationId, userId: undefined, config, classification: deps.classification(config) });
+  } },
+  // The owner's own "This helped" or "This prevented a mistake" on a memory of this agent (#188): under the write lock,
+  // holding the store.
+  { name: "memory-feedback", path: /^\/memory\/feedback$/, run: async (store, _params, { req, res, configPath, deps }) => {
+    if (req.method !== "POST") return { status: 405, body: { ok: false, error: "This route takes POST.", code: "method_not_allowed" } };
+    const body = await deps.readBody(req, res);
+    if (!body) return { status: 0, body: undefined, sent: true };
+    return memoryFeedbackAnswer(store, { body, userId: undefined, classification: deps.classification, withLock: deps.withWriteLock, loadConfig: () => deps.loadConfigUnderLock(configPath), hold: () => deps.holdStore(req, store.paths), unavailable: deps.agentUnavailableBody });
+  } },
 ];
 
 /** The agent-data route a path names: its agent id segment, the row and its parameters. */
@@ -313,7 +329,9 @@ function viewOf(record: UserAgentRecord, details: ReadonlyMap<string, { provider
 export const MODEL_FIXED_TEXT = "This agent's model was chosen when it was created and stays fixed, so the agent keeps a consistent memory window and behaviour. To use a different model, create a new agent.";
 const ADMIN_ONLY_TEXT = "Only an administrator can change an agent's model.";
 const RECORD_INVALID_TEXT = "This agent can't be saved: its model isn't written as provider/model. Ask your administrator to check the install's default model.";
-const NOT_FOUND = { ok: false, error: "not found" } as const;
+const NOT_FOUND = { ok: false, error: "not found", code: "endpoint_not_found" } as const;
+/** Users' agents off (#845): the gateway's plain "not found" text, with the code that says why. */
+const USER_API_DISABLED = { ok: false, error: "not found", code: "user_api_disabled" } as const;
 const APPROVAL_UNAVAILABLE = { ok: false, error: "there is no proposed action with that id for this agent", code: "approval_unavailable" } as const;
 
 function limitText(count: number): string {
@@ -356,14 +374,14 @@ export async function handleUserRequest(req: IncomingMessage, res: ServerRespons
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
   const config = deps.readConfig(configPath).config;
-  // Off (or no config has ever loaded): the routes don't exist, byte for byte the gateway's own "not found". One is
-  // kept (#491): a person's unlink, so the Console can end a Teams link made while Users' agents were on (deleting
-  // the account), and the link never routes again when they're turned back on.
+  // Off (or no config has ever loaded): the routes don't exist, the gateway's own "not found" text with code
+  // user_api_disabled (#845). One is kept (#491): a person's unlink, so the Console can end a Teams link made while
+  // Users' agents were on (deleting the account), and the link never routes again when they're turned back on.
   const unlinkWhileOff = url.pathname === "/user/teams/link" && req.method === "DELETE";
-  if (!multiUserEnabled(config) && !unlinkWhileOff) return deps.sendJson(res, 404, NOT_FOUND);
+  if (!multiUserEnabled(config) && !unlinkWhileOff) return deps.sendJson(res, 404, USER_API_DISABLED);
   // The role as the identity check recorded it (#394), as the gateway's other any-role routes (usage, a plan) read it.
   const gate = decideAdminAccess({ config, configPath, headers: req.headers, userRole: deps.userRoleOf(req), anyRole: true });
-  if (!gate.allowed) return deps.sendJson(res, gate.status, { ok: false, error: gate.error });
+  if (!gate.allowed) return deps.sendJson(res, gate.status, { ok: false, error: gate.error, code: gate.code });
   const route = url.pathname;
   const dataRoute = agentDataRouteOf(route);
   const caller = deps.callerOf(req);

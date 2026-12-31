@@ -477,14 +477,19 @@ when the model's digest, as your Ollama lists it in `/api/tags`, is one its labe
 sends the decision model, after each owner turn that showed the agent a memory, the owner's typed words, the reply
 and those memories, and counts a memory as used only when the model is sure the reply used it and depended on it.
 To know, the gateway asks your Ollama for the digest (`GET /api/tags`) as each such turn's check starts; that
-request carries nothing from the turn. One digest has passed: tev1 `7954dce22bc6` (2026-12-30), so with
-`ollama/tev1:latest` on that digest the use check is on by default. nimble `6aa3fde96874` did not pass (it called
+request carries nothing from the turn. The digests that passed are listed in the shared table of measured digests
+(`MEASURED_DIGESTS` in `packages/mindstone-core/src/decision/measured-digests.ts`), with the Definition and the
+values they were measured with; its one entry is tev1 `7954dce22bc6` (2026-12-30), so with `ollama/tev1:latest` on
+that digest the use check is on by default. nimble `6aa3fde96874` did not pass (it called
 some memories used that the reply didn't depend on), so on nimble, or on any other digest, including a tev1 tag
 pulled again to different weights, it stays off unless turned on by hand (`enabled` true, the advanced-settings
 permission). `memory.experientialWeighting.enabled` false keeps it off, and so does any value other than true, false
 or `"default"`, or a `memory` or `memory.experientialWeighting` that isn't an object (doctor warns about each). `mindstone doctor` names
 the decision model, says whether it answers on `/v1/systemone`, reports it as "not calibrated", and says whether the
-use check runs on its digest and why; with none set it suggests a tev1 tag your Ollama lists. How the decisions are
+use check runs on its digest and why, in the shared table's words: `digest 7954dce22bc6 passed the use check's
+measurement (tev1:latest, measured 2026-12-30 at commit 030c0f265d76)`, `digest 6aa3fde96874 has not passed the use
+check's measurement (measured: tev1:latest 7954dce22bc6)`, or `the digest couldn't be read (<reason>), so it counts
+as not measured for the use check`. With no decision model set it suggests a tev1 tag your Ollama lists. How the decisions are
 asked is in `docs/refactor/MEMORY_STRATEGY.md`, "Decision models" and "Experiential weighting".
 
 **The recall check** (`memory.recallCheck.enabled`, opt-in and off) also uses the decision model: it asks of each
