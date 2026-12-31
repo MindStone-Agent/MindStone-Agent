@@ -279,6 +279,12 @@ export type WeightingDeps = {
   fetchImpl?: typeof fetch;
   /** The measured table (unit tests stand one in through this constructor argument). Absent: the shared MEASURED_DIGESTS. */
   measuredTable?: readonly MeasuredDigest[];
+  /**
+   * The persisted in-flight markers (run-journal.ts): one per job, by its turnKey (`<runId>/<reply entry id>`), written
+   * when the job starts and removed when its terminal event is written, so a run that ends with a job mid-flight leaves
+   * its marker for the next start record. Absent: none.
+   */
+  inflight?: { start(turnKey: string, startedAt: number): void; end(turnKey: string): void };
 };
 
 /**
@@ -313,6 +319,11 @@ export function useCheckDue(input: { ownerTurn: boolean; settings: ExperientialW
 /** A due turn's key while its job is live. */
 function terminalKey(turn: { sessionKey: string; runId: string; assistantEntry: { id: string } }): string {
   return `${turn.sessionKey}\u0000${turn.runId}\u0000${turn.assistantEntry.id}`;
+}
+
+/** A job's in-flight marker key (the run journal's turnKey): ids only. */
+function inflightKey(turn: { runId: string; assistantEntry: { id: string } }): string {
+  return `${turn.runId}/${turn.assistantEntry.id}`;
 }
 
 /** An error's class, as code names it (no message text): the constructor's name when it is a plain identifier. */
@@ -363,8 +374,10 @@ export class ExperientialWeightingQueue {
   /**
    * The gateway is closing (index.ts, first in close()): each live job whose turn has no terminal event yet gets one,
    * skipped_shutdown, and its deferred reads are dropped (not counted). A job that then finishes inside the shutdown cap
-   * writes no second event: its key is marked written. A crash or a kill (no close) leaves its live turns with none,
-   * which the trial's count script shows as NO-EVENT.
+   * writes no second event: its key is marked written, and a turn queued after it ends in skipped_shutdown too. Its
+   * jobs' in-flight markers go with their events; the run journal's close record follows (run-journal.ts, endRun). A
+   * crash or a kill (no close) leaves its live turns with none and a running job's marker, which the next start record
+   * carries (inflightAtPriorEnd) and the trial's count script reads for its NO-EVENT turns.
    */
   closeForShutdown(): void {
     this.#closed = true;
@@ -430,8 +443,12 @@ export class ExperientialWeightingQueue {
       .then(async () => {
         await new Promise<void>((resolve) => setImmediate(resolve));
         if (this.#waitingByConversation.get(conversation) === slot) this.#waitingByConversation.delete(conversation);
-        // The gateway closed before this job started: closeForShutdown ended its turn, and its reads are dropped.
-        if (this.#closed) return;
+        // The gateway closed before this job started: its reads are dropped, and its turn ends in skipped_shutdown (written
+        // by closeForShutdown, or here for a turn queued after it).
+        if (this.#closed) {
+          this.#record(turn, "skipped_shutdown", {});
+          return;
+        }
         const config = this.#deps.liveConfig ? this.#deps.liveConfig() : turn.config;
         if (slot.superseded) {
           // A newer turn of this conversation was queued before this job started: its check runs instead. This turn's
@@ -440,6 +457,8 @@ export class ExperientialWeightingQueue {
           this.#record(turn, "skipped_superseded", { model: settings.decisionModel });
           return;
         }
+        // The job starts: its in-flight marker, removed when its terminal event is written.
+        this.#deps.inflight?.start(inflightKey(turn), (this.#deps.now?.() ?? new Date()).getTime());
         const job = async (): Promise<void> => {
           const live = experientialWeightingSettings(config);
           if (!live.on || !live.decision) {
@@ -482,6 +501,8 @@ export class ExperientialWeightingQueue {
       .finally(() => {
         this.#terminalWritten.delete(terminalKey(turn));
         this.#liveTurns.delete(terminalKey(turn));
+        // A job dropped with its removed store wrote no terminal event: its marker goes too.
+        this.#deps.inflight?.end(inflightKey(turn));
         // A superseded job gave its place back when it was superseded.
         if (!slot.superseded) this.#waiting -= 1;
       });
@@ -491,7 +512,8 @@ export class ExperientialWeightingQueue {
     const key = terminalKey(turn);
     // A live job's terminal event is written once: after closeForShutdown wrote it, the job's own end writes nothing.
     if (this.#terminalWritten.get(key) === true) return;
-    if (this.#terminalWritten.has(key)) this.#terminalWritten.set(key, true);
+    const live = this.#terminalWritten.has(key);
+    if (live) this.#terminalWritten.set(key, true);
     const counts = detail.counts as Record<string, number> | undefined;
     const base = outcome === "checked"
       ? `Use check: ${counts?.counted ?? 0} of ${counts?.memories ?? 0} memories the turn showed the agent counted as used${counts?.capped ? `, ${counts.capped} already counted today` : ""}${counts?.notWeightable ? `, ${counts.notWeightable} not weighable` : ""}.`
@@ -524,6 +546,8 @@ export class ExperientialWeightingQueue {
         },
         ...(this.#pathsOf(turn) ? { paths: this.#pathsOf(turn) } : {}),
       });
+      // The live job's terminal event is written: its in-flight marker goes.
+      if (live) this.#deps.inflight?.end(inflightKey(turn));
     } catch (error) {
       console.warn(`[mindstone] the use check could not be recorded: ${error instanceof Error ? error.message : String(error)}`);
     }

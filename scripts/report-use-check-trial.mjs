@@ -7,9 +7,11 @@
 // --from and --to carry a time zone (Z or an offset); the window is [from, to). --seed is an integer, 0 to 2^32 - 1.
 // --transcripts defaults to <dataDir>/transcripts (set it when MINDSTONE_AGENT_TRANSCRIPT_DIR points elsewhere).
 // --gateway-log is the gateway's log for the window: only it holds a hit, an event or a found event that couldn't be
-// written, a read not counted, and what ended a run (a crash's stack); without it the report prints "bar 4 unverified"
-// and exits 3. --operator-notes is a file of JSON lines, { "at": "<iso with zone>", "kind": "stop" | "kill" |
-// "reboot" }: what the operator did to the gateway or its host.
+// written, and a read not counted; without it the report prints "bar 4 unverified" and exits 3. The log is evidence
+// only: what ended a run is read from the run journal, never from the log's text. --operator-notes defaults to
+// <dataDir>/gateway/operator-notes.jsonl (absent there: no notes, and the report says so; a path given and absent is
+// an input error): one JSON line per stop, kill or reboot, written before it, { "at": "<iso with zone>", "by":
+// "<name>", "action": "stop" | "kill" | "reboot" }.
 //
 // Exit codes: 0 the report, nothing failing; 1 a failing count (bar 1: a use-check hit NOT-SHOWN, or not counted on
 // its own turn's event; a due turn with more than one terminal event; a NO-EVENT turn counted against bar 4; a STOP
@@ -17,23 +19,24 @@
 // transcript that isn't a regular file: named on stderr); 3 the report, nothing failing, bar 4 unverified (no
 // --gateway-log).
 //
-// NO-EVENT turns and unclean ends (PM ruling): a clean close ends each live job's turn with skipped_shutdown, so a due
-// turn with no terminal event (NO-EVENT) can only come from an unclean end, a crash or a kill.
-//   - Its unclean end: the first gateway start in <dataDir>/gateway/starts.json (a JSON array of start times in epoch
-//     ms; the gateway keeps the last 20) after the turn's reply and before that conversation's next owner message (any
-//     later start when it has none). A NO-EVENT with no such start is unexplained.
-//   - Each unclean end's class, from the gateway log: the gateway logs `[mindstone] gateway start <iso> (<ms>)` at each
-//     start, with the same ms as starts.json, and the run that ended is the log's lines from the start line before it
-//     to that start's line. That run crashed when its last non-empty line is Node's end of an uncaught error (a line
-//     starting "Node.js v<digit>"), a stack frame (a line of spaces then "at "), or "FATAL ERROR:". The crash is in the
-//     use-check path when its last 60 lines name a use-check module: experiential-weighting.js, text-holds.js,
-//     measured-digests.js or use-check-<name>.js. Then, in order:
-//       crash_use_check  a crash in the use-check path: against bar 4, and the report prints
-//                        "STOP: a crash in the use-check path" (the trial's immediate stop);
-//       crash_other      any other crash: against bar 4;
-//       operator         no crash, and an operator note within the 15 minutes before the start (at <= start, start -
-//                        at <= 15 min): EXCUSED, reported on its own line, not against bar 4;
-//       unknown          none of these (or the log holds no start line for it): against bar 4.
+// NO-EVENT turns and unclean ends (PM ruling, structural): a clean close ends each live job's turn with
+// skipped_shutdown, so a due turn with no terminal event (NO-EVENT) comes from an unclean end. What ended the run is
+// read from the gateway's run journal, <dataDir>/gateway/runs.jsonl (gateway run-journal.ts; append-only, never
+// trimmed, every record read): a start record, written and flushed before the gateway accepts a turn, { "start": <ms>,
+// "pid", "hostBootAt": <ms> | null, "inflightAtPriorEnd": [turnKey, ...] } (the use-check jobs whose in-flight marker
+// the last run left, read before the markers are cleared), and a close record at the end of a clean close, after the
+// skipped_shutdown events, { "close": <ms>, "pid" }.
+//   - Its unclean end: the first start record after the turn's reply, with no close record between the reply and it.
+//     A NO-EVENT with no start after it is unexplained; one with a close record first (the run closed cleanly and
+//     still wrote no event) is unknown, with that close's time.
+//   - Each NO-EVENT turn's class at its unclean end, in this order:
+//       crash_use_check  the start's inflightAtPriorEnd isn't empty (a use-check job was mid-flight when the run
+//                        ended): against bar 4, and the report prints "STOP: a crash in the use-check path" (the
+//                        trial's immediate stop);
+//       host_reboot      the start's hostBootAt (the host's OS boot time) is after the turn's reply: EXCUSED;
+//       operator         an operator note with its time after the turn's reply and no later than the start: EXCUSED
+//                        (no time cap; a note after the start excuses nothing);
+//       unknown          none of these: against bar 4.
 //   - An unexplained NO-EVENT counts against bar 4. More than 3 NO-EVENT turns (any class) with replies inside any
 //     rolling hour prints "STOP: NO-EVENT storm".
 //
@@ -43,7 +46,8 @@
 //   <transcripts>/*.jsonl               each conversation's entries: the turn's recall and memory-tool events, its
 //                                       reply, and the use check's own event (a .jsonl that isn't a regular file, a
 //                                       symbolic link say, is refused: exit 2; other entries are listed as skipped)
-//   <dataDir>/gateway/starts.json       the gateway's start times (absent: no start is known, and the report says so)
+//   <dataDir>/gateway/runs.jsonl        the gateway's run journal (absent: no start is known, and the report says so)
+//   the operator notes                  --operator-notes, else <dataDir>/gateway/operator-notes.jsonl
 // Prints counts and ids only: no chat, memory, query or reply text (the recall log's `query` is not read). Ids can
 // still carry the owner's words or identifiers: an owner's memory file is named by its path (memory:memory/<name>.md),
 // and a transcript chunk's id holds its session key, base64url-encoded (the Console user and conversation, or a
@@ -138,16 +142,18 @@ const kindOf = (path) => {
 };
 const weightsFile = join(data, "logs", "memory-weights.jsonl");
 const recallFile = join(data, "logs", "recall-usage.jsonl");
-const startsFile = join(data, "gateway", "starts.json");
-const operatorNotesFile = arg("operator-notes");
+const runsFile = join(data, "gateway", "runs.jsonl");
+const operatorNotesFile = arg("operator-notes", join(data, "gateway", "operator-notes.jsonl"));
 const missing = [];
 if (kindOf(data) !== "dir") missing.push(`${data} (the data dir)`);
 if (kindOf(weightsFile) !== "file") missing.push(weightsFile);
 if (kindOf(recallFile) !== "file") missing.push(recallFile);
 if (kindOf(transcriptDir) !== "dir") missing.push(`${transcriptDir} (the transcripts folder)`);
 if (gatewayLog !== undefined && kindOf(gatewayLog) !== "file") missing.push(`${gatewayLog} (the gateway log)`);
-if (operatorNotesFile !== undefined && kindOf(operatorNotesFile) !== "file") missing.push(`${operatorNotesFile} (the operator notes)`);
+if (given.has("operator-notes") && kindOf(operatorNotesFile) !== "file") missing.push(`${operatorNotesFile} (the operator notes)`);
 if (missing.length) fail(`not found: ${missing.join("; ")}`);
+// The run journal and the default notes file may be absent, but what is there must be a regular file.
+for (const file of [runsFile, operatorNotesFile]) if (!["file", "missing"].includes(kindOf(file))) fail(`refused: ${file} isn't a regular file`);
 // A transcript that isn't a regular file (a symbolic link, say) would be read as nothing: refused, named.
 const transcriptListing = readdirSync(transcriptDir).sort();
 const notRegular = transcriptListing.filter((f) => f.endsWith(".jsonl") && kindOf(join(transcriptDir, f)) !== "file");
@@ -196,14 +202,9 @@ const runOfReply = new Map();
 const runOfMessage = new Map();
 let toolEvents = 0;
 const transcriptFiles = transcriptListing.filter((f) => f.endsWith(".jsonl"));
-// Per conversation, its owner messages' times, in order: a NO-EVENT turn's unclean end comes before the next one.
-const userTimes = new Map();
 for (const file of transcriptFiles) {
   const waiting = [];
-  const times = [];
-  userTimes.set(file, times);
   for (const entry of jsonl(join(transcriptDir, file))) {
-    if (entry?.role === "user" && Number.isFinite(Date.parse(entry.timestamp ?? ""))) times.push(Date.parse(entry.timestamp));
     if (entry?.role === "user" && typeof entry.id === "string") waiting.push(entry.id);
     if (typeof entry?.runId !== "string") continue;
     const meta = entry.metadata ?? {};
@@ -430,75 +431,62 @@ if (gatewayLog !== undefined) {
   p(`health: gateway log failure lines ${inside + untimed} (${inside} in the window by their own time; ${untimed} with no time, counted from the whole file)`);
 } else {
   barFourUnverified = true;
-  p("health: bar 4 unverified: no --gateway-log (only the gateway log holds a hit, event or found event that couldn't be written, a read not counted, and what ended a run; the counts above come from the check's own events)");
+  p("health: bar 4 unverified: no --gateway-log (only the gateway log holds a hit, event or found event that couldn't be written, and a read not counted; the counts above come from the check's own events)");
 }
 
-// --- NO-EVENT turns and their unclean ends (the PM's ruling; the rules are in the header). ---
-let starts = [];
-let startsNote = "";
-if (kindOf(startsFile) === "file") {
-  let parsed;
-  try {
-    parsed = JSON.parse(readFileSync(startsFile, "utf8"));
-  } catch {
-    fail(`unreadable: ${startsFile} isn't JSON; nothing is reported`);
+// --- NO-EVENT turns and their unclean ends (the PM's structural ruling; the rules are in the header). ---
+// The run journal, every record (it is never trimmed), in time order: a record that is neither a start nor a close
+// fails closed.
+const journal = [];
+let journalNote = "";
+if (kindOf(runsFile) === "file") {
+  for (const [i, rec] of jsonl(runsFile).entries()) {
+    const pidOk = Number.isInteger(rec?.pid);
+    if (rec && Number.isFinite(rec.start) && pidOk && (rec.hostBootAt === null || Number.isFinite(rec.hostBootAt)) && Array.isArray(rec.inflightAtPriorEnd) && rec.inflightAtPriorEnd.every((k) => typeof k === "string")) journal.push({ kind: "start", at: rec.start, hostBootAt: rec.hostBootAt, inflightAtPriorEnd: rec.inflightAtPriorEnd });
+    else if (rec && Number.isFinite(rec.close) && pidOk) journal.push({ kind: "close", at: rec.close });
+    else fail(`unreadable: ${runsFile} record ${i + 1} isn't a start or a close record; nothing is reported`);
   }
-  if (!Array.isArray(parsed) || parsed.some((v) => typeof v !== "number" || !Number.isFinite(v))) fail(`unreadable: ${startsFile} isn't a list of start times (epoch ms); nothing is reported`);
-  starts = [...parsed].sort((a, b) => a - b);
-  filesRead.push([startsFile, starts.length]);
+  journal.sort((a, b) => a.at - b.at);
 } else {
-  startsNote = " (no gateway/starts.json: no start is known)";
+  journalNote = " (no gateway/runs.jsonl: no start is known)";
 }
+// The operator notes: what the operator stopped, killed or rebooted, and when.
 const notes = [];
-if (operatorNotesFile !== undefined) {
+let notesNote = "";
+if (kindOf(operatorNotesFile) === "file") {
   for (const [i, note] of jsonl(operatorNotesFile).entries()) {
-    if (!note || typeof note.at !== "string" || !ZONED.test(note.at) || !Number.isFinite(Date.parse(note.at)) || !["stop", "kill", "reboot"].includes(note.kind)) fail(`unreadable: ${operatorNotesFile} note ${i + 1} isn't { "at": "<iso with zone>", "kind": "stop" | "kill" | "reboot" }; nothing is reported`);
-    notes.push({ at: Date.parse(note.at), kind: note.kind });
+    if (!note || typeof note.at !== "string" || !ZONED.test(note.at) || !Number.isFinite(Date.parse(note.at)) || typeof note.by !== "string" || !note.by.trim() || !["stop", "kill", "reboot"].includes(note.action)) fail(`unreadable: ${operatorNotesFile} note ${i + 1} isn't { "at": "<iso with zone>", "by": "<name>", "action": "stop" | "kill" | "reboot" }; nothing is reported`);
+    notes.push({ at: Date.parse(note.at), action: note.action });
   }
+} else {
+  notesNote = " (no operator notes file: no note is known)";
 }
-const OPERATOR_WINDOW_MS = 15 * 60_000;
-const START_LINE = /^\[mindstone\] gateway start \S+ \((\d+)\)\s*$/;
-const USE_CHECK_MODULE = /(?:experiential-weighting|text-holds|measured-digests|use-check-[a-z-]+)\.js/;
-const startLineAt = new Map();
-gatewayLines.forEach((line, i) => {
-  const m = START_LINE.exec(line);
-  if (m) startLineAt.set(Number(m[1]), i);
-});
-const startLineIndexes = [...startLineAt.values()].sort((a, b) => a - b);
-const classOf = new Map();
-const classify = (start) => {
-  if (classOf.has(start)) return classOf.get(start);
-  let cls;
-  const end = startLineAt.get(start);
-  if (end !== undefined) {
-    // The run that ended: the log's lines from the start line before this one to this start's line.
-    const before = startLineIndexes.filter((i) => i < end);
-    const segment = gatewayLines.slice(before.length ? before[before.length - 1] + 1 : 0, end).filter((l) => l.trim());
-    const last = segment.at(-1) ?? "";
-    if (/^Node\.js v\d/.test(last) || /^\s+at\s/.test(last) || /^FATAL ERROR:/.test(last)) cls = USE_CHECK_MODULE.test(segment.slice(-60).join("\n")) ? "crash_use_check" : "crash_other";
-  }
-  if (!cls && notes.some((n) => n.at <= start && start - n.at <= OPERATOR_WINDOW_MS)) cls = "operator";
-  cls ??= "unknown";
-  classOf.set(start, cls);
-  return cls;
+// A NO-EVENT turn's class at its unclean end, in the ruled order.
+const causeOf = (start, reply) => {
+  if (start.inflightAtPriorEnd.length > 0) return "crash_use_check";
+  if (start.hostBootAt !== null && start.hostBootAt > reply) return "host_reboot";
+  if (notes.some((n) => n.at > reply && n.at <= start.at)) return "operator";
+  return "unknown";
 };
+const EXCUSED = new Set(["host_reboot", "operator"]);
 const noEventRows = noEvent.map((run) => {
   const reply = Date.parse(run.assistantTs);
-  const next = (userTimes.get(run.sessionKey) ?? []).find((t) => t > reply);
-  const start = starts.find((t) => t > reply && (next === undefined || t < next));
-  return { run, reply, start, cls: start === undefined ? "unexplained" : classify(start) };
+  // What ended the reply's run: the first journal record after the reply, a start (unclean) or a close (clean).
+  const end = journal.find((r) => r.at > reply);
+  if (!end) return { run, reply, cls: "unexplained" };
+  if (end.kind === "close") return { run, reply, cls: "unknown", cleanClose: end.at };
+  return { run, reply, start: end, cls: causeOf(end, reply) };
 });
-for (const r of noEventRows) p(`NO-EVENT ${json({ runId: r.run.runId, turnId: r.run.assistantId, uncleanEnd: r.start === undefined ? null : new Date(r.start).toISOString(), class: r.cls })}`);
-const ends = [...new Set(noEventRows.filter((r) => r.start !== undefined).map((r) => r.start))].sort((a, b) => a - b);
-const endsOf = (cls) => ends.filter((s) => classOf.get(s) === cls).length;
-p(`unclean ends: ${ends.length}: operator ${endsOf("operator")} (excused); crash_use_check ${endsOf("crash_use_check")}; crash_other ${endsOf("crash_other")}; unknown ${endsOf("unknown")}${startsNote}`);
-for (const s of ends) p(`UNCLEAN-END ${json({ at: new Date(s).toISOString(), class: classOf.get(s), noEventTurns: noEventRows.filter((r) => r.start === s).length })}`);
-const against = noEventRows.filter((r) => r.cls !== "operator");
-const excused = noEventRows.filter((r) => r.cls === "operator");
+for (const r of noEventRows) p(`NO-EVENT ${json({ runId: r.run.runId, turnId: r.run.assistantId, uncleanEnd: r.start ? new Date(r.start.at).toISOString() : null, ...(r.cleanClose !== undefined ? { cleanClose: new Date(r.cleanClose).toISOString() } : {}), class: r.cls })}`);
+const ends = [...new Set(noEventRows.filter((r) => r.start).map((r) => r.start))];
+p(`unclean ends: ${ends.length}${journalNote}${notesNote}`);
+for (const s of ends) p(`UNCLEAN-END ${json({ at: new Date(s.at).toISOString(), inflightAtPriorEnd: s.inflightAtPriorEnd.length, hostBootAt: s.hostBootAt === null ? null : new Date(s.hostBootAt).toISOString(), noEventTurns: noEventRows.filter((r) => r.start === s).length })}`);
+const against = noEventRows.filter((r) => !EXCUSED.has(r.cls));
+const excused = noEventRows.filter((r) => EXCUSED.has(r.cls));
 const turnsOf = (cls) => noEventRows.filter((r) => r.cls === cls).length;
-p(`bar 4 NO-EVENT tally: against it ${against.length} (crash_use_check ${turnsOf("crash_use_check")}, crash_other ${turnsOf("crash_other")}, unknown ${turnsOf("unknown")}, unexplained ${turnsOf("unexplained")}); excused ${excused.length} (operator)`);
+p(`bar 4 NO-EVENT tally: against it ${against.length} (crash_use_check ${turnsOf("crash_use_check")}, unknown ${turnsOf("unknown")}, unexplained ${turnsOf("unexplained")}); excused ${excused.length} (host_reboot ${turnsOf("host_reboot")}, operator ${turnsOf("operator")})`);
 failing += against.length;
-if (endsOf("crash_use_check") > 0) {
+if (turnsOf("crash_use_check") > 0) {
   p("STOP: a crash in the use-check path");
   failing += 1;
 }

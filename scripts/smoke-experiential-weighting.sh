@@ -40,7 +40,12 @@
 #        words, switched off at the job's start, the digest unreadable and unmeasured, a refused model on two turns
 #        (one event each) and a job that throws. No event carries an error's message.
 #   U7i. The gateway closes: a held job and two waiting jobs each get exactly one skipped_shutdown, and nothing after;
-#        a job closed during its digest read writes no second event.
+#        a job closed during its digest read writes no second event; a turn queued after the close gets one too.
+#   U7j. The run journal and the in-flight markers (run-journal.ts): a job mid-flight has its marker (ids only); a run
+#        that ends then leaves it, and the next start record carries it, read before the markers are cleared; a clean
+#        close drops the marker with its skipped_shutdown, and the close record follows those events; a job dropped
+#        with its store leaves none; 25 starts, 25 records (never trimmed); the host's boot time reads.
+#   U7k. The built gateway writes the start record before it listens, and closes through endRun.
 #   U7g. Timeouts: a decision request past its deadline is a DecisionError marked timedOut, and the check's event
 #        counts timeouts apart from (and among) its errors.
 #   U8c. The run decision (useCheckRunFor, pure) in each state with an injected table: off; on by hand on any digest;
@@ -146,10 +151,14 @@
 #         match golden lines (R13); a hit its own turn's event doesn't list as counted fails (R14); a document id
 #         ending in "#<digits>" is matched whole (R15); the gateway log's five failure texts, windowed by their own
 #         time when they carry one (R16); the shown sample is weightable memories on due turns, the rest counted by
-#         why (not_weightable, turn_not_due) (R17). NO-EVENT turns by their unclean end: a restart with an operator
-#         note is excused (R18); with none, unknown and against bar 4 (R19); a crash whose stack names the use check is
-#         crash_use_check with its STOP line, another crash crash_other (R20); no start after it, unexplained and
-#         against bar 4 (R21); four in an hour, the storm's STOP line (R22); skipped_shutdown is a skip (R23).
+#         why (not_weightable, turn_not_due) (R17). NO-EVENT turns by their unclean end, from the run journal
+#         (gateway/runs.jsonl) and the operator notes, never the gateway log: an operator note between the reply and the
+#         next start is excused (R18); with none, unknown and against bar 4, and a clean close with no event unknown too
+#         (R19); a start whose inflightAtPriorEnd isn't empty is crash_use_check with its STOP line, before a reboot or
+#         a note (R20); no start after it, unexplained and against bar 4 (R21); four in an hour, the storm's STOP line
+#         (R22); skipped_shutdown is a skip (R23); a host boot after the reply is host_reboot, excused (R24); a note
+#         after the next start excuses nothing, one at the start does (R25); a journal of 25 starts is read whole
+#         (R26); a record or note of the wrong shape fails closed (R27).
 #   P1 to P5. The labeler's packet script: each row's user message, the memory as shown (an injected chunk verified by
 #         its hash, a search snippet, a document as read) and the reply; a marker in each thing taken out (hits and
 #         last_applied, use-check and feedback events, memory_feedback tool calls) never reaches it; an unverified chunk
@@ -157,7 +166,8 @@
 #         nothing. P6 to P8: a read the turn didn't do is a note, not the document; with no recall index a file memory's
 #         one chunk is rebuilt and verifies against its real hash; a row that can't be shown faithfully is
 #         labelable false, with the packet's unlabelable line. G24: the count script and the packet over this smoke's
-#         own gateway data dir (memory.vectorStore "memory"), verified counts by way shown.
+#         own gateway data dir (memory.vectorStore "memory"), verified counts by way shown. G25: the gateway's own run
+#         journal starts with a start record written before its first turn, each start with the host's boot time.
 #   G20f. Data classification on the check's job: a Confidential turn, the decision model cleared for Internal only,
 #         records skipped_classification and asks the decision model nothing.
 #   G21. Search hits and reads as candidates (the check on by hand), through the memory tools' one onFound: a search
@@ -936,6 +946,107 @@ for (const [label, settings] of [["critical", { critical: true }], ["evergreen",
     const got2 = events2.map((ev) => ev.metadata?.outcome);
     if (!fetched || JSON.stringify(got2) !== JSON.stringify(["skipped_shutdown"])) bad.push("U7i a job closed during its digest read writes no second event: " + JSON.stringify({ fetched, got2 }));
   }
+  // A turn queued after the gateway closed (a request still in flight while it stops) ends in skipped_shutdown too.
+  {
+    const events3 = [];
+    const q3 = new ExperientialWeightingQueue({ decide: async () => { throw new Error("not asked"); }, appendEvent: (ev) => events3.push(ev), paths });
+    q3.closeForShutdown();
+    q3.enqueue(turn("v", 8, "late note."));
+    await q3.idle();
+    const got3 = events3.map((ev) => [ev.runId, ev.metadata?.outcome]);
+    if (JSON.stringify(got3) !== JSON.stringify([["r-u7i-8", "skipped_shutdown"]])) bad.push("U7i a turn queued after the gateway closed ends in one skipped_shutdown: " + JSON.stringify(got3));
+  }
+}
+
+// U7j. The run journal and the use check's in-flight markers (gateway run-journal.ts; the PM's structural NO-EVENT
+// ruling): a job mid-flight has its marker (ids only); a run that ends then (no close) leaves it, and the next start
+// record carries it, read before the markers are cleared; a clean close writes skipped_shutdown and drops the marker at
+// once, and the close record comes after those events; a job dropped with its store leaves no marker; the journal is
+// appended to, never trimmed, across 25 starts; the host's boot time reads on Linux and macOS.
+{
+  const rj = await import("./packages/mindstone-gateway/dist/run-journal.js");
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  const jdir = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "ew-journal-"));
+  const records = (dir = jdir) => fs.existsSync(rj.runJournalPath(dir)) ? fs.readFileSync(rj.runJournalPath(dir), "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return { unparsed: l }; } }) : [];
+  const markerFiles = () => fs.existsSync(rj.inflightMarkerDir(jdir)) ? fs.readdirSync(rj.inflightMarkerDir(jdir)).map((f) => { try { return JSON.parse(fs.readFileSync(path.join(rj.inflightMarkerDir(jdir), f), "utf8")); } catch { return { unparsed: f }; } }) : [];
+  const markerKeys = () => markerFiles().map((m) => m.turnKey).sort();
+  const no = { type: "noul", value: false, probability: 0.95, certain: true };
+  const turn = (n) => ({ config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } }, memory: { experientialWeighting: { enabled: true } } }, paths, sessionKey: `agent:default:u7j-${n}`, agentId: "default", runId: `r-u7j-${n}`, userEntry: { id: `u-u7j-${n}`, role: "user", text: "Which notes matter?" }, assistantEntry: { id: `a-u7j-${n}`, role: "assistant", text: "These." }, callerKey: "install-owner", injected: [{ id: "memory:memory/ew-cand-12.md", sourceId: "memory:memory/ew-cand-12.md", chunkId: "memory:memory/ew-cand-12.md#0", kind: "custom", text: "held note." }] });
+  const held = (events, extra = {}) => {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let asked = 0;
+    const q = new ExperientialWeightingQueue({ decide: async () => { asked += 1; await gate; return { answers: { used: no, depended: no, contradicted: no }, requests: 1 }; }, appendEvent: (ev) => events.push(ev), paths, inflight: rj.inflightMarkers(() => jdir), ...extra });
+    return { q, release: () => release(), asked: () => asked };
+  };
+  const waitFor = async (ok) => { for (let i = 0; i < 200 && !ok(); i += 1) await new Promise((resolve) => setTimeout(resolve, 10)); };
+  // A job mid-flight when its run ends with no close (a crash or a kill): the next start record carries its marker.
+  {
+    const events = [];
+    const h = held(events);
+    h.q.enqueue(turn(0));
+    await waitFor(() => h.asked() >= 1);
+    const midFlight = markerFiles();
+    const start = rj.recordRunStart(jdir, { now: 1000, pid: 11, hostBootAt: 500 });
+    const after = markerKeys();
+    const last = records().at(-1);
+    if (JSON.stringify(midFlight.map((m) => Object.keys(m).sort())) !== JSON.stringify([["startedAt", "turnKey"]]) || midFlight[0]?.turnKey !== "r-u7j-0/a-u7j-0") bad.push("U7j a job mid-flight has its in-flight marker, ids only: " + JSON.stringify(midFlight));
+    if (JSON.stringify(start.inflightAtPriorEnd) !== JSON.stringify(["r-u7j-0/a-u7j-0"]) || after.length !== 0 || JSON.stringify(last) !== JSON.stringify({ start: 1000, pid: 11, hostBootAt: 500, inflightAtPriorEnd: ["r-u7j-0/a-u7j-0"] })) bad.push("U7j the next start record carries the marker the run left, read before the markers are cleared: " + JSON.stringify({ start, after, last }));
+    h.release();
+    await h.q.idle();
+  }
+  // A clean close: skipped_shutdown and the marker gone at once (the job still held), then the close record.
+  {
+    const events = [];
+    const h = held(events);
+    h.q.enqueue(turn(1));
+    await waitFor(() => h.asked() >= 1);
+    const before = markerKeys();
+    const order = [];
+    const atClose = {};
+    await rj.endRun(h.q, jdir, async () => { order.push("stop"); }, (dir) => {
+      atClose.events = events.map((ev) => ev.metadata?.outcome);
+      atClose.markers = markerKeys();
+      order.push("close");
+      rj.recordRunClose(dir, { now: 2000, pid: 11 });
+    });
+    h.release();
+    await h.q.idle();
+    if (JSON.stringify(before) !== JSON.stringify(["r-u7j-1/a-u7j-1"]) || JSON.stringify(atClose.markers) !== JSON.stringify([])) bad.push("U7j a clean close drops the job's marker with its skipped_shutdown: " + JSON.stringify({ before, atClose }));
+    if (JSON.stringify(order) !== JSON.stringify(["stop", "close"]) || JSON.stringify(atClose.events) !== JSON.stringify(["skipped_shutdown"]) || JSON.stringify(records().at(-1)) !== JSON.stringify({ close: 2000, pid: 11 }) || events.length !== 1) bad.push("U7j the close record comes after the skipped_shutdown events: " + JSON.stringify({ order, atClose, last: records().at(-1), events: events.length }));
+  }
+  // A job dropped with its removed store (inStore answers undefined): no event, and its marker goes.
+  {
+    const events = [];
+    const h = held(events, { inStore: async () => undefined });
+    h.q.enqueue(turn(2));
+    await h.q.idle();
+    if (markerKeys().length !== 0 || events.length !== 0) bad.push("U7j a job dropped with its store leaves no in-flight marker: " + JSON.stringify({ markers: markerKeys(), events: events.length }));
+  }
+  // The journal is appended to, never trimmed: 25 starts, 25 records, in order.
+  {
+    const many = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "ew-journal-many-"));
+    for (let i = 0; i < 25; i += 1) rj.recordRunStart(many, { now: 10_000 + i, pid: 7, hostBootAt: null });
+    const got = records(many).map((r) => r.start);
+    if (JSON.stringify(got) !== JSON.stringify(Array.from({ length: 25 }, (_, i) => 10_000 + i))) bad.push("U7j the run journal keeps every start, past 20: " + JSON.stringify(got));
+    fs.rmSync(many, { recursive: true, force: true });
+  }
+  // The host's boot time: a time in the past on Linux and macOS, else null.
+  {
+    const boot = rj.hostBootAt();
+    const ok = ["linux", "darwin"].includes(process.platform) ? Number.isFinite(boot) && boot > 0 && boot <= Date.now() : boot === null;
+    if (!ok) bad.push(`U7j the host's boot time reads on ${process.platform}: ${boot}`);
+  }
+  fs.rmSync(jdir, { recursive: true, force: true });
+}
+
+// U7k. The gateway writes the run journal's start record before it listens (before it can take a turn), and its close
+// goes through endRun: read from the built gateway.
+{
+  const built = fs.readFileSync("./packages/mindstone-gateway/dist/index.js", "utf8");
+  const startAt = built.indexOf("recordRunStart(runtimePathsFromEnv().dataDir)");
+  const listenAt = built.indexOf("server.listen(port, host, () => {");
+  if (startAt < 0 || listenAt < 0 || startAt > listenAt || !built.includes("await endRun(experientialWeighting, runtimePathsFromEnv().dataDir,")) bad.push("U7k the start record is written before the gateway listens, and close() ends through endRun: " + JSON.stringify({ startAt, listenAt }));
 }
 
 // U7g. Timeouts: the decision client marks a request whose deadline ran out (timedOut), and the check's event counts
@@ -1546,16 +1657,19 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   ].join("\n") + "\n");
   const g16 = report("7", "3", gw2);
   if (!g16.stdout.split("\n").includes("health: gateway log failure lines 6 (5 in the window by their own time; 1 with no time, counted from the whole file)")) bad.push("R16 the gateway log's failure lines, windowed by their own time: " + g16.stdout);
-  // R18 to R23. NO-EVENT turns and their unclean ends (the PM's ruling): due turns with no event, the gateway's starts
-  // (gateway/starts.json, epoch ms) and its log (a start line per start; a crash's stack before a start), operator notes.
+  // R18 to R27. NO-EVENT turns and their unclean ends (the PM's structural ruling): due turns with no event, the
+  // gateway's run journal (gateway/runs.jsonl: start and close records) and the operator notes (gateway/
+  // operator-notes.jsonl, or --operator-notes). The gateway log holds a crash's stack naming the use check in every
+  // case, to show the log's text decides nothing.
   {
     const ne = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "ew-trial-ne-"));
     const t = (h, mi, s = 0) => Date.UTC(2026, 11, 1, h, mi, s);
     const iso = (ms) => new Date(ms).toISOString();
-    const startLine = (ms) => `[mindstone] gateway start ${iso(ms)} (${ms})`;
-    const STACK_UC = ["TypeError: SECRET-CRASH-TEXT", "    at weigh (file:///x/packages/mindstone-gateway/dist/experiential-weighting.js:10:5)", "    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)", "", "Node.js v24.22.3"];
-    const STACK_OTHER = ["TypeError: SECRET-CRASH-TEXT", "    at route (file:///x/packages/mindstone-gateway/dist/index.js:10:5)", "", "Node.js v24.22.3"];
-    const neRun = ({ turns, events = {}, starts, log, notes }) => {
+    const STACK_UC = ["TypeError: SECRET-CRASH-TEXT", "    at weigh (file:///x/packages/mindstone-gateway/dist/experiential-weighting.js:10:5)", "", "Node.js v24.22.3"];
+    const start = (ms, extra = {}) => ({ start: ms, pid: 7, hostBootAt: t(8, 0), inflightAtPriorEnd: [], ...extra });
+    const close = (ms) => ({ close: ms, pid: 7 });
+    const note = (ms, action = "stop") => ({ at: iso(ms), by: "ops", action });
+    const neRun = ({ turns, events = {}, journal, notes, notesArg }) => {
       fs.rmSync(ne, { recursive: true, force: true });
       for (const d of ["logs", "transcripts", "gateway"]) fs.mkdirSync(path.join(ne, d), { recursive: true });
       fs.writeFileSync(path.join(ne, "logs", "recall-usage.jsonl"), "");
@@ -1568,42 +1682,65 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
         if (events[k]) rowsNe.push({ id: `c${k}`, sessionKey: "agent:default:ne", agentId: "default", role: "event", text: "x", timestamp: iso(ms + 2000), runId: `r${k}`, metadata: { event: "memory_experiential_weighting", turnId: `a${k}`, ...events[k] } });
       });
       fs.writeFileSync(path.join(ne, "transcripts", "ne.jsonl"), rowsNe.map((r) => JSON.stringify(r)).join("\n") + "\n");
-      if (starts) fs.writeFileSync(path.join(ne, "gateway", "starts.json"), JSON.stringify(starts));
+      const jsonLines = (rows) => rows.map((r) => (typeof r === "string" ? r : JSON.stringify(r))).join("\n") + "\n";
+      if (journal) fs.writeFileSync(path.join(ne, "gateway", "runs.jsonl"), jsonLines(journal));
       const logFile = path.join(ne, "gateway.log");
-      fs.writeFileSync(logFile, (log ?? []).join("\n") + "\n");
+      fs.writeFileSync(logFile, STACK_UC.join("\n") + "\n");
       const args = ["--data", ne, "--from", "2026-12-01T00:00:00Z", "--to", "2026-12-02T00:00:00Z", "--gateway-log", logFile];
-      if (notes) {
-        fs.writeFileSync(path.join(ne, "notes.jsonl"), notes.map((n) => JSON.stringify(n)).join("\n") + "\n");
-        args.push("--operator-notes", path.join(ne, "notes.jsonl"));
+      if (notes) fs.writeFileSync(path.join(ne, "gateway", "operator-notes.jsonl"), jsonLines(notes));
+      if (notesArg) {
+        if (notesArg.notes) fs.writeFileSync(path.join(ne, "notes-elsewhere.jsonl"), jsonLines(notesArg.notes));
+        args.push("--operator-notes", path.join(ne, "notes-elsewhere.jsonl"));
       }
       const r = run(args);
       return { status: r.status, out: r.stdout, err: r.stderr, rows: rowsOf(r.stdout, "NO-EVENT "), lines: r.stdout.split("\n") };
     };
     const S0 = t(9, 0);
     const S = t(10, 5);
-    const quietLog = [startLine(S0), "[mindstone] some warning", startLine(S)];
-    // R18. A NO-EVENT turn at 10:00, the gateway started again at 10:05 (before the next message at 11:00), with no crash
-    // in the log before it, and an operator note (a stop at 10:03): operator, excused; nothing fails.
-    const r18 = neRun({ turns: [t(10, 0), t(11, 0)], events: { 1: { outcome: "checked", terminal: "checked" } }, starts: [S0, S], log: quietLog, notes: [{ at: iso(t(10, 3)), kind: "stop" }] });
-    if (r18.status !== 0 || JSON.stringify(r18.rows) !== JSON.stringify([{ runId: "r0", turnId: "a0", uncleanEnd: iso(S), class: "operator" }]) || !r18.lines.includes("bar 4 NO-EVENT tally: against it 0 (crash_use_check 0, crash_other 0, unknown 0, unexplained 0); excused 1 (operator)") || !r18.lines.includes("unclean ends: 1: operator 1 (excused); crash_use_check 0; crash_other 0; unknown 0")) bad.push("R18 a NO-EVENT explained by a restart with an operator note is excused: " + JSON.stringify([r18.status, r18.out, r18.err]));
-    // R19. The same with no note: unknown, against bar 4 (exit 1).
-    const r19 = neRun({ turns: [t(10, 0), t(11, 0)], events: { 1: { outcome: "checked", terminal: "checked" } }, starts: [S0, S], log: quietLog });
-    if (r19.status !== 1 || r19.rows[0]?.class !== "unknown" || !r19.lines.includes("bar 4 NO-EVENT tally: against it 1 (crash_use_check 0, crash_other 0, unknown 1, unexplained 0); excused 0 (operator)")) bad.push("R19 a NO-EVENT explained by a restart with no note is unknown, against bar 4: " + JSON.stringify([r19.status, r19.out]));
-    // R20. The run before the start ended in a crash whose stack names the use check: crash_use_check, the STOP line,
-    // even with an operator note; another crash is crash_other, with no STOP line.
-    const r20 = neRun({ turns: [t(10, 0), t(11, 0)], events: { 1: { outcome: "checked", terminal: "checked" } }, starts: [S0, S], log: [startLine(S0), ...STACK_UC, startLine(S)], notes: [{ at: iso(t(10, 3)), kind: "kill" }] });
-    const r20b = neRun({ turns: [t(10, 0), t(11, 0)], events: { 1: { outcome: "checked", terminal: "checked" } }, starts: [S0, S], log: [startLine(S0), ...STACK_OTHER, startLine(S)] });
-    if (r20.status !== 1 || r20.rows[0]?.class !== "crash_use_check" || !r20.lines.includes("STOP: a crash in the use-check path") || r20b.rows[0]?.class !== "crash_other" || r20b.lines.includes("STOP: a crash in the use-check path") || /SECRET/.test(r20.out + r20b.out)) bad.push("R20 a crash in the use-check path is crash_use_check with the STOP line; another crash is crash_other: " + JSON.stringify([r20.status, r20.rows, r20b.rows, r20.out]));
+    const checkedLater = { 1: { outcome: "checked", terminal: "checked" } };
+    const tally = (against, cuc, unknown, unexplained, excused, reboot, operator) => `bar 4 NO-EVENT tally: against it ${against} (crash_use_check ${cuc}, unknown ${unknown}, unexplained ${unexplained}); excused ${excused} (host_reboot ${reboot}, operator ${operator})`;
+    // R18. A NO-EVENT turn (reply 10:00:01), the gateway started again at 10:05 with no job in flight and the host not
+    // rebooted, and an operator note (a stop at 10:03, in the default notes file): operator, excused; nothing fails.
+    const r18 = neRun({ turns: [t(10, 0), t(11, 0)], events: checkedLater, journal: [start(S0), start(S)], notes: [note(t(10, 3))] });
+    if (r18.status !== 0 || JSON.stringify(r18.rows) !== JSON.stringify([{ runId: "r0", turnId: "a0", uncleanEnd: iso(S), class: "operator" }]) || !r18.lines.includes(tally(0, 0, 0, 0, 1, 0, 1)) || !r18.lines.includes("unclean ends: 1")) bad.push("R18 a NO-EVENT with an operator note between its reply and the next start is excused: " + JSON.stringify([r18.status, r18.out, r18.err]));
+    // R19. The same with no note (and no notes file): unknown, against bar 4 (exit 1). A NO-EVENT turn whose run closed
+    // cleanly (a close record before the next start) is unknown too, with that close.
+    const r19 = neRun({ turns: [t(10, 0), t(11, 0)], events: checkedLater, journal: [start(S0), start(S)] });
+    const r19b = neRun({ turns: [t(10, 0), t(11, 0)], events: checkedLater, journal: [start(S0), close(t(10, 4)), start(S, { inflightAtPriorEnd: ["r0/a0"] })] });
+    if (r19.status !== 1 || r19.rows[0]?.class !== "unknown" || !r19.lines.includes(tally(1, 0, 1, 0, 0, 0, 0)) || !r19.lines.includes("unclean ends: 1 (no operator notes file: no note is known)") || r19b.status !== 1 || JSON.stringify(r19b.rows) !== JSON.stringify([{ runId: "r0", turnId: "a0", uncleanEnd: null, cleanClose: iso(t(10, 4)), class: "unknown" }])) bad.push("R19 a NO-EVENT with no cause is unknown, against bar 4: " + JSON.stringify([r19.status, r19.out, r19b.status, r19b.rows]));
+    // R20. The next start's inflightAtPriorEnd isn't empty: crash_use_check and the STOP line, though the host's boot
+    // time is after the reply and an operator note is in time (the crash comes first).
+    const r20 = neRun({ turns: [t(10, 0), t(11, 0)], events: checkedLater, journal: [start(S0), start(S, { hostBootAt: t(10, 4), inflightAtPriorEnd: ["r0/a0"] })], notes: [note(t(10, 3), "kill")] });
+    if (r20.status !== 1 || r20.rows[0]?.class !== "crash_use_check" || !r20.lines.includes("STOP: a crash in the use-check path") || !r20.lines.includes(tally(1, 1, 0, 0, 0, 0, 0)) || /SECRET/.test(r20.out)) bad.push("R20 a job in flight at the unclean end is crash_use_check with the STOP line: " + JSON.stringify([r20.status, r20.rows, r20.out]));
     // R21. A NO-EVENT turn with no start after it: unexplained, against bar 4.
-    const r21 = neRun({ turns: [t(10, 0)], starts: [S0], log: [startLine(S0)] });
-    if (r21.status !== 1 || JSON.stringify(r21.rows) !== JSON.stringify([{ runId: "r0", turnId: "a0", uncleanEnd: null, class: "unexplained" }]) || !r21.lines.includes("bar 4 NO-EVENT tally: against it 1 (crash_use_check 0, crash_other 0, unknown 0, unexplained 1); excused 0 (operator)")) bad.push("R21 an unexplained NO-EVENT counts against bar 4: " + JSON.stringify([r21.status, r21.out]));
+    const r21 = neRun({ turns: [t(10, 0)], journal: [start(S0)] });
+    if (r21.status !== 1 || JSON.stringify(r21.rows) !== JSON.stringify([{ runId: "r0", turnId: "a0", uncleanEnd: null, class: "unexplained" }]) || !r21.lines.includes(tally(1, 0, 0, 1, 0, 0, 0))) bad.push("R21 an unexplained NO-EVENT counts against bar 4: " + JSON.stringify([r21.status, r21.out]));
     // R22. Four NO-EVENT turns within an hour: the storm's STOP line; three don't make one.
-    const r22 = neRun({ turns: [t(10, 0), t(10, 10), t(10, 20), t(10, 30)], starts: [S0], log: [startLine(S0)] });
-    const r22b = neRun({ turns: [t(10, 0), t(10, 10), t(10, 20)], starts: [S0], log: [startLine(S0)] });
+    const r22 = neRun({ turns: [t(10, 0), t(10, 10), t(10, 20), t(10, 30)], journal: [start(S0)] });
+    const r22b = neRun({ turns: [t(10, 0), t(10, 10), t(10, 20)], journal: [start(S0)] });
     if (!r22.lines.some((l) => l.startsWith("STOP: NO-EVENT storm (4 NO-EVENT turns between ")) || r22b.lines.some((l) => l.startsWith("STOP: NO-EVENT storm"))) bad.push("R22 more than 3 NO-EVENT turns in an hour is a STOP line: " + JSON.stringify([r22.out, r22b.out]));
     // R23. skipped_shutdown is a skip in the denominator.
-    const r23 = neRun({ turns: [t(10, 0)], events: { 0: { outcome: "skipped_shutdown", terminal: "skipped", skipReason: "shutdown" } }, starts: [S0], log: [startLine(S0)] });
+    const r23 = neRun({ turns: [t(10, 0)], events: { 0: { outcome: "skipped_shutdown", terminal: "skipped", skipReason: "shutdown" } }, journal: [start(S0)] });
     if (r23.status !== 0 || !r23.lines.some((l) => l.startsWith("coverage: turns due 1: checked 0; skipped 1 (shutdown 1); error 0;"))) bad.push("R23 skipped_shutdown counts as a skip in coverage: " + JSON.stringify([r23.status, r23.out]));
+    // R24. No job in flight, the host booted at 10:04 (after the reply): host_reboot, excused, though a note is in time.
+    const r24 = neRun({ turns: [t(10, 0), t(11, 0)], events: checkedLater, journal: [start(S0), start(S, { hostBootAt: t(10, 4) })], notes: [note(t(10, 3), "reboot")] });
+    if (r24.status !== 0 || JSON.stringify(r24.rows) !== JSON.stringify([{ runId: "r0", turnId: "a0", uncleanEnd: iso(S), class: "host_reboot" }]) || !r24.lines.includes(tally(0, 0, 0, 0, 1, 1, 0))) bad.push("R24 a host reboot after the reply is host_reboot, excused: " + JSON.stringify([r24.status, r24.out]));
+    // R25. An operator note after the next start (10:06, given by --operator-notes) excuses nothing: unknown; one at the
+    // start's own time excuses.
+    const r25 = neRun({ turns: [t(10, 0), t(11, 0)], events: checkedLater, journal: [start(S0), start(S)], notesArg: { notes: [note(t(10, 6))] } });
+    const r25b = neRun({ turns: [t(10, 0), t(11, 0)], events: checkedLater, journal: [start(S0), start(S)], notesArg: { notes: [note(S)] } });
+    if (r25.status !== 1 || r25.rows[0]?.class !== "unknown" || r25b.status !== 0 || r25b.rows[0]?.class !== "operator") bad.push("R25 a note after the next start excuses nothing; one at it does: " + JSON.stringify([r25.status, r25.rows, r25b.status, r25b.rows]));
+    // R26. A journal of 25 starts, one a minute from 09:00, the turn's reply at 09:00:11 and the 09:01 start carrying its
+    // job: read whole (not the last 20), crash_use_check.
+    const many = Array.from({ length: 25 }, (_, i) => start(t(9, i), i === 1 ? { inflightAtPriorEnd: ["r0/a0"] } : {}));
+    const r26 = neRun({ turns: [t(9, 0, 10)], journal: many });
+    if (JSON.stringify(r26.rows) !== JSON.stringify([{ runId: "r0", turnId: "a0", uncleanEnd: iso(t(9, 1)), class: "crash_use_check" }])) bad.push("R26 the whole run journal is read, past 20 starts: " + JSON.stringify([r26.status, r26.rows]));
+    // R27. Fail closed: a journal record that is neither a start nor a close, a note with no "by", and --operator-notes
+    // naming a file that isn't there each exit 2 with no report.
+    const r27a = neRun({ turns: [t(10, 0)], journal: [start(S0), { start: "10:05", pid: 7 }] });
+    const r27b = neRun({ turns: [t(10, 0)], journal: [start(S0)], notes: [{ at: iso(t(10, 3)), action: "stop" }] });
+    const r27c = neRun({ turns: [t(10, 0)], journal: [start(S0)], notesArg: {} });
+    if (r27a.status !== 2 || r27a.out !== "" || !/runs\.jsonl record 2 isn't a start or a close record/.test(r27a.err) || r27b.status !== 2 || !/operator-notes\.jsonl note 1 isn't/.test(r27b.err) || r27c.status !== 2 || !/not found: .*notes-elsewhere\.jsonl/.test(r27c.err)) bad.push("R27 a malformed journal record or note, or a notes file not found, fails closed: " + JSON.stringify([r27a.status, r27a.err, r27b.status, r27b.err, r27c.status, r27c.err]));
     fs.rmSync(ne, { recursive: true, force: true });
   }
   fs.rmSync(clean, { recursive: true, force: true });
@@ -2919,6 +3056,21 @@ if (!/Experiential weighting is paused: its state file can't be read/.test(doc2.
   console.log(`G24 packet over the gateway's data dir: rows ${rows24.length}; by way shown ${JSON.stringify(tally)}; ${unlabelableLine.split(" ").slice(0, 2).join(" ")}`);
   if (![0, 1].includes(report24.status) || !sampleRows.length || packet24.status !== 0 || !(tally.recall?.verified > 0) || rows24.length !== sampleRows.length) bad.push("G24 the packet over the gateway's own data dir verifies injected chunks: " + JSON.stringify({ report: report24.status, reportErr: report24.stderr.slice(0, 300), samples: sampleRows.length, packet: packet24.status, packetErr: packet24.stderr.slice(0, 300), tally }));
   fs.rmSync(out24, { recursive: true, force: true });
+}
+
+// G25. The run journal on the real gateway (gateway/runs.jsonl): its first record is a start, written before the
+// gateway took a turn (before the first transcript entry), every record a start or a close, and each start carries
+// the host's boot time (Linux and macOS) and its in-flight list.
+{
+  const journalFile = path.join(paths.dataDir, "gateway", "runs.jsonl");
+  const recs = fs.existsSync(journalFile) ? fs.readFileSync(journalFile, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return { unparsed: l }; } }) : [];
+  const starts = recs.filter((r) => Number.isFinite(r.start));
+  const tdir = path.join(paths.dataDir, "transcripts");
+  const times = fs.existsSync(tdir) ? fs.readdirSync(tdir).filter((f) => f.endsWith(".jsonl")).flatMap((f) => fs.readFileSync(path.join(tdir, f), "utf8").split("\n").filter(Boolean).map((l) => { try { return Date.parse(JSON.parse(l).timestamp); } catch { return NaN; } })).filter(Number.isFinite) : [];
+  const firstEntry = times.length ? Math.min(...times) : NaN;
+  const bootOk = (r) => (["linux", "darwin"].includes(process.platform) ? Number.isFinite(r.hostBootAt) && r.hostBootAt > 0 && r.hostBootAt <= r.start : r.hostBootAt === null);
+  console.log(`G25 run journal: records ${recs.length}; starts ${starts.length}; first start ${starts[0] ? new Date(starts[0].start).toISOString() : "none"}; first transcript entry ${Number.isFinite(firstEntry) ? new Date(firstEntry).toISOString() : "none"}; hostBootAt ${starts[0]?.hostBootAt ?? "none"}`);
+  if (!starts.length || recs[0] !== starts[0] || !(starts[0].start < firstEntry) || recs.some((r) => !Number.isFinite(r.start) && !Number.isFinite(r.close)) || starts.some((r) => !Number.isInteger(r.pid) || !Array.isArray(r.inflightAtPriorEnd) || !bootOk(r))) bad.push("G25 the gateway's run journal starts with a start record written before its first turn, with the host's boot time: " + JSON.stringify({ recs: recs.slice(0, 5), firstEntry }));
 }
 
 const rejected = records().filter((r) => r.rejected);

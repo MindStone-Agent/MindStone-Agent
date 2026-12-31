@@ -65,6 +65,7 @@ import { WorkingNoteMaintainer } from "./working-note.js";
 import { DecisionModelGate } from "./decision-model.js";
 import { recallCheckEventText, recallCheckForTurn } from "./recall-check.js";
 import { ExperientialWeightingQueue, countMemoryRead, memoryFeedbackToolForTurn, useCheckDue, useCheckTurnClassification, type WeightingShown } from "./experiential-weighting.js";
+import { endRun, inflightMarkers, recordRunStart } from "./run-journal.js";
 import { workingNoteRewindChange } from "./working-note-rewind.js";
 import { todoPromptFor, todoToolsForTurn } from "./todo-tool.js";
 import { skillDescribeForTurn, skillLoadToolsForTurn, skillsCatalogForTurn } from "./skill-tool.js";
@@ -2452,6 +2453,8 @@ const experientialWeighting = new ExperientialWeightingQueue({
   },
   liveConfig: () => loadGatewayConfig().config,
   inStore: inLiveStore,
+  // Each job's in-flight marker, in the gateway's data dir (run-journal.ts): what a run that ends mid-job leaves.
+  inflight: inflightMarkers(() => runtimePathsFromEnv().dataDir),
 });
 
 /**
@@ -10126,8 +10129,8 @@ function recentGatewayStarts(paths: MindStoneRuntimePaths): number[] {
 
 /**
  * Record this start (the last 20 are kept), for recentStarts in GET /admin/status, and say it in the gateway's log with
- * the same time: `[mindstone] gateway start <iso> (<ms>)`. The use check's trial report splits the log at these lines to
- * find what ended the run before a start (a crash's stack, or nothing).
+ * the same time: `[mindstone] gateway start <iso> (<ms>)`, as evidence for whoever reads the log. What ended a run is
+ * the run journal's to say (run-journal.ts, gateway/runs.jsonl), which the use check's trial report reads.
  */
 function recordGatewayStart(paths: MindStoneRuntimePaths): void {
   const at = Date.now();
@@ -14883,6 +14886,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   // The stored secret ownership rule's one-time upgrade step, before the first request: each stored secret in use and
   // not yet bound to an address is bound to the one it is sent to now (the doctor names them).
   await bindStoredSecretsInUseAtStart();
+  // The run journal's start record (run-journal.ts), written and flushed before the gateway accepts a turn: it carries
+  // the use-check jobs the last run left in flight (their markers, read before they are cleared) and the host's boot time.
+  try {
+    recordRunStart(runtimePathsFromEnv().dataDir);
+  } catch (error) {
+    console.warn(`[mindstone] the run journal's start record could not be written: ${error instanceof Error ? error.message : String(error)}`);
+  }
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, host, () => {
@@ -14943,11 +14953,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   return {
     url: `http://${host}:${port}`,
     close: async () => {
-      // The automatic use check's live jobs end here: each due turn not yet ended gets its terminal event
-      // (skipped_shutdown), so a stop or restart leaves none without one.
-      experientialWeighting.closeForShutdown();
-      await stopConfiguredConnectors();
-      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+      // The automatic use check's live jobs end first: each due turn not yet ended gets its terminal event
+      // (skipped_shutdown), so a stop or restart leaves none without one. The run journal's close record is last.
+      await endRun(experientialWeighting, runtimePathsFromEnv().dataDir, async () => {
+        await stopConfiguredConnectors();
+        await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+      });
     },
   };
 }
