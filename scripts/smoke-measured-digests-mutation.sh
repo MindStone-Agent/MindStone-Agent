@@ -49,7 +49,8 @@ a group read through the prototype|packages/mindstone-core/src/decision/measured
 a missing live feature accepted|packages/mindstone-core/src/decision/measured-digests.ts|typeof live.feature !== "string" {PIPE}{PIPE} live.feature === "" {PIPE}{PIPE} |false {PIPE}{PIPE}
 a missing live Definition hash accepted|packages/mindstone-core/src/decision/measured-digests.ts| {PIPE}{PIPE} typeof live.hash !== "string" {PIPE}{PIPE} live.hash === "") return undefined;|) return undefined;
 a table's entries left unfrozen (the freeze dropped)|packages/mindstone-core/src/decision/measured-digests.ts|    Object.freeze(value);\n|\n
-a table frozen one level only (no recursion)|packages/mindstone-core/src/decision/measured-digests.ts|    for (const inner of Object.values(value)) deepFreeze(inner);|    void 0;
+a table frozen one level only (no recursion)|packages/mindstone-core/src/decision/measured-digests.ts|    for (const inner of Object.values(value)) deepFreeze(inner, seen);|    void 0;
+a value already frozen one level is not frozen further|packages/mindstone-core/src/decision/measured-digests.ts|!seen.has(value)|!Object.isFrozen(value)
 
 another feature's entry matches|packages/mindstone-core/src/decision/measured-digests.ts|    && entry.feature === live.feature\n|    && Boolean(entry.feature)\n
 the Definition hash ignored|packages/mindstone-core/src/decision/measured-digests.ts|    && entry.definition?.hash === live.hash\n|    && Boolean(entry.definition)\n

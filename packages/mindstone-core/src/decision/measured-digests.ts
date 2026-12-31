@@ -13,7 +13,7 @@
  * entry. It is empty: no feature reads it yet, and with no entry every feature's digest reads as not measured.
  *
  * Every function here takes a `table` last, defaulting to the shared one. That argument is for tests, which pass a table
- * of their own; a feature never passes one, and no caller does today. The shared table's entries, their groups and their
+ * of their own; a feature doesn't pass one, and no caller does today. The shared table's entries, their groups and their
  * parameters are frozen all the way down (freezeMeasuredDigests), so nothing changes an entry after it is built.
  */
 import { ollamaModelDigest, type OllamaDigestReading } from "./model.js";
@@ -41,10 +41,12 @@ export type MeasuredDigest = {
 export type MeasuredDigestLive = { feature: string; hash: string; parameters: Readonly<Record<string, number>> };
 
 /** Freezes a value and everything it holds, so no entry, group or parameter can change after the table is built. */
-function deepFreeze<T>(value: T): T {
-  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
+function deepFreeze<T>(value: T, seen: WeakSet<object> = new WeakSet()): T {
+  // `seen` guards a cycle; a value that was frozen one level before it got here is still descended into.
+  if (value !== null && typeof value === "object" && !seen.has(value)) {
+    seen.add(value);
     Object.freeze(value);
-    for (const inner of Object.values(value)) deepFreeze(inner);
+    for (const inner of Object.values(value)) deepFreeze(inner, seen);
   }
   return value;
 }

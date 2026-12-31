@@ -152,6 +152,11 @@ const table = [entryOf()];
   }
   if (first.digest !== D || first.parameters.band !== 0.6 || "echo" in first.parameters === false || first.groups.recall.counts.falseUses !== 0 || first.groups.recall.records[0] !== "a" || "search" in first.groups) bad.push("MD3 a write into a frozen entry should have no effect: " + JSON.stringify(first));
   if (measuredDigestFor(D, "recall", live, built) !== first) bad.push("MD3 a frozen entry still matches");
+  // An entry or group frozen one level before it is added is still frozen all the way down; a write into it has no effect.
+  const preFrozen = freezeMeasuredDigests([Object.freeze(entryOf({ groups: Object.freeze({ recall: { counts: { falseUses: 0 }, records: ["a", "b"] } }) }))])[0];
+  if (!Object.isFrozen(preFrozen.parameters) || !Object.isFrozen(preFrozen.groups.recall) || !Object.isFrozen(preFrozen.groups.recall.counts)) bad.push("MD3 an entry or group frozen one level before it is added is still frozen all the way down");
+  try { preFrozen.parameters.band = 0.1; } catch { /* a write into a frozen object throws in strict mode */ }
+  if (preFrozen.parameters.band !== 0.6 || measuredDigestFor(D, "recall", { ...live, parameters: { band: 0.1, echo: 0.8 } }, [preFrozen])) bad.push("MD3 a write into a one-level-frozen entry's parameters should have no effect, and the entry should match only the measured value");
 }
 
 // MD4. Doctor's status.
