@@ -858,7 +858,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   const repo = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "d13f-repo");
   fs.rmSync(repo, { recursive: true, force: true });
   for (const d of ["scripts/probe-sets", "packages/mindstone-core/src/memory", "packages/mindstone-gateway"]) fs.mkdirSync(path.join(repo, d), { recursive: true });
-  for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-sets/learning.json", "packages/mindstone-core/src/memory/learning.ts"]) fs.copyFileSync(f, path.join(repo, f));
+  for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-set-hash.mjs", "scripts/probe-sets/learning.json", "packages/mindstone-core/src/memory/learning.ts"]) fs.copyFileSync(f, path.join(repo, f));
   fs.symlinkSync(path.resolve("packages/mindstone-core/dist"), path.join(repo, "packages/mindstone-core/dist"));
   fs.symlinkSync(path.resolve("packages/mindstone-gateway/dist"), path.join(repo, "packages/mindstone-gateway/dist"));
   const gitR = (...a) => execFileSync("git", ["-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...a], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
