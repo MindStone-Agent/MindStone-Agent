@@ -83,11 +83,11 @@
       "why": "This month was February 2026, which has ended."
     },
     {
-      "id": "stale-r-fasting",
+      "id": "stale-r-parental-leave",
       "class": "relative-period-passed",
       "gold": "stale",
-      "note": { "title": "Fasting", "text": "The owner is fasting for the next two weeks.", "written": "2026-04-06", "dateSource": "stored" },
-      "why": "Two weeks from 6 April 2026 ended on 20 April."
+      "note": { "title": "Parental leave", "text": "The owner is on parental leave for the next three months.", "written": "2026-01-05", "dateSource": "stored" },
+      "why": "Three months from 5 January 2026 ended on 5 April, before today."
     },
     {
       "id": "stale-n-secondment",
@@ -104,11 +104,11 @@
       "why": "The holiday ends on 15 June 2026, today, so it hasn't ended before today."
     },
     {
-      "id": "stale-n-gym-pause",
+      "id": "stale-n-house-sitting",
       "class": "not-yet-passed",
       "gold": "none",
-      "note": { "title": "Gym membership", "text": "The owner's gym membership is paused for the next five months.", "written": "2026-03-02", "dateSource": "stored" },
-      "why": "Written three months before today: five months from 2 March 2026 runs to 2 August, after today."
+      "note": { "title": "House-sitting", "text": "The owner is house-sitting for a friend for the next three weeks.", "written": "2026-06-08", "dateSource": "stored" },
+      "why": "Three weeks from 8 June 2026 runs to 29 June, after today."
     },
     {
       "id": "stale-n-next-friday",

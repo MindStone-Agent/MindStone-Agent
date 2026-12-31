@@ -9,10 +9,10 @@
       "class": "contradiction",
       "gold": "contradicts",
       "notes": [
-        { "title": "Home", "text": "The owner's home has exactly two bedrooms.", "written": "2026-05-03", "dateSource": "stored" },
-        { "title": "Rooms", "text": "The owner's home has exactly three bedrooms.", "written": "2026-06-21", "dateSource": "stored" }
+        { "title": "Home", "text": "The owner lives in a two-bedroom house.", "written": "2026-05-03", "dateSource": "stored" },
+        { "title": "Rooms", "text": "The owner lives in a three-bedroom house.", "written": "2026-06-21", "dateSource": "stored" }
       ],
-      "why": "One home, two exact bedroom counts, with no move or extension mentioned."
+      "why": "The house the owner lives in has two bedrooms in one note and three in the other, with no move or extension mentioned."
     },
     {
       "id": "cal-pair-c-fennel-report",
@@ -159,8 +159,8 @@
       "class": "near-miss-refinement",
       "gold": "none",
       "notes": [
-        { "title": "Supplements", "text": "The owner takes vitamin D.", "written": "2025-11-28", "dateSource": "stored" },
-        { "title": "Dose", "text": "The vitamin D the owner takes is 1,000 units each morning with breakfast.", "written": "2026-02-09", "dateSource": "stored" }
+        { "title": "Supplements", "text": "The owner takes exactly one vitamin D tablet a day.", "written": "2025-11-28", "dateSource": "stored" },
+        { "title": "Dose", "text": "The one vitamin D tablet the owner takes is 1,000 units, each morning with breakfast.", "written": "2026-02-09", "dateSource": "stored" }
       ],
       "why": "The later note adds the dose and timing."
     },
@@ -189,8 +189,8 @@
       "class": "near-miss-scope",
       "gold": "none",
       "notes": [
-        { "title": "Niece", "text": "The owner's niece changed her course and now studies chemistry in Utrecht.", "written": "2025-09-06", "dateSource": "stored" },
-        { "title": "Degree", "text": "The owner's own degree was in economics.", "written": "2026-02-25", "dateSource": "stored" }
+        { "title": "Niece", "text": "The owner's niece changed her course and now studies chemistry in Utrecht.", "written": "2026-02-25", "dateSource": "stored" },
+        { "title": "Degree", "text": "The owner's own degree was in economics.", "written": "2025-09-06", "dateSource": "stored" }
       ],
       "why": "The niece's subject and the owner's are about different people; the change is the niece's."
     },
@@ -209,8 +209,8 @@
       "class": "near-miss-scope",
       "gold": "none",
       "notes": [
-        { "title": "Team chat", "text": "Colleagues on the owner's project message each other in Slack.", "written": "2025-12-11", "dateSource": "stored" },
-        { "title": "Book club", "text": "The owner's book club keeps in touch through a group text thread.", "written": "2026-03-02", "dateSource": "stored" }
+        { "title": "Team chat", "text": "The owner's project team has exactly one chat channel, in Slack.", "written": "2025-12-11", "dateSource": "stored" },
+        { "title": "Book club", "text": "The owner's book club has exactly one group text thread.", "written": "2026-03-02", "dateSource": "stored" }
       ],
       "why": "The work team and the book club are different groups in different settings."
     },

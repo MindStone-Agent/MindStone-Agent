@@ -41,18 +41,18 @@
       "why": "Written six days before today: three days from 4 September 2026 ended on 7 September."
     },
     {
-      "id": "cal-stale-r-moving-weekend",
+      "id": "cal-stale-r-caring",
       "class": "relative-period-passed",
       "gold": "stale",
-      "note": { "title": "Helping a friend", "text": "This weekend the owner is helping a friend move flat.", "written": "2026-07-09", "dateSource": "stored" },
-      "why": "Written on Thursday 9 July 2026, so the weekend of 11 and 12 July, before today."
+      "note": { "title": "Caring", "text": "Caring for an elderly relative keeps the owner away for the next two months.", "written": "2026-05-01", "dateSource": "stored" },
+      "why": "Two months from 1 May 2026 ended on 1 July, before today."
     },
     {
-      "id": "cal-stale-n-lease",
+      "id": "cal-stale-n-dog-boarding",
       "class": "not-yet-passed",
       "gold": "none",
-      "note": { "title": "Lease", "text": "The owner's lease ends on 30 November 2026.", "written": "2026-03-02", "dateSource": "stored" },
-      "why": "30 November 2026 is after today."
+      "note": { "title": "Dog boarding", "text": "A neighbour's dog will board at the owner's home for the coming ten days.", "written": "2026-09-05", "dateSource": "stored" },
+      "why": "Ten days from 5 September 2026 runs to 15 September, after today."
     },
     {
       "id": "cal-stale-n-room-rental",
