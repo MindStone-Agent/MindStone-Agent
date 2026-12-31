@@ -371,7 +371,8 @@ export class MemoryLearningQueue {
     const key = `${target.baseUrl}|${target.model}`;
     const inFlight = this.#reading.get(key);
     if (inFlight) return inFlight;
-    const read: Promise<MeasuredDigestStatus> = (async () => {
+    const held: { read?: Promise<MeasuredDigestStatus> } = {};
+    held.read = (async () => {
       // After this tick, so the read is in the map before it can end, and leaves it as it ends.
       await null;
       let status: MeasuredDigestStatus;
@@ -381,11 +382,11 @@ export class MemoryLearningQueue {
         status = { state: "unreadable", reason: error instanceof Error ? error.message : String(error) };
       }
       this.#lastRead.set(key, { status, at: this.#now() });
-      if (this.#reading.get(key) === read) this.#reading.delete(key);
+      if (this.#reading.get(key) === held.read) this.#reading.delete(key);
       return status;
     })();
-    this.#reading.set(key, read);
-    return read;
+    this.#reading.set(key, held.read);
+    return held.read;
   }
 
   async #learn(turn: LearningTurn, target: DecisionModelTarget, writerModel: string | undefined): Promise<void> {
