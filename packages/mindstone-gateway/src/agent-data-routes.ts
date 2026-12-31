@@ -19,6 +19,7 @@ import {
   INSTALL_OWNER_KEY,
   LEARNED_LIST_MAX_LIMIT,
   MEMORY_IMPORTANCE_BY_LEVEL,
+  MEMORY_TOOL_FOUND_EVENT,
   WORKING_NOTE_CLASSES,
   WORKING_NOTE_EXPIRY_MS,
   WORKING_NOTE_ITEM_MAX_CHARS,
@@ -33,12 +34,15 @@ import {
   levelRank,
   listLearnedMemories,
   maxLevel,
+  mayWeighMemory,
   peekWorkingNote,
   raiseConversationLevel,
   readExperientialFields,
   readLastRecalled,
+  readTranscriptEntries,
   readWorkingNote,
   recentWeightChanges,
+  recordOwnerFeedback,
   renderWorkingNote,
   resolveWeightableMemories,
   restoreLearnedMemory,
@@ -47,12 +51,15 @@ import {
   setMemoryWeightSettings,
   todoSettings,
   undoLearnedMemory,
+  weightingCallerKey,
+  weightingConversationKey,
   workingNoteItemId,
   workingNoteLineUncut,
   writeWorkingNote,
   type AgentPaths,
   type LoadedClassificationPolicy,
   type MindStoneConfig,
+  type TranscriptEntry,
   type UserAgentRecord,
   type WeightableMemory,
   type WorkingNoteClass,
@@ -567,5 +574,151 @@ export async function memorySettingsAnswer(store: AgentDataStore, input: {
       throw error;
     }
     return { status: 200, body: { ok: true, memoryId: memory.memoryId, weights: result.fields }, audit: { action: "memory_settings_changed", memoryId: memory.memoryId, settings: settingKeys } };
+  });
+}
+
+// --- The person's own marks (#188): what came up in a conversation, and "This helped" / "This prevented a mistake" ---
+
+/** How a memory came up in a conversation: Ranked Recall put it in a turn's prompt, the agent's search showed it, or its read opened it. */
+export type ConversationMemoryHow = "injected" | "searched" | "read";
+const HOW_ORDER: readonly ConversationMemoryHow[] = ["injected", "searched", "read"];
+
+/** One memory that came up in a conversation, as the read route lists it. */
+export type ConversationMemory = { memoryId: string; title?: string; how: ConversationMemoryHow[]; lastAt: string; canMark: boolean };
+
+/** One answer for every memory the person can't mark in that conversation, so none says another person's memory exists. */
+const NO_MARKABLE_MEMORY = "no memory you can mark came up in that conversation with that id (it may not exist, it may not be weighable, it may come from someone else's conversations, or it didn't come up in that conversation)";
+const FEEDBACK_SHAPE = 'send { "memoryId" (or "chunkId"), "conversationId" (the conversation it came up in), "outcome" ("helped" or "prevented") }';
+const CONVERSATION_UNREADABLE = "the conversation could not be read";
+
+/** A conversation id as a body or path carries it: one line of 1 to 256 characters. */
+function isConversationId(value: unknown): value is string {
+  return typeof value === "string" && /^[^\u0000-\u001F\u007F]{1,256}$/.test(value);
+}
+
+/**
+ * The person's weighting key in this store, as the turn derives it (index.ts, weightingCallerKeyOfTurn): in the default
+ * store the forwarded admin's own key; in a User agent's store the store owner's key, which every session there reads as.
+ * So a mark has exactly the scope of the agent's memory_feedback on that person's own turn (mayWeighMemory).
+ */
+function markCallerKey(store: AgentDataStore, userId: string | undefined): string {
+  return store.store === "user" ? weightingCallerKey(undefined) : weightingCallerKey(userId);
+}
+
+/**
+ * Every memory that came up in one of the caller's conversations in this store (#188), newest first: each memory Ranked
+ * Recall injected (`memory_recall_injected`), each the agent's `mindstone_memory_search` showed and each its
+ * `mindstone_memory_read` opened (`memory_tool_found`). The conversation is keyed as its turns are (conversationTurnKey,
+ * from the caller), not from the request. Only an id that resolves to a memory the person may mark (mayWeighMemory,
+ * the agent path's scope) is listed, so `canMark` is always true: the field stays for the Console's contract.
+ * Undefined when the conversation's transcript can't be read.
+ */
+function conversationMemories(store: AgentDataStore, input: { conversationId: string; config: MindStoneConfig | undefined; classification: LoadedClassificationPolicy; callerKey: string }): ConversationMemory[] | undefined {
+  let entries: TranscriptEntry[];
+  try {
+    entries = readTranscriptEntries(conversationTurnKey(store.sessionKeyFor(input.conversationId), input.classification, store.paths), { paths: store.paths });
+  } catch {
+    return undefined;
+  }
+  const raw = new Map<string, { how: Set<ConversationMemoryHow>; lastAt: string; title?: string }>();
+  const note = (id: unknown, how: ConversationMemoryHow, at: string, title?: unknown) => {
+    if (typeof id !== "string" || !id || id.length > 1024 || /[\u0000-\u001f]/.test(id)) return;
+    const seen = raw.get(id) ?? { how: new Set<ConversationMemoryHow>(), lastAt: at };
+    seen.how.add(how);
+    if (at > seen.lastAt) seen.lastAt = at;
+    if (seen.title === undefined && typeof title === "string" && title) seen.title = title;
+    raw.set(id, seen);
+  };
+  for (const entry of entries) {
+    if (entry.role !== "event") continue;
+    const metadata = entry.metadata ?? {};
+    const at = typeof entry.timestamp === "string" ? entry.timestamp : "";
+    if (metadata.event === "memory_recall_injected" && Array.isArray(metadata.hits)) {
+      for (const hit of metadata.hits as Array<{ id?: unknown; title?: unknown } | null>) note(hit?.id, "injected", at, hit?.title);
+    } else if (metadata.event === MEMORY_TOOL_FOUND_EVENT && (metadata.tool === "search" || metadata.tool === "read") && Array.isArray(metadata.ids)) {
+      for (const id of metadata.ids) note(id, metadata.tool === "search" ? "searched" : "read", at);
+    }
+  }
+  const resolved = resolveWeightableMemories([...raw.keys()], { config: input.config, paths: store.paths });
+  const byMemory = new Map<string, { how: Set<ConversationMemoryHow>; lastAt: string; title?: string; canMark: boolean }>();
+  for (const [id, seen] of raw) {
+    const memory = resolved.get(id);
+    // An id is listed only once it resolves to a memory: one that doesn't (an undone learned memory, a transcript chunk
+    // out of the index, a knowledge-base document, LOG.md) can't be told apart from another person's, so neither its
+    // id nor its recorded title is listed (recall isn't scoped by person, #71).
+    if (memory === undefined) continue;
+    // Only a memory the person may mark is listed (the mark's own rule, mayWeighMemory): a shared memory or the
+    // caller's own. Another person's and, on the admin route, the install's chat-derived memories aren't listed.
+    if (!mayWeighMemory(memory, input.callerKey)) continue;
+    const memoryId = memory.memoryId;
+    const item = byMemory.get(memoryId) ?? { how: new Set<ConversationMemoryHow>(), lastAt: seen.lastAt, canMark: false };
+    for (const how of seen.how) item.how.add(how);
+    if (seen.lastAt > item.lastAt) item.lastAt = seen.lastAt;
+    if (item.title === undefined && seen.title !== undefined) item.title = seen.title;
+    item.canMark = true;
+    byMemory.set(memoryId, item);
+  }
+  return [...byMemory.entries()]
+    .map(([memoryId, item]) => ({ memoryId, ...(item.title !== undefined ? { title: item.title } : {}), how: HOW_ORDER.filter((how) => item.how.has(how)), lastAt: item.lastAt, canMark: item.canMark }))
+    .sort((a, b) => (a.lastAt === b.lastAt ? a.memoryId.localeCompare(b.memoryId) : a.lastAt < b.lastAt ? 1 : -1));
+}
+
+/**
+ * The memories that came up in one of the caller's conversations (#188), read-only: `{ memoryId, title?, how, lastAt,
+ * canMark }`, newest first. A conversation with nothing recorded (or none of the caller's) lists none.
+ */
+export function conversationMemoriesAnswer(store: AgentDataStore, input: { conversationId: string; userId: string | undefined; config: MindStoneConfig | undefined; classification: LoadedClassificationPolicy }): RouteAnswer {
+  const memories = conversationMemories(store, { conversationId: input.conversationId, config: input.config, classification: input.classification, callerKey: markCallerKey(store, input.userId) });
+  if (!memories) return { status: 503, body: { ok: false, error: CONVERSATION_UNREADABLE, code: "service_unavailable" } };
+  return { status: 200, body: { ok: true, conversationId: input.conversationId, memories } };
+}
+
+/**
+ * A person's own "This helped" or "This prevented a mistake" on a memory that came up in one of their conversations
+ * (#188): `hits` +1 or `prevented` +1 and `last_applied` now, logged `source: "owner"` with `reason: "owner_helped"`
+ * or `"owner_prevented"`, at most once each per memory per conversation per UTC day (the owner's own caps). The memory
+ * must be one the person may weight (the agent path's scope) and must have come up in that conversation, else the one
+ * 404. Under the write lock, with the config read again; `hold` keeps the store from being removed meanwhile.
+ */
+export async function memoryFeedbackAnswer(store: AgentDataStore, input: {
+  body: Record<string, unknown>;
+  userId: string | undefined;
+  classification: (config: MindStoneConfig | undefined) => LoadedClassificationPolicy;
+  withLock: <T>(work: () => T | Promise<T>) => Promise<T>;
+  loadConfig: () => LoadedConfig;
+  hold: () => boolean;
+  unavailable: unknown;
+}): Promise<RouteAnswer> {
+  const body = input.body;
+  const allowed = new Set(["memoryId", "chunkId", "conversationId", "outcome"]);
+  const id = typeof body.memoryId === "string" ? body.memoryId.trim() : typeof body.chunkId === "string" ? body.chunkId.trim() : "";
+  const conversationId = body.conversationId;
+  const outcome = body.outcome;
+  if (Object.keys(body).some((key) => !allowed.has(key)) || ("memoryId" in body) === ("chunkId" in body) || !id || id.length > 1024 || /[\u0000-\u001f]/.test(id)
+    || !isConversationId(conversationId) || (outcome !== "helped" && outcome !== "prevented")) {
+    return refused(400, { error: FEEDBACK_SHAPE }, { reason: "invalid", target: "memory_feedback" });
+  }
+  return input.withLock(() => {
+    const loaded = input.loadConfig();
+    if (!loaded.ok) return loaded.answer;
+    if (!input.hold()) return { status: 404, body: input.unavailable };
+    const callerKey = markCallerKey(store, input.userId);
+    const classification = input.classification(loaded.config);
+    const memory = resolveWeightableMemories([id], { paths: store.paths, config: loaded.config }).get(id);
+    if (!memory || !mayWeighMemory(memory, callerKey)) return refused(404, { error: NO_MARKABLE_MEMORY, code: "memory_not_found" }, { reason: "not_found", target: "memory_feedback" });
+    // It came up in that conversation, as the read route lists it: so a conversation id can't be made up to pass the cap.
+    const cameUp = conversationMemories(store, { conversationId, config: loaded.config, classification, callerKey });
+    if (!cameUp) return refused(503, { error: CONVERSATION_UNREADABLE, code: "service_unavailable" }, { reason: "unreadable", target: "memory_feedback" });
+    if (!cameUp.some((item) => item.memoryId === memory.memoryId)) return refused(404, { error: NO_MARKABLE_MEMORY, code: "memory_not_found" }, { reason: "not_found", target: "memory_feedback" });
+    const conversationKey = weightingConversationKey(conversationTurnKey(store.sessionKeyFor(conversationId), classification, store.paths));
+    let result: ReturnType<typeof recordOwnerFeedback>;
+    try {
+      result = recordOwnerFeedback({ memory, outcome, conversationKey, ...(id !== memory.memoryId ? { chunkId: id } : {}), paths: store.paths });
+    } catch (error) {
+      if (error instanceof ExperientialStoreError) return refused(409, { error: error.message }, { reason: "store", target: "memory_feedback" });
+      throw error;
+    }
+    const recorded = result.applied ? "applied" : "capped";
+    return { status: 200, body: { ok: true, memoryId: memory.memoryId, outcome, result: recorded, weights: result.fields }, audit: { action: "memory_feedback_recorded", memoryId: memory.memoryId, outcome, result: recorded, conversationId } };
   });
 }
