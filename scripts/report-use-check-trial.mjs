@@ -17,7 +17,8 @@
 // its own turn's event; a due turn with more than one terminal event; a NO-EVENT turn counted against bar 4; a STOP
 // line); 2 an input error, with no report (a usage error, a file or folder not found, a line that isn't JSON, a
 // transcript that isn't a regular file: named on stderr); 3 the report, nothing failing, bar 4 unverified (no
-// --gateway-log).
+// --gateway-log); 4 the report is incomplete, nothing failing: due turns still queued (pending, below), so rerun it
+// when the gateway's use-check queue is idle.
 //
 // NO-EVENT turns and unclean ends (PM ruling, structural): a clean close ends each live job's turn with
 // skipped_shutdown, so a due turn with no terminal event (NO-EVENT) comes from an unclean end. What ended the run is
@@ -26,9 +27,14 @@
 // "pid", "hostBootAt": <ms> | null, "inflightAtPriorEnd": [turnKey, ...] } (the use-check jobs whose in-flight marker
 // the last run left, read before the markers are cleared), and a close record at the end of a clean close, after the
 // skipped_shutdown events, { "close": <ms>, "pid" }.
+//   - Pending, not NO-EVENT: a due turn with no terminal event and no journal record after its reply, while the
+//     gateway is up (the journal's last record is a start) and the reply is recent (less than 30 minutes before the
+//     report runs: past one job's longest run, 12 requests of 60 s, with room for a short queue). Its check may still
+//     be queued. It is left out of bar 4 and the storm, listed on its own "pending:" line (ids only), and the report
+//     exits 4.
 //   - Its unclean end: the first start record after the turn's reply, with no close record between the reply and it.
-//     A NO-EVENT with no start after it is unexplained; one with a close record first (the run closed cleanly and
-//     still wrote no event) is unknown, with that close's time.
+//     A NO-EVENT with no start after it (and not pending) is unexplained; one with a close record first (the run
+//     closed cleanly and still wrote no event) is unknown, with that close's time.
 //   - Each NO-EVENT turn's class at its unclean end, in this order:
 //       crash_use_check  the start's inflightAtPriorEnd isn't empty (a use-check job was mid-flight when the run
 //                        ended): against bar 4, and the report prints "STOP: a crash in the use-check path" (the
@@ -469,14 +475,23 @@ const causeOf = (start, reply) => {
   return "unknown";
 };
 const EXCUSED = new Set(["host_reboot", "operator"]);
-const noEventRows = noEvent.map((run) => {
+// Pending: the gateway is still up (the journal's last record is a start) and the reply is recent, so the turn's check
+// may still be queued (one job runs at a time, up to 12 requests of 60 s each).
+const PENDING_MS = 30 * 60_000;
+const gatewayUp = journal.at(-1)?.kind === "start";
+const reportAt = Date.now();
+const classified = noEvent.map((run) => {
   const reply = Date.parse(run.assistantTs);
   // What ended the reply's run: the first journal record after the reply, a start (unclean) or a close (clean).
   const end = journal.find((r) => r.at > reply);
-  if (!end) return { run, reply, cls: "unexplained" };
+  if (!end) return { run, reply, cls: gatewayUp && reply > reportAt - PENDING_MS ? "pending" : "unexplained" };
   if (end.kind === "close") return { run, reply, cls: "unknown", cleanClose: end.at };
   return { run, reply, start: end, cls: causeOf(end, reply) };
 });
+const pending = classified.filter((r) => r.cls === "pending");
+if (pending.length) p(`pending: ${pending.length} due turns with no event yet, the gateway still up and the reply under 30 minutes old (rerun when its use-check queue is idle): ${json(pending.map((r) => ({ runId: r.run.runId, turnId: r.run.assistantId })))}`);
+// NO-EVENT turns: the rest. A pending turn is in neither bar 4 nor the storm.
+const noEventRows = classified.filter((r) => r.cls !== "pending");
 for (const r of noEventRows) p(`NO-EVENT ${json({ runId: r.run.runId, turnId: r.run.assistantId, uncleanEnd: r.start ? new Date(r.start.at).toISOString() : null, ...(r.cleanClose !== undefined ? { cleanClose: new Date(r.cleanClose).toISOString() } : {}), class: r.cls })}`);
 const ends = [...new Set(noEventRows.filter((r) => r.start).map((r) => r.start))];
 p(`unclean ends: ${ends.length}${journalNote}${notesNote}`);
@@ -547,4 +562,4 @@ p(`shown sample population: ${pairs.length} weightable memories shown on due tur
 for (const [i, s] of sample(pairs, generator(seed + 1)).entries()) p(`sample-shown ${i + 1} ${json(s.value)}`);
 p(`read: ${filesRead.map(([file, n]) => `${file} (${n} lines)`).join("; ")}${skippedEntries.length ? `; transcripts folder entries skipped (not .jsonl): ${skippedEntries.length}` : ""}${duplicateLines ? `; exact duplicate weight lines counted once: ${duplicateLines}` : ""}`);
 console.log(out.join("\n"));
-process.exitCode = failing > 0 ? 1 : barFourUnverified ? 3 : 0;
+process.exitCode = failing > 0 ? 1 : pending.length > 0 ? 4 : barFourUnverified ? 3 : 0;

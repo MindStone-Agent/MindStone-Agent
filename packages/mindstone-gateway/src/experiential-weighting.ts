@@ -415,6 +415,12 @@ export class ExperientialWeightingQueue {
       this.#countDeferredReads(turn, turn.config);
       return;
     }
+    // The gateway is closing: this due turn won't run. It ends now, before the process can exit, not behind a job still
+    // running in the chain (its reads are dropped).
+    if (this.#closed) {
+      this.#record(turn, "skipped_shutdown", {});
+      return;
+    }
     // On by hand, a classification skip is recorded now; on by default, only once the digest shows the check runs.
     if (turn.classification?.skip && !settings.byDefault) {
       this.#record(turn, "skipped_classification", { model: settings.decisionModel, reason: turn.classification.skip });
@@ -444,7 +450,7 @@ export class ExperientialWeightingQueue {
         await new Promise<void>((resolve) => setImmediate(resolve));
         if (this.#waitingByConversation.get(conversation) === slot) this.#waitingByConversation.delete(conversation);
         // The gateway closed before this job started: its reads are dropped, and its turn ends in skipped_shutdown (written
-        // by closeForShutdown, or here for a turn queued after it).
+        // by closeForShutdown; here only as a guard, since a turn queued after the close ends in enqueue).
         if (this.#closed) {
           this.#record(turn, "skipped_shutdown", {});
           return;

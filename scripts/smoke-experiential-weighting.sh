@@ -40,7 +40,8 @@
 #        words, switched off at the job's start, the digest unreadable and unmeasured, a refused model on two turns
 #        (one event each) and a job that throws. No event carries an error's message.
 #   U7i. The gateway closes: a held job and two waiting jobs each get exactly one skipped_shutdown, and nothing after;
-#        a job closed during its digest read writes no second event; a turn queued after the close gets one too.
+#        a job closed during its digest read writes no second event; a turn queued after the close, while another job
+#        waits on its decision request, gets its one skipped_shutdown at once (in enqueue).
 #   U7j. The run journal and the in-flight markers (run-journal.ts): a job mid-flight has its marker (ids only); a run
 #        that ends then leaves it, and the next start record carries it, read before the markers are cleared; a clean
 #        close drops the marker with its skipped_shutdown, and the close record follows those events; a job dropped
@@ -158,7 +159,8 @@
 #         a note (R20); no start after it, unexplained and against bar 4 (R21); four in an hour, the storm's STOP line
 #         (R22); skipped_shutdown is a skip (R23); a host boot after the reply is host_reboot, excused (R24); a note
 #         after the next start excuses nothing, one at the start does (R25); a journal of 25 starts is read whole
-#         (R26); a record or note of the wrong shape fails closed (R27).
+#         (R26); a record or note of the wrong shape fails closed (R27); a recent due turn with no event while the
+#         gateway is up is pending, out of bar 4 and the storm, exit 4, and two hours old it is unexplained (R28).
 #   P1 to P5. The labeler's packet script: each row's user message, the memory as shown (an injected chunk verified by
 #         its hash, a search snippet, a document as read) and the reply; a marker in each thing taken out (hits and
 #         last_applied, use-check and feedback events, memory_feedback tool calls) never reaches it; an unverified chunk
@@ -946,15 +948,24 @@ for (const [label, settings] of [["critical", { critical: true }], ["evergreen",
     const got2 = events2.map((ev) => ev.metadata?.outcome);
     if (!fetched || JSON.stringify(got2) !== JSON.stringify(["skipped_shutdown"])) bad.push("U7i a job closed during its digest read writes no second event: " + JSON.stringify({ fetched, got2 }));
   }
-  // A turn queued after the gateway closed (a request still in flight while it stops) ends in skipped_shutdown too.
+  // A turn queued after the gateway closed (a request still in flight while it stops), with another job still waiting on
+  // its decision request: the late turn's skipped_shutdown is written at once, in enqueue, not behind that job (the
+  // process can exit before the job settles); after the job is released it still has exactly one.
   {
+    let release3;
+    const gate3 = new Promise((resolve) => { release3 = resolve; });
+    let asked3 = 0;
     const events3 = [];
-    const q3 = new ExperientialWeightingQueue({ decide: async () => { throw new Error("not asked"); }, appendEvent: (ev) => events3.push(ev), paths });
+    const q3 = new ExperientialWeightingQueue({ decide: async () => { asked3 += 1; await gate3; return { answers: { used: no, depended: no, contradicted: no }, requests: 1 }; }, appendEvent: (ev) => events3.push(ev), paths });
+    q3.enqueue(turn("u", 7, "held note."));
+    for (let i = 0; i < 200 && asked3 < 1; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
     q3.closeForShutdown();
     q3.enqueue(turn("v", 8, "late note."));
+    const lateAtOnce = events3.filter((ev) => ev.runId === "r-u7i-8").map((ev) => ev.metadata?.outcome);
+    release3();
     await q3.idle();
-    const got3 = events3.map((ev) => [ev.runId, ev.metadata?.outcome]);
-    if (JSON.stringify(got3) !== JSON.stringify([["r-u7i-8", "skipped_shutdown"]])) bad.push("U7i a turn queued after the gateway closed ends in one skipped_shutdown: " + JSON.stringify(got3));
+    const lateAfter = events3.filter((ev) => ev.runId === "r-u7i-8").map((ev) => ev.metadata?.outcome);
+    if (asked3 !== 1 || JSON.stringify(lateAtOnce) !== JSON.stringify(["skipped_shutdown"]) || JSON.stringify(lateAfter) !== JSON.stringify(["skipped_shutdown"])) bad.push("U7i a turn queued after the close, behind a job waiting on its request, ends in one skipped_shutdown at once: " + JSON.stringify({ asked3, lateAtOnce, lateAfter }));
   }
 }
 
@@ -1669,7 +1680,7 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
     const start = (ms, extra = {}) => ({ start: ms, pid: 7, hostBootAt: t(8, 0), inflightAtPriorEnd: [], ...extra });
     const close = (ms) => ({ close: ms, pid: 7 });
     const note = (ms, action = "stop") => ({ at: iso(ms), by: "ops", action });
-    const neRun = ({ turns, events = {}, journal, notes, notesArg }) => {
+    const neRun = ({ turns, events = {}, journal, notes, notesArg, window = ["2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z"] }) => {
       fs.rmSync(ne, { recursive: true, force: true });
       for (const d of ["logs", "transcripts", "gateway"]) fs.mkdirSync(path.join(ne, d), { recursive: true });
       fs.writeFileSync(path.join(ne, "logs", "recall-usage.jsonl"), "");
@@ -1686,7 +1697,7 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
       if (journal) fs.writeFileSync(path.join(ne, "gateway", "runs.jsonl"), jsonLines(journal));
       const logFile = path.join(ne, "gateway.log");
       fs.writeFileSync(logFile, STACK_UC.join("\n") + "\n");
-      const args = ["--data", ne, "--from", "2026-12-01T00:00:00Z", "--to", "2026-12-02T00:00:00Z", "--gateway-log", logFile];
+      const args = ["--data", ne, "--from", window[0], "--to", window[1], "--gateway-log", logFile];
       if (notes) fs.writeFileSync(path.join(ne, "gateway", "operator-notes.jsonl"), jsonLines(notes));
       if (notesArg) {
         if (notesArg.notes) fs.writeFileSync(path.join(ne, "notes-elsewhere.jsonl"), jsonLines(notesArg.notes));
@@ -1741,6 +1752,18 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
     const r27b = neRun({ turns: [t(10, 0)], journal: [start(S0)], notes: [{ at: iso(t(10, 3)), action: "stop" }] });
     const r27c = neRun({ turns: [t(10, 0)], journal: [start(S0)], notesArg: {} });
     if (r27a.status !== 2 || r27a.out !== "" || !/runs\.jsonl record 2 isn't a start or a close record/.test(r27a.err) || r27b.status !== 2 || !/operator-notes\.jsonl note 1 isn't/.test(r27b.err) || r27c.status !== 2 || !/not found: .*notes-elsewhere\.jsonl/.test(r27c.err)) bad.push("R27 a malformed journal record or note, or a notes file not found, fails closed: " + JSON.stringify([r27a.status, r27a.err, r27b.status, r27b.err, r27c.status, r27c.err]));
+    // R28. Pending: the gateway still up (the journal's last record a start before the reply) and the reply a minute old,
+    // as when the report runs while the check is still queued: four such turns are pending, listed by id on the
+    // "pending:" line, in neither bar 4 nor the storm, and the report exits 4. The same turn with its reply two hours
+    // old is unexplained, against bar 4, exit 1.
+    const now = Date.now();
+    const nowWindow = [new Date(now - 86_400_000).toISOString(), new Date(now + 86_400_000).toISOString()];
+    const r28 = neRun({ turns: [now - 61_000, now - 51_000, now - 41_000, now - 31_000], journal: [start(now - 3_600_000)], window: nowWindow });
+    const r28b = neRun({ turns: [now - 2 * 3_600_000], journal: [start(now - 3 * 3_600_000)], window: nowWindow });
+    const pendingLine = r28.lines.find((l) => l.startsWith("pending: ")) ?? "";
+    const pendingIds = (() => { try { return JSON.parse(pendingLine.slice(pendingLine.indexOf("["))); } catch { return { unparsed: pendingLine }; } })();
+    if (r28.status !== 4 || !pendingLine.startsWith("pending: 4 ") || JSON.stringify(pendingIds) !== JSON.stringify([0, 1, 2, 3].map((k) => ({ runId: `r${k}`, turnId: `a${k}` }))) || r28.rows.length !== 0 || !r28.lines.includes(tally(0, 0, 0, 0, 0, 0, 0)) || r28.lines.some((l) => l.startsWith("STOP:"))) bad.push("R28 a recent due turn with no event while the gateway is up is pending, out of bar 4 and the storm, exit 4: " + JSON.stringify([r28.status, r28.out]));
+    if (r28b.status !== 1 || JSON.stringify(r28b.rows) !== JSON.stringify([{ runId: "r0", turnId: "a0", uncleanEnd: null, class: "unexplained" }]) || r28b.lines.some((l) => l.startsWith("pending: "))) bad.push("R28 a due turn with no event two hours old is unexplained, not pending: " + JSON.stringify([r28b.status, r28b.out]));
     fs.rmSync(ne, { recursive: true, force: true });
   }
   fs.rmSync(clean, { recursive: true, force: true });
@@ -3054,7 +3077,7 @@ if (!/Experiential weighting is paused: its state file can't be read/.test(doc2.
   }
   const unlabelableLine = packet24.stdout.split("\n").find((l) => l.startsWith("unlabelable ")) ?? "";
   console.log(`G24 packet over the gateway's data dir: rows ${rows24.length}; by way shown ${JSON.stringify(tally)}; ${unlabelableLine.split(" ").slice(0, 2).join(" ")}`);
-  if (![0, 1].includes(report24.status) || !sampleRows.length || packet24.status !== 0 || !(tally.recall?.verified > 0) || rows24.length !== sampleRows.length) bad.push("G24 the packet over the gateway's own data dir verifies injected chunks: " + JSON.stringify({ report: report24.status, reportErr: report24.stderr.slice(0, 300), samples: sampleRows.length, packet: packet24.status, packetErr: packet24.stderr.slice(0, 300), tally }));
+  if (![0, 1, 4].includes(report24.status) || !sampleRows.length || packet24.status !== 0 || !(tally.recall?.verified > 0) || rows24.length !== sampleRows.length) bad.push("G24 the packet over the gateway's own data dir verifies injected chunks: " + JSON.stringify({ report: report24.status, reportErr: report24.stderr.slice(0, 300), samples: sampleRows.length, packet: packet24.status, packetErr: packet24.stderr.slice(0, 300), tally }));
   fs.rmSync(out24, { recursive: true, force: true });
 }
 
