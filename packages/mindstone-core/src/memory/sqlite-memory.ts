@@ -875,6 +875,8 @@ const BOOKKEEPING_EVENTS = new Set([
   // Experiential weighting (#188): the agent's feedback call and the use check's record, ids and labels only.
   "agent_memory_feedback",
   "memory_experiential_weighting",
+  // What the agent's memory search showed or its read opened (#188, MEMORY_TOOL_FOUND_EVENT): ids only.
+  "memory_tool_found",
 ]);
 
 /** Workflow bookkeeping (workflow_selected, workflow_failed, …) is left out too. */
