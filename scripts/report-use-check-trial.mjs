@@ -2,23 +2,48 @@
 // The use check's trial counts (#199 part 1): read-only, from one install's data dir, for a time window.
 //
 //   node scripts/report-use-check-trial.mjs --data <dataDir> --from <iso> --to <iso> --gateway-log <file>
-//        [--sample 30] [--seed <n>] [--transcripts <dir>]
+//        [--operator-notes <file>] [--sample 30] [--seed <n>] [--transcripts <dir>]
 //
 // --from and --to carry a time zone (Z or an offset); the window is [from, to). --seed is an integer, 0 to 2^32 - 1.
 // --transcripts defaults to <dataDir>/transcripts (set it when MINDSTONE_AGENT_TRANSCRIPT_DIR points elsewhere).
-// --gateway-log is the gateway's log for the window (it holds the failures no event records); without it the report
-// prints "bar 4 unverified" and exits 3.
+// --gateway-log is the gateway's log for the window: only it holds a hit, an event or a found event that couldn't be
+// written, a read not counted, and what ended a run (a crash's stack); without it the report prints "bar 4 unverified"
+// and exits 3. --operator-notes is a file of JSON lines, { "at": "<iso with zone>", "kind": "stop" | "kill" |
+// "reboot" }: what the operator did to the gateway or its host.
 //
 // Exit codes: 0 the report, nothing failing; 1 a failing count (bar 1: a use-check hit NOT-SHOWN, or not counted on
-// its own turn's event; a due turn with no terminal event, or with more than one); 2 an input error, with no report (a
-// usage error, a file or folder not found, a line that isn't JSON: named on stderr); 3 the report, nothing failing,
-// bar 4 unverified (no --gateway-log).
+// its own turn's event; a due turn with more than one terminal event; a NO-EVENT turn counted against bar 4; a STOP
+// line); 2 an input error, with no report (a usage error, a file or folder not found, a line that isn't JSON, a
+// transcript that isn't a regular file: named on stderr); 3 the report, nothing failing, bar 4 unverified (no
+// --gateway-log).
+//
+// NO-EVENT turns and unclean ends (PM ruling): a clean close ends each live job's turn with skipped_shutdown, so a due
+// turn with no terminal event (NO-EVENT) can only come from an unclean end, a crash or a kill.
+//   - Its unclean end: the first gateway start in <dataDir>/gateway/starts.json (a JSON array of start times in epoch
+//     ms; the gateway keeps the last 20) after the turn's reply and before that conversation's next owner message (any
+//     later start when it has none). A NO-EVENT with no such start is unexplained.
+//   - Each unclean end's class, from the gateway log: the gateway logs `[mindstone] gateway start <iso> (<ms>)` at each
+//     start, with the same ms as starts.json, and the run that ended is the log's lines from the start line before it
+//     to that start's line. That run crashed when its last non-empty line is Node's end of an uncaught error (a line
+//     starting "Node.js v<digit>"), a stack frame (a line of spaces then "at "), or "FATAL ERROR:". The crash is in the
+//     use-check path when its last 60 lines name a use-check module: experiential-weighting.js, text-holds.js,
+//     measured-digests.js or use-check-<name>.js. Then, in order:
+//       crash_use_check  a crash in the use-check path: against bar 4, and the report prints
+//                        "STOP: a crash in the use-check path" (the trial's immediate stop);
+//       crash_other      any other crash: against bar 4;
+//       operator         no crash, and an operator note within the 15 minutes before the start (at <= start, start -
+//                        at <= 15 min): EXCUSED, reported on its own line, not against bar 4;
+//       unknown          none of these (or the log holds no start line for it): against bar 4.
+//   - An unexplained NO-EVENT counts against bar 4. More than 3 NO-EVENT turns (any class) with replies inside any
+//     rolling hour prints "STOP: NO-EVENT storm".
 //
 // Reads, and writes nothing:
 //   <dataDir>/logs/recall-usage.jsonl   one line per ranked recall candidate (core memory/recall-usage.ts)
 //   <dataDir>/logs/memory-weights.jsonl one line per weight change (core memory/experiential-weights.ts, appendLog)
 //   <transcripts>/*.jsonl               each conversation's entries: the turn's recall and memory-tool events, its
-//                                       reply, and the use check's own event (regular files only)
+//                                       reply, and the use check's own event (a .jsonl that isn't a regular file, a
+//                                       symbolic link say, is refused: exit 2; other entries are listed as skipped)
+//   <dataDir>/gateway/starts.json       the gateway's start times (absent: no start is known, and the report says so)
 // Prints counts and ids only: no chat, memory, query or reply text (the recall log's `query` is not read). Ids can
 // still carry the owner's words or identifiers: an owner's memory file is named by its path (memory:memory/<name>.md),
 // and a transcript chunk's id holds its session key, base64url-encoded (the Console user and conversation, or a
@@ -61,14 +86,14 @@
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-const USAGE = "usage: node scripts/report-use-check-trial.mjs --data <dataDir> --from <iso with zone> --to <iso with zone> --gateway-log <file> [--sample 30] [--seed <0..2^32-1>] [--transcripts <dir>]";
+const USAGE = "usage: node scripts/report-use-check-trial.mjs --data <dataDir> --from <iso with zone> --to <iso with zone> --gateway-log <file> [--operator-notes <file>] [--sample 30] [--seed <0..2^32-1>] [--transcripts <dir>]";
 const fail = (message) => {
   console.error(message);
   process.exit(2);
 };
 
 // --- Arguments: known flags only, each with a value that isn't another flag. ---
-const FLAGS = new Set(["data", "from", "to", "sample", "seed", "gateway-log", "transcripts"]);
+const FLAGS = new Set(["data", "from", "to", "sample", "seed", "gateway-log", "transcripts", "operator-notes"]);
 const given = new Map();
 const argv = process.argv.slice(2);
 for (let i = 0; i < argv.length; i += 2) {
@@ -106,20 +131,28 @@ const inWindow = (ts) => {
 const kindOf = (path) => {
   try {
     const stat = lstatSync(path);
-    return stat.isFile() ? "file" : stat.isDirectory() ? "dir" : "other";
+    return stat.isSymbolicLink() ? "link" : stat.isFile() ? "file" : stat.isDirectory() ? "dir" : "other";
   } catch {
     return "missing";
   }
 };
 const weightsFile = join(data, "logs", "memory-weights.jsonl");
 const recallFile = join(data, "logs", "recall-usage.jsonl");
+const startsFile = join(data, "gateway", "starts.json");
+const operatorNotesFile = arg("operator-notes");
 const missing = [];
 if (kindOf(data) !== "dir") missing.push(`${data} (the data dir)`);
 if (kindOf(weightsFile) !== "file") missing.push(weightsFile);
 if (kindOf(recallFile) !== "file") missing.push(recallFile);
 if (kindOf(transcriptDir) !== "dir") missing.push(`${transcriptDir} (the transcripts folder)`);
 if (gatewayLog !== undefined && kindOf(gatewayLog) !== "file") missing.push(`${gatewayLog} (the gateway log)`);
+if (operatorNotesFile !== undefined && kindOf(operatorNotesFile) !== "file") missing.push(`${operatorNotesFile} (the operator notes)`);
 if (missing.length) fail(`not found: ${missing.join("; ")}`);
+// A transcript that isn't a regular file (a symbolic link, say) would be read as nothing: refused, named.
+const transcriptListing = readdirSync(transcriptDir).sort();
+const notRegular = transcriptListing.filter((f) => f.endsWith(".jsonl") && kindOf(join(transcriptDir, f)) !== "file");
+if (notRegular.length) fail(`refused: transcripts that aren't regular files: ${notRegular.join(", ")}`);
+const skippedEntries = transcriptListing.filter((f) => !f.endsWith(".jsonl"));
 // The built core (npm run build:mindstone): which shown memories are weightable. The install's default layout under
 // --data, and its config.json when there is one; the environment's MINDSTONE_AGENT_*_DIR overrides aren't applied.
 const core = await import(new URL("../packages/mindstone-core/dist/index.js", import.meta.url));
@@ -162,10 +195,15 @@ const runOf = (runId, sessionKey) => {
 const runOfReply = new Map();
 const runOfMessage = new Map();
 let toolEvents = 0;
-const transcriptFiles = readdirSync(transcriptDir).filter((f) => f.endsWith(".jsonl") && kindOf(join(transcriptDir, f)) === "file").sort();
+const transcriptFiles = transcriptListing.filter((f) => f.endsWith(".jsonl"));
+// Per conversation, its owner messages' times, in order: a NO-EVENT turn's unclean end comes before the next one.
+const userTimes = new Map();
 for (const file of transcriptFiles) {
   const waiting = [];
+  const times = [];
+  userTimes.set(file, times);
   for (const entry of jsonl(join(transcriptDir, file))) {
+    if (entry?.role === "user" && Number.isFinite(Date.parse(entry.timestamp ?? ""))) times.push(Date.parse(entry.timestamp));
     if (entry?.role === "user" && typeof entry.id === "string") waiting.push(entry.id);
     if (typeof entry?.runId !== "string") continue;
     const meta = entry.metadata ?? {};
@@ -284,7 +322,7 @@ const sameRunMessage = (lines, memoryId, runId) => lines.some((line) => line.mem
 const out = [];
 const p = (line) => out.push(line);
 // One JSON object, every character past ASCII escaped, so the ids parse back exactly and print as they are.
-const json = (value) => JSON.stringify(value).replace(/[\u007f-￿]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+const json = (value) => JSON.stringify(value).replace(/[^\x00-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 p(`use check trial report: window ${new Date(from).toISOString()} to ${new Date(to).toISOString()} (turns by their reply's time)`);
 p("note: ids can carry the owner's words or identifiers (memory:memory/<name>.md, a transcript chunk's session key): treat them as the owner's text");
 p(`turns: auto-recall ${recallTurns.size}; with an injected memory ${[...recallTurns.values()].filter((t) => t.injected > 0).length}; replies in the transcripts ${windowRuns.filter((r) => r.assistantId).length}`);
@@ -360,7 +398,8 @@ const dueRuns = windowRuns.filter((run) => run.due);
 const noEvent = dueRuns.filter((run) => run.checks.length === 0);
 const doubled = dueRuns.filter((run) => run.checks.length > 1);
 const unmarked = windowRuns.filter((run) => !run.due && run.checks.length > 0);
-failing += noEvent.length + doubled.length;
+// NO-EVENT turns are judged below, by their unclean end (the PM's ruling); a doubled turn always fails.
+failing += doubled.length;
 const dueChecks = dueRuns.flatMap((run) => run.checks);
 const skipReasons = new Map();
 for (const c of dueChecks) if (terminalOf(c.meta) === "skipped") {
@@ -368,17 +407,17 @@ for (const c of dueChecks) if (terminalOf(c.meta) === "skipped") {
   skipReasons.set(reason, (skipReasons.get(reason) ?? 0) + 1);
 }
 p(`coverage: turns due ${dueRuns.length}: checked ${dueChecks.filter((c) => terminalOf(c.meta) === "checked").length}; skipped ${dueChecks.filter((c) => terminalOf(c.meta) === "skipped").length} (${[...skipReasons].sort().map(([k, n]) => `${k} ${n}`).join(", ") || "none"}); error ${dueChecks.filter((c) => terminalOf(c.meta) === "error").length}; replaced by a newer turn (skipped_superseded) ${replaced}; dropped at the queue cap (skipped_queue) ${queueDropped}; requests timed out ${sum((m) => m.counts?.timeouts)}; no_event ${noEvent.length} (due, no terminal event); doubled ${doubled.length}; events on turns not marked due ${unmarked.length}`);
-for (const run of noEvent) p(`NO-EVENT ${json({ runId: run.runId, turnId: run.assistantId })}`);
 for (const run of doubled) p(`DOUBLED ${json({ runId: run.runId, turnId: run.assistantId, events: run.checks.length })}`);
 p(`health: max checks pending per conversation ${maxInFlight} (from reply to the check's event)`);
 p(`health: per check, ms p50 ${pct(own, 0.5)} p95 ${pct(own, 0.95)}; per answered request (a check's time over its requests), ms p50 ${pct(perRequest, 0.5)} p95 ${pct(perRequest, 0.95)}; reply to event, ms p50 ${pct(after, 0.5)} p95 ${pct(after, 0.95)}`);
-// The gateway log: what no event records (a job that threw, a hit or an event that couldn't be written, a found event
-// that couldn't be written, a read not counted). Its lines are counted in the window by their own time when they carry
-// one; lines with no time can't be windowed, and the report says so.
+// The gateway log: what no event records (a hit, an event or a found event that couldn't be written, a read not
+// counted; a job that threw also writes its error event). Its lines are counted in the window by their own time when
+// they carry one; lines with no time can't be windowed, and the report says so.
 const GATEWAY_FAILURES = /the automatic use check failed|a use the decision model found could not be recorded|the use check could not be recorded|recording what a memory (?:search|read) found failed|a memory read was not counted as a use/;
 let barFourUnverified = false;
+const gatewayLines = gatewayLog !== undefined ? readFileSync(gatewayLog, "utf8").split("\n") : [];
 if (gatewayLog !== undefined) {
-  const lines = readFileSync(gatewayLog, "utf8").split("\n").filter((l) => l.trim());
+  const lines = gatewayLines.filter((l) => l.trim());
   filesRead.push([gatewayLog, lines.length]);
   const timeOf = (l) => {
     const m = /^\[?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))/.exec(l);
@@ -391,7 +430,88 @@ if (gatewayLog !== undefined) {
   p(`health: gateway log failure lines ${inside + untimed} (${inside} in the window by their own time; ${untimed} with no time, counted from the whole file)`);
 } else {
   barFourUnverified = true;
-  p("health: bar 4 unverified: no --gateway-log (a job that throws writes no event; the counts above come from the check's own events)");
+  p("health: bar 4 unverified: no --gateway-log (only the gateway log holds a hit, event or found event that couldn't be written, a read not counted, and what ended a run; the counts above come from the check's own events)");
+}
+
+// --- NO-EVENT turns and their unclean ends (the PM's ruling; the rules are in the header). ---
+let starts = [];
+let startsNote = "";
+if (kindOf(startsFile) === "file") {
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(startsFile, "utf8"));
+  } catch {
+    fail(`unreadable: ${startsFile} isn't JSON; nothing is reported`);
+  }
+  if (!Array.isArray(parsed) || parsed.some((v) => typeof v !== "number" || !Number.isFinite(v))) fail(`unreadable: ${startsFile} isn't a list of start times (epoch ms); nothing is reported`);
+  starts = [...parsed].sort((a, b) => a - b);
+  filesRead.push([startsFile, starts.length]);
+} else {
+  startsNote = " (no gateway/starts.json: no start is known)";
+}
+const notes = [];
+if (operatorNotesFile !== undefined) {
+  for (const [i, note] of jsonl(operatorNotesFile).entries()) {
+    if (!note || typeof note.at !== "string" || !ZONED.test(note.at) || !Number.isFinite(Date.parse(note.at)) || !["stop", "kill", "reboot"].includes(note.kind)) fail(`unreadable: ${operatorNotesFile} note ${i + 1} isn't { "at": "<iso with zone>", "kind": "stop" | "kill" | "reboot" }; nothing is reported`);
+    notes.push({ at: Date.parse(note.at), kind: note.kind });
+  }
+}
+const OPERATOR_WINDOW_MS = 15 * 60_000;
+const START_LINE = /^\[mindstone\] gateway start \S+ \((\d+)\)\s*$/;
+const USE_CHECK_MODULE = /(?:experiential-weighting|text-holds|measured-digests|use-check-[a-z-]+)\.js/;
+const startLineAt = new Map();
+gatewayLines.forEach((line, i) => {
+  const m = START_LINE.exec(line);
+  if (m) startLineAt.set(Number(m[1]), i);
+});
+const startLineIndexes = [...startLineAt.values()].sort((a, b) => a - b);
+const classOf = new Map();
+const classify = (start) => {
+  if (classOf.has(start)) return classOf.get(start);
+  let cls;
+  const end = startLineAt.get(start);
+  if (end !== undefined) {
+    // The run that ended: the log's lines from the start line before this one to this start's line.
+    const before = startLineIndexes.filter((i) => i < end);
+    const segment = gatewayLines.slice(before.length ? before[before.length - 1] + 1 : 0, end).filter((l) => l.trim());
+    const last = segment.at(-1) ?? "";
+    if (/^Node\.js v\d/.test(last) || /^\s+at\s/.test(last) || /^FATAL ERROR:/.test(last)) cls = USE_CHECK_MODULE.test(segment.slice(-60).join("\n")) ? "crash_use_check" : "crash_other";
+  }
+  if (!cls && notes.some((n) => n.at <= start && start - n.at <= OPERATOR_WINDOW_MS)) cls = "operator";
+  cls ??= "unknown";
+  classOf.set(start, cls);
+  return cls;
+};
+const noEventRows = noEvent.map((run) => {
+  const reply = Date.parse(run.assistantTs);
+  const next = (userTimes.get(run.sessionKey) ?? []).find((t) => t > reply);
+  const start = starts.find((t) => t > reply && (next === undefined || t < next));
+  return { run, reply, start, cls: start === undefined ? "unexplained" : classify(start) };
+});
+for (const r of noEventRows) p(`NO-EVENT ${json({ runId: r.run.runId, turnId: r.run.assistantId, uncleanEnd: r.start === undefined ? null : new Date(r.start).toISOString(), class: r.cls })}`);
+const ends = [...new Set(noEventRows.filter((r) => r.start !== undefined).map((r) => r.start))].sort((a, b) => a - b);
+const endsOf = (cls) => ends.filter((s) => classOf.get(s) === cls).length;
+p(`unclean ends: ${ends.length}: operator ${endsOf("operator")} (excused); crash_use_check ${endsOf("crash_use_check")}; crash_other ${endsOf("crash_other")}; unknown ${endsOf("unknown")}${startsNote}`);
+for (const s of ends) p(`UNCLEAN-END ${json({ at: new Date(s).toISOString(), class: classOf.get(s), noEventTurns: noEventRows.filter((r) => r.start === s).length })}`);
+const against = noEventRows.filter((r) => r.cls !== "operator");
+const excused = noEventRows.filter((r) => r.cls === "operator");
+const turnsOf = (cls) => noEventRows.filter((r) => r.cls === cls).length;
+p(`bar 4 NO-EVENT tally: against it ${against.length} (crash_use_check ${turnsOf("crash_use_check")}, crash_other ${turnsOf("crash_other")}, unknown ${turnsOf("unknown")}, unexplained ${turnsOf("unexplained")}); excused ${excused.length} (operator)`);
+failing += against.length;
+if (endsOf("crash_use_check") > 0) {
+  p("STOP: a crash in the use-check path");
+  failing += 1;
+}
+{
+  const times = noEventRows.map((r) => r.reply).filter((t) => Number.isFinite(t)).sort((a, b) => a - b);
+  for (let i = 0; i < times.length; i += 1) {
+    const inHour = times.filter((t) => t >= times[i] && t < times[i] + 3_600_000);
+    if (inHour.length > 3) {
+      p(`STOP: NO-EVENT storm (${inHour.length} NO-EVENT turns between ${new Date(inHour[0]).toISOString()} and ${new Date(inHour[inHour.length - 1]).toISOString()})`);
+      failing += 1;
+      break;
+    }
+  }
 }
 
 // Seeded samples, ids only, one JSON object per row. Each sample has its own generator (the seed, and the seed + 1),
@@ -437,6 +557,6 @@ for (const s of shownPairs) {
 pairs.sort(byKey((s) => s.key));
 p(`shown sample population: ${pairs.length} weightable memories shown on due turns (left out: not_weightable ${excluded.not_weightable}, turn_not_due ${excluded.turn_not_due})`);
 for (const [i, s] of sample(pairs, generator(seed + 1)).entries()) p(`sample-shown ${i + 1} ${json(s.value)}`);
-p(`read: ${filesRead.map(([file, n]) => `${file} (${n} lines)`).join("; ")}${duplicateLines ? `; exact duplicate weight lines counted once: ${duplicateLines}` : ""}`);
+p(`read: ${filesRead.map(([file, n]) => `${file} (${n} lines)`).join("; ")}${skippedEntries.length ? `; transcripts folder entries skipped (not .jsonl): ${skippedEntries.length}` : ""}${duplicateLines ? `; exact duplicate weight lines counted once: ${duplicateLines}` : ""}`);
 console.log(out.join("\n"));
 process.exitCode = failing > 0 ? 1 : barFourUnverified ? 3 : 0;

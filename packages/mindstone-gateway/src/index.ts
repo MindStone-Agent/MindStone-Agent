@@ -10124,11 +10124,17 @@ function recentGatewayStarts(paths: MindStoneRuntimePaths): number[] {
   return readTimes(`${paths.dataDir}/gateway/starts.json`).filter((at) => at > Date.now() - RESTART_WINDOW_MS);
 }
 
-/** Record this start (the last 20 are kept), for recentStarts in GET /admin/status. */
+/**
+ * Record this start (the last 20 are kept), for recentStarts in GET /admin/status, and say it in the gateway's log with
+ * the same time: `[mindstone] gateway start <iso> (<ms>)`. The use check's trial report splits the log at these lines to
+ * find what ended the run before a start (a crash's stack, or nothing).
+ */
 function recordGatewayStart(paths: MindStoneRuntimePaths): void {
+  const at = Date.now();
+  console.log(`[mindstone] gateway start ${new Date(at).toISOString()} (${at})`);
   try {
     const kept = readTimes(`${paths.dataDir}/gateway/starts.json`).slice(-19);
-    writeFileAtomic(`${paths.dataDir}/gateway/starts.json`, JSON.stringify([...kept, Date.now()]), 0o600);
+    writeFileAtomic(`${paths.dataDir}/gateway/starts.json`, JSON.stringify([...kept, at]), 0o600);
   } catch {
     // Best effort: a start is never refused for this.
   }
@@ -14937,6 +14943,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   return {
     url: `http://${host}:${port}`,
     close: async () => {
+      // The automatic use check's live jobs end here: each due turn not yet ended gets its terminal event
+      // (skipped_shutdown), so a stop or restart leaves none without one.
+      experientialWeighting.closeForShutdown();
       await stopConfiguredConnectors();
       await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
     },

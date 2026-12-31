@@ -115,6 +115,17 @@ the packet follows a symbolic link for its folder|scripts/use-check-label-packet
 the packet writes into a folder that holds files|scripts/use-check-label-packet.mjs|if (outKind === "dir" && readdirSync(out).length > 0) fail(|if (outKind === "dir" && readdirSync(out).length < 0) fail(
 the trial report's shown sample takes memories that aren't weightable|scripts/report-use-check-trial.mjs|  else if (!weightable.has(s.memoryId)) excluded.not_weightable += 1;|  else if (weightable.size < 0) excluded.not_weightable += 1;
 the trial report's shown sample takes turns not due|scripts/report-use-check-trial.mjs|  if (!s.run.due) excluded.turn_not_due += 1;|  if (s.run.due === "never") excluded.turn_not_due += 1;
+the gateway's close ends no live job|packages/mindstone-gateway/src/experiential-weighting.ts|    this.#closed = true;\n    for (const [key, turn] of this.#liveTurns) {|    return;\n    for (const [key, turn] of this.#liveTurns) {
+a job closed during its digest read writes a second event|packages/mindstone-gateway/src/experiential-weighting.ts|    if (this.#terminalWritten.get(key) === true) return;\n|
+the packet writes a document the turn didn't read|scripts/use-check-label-packet.mjs|    if (!run.reads.has(row.memoryId)) {|    if (false) {
+the packet has no chunk text without a recall index|scripts/use-check-label-packet.mjs|  for (const doc of fileDocuments()) {|  for (const doc of []) {
+the packet marks every row labelable|scripts/use-check-label-packet.mjs|    labelable: unlabelable.length === 0,|    labelable: true,
+the trial report excuses no operator stop|scripts/report-use-check-trial.mjs|  if (!cls && notes.some(|  if (false && notes.some(
+the trial report counts a NO-EVENT turn of unknown cause as excused|scripts/report-use-check-trial.mjs|const against = noEventRows.filter((r) => r.cls !== "operator");|const against = noEventRows.filter((r) => r.cls !== "operator" && r.cls !== "unknown");
+the trial report counts an unexplained NO-EVENT turn as excused|scripts/report-use-check-trial.mjs|const against = noEventRows.filter((r) => r.cls !== "operator");|const against = noEventRows.filter((r) => r.cls !== "operator" && r.cls !== "unexplained");
+the trial report reads a crash in the use-check path as another crash|scripts/report-use-check-trial.mjs|) ? "crash_use_check" : "crash_other";|) && false ? "crash_use_check" : "crash_other";
+the trial report allows four NO-EVENT turns an hour|scripts/report-use-check-trial.mjs|    if (inHour.length > 3) {|    if (inHour.length > 4) {
+the trial report counts a shutdown as an error, not a skip|scripts/report-use-check-trial.mjs|const terminalOf = (meta) => meta.terminal ?? (|const terminalOf = (meta) => (meta.outcome === "skipped_shutdown" ? "error" : meta.terminal) ?? (
 the trial report drops the doubled count|scripts/report-use-check-trial.mjs|const doubled = dueRuns.filter((run) => run.checks.length > 1);|const doubled = [];
 the check writes no event on an unreadable or unmeasured digest|packages/mindstone-gateway/src/experiential-weighting.ts|            this.#record(turn, decision.why === "digest_unreadable" ? "skipped_digest_unreadable" : "skipped_digest_unmeasured", { model: live.decision.name, byDefault: true, ...readDigest });|            void readDigest;
 the check writes no event when switched off by the job's start|packages/mindstone-gateway/src/experiential-weighting.ts|            this.#record(turn, "skipped_switched_off", { model: settings.decisionModel });|            void settings;

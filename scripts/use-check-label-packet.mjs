@@ -7,24 +7,33 @@
 //        [--transcripts <dir>]
 //
 // THE PACKET HOLDS OWNER TEXT BY DESIGN (messages, replies, memories): it stays on the install, like the data dir it
-// is read from. Run it on the install's host, and give the folder to the labeler there.
+// is read from. Run it on the install's host, and give the folder to the labeler there. A row can name any turn this
+// data dir holds, another person's conversation on the same install included: the list decides, and the packet writes
+// that turn in full.
 //
 // Safety: it reads the install read only (files, and the recall index opened read-only) and writes only into --out,
-// a folder outside the data dir: one that is inside the data dir (by its real path), a symbolic link, or a folder that
-// already holds anything is refused, with exit 2 and nothing written. --out is made when it doesn't exist (its parent
-// must). No network: it imports no client and asks nothing. It reads the built core (npm run build:mindstone first).
-// The data dir's default layout is read (<dataDir>/memory, journals, vectors/memory.sqlite, config.json); the
-// MINDSTONE_AGENT_*_DIR overrides of the environment aren't applied.
+// a folder outside the data dir, made 0700, each row file 0600: one that is inside the data dir (by its real path), a
+// symbolic link, or a folder that already holds anything is refused, with exit 2 and nothing written. --out is made
+// when it doesn't exist (its parent must). No network: it imports no client and asks nothing. It reads the built core
+// (npm run build:mindstone first). The data dir's default layout is read (<dataDir>/memory, journals,
+// vectors/memory.sqlite, config.json); the MINDSTONE_AGENT_*_DIR overrides of the environment aren't applied. A
+// transcript that isn't a regular file (a symbolic link) is refused: exit 2, named.
 //
 // The blind list: one JSON object per line, the count script's sample rows (scripts/report-use-check-trial.mjs, its
 // "sample" key optional): memoryId, turnId, via (recall, search, read), chunkIds, recallSha256, searchPositions
 // ([{ search, position }], from 1). Per row it writes <out>/row-<n>.json (n from 1, in the list's order):
+//   - labelable: true, or false with `unlabelable` (each reason): a row is labelable only when every way it says the
+//     memory was shown can be shown faithfully. An injected chunk is faithful when its text, rebuilt now, matches the
+//     recall event's sha256 for that chunk; a search snippet when its chunk was also injected on the turn and matches
+//     that hash (a search records no hash of its own); a read when the turn's own memory_tool_found read ids name the
+//     memory. Unlabelable rows are written (with no text for what isn't faithful) and are left out of the labeled
+//     counts; the packet prints `unlabelable N` and their rows' ids;
 //   - userMessage: the owner's message of the turn;
-//   - shown: each way the memory was shown on that turn: the injected chunk's text, written only when its sha256
-//     matches the recall event's hash for that chunk (else `verified: false` and no text); the search snippet at its
-//     position (the chunk's text in the index, as mindstone_memory_search shows it); the document as the memory read
-//     opened it (its text now, masked as the read masks it). Text the index or the files hold now: a later edit shows
-//     there, and only the recall hash can tell;
+//   - shown: each way the memory was shown on that turn, with its text only when faithful: the injected chunk; the
+//     search snippet at its position (as mindstone_memory_search shows it, core's memorySearchSnippet); the document as
+//     the memory read opened it (its text now, masked as the read masks it). A chunk's text comes from the recall index
+//     (vectors/memory.sqlite); an install with no index (memory.vectorStore "memory") has one chunk per memory file,
+//     `<id>#0`, which core's localRecallChunk rebuilds from the file;
 //   - turn: the turn's other entries in order (role, the event's name, its text, its tool calls);
 //   - reply: the reply's text and its tool calls.
 // Taken out everywhere: the `hits` and `last_applied` front-matter keys of a memory's text, every use-check event
@@ -107,16 +116,19 @@ if (kindOf(configPath) === "file") {
 }
 
 // The turns: each run's entries in order, its owner message (the user entry before the run's first entry) and reply.
+const transcriptEntries = readdirSync(transcriptDir).sort();
+const notRegular = transcriptEntries.filter((f) => f.endsWith(".jsonl") && kindOf(join(transcriptDir, f)) !== "file");
+if (notRegular.length) fail(`refused: transcripts that aren't regular files: ${notRegular.join(", ")}`);
 const runs = new Map();
 const runOfReply = new Map();
-for (const file of readdirSync(transcriptDir).filter((f) => f.endsWith(".jsonl") && kindOf(join(transcriptDir, f)) === "file").sort()) {
+for (const file of transcriptEntries.filter((f) => f.endsWith(".jsonl"))) {
   let waiting;
   for (const entry of jsonl(join(transcriptDir, file))) {
     if (entry?.role === "user") waiting = entry;
     if (typeof entry?.runId !== "string") continue;
     let run = runs.get(entry.runId);
     if (!run) {
-      run = { user: undefined, reply: undefined, entries: [], recall: new Map(), searches: [] };
+      run = { user: undefined, reply: undefined, entries: [], recall: new Map(), searches: [], reads: new Set() };
       runs.set(entry.runId, run);
     }
     // The use check's event can land after the next message: it takes no message into its run.
@@ -132,6 +144,7 @@ for (const file of readdirSync(transcriptDir).filter((f) => f.endsWith(".jsonl")
     const meta = entry.metadata ?? {};
     if (meta.event === "memory_recall_injected" && Array.isArray(meta.hits)) for (const hit of meta.hits) if (typeof hit?.chunkId === "string") run.recall.set(hit.chunkId, hit.sha256);
     if (meta.event === "memory_tool_found" && meta.tool === "search" && Array.isArray(meta.ids)) run.searches.push(meta.ids);
+    if (meta.event === "memory_tool_found" && meta.tool === "read" && Array.isArray(meta.ids)) for (const id of meta.ids) if (typeof id === "string") run.reads.add(id);
   }
 }
 
@@ -139,31 +152,40 @@ for (const file of readdirSync(transcriptDir).filter((f) => f.endsWith(".jsonl")
 const REMOVED_EVENTS = new Set(["memory_experiential_weighting", "agent_memory_feedback"]);
 const REMOVED_KEYS = new Set(["hits", "last_applied"]);
 const isFeedbackCall = (block) => block && typeof block === "object" && (block.name === "memory_feedback" || block.toolName === "memory_feedback");
+const BOM = String.fromCharCode(0xfeff);
 const withoutWeightKeys = (text) => {
-  const m = /^(﻿?---\r?\n)([\s\S]*?)(\r?\n---(?:\r?\n|$))/.exec(text);
+  const bom = text.startsWith(BOM) ? BOM : "";
+  const rest = text.slice(bom.length);
+  const m = /^(---\r?\n)([\s\S]*?)(\r?\n---(?:\r?\n|$))/.exec(rest);
   if (!m) return text;
   const kept = m[2].split(/\r?\n/).filter((line) => !REMOVED_KEYS.has(/^([A-Za-z_][\w-]*)\s*:/.exec(line)?.[1] ?? ""));
-  return `${m[1]}${kept.join("\n")}${m[3]}${text.slice(m[0].length)}`;
+  return `${bom}${m[1]}${kept.join("\n")}${m[3]}${rest.slice(m[0].length)}`;
 };
 const toolCalls = (entry) => (Array.isArray(entry?.content) ? entry.content.filter((block) => block && typeof block === "object" && /tool/i.test(String(block.type ?? "")) && !isFeedbackCall(block)).map((block) => ({ name: block.name ?? block.toolName ?? null, arguments: block.arguments ?? block.input ?? null })) : []);
 const turnEntry = (entry) => ({ role: entry.role, ...(entry.metadata?.event ? { event: entry.metadata.event } : {}), text: typeof entry.text === "string" ? entry.text : null, toolCalls: toolCalls(entry) });
 const keptInTurn = (entry) => !REMOVED_EVENTS.has(entry.metadata?.event) && !isFeedbackCall(entry.metadata) && !isFeedbackCall(entry);
 
-// --- The memory as shown. ---
+// --- The memory as shown: a chunk's text from the recall index, or, with no index, rebuilt from its memory file. ---
 let db;
-const chunkText = (chunkId) => {
-  if (db === undefined) {
-    const file = core.sqliteMemoryDatabasePath(paths);
-    db = kindOf(file) === "file" ? new DatabaseSync(file, { readOnly: true }) : null;
-  }
-  if (!db) return undefined;
-  const row = db.prepare("SELECT text FROM memory_chunks WHERE chunk_id = ?").get(chunkId);
-  return typeof row?.text === "string" ? row.text : undefined;
-};
 let documents;
+const fileDocuments = () => (documents ??= core.discoverFileMemoryDocuments({ config, paths }));
+const indexFile = core.sqliteMemoryDatabasePath(paths);
+const hasIndex = kindOf(indexFile) === "file";
+const chunkText = (chunkId) => {
+  if (hasIndex) {
+    db ??= new DatabaseSync(indexFile, { readOnly: true });
+    const row = db.prepare("SELECT text FROM memory_chunks WHERE chunk_id = ?").get(chunkId);
+    return typeof row?.text === "string" ? { text: row.text } : { note: "the recall index no longer holds this chunk" };
+  }
+  // No index (memory.vectorStore "memory"): the local recall provider's one chunk per memory file.
+  for (const doc of fileDocuments()) {
+    const chunk = core.localRecallChunk(doc);
+    if (chunk.chunkId === chunkId) return { text: chunk.text };
+  }
+  return { note: "this install keeps no recall index (memory.vectorStore isn't sqlite-vec) and no memory file's one chunk has this id; the text can't be shown" };
+};
 const documentText = (id) => {
-  documents ??= core.discoverFileMemoryDocuments({ config, paths });
-  const doc = documents.find((d) => d.id === id);
+  const doc = fileDocuments().find((d) => d.id === id);
   return doc ? core.redactSecrets(doc.text.trim()) : undefined;
 };
 const base = (id) => String(id).replace(/#\d+$/, "");
@@ -175,33 +197,48 @@ const packets = rows.map((row, index) => {
   if (!run || !run.reply) fail(`row ${index + 1}: no reply entry with turn id ${JSON.stringify(row?.turnId)} in the transcripts; nothing is written`);
   const via = Array.isArray(row.via) ? row.via : [];
   const shown = [];
+  const unlabelable = [];
   if (via.includes("recall")) {
     for (const chunkId of (Array.isArray(row.chunkIds) ? row.chunkIds : []).filter((id) => run.recall.has(id))) {
-      const text = chunkText(chunkId);
+      const got = chunkText(chunkId);
       const expected = run.recall.get(chunkId);
-      const verified = typeof text === "string" && typeof expected === "string" && sha(text) === expected;
-      shown.push({ via: "recall", chunkId, verified, ...(verified ? { text: withoutWeightKeys(text) } : { note: typeof expected !== "string" ? "the recall event holds no hash for this chunk" : text === undefined ? "the index no longer holds this chunk" : "the index's text differs from what was injected (the hash doesn't match)" }) });
+      const verified = typeof got.text === "string" && typeof expected === "string" && sha(got.text) === expected;
+      if (!verified) unlabelable.push(`recall ${chunkId}: not verified against the recall hash`);
+      shown.push({ via: "recall", chunkId, verified, ...(verified ? { text: withoutWeightKeys(got.text) } : { note: typeof expected !== "string" ? "the recall event holds no hash for this chunk" : got.note ?? "the chunk's text differs from what was injected (the hash doesn't match)" }) });
     }
   }
   if (via.includes("search")) {
     for (const at of Array.isArray(row.searchPositions) ? row.searchPositions : []) {
       const chunkId = run.searches[(at?.search ?? 0) - 1]?.[(at?.position ?? 0) - 1];
       if (typeof chunkId !== "string" || (base(chunkId) !== row.memoryId && chunkId !== row.memoryId)) {
+        unlabelable.push(`search ${at?.search ?? "?"}:${at?.position ?? "?"}: the turn's search shows another memory there`);
         shown.push({ via: "search", search: at?.search ?? null, position: at?.position ?? null, note: "the turn's search shows another memory at this position" });
         continue;
       }
-      const text = chunkText(chunkId);
-      shown.push({ via: "search", search: at.search, position: at.position, chunkId, ...(text === undefined ? { note: "the index no longer holds this chunk" } : { text: core.memorySearchSnippet(withoutWeightKeys(text)) }) });
+      const got = chunkText(chunkId);
+      // A search records no hash: its snippet is faithful only when the same chunk was injected on the turn and matches.
+      const expected = run.recall.get(chunkId);
+      const verified = typeof got.text === "string" && typeof expected === "string" && sha(got.text) === expected;
+      if (!verified) unlabelable.push(`search ${at.search}:${at.position} ${chunkId}: not verified against a recall hash`);
+      shown.push({ via: "search", search: at.search, position: at.position, chunkId, verified, ...(verified ? { text: core.memorySearchSnippet(withoutWeightKeys(got.text)) } : { note: got.note ?? (typeof expected !== "string" ? "a search records no hash, and this chunk wasn't injected on the turn" : "the chunk's text differs from what was injected (the hash doesn't match)") }) });
     }
   }
   if (via.includes("read")) {
-    const text = documentText(row.memoryId);
-    shown.push({ via: "read", ...(text === undefined ? { note: "no memory file with this id now" } : { text: withoutWeightKeys(text) }) });
+    if (!run.reads.has(row.memoryId)) {
+      unlabelable.push("read: the turn's reads don't include this memory");
+      shown.push({ via: "read", note: "the turn's reads don't include this memory" });
+    } else {
+      const text = documentText(row.memoryId);
+      if (text === undefined) unlabelable.push("read: no memory file with this id now");
+      shown.push({ via: "read", ...(text === undefined ? { note: "no memory file with this id now" } : { text: withoutWeightKeys(text) }) });
+    }
   }
   return {
     row: index + 1,
     memoryId: row.memoryId,
     turnId: row.turnId,
+    labelable: unlabelable.length === 0,
+    ...(unlabelable.length ? { unlabelable } : {}),
     userMessage: typeof run.user?.text === "string" ? run.user.text : null,
     shown,
     turn: run.entries.filter((entry) => entry !== run.user && entry !== run.reply && keptInTurn(entry)).map(turnEntry),
@@ -213,6 +250,9 @@ try {
 } catch {
   // already closed
 }
-if (outKind === "missing") mkdirSync(out);
-for (const packet of packets) writeFileSync(join(out, `row-${packet.row}.json`), `${JSON.stringify(packet, null, 2)}\n`, { flag: "wx" });
+if (outKind === "missing") mkdirSync(out, { mode: 0o700 });
+for (const packet of packets) writeFileSync(join(out, `row-${packet.row}.json`), `${JSON.stringify(packet, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+const unlabelableRows = packets.filter((packet) => !packet.labelable);
 console.log(`wrote ${packets.length} row(s) to ${out} (owner text: keep it on the install)`);
+// Ids only: which rows can't be labeled faithfully, so the labeled counts leave them out.
+console.log(`unlabelable ${unlabelableRows.length}${unlabelableRows.length ? ` ${JSON.stringify(unlabelableRows.map((packet) => ({ row: packet.row, memoryId: packet.memoryId, turnId: packet.turnId })))}` : ""}`);

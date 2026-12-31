@@ -347,6 +347,10 @@ export class ExperientialWeightingQueue {
   readonly #waitingByConversation = new Map<string, { superseded: boolean }>();
   /** Per live job (its turn's key): whether its terminal event is written, so a job that throws after one writes none. */
   readonly #terminalWritten = new Map<string, boolean>();
+  /** Per live job (its turn's key): its turn, so a gateway that closes can end each one (closeForShutdown). */
+  readonly #liveTurns = new Map<string, WeightingTurn>();
+  /** Set by closeForShutdown: a job not started yet does nothing, and a running one records no further use. */
+  #closed = false;
 
   constructor(deps: WeightingDeps) {
     this.#deps = deps;
@@ -354,6 +358,19 @@ export class ExperientialWeightingQueue {
 
   idle(): Promise<void> {
     return this.#tail;
+  }
+
+  /**
+   * The gateway is closing (index.ts, first in close()): each live job whose turn has no terminal event yet gets one,
+   * skipped_shutdown, and its deferred reads are dropped (not counted). A job that then finishes inside the shutdown cap
+   * writes no second event: its key is marked written. A crash or a kill (no close) leaves its live turns with none,
+   * which the trial's count script shows as NO-EVENT.
+   */
+  closeForShutdown(): void {
+    this.#closed = true;
+    for (const [key, turn] of this.#liveTurns) {
+      if (this.#terminalWritten.get(key) !== true) this.#record(turn, "skipped_shutdown", {});
+    }
   }
 
   /** The live jobs (running or waiting) the cap counts; superseded ones aren't. Read only, for the smoke's rows. */
@@ -408,10 +425,13 @@ export class ExperientialWeightingQueue {
     this.#waitingByConversation.set(conversation, slot);
     this.#waiting += 1;
     this.#terminalWritten.set(terminalKey(turn), false);
+    this.#liveTurns.set(terminalKey(turn), turn);
     this.#tail = this.#tail
       .then(async () => {
         await new Promise<void>((resolve) => setImmediate(resolve));
         if (this.#waitingByConversation.get(conversation) === slot) this.#waitingByConversation.delete(conversation);
+        // The gateway closed before this job started: closeForShutdown ended its turn, and its reads are dropped.
+        if (this.#closed) return;
         const config = this.#deps.liveConfig ? this.#deps.liveConfig() : turn.config;
         if (slot.superseded) {
           // A newer turn of this conversation was queued before this job started: its check runs instead. This turn's
@@ -461,6 +481,7 @@ export class ExperientialWeightingQueue {
       })
       .finally(() => {
         this.#terminalWritten.delete(terminalKey(turn));
+        this.#liveTurns.delete(terminalKey(turn));
         // A superseded job gave its place back when it was superseded.
         if (!slot.superseded) this.#waiting -= 1;
       });
@@ -468,6 +489,8 @@ export class ExperientialWeightingQueue {
 
   #record(turn: WeightingTurn, outcome: string, detail: Record<string, unknown>): void {
     const key = terminalKey(turn);
+    // A live job's terminal event is written once: after closeForShutdown wrote it, the job's own end writes nothing.
+    if (this.#terminalWritten.get(key) === true) return;
     if (this.#terminalWritten.has(key)) this.#terminalWritten.set(key, true);
     const counts = detail.counts as Record<string, number> | undefined;
     const base = outcome === "checked"
@@ -572,6 +595,9 @@ export class ExperientialWeightingQueue {
         }
       },
     });
+    // The gateway closed while this job ran: its turn already has its terminal event (skipped_shutdown); no use is
+    // recorded after it.
+    if (this.#closed) return;
     for (const [index, answer] of answered.entries()) {
       const { hit, via, memoryKey } = ask[index]!;
       const memory = resolved.get(memoryKey)!;

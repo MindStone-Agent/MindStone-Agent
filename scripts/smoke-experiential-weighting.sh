@@ -39,6 +39,8 @@
 #        error with errorClass only), across checked, both classification skips, the queue's cap, superseded, no typed
 #        words, switched off at the job's start, the digest unreadable and unmeasured, a refused model on two turns
 #        (one event each) and a job that throws. No event carries an error's message.
+#   U7i. The gateway closes: a held job and two waiting jobs each get exactly one skipped_shutdown, and nothing after;
+#        a job closed during its digest read writes no second event.
 #   U7g. Timeouts: a decision request past its deadline is a DecisionError marked timedOut, and the check's event
 #        counts timeouts apart from (and among) its errors.
 #   U8c. The run decision (useCheckRunFor, pure) in each state with an injected table: off; on by hand on any digest;
@@ -144,12 +146,18 @@
 #         match golden lines (R13); a hit its own turn's event doesn't list as counted fails (R14); a document id
 #         ending in "#<digits>" is matched whole (R15); the gateway log's five failure texts, windowed by their own
 #         time when they carry one (R16); the shown sample is weightable memories on due turns, the rest counted by
-#         why (not_weightable, turn_not_due) (R17).
+#         why (not_weightable, turn_not_due) (R17). NO-EVENT turns by their unclean end: a restart with an operator
+#         note is excused (R18); with none, unknown and against bar 4 (R19); a crash whose stack names the use check is
+#         crash_use_check with its STOP line, another crash crash_other (R20); no start after it, unexplained and
+#         against bar 4 (R21); four in an hour, the storm's STOP line (R22); skipped_shutdown is a skip (R23).
 #   P1 to P5. The labeler's packet script: each row's user message, the memory as shown (an injected chunk verified by
 #         its hash, a search snippet, a document as read) and the reply; a marker in each thing taken out (hits and
 #         last_applied, use-check and feedback events, memory_feedback tool calls) never reaches it; an unverified chunk
 #         has no text; an output folder inside the data dir, a link or one holding files is refused; a bad row writes
-#         nothing.
+#         nothing. P6 to P8: a read the turn didn't do is a note, not the document; with no recall index a file memory's
+#         one chunk is rebuilt and verifies against its real hash; a row that can't be shown faithfully is
+#         labelable false, with the packet's unlabelable line. G24: the count script and the packet over this smoke's
+#         own gateway data dir (memory.vectorStore "memory"), verified counts by way shown.
 #   G20f. Data classification on the check's job: a Confidential turn, the decision model cleared for Internal only,
 #         records skipped_classification and asks the decision model nothing.
 #   G21. Search hits and reads as candidates (the check on by hand), through the memory tools' one onFound: a search
@@ -873,6 +881,63 @@ for (const [label, settings] of [["critical", { critical: true }], ["evergreen",
   if (q.liveJobs !== 0) bad.push(`U7h the queue drains (${q.liveJobs} live)`);
 }
 
+// U7i. The gateway closes (closeForShutdown, first in close()): a held job and two waiting jobs of two other
+// conversations each get exactly one skipped_shutdown; releasing the held job afterwards adds no event, and the waiting
+// jobs ask nothing.
+{
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const asked = [];
+  const events = [];
+  const no = { type: "noul", value: false, probability: 0.95, certain: true };
+  const q = new ExperientialWeightingQueue({
+    decide: async ({ state }) => {
+      asked.push(String(state.memory));
+      if (String(state.memory).includes("held")) await gate;
+      return { answers: { used: no, depended: no, contradicted: no }, requests: 1 };
+    },
+    appendEvent: (ev) => events.push(ev),
+    paths,
+  });
+  const turn = (conv, n, text) => ({ config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } }, memory: { experientialWeighting: { enabled: true } } }, paths, sessionKey: `agent:default:u7i-${conv}`, agentId: "default", runId: `r-u7i-${n}`, userEntry: { id: `u-u7i-${n}`, role: "user", text: "Which notes matter?" }, assistantEntry: { id: `a-u7i-${n}`, role: "assistant", text: "These." }, callerKey: "install-owner", injected: [{ id: "memory:memory/ew-cand-12.md", sourceId: "memory:memory/ew-cand-12.md", chunkId: "memory:memory/ew-cand-12.md#0", kind: "custom", text }] });
+  q.enqueue(turn("x", 0, "held note."));
+  for (let i = 0; i < 200 && asked.length < 1; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  q.enqueue(turn("y", 1, "y note."));
+  q.enqueue(turn("z", 2, "z note."));
+  q.closeForShutdown();
+  const atClose = events.map((ev) => [ev.runId, ev.metadata?.outcome, ev.metadata?.terminal, ev.metadata?.skipReason]);
+  release();
+  await q.idle();
+  const want = [["r-u7i-0", "skipped_shutdown", "skipped", "shutdown"], ["r-u7i-1", "skipped_shutdown", "skipped", "shutdown"], ["r-u7i-2", "skipped_shutdown", "skipped", "shutdown"]];
+  const after = events.map((ev) => [ev.runId, ev.metadata?.outcome, ev.metadata?.terminal, ev.metadata?.skipReason]);
+  if (JSON.stringify(atClose) !== JSON.stringify(want) || JSON.stringify(after) !== JSON.stringify(want) || asked.length !== 1 || q.liveJobs !== 0) bad.push("U7i on close each live job's turn gets one skipped_shutdown, and nothing after: " + JSON.stringify({ atClose, after, asked: asked.length, live: q.liveJobs }));
+  // A job closed while it waits on its digest read: the read then answers an unmeasured digest, and the job writes no
+  // second event (its turn already has skipped_shutdown).
+  {
+    const live = useCheckLive();
+    const table = [{ feature: USE_CHECK_FEATURE, tag: "stub/decider", digest: "d".repeat(64), definition: { name: "experiential_weighting", version: 1, hash: live.hash }, parameters: useCheckParameters(live), commit: "u", measured: "u", groups: { recall: { counts: { falseUses: 0, notUses: 1, found: 1, goldUses: 1 }, records: ["u", "u"] } } }];
+    let answer;
+    let fetched = 0;
+    const tagsGate = new Promise((resolve) => { answer = resolve; });
+    const events2 = [];
+    const q2 = new ExperientialWeightingQueue({
+      decide: async () => { throw new Error("not asked"); },
+      appendEvent: (ev) => events2.push(ev),
+      paths,
+      measuredTable: table,
+      fetchImpl: async () => { fetched += 1; await tagsGate; return new Response(JSON.stringify({ models: [{ name: "decider", model: "decider", digest: "e".repeat(64) }] }), { status: 200, headers: { "content-type": "application/json" } }); },
+    });
+    q2.enqueue({ ...turn("w", 9, "default note."), config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } } } });
+    for (let i = 0; i < 200 && !fetched; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    q2.closeForShutdown();
+    answer();
+    await q2.idle();
+    const got2 = events2.map((ev) => ev.metadata?.outcome);
+    if (!fetched || JSON.stringify(got2) !== JSON.stringify(["skipped_shutdown"])) bad.push("U7i a job closed during its digest read writes no second event: " + JSON.stringify({ fetched, got2 }));
+  }
+}
+
 // U7g. Timeouts: the decision client marks a request whose deadline ran out (timedOut), and the check's event counts
 // those apart (counts.timeouts) as well as among its errors.
 {
@@ -1397,7 +1462,7 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   // R7. A NOT-SHOWN hit written 20 s after --to, on a turn inside the window (a1), is caught.
   if (!notShownRows.includes(`${m(11)}|a1`)) bad.push("R7 a NOT-SHOWN hit after --to on a turn in the window is caught: " + out);
   // R9. A turn that showed a memory (r6, injected m5) with no use-check event: no_event, a failing count.
-  if (JSON.stringify(rowsOf(out, "NO-EVENT ")) !== JSON.stringify([{ runId: "r6", turnId: "a6" }])) bad.push("R9 a turn that showed a memory with no use-check event is NO-EVENT: " + out);
+  if (JSON.stringify(rowsOf(out, "NO-EVENT ")) !== JSON.stringify([{ runId: "r6", turnId: "a6", uncleanEnd: null, class: "unexplained" }])) bad.push("R9 a turn that showed a memory with no use-check event is NO-EVENT: " + out);
   // R14. A shown hit its own turn's event doesn't list as counted (m12: the event says not_used) fails.
   if (JSON.stringify(rowsOf(out, "NOT-COUNTED-ON-EVENT ")) !== JSON.stringify([{ memoryId: m(12), turnId: "a1", runId: "r1" }])) bad.push("R14 a hit its turn's event doesn't count is NOT-COUNTED-ON-EVENT: " + out);
   // R15. Only doc#1 (its chunk doc#1#0) shown on a2; a hit on "doc" is NOT-SHOWN (a document id is matched whole).
@@ -1447,15 +1512,15 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   const withoutLog = cleanRun([m(1)]);
   if (withLog.status !== 0 || withLog.stdout.includes("bar 4 unverified") || withoutLog.status !== 3 || !withoutLog.stdout.includes("health: bar 4 unverified: no --gateway-log")) bad.push("R10 without --gateway-log the report says bar 4 is unverified and exits 3; with it, 0: " + JSON.stringify([withLog.status, withoutLog.status, withoutLog.stdout.slice(-300)]));
   // R11. Odd ids, each injected and hit on one turn: every sample row parses back to exactly the ids, by code unit.
-  const odd = ["memory:memory/plan turn=a9 run=r9.md", "memory:memory/forged.md turn=a1 run=r1\nsample-hit 9 memory=x.md", "memory:memory/café.md", "memory:memory/café.md", "memory:memory/‮evil.md"];
+  const odd = ["memory:memory/plan turn=a9 run=r9.md", "memory:memory/forged.md turn=a1 run=r1\nsample-hit 9 memory=x.md", `memory:memory/caf${String.fromCharCode(0xe9)}.md`, `memory:memory/cafe${String.fromCharCode(0x301)}.md`, `memory:memory/${String.fromCharCode(0x202e)}evil.md`];
   const oddOut = cleanRun(odd, { args: ["--gateway-log", gwLog, "--sample", "10"] });
   const oddHits = rowsOf(oddOut.stdout, "sample-hit ").map((r) => r.memoryId).sort();
   const oddShown = rowsOf(oddOut.stdout, "sample-shown ").map((r) => r.memoryId).sort();
   if (oddOut.status !== 0 || JSON.stringify(oddHits) !== JSON.stringify([...odd].sort()) || JSON.stringify(oddShown) !== JSON.stringify([...odd].sort()) || samples(oddOut.stdout).length !== 10 || /[^\x20-\x7e\n]/.test(oddOut.stdout)) bad.push("R11 odd ids parse back exactly from the JSON rows: " + JSON.stringify([oddOut.status, oddHits, oddShown]));
-  // R13. The samples are pinned: ids B, a, é, z, A, _x, m10, m9, all injected and hit on a1, --seed 5 --sample 4.
-  const golden = ["B", "a", "é", "z", "A", "_x", "m10", "m9"].map((x) => `memory:memory/${x}.md`);
+  // R13. The samples are pinned: ids B, a, e-acute (U+00E9), z, A, _x, m10, m9, all injected and hit on a1, --seed 5 --sample 4.
+  const golden = ["B", "a", String.fromCharCode(0xe9), "z", "A", "_x", "m10", "m9"].map((x) => `memory:memory/${x}.md`);
   const gold = cleanRun(golden, { args: ["--gateway-log", gwLog, "--seed", "5", "--sample", "4"] });
-  const want = ["sample-hit 1 m10", "sample-hit 2 _x", "sample-hit 3 z", "sample-hit 4 A", "sample-shown 1 é", "sample-shown 2 m9", "sample-shown 3 z", "sample-shown 4 _x"];
+  const want = ["sample-hit 1 m10", "sample-hit 2 _x", "sample-hit 3 z", "sample-hit 4 A", `sample-shown 1 ${String.fromCharCode(0xe9)}`, "sample-shown 2 m9", "sample-shown 3 z", "sample-shown 4 _x"];
   const got = samples(gold.stdout).map((l) => { let id; try { id = JSON.parse(l.slice(l.indexOf("{"))).memoryId; } catch { id = `unparsed ${l}`; } return `${l.split(" ").slice(0, 2).join(" ")} ${String(id).replace("memory:memory/", "").replace(/\.md$/, "")}`; });
   if (JSON.stringify(got) !== JSON.stringify(want)) bad.push("R13 the samples match the golden lines: " + JSON.stringify(got));
   // R8. Fail closed: a cut weight line, a missing data dir and a missing gateway log each exit 2 with no report.
@@ -1481,6 +1546,66 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   ].join("\n") + "\n");
   const g16 = report("7", "3", gw2);
   if (!g16.stdout.split("\n").includes("health: gateway log failure lines 6 (5 in the window by their own time; 1 with no time, counted from the whole file)")) bad.push("R16 the gateway log's failure lines, windowed by their own time: " + g16.stdout);
+  // R18 to R23. NO-EVENT turns and their unclean ends (the PM's ruling): due turns with no event, the gateway's starts
+  // (gateway/starts.json, epoch ms) and its log (a start line per start; a crash's stack before a start), operator notes.
+  {
+    const ne = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "ew-trial-ne-"));
+    const t = (h, mi, s = 0) => Date.UTC(2026, 11, 1, h, mi, s);
+    const iso = (ms) => new Date(ms).toISOString();
+    const startLine = (ms) => `[mindstone] gateway start ${iso(ms)} (${ms})`;
+    const STACK_UC = ["TypeError: SECRET-CRASH-TEXT", "    at weigh (file:///x/packages/mindstone-gateway/dist/experiential-weighting.js:10:5)", "    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)", "", "Node.js v24.22.3"];
+    const STACK_OTHER = ["TypeError: SECRET-CRASH-TEXT", "    at route (file:///x/packages/mindstone-gateway/dist/index.js:10:5)", "", "Node.js v24.22.3"];
+    const neRun = ({ turns, events = {}, starts, log, notes }) => {
+      fs.rmSync(ne, { recursive: true, force: true });
+      for (const d of ["logs", "transcripts", "gateway"]) fs.mkdirSync(path.join(ne, d), { recursive: true });
+      fs.writeFileSync(path.join(ne, "logs", "recall-usage.jsonl"), "");
+      fs.writeFileSync(path.join(ne, "logs", "memory-weights.jsonl"), "");
+      const rowsNe = [];
+      turns.forEach((ms, k) => {
+        rowsNe.push({ id: `u${k}`, sessionKey: "agent:default:ne", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: iso(ms) });
+        rowsNe.push({ id: `e${k}`, sessionKey: "agent:default:ne", agentId: "default", role: "event", text: "x", timestamp: iso(ms), runId: `r${k}`, metadata: { event: "memory_recall_injected", hits: [{ id: m(1), chunkId: `${m(1)}#0` }] } });
+        rowsNe.push({ id: `a${k}`, sessionKey: "agent:default:ne", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: iso(ms + 1000), runId: `r${k}`, metadata: { useCheckDue: true } });
+        if (events[k]) rowsNe.push({ id: `c${k}`, sessionKey: "agent:default:ne", agentId: "default", role: "event", text: "x", timestamp: iso(ms + 2000), runId: `r${k}`, metadata: { event: "memory_experiential_weighting", turnId: `a${k}`, ...events[k] } });
+      });
+      fs.writeFileSync(path.join(ne, "transcripts", "ne.jsonl"), rowsNe.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      if (starts) fs.writeFileSync(path.join(ne, "gateway", "starts.json"), JSON.stringify(starts));
+      const logFile = path.join(ne, "gateway.log");
+      fs.writeFileSync(logFile, (log ?? []).join("\n") + "\n");
+      const args = ["--data", ne, "--from", "2026-12-01T00:00:00Z", "--to", "2026-12-02T00:00:00Z", "--gateway-log", logFile];
+      if (notes) {
+        fs.writeFileSync(path.join(ne, "notes.jsonl"), notes.map((n) => JSON.stringify(n)).join("\n") + "\n");
+        args.push("--operator-notes", path.join(ne, "notes.jsonl"));
+      }
+      const r = run(args);
+      return { status: r.status, out: r.stdout, err: r.stderr, rows: rowsOf(r.stdout, "NO-EVENT "), lines: r.stdout.split("\n") };
+    };
+    const S0 = t(9, 0);
+    const S = t(10, 5);
+    const quietLog = [startLine(S0), "[mindstone] some warning", startLine(S)];
+    // R18. A NO-EVENT turn at 10:00, the gateway started again at 10:05 (before the next message at 11:00), with no crash
+    // in the log before it, and an operator note (a stop at 10:03): operator, excused; nothing fails.
+    const r18 = neRun({ turns: [t(10, 0), t(11, 0)], events: { 1: { outcome: "checked", terminal: "checked" } }, starts: [S0, S], log: quietLog, notes: [{ at: iso(t(10, 3)), kind: "stop" }] });
+    if (r18.status !== 0 || JSON.stringify(r18.rows) !== JSON.stringify([{ runId: "r0", turnId: "a0", uncleanEnd: iso(S), class: "operator" }]) || !r18.lines.includes("bar 4 NO-EVENT tally: against it 0 (crash_use_check 0, crash_other 0, unknown 0, unexplained 0); excused 1 (operator)") || !r18.lines.includes("unclean ends: 1: operator 1 (excused); crash_use_check 0; crash_other 0; unknown 0")) bad.push("R18 a NO-EVENT explained by a restart with an operator note is excused: " + JSON.stringify([r18.status, r18.out, r18.err]));
+    // R19. The same with no note: unknown, against bar 4 (exit 1).
+    const r19 = neRun({ turns: [t(10, 0), t(11, 0)], events: { 1: { outcome: "checked", terminal: "checked" } }, starts: [S0, S], log: quietLog });
+    if (r19.status !== 1 || r19.rows[0]?.class !== "unknown" || !r19.lines.includes("bar 4 NO-EVENT tally: against it 1 (crash_use_check 0, crash_other 0, unknown 1, unexplained 0); excused 0 (operator)")) bad.push("R19 a NO-EVENT explained by a restart with no note is unknown, against bar 4: " + JSON.stringify([r19.status, r19.out]));
+    // R20. The run before the start ended in a crash whose stack names the use check: crash_use_check, the STOP line,
+    // even with an operator note; another crash is crash_other, with no STOP line.
+    const r20 = neRun({ turns: [t(10, 0), t(11, 0)], events: { 1: { outcome: "checked", terminal: "checked" } }, starts: [S0, S], log: [startLine(S0), ...STACK_UC, startLine(S)], notes: [{ at: iso(t(10, 3)), kind: "kill" }] });
+    const r20b = neRun({ turns: [t(10, 0), t(11, 0)], events: { 1: { outcome: "checked", terminal: "checked" } }, starts: [S0, S], log: [startLine(S0), ...STACK_OTHER, startLine(S)] });
+    if (r20.status !== 1 || r20.rows[0]?.class !== "crash_use_check" || !r20.lines.includes("STOP: a crash in the use-check path") || r20b.rows[0]?.class !== "crash_other" || r20b.lines.includes("STOP: a crash in the use-check path") || /SECRET/.test(r20.out + r20b.out)) bad.push("R20 a crash in the use-check path is crash_use_check with the STOP line; another crash is crash_other: " + JSON.stringify([r20.status, r20.rows, r20b.rows, r20.out]));
+    // R21. A NO-EVENT turn with no start after it: unexplained, against bar 4.
+    const r21 = neRun({ turns: [t(10, 0)], starts: [S0], log: [startLine(S0)] });
+    if (r21.status !== 1 || JSON.stringify(r21.rows) !== JSON.stringify([{ runId: "r0", turnId: "a0", uncleanEnd: null, class: "unexplained" }]) || !r21.lines.includes("bar 4 NO-EVENT tally: against it 1 (crash_use_check 0, crash_other 0, unknown 0, unexplained 1); excused 0 (operator)")) bad.push("R21 an unexplained NO-EVENT counts against bar 4: " + JSON.stringify([r21.status, r21.out]));
+    // R22. Four NO-EVENT turns within an hour: the storm's STOP line; three don't make one.
+    const r22 = neRun({ turns: [t(10, 0), t(10, 10), t(10, 20), t(10, 30)], starts: [S0], log: [startLine(S0)] });
+    const r22b = neRun({ turns: [t(10, 0), t(10, 10), t(10, 20)], starts: [S0], log: [startLine(S0)] });
+    if (!r22.lines.some((l) => l.startsWith("STOP: NO-EVENT storm (4 NO-EVENT turns between ")) || r22b.lines.some((l) => l.startsWith("STOP: NO-EVENT storm"))) bad.push("R22 more than 3 NO-EVENT turns in an hour is a STOP line: " + JSON.stringify([r22.out, r22b.out]));
+    // R23. skipped_shutdown is a skip in the denominator.
+    const r23 = neRun({ turns: [t(10, 0)], events: { 0: { outcome: "skipped_shutdown", terminal: "skipped", skipReason: "shutdown" } }, starts: [S0], log: [startLine(S0)] });
+    if (r23.status !== 0 || !r23.lines.some((l) => l.startsWith("coverage: turns due 1: checked 0; skipped 1 (shutdown 1); error 0;"))) bad.push("R23 skipped_shutdown counts as a skip in coverage: " + JSON.stringify([r23.status, r23.out]));
+    fs.rmSync(ne, { recursive: true, force: true });
+  }
   fs.rmSync(clean, { recursive: true, force: true });
   fs.rmSync(dataDir, { recursive: true, force: true });
 }
@@ -1508,6 +1633,7 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   const two = "---\nname: two\nhits: 9 MARK-HITS-TWO\n---\n\nMemory two body PACKET-M2.\n";
   const three = "Memory three body PACKET-M3.";
   fs.writeFileSync(path.join(data, "memory", "p1.md"), one);
+  fs.writeFileSync(path.join(data, "memory", "p2.md"), two);
   const sha = (text) => createHash("sha256").update(text).digest("hex");
   const db = new DatabaseSync(path.join(data, "vectors", "memory.sqlite"));
   db.exec("CREATE TABLE memory_chunks (chunk_id TEXT PRIMARY KEY, text TEXT NOT NULL)");
@@ -1516,7 +1642,8 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   const e = (id, role, extra) => ({ id, sessionKey: "agent:default:p", agentId: "default", role, timestamp: "2026-12-01T10:00:00.000Z", ...extra });
   fs.writeFileSync(path.join(data, "transcripts", "p.jsonl"), [
     e("u1", "user", { text: "Owner asks PACKET-USER" }),
-    e("i1", "event", { runId: "r1", text: "Injected 2 recalled memory chunk(s) into prompt context.", metadata: { event: "memory_recall_injected", hits: [{ id: M1, chunkId: `${M1}#0`, sha256: sha(one) }, { id: M3, chunkId: `${M3}#0`, sha256: sha("what was injected then") }] } }),
+    // m2 is injected too, so its search snippet can be verified against the recall hash (a search records none).
+    e("i1", "event", { runId: "r1", text: "Injected 3 recalled memory chunk(s) into prompt context.", metadata: { event: "memory_recall_injected", hits: [{ id: M1, chunkId: `${M1}#0`, sha256: sha(one) }, { id: M2, chunkId: `${M2}#0`, sha256: sha(two) }, { id: M3, chunkId: `${M3}#0`, sha256: sha("what was injected then") }] } }),
     e("f1", "event", { runId: "r1", text: "The agent's memory search brought up 1 memory id(s).", metadata: { event: "memory_tool_found", tool: "search", ids: [`${M2}#0`] } }),
     e("f2", "event", { runId: "r1", text: "The agent's memory read brought up 1 memory id(s).", metadata: { event: "memory_tool_found", tool: "read", ids: [M1] } }),
     e("t1", "tool", { runId: "r1", text: "MARK-FBENTRY", metadata: { toolName: "memory_feedback" } }),
@@ -1529,18 +1656,20 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
     { sample: "hit", memoryId: M1, turnId: "a1", runId: "r1", via: ["recall", "read"], chunkIds: [`${M1}#0`], recallSha256: [sha(one)], searchPositions: [] },
     { memoryId: M2, turnId: "a1", via: ["search"], chunkIds: [`${M2}#0`], recallSha256: [], searchPositions: [{ search: 1, position: 1 }] },
     { memoryId: M3, turnId: "a1", via: ["recall"], chunkIds: [`${M3}#0`], recallSha256: [], searchPositions: [] },
+    // P6: p2 was searched (and injected), never read on this turn.
+    { memoryId: M2, turnId: "a1", via: ["read"], chunkIds: [], recallSha256: [], searchPositions: [] },
   ].map((r) => JSON.stringify(r)).join("\n") + "\n");
   const packet = (out, list = listFile) => spawnSync(process.execPath, ["scripts/use-check-label-packet.mjs", "--data", data, "--list", list, "--out", out], { encoding: "utf8" });
   const out = path.join(root, "packet");
   const res = packet(out);
   const files = fs.existsSync(out) ? fs.readdirSync(out).sort() : [];
   const read = (f) => JSON.parse(fs.readFileSync(path.join(out, f), "utf8"));
-  const [p1, p2, p3] = files.length === 3 ? files.map(read) : [];
+  const [p1, p2, p3, p4] = files.length === 4 ? files.map(read) : [];
   // P1. What each row holds.
   const recall1 = p1?.shown.find((s) => s.via === "recall");
   const read1 = p1?.shown.find((s) => s.via === "read");
   const search2 = p2?.shown.find((s) => s.via === "search");
-  if (res.status !== 0 || JSON.stringify(files) !== JSON.stringify(["row-1.json", "row-2.json", "row-3.json"]) || p1?.userMessage !== "Owner asks PACKET-USER" || p1?.reply?.text !== "PACKET-REPLY" || recall1?.verified !== true || !recall1.text.includes("Memory one body PACKET-M1.") || !recall1.text.includes("name: one") || !read1?.text?.includes("Memory one body PACKET-M1.") || search2?.position !== 1 || !search2?.text?.includes("Memory two body PACKET-M2.") || JSON.stringify(p1?.reply?.toolCalls?.map((c) => c.name)) !== JSON.stringify(["mindstone_memory_search"]) || !p1?.turn?.some((t) => t.event === "memory_tool_found")) bad.push("P1 the packet's rows: " + JSON.stringify({ status: res.status, stderr: res.stderr, files, p1, p2 }));
+  if (res.status !== 0 || JSON.stringify(files) !== JSON.stringify(["row-1.json", "row-2.json", "row-3.json", "row-4.json"]) || search2?.verified !== true || p1?.labelable !== true || p2?.labelable !== true || p1?.userMessage !== "Owner asks PACKET-USER" || p1?.reply?.text !== "PACKET-REPLY" || recall1?.verified !== true || !recall1.text.includes("Memory one body PACKET-M1.") || !recall1.text.includes("name: one") || !read1?.text?.includes("Memory one body PACKET-M1.") || search2?.position !== 1 || !search2?.text?.includes("Memory two body PACKET-M2.") || JSON.stringify(p1?.reply?.toolCalls?.map((c) => c.name)) !== JSON.stringify(["mindstone_memory_search"]) || !p1?.turn?.some((t) => t.event === "memory_tool_found")) bad.push("P1 the packet's rows: " + JSON.stringify({ status: res.status, stderr: res.stderr, files, p1, p2 }));
   // P2. Nothing taken out reaches the packet.
   const all = files.map((f) => fs.readFileSync(path.join(out, f), "utf8")).join("\n");
   for (const marker of ["MARK-HITS", "MARK-LAST-APPLIED", "MARK-USECHECK", "MARK-FEEDBACK", "MARK-FBCALL", "MARK-FBENTRY"]) if (all.includes(marker)) bad.push(`P2 the packet holds ${marker}, which is taken out`);
@@ -1559,13 +1688,48 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   const viaLink = packet(link);
   const notEmpty = packet(full);
   const intoEmpty = packet(empty);
-  if (inData.status !== 2 || !/inside the data dir/.test(inData.stderr) || fs.existsSync(path.join(data, "packet")) || viaLink.status !== 2 || !/symbolic link/.test(viaLink.stderr) || fs.readdirSync(empty).length !== 3 || notEmpty.status !== 2 || !/already holds files/.test(notEmpty.stderr) || JSON.stringify(fs.readdirSync(full)) !== JSON.stringify(["keep.txt"]) || intoEmpty.status !== 0) bad.push("P4 the packet's folder refusals: " + JSON.stringify([inData.status, inData.stderr, viaLink.status, viaLink.stderr, notEmpty.status, notEmpty.stderr, intoEmpty.status, intoEmpty.stderr]));
+  if (inData.status !== 2 || !/inside the data dir/.test(inData.stderr) || fs.existsSync(path.join(data, "packet")) || viaLink.status !== 2 || !/symbolic link/.test(viaLink.stderr) || fs.readdirSync(empty).length !== 4 || notEmpty.status !== 2 || !/already holds files/.test(notEmpty.stderr) || JSON.stringify(fs.readdirSync(full)) !== JSON.stringify(["keep.txt"]) || intoEmpty.status !== 0) bad.push("P4 the packet's folder refusals: " + JSON.stringify([inData.status, inData.stderr, viaLink.status, viaLink.stderr, notEmpty.status, notEmpty.stderr, intoEmpty.status, intoEmpty.stderr]));
   // P5. A row naming no reply: refused, nothing written.
   const badList = path.join(root, "bad.jsonl");
   fs.writeFileSync(badList, JSON.stringify({ memoryId: M1, turnId: "a1", via: ["recall"], chunkIds: [`${M1}#0`] }) + "\n" + JSON.stringify({ memoryId: M1, turnId: "a-none", via: ["recall"] }) + "\n");
   const out5 = path.join(root, "packet5");
   const res5 = packet(out5, badList);
   if (res5.status !== 2 || !/row 2: no reply entry/.test(res5.stderr) || fs.existsSync(out5)) bad.push("P5 a row naming no reply is refused with nothing written: " + JSON.stringify([res5.status, res5.stderr]));
+  // P6. A row naming p2 as read, on a turn that only searched it: the note, not the document.
+  const read4 = p4?.shown?.find((s) => s.via === "read");
+  if (read4?.note !== "the turn's reads don't include this memory" || "text" in (read4 ?? {}) || JSON.stringify(p4 ?? {}).includes("PACKET-M2")) bad.push("P6 a read the turn didn't do is a note, not the document: " + JSON.stringify(p4));
+  // P8. Rows the packet can't show faithfully (row 3: an injected chunk with another hash; row 4: a read not done) are
+  // labelable false with their reasons, and the packet prints them.
+  const wantUnlabelable = `unlabelable 2 ${JSON.stringify([{ row: 3, memoryId: M3, turnId: "a1" }, { row: 4, memoryId: M2, turnId: "a1" }])}`;
+  if (p3?.labelable !== false || !p3?.unlabelable?.length || p4?.labelable !== false || !res.stdout.split("\n").includes(wantUnlabelable)) bad.push("P8 the packet marks rows it can't show faithfully and prints them: " + JSON.stringify([p3?.labelable, p3?.unlabelable, p4?.labelable, res.stdout]));
+  // P7. An install with no recall index (no vectors/ folder): the file memory's one chunk, rebuilt by core's
+  // localRecallChunk, verifies against the recall hash its text gives (as the gateway's local provider hashes it).
+  {
+    const data7 = path.join(root, "data7");
+    fs.mkdirSync(path.join(data7, "transcripts"), { recursive: true });
+    fs.mkdirSync(path.join(data7, "memory"), { recursive: true });
+    const Q1 = "memory:memory/q1.md";
+    fs.writeFileSync(path.join(data7, "memory", "q1.md"), "---\nname: q\nhits: 2 MARK-HITS-Q\n---\n\nMemory q body PACKET-Q1.\n");
+    const paths7 = core.runtimePathsFromEnv({ MINDSTONE_AGENT_DATA_DIR: data7, MINDSTONE_AGENT_RUNTIME_DIR: root, MINDSTONE_AGENT_ROOT: path.dirname(root) });
+    const doc7 = core.discoverFileMemoryDocuments({ paths: paths7 }).find((d) => d.id === Q1);
+    const chunk7 = doc7 ? core.localRecallChunk(doc7) : undefined;
+    const e7 = (id, role, extra) => ({ id, sessionKey: "agent:default:q", agentId: "default", role, timestamp: "2026-12-01T10:00:00.000Z", ...extra });
+    fs.writeFileSync(path.join(data7, "transcripts", "q.jsonl"), [
+      e7("uq", "user", { text: "Owner asks" }),
+      e7("iq", "event", { runId: "rq", text: "x", metadata: { event: "memory_recall_injected", hits: [{ id: Q1, chunkId: chunk7?.chunkId, sha256: chunk7 ? sha(chunk7.text) : "none" }] } }),
+      e7("aq", "assistant", { runId: "rq", text: "Reply" }),
+    ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const list7 = path.join(root, "list7.jsonl");
+    fs.writeFileSync(list7, JSON.stringify({ memoryId: Q1, turnId: "aq", via: ["recall"], chunkIds: [`${Q1}#0`] }) + "\n");
+    const out7 = path.join(root, "packet7");
+    const res7 = spawnSync(process.execPath, ["scripts/use-check-label-packet.mjs", "--data", data7, "--list", list7, "--out", out7], { encoding: "utf8" });
+    const row7 = fs.existsSync(path.join(out7, "row-1.json")) ? JSON.parse(fs.readFileSync(path.join(out7, "row-1.json"), "utf8")) : undefined;
+    const recall7 = row7?.shown?.find((s) => s.via === "recall");
+    if (res7.status !== 0 || chunk7?.chunkId !== `${Q1}#0` || recall7?.verified !== true || !recall7.text?.includes("Memory q body PACKET-Q1.") || recall7.text.includes("MARK-HITS-Q") || row7?.labelable !== true) bad.push("P7 with no recall index, a file memory's chunk is rebuilt and verifies: " + JSON.stringify([res7.status, res7.stderr, chunk7?.chunkId, row7]));
+    // The packet's files are the owner's only: the folder 0700, each row 0600.
+    const mode = (p) => (fs.statSync(p).mode & 0o777).toString(8);
+    if (mode(out7) !== "700" || mode(path.join(out7, "row-1.json")) !== "600") bad.push("P7 the packet's folder is 0700 and its rows 0600: " + JSON.stringify([mode(out7), fs.existsSync(path.join(out7, "row-1.json")) ? mode(path.join(out7, "row-1.json")) : null]));
+  }
   fs.rmSync(root, { recursive: true, force: true });
 }
 
@@ -2729,6 +2893,32 @@ if (!/Experiential weighting is paused: its state file can't be read/.test(doc2.
     if (res.status !== wantStatus || res.body?.code !== wantCode || (wantError && !errors.includes(wantError)) || !unchanged) bad.push(`G23 PATCH /admin/config/memory, ${label}: want ${wantStatus} ${wantCode}: ` + JSON.stringify({ status: res.status, code: res.body?.code, errors, unchanged }));
   }
   setConfig((c) => { c.memory = memoryBefore; });
+}
+
+// G24. The count script and the packet over this smoke's own gateway data dir (memory.vectorStore "memory", no recall
+// index): the injected chunks' text, rebuilt from the memory files, verifies against the gateway's own recall hashes.
+{
+  const { spawnSync } = await import("node:child_process");
+  const dataDir = paths.dataDir;
+  const out24 = fs.mkdtempSync(path.join(process.env.TMPDIR || path.dirname(root), "ew-g24-"));
+  const report24 = spawnSync(process.execPath, ["scripts/report-use-check-trial.mjs", "--data", dataDir, "--from", "2020-01-01T00:00:00Z", "--to", "2100-01-01T00:00:00Z", "--gateway-log", path.join(root, "gateway.log"), "--sample", "40", "--seed", "11"], { encoding: "utf8" });
+  const sampleRows = report24.stdout.split("\n").filter((l) => l.startsWith("sample-")).map((l) => JSON.parse(l.slice(l.indexOf("{"))));
+  const list24 = path.join(out24, "list.jsonl");
+  fs.writeFileSync(list24, sampleRows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const packetDir = path.join(out24, "packet");
+  const packet24 = spawnSync(process.execPath, ["scripts/use-check-label-packet.mjs", "--data", dataDir, "--list", list24, "--out", packetDir], { encoding: "utf8" });
+  const rows24 = fs.existsSync(packetDir) ? fs.readdirSync(packetDir).map((f) => JSON.parse(fs.readFileSync(path.join(packetDir, f), "utf8"))) : [];
+  const tally = {};
+  for (const r of rows24) for (const s of r.shown) {
+    const k = (tally[s.via] ??= { shown: 0, verified: 0, withText: 0 });
+    k.shown += 1;
+    if (s.verified === true) k.verified += 1;
+    if (typeof s.text === "string") k.withText += 1;
+  }
+  const unlabelableLine = packet24.stdout.split("\n").find((l) => l.startsWith("unlabelable ")) ?? "";
+  console.log(`G24 packet over the gateway's data dir: rows ${rows24.length}; by way shown ${JSON.stringify(tally)}; ${unlabelableLine.split(" ").slice(0, 2).join(" ")}`);
+  if (![0, 1].includes(report24.status) || !sampleRows.length || packet24.status !== 0 || !(tally.recall?.verified > 0) || rows24.length !== sampleRows.length) bad.push("G24 the packet over the gateway's own data dir verifies injected chunks: " + JSON.stringify({ report: report24.status, reportErr: report24.stderr.slice(0, 300), samples: sampleRows.length, packet: packet24.status, packetErr: packet24.stderr.slice(0, 300), tally }));
+  fs.rmSync(out24, { recursive: true, force: true });
 }
 
 const rejected = records().filter((r) => r.rejected);
