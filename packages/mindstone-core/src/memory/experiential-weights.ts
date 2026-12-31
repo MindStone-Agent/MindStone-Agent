@@ -16,6 +16,8 @@
  *   most once per memory per conversation per UTC day (preventedCapKey).
  * - **The owner's settings** (POST /admin/memory/settings): `critical`, `evergreen` and `half_life_days` on their own
  *   memories.
+ * - **The owner's own helped and prevented** (POST /admin/memory/feedback and its User-agent twin, a person's click, no
+ *   tool): `hits` +1 or `prevented` +1 and `last_applied` = now, under the owner's own caps (recordOwnerFeedback).
  *
  * Where the fields live (one place per store; the ranker reads that place live at auto-recall, see
  * `overlayExperientialFields`):
@@ -58,10 +60,17 @@ export const HALF_LIFE_DAYS_MAX = 3650;
 /** Use-cap keys older than this many days are pruned from the sidecar. */
 const CAP_KEEP_DAYS = 3;
 
-/** owner: the memory's owner (settings); agent: the agent's memory_feedback tool; auto: a memory read or the decision model. */
+/**
+ * owner: the memory's owner (their settings, or their own helped and prevented); agent: the agent's memory_feedback
+ * tool; auto: a memory read or the decision model.
+ */
 export type WeightSource = "owner" | "agent" | "auto";
 /** Why an automatic change was made. */
 export type AutoUseReason = "memory_read" | "decision_used_and_depended";
+/** Which of the owner's own marks made a change (#188). */
+export type OwnerFeedbackReason = "owner_helped" | "owner_prevented";
+/** Why a change was made, when the log line says: an automatic use, or the owner's own mark. */
+export type WeightReason = AutoUseReason | OwnerFeedbackReason;
 
 export function experientialStatePath(paths: MindStoneRuntimePaths = runtimePathsFromEnv()): string {
   return join(agentDataDir(paths), "memory-weights", "state.json");
@@ -452,7 +461,7 @@ export type WeightLogEntry = {
   source: WeightSource;
   turnId?: string;
   changes: Partial<Record<ExperientialField, FieldChangeRecord>>;
-  reason?: AutoUseReason;
+  reason?: WeightReason;
   answers?: Record<string, { value: boolean; probability: number; certain: boolean }>;
   definitionHash?: string;
 };
@@ -470,7 +479,7 @@ type FieldPatch = { hitsDelta?: number; preventedDelta?: number; lastApplied?: s
  * file written (the caller re-indexes it), when one was. With `state`, the sidecar part is written into that state
  * (the caller writes it once).
  */
-function applyPatch(memory: WeightableMemory, patch: FieldPatch, ctx: { paths: MindStoneRuntimePaths; state: SidecarState; source: WeightSource; now: Date; turnId?: string; chunkId?: string; reason?: AutoUseReason; answers?: WeightLogEntry["answers"]; definitionHash?: string }): { fields: ExperientialFields; file?: string } {
+function applyPatch(memory: WeightableMemory, patch: FieldPatch, ctx: { paths: MindStoneRuntimePaths; state: SidecarState; source: WeightSource; now: Date; turnId?: string; chunkId?: string; reason?: WeightReason; answers?: WeightLogEntry["answers"]; definitionHash?: string }): { fields: ExperientialFields; file?: string } {
   const before = memory.store === "frontmatter" && memory.path ? (({ created: _c, ...f }) => f)(readFileFields(memory.path)) : { ...(ctx.state.memories[memory.memoryId]?.fields ?? {}) };
   const after: ExperientialFields = { ...before };
   const changes: WeightLogEntry["changes"] = {};
@@ -610,6 +619,56 @@ export function recordAgentFeedback(input: {
   const patch: FieldPatch = input.outcome === "helped" ? { hitsDelta: 1, lastApplied: now.toISOString() } : { preventedDelta: 1, lastApplied: now.toISOString() };
   const result = applyPatch(input.memory, patch, { paths, state, source: "agent", now, ...(input.turnId ? { turnId: input.turnId } : {}), ...(input.chunkId ? { chunkId: input.chunkId } : {}) });
   (entry.caps ??= {})[cap] = true;
+  writeSidecar(paths, state, now);
+  return { applied: true, capped: false, ...result };
+}
+
+/**
+ * The transcript event recording which memories the agent's `mindstone_memory_search` showed or `mindstone_memory_read`
+ * opened in a conversation (#188): ids only, left out of the recall index. With the recall events, it is what the person
+ * may mark in that conversation.
+ */
+export const MEMORY_TOOL_FOUND_EVENT = "memory_tool_found";
+
+/** The cap key of the owner's own helped (#188): one per memory per conversation per UTC day, apart from every other cap. */
+export function ownerHelpedCapKey(conversationKey: string, now: Date): string {
+  return `owner-helped|${useCapKey(conversationKey, now)}`;
+}
+
+/** The cap key of the owner's own prevented (#188): one per memory per conversation per UTC day, apart from every other cap. */
+export function ownerPreventedCapKey(conversationKey: string, now: Date): string {
+  return `owner-prevented|${useCapKey(conversationKey, now)}`;
+}
+
+export type OwnerFeedbackResult = { applied: boolean; capped: boolean; fields: ExperientialFields; file?: string };
+
+/**
+ * A person's own "This helped" or "This prevented a mistake" on a memory (#188), from the owner's route (the caller has
+ * checked the request is the memory's owner's and the memory came up in that conversation). No tool reaches it.
+ * - helped: `hits` +1 and `last_applied` = now, logged `source: "owner"`, `reason: "owner_helped"`;
+ * - prevented: `prevented` +1 and `last_applied` = now, logged `source: "owner"`, `reason: "owner_prevented"`.
+ * Each has the owner's own cap, one per memory per conversation per UTC day, independent of the read, agent and use
+ * check caps, so an earlier read in the conversation doesn't use up the person's click. A capped call changes nothing.
+ */
+export function recordOwnerFeedback(input: {
+  memory: WeightableMemory;
+  outcome: "helped" | "prevented";
+  conversationKey: string;
+  chunkId?: string;
+  paths?: MindStoneRuntimePaths;
+  now?: Date;
+}): OwnerFeedbackResult {
+  const paths = input.paths ?? runtimePathsFromEnv();
+  const now = input.now ?? new Date();
+  const state = readSidecar(paths, true);
+  const entry = (state.memories[input.memory.memoryId] ??= {});
+  pruneCaps(entry, now);
+  const ownerCap = input.outcome === "helped" ? ownerHelpedCapKey(input.conversationKey, now) : ownerPreventedCapKey(input.conversationKey, now);
+  if (entry.caps?.[ownerCap]) return { applied: false, capped: true, fields: readExperientialFields(input.memory, { paths }) };
+  const patch: FieldPatch = input.outcome === "helped" ? { hitsDelta: 1, lastApplied: now.toISOString() } : { preventedDelta: 1, lastApplied: now.toISOString() };
+  const reason: OwnerFeedbackReason = input.outcome === "helped" ? "owner_helped" : "owner_prevented";
+  const result = applyPatch(input.memory, patch, { paths, state, source: "owner", now, reason, ...(input.chunkId ? { chunkId: input.chunkId } : {}) });
+  (entry.caps ??= {})[ownerCap] = true;
   writeSidecar(paths, state, now);
   return { applied: true, capped: false, ...result };
 }
