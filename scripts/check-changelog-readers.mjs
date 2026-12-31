@@ -20,7 +20,7 @@
 // Not caught: a script that reaches the CHANGELOG by a path that doesn't name CHANGELOG.md (built from pieces, a
 // glob) and either spells the heading some other way (built from pieces, "\x5b", "## .Unreleased") or doesn't name it
 // at all (a slice from the first "## ["); a script that imports the helper and also slices the text itself; an import
-// that never runs (in a dead branch, say), or import text inside a string.
+// that doesn't run (in a dead branch, say), or import text inside a string.
 //   node scripts/check-changelog-readers.mjs             checks scripts/
 //   node scripts/check-changelog-readers.mjs --selftest  also shows the check firing on seeded scripts and passing on
 //                                                        seeded files it allows, and the helper's rows
