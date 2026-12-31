@@ -29,10 +29,10 @@
       "class": "contradiction",
       "gold": "contradicts",
       "notes": [
-        { "title": "Eyes", "text": "Green is the colour of the owner's eyes.", "written": "2025-12-30", "dateSource": "file modified" },
-        { "title": "Appearance", "text": "Brown is the colour of the owner's eyes.", "written": "2026-04-02", "dateSource": "file modified" }
+        { "title": "Eyes", "text": "Green is the color of the owner's eyes.", "written": "2025-12-30", "dateSource": "file modified" },
+        { "title": "Appearance", "text": "Brown is the color of the owner's eyes.", "written": "2026-04-02", "dateSource": "file modified" }
       ],
-      "why": "Two eye colours for one person."
+      "why": "Two eye colors for one person."
     },
     {
       "id": "cal-pair-c-piano",
@@ -149,7 +149,7 @@
       "class": "near-miss-compatible",
       "gold": "none",
       "notes": [
-        { "title": "Chess", "text": "Chess is one of the owner's favourite pastimes.", "written": "2025-07-27", "dateSource": "stored" },
+        { "title": "Chess", "text": "Chess is one of the owner's favorite pastimes.", "written": "2025-07-27", "dateSource": "stored" },
         { "title": "Volunteering", "text": "On some evenings the owner volunteers at a food bank.", "written": "2026-01-08", "dateSource": "stored" }
       ],
       "why": "Two pastimes that can both be true."
@@ -269,10 +269,10 @@
       "class": "near-miss-quoted",
       "gold": "none",
       "notes": [
-        { "title": "Fence", "text": "The owner's garden fence is 1.8 metres high.", "written": "2025-10-28", "dateSource": "stored" },
-        { "title": "Complaint", "text": "The neighbour told the council that the owner's fence is over 2 metres high.", "written": "2026-01-14", "dateSource": "stored" }
+        { "title": "Fence", "text": "The owner's garden fence is 1.8 meters high.", "written": "2025-10-28", "dateSource": "stored" },
+        { "title": "Complaint", "text": "The neighbor told the council that the owner's fence is over 2 meters high.", "written": "2026-01-14", "dateSource": "stored" }
       ],
-      "why": "The neighbour's claim to the council is reported, not stated as the current value, against the owner's own fact."
+      "why": "The neighbor's claim to the council is reported, not stated as the current value, against the owner's own fact."
     },
     {
       "id": "cal-pair-nh-meat",
