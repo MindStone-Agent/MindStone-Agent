@@ -269,7 +269,7 @@ async function learningRecorder(nothingDone) {
   };
   return {
     keys: recordKeys,
-    // The set's cases-only hash (#883's probeSetHashesOfFile), from the set file itself, which must be the one the pass
+    // The set's cases-only hash (#883's probeSetHashes, over the capped bytes), from the set file itself, which must be the one the pass
     // read (its sha256 the pass's); and the pass a whole number whose record isn't there yet (nothing is overwritten, and
     // nothing is written through a link). Exit 3 otherwise, before anything of the pass is written.
     prepare(h, setFile) {

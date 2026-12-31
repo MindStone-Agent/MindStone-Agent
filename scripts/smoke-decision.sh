@@ -76,7 +76,7 @@ import {
   MEASURED_DIGESTS, learningMeasuredLive,
 } from "./packages/mindstone-core/dist/index.js";
 import { DecisionModelGate } from "./packages/mindstone-gateway/dist/decision-model.js";
-import { probeSetHashesOfFile } from "./scripts/probe-set-hash.mjs";
+import { probeSetHashes } from "./scripts/probe-set-hash.mjs";
 import { startSystemOneStub, choiceAnswer, scoreAnswer, workingNoteNeeds, fixtureRoutes, defaultAnswer, learningNeeds } from "./scripts/stub-systemone.mjs";
 
 const bad = [];
@@ -902,7 +902,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   const ids13 = set13.cases.map((c) => c.id);
   const leaked = (text) => set13.cases.filter((c) => c.owner.length >= 12 && text.includes(c.owner.slice(0, 40)) || (c.reply ?? "").length >= 12 && text.includes(c.reply.slice(0, 40)));
   if (recRun.code !== 1 || !j1 || !r2.text || j1.kind !== "memory-decision-answers" || j1.model !== "tev1:latest" || j1.digest !== "7e57000000000000000000000000000000000000000000000000000000000001" || j1.commit !== repoHead || j1.dirty !== false
-    || JSON.stringify(j1.set) !== JSON.stringify({ path: "scripts/probe-sets/learning.json", sha256: setSha, casesSha256: probeSetHashesOfFile("scripts/probe-sets/learning.json").casesSha256, cases: 48 }) || JSON.stringify(j1.definition) !== JSON.stringify({ name: MEMORY_DECISION_DEFINITION.name, version: MEMORY_DECISION_DEFINITION.version, hash: MEMORY_DECISION_DEFINITION.hash })
+    || JSON.stringify(j1.set) !== JSON.stringify({ path: "scripts/probe-sets/learning.json", sha256: setSha, casesSha256: probeSetHashes(fs.readFileSync("scripts/probe-sets/learning.json")).casesSha256, cases: 48 }) || JSON.stringify(j1.definition) !== JSON.stringify({ name: MEMORY_DECISION_DEFINITION.name, version: MEMORY_DECISION_DEFINITION.version, hash: MEMORY_DECISION_DEFINITION.hash })
     || JSON.stringify(j1.bands) !== JSON.stringify(bands13) || j1.keyedBy !== "id" || JSON.stringify(Object.keys(j1.answers)) !== JSON.stringify(ids13) || !numbersOnly(j1.answers) || !everyQuestion(j1.answers, ids13)
     || leaked(r1.text).length || !/^recorded pass 2: /m.test(recRun.out)) bad.push("D13e --record writes each pass as a numbers-only record keyed by case id: " + JSON.stringify({ code: recRun.code, head: r1.text.slice(0, 600), leaked: leaked(r1.text).map((c) => c.id), tail: recRun.out.slice(-300) }));
   if (recIndexRun.code !== 1 || !ji || ji.keyedBy !== "index" || JSON.stringify(Object.keys(ji.answers)) !== JSON.stringify(ids13.map((_, i) => String(i))) || JSON.stringify(Object.values(ji.answers)) !== JSON.stringify(Object.values(j1?.answers ?? {})) || leaked(ri.text).length || ids13.some((id) => ri.text.includes(`"${id}"`)))
@@ -1119,7 +1119,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     const verdicts = [];
     for (const [n, file] of (entry?.groups.dev.records ?? []).entries()) {
       const r = readRecord(file);
-      if (!r || r.dirty !== false || r.digest !== entry.digest || r.definition?.hash !== entry.definition.hash || JSON.stringify(r.bands) !== JSON.stringify(bandsByQ) || r.keyedBy !== "id" || r.set?.sha256 !== setSha || r.set?.casesSha256 !== probeSetHashesOfFile("scripts/probe-sets/learning.json").casesSha256 || r.set?.cases !== set13.cases.length) {
+      if (!r || r.dirty !== false || r.digest !== entry.digest || r.definition?.hash !== entry.definition.hash || JSON.stringify(r.bands) !== JSON.stringify(bandsByQ) || r.keyedBy !== "id" || r.set?.sha256 !== setSha || r.set?.casesSha256 !== probeSetHashes(fs.readFileSync("scripts/probe-sets/learning.json")).casesSha256 || r.set?.cases !== set13.cases.length) {
         bad.push(`D14 dev record ${n + 1} names the entry's digest, Definition, bands and set: ` + JSON.stringify(r && { digest: r.digest, hash: r.definition?.hash, set: r.set, keyedBy: r.keyedBy }));
         continue;
       }
