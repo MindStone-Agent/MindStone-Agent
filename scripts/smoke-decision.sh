@@ -39,6 +39,8 @@
 #        --from-log: the same records rebuilt from a scored run's --log, byte for byte, refused on a Definition hash
 #        that isn't the log's, a digest short of 64 hex, a dirty tree, the bands' file changed since the logged commit, one certain flag or kept
 #        kind that doesn't follow, or an errored case (D13f).
+#   D14. The implicit_learning entry in the measured-digest table: its bands are the live Definition's, and its dev records
+#        re-scored against the set give its counts, the same verdict per case in both passes.
 #   D10. The byte budget: 12 messages of 2,000 CJK characters (and JSON escapes) fit under 65,536 bytes by a
 #        shorter cut or a smaller slice; the strict stub answers 400 to every protocol breach.
 set -euo pipefail
@@ -62,6 +64,7 @@ import {
   MEMORY_DECISION_DEFINITION, memoryDecisionFromRun, memoryLearningSettings, workingNoteSettings, workingNoteDefinition, workingNoteOpsFromRun,
   runMindStoneConfigWizard, runMindStoneOnboardingWizard, getMindStoneDoctorReport, upsertIsolatedProvider, SYSTEMONE_MAX_BODY_BYTES, SYSTEMONE_MAX_BUSY_RETRIES,
   workingNoteDecisionInput, memoryDecisionStateWithinLimits, decisionRunProblem, systemOneRequestProblem, decisionRequestBody,
+  MEASURED_DIGESTS, learningMeasuredLive,
 } from "./packages/mindstone-core/dist/index.js";
 import { DecisionModelGate } from "./packages/mindstone-gateway/dist/decision-model.js";
 import { startSystemOneStub, choiceAnswer, scoreAnswer, workingNoteNeeds, fixtureRoutes, defaultAnswer, learningNeeds } from "./scripts/stub-systemone.mjs";
@@ -916,6 +919,49 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   const movedDir = dirIn("moved");
   const moved = await runIn(["--from-log", logF, "--record", movedDir]);
   if (moved.code !== 3 || !/the Definition's source \(core memory\/learning\.ts\) at the logged commit [0-9a-f]{12} isn't this checkout's/.test(moved.out) || filesIn(movedDir).length) bad.push("D13f the bands' file changed since the logged commit is refused: " + JSON.stringify({ code: moved.code, out: moved.out.slice(-300) }));
+  // D14. The implicit_learning entry in the measured-digest table, against its records: its bands are the live
+  // Definition's, every record names its digest, Definition and bands, and the dev records re-scored against the set
+  // (each answer certain at its recorded band, kept kinds by memoryDecisionFromRun) give the entry's counts, with the
+  // same verdict per case in both passes. The held-out records' labels are kept off the repository, so they are checked
+  // for what they name (keyed by place, the set's sha256 and size).
+  {
+    const entry = MEASURED_DIGESTS.find((e) => e.feature === "implicit_learning");
+    const live = learningMeasuredLive();
+    if (!entry || JSON.stringify(entry.parameters) !== JSON.stringify(live.parameters) || entry.definition.hash !== MEMORY_DECISION_DEFINITION.hash || !entry.groups.dev || !entry.groups.heldout)
+      bad.push("D14 the learning entry's bands and Definition are the live ones, with both groups: " + JSON.stringify({ entry: entry && { parameters: entry.parameters, hash: entry.definition.hash, groups: Object.keys(entry.groups) }, live: live.parameters }));
+    const names = ["conversation_only", "lasting", "nothing", "mixed", "guard", "quoted", "decision_open_thread"];
+    const bandsByQ = Object.fromEntries(MEMORY_DECISION_DEFINITION.questions.map((q) => [q.id, q.abstainBelow]));
+    const readRecord = (file) => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
+    const verdicts = [];
+    for (const [n, file] of (entry?.groups.dev.records ?? []).entries()) {
+      const r = readRecord(file);
+      if (!r || r.digest !== entry.digest || r.definition?.hash !== entry.definition.hash || JSON.stringify(r.bands) !== JSON.stringify(bandsByQ) || r.keyedBy !== "id" || r.set?.sha256 !== setSha || r.set?.cases !== set13.cases.length) {
+        bad.push(`D14 dev record ${n + 1} names the entry's digest, Definition, bands and set: ` + JSON.stringify(r && { digest: r.digest, hash: r.definition?.hash, set: r.set, keyedBy: r.keyedBy }));
+        continue;
+      }
+      const results = set13.cases.map((c) => {
+        const answers = Object.fromEntries(Object.entries(r.answers[c.id] ?? {}).map(([q, a]) => [q, { ...a, certain: a.probability >= r.bands[q] }]));
+        const asked = Object.keys(answers).length > 0;
+        const out = asked ? memoryDecisionFromRun({ answers }, { ownerMessageId: "msg-0" }) : { outcome: "skipped" };
+        const kept = out.outcome !== "kept" ? [] : out.decisions ? out.decisions.map((d) => d.keep) : [out.decision.keep];
+        return { c, kept, answers, ...scoreCase(c, kept, answers) };
+      });
+      verdicts.push(results.map((x) => `${x.c.id}:${x.pass}:${[...new Set(x.kept)].sort().join("+")}`).join());
+      const bar = passBar(results);
+      const counts = { cases: results.length, passed: results.filter((x) => x.pass).length };
+      bar.forEach((line, i) => { const [a, b] = String(line.n).split("/").map(Number); counts[`${names[i]}.passed`] = a; counts[`${names[i]}.of`] = b; });
+      if (bar.length !== names.length || JSON.stringify(counts) !== JSON.stringify(entry.groups.dev.counts)) bad.push(`D14 dev record ${n + 1} re-scored gives the entry's counts: ` + JSON.stringify({ counts, entry: entry.groups.dev.counts }));
+    }
+    if (verdicts.length !== 2 || verdicts[0] !== verdicts[1]) bad.push("D14 the two dev records give the same verdict per case");
+    for (const [n, file] of (entry?.groups.heldout.records ?? []).entries()) {
+      const r = readRecord(file);
+      if (!r) continue; // its presence is smoke:measured-digests' MD3
+      const cases = entry.groups.heldout.counts.cases;
+      if (r.digest !== entry.digest || r.definition?.hash !== entry.definition.hash || JSON.stringify(r.bands) !== JSON.stringify(bandsByQ) || r.keyedBy !== "index" || r.set?.sha256 !== "98e58b4e0e7aa230fffc19e7fc2add0cd48a12571a7857e5a28dad458ed96a9d" || r.set?.cases !== cases
+        || JSON.stringify(Object.keys(r.answers)) !== JSON.stringify(Array.from({ length: cases }, (_, i) => String(i))))
+        bad.push(`D14 held-out record ${n + 1} names the entry's digest, Definition, bands and set, keyed by place: ` + JSON.stringify({ digest: r.digest, set: r.set, keyedBy: r.keyedBy }));
+    }
+  }
 }
 
 await stub.close();
