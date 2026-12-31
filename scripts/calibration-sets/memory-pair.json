@@ -209,7 +209,7 @@
       "class": "near-miss-scope",
       "gold": "none",
       "notes": [
-        { "title": "Team chat", "text": "At work the owner's team chats in Slack.", "written": "2025-12-11", "dateSource": "stored" },
+        { "title": "Team chat", "text": "Colleagues on the owner's project message each other in Slack.", "written": "2025-12-11", "dateSource": "stored" },
         { "title": "Book club", "text": "The owner's book club keeps in touch through a group text thread.", "written": "2026-03-02", "dateSource": "stored" }
       ],
       "why": "The work team and the book club are different groups in different settings."
