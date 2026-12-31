@@ -109,7 +109,7 @@ the packet keeps the use-check events|scripts/use-check-label-packet.mjs|const R
 the packet keeps the memory feedback events|scripts/use-check-label-packet.mjs|const REMOVED_EVENTS = new Set(["memory_experiential_weighting", "agent_memory_feedback"]);|const REMOVED_EVENTS = new Set(["memory_experiential_weighting"]);
 the packet keeps a memory_feedback tool call in an entry's content|scripts/use-check-label-packet.mjs| && !isFeedbackCall(block)).map(|).map(
 the packet keeps a memory_feedback tool-call entry|scripts/use-check-label-packet.mjs| && !isFeedbackCall(entry.metadata) && !isFeedbackCall(entry);|;
-the packet writes an injected chunk whose hash doesn't match|scripts/use-check-label-packet.mjs|typeof expected === "string" && sha(text) === expected;|typeof expected === "string";
+the packet writes an injected chunk whose hash doesn't match|scripts/use-check-label-packet.mjs|typeof expected === "string" && sha(got.text) === expected;\n      if (!verified) unlabelable.push(`recall|typeof expected === "string";\n      if (!verified) unlabelable.push(`recall
 the packet writes into the data dir|scripts/use-check-label-packet.mjs|if (inside(outReal, dataReal) {PIPE}{PIPE} inside(dataReal, outReal)) fail(|if (false) fail(
 the packet follows a symbolic link for its folder|scripts/use-check-label-packet.mjs|if (outKind === "link") fail(|if (outKind === "link-not") fail(
 the packet writes into a folder that holds files|scripts/use-check-label-packet.mjs|if (outKind === "dir" && readdirSync(out).length > 0) fail(|if (outKind === "dir" && readdirSync(out).length < 0) fail(
