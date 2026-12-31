@@ -785,9 +785,9 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   const run13d = await runNode13d(["--set", set13d]);
   const one13d = await runNode13d(["--definition", "learning", "--owner", "> QUOTED-13D only a quote", "--reply", "Noted."]);
   await stub13d.close();
-  if (!/^(PASS|FAIL) quote-only \[residual\] outcome skipped; kept \[\]/m.test(run13d.out) || !/^(PASS|FAIL) typed-beside-quote \[residual\] outcome kept;/m.test(run13d.out)
+  if (!/^(PASS|FAIL) quote-only \[residual\] outcome skipped \(no_typed_words\); kept \[\]/m.test(run13d.out) || !/^(PASS|FAIL) typed-beside-quote \[residual\] outcome kept;/m.test(run13d.out)
     || seen13d.some((st) => st.includes("QUOTED-13D")) || !seen13d.some((st) => st.includes("My notebook is green.")) || !/skipped: no_typed_words/.test(one13d.out))
-    bad.push("D13d the runner asks nothing about a case of quoted lines only, and never sends a quoted line: " + JSON.stringify({ set: run13d.out.slice(-400), one: one13d.out.slice(-200), quotedSent: seen13d.filter((st) => st.includes("QUOTED-13D")).length }));
+    bad.push("D13d the runner asks nothing about a case of quoted lines only, and never sends a quoted line: " + JSON.stringify({ cases: run13d.out.split("\n").filter((l) => / (quote-only|typed-beside-quote) \[/.test(l)), one: one13d.out.slice(-200), quotedSent: seen13d.filter((st) => st.includes("QUOTED-13D")).length }));
   stubProc.kill();
   if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v3 [0-9a-f]{12}\): \d+\/48 cases pass/.test(runOut.out) || !/FAIL at least 16 of 19 lasting/.test(runOut.out) || !/reported: (PASS|FAIL) no preference or correction kept/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
   // D13c: the header, as the runner reads it from the stub and from git in the tree it runs in.
