@@ -175,6 +175,11 @@ function truncateSnippet(text: string, maxChars = SNIPPET_CHARS): string {
   return normalized.length <= maxChars ? normalized : `${normalized.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
+/** A chunk's text as `mindstone_memory_search` shows it (masked, then cut): the one rule, for its readers too. */
+export function memorySearchSnippet(text: string): string {
+  return truncateSnippet(redactSecrets(text));
+}
+
 export function resolveMemorySearchLimit(value: unknown): number {
   const parsed = typeof value === "number" ? value : typeof value === "string" ? Number.parseInt(value, 10) : Number.NaN;
   return Number.isFinite(parsed) && parsed > 0 ? Math.min(Math.floor(parsed), MEMORY_SEARCH_MAX_LIMIT) : MEMORY_SEARCH_DEFAULT_LIMIT;
@@ -214,7 +219,7 @@ function formatResult(entry: Dated, index: number, timeZone: string): string {
   const where = kind === "conversation"
     ? `conversation ${memoryConversationLabel(hit.metadata?.sessionKey) ?? hit.sourceId} (id; no title stored)${typeof hit.metadata?.role === "string" ? ` · ${hit.metadata.role}` : ""}`
     : `${redactSecrets(hit.title ?? relativePath ?? hit.id)} · read id: ${relativePath ?? hit.id}`;
-  return [`${index + 1}. [${kind}] ${when} · ${where}`, `   ${truncateSnippet(redactSecrets(hit.text))}`].join("\n");
+  return [`${index + 1}. [${kind}] ${when} · ${where}`, `   ${memorySearchSnippet(hit.text)}`].join("\n");
 }
 
 function textResult(text: string, details?: Record<string, unknown>): MemoryToolResult {
@@ -359,7 +364,7 @@ export async function runMemorySearch(params: MemorySearchParams, options: Memor
   }
   // Manual recall is logged as such (#36), with what was shown. Fail-open.
   logRecallUsage("manual", query || `(newest first${filterLine ? `: ${filterLine}` : ""})`, matched.slice(0, shown).map((entry) => entry.hit), new Set(), options.paths);
-  reportShown(options, "search", matched.slice(0, shown).map(({ hit }) => ({ id: hit.id, chunkId: hit.chunkId, sourceId: hit.sourceId, kind: hit.kind, text: truncateSnippet(redactSecrets(hit.text)), ...(hit.title !== undefined ? { title: hit.title } : {}), ...(hit.timestamp !== undefined ? { timestamp: hit.timestamp } : {}), ...(hit.metadata ? { metadata: hit.metadata } : {}) })));
+  reportShown(options, "search", matched.slice(0, shown).map(({ hit }) => ({ id: hit.id, chunkId: hit.chunkId, sourceId: hit.sourceId, kind: hit.kind, text: memorySearchSnippet(hit.text), ...(hit.title !== undefined ? { title: hit.title } : {}), ...(hit.timestamp !== undefined ? { timestamp: hit.timestamp } : {}), ...(hit.metadata ? { metadata: hit.metadata } : {}) })));
   return textResult(lines.join("\n"), {
     ...details,
     provider: provider.id,

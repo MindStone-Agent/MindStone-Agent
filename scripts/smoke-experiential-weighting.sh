@@ -144,6 +144,11 @@
 #         match golden lines (R13); a hit its own turn's event doesn't list as counted fails (R14); a document id
 #         ending in "#<digits>" is matched whole (R15); the gateway log's five failure texts, windowed by their own
 #         time when they carry one (R16).
+#   P1 to P5. The labeler's packet script: each row's user message, the memory as shown (an injected chunk verified by
+#         its hash, a search snippet, a document as read) and the reply; a marker in each thing taken out (hits and
+#         last_applied, use-check and feedback events, memory_feedback tool calls) never reaches it; an unverified chunk
+#         has no text; an output folder inside the data dir, a link or one holding files is refused; a bad row writes
+#         nothing.
 #   G20f. Data classification on the check's job: a Confidential turn, the decision model cleared for Internal only,
 #         records skipped_classification and asks the decision model nothing.
 #   G21. Search hits and reads as candidates (the check on by hand), through the memory tools' one onFound: a search
@@ -1462,6 +1467,90 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   fs.rmSync(dataDir, { recursive: true, force: true });
 }
 
+// P1 to P5. The labeler's packet (scripts/use-check-label-packet.mjs) on a fixture install: each row's user message,
+// the memory as shown (an injected chunk verified by its hash, a search snippet at its position, a document as read)
+// and the reply (P1); a marker in each thing taken out (the hits and last_applied keys, a use-check event, a feedback
+// event, a memory_feedback tool call in the reply's content and as its own entry) never reaches the packet (P2); an
+// injected chunk whose hash doesn't match is written unverified, with no text (P3); an output folder inside the data
+// dir, a symbolic link or a folder already holding files is refused with exit 2 and nothing written (P4); the list's
+// row naming no reply is refused with nothing written (P5).
+{
+  const { spawnSync } = await import("node:child_process");
+  const { createHash } = await import("node:crypto");
+  const { DatabaseSync } = await import("node:sqlite");
+  const root = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "ew-packet-"));
+  const data = path.join(root, "data");
+  fs.mkdirSync(path.join(data, "transcripts"), { recursive: true });
+  fs.mkdirSync(path.join(data, "memory"), { recursive: true });
+  fs.mkdirSync(path.join(data, "vectors"), { recursive: true });
+  const M1 = "memory:memory/p1.md";
+  const M2 = "memory:memory/p2.md";
+  const M3 = "memory:memory/p3.md";
+  const one = "---\nname: one\nhits: 3 MARK-HITS\nlast_applied: MARK-LAST-APPLIED\n---\n\nMemory one body PACKET-M1.\n";
+  const two = "---\nname: two\nhits: 9 MARK-HITS-TWO\n---\n\nMemory two body PACKET-M2.\n";
+  const three = "Memory three body PACKET-M3.";
+  fs.writeFileSync(path.join(data, "memory", "p1.md"), one);
+  const sha = (text) => createHash("sha256").update(text).digest("hex");
+  const db = new DatabaseSync(path.join(data, "vectors", "memory.sqlite"));
+  db.exec("CREATE TABLE memory_chunks (chunk_id TEXT PRIMARY KEY, text TEXT NOT NULL)");
+  for (const [id, text] of [[`${M1}#0`, one], [`${M2}#0`, two], [`${M3}#0`, three]]) db.prepare("INSERT INTO memory_chunks (chunk_id, text) VALUES (?, ?)").run(id, text);
+  db.close();
+  const e = (id, role, extra) => ({ id, sessionKey: "agent:default:p", agentId: "default", role, timestamp: "2026-12-01T10:00:00.000Z", ...extra });
+  fs.writeFileSync(path.join(data, "transcripts", "p.jsonl"), [
+    e("u1", "user", { text: "Owner asks PACKET-USER" }),
+    e("i1", "event", { runId: "r1", text: "Injected 2 recalled memory chunk(s) into prompt context.", metadata: { event: "memory_recall_injected", hits: [{ id: M1, chunkId: `${M1}#0`, sha256: sha(one) }, { id: M3, chunkId: `${M3}#0`, sha256: sha("what was injected then") }] } }),
+    e("f1", "event", { runId: "r1", text: "The agent's memory search brought up 1 memory id(s).", metadata: { event: "memory_tool_found", tool: "search", ids: [`${M2}#0`] } }),
+    e("f2", "event", { runId: "r1", text: "The agent's memory read brought up 1 memory id(s).", metadata: { event: "memory_tool_found", tool: "read", ids: [M1] } }),
+    e("t1", "tool", { runId: "r1", text: "MARK-FBENTRY", metadata: { toolName: "memory_feedback" } }),
+    e("a1", "assistant", { runId: "r1", text: "PACKET-REPLY", content: [{ type: "toolCall", name: "memory_feedback", arguments: { memoryId: M1, note: "MARK-FBCALL" } }, { type: "toolCall", name: "mindstone_memory_search", arguments: { query: "PACKET-QUERY" } }] }),
+    e("g1", "event", { runId: "r1", text: "MARK-FEEDBACK", metadata: { event: "agent_memory_feedback", outcome: "applied", memoryId: M1, note: "MARK-FEEDBACK" } }),
+    e("c1", "event", { runId: "r1", text: "Use check: MARK-USECHECK", metadata: { event: "memory_experiential_weighting", outcome: "checked", memories: [{ memoryId: M1, outcome: "counted", note: "MARK-USECHECK" }] } }),
+  ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const listFile = path.join(root, "list.jsonl");
+  fs.writeFileSync(listFile, [
+    { sample: "hit", memoryId: M1, turnId: "a1", runId: "r1", via: ["recall", "read"], chunkIds: [`${M1}#0`], recallSha256: [sha(one)], searchPositions: [] },
+    { memoryId: M2, turnId: "a1", via: ["search"], chunkIds: [`${M2}#0`], recallSha256: [], searchPositions: [{ search: 1, position: 1 }] },
+    { memoryId: M3, turnId: "a1", via: ["recall"], chunkIds: [`${M3}#0`], recallSha256: [], searchPositions: [] },
+  ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const packet = (out, list = listFile) => spawnSync(process.execPath, ["scripts/use-check-label-packet.mjs", "--data", data, "--list", list, "--out", out], { encoding: "utf8" });
+  const out = path.join(root, "packet");
+  const res = packet(out);
+  const files = fs.existsSync(out) ? fs.readdirSync(out).sort() : [];
+  const read = (f) => JSON.parse(fs.readFileSync(path.join(out, f), "utf8"));
+  const [p1, p2, p3] = files.length === 3 ? files.map(read) : [];
+  // P1. What each row holds.
+  const recall1 = p1?.shown.find((s) => s.via === "recall");
+  const read1 = p1?.shown.find((s) => s.via === "read");
+  const search2 = p2?.shown.find((s) => s.via === "search");
+  if (res.status !== 0 || JSON.stringify(files) !== JSON.stringify(["row-1.json", "row-2.json", "row-3.json"]) || p1?.userMessage !== "Owner asks PACKET-USER" || p1?.reply?.text !== "PACKET-REPLY" || recall1?.verified !== true || !recall1.text.includes("Memory one body PACKET-M1.") || !recall1.text.includes("name: one") || !read1?.text?.includes("Memory one body PACKET-M1.") || search2?.position !== 1 || !search2?.text?.includes("Memory two body PACKET-M2.") || JSON.stringify(p1?.reply?.toolCalls?.map((c) => c.name)) !== JSON.stringify(["mindstone_memory_search"]) || !p1?.turn?.some((t) => t.event === "memory_tool_found")) bad.push("P1 the packet's rows: " + JSON.stringify({ status: res.status, stderr: res.stderr, files, p1, p2 }));
+  // P2. Nothing taken out reaches the packet.
+  const all = files.map((f) => fs.readFileSync(path.join(out, f), "utf8")).join("\n");
+  for (const marker of ["MARK-HITS", "MARK-LAST-APPLIED", "MARK-USECHECK", "MARK-FEEDBACK", "MARK-FBCALL", "MARK-FBENTRY"]) if (all.includes(marker)) bad.push(`P2 the packet holds ${marker}, which is taken out`);
+  // P3. An injected chunk whose hash doesn't match the recall event's: unverified, no text.
+  const recall3 = p3?.shown.find((s) => s.via === "recall");
+  if (recall3?.verified !== false || "text" in (recall3 ?? {}) || all.includes("PACKET-M3")) bad.push("P3 an injected chunk with another hash is written unverified, with no text: " + JSON.stringify(recall3));
+  // P4. The output folder: inside the data dir, a symbolic link, or one already holding files: exit 2, nothing written.
+  const empty = path.join(root, "empty");
+  fs.mkdirSync(empty);
+  const link = path.join(root, "link");
+  fs.symlinkSync(empty, link);
+  const full = path.join(root, "full");
+  fs.mkdirSync(full);
+  fs.writeFileSync(path.join(full, "keep.txt"), "x");
+  const inData = packet(path.join(data, "packet"));
+  const viaLink = packet(link);
+  const notEmpty = packet(full);
+  const intoEmpty = packet(empty);
+  if (inData.status !== 2 || !/inside the data dir/.test(inData.stderr) || fs.existsSync(path.join(data, "packet")) || viaLink.status !== 2 || !/symbolic link/.test(viaLink.stderr) || fs.readdirSync(empty).length !== 3 || notEmpty.status !== 2 || !/already holds files/.test(notEmpty.stderr) || JSON.stringify(fs.readdirSync(full)) !== JSON.stringify(["keep.txt"]) || intoEmpty.status !== 0) bad.push("P4 the packet's folder refusals: " + JSON.stringify([inData.status, inData.stderr, viaLink.status, viaLink.stderr, notEmpty.status, notEmpty.stderr, intoEmpty.status, intoEmpty.stderr]));
+  // P5. A row naming no reply: refused, nothing written.
+  const badList = path.join(root, "bad.jsonl");
+  fs.writeFileSync(badList, JSON.stringify({ memoryId: M1, turnId: "a1", via: ["recall"], chunkIds: [`${M1}#0`] }) + "\n" + JSON.stringify({ memoryId: M1, turnId: "a-none", via: ["recall"] }) + "\n");
+  const out5 = path.join(root, "packet5");
+  const res5 = packet(out5, badList);
+  if (res5.status !== 2 || !/row 2: no reply entry/.test(res5.stderr) || fs.existsSync(out5)) bad.push("P5 a row naming no reply is refused with nothing written: " + JSON.stringify([res5.status, res5.stderr]));
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
 // U12. The person's own helped and prevented (#188): source owner with its reason, last_applied, the owner's own caps.
 {
   const { recordOwnerFeedback, ExperientialStoreError } = core;
@@ -1984,7 +2073,8 @@ await waitFor(() => Number(fm("ew-a-plain.md").hits ?? 0) > hitsBefore, 5000);
 await waitFor(() => false, 500);
 if (Number(fm("ew-a-plain.md").hits ?? 0) !== hitsBefore + 1) bad.push("G3 a read loop should count once: " + JSON.stringify(fm("ew-a-plain.md")));
 if (!logLines().some((l) => l.memoryId === PLAIN && l.source === "auto" && l.reason === "memory_read")) bad.push("G3 the read's log line");
-if (eventsOf("ew-g3", "memory_experiential_weighting").length) bad.push("G3 the use check should not run with no readable digest");
+const g3Events = eventsOf("ew-g3", "memory_experiential_weighting").map((e) => e.metadata?.outcome);
+if (JSON.stringify(g3Events) !== JSON.stringify(["skipped_digest_unreadable"])) bad.push("G3 the use check doesn't run with no readable digest: its one event is skipped_digest_unreadable: " + JSON.stringify(g3Events));
 // G3b. The switch false: the check can't run, so a read counts at once, as before.
 setConfig((c) => { c.memory.experientialWeighting = { enabled: false }; });
 const hits3b = Number(fm("ew-a-plain.md").hits ?? 0);
