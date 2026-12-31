@@ -194,10 +194,13 @@ export function decisionErrorText(error: unknown): string {
 /**
  * The learning status routes' words for a digest status (the Console shows them): `support` measured, unsupported,
  * not_measured, unreadable, or not_checked (learning hasn't read it yet); the digest's first 12 hex when known; the
- * measured models; the reason when unreadable; when it was read (`checkedAt`); and the model a person can switch to.
+ * measured models; the reason when unreadable; when it was read (`checkedAt`); the model a person can switch to; and,
+ * when learning doesn't run on the model, `fix`: doctor's and the skip event's fix text (learningUnsupportedFix, the one
+ * source of it), which never tells a person to set the model already set.
  */
-export function learningSupportBody(status: MeasuredDigestStatus | undefined, at?: number): Record<string, unknown> {
+export function learningSupportBody(status: MeasuredDigestStatus | undefined, at?: number, decision?: { providerId: string; model: string }): Record<string, unknown> {
   const suggested = learningSuggestedModel();
+  const fix = status && status.state !== "measured" && decision ? learningUnsupportedFix(decision, status)?.text : undefined;
   return {
     support: status?.state ?? "not_checked",
     ...(status?.state === "measured" || status?.state === "unsupported" ? { digest: status.digest.slice(0, 12) } : {}),
@@ -205,6 +208,7 @@ export function learningSupportBody(status: MeasuredDigestStatus | undefined, at
     ...(status?.state === "unreadable" ? { reason: redactSecrets(status.reason).slice(0, 300) } : {}),
     ...(status && at !== undefined ? { checkedAt: new Date(at).toISOString() } : {}),
     ...(suggested ? { suggested } : {}),
+    ...(fix ? { fix } : {}),
   };
 }
 

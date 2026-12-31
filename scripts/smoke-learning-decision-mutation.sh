@@ -157,6 +157,9 @@ LM86 a --set that isn't JSON is quoted|scripts/probe-decision.mjs|    throw new 
 LM87 --record runs outside a git tree|scripts/probe-decision.mjs|    if (tree.commit === null {PIPE}{PIPE} tree.dirty === null) {|    if (false) {|decision|D13e --record refuses a checkout that isn't a git tree, by that name, before anything is asked
 LM88 --from-log calls a pass run outside git a dirty one|scripts/probe-decision.mjs|  for (const h of headers) if (h.commit === null {PIPE}{PIPE} h.dirty === null) refuse(|  for (const h of headers) if (false) refuse(|decision|D13f a pass run outside a git tree is refused by that name
 LM89 an unread digest on the measured tag called another one|packages/mindstone-core/src/memory/learning-support.ts|    if (has === undefined) {|    if (has === "no digest is this") {|memory-learning|G19 the measured tag with its digest unread
+LM90 the learned route gives no fix|packages/mindstone-gateway/src/memory-learning.ts|    ...(fix ? { fix } : {}),\n|  |memory-learning|G19 the learned route, the measured tag on other weights
+LM91 the learned route gives a measured model a fix|packages/mindstone-gateway/src/memory-learning.ts|const fix = status && status.state !== "measured" && decision ?|const fix = status && decision ?|memory-learning|G19 the learned route, a measured digest has no fix
+LM92 the learned route not told the decision model|packages/mindstone-gateway/src/index.ts|memoryLearning.lastSupport(settings.decision)?.at, settings.decision) }|memoryLearning.lastSupport(settings.decision)?.at) }|memory-learning|G19 the learned route, the measured tag on other weights
 EOT
 
 killed=0
