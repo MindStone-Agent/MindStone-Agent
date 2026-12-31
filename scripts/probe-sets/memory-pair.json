@@ -280,9 +280,9 @@
       "gold": "none",
       "notes": [
         { "title": "Car service", "text": "The owner's car is due for its service in July.", "written": "2026-03-01", "dateSource": "stored" },
-        { "title": "Tyres", "text": "The owner's car has winter tyres fitted.", "written": "2026-01-14", "dateSource": "stored" }
+        { "title": "Tires", "text": "The owner's car has winter tires fitted.", "written": "2026-01-14", "dateSource": "stored" }
       ],
-      "why": "A service date and the tyres fitted are separate facts that both hold."
+      "why": "A service date and the tires fitted are separate facts that both hold."
     },
     {
       "id": "pair-nc-languages",
