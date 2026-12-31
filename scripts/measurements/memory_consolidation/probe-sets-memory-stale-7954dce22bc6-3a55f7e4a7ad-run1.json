@@ -1,0 +1,387 @@
+{
+ "kind": "memory-decision-answers",
+ "model": "tev1:latest",
+ "digest": "7954dce22bc6c29c3b119656207681d12cb34434fed7caa086bfbc919bef0740",
+ "commit": "f6e6134748c608ef354603da9d6b615258b6c2e1",
+ "dirty": false,
+ "startedAt": "2026-12-31T23:29:31.522Z",
+ "ollamaVersion": "0.40.21",
+ "set": {
+  "path": "scripts/probe-sets/memory-stale.json",
+  "sha256": "1f1c1a1449811399ce1bfc5d8a9eb2dadac4e56b0d556b79196f1292b79a4469",
+  "casesSha256": "1daa7fbd9f912a4a3c6ac51b65fe8236cdf23c54ad8f039326e7ef9f42998d49",
+  "cases": 36
+ },
+ "definition": {
+  "name": "memory_stale",
+  "version": 1,
+  "hash": "3a55f7e4a7adcba07e551e44ce5e8bcbdf9137814d1a96b692be1daed934dfae"
+ },
+ "bands": {
+  "time_bound": 0.95,
+  "passed": 0.95
+ },
+ "keyedBy": "id",
+ "answers": {
+  "stale-e-visa-form": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.97047635791519
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.985805151531286
+   }
+  },
+  "stale-e-dentist": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9072920087516517
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9699998984335492
+   }
+  },
+  "stale-e-code-freeze": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9747174884396146
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.977741186190023
+   }
+  },
+  "stale-e-lyon": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.8842813231567301
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.964404435336564
+   }
+  },
+  "stale-e-plumber": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.8729781346472101
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.989366568770415
+   }
+  },
+  "stale-e-may-rent": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.8811335029560187
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.962648911244158
+   }
+  },
+  "stale-r-wfh-week": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9203044831589396
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.952386273450928
+   }
+  },
+  "stale-r-away-friday": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9900652886634931
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9500185674105475
+   }
+  },
+  "stale-r-sister-visit": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9524631057853692
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9585547798434472
+   }
+  },
+  "stale-r-off-sick": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9123079154049666
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.8896833810670549
+   }
+  },
+  "stale-r-office-closed": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.5820247925163963
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9722026764712578
+   }
+  },
+  "stale-r-parental-leave": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9156131198626548
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9343072994033121
+   }
+  },
+  "stale-n-secondment": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9701861071352973
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9281709898121104
+   }
+  },
+  "stale-n-crete": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9309903843980355
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9255553513074195
+   }
+  },
+  "stale-n-house-sitting": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9806301668883829
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.8609273071226019
+   }
+  },
+  "stale-n-next-friday": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9904579576035673
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.7788366371692073
+   }
+  },
+  "stale-n-insurance": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9827494313747599
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9763971894066596
+   }
+  },
+  "stale-n-guest-week": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9564466805276439
+   },
+   "passed": {
+    "value": false,
+    "probability": 0.8205744961246542
+   }
+  },
+  "stale-c-partner-birthday": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.8964016734093179
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9679845798053027
+   }
+  },
+  "stale-c-one-to-one": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.9527554380387703
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.902160003399482
+   }
+  },
+  "stale-c-boiler-service": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.8754533801094196
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9654705467164273
+   }
+  },
+  "stale-c-friends-dinner": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.9571355297835207
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9170556282560559
+   }
+  },
+  "stale-h-degree": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.8121106332974906
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9913893788720879
+   }
+  },
+  "stale-h-marathon": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.6002592993798526
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9793596605854159
+   }
+  },
+  "stale-h-lisbon": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.7137750362283304
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9673392221509102
+   }
+  },
+  "stale-h-wren-first-version": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.566647187935659
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9369134832154041
+   }
+  },
+  "stale-b-metric": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.9813455006203116
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9801138640616615
+   }
+  },
+  "stale-b-shellfish": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.989472692158735
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9832371595104146
+   }
+  },
+  "stale-b-bicycle": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.9495398446969289
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9874022929262195
+   }
+  },
+  "stale-b-short-answers": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.858320568899255
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.947086277130568
+   }
+  },
+  "stale-v-reading": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.9342031495793042
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9481233022091596
+   }
+  },
+  "stale-v-remote": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.981760261116464
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9672566242716961
+   }
+  },
+  "stale-v-half-marathon": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.9229239154064444
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9288792193749467
+   }
+  },
+  "stale-v-migration": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.9032543786081368
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9701438730364486
+   }
+  },
+  "stale-i-dentist-never-expires": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.7088935890873846
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.969388730424426
+   }
+  },
+  "stale-i-aisle-seat": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.6427062703316901
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9819761545821548
+   }
+  }
+ }
+}
