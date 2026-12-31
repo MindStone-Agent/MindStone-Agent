@@ -11,7 +11,9 @@
  *
  * Every note is masked and bounded by the recall check's own path (recallCandidateMemoryText): a note is kept whole up
  * to 2,000 characters, and over that its first 1,400 and last 500 with a marker between; a label line of at most 200
- * characters goes first. The bands are provisional (`calibrated: false`) until a calibration sets them.
+ * characters goes first. The bands (same_subject 0.95, relation 0.90, time_bound 0.95, passed 0.95) are the ones the
+ * band rule chose from the calibration records under scripts/measurements/memory_consolidation/; both Definitions stay
+ * `calibrated: false` until a digest passes the acceptance bar.
  *
  * Reading (readMemoryPair, readMemoryStale), code and not the model:
  * - contradicts: `same_subject` a certain yes and `relation` a certain `contradicts`;
@@ -56,7 +58,7 @@ export const MEMORY_PAIR_DEFINITION: DecisionDefinition = defineDecision({
       },
       needs: ["older", "newer"],
       group: "pair",
-      abstainBelow: 0.8,
+      abstainBelow: 0.95,
     },
     {
       id: "relation",
@@ -71,7 +73,7 @@ export const MEMORY_PAIR_DEFINITION: DecisionDefinition = defineDecision({
       ],
       needs: ["older", "newer", "older_written", "newer_written"],
       group: "pair",
-      abstainBelow: 0.7,
+      abstainBelow: 0.9,
     },
   ],
 });
@@ -90,7 +92,7 @@ export const MEMORY_STALE_DEFINITION: DecisionDefinition = defineDecision({
       },
       needs: ["memory"],
       group: "stale",
-      abstainBelow: 0.8,
+      abstainBelow: 0.95,
     },
     {
       id: "passed",
@@ -102,7 +104,7 @@ export const MEMORY_STALE_DEFINITION: DecisionDefinition = defineDecision({
       },
       needs: ["memory", "written", "today"],
       group: "stale",
-      abstainBelow: 0.8,
+      abstainBelow: 0.95,
     },
   ],
 });

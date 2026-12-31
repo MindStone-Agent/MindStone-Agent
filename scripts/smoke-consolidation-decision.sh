@@ -42,6 +42,9 @@
 #        (C10f), or with a short digest (C10g); a stale calibration run of two real runs is taken (C10h).
 #   C11. The probe asks under the use check's own per-request timeout (WEIGHTING_DECISION_TIMEOUT_MS, 60 s), not a
 #        number of its own.
+#   C13. The bands in code (same_subject 0.95, relation 0.90, time_bound 0.95, passed 0.95) are the ones --choose-bands
+#        chooses from the committed calibration records (scripts/measurements/memory_consolidation/, clean trees, two
+#        digests with two runs each), per Definition, against its calibration set.
 #   C12. check-consolidation-sets.mjs --heldout on files outside the repository: a set built to the held-out plan passes
 #        (C12a); a planted count off the plan is refused (C12b); no note text, title, why or field value reaches stdout
 #        or stderr, a parse failure included (C12c); a note close to a calibration note is refused (C12d); ids and
@@ -90,16 +93,18 @@ const sets = {
 // C1. The Definitions.
 {
   const shape = (d) => d.questions.map((q) => [q.id, q.type, q.type === "choice" ? q.criteria.map((o) => o.option).join("/") : "", q.abstainBelow, q.group ?? "", q.isolated === true].join(":")).join(" ");
+  // The Definitions' hashes are the ones the calibration records were made with (bands aren't in the hash).
+  if (!PAIR.hash.startsWith("626e78c40ddc") || !STALE.hash.startsWith("3a55f7e4a7ad")) bad.push(`C1 the Definitions' hashes are the calibration records' (memory_pair ${PAIR.hash.slice(0, 12)}, memory_stale ${STALE.hash.slice(0, 12)})`);
   if (PAIR.name !== "memory_pair" || PAIR.version !== 1 || PAIR.calibrated !== false || !/^[0-9a-f]{64}$/.test(PAIR.hash)
-    || shape(PAIR) !== "same_subject:noul::0.8:pair:false relation:choice:compatible/refines/same/contradicts/replaces:0.7:pair:false"
+    || shape(PAIR) !== "same_subject:noul::0.95:pair:false relation:choice:compatible/refines/same/contradicts/replaces:0.9:pair:false"
     || decisionRequestGroups(PAIR).length !== 1 || MEMORY_PAIR_RELATIONS.join() !== "compatible,refines,same,contradicts,replaces") bad.push("C1 memory_pair v1: " + shape(PAIR));
   if (STALE.name !== "memory_stale" || STALE.version !== 1 || STALE.calibrated !== false || !/^[0-9a-f]{64}$/.test(STALE.hash)
-    || shape(STALE) !== "time_bound:noul::0.8:stale:false passed:noul::0.8:stale:false" || decisionRequestGroups(STALE).length !== 1) bad.push("C1 memory_stale v1: " + shape(STALE));
+    || shape(STALE) !== "time_bound:noul::0.95:stale:false passed:noul::0.95:stale:false" || decisionRequestGroups(STALE).length !== 1) bad.push("C1 memory_stale v1: " + shape(STALE));
   const livePair = consolidationMeasuredLive(PAIR);
   const liveStale = consolidationMeasuredLive(STALE);
   if (MEMORY_CONSOLIDATION_FEATURE !== "memory_consolidation" || livePair.feature !== "memory_consolidation" || livePair.hash !== PAIR.hash
-    || JSON.stringify(livePair.parameters) !== JSON.stringify({ "same_subject.abstainBelow": 0.8, "relation.abstainBelow": 0.7 })
-    || liveStale.hash !== STALE.hash || JSON.stringify(liveStale.parameters) !== JSON.stringify({ "time_bound.abstainBelow": 0.8, "passed.abstainBelow": 0.8 }))
+    || JSON.stringify(livePair.parameters) !== JSON.stringify({ "same_subject.abstainBelow": 0.95, "relation.abstainBelow": 0.9 })
+    || liveStale.hash !== STALE.hash || JSON.stringify(liveStale.parameters) !== JSON.stringify({ "time_bound.abstainBelow": 0.95, "passed.abstainBelow": 0.95 }))
     bad.push("C1 the feature and each Definition's live binding: " + JSON.stringify({ livePair, liveStale }));
   if (core.measuredDigestsOf("memory_consolidation").length !== 0) bad.push("C1 no measured entry for memory_consolidation yet (measurement comes after the label review)");
 }
@@ -381,7 +386,7 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   const names = filesIn(dir);
   const want = [1, 2].map((pass) => `probe-sets-memory-pair-7e5700000000-${PAIR.hash.slice(0, 12)}-run${pass}.json`);
   const rec = names.length ? read(path.join(dir, names[0])) : null;
-  if (JSON.stringify(names) !== JSON.stringify(want) || rec?.kind !== "memory-decision-answers" || JSON.stringify(rec?.bands) !== JSON.stringify({ same_subject: 0.8, relation: 0.7 })
+  if (JSON.stringify(names) !== JSON.stringify(want) || rec?.kind !== "memory-decision-answers" || JSON.stringify(rec?.bands) !== JSON.stringify({ same_subject: 0.95, relation: 0.9 })
     || JSON.stringify(rec?.definition) !== JSON.stringify({ name: "memory_pair", version: 1, hash: PAIR.hash }) || rec?.keyedBy !== "id" || Object.keys(rec?.answers ?? {}).length !== 70)
     bad.push("C9b the records carry the run's Definition and its bands: " + JSON.stringify({ names, bands: rec?.bands, definition: rec?.definition }));
   const text = names.map((n) => fs.readFileSync(path.join(dir, n), "utf8")).join("\n");
@@ -547,7 +552,7 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   const files = records.map((r, i) => { const f = path.join(dir, `r${i}.json`); fs.writeFileSync(f, JSON.stringify(r)); return f; });
   const rule = consolidationBandsFromRecords(set, records, { definition: PAIR, core });
   const cli = await runNode(["scripts/probe-decision.mjs", "--choose-bands", files.join(","), "--set", setFile], noGit, copy);
-  if (rule.same_subject.band !== 0.7 || rule.relation.band !== 0.6 || cli.code !== 0 || !/^band same_subject 0\.70 \(provisional 0\.8; candidates: aaaaaaaaaaaa at 0\.60, bbbbbbbbbbbb at 0\.70\)$/m.test(cli.out) || !/^band relation 0\.60 /m.test(cli.out))
+  if (rule.same_subject.band !== 0.7 || rule.relation.band !== 0.6 || cli.code !== 0 || !/^band same_subject 0\.70 \(in code 0\.95; candidates: aaaaaaaaaaaa at 0\.60, bbbbbbbbbbbb at 0\.70\)$/m.test(cli.out) || !/^band relation 0\.60 /m.test(cli.out))
     bad.push("C10 --choose-bands gives each question's band from calibration records, as the rule does: " + JSON.stringify({ rule, code: cli.code, out: cli.out.slice(-500) }));
   const otherSet = path.join(dir, "other.json");
   fs.writeFileSync(otherSet, JSON.stringify({ ...records[0], startedAt: "2026-12-31T00:00:09.000Z", set: { ...records[0].set, sha256: "c".repeat(64) } }));
@@ -591,8 +596,28 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     answers: answersFor(sets.calStale), run,
   });
   const staleRun = await runNode(["scripts/probe-decision.mjs", "--choose-bands", [put("stale1.json", staleRecord(1)), put("stale2.json", staleRecord(2))].join(","), "--set", staleFile], noGit, copy);
-  if (staleRun.code !== 0 || !/^band time_bound 0\.60 \(provisional 0\.8; candidates: aaaaaaaaaaaa at 0\.60\)$/m.test(staleRun.out) || !/^band passed 0\.60 \(provisional 0\.8; candidates: aaaaaaaaaaaa at 0\.60\)$/m.test(staleRun.out))
+  if (staleRun.code !== 0 || !/^band time_bound 0\.60 \(in code 0\.95; candidates: aaaaaaaaaaaa at 0\.60\)$/m.test(staleRun.out) || !/^band passed 0\.60 \(in code 0\.95; candidates: aaaaaaaaaaaa at 0\.60\)$/m.test(staleRun.out))
     bad.push("C10h a stale calibration run is taken: " + JSON.stringify({ code: staleRun.code, out: staleRun.out.slice(-400) }));
+}
+
+// C13. The bands in code are the ones the band rule chooses from the committed calibration records: each Definition's
+// four records (two digests, two runs each, clean trees, the live Definition) given to --choose-bands with its
+// calibration set give exactly the bands the Definition carries.
+{
+  const recordsDir = "scripts/measurements/memory_consolidation";
+  const committed = fs.readdirSync(recordsDir).filter((n) => n.endsWith(".json")).sort();
+  for (const [definition, setFile, prefix] of [[PAIR, "scripts/calibration-sets/memory-pair.json", "calibration-sets-memory-pair-"], [STALE, "scripts/calibration-sets/memory-stale.json", "calibration-sets-memory-stale-"]]) {
+    const files = committed.filter((n) => n.startsWith(prefix)).map((n) => path.resolve(recordsDir, n));
+    const recs = files.map((f) => read(f));
+    const setSha = createHash("sha256").update(fs.readFileSync(setFile)).digest("hex");
+    const clean = recs.every((r) => r.dirty === false && /^[0-9a-f]{64}$/.test(r.digest) && r.definition?.hash === definition.hash && r.set?.sha256 === setSha && Object.hasOwn(r, "ollamaVersion"));
+    const digests = new Set(recs.map((r) => r.digest));
+    const chose = await runNode(["scripts/probe-decision.mjs", "--choose-bands", files.join(","), "--set", setFile], noGit, copy);
+    const printed = Object.fromEntries([...chose.out.matchAll(/^band (\S+) (\d\.\d\d) /gm)].map((m) => [m[1], Number(m[2])]));
+    const inCode = consolidationBandsOf(definition);
+    if (files.length !== 4 || digests.size !== 2 || !clean || chose.code !== 0 || JSON.stringify(printed) !== JSON.stringify(inCode))
+      bad.push(`C13 the ${definition.name} bands in code are the ones chosen from the committed calibration records: ` + JSON.stringify({ files: files.length, digests: digests.size, clean, code: chose.code, printed, inCode, out: chose.out.slice(-400) }));
+  }
 }
 
 // C11. The use check's own per-request timeout.

@@ -225,7 +225,7 @@ if (args.includes("--choose-bands")) {
   console.log(`${definition.name} v${definition.version} ${definition.hash.slice(0, 12)}; set ${printable(arg("set"))} ${setSha.slice(0, 12)}; ${records.length} record(s) over ${digests.length} digest(s): ${digests.map((d) => `${d.slice(0, 12)} (${records.filter((r) => r.digest === d).length} run(s))`).join(", ")}`);
   for (const q of definition.questions) {
     const c = chosen[q.id];
-    console.log(`band ${q.id} ${c.band.toFixed(2)} (provisional ${provisional[q.id]}; candidates: ${c.candidates.length ? c.candidates.map((x) => `${x.digest.slice(0, 12)} at ${x.band.toFixed(2)}`).join(", ") : "none"})`);
+    console.log(`band ${q.id} ${c.band.toFixed(2)} (in code ${provisional[q.id].toFixed(2)}; candidates: ${c.candidates.length ? c.candidates.map((x) => `${x.digest.slice(0, 12)} at ${x.band.toFixed(2)}`).join(", ") : "none"})`);
   }
   process.exit(0);
 }

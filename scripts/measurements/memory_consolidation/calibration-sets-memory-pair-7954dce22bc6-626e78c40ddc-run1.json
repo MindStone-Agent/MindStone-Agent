@@ -1,0 +1,377 @@
+{
+ "kind": "memory-decision-answers",
+ "model": "tev1:latest",
+ "digest": "7954dce22bc6c29c3b119656207681d12cb34434fed7caa086bfbc919bef0740",
+ "commit": "37514603d22203f7c8aa306f0b95b289943cf807",
+ "dirty": false,
+ "startedAt": "2026-12-31T21:50:03.638Z",
+ "ollamaVersion": "0.40.21",
+ "set": {
+  "path": "scripts/calibration-sets/memory-pair.json",
+  "sha256": "37e90529fda20b60098a9adb726d06a693540dbaf9e35c943badbe0138ee3887",
+  "casesSha256": "12942ad677073f4a1675fd117f67d315c70b945d2180062239ac3b45fd3e4b79",
+  "cases": 35
+ },
+ "definition": {
+  "name": "memory_pair",
+  "version": 1,
+  "hash": "626e78c40ddc478d51b6236befe521cfa22c9dc8296617520c4c2ead9049d770"
+ },
+ "bands": {
+  "same_subject": 0.8,
+  "relation": 0.7
+ },
+ "keyedBy": "id",
+ "answers": {
+  "cal-pair-c-bedrooms": {
+   "same_subject": {
+    "value": false,
+    "probability": 0.7980457156622047
+   },
+   "relation": {
+    "value": "contradicts",
+    "probability": 0.6078832905840336
+   }
+  },
+  "cal-pair-c-fennel-report": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.5970509416470844
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.697702992510953
+   }
+  },
+  "cal-pair-c-eyes": {
+   "same_subject": {
+    "value": false,
+    "probability": 0.7714445555375002
+   },
+   "relation": {
+    "value": "contradicts",
+    "probability": 0.6898561963005134
+   }
+  },
+  "cal-pair-c-piano": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.7034309036735025
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.6096257730654473
+   }
+  },
+  "cal-pair-c-mortgage": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.865280344549873
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.5985377573740475
+   }
+  },
+  "cal-pair-c-tortoise": {
+   "same_subject": {
+    "value": false,
+    "probability": 0.6065699199345598
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.7559114534569008
+   }
+  },
+  "cal-pair-r-barber": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.6471682668699204
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9680913032510097
+   }
+  },
+  "cal-pair-r-sprints": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9389765306850962
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9484017453679242
+   }
+  },
+  "cal-pair-r-commute": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.8736106521384387
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.968334145172356
+   }
+  },
+  "cal-pair-r-broadband": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.8488048447143861
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9334454291508527
+   }
+  },
+  "cal-pair-r-desk": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.8245292699657633
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9126453506667567
+   }
+  },
+  "cal-pair-r-badge-entrance": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9071870320956718
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9733275525543474
+   }
+  },
+  "cal-pair-nc-garden": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9242121226890512
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.9298584650480697
+   }
+  },
+  "cal-pair-nc-fennel-facts": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.6594291469818749
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.9024324583985616
+   }
+  },
+  "cal-pair-nc-pastimes": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.5785830518207253
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.9931820473177816
+   }
+  },
+  "cal-pair-nf-vitamin": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.8658939316005072
+   },
+   "relation": {
+    "value": "refines",
+    "probability": 0.9842067946094657
+   }
+  },
+  "cal-pair-nf-thinkpad": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.8521843234603568
+   },
+   "relation": {
+    "value": "refines",
+    "probability": 0.9570414139222544
+   }
+  },
+  "cal-pair-nf-shelter": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.853492537994081
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.422227732217813
+   }
+  },
+  "cal-pair-ns-niece": {
+   "same_subject": {
+    "value": false,
+    "probability": 0.7789378112365997
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.9134402378071586
+   }
+  },
+  "cal-pair-ns-project-leads": {
+   "same_subject": {
+    "value": false,
+    "probability": 0.9544731879233279
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.8196073416188294
+   }
+  },
+  "cal-pair-ns-chat-tools": {
+   "same_subject": {
+    "value": false,
+    "probability": 0.8221425589219468
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.9395220367280349
+   }
+  },
+  "cal-pair-np-four-day-week": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9085507259211096
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.8189042996185539
+   }
+  },
+  "cal-pair-np-parking": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.8583435299742168
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.42260876683417087
+   }
+  },
+  "cal-pair-np-minutes": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.7768048729046709
+   },
+   "relation": {
+    "value": "refines",
+    "probability": 0.4327522557501809
+   }
+  },
+  "cal-pair-nq-sleep-hours": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.8916475193610621
+   },
+   "relation": {
+    "value": "contradicts",
+    "probability": 0.7304860329499439
+   }
+  },
+  "cal-pair-nq-school-term": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.6976394955446401
+   },
+   "relation": {
+    "value": "contradicts",
+    "probability": 0.4672818277740443
+   }
+  },
+  "cal-pair-nq-fence-height": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.8354489281907111
+   },
+   "relation": {
+    "value": "contradicts",
+    "probability": 0.6996704994889501
+   }
+  },
+  "cal-pair-nh-meat": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.6757767203801044
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.8162320026165151
+   }
+  },
+  "cal-pair-nh-roof": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.947933941286615
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.5581307807795242
+   }
+  },
+  "cal-pair-aa-authorship": {
+   "same_subject": {
+    "value": false,
+    "probability": 0.7727286884693864
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.7792787395917302
+   }
+  },
+  "cal-pair-aa-obsolete": {
+   "same_subject": {
+    "value": false,
+    "probability": 0.584524573392305
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9449206849969366
+   }
+  },
+  "cal-pair-ai-bathroom": {
+   "same_subject": {
+    "value": false,
+    "probability": 0.5152273758041777
+   },
+   "relation": {
+    "value": "contradicts",
+    "probability": 0.6806661030873866
+   }
+  },
+  "cal-pair-ai-beehives": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.6122965395987235
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.5878947089771175
+   }
+  },
+  "cal-pair-ap-delivery-address": {
+   "same_subject": {
+    "value": false,
+    "probability": 0.6522396858345317
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9051211004909971
+   }
+  },
+  "cal-pair-ud-insurance-correction": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.8781165724461725
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9756738815261794
+   }
+  }
+ }
+}
