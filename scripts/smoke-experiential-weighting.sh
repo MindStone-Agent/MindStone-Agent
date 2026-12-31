@@ -1415,7 +1415,7 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   // R17. The shown sample: weightable memories on due turns only; doc#1 (not weightable) and m3 (shown on a turn not
   // due) are left out, and counted by why.
   const shownAll = rowsOf(all.stdout, "sample-shown ").map((s) => s.memoryId);
-  if (!all.stdout.split("\n").includes("sample-shown population: 8 weightable memories shown on due turns (left out: not_weightable 1, turn_not_due 1)") || shownAll.length !== 8 || shownAll.includes("doc#1") || shownAll.includes(m(3))) bad.push("R17 the shown sample is weightable memories on due turns: " + JSON.stringify(shownAll) + " " + all.stdout.split("\n").find((l) => l.startsWith("sample-shown population")));
+  if (!all.stdout.split("\n").includes("shown sample population: 8 weightable memories shown on due turns (left out: not_weightable 1, turn_not_due 1)") || shownAll.length !== 8 || shownAll.includes("doc#1") || shownAll.includes(m(3))) bad.push("R17 the shown sample is weightable memories on due turns: " + JSON.stringify(shownAll) + " " + all.stdout.split("\n").find((l) => l.startsWith("shown sample population")));
   // R10. A clean install (one turn, its hit counted on its event): exit 0 with --gateway-log, and without it "bar 4
   // unverified" and exit 3.
   const clean = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "ew-trial-clean-"));

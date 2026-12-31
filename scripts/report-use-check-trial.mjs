@@ -435,7 +435,7 @@ for (const s of shownPairs) {
   else pairs.push({ key: `${s.run.runId}\u0000${s.memoryId}`, value: row("shown", s.memoryId, s.run, s.run.assistantId) });
 }
 pairs.sort(byKey((s) => s.key));
-p(`sample-shown population: ${pairs.length} weightable memories shown on due turns (left out: not_weightable ${excluded.not_weightable}, turn_not_due ${excluded.turn_not_due})`);
+p(`shown sample population: ${pairs.length} weightable memories shown on due turns (left out: not_weightable ${excluded.not_weightable}, turn_not_due ${excluded.turn_not_due})`);
 for (const [i, s] of sample(pairs, generator(seed + 1)).entries()) p(`sample-shown ${i + 1} ${json(s.value)}`);
 p(`read: ${filesRead.map(([file, n]) => `${file} (${n} lines)`).join("; ")}${duplicateLines ? `; exact duplicate weight lines counted once: ${duplicateLines}` : ""}`);
 console.log(out.join("\n"));
