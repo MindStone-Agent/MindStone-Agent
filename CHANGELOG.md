@@ -16,6 +16,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   - **No agent tool writes this source.** The agent's search and read now leave a `memory_tool_found` event in the conversation (ids only, left out of the recall index), so what they brought up can be listed.
   - `scripts/smoke-experiential-weighting.sh` adds U12 to U14 and G10 to G15, among them a recall test that holds recency equal so the count alone moves the rank, and a source check that no tool reaches the owner's writer; `scripts/smoke-agent-data-routes.sh` adds MF and extends I, IB, X, OFF and S; both mutation checks add mutants for each.
 
+### Fixed
+- **The working-note smoke's CHANGELOG row passes after a release (#888).** WP8 in `scripts/smoke-working-note.sh` read the working-note probe set's entry from Unreleased alone, so the 0.3.24-beta release, which moved that entry into its own section, turned the smoke red. It now finds the entry under Unreleased or in the released section that holds it, through `scripts/lib/changelog-sections.mjs`, which `scripts/check-local-provider-key-fix-docs.mjs` now uses too. `npm run check:changelog-readers`, now part of README's "Before merge" command, fails when a code file under `scripts/` names the Unreleased heading itself, or names `CHANGELOG.md` without importing that helper (a short list names the files that mention it without reading it), and its `--selftest` shows it firing on seeded scripts.
+
 ## [0.3.24-beta] - 2026-12-30
 
 Tested with **MindStone Console 0.2.19-beta**.
