@@ -223,6 +223,8 @@ const { memoryFeedbackToolForTurn, countMemoryRead, useCheckCandidates, Experien
 const { toolsStatement } = await import("./packages/mindstone-gateway/dist/pi-tools-statement-extension.js");
 const { isAdvancedChange, changedPaths } = await import("./packages/mindstone-gateway/dist/admin-api.js");
 const bad = [];
+// A later step that throws still reports the rows that failed before it, by name (a kill is a named row, not a crash).
+process.on("exit", (code) => { if (code !== 0 && bad.length && !bad.printed) console.error(bad.map((b) => "FAIL " + b).join("\n")); });
 const paths = runtimePathsFromEnv();
 fs.mkdirSync(paths.memoryDir, { recursive: true });
 const write = (rel, text) => { const p = path.join(paths.dataDir, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); return p; };
@@ -1372,7 +1374,8 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   const res = report();
   const out = res.stdout;
   const has = (line) => out.split("\n").includes(line);
-  const rowsOf = (text, prefix) => text.split("\n").filter((l) => l.startsWith(prefix)).map((l) => JSON.parse(l.slice(l.indexOf("{"))));
+  // A row that doesn't parse is kept as { unparsed } so the row's own check fails by name, not by a crash.
+  const rowsOf = (text, prefix) => text.split("\n").filter((l) => l.startsWith(prefix)).map((l) => { try { return JSON.parse(l.slice(l.indexOf("{"))); } catch { return { unparsed: l }; } });
   // R1. Counts (turns by their reply's time); the fixture has failing hits, so the exit is 1.
   if (res.status !== 1) bad.push(`R1 the trial report with failing counts exits 1 (got ${res.status}): ` + res.stderr);
   for (const line of ["turns: auto-recall 3; with an injected memory 2; replies in the transcripts 7", "injected: lines 3; distinct memories 3", "shown by the memory tools: search 2; read 1", "hits: agent/- 1", "hits: auto/decision_used_and_depended 13", "hits: auto/memory_read 1", "health: events 4 (checked 2, skipped_queue 1, skipped_superseded 1); requests answered 5; errors 1; timeouts 1", "health: max checks pending per conversation 1 (from reply to the check's event)", "health: per check, ms p50 800 p95 1500; per answered request (a check's time over its requests), ms p50 400 p95 500; reply to event, ms p50 1000 p95 2000", "note: ids can carry the owner's words or identifiers (memory:memory/<name>.md, a transcript chunk's session key): treat them as the owner's text"]) if (!has(line)) bad.push(`R1 the trial report should print "${line}": ` + out);
@@ -1453,7 +1456,7 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   const golden = ["B", "a", "é", "z", "A", "_x", "m10", "m9"].map((x) => `memory:memory/${x}.md`);
   const gold = cleanRun(golden, { args: ["--gateway-log", gwLog, "--seed", "5", "--sample", "4"] });
   const want = ["sample-hit 1 m10", "sample-hit 2 _x", "sample-hit 3 z", "sample-hit 4 A", "sample-shown 1 é", "sample-shown 2 m9", "sample-shown 3 z", "sample-shown 4 _x"];
-  const got = samples(gold.stdout).map((l) => `${l.split(" ").slice(0, 2).join(" ")} ${JSON.parse(l.slice(l.indexOf("{"))).memoryId.replace("memory:memory/", "").replace(/\.md$/, "")}`);
+  const got = samples(gold.stdout).map((l) => { let id; try { id = JSON.parse(l.slice(l.indexOf("{"))).memoryId; } catch { id = `unparsed ${l}`; } return `${l.split(" ").slice(0, 2).join(" ")} ${String(id).replace("memory:memory/", "").replace(/\.md$/, "")}`; });
   if (JSON.stringify(got) !== JSON.stringify(want)) bad.push("R13 the samples match the golden lines: " + JSON.stringify(got));
   // R8. Fail closed: a cut weight line, a missing data dir and a missing gateway log each exit 2 with no report.
   fs.appendFileSync(path.join(clean, "logs/memory-weights.jsonl"), JSON.stringify({ ts: at(10, 4), memoryId: m(1), source: "auto" }).slice(0, 30));
@@ -1693,7 +1696,7 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
 }
 
 fs.rmSync(unitRoot, { recursive: true, force: true });
-if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
+if (bad.length) { bad.printed = true; console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 console.log("units ok");
 JS
 
@@ -1919,6 +1922,8 @@ const configPath = `${root}/mindstone/config.json`;
 const readConfig = () => JSON.parse(fs.readFileSync(configPath, "utf8"));
 const setConfig = (change) => { const c = readConfig(); change(c); fs.writeFileSync(configPath, JSON.stringify(c, null, 2)); };
 const bad = [];
+// A later step that throws still reports the rows that failed before it, by name (a kill is a named row, not a crash).
+process.on("exit", (code) => { if (code !== 0 && bad.length && !bad.printed) console.error(bad.map((b) => "FAIL " + b).join("\n")); });
 const auth = { authorization: `Bearer ${process.env.EW_TOKEN}` };
 const adminAs = (user) => ({ ...auth, "x-mindstone-admin-token": process.env.EW_ADMIN_TOKEN, "x-mindstone-user-role": "admin", "x-mindstone-user-id": user, "content-type": "application/json" });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -2728,7 +2733,7 @@ if (!/Experiential weighting is paused: its state file can't be read/.test(doc2.
 
 const rejected = records().filter((r) => r.rejected);
 if (rejected.length) bad.push("the stub refused requests: " + JSON.stringify(rejected));
-if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
+if (bad.length) { bad.printed = true; console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 console.log("gateway ok");
 JS
 

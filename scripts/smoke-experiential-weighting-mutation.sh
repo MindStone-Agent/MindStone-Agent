@@ -104,7 +104,7 @@ the trial report drops the shown-set join|scripts/report-use-check-trial.mjs|  c
 the trial report counts a memory-read turn toward EW2|scripts/report-use-check-trial.mjs|  if (sameRunMessage(readLines, memoryId, j.runId) {PIPE}{PIPE} j.run.readIds.has(memoryId)) continue;|  void readLines;
 the trial report joins only the window's hits for bar 1 (a hit after --to missed)|scripts/report-use-check-trial.mjs|const barOneHits = allWeights.filter(isUseHit);|const barOneHits = weights.filter(isUseHit);
 the trial report drops the no_event count|scripts/report-use-check-trial.mjs|const noEvent = dueRuns.filter((run) => run.checks.length === 0);|const noEvent = [];
-the packet keeps the hits and last_applied keys|scripts/use-check-label-packet.mjs|  if (!m) return text;|  if (m) return text;
+the packet keeps the hits and last_applied keys|scripts/use-check-label-packet.mjs|const REMOVED_KEYS = new Set(["hits", "last_applied"]);|const REMOVED_KEYS = new Set([]);
 the packet keeps the use-check events|scripts/use-check-label-packet.mjs|const REMOVED_EVENTS = new Set(["memory_experiential_weighting", "agent_memory_feedback"]);|const REMOVED_EVENTS = new Set(["agent_memory_feedback"]);
 the packet keeps the memory feedback events|scripts/use-check-label-packet.mjs|const REMOVED_EVENTS = new Set(["memory_experiential_weighting", "agent_memory_feedback"]);|const REMOVED_EVENTS = new Set(["memory_experiential_weighting"]);
 the packet keeps a memory_feedback tool call in an entry's content|scripts/use-check-label-packet.mjs| && !isFeedbackCall(block)).map(|).map(
@@ -285,7 +285,7 @@ PY
   else
     killed=$((killed + 1))
     # Which checks failed (units U*, gateway G*, the trial report R*), each with its letters (G20m, U7d, U7f-b), and the first failure.
-    echo "killed: ${name} [$(grep -oE '^FAIL [UGR][0-9]+[a-z]?(-[a-z])?' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
+    echo "killed: ${name} [$(grep -oE '^FAIL [UGRP][0-9]+[a-z]?(-[a-z])?' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
   fi
 done <<<"${MUTANTS}"
 if anchors_only; then anchors_finish experiential-weighting "exactly once"; fi
