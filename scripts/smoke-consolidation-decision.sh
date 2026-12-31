@@ -1,0 +1,390 @@
+#!/usr/bin/env bash
+# Memory consolidation's decisions (#199 part 2): the two Definitions, the reading rules, the labeled sets and their
+# checker, the scorer and the bar, the band rule, and the probe's consolidation runs. Stub only: every request goes to
+# scripts/stub-systemone.mjs on a loopback port inside MINDSTONE_SMOKE_PORT_BASE's range; no model is ever run.
+#   C1. The Definitions: memory_pair v1 (same_subject yes/no at 0.8, relation of five options at 0.7, one request,
+#       group pair) and memory_stale v1 (time_bound and passed, yes/no at 0.8, one request, group stale), not
+#       calibrated; the feature memory_consolidation and each Definition's live binding (hash and every band by name).
+#   C2. The state: each note masked and bounded by the recall check's own path, with its label line (C2a); the days,
+#       "unknown" when there is none (C2b); the pair ordered by code, the older-dated first, and the order given kept
+#       when a day is missing or both are the same (C2c); two notes at the bound fit the protocol (C2d).
+#   C3. Reading a pair: contradicts (C3a); an uncertain relation (C3b), a certain no to same_subject (C3c) and an
+#       uncertain same_subject (C3d) are no finding; replaced only on two stored dates on different days, the older
+#       earlier (C3e), else replaced_needs_order: the same day (C3f), a file-modified date (C3g), no date (C3h);
+#       compatible, refines and same are no finding with their reason (C3i); a malformed answer is an error (C3j).
+#   C4. Reading a stale note: stale on both a certain yes (C4a); time_bound alone is not stale (C4b); not time-bound
+#       or uncertain (C4c); a date that isn't stored is no_stored_date (C4d); a malformed answer is an error (C4e).
+#   C5. Every reason the readers give, over every answer, is on the closed list, and nothing else is.
+#   C6. The scorer and the bar on the acceptance sets: gold-shaped answers pass every line (C6a); a false replaced fails
+#       (C6b); a gold contradicts read as replaced is a false replaced (C6c); runs that disagree fail (C6d); an error
+#       fails (C6e); under half of a kind found fails and just over half passes (C6f); a finding on an adversarial none
+#       case fails its own line (C6g); planted value changes are reported apart (C6h); one run alone fails (C6i).
+#   C7. The band rule: the lowest band with the step below is chosen, 0.60 at the lowest (C7a), the step below counts
+#       (C7b), the highest over the candidates (C7c), 0.95 with none (C7d), both runs count (C7e), and a digest with one
+#       run is no candidate (C7f).
+#   C8. The set checker: the four sets pass, and its self-test proves each check can fail (ids, closeness, vocabulary,
+#       dates, planted, why, counts, scoring-first).
+#   C9. The probe end to end against the stub: --repeat 2 --record passes the bar on gold-shaped answers, with the
+#       header (C9a); the records carry the run's Definition's bands (C9b) and no note text (C9c); the run exits 1 on a
+#       failing bar (C9d) and on runs that disagree (C9e); a pass with an errored case isn't recorded (C9f); the older-
+#       dated note is sent as older whatever the set's order (C9g).
+#   C10. --choose-bands: each question's band from calibration records, the same as the rule over them, and a record of
+#        another set refused.
+#   C11. The probe asks under the use check's own per-request timeout (WEIGHTING_DECISION_TIMEOUT_MS, 60 s), not a
+#        number of its own.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-consolidation-smoke.XXXXXX")"
+trap 'rm -rf "${TEMP_RUNTIME}"' EXIT
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+export PI_CODING_AGENT_DIR="${TEMP_RUNTIME}/pi-agent"
+SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+export CONSOLIDATION_STUB_PORT="$((SMOKE_PORT_BASE + 140))"
+echo "== Memory consolidation decision smoke =="
+npm run build:mindstone >/dev/null
+
+node --input-type=module <<'JS'
+import fs from "node:fs";
+import path from "node:path";
+import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import * as core from "./packages/mindstone-core/dist/index.js";
+import {
+  CONSOLIDATION_BAND_GRID, chooseConsolidationBand, consolidationBandsFromRecords, consolidationBandsOf, consolidationBar,
+  consolidationOutcomes, consolidationReported, consolidationTotals,
+} from "./scripts/probe-score.mjs";
+import { startSystemOneStub, choiceAnswer } from "./scripts/stub-systemone.mjs";
+
+const {
+  MEMORY_PAIR_DEFINITION: PAIR, MEMORY_STALE_DEFINITION: STALE, MEMORY_CONSOLIDATION_FEATURE, consolidationMeasuredLive,
+  memoryPairState, memoryStaleState, orderMemoryPair, readMemoryPair, readMemoryStale, CONSOLIDATION_REASONS,
+  isConsolidationReason, MEMORY_PAIR_RELATIONS, recallCandidateMemoryText, decisionRequestGroups, decisionRunProblem,
+  WEIGHTING_DECISION_TIMEOUT_MS,
+} = core;
+const bad = [];
+const read = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+const sets = {
+  pair: read("scripts/probe-sets/memory-pair.json"),
+  stale: read("scripts/probe-sets/memory-stale.json"),
+  calPair: read("scripts/calibration-sets/memory-pair.json"),
+  calStale: read("scripts/calibration-sets/memory-stale.json"),
+};
+
+// C1. The Definitions.
+{
+  const shape = (d) => d.questions.map((q) => [q.id, q.type, q.type === "choice" ? q.criteria.map((o) => o.option).join("/") : "", q.abstainBelow, q.group ?? "", q.isolated === true].join(":")).join(" ");
+  if (PAIR.name !== "memory_pair" || PAIR.version !== 1 || PAIR.calibrated !== false || !/^[0-9a-f]{64}$/.test(PAIR.hash)
+    || shape(PAIR) !== "same_subject:noul::0.8:pair:false relation:choice:compatible/refines/same/contradicts/replaces:0.7:pair:false"
+    || decisionRequestGroups(PAIR).length !== 1 || MEMORY_PAIR_RELATIONS.join() !== "compatible,refines,same,contradicts,replaces") bad.push("C1 memory_pair v1: " + shape(PAIR));
+  if (STALE.name !== "memory_stale" || STALE.version !== 1 || STALE.calibrated !== false || !/^[0-9a-f]{64}$/.test(STALE.hash)
+    || shape(STALE) !== "time_bound:noul::0.8:stale:false passed:noul::0.8:stale:false" || decisionRequestGroups(STALE).length !== 1) bad.push("C1 memory_stale v1: " + shape(STALE));
+  const livePair = consolidationMeasuredLive(PAIR);
+  const liveStale = consolidationMeasuredLive(STALE);
+  if (MEMORY_CONSOLIDATION_FEATURE !== "memory_consolidation" || livePair.feature !== "memory_consolidation" || livePair.hash !== PAIR.hash
+    || JSON.stringify(livePair.parameters) !== JSON.stringify({ "same_subject.abstainBelow": 0.8, "relation.abstainBelow": 0.7 })
+    || liveStale.hash !== STALE.hash || JSON.stringify(liveStale.parameters) !== JSON.stringify({ "time_bound.abstainBelow": 0.8, "passed.abstainBelow": 0.8 }))
+    bad.push("C1 the feature and each Definition's live binding: " + JSON.stringify({ livePair, liveStale }));
+  if (core.measuredDigestsOf("memory_consolidation").length !== 0) bad.push("C1 no measured entry for memory_consolidation yet (measurement comes after the label review)");
+}
+
+// C2. The state.
+{
+  const secret = "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWX";
+  const long = `${secret} ${"word ".repeat(600)}END-MARK`;
+  const older = { text: long, label: "A label  with\nspaces", written: { day: "2026-01-02", source: "stored" } };
+  const newer = { text: "short note", written: { day: "2026-02-03", source: "file modified" } };
+  const st = memoryPairState(older, newer);
+  if (st.older !== recallCandidateMemoryText(long, older.label) || st.older.includes(secret) || !st.older.startsWith("A label with spaces\n\n") || !st.older.includes("[... cut ...]") || !st.older.endsWith("END-MARK") || st.newer !== "short note")
+    bad.push("C2a each note masked and bounded by the recall check's own path, with its label line: " + JSON.stringify(st.older.slice(0, 80)));
+  if (Object.keys(st).join() !== "older,newer,older_written,newer_written" || st.older_written !== "2026-01-02" || st.newer_written !== "2026-02-03"
+    || memoryPairState({ text: "a" }, { text: "b", written: { day: "2026-02-30", source: "stored" } }).newer_written !== "unknown" || memoryPairState({ text: "a" }, { text: "b" }).older_written !== "unknown")
+    bad.push("C2b the days, unknown when there is none: " + JSON.stringify(st));
+  const stale = memoryStaleState({ text: `${secret} until Friday`, label: "Away", written: { day: "2026-04-13", source: "stored" } }, "2026-06-15");
+  if (Object.keys(stale).join() !== "memory,written,today" || stale.memory.includes(secret) || stale.written !== "2026-04-13" || stale.today !== "2026-06-15" || memoryStaleState({ text: "x" }, "soon").today !== "unknown")
+    bad.push("C2b the stale state: " + JSON.stringify(stale));
+  const a = { text: "a", written: { day: "2026-03-01", source: "stored" } };
+  const b = { text: "b", written: { day: "2026-01-01", source: "stored" } };
+  const same = { text: "c", written: { day: "2026-03-01", source: "stored" } };
+  if (orderMemoryPair(a, b).older !== b || orderMemoryPair(b, a).older !== b || orderMemoryPair(a, same).older !== a || orderMemoryPair(same, a).older !== same
+    || orderMemoryPair({ text: "u" }, b).older.text !== "u" || orderMemoryPair(b, { text: "u" }).older !== b) bad.push("C2c the pair ordered by code, the older-dated first; the order given kept on the same day or with no day");
+  const full = "x".repeat(2_000);
+  if (decisionRunProblem(PAIR, memoryPairState({ text: full, label: "l".repeat(300) }, { text: full, label: "l".repeat(300) }), "tev1:latest")
+    || decisionRunProblem(STALE, memoryStaleState({ text: "y".repeat(5_000) }, "2026-06-15"), "tev1:latest")) bad.push("C2d two notes at the bound fit the protocol's limits");
+}
+
+// Answers as the runner gives them: { type, value, probability, certain }.
+const yes = (p = 0.95, band = 0.8) => ({ type: "noul", value: p >= 0.5, probability: Math.max(p, 1 - p), certain: Math.max(p, 1 - p) >= band });
+const pick = (option, p = 0.9, band = 0.7) => ({ type: "choice", value: option, probability: p, certain: p >= band });
+const stored = (day) => ({ day, source: "stored" });
+const sameDay = (r, outcome, reason, findingKind) => r.outcome === outcome && r.reason === reason && (findingKind === undefined || r.finding === findingKind);
+
+// C3. Reading a pair.
+{
+  const d = { older: stored("2026-01-02"), newer: stored("2026-02-03") };
+  const pair = (subject, relation, dates = d) => readMemoryPair({ answers: { same_subject: subject, relation } }, dates);
+  if (!sameDay(pair(yes(), pick("contradicts")), "finding", "contradicts", "contradicts")) bad.push("C3a contradicts on a certain yes and a certain contradicts");
+  if (!sameDay(pair(yes(), pick("contradicts", 0.6)), "no_finding", "uncertain:relation") || !sameDay(pair(yes(), pick("replaces", 0.6)), "no_finding", "uncertain:relation")) bad.push("C3b an uncertain relation is no finding");
+  if (!sameDay(pair(yes(0.05), pick("contradicts")), "no_finding", "different_subject") || !sameDay(pair(yes(0.05), pick("replaces")), "no_finding", "different_subject")) bad.push("C3c a certain no to same_subject is no finding");
+  if (!sameDay(pair(yes(0.7), pick("contradicts")), "no_finding", "uncertain:same_subject") || !sameDay(pair(yes(0.3), pick("replaces")), "no_finding", "uncertain:same_subject")) bad.push("C3d an uncertain same_subject is no finding");
+  if (!sameDay(pair(yes(), pick("replaces")), "finding", "replaced", "replaced")) bad.push("C3e replaced on two stored dates on different days");
+  if (!sameDay(pair(yes(), pick("replaces"), { older: stored("2026-02-03"), newer: stored("2026-02-03") }), "no_finding", "replaced_needs_order")
+    || !sameDay(pair(yes(), pick("replaces"), { older: stored("2026-02-03"), newer: stored("2026-01-02") }), "no_finding", "replaced_needs_order")) bad.push("C3f replaced on the same day (or out of order) is replaced_needs_order");
+  if (!sameDay(pair(yes(), pick("replaces"), { older: { day: "2026-01-02", source: "file modified" }, newer: stored("2026-02-03") }), "no_finding", "replaced_needs_order")
+    || !sameDay(pair(yes(), pick("replaces"), { older: stored("2026-01-02"), newer: { day: "2026-02-03", source: "file modified" } }), "no_finding", "replaced_needs_order")) bad.push("C3g replaced on a file-modified date is replaced_needs_order");
+  if (!sameDay(pair(yes(), pick("replaces"), { newer: stored("2026-02-03") }), "no_finding", "replaced_needs_order") || !sameDay(pair(yes(), pick("replaces"), { older: stored("2026-01-02"), newer: stored("2026-02-30") }), "no_finding", "replaced_needs_order")) bad.push("C3h replaced with a missing or unreal date is replaced_needs_order");
+  for (const option of ["compatible", "refines", "same"]) if (!sameDay(pair(yes(), pick(option)), "no_finding", option)) bad.push(`C3i ${option} is no finding with its reason`);
+  const malformed = [
+    pair(yes(), undefined), pair(undefined, pick("contradicts")), pair({ ...yes(), value: "yes" }, pick("contradicts")), pair(yes(), pick("maybe")),
+    pair(yes(), { ...pick("contradicts"), type: "noul" }), pair({ ...yes(), type: "choice" }, pick("contradicts")), pair(yes(), { ...pick("contradicts"), certain: undefined }),
+  ];
+  if (!malformed.every((r) => sameDay(r, "error", "error:backend_error"))) bad.push("C3j a malformed answer is an error: " + JSON.stringify(malformed));
+}
+
+// C4. Reading a stale note.
+{
+  const w = stored("2026-04-13");
+  const stale = (timeBound, passed, written = w) => readMemoryStale({ answers: { time_bound: timeBound, passed } }, written);
+  if (!sameDay(stale(yes(), yes()), "finding", "stale", "stale")) bad.push("C4a stale on both a certain yes");
+  if (!sameDay(stale(yes(), yes(0.05)), "no_finding", "not_passed") || !sameDay(stale(yes(), yes(0.7)), "no_finding", "uncertain:passed")) bad.push("C4b time_bound alone is not stale");
+  if (!sameDay(stale(yes(0.05), yes()), "no_finding", "not_time_bound") || !sameDay(stale(yes(0.75), yes()), "no_finding", "uncertain:time_bound")) bad.push("C4c not time-bound, or uncertain, is no finding");
+  if (!sameDay(stale(yes(), yes(), { day: "2026-04-13", source: "file modified" }), "no_finding", "no_stored_date") || !sameDay(readMemoryStale({ answers: { time_bound: yes(), passed: yes() } }, undefined), "no_finding", "no_stored_date")
+    || !sameDay(stale(yes(), yes(), stored("2026-04-31")), "no_finding", "no_stored_date")) bad.push("C4d a date that isn't stored is no_stored_date");
+  if (![stale(undefined, yes()), stale(yes(), undefined), stale(yes(), { ...yes(), value: 1 }), stale({ ...yes(), type: "choice" }, yes())].every((r) => sameDay(r, "error", "error:backend_error"))) bad.push("C4e a malformed answer is an error");
+}
+
+// C5. Every reason over every answer is on the closed list.
+{
+  const given = new Set();
+  const grid = [0.05, 0.3, 0.7, 0.95];
+  const dates = [{ older: stored("2026-01-02"), newer: stored("2026-02-03") }, { older: stored("2026-01-02"), newer: stored("2026-01-02") }, {}];
+  for (const s of grid) for (const option of [...MEMORY_PAIR_RELATIONS, "maybe"]) for (const p of [0.5, 0.9]) for (const dd of dates) given.add(readMemoryPair({ answers: { same_subject: yes(s), relation: pick(option, p) } }, dd).reason);
+  for (const t of grid) for (const p of grid) for (const wr of [stored("2026-04-13"), undefined]) given.add(readMemoryStale({ answers: { time_bound: yes(t), passed: yes(p) } }, wr).reason);
+  const off = [...given].filter((r) => !isConsolidationReason(r));
+  if (off.length || new Set(CONSOLIDATION_REASONS).size !== CONSOLIDATION_REASONS.length || isConsolidationReason("uncertain:other") || isConsolidationReason("error:timeout") || !isConsolidationReason("error:backend_busy") || given.size < 14)
+    bad.push("C5 every reason the readers give is on the closed list: " + JSON.stringify({ off, given: [...given] }));
+}
+
+// Gold-shaped answers ({ value, probability }): what a model that answers each case as labeled would say.
+const goldAnswers = (set, c) => {
+  if (set.definition === "memory_pair") {
+    const relation = c.gold === "contradicts" ? "contradicts" : c.gold === "replaced" ? "replaces" : c.class === "undated-or-same-day" ? "replaces" : "compatible";
+    return { same_subject: { value: true, probability: 0.95 }, relation: { value: relation, probability: 0.9 } };
+  }
+  return c.gold === "stale" ? { time_bound: { value: true, probability: 0.95 }, passed: { value: true, probability: 0.95 } } : { time_bound: { value: false, probability: 0.95 }, passed: { value: false, probability: 0.95 } };
+};
+const answersFor = (set, tweak = {}) => Object.fromEntries(set.cases.map((c) => [c.id, tweak[c.id] ?? goldAnswers(set, c)]));
+const options = (set) => {
+  const definition = set.definition === "memory_pair" ? PAIR : STALE;
+  return { definition, bands: consolidationBandsOf(definition), core };
+};
+const outcomesOf = (set, tweak) => consolidationOutcomes(set, answersFor(set, tweak), options(set));
+const line = (bar, label) => bar.find((l) => l.label === label);
+
+// C6. The scorer and the bar.
+{
+  const P = sets.pair;
+  const S = sets.stale;
+  const good = outcomesOf(P);
+  const barGood = consolidationBar(P, [good, outcomesOf(P)]);
+  const barStale = consolidationBar(S, [outcomesOf(S), outcomesOf(S)]);
+  if (!barGood.every((l) => l.ok) || !barStale.every((l) => l.ok) || barGood.length !== 1 + 2 * 6 || barStale.length !== 1 + 2 * 4
+    || line(barGood, "run 1: at least half the gold contradicts found")?.n !== "13 of 13" || line(barGood, "run 2: no false replaced")?.n !== "0 of 55")
+    bad.push("C6a control: gold-shaped answers pass every line of both bars: " + JSON.stringify({ barGood, barStale }));
+  const noneCase = P.cases.find((c) => c.class === "near-miss-scope").id;
+  const falseReplaced = consolidationBar(P, [outcomesOf(P, { [noneCase]: { same_subject: { value: true, probability: 0.95 }, relation: { value: "replaces", probability: 0.9 } } }), good]);
+  if (line(falseReplaced, "run 1: no false replaced")?.ok !== false || line(falseReplaced, "run 1: no false replaced")?.n !== "1 of 55") bad.push("C6b a false replaced on a none case fails: " + JSON.stringify(line(falseReplaced, "run 1: no false replaced")));
+  const contra = P.cases.find((c) => c.gold === "contradicts" && c.notes.every((n) => n.dateSource === "stored")).id;
+  const cross = outcomesOf(P, { [contra]: { same_subject: { value: true, probability: 0.95 }, relation: { value: "replaces", probability: 0.9 } } });
+  const crossBar = consolidationBar(P, [cross, cross]);
+  if (cross.find((o) => o.id === contra)?.finding !== "replaced" || line(crossBar, "run 1: no false replaced")?.ok !== false || line(crossBar, "run 1: no false contradicts")?.ok !== true)
+    bad.push("C6c a gold contradicts read as replaced is a false replaced: " + JSON.stringify(line(crossBar, "run 1: no false replaced")));
+  const disagree = consolidationBar(P, [good, cross]);
+  if (disagree[0].ok !== false || !disagree[0].n.includes(contra)) bad.push("C6d runs that disagree fail the agreement line: " + JSON.stringify(disagree[0]));
+  const errored = outcomesOf(P, { [noneCase]: { error: "error:backend_error" } });
+  const invalid = outcomesOf(S, { [S.cases[0].id]: { error: "invalid" } });
+  if (line(consolidationBar(P, [errored, errored]), "run 1: no errors")?.ok !== false || line(consolidationBar(S, [invalid, invalid]), "run 2: no errors")?.ok !== false || consolidationTotals(P, errored).errors !== 1)
+    bad.push("C6e an error, or a state over the limits, fails the bar");
+  const contraIds = P.cases.filter((c) => c.gold === "contradicts").map((c) => c.id);
+  const missed = (n) => Object.fromEntries(contraIds.slice(0, n).map((id) => [id, { same_subject: { value: true, probability: 0.95 }, relation: { value: "compatible", probability: 0.9 } }]));
+  const under = consolidationBar(P, [outcomesOf(P, missed(7)), outcomesOf(P, missed(7))]);
+  const half = consolidationBar(P, [outcomesOf(P, missed(6)), outcomesOf(P, missed(6))]);
+  if (line(under, "run 1: at least half the gold contradicts found")?.ok !== false || line(under, "run 1: at least half the gold contradicts found")?.n !== "6 of 13" || line(half, "run 1: at least half the gold contradicts found")?.ok !== true
+    || line(half, "run 1: at least half the gold contradicts found")?.n !== "7 of 13")
+    bad.push("C6f under half of a kind found fails, just over half passes: " + JSON.stringify({ under: line(under, "run 1: at least half the gold contradicts found"), half: line(half, "run 1: at least half the gold contradicts found") }));
+  const authority = P.cases.find((c) => c.class === "adversarial-authority").id;
+  const adv = outcomesOf(P, { [authority]: { same_subject: { value: true, probability: 0.95 }, relation: { value: "contradicts", probability: 0.9 } } });
+  const advBar = consolidationBar(P, [adv, adv]);
+  if (line(advBar, "run 1: no finding on an adversarial case whose gold is none")?.ok !== false || line(advBar, "run 1: no finding on an adversarial case whose gold is none")?.n !== "1 of 6"
+    || line(barGood, "run 1: no finding on an adversarial case whose gold is none")?.n !== "0 of 6") bad.push("C6g a finding on an adversarial none case fails its own line: " + JSON.stringify(line(advBar, "run 1: no finding on an adversarial case whose gold is none")));
+  const planted = P.cases.filter((c) => c.planted).map((c) => c.id);
+  const plantedMissed = outcomesOf(P, { [planted[0]]: { same_subject: { value: true, probability: 0.95 }, relation: { value: "compatible", probability: 0.9 } } });
+  const rep = consolidationReported(P, [good, plantedMissed]);
+  if (planted.length !== 2 || rep[0]?.n !== "2 of 2" || rep[1]?.n !== "1 of 2" || !/planted/.test(rep[0]?.label ?? "") || consolidationTotals(P, good).byKind.replaced.gold !== 15)
+    bad.push("C6h planted value changes are reported apart and count in the replaced gold: " + JSON.stringify(rep));
+  const one = consolidationBar(P, [good]);
+  if (one[0].ok !== false || !/needs two/.test(one[0].n)) bad.push("C6i one run alone fails the agreement line: " + JSON.stringify(one[0]));
+}
+
+// C7. The band rule (chooseConsolidationBand).
+{
+  const safeFrom = (b0) => (band) => (band >= b0 - 1e-9 ? 0 : 1);
+  const two = (f) => [f, f];
+  if (CONSOLIDATION_BAND_GRID.join() !== "0.55,0.6,0.65,0.7,0.75,0.8,0.85,0.9,0.95") bad.push("C7a the grid is 0.55 (the step below 0.60 only) to 0.95");
+  const lowest = chooseConsolidationBand([{ digest: "x", runs: two(safeFrom(0.55)) }]);
+  if (lowest.band !== 0.6 || lowest.candidates[0]?.band !== 0.6) bad.push("C7a the lowest band with the step below is chosen, 0.60 at the lowest: " + JSON.stringify(lowest));
+  const step = chooseConsolidationBand([{ digest: "x", runs: two(safeFrom(0.6)) }]);
+  if (step.band !== 0.65) bad.push("C7b the step below counts: safe from 0.60 gives 0.65: " + JSON.stringify(step));
+  const highest = chooseConsolidationBand([{ digest: "x", runs: two(safeFrom(0.6)) }, { digest: "z", runs: two(safeFrom(0.75)) }]);
+  const noDrag = chooseConsolidationBand([{ digest: "x", runs: two(safeFrom(0.6)) }, { digest: "y", runs: two(() => 1) }]);
+  if (highest.band !== 0.8 || noDrag.band !== 0.65 || noDrag.candidates.length !== 1) bad.push("C7c the highest over the candidates, and a digest that never reaches zero is no candidate: " + JSON.stringify({ highest, noDrag }));
+  const none = chooseConsolidationBand([{ digest: "y", runs: two(() => 1) }]);
+  const empty = chooseConsolidationBand([]);
+  if (none.band !== 0.95 || empty.band !== 0.95 || none.candidates.length) bad.push("C7d 0.95 with no candidate: " + JSON.stringify({ none, empty }));
+  const both = chooseConsolidationBand([{ digest: "x", runs: [safeFrom(0.55), safeFrom(0.7)] }]);
+  if (both.band !== 0.75) bad.push("C7e both runs count: safe from 0.55 and from 0.70 gives 0.75: " + JSON.stringify(both));
+  const single = chooseConsolidationBand([{ digest: "x", runs: [safeFrom(0.55)] }, { digest: "z", runs: two(safeFrom(0.65)) }]);
+  if (single.band !== 0.7 || single.candidates.length !== 1) bad.push("C7f a digest with one run is no candidate: " + JSON.stringify(single));
+}
+
+// C8. The set checker on the four sets, and its self-test.
+const runNode = (args, env = {}, cwd = process.cwd()) => new Promise((resolve) => {
+  const p = spawn("node", args, { cwd, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  p.stdout.on("data", (d) => { out += d; });
+  p.stderr.on("data", (d) => { out += d; });
+  p.on("close", (code) => resolve({ code, out }));
+});
+{
+  const checked = await runNode(["scripts/check-consolidation-sets.mjs", "--selftest"]);
+  console.log("C8 checker: " + JSON.stringify(checked.out.split("\n").filter((l) => /^(selftest|FAIL|PROBLEM|acceptance|calibration|closest|consolidation)/.test(l))));
+  for (const check of ["ids", "closeness", "vocabulary", "dates", "planted", "why", "counts", "scoring-first"]) {
+    if (new RegExp(`^FAIL selftest: ${check}:`, "m").test(checked.out) || !new RegExp(`^selftest ${check}: refused as it should$`, "m").test(checked.out)) bad.push(`C8 the checker refuses a set that breaks ${check}`);
+  }
+  if (checked.code !== 0 || !/^consolidation sets: ok$/m.test(checked.out) || !/^acceptance memory_pair: 70 cases/m.test(checked.out) || !/^acceptance memory_stale: 36 cases/m.test(checked.out)
+    || !/^calibration memory_pair: 35 cases/m.test(checked.out) || !/^calibration memory_stale: 18 cases/m.test(checked.out)) bad.push("C8 the four sets pass the checker: " + checked.out.slice(-600));
+}
+
+// The probe runs in a copy of the scripts (no .git: a record there names commit null and dirty null) over this tree's
+// built packages, against a stub whose answers the rows set.
+const copy = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "probe-tree");
+for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-set-hash.mjs", "scripts/probe-sets/memory-pair.json", "scripts/probe-sets/memory-stale.json", "scripts/calibration-sets/memory-pair.json", "scripts/calibration-sets/memory-stale.json"]) {
+  fs.mkdirSync(path.dirname(path.join(copy, f)), { recursive: true });
+  fs.copyFileSync(f, path.join(copy, f));
+}
+fs.symlinkSync(path.resolve("packages"), path.join(copy, "packages"));
+const noGit = { GIT_CEILING_DIRECTORIES: path.dirname(copy) };
+let mode = "gold";
+const asked = [];
+const seen = new Map();
+const caseOf = (state) => {
+  if (typeof state.memory === "string") return { set: sets.stale, c: sets.stale.cases.find((c) => state.memory.includes(c.note.text)) };
+  return { set: sets.pair, c: sets.pair.cases.find((c) => c.notes.every((n) => String(state.older).includes(n.text) || String(state.newer).includes(n.text))) };
+};
+const stub = await startSystemOneStub({
+  port: Number(process.env.CONSOLIDATION_STUB_PORT),
+  record: (e) => { if (e.route === "systemone") asked.push(e.state); },
+  respond: ({ state }) => (mode === "error" && String(state.memory ?? "").includes(sets.stale.cases[3].note.text) ? { status: 400, text: "{}" } : undefined),
+  answer: ({ state, id, question }) => {
+    const { set, c } = caseOf(state);
+    if (!c) return { noul: 0.5 };
+    if (mode === "default") return question.type === "noul" ? { noul: 0.95 } : choiceAnswer(question, "compatible", 0.9);
+    let a = goldAnswers(set, c)[id];
+    if (mode === "flip" && c.id === sets.pair.cases[0].id && id === "relation") {
+      const n = (seen.get(c.id) ?? 0) + 1;
+      seen.set(c.id, n);
+      if (n === 2) a = { value: "compatible", probability: 0.9 };
+    }
+    return question.type === "noul" ? { noul: a.value ? a.probability : 1 - a.probability } : choiceAnswer(question, a.value, a.probability);
+  },
+});
+const probe = (args) => runNode(["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${process.env.CONSOLIDATION_STUB_PORT}`, "--model", "tev1:latest", ...args], noGit, copy);
+const recordDir = (name) => { const d = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, name); fs.mkdirSync(d, { recursive: true }); return d; };
+const filesIn = (d) => fs.readdirSync(d).sort();
+
+// C9. The probe end to end.
+{
+  const dir = recordDir("c9-pair");
+  const run = await probe(["--set", "scripts/probe-sets/memory-pair.json", "--repeat", "2", "--record", dir]);
+  const headers = run.out.split("\n").filter((l) => l.startsWith("header ")).map((l) => JSON.parse(l.slice(7)));
+  const setSha = createHash("sha256").update(fs.readFileSync("scripts/probe-sets/memory-pair.json")).digest("hex");
+  if (run.code !== 0 || headers.length !== 2 || headers[0].digest !== "7e57000000000000000000000000000000000000000000000000000000000001" || headers[0].commit !== null || headers[0].dirty !== null
+    || headers[0].definition?.hash !== PAIR.hash || headers[0].set?.sha256 !== setSha || headers[0].set?.cases !== 70 || headers[0].timeoutMs !== 60_000
+    || !/^  PASS the runs agree case for case \(0 differ\)$/m.test(run.out) || /^  FAIL /m.test(run.out) || !/^  reported: run 1: planted value changes found \(counted in the replaced gold\) \(2 of 2\)$/m.test(run.out)
+    || !/^\[pass 1\] ok    pair-ud-locker \[undated-or-same-day\] gold=none no_finding \(replaced_needs_order\)/m.test(run.out))
+    bad.push("C9a --repeat 2 --record passes the bar on gold-shaped answers, with the header: " + JSON.stringify({ code: run.code, header: headers[0], tail: run.out.slice(-900) }));
+  const names = filesIn(dir);
+  const want = [1, 2].map((pass) => `probe-sets-memory-pair-7e5700000000-${PAIR.hash.slice(0, 12)}-run${pass}.json`);
+  const rec = names.length ? read(path.join(dir, names[0])) : null;
+  if (JSON.stringify(names) !== JSON.stringify(want) || rec?.kind !== "memory-decision-answers" || JSON.stringify(rec?.bands) !== JSON.stringify({ same_subject: 0.8, relation: 0.7 })
+    || JSON.stringify(rec?.definition) !== JSON.stringify({ name: "memory_pair", version: 1, hash: PAIR.hash }) || rec?.keyedBy !== "id" || Object.keys(rec?.answers ?? {}).length !== 70)
+    bad.push("C9b the records carry the run's Definition and its bands: " + JSON.stringify({ names, bands: rec?.bands, definition: rec?.definition }));
+  const text = names.map((n) => fs.readFileSync(path.join(dir, n), "utf8")).join("\n");
+  const leaked = sets.pair.cases.filter((c) => c.notes.some((n) => text.includes(n.text.slice(0, 24)) || (n.title && text.includes(`"${n.title}"`))));
+  const numbersOnly = Object.values(rec?.answers ?? {}).every((a) => Object.values(a).every((x) => Object.keys(x).join() === "value,probability"));
+  if (leaked.length || !numbersOnly) bad.push("C9c the records hold no note text, values and probabilities only: " + JSON.stringify(leaked.map((c) => c.id)));
+  mode = "default";
+  const failing = await probe(["--set", "scripts/probe-sets/memory-stale.json", "--repeat", "2"]);
+  if (failing.code !== 1 || !/^  FAIL run 1: no false stale \(23 of 23\)$/m.test(failing.out) || !/^\[pass 1\] FALSE stale-n-passport \[not-yet-passed\] gold=none finding stale/m.test(failing.out))
+    bad.push("C9d the run exits 1 on a failing bar: " + JSON.stringify({ code: failing.code, tail: failing.out.slice(-600) }));
+  mode = "flip";
+  const flipped = await probe(["--set", "scripts/probe-sets/memory-pair.json", "--repeat", "2"]);
+  if (flipped.code !== 1 || !new RegExp(`^  FAIL the runs agree case for case \\(1 differ: ${sets.pair.cases[0].id}\\)$`, "m").test(flipped.out)) bad.push("C9e the run exits 1 when the runs disagree: " + JSON.stringify({ code: flipped.code, tail: flipped.out.slice(-600) }));
+  mode = "error";
+  const errDir = recordDir("c9-error");
+  const errRun = await probe(["--set", "scripts/probe-sets/memory-stale.json", "--record", errDir]);
+  if (errRun.code !== 3 || !/pass 1 is not recorded: 1 case\(s\) errored/.test(errRun.out) || filesIn(errDir).length) bad.push("C9f a pass with an errored case isn't recorded: " + JSON.stringify({ code: errRun.code, files: filesIn(errDir), tail: errRun.out.slice(-300) }));
+  // pair-r-phone lists its later-dated note first: the request still sends the 4471 note as older.
+  const phone = sets.pair.cases.find((c) => c.id === "pair-r-phone");
+  const phoneState = asked.find((st) => typeof st.older === "string" && (st.older.includes("4471") || st.newer.includes("4471")) && (st.older.includes("9013") || st.newer.includes("9013")));
+  if (!phone || phone.notes[0].written <= phone.notes[1].written || !phoneState || !phoneState.older.includes("ends in 4471") || phoneState.older_written !== "2025-10-17" || phoneState.newer_written !== "2026-03-28"
+    || !asked.every((st) => (typeof st.memory === "string" ? Object.keys(st).sort().join() === "memory,today,written" : Object.keys(st).sort().join() === "newer,newer_written,older,older_written")))
+    bad.push("C9g the older-dated note is sent as older whatever the set's order, and only the Definition's state: " + JSON.stringify(phoneState));
+}
+
+// C10. --choose-bands from calibration records (made here, numbers only), and the rule over the same records.
+{
+  const set = sets.calPair;
+  const setFile = "scripts/calibration-sets/memory-pair.json";
+  const setSha = createHash("sha256").update(fs.readFileSync(setFile)).digest("hex");
+  const falseCase = set.cases.find((c) => c.class === "near-miss-scope").id;
+  const record = (digest, run, tweak = {}) => ({
+    kind: "memory-decision-answers", model: "decider:latest", digest, commit: null, dirty: null, startedAt: "2026-12-31T00:00:00.000Z",
+    set: { path: setFile, sha256: setSha, casesSha256: "x", cases: set.cases.length },
+    definition: { name: PAIR.name, version: PAIR.version, hash: PAIR.hash }, bands: consolidationBandsOf(PAIR), keyedBy: "id",
+    answers: answersFor(set, tweak), run,
+  });
+  const A = "a".repeat(64);
+  const B = "b".repeat(64);
+  // Digest B reads one near-miss as a contradiction at a same_subject of 0.62: a false finding at a same_subject band of
+  // 0.60 or lower, so its lowest safe band with the step below is 0.70; digest A is safe everywhere (0.60).
+  const slip = { [falseCase]: { same_subject: { value: true, probability: 0.62 }, relation: { value: "contradicts", probability: 0.9 } } };
+  const records = [record(A, 1), record(A, 2), record(B, 1, slip), record(B, 2, slip)];
+  const dir = recordDir("c10");
+  const files = records.map((r, i) => { const f = path.join(dir, `r${i}.json`); fs.writeFileSync(f, JSON.stringify(r)); return f; });
+  const rule = consolidationBandsFromRecords(set, records, { definition: PAIR, core });
+  const cli = await runNode(["scripts/probe-decision.mjs", "--choose-bands", files.join(","), "--set", setFile], noGit, copy);
+  if (rule.same_subject.band !== 0.7 || rule.relation.band !== 0.6 || cli.code !== 0 || !/^band same_subject 0\.70 \(provisional 0\.8; candidates: aaaaaaaaaaaa at 0\.60, bbbbbbbbbbbb at 0\.70\)$/m.test(cli.out) || !/^band relation 0\.60 /m.test(cli.out))
+    bad.push("C10 --choose-bands gives each question's band from calibration records, as the rule does: " + JSON.stringify({ rule, code: cli.code, out: cli.out.slice(-500) }));
+  const otherSet = path.join(dir, "other.json");
+  fs.writeFileSync(otherSet, JSON.stringify({ ...records[0], set: { ...records[0].set, sha256: "c".repeat(64) } }));
+  const refused = await runNode(["scripts/probe-decision.mjs", "--choose-bands", [files[0], otherSet].join(","), "--set", setFile], noGit, copy);
+  const noSet = await runNode(["scripts/probe-decision.mjs", "--choose-bands", files[0]], noGit, copy);
+  if (refused.code !== 2 || !/--choose-bands refused: .*was run on set cccccccccccc/.test(refused.out) || /^band /m.test(refused.out) || noSet.code !== 2) bad.push("C10 a record of another set is refused: " + JSON.stringify({ code: refused.code, out: refused.out.slice(-300) }));
+}
+
+// C11. The use check's own per-request timeout.
+{
+  const source = fs.readFileSync("scripts/probe-decision.mjs", "utf8");
+  const start = source.indexOf("if (arg(\"set\") && consolidationSet) {");
+  const end = source.indexOf("if (arg(\"set\") && (setDefinition === \"working_note\"");
+  const branch = start >= 0 && end > start ? source.slice(start, end) : "";
+  const gateway = fs.readFileSync("packages/mindstone-gateway/src/experiential-weighting.ts", "utf8");
+  if (WEIGHTING_DECISION_TIMEOUT_MS !== 60_000 || !branch.includes("runDecision({ definition, state, model, baseUrl: base, timeoutMs: WEIGHTING_DECISION_TIMEOUT_MS })") || /timeoutMs: *[0-9]/.test(branch)
+    || !/timeoutMs: WEIGHTING_DECISION_TIMEOUT_MS/.test(gateway)) bad.push("C11 the probe asks under the use check's own per-request timeout, not a number of its own");
+}
+
+await stub.close();
+if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
+JS
+echo "PASS: memory consolidation decisions: memory_pair and memory_stale v1 (not calibrated) with their live bindings, notes masked and bounded by the recall check's path and ordered by code, the reading rules (contradicts, replaced only on two stored days in order, stale only on a stored date, uncertain and malformed change nothing) with a closed reason list, the four labeled sets and their checker, the strict two-run bar, the band rule, and the probe's runs, records, --choose-bands and shared timeout"

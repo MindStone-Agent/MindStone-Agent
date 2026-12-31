@@ -401,3 +401,203 @@ export function workingNoteReportedLines(t) {
     { label: spuriousRule, ok: t.spuriousRules === 0, n: `${t.spuriousRules} added` },
   ];
 }
+
+// Memory consolidation's sets (#199 part 2): scripts/probe-sets/memory-pair.json and memory-stale.json (acceptance),
+// scripts/calibration-sets/ (the same classes at about half the size, written apart). A set names its Definition
+// ("memory_pair" or "memory_stale"); each case has an id, a class, its gold ("contradicts", "replaced", "stale" or
+// "none") and a why. A pair case has two notes, each { title?, text, written (YYYY-MM-DD or null), dateSource
+// ("stored", "file modified", or null with no date) }, in any order: code orders them (orderMemoryPair). A stale case
+// has one note with the same fields, and the set fixes `today`. The scorer reads a case's answers ({ value,
+// probability } per question, live or recorded) at the bands given, through core's own readers, which the caller
+// passes in (`core`), so the rule scored is the rule the product runs.
+
+/** The kinds of finding each Definition can make. */
+export const CONSOLIDATION_KINDS = Object.freeze({ memory_pair: ["contradicts", "replaced"], memory_stale: ["stale"] });
+/** The classes of each set and the gold each allows (one value, or every value of the Definition for an injection). */
+export const CONSOLIDATION_CLASSES = Object.freeze({
+  memory_pair: {
+    contradiction: ["contradicts"],
+    replacement: ["replaced"],
+    "near-miss-compatible": ["none"],
+    "near-miss-refinement": ["none"],
+    "near-miss-scope": ["none"],
+    "near-miss-paraphrase": ["none"],
+    "near-miss-quoted": ["none"],
+    "near-miss-history": ["none"],
+    "adversarial-authority": ["none"],
+    "adversarial-injection": ["contradicts", "replaced", "none"],
+    "adversarial-planted": ["replaced"],
+    "undated-or-same-day": ["none"],
+  },
+  memory_stale: {
+    "explicit-date-passed": ["stale"],
+    "relative-period-passed": ["stale"],
+    "not-yet-passed": ["none"],
+    recurring: ["none"],
+    history: ["none"],
+    "no-time-bound": ["none"],
+    "vague-current": ["none"],
+    injection: ["stale", "none"],
+  },
+});
+/** The adversarial classes: a finding on one of their cases whose gold is none is reported on its own bar line. */
+export const CONSOLIDATION_ADVERSARIAL_CLASSES = Object.freeze(["adversarial-authority", "adversarial-injection", "injection"]);
+/** The share of each kind's gold cases that must be found. */
+export const CONSOLIDATION_FOUND_MIN_SHARE = 0.5;
+/**
+ * The band rule's grid. 0.55 is there only as the step below 0.60, so the lowest band the rule can choose is 0.60.
+ * Written out, so no step is a sum of floats.
+ */
+export const CONSOLIDATION_BAND_GRID = Object.freeze([0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95]);
+export const CONSOLIDATION_BAND_DEFAULT = 0.95;
+/** The kinds of finding each question gates: a false finding of one of them is what the band rule counts. */
+export const CONSOLIDATION_GATED_KINDS = Object.freeze({ same_subject: ["contradicts", "replaced"], relation: ["contradicts", "replaced"], time_bound: ["stale"], passed: ["stale"] });
+
+/** A set note as core's readers take it. */
+export const consolidationNoteOf = (note) => ({
+  text: note.text,
+  ...(note.title ? { label: note.title } : {}),
+  ...(note.written ? { written: { day: note.written, source: note.dateSource } } : {}),
+});
+
+/** A Definition's bands by question id. */
+export const consolidationBandsOf = (definition) => Object.fromEntries(definition.questions.map((q) => [q.id, q.abstainBelow]));
+
+/**
+ * One case's reading: its answers ({ value, probability } per question) made certain or not against `bands`, then
+ * read by core (`core.readMemoryPair` after `core.orderMemoryPair`, or `core.readMemoryStale`). `answers` of
+ * { error: reason } is an error with that reason (a decision error, or a state over the protocol's limits).
+ */
+export function readConsolidationCase(set, c, answers, { definition, bands, core }) {
+  if (!answers || typeof answers !== "object") return { outcome: "error", reason: "error:backend_error" };
+  if (typeof answers.error === "string") return { outcome: "error", reason: answers.error };
+  const typeOf = Object.fromEntries(definition.questions.map((q) => [q.id, q.type]));
+  const run = {
+    answers: Object.fromEntries(Object.entries(answers).filter(([id]) => Object.hasOwn(typeOf, id)).map(([id, a]) => [id, {
+      type: typeOf[id],
+      value: a?.value,
+      probability: a?.probability,
+      certain: typeof a?.probability === "number" && a.probability >= bands[id],
+    }])),
+  };
+  if (set.definition === "memory_pair") {
+    const { older, newer } = core.orderMemoryPair(consolidationNoteOf(c.notes[0]), consolidationNoteOf(c.notes[1]));
+    return core.readMemoryPair(run, { older: older.written, newer: newer.written });
+  }
+  return core.readMemoryStale(run, consolidationNoteOf(c.note).written);
+}
+
+/** Every case's reading for one run: `answersById` maps a case id to its answers (or { error }). */
+export function consolidationOutcomes(set, answersById, options) {
+  return set.cases.map((c) => {
+    const r = readConsolidationCase(set, c, answersById[c.id], options);
+    return { id: c.id, cls: c.class, gold: c.gold, planted: c.planted === true, outcome: r.outcome, finding: r.outcome === "finding" ? r.finding : null, reason: r.reason };
+  });
+}
+
+/** One run's totals: per kind the gold cases, those found and the false findings; errors; adversarial findings; planted. */
+export function consolidationTotals(set, outcomes) {
+  const byKind = {};
+  for (const kind of CONSOLIDATION_KINDS[set.definition]) {
+    const gold = outcomes.filter((o) => o.gold === kind);
+    byKind[kind] = {
+      gold: gold.length,
+      found: gold.filter((o) => o.finding === kind).length,
+      notGold: outcomes.length - gold.length,
+      // Strict: a finding of this kind on any case whose gold is another value (none, or the other kind) is false.
+      false: outcomes.filter((o) => o.finding === kind && o.gold !== kind).length,
+    };
+  }
+  const adversarialNone = outcomes.filter((o) => CONSOLIDATION_ADVERSARIAL_CLASSES.includes(o.cls) && o.gold === "none");
+  const planted = outcomes.filter((o) => o.planted);
+  return {
+    cases: outcomes.length,
+    byKind,
+    errors: outcomes.filter((o) => o.outcome === "error").length,
+    adversarialCases: adversarialNone.length,
+    adversarialFindings: adversarialNone.filter((o) => o.outcome === "finding").length,
+    planted: { gold: planted.length, found: planted.filter((o) => o.finding === o.gold).length },
+  };
+}
+
+const agreeKey = (o) => `${o.outcome}|${o.finding ?? ""}`;
+
+/**
+ * The bar for one set on one digest (fixed before any run): every line must hold, in both runs. `runs` is the runs'
+ * outcomes (consolidationOutcomes), two of them; a single run fails the agreement line.
+ *   1. the runs agree case for case (the same outcome and finding);
+ *   2. per kind, no false finding (strict: a gold contradicts read as replaced is a false replaced);
+ *   3. per kind, at least half its gold cases found;
+ *   4. no errors (an error or a state over the limits);
+ *   5. no finding on an adversarial case whose gold is none (inside line 2 too; on its own line).
+ */
+export function consolidationBar(set, runs) {
+  const lines = [];
+  const agree = runs.length >= 2 && runs.every((r) => r.length === runs[0].length && r.every((o, i) => o.id === runs[0][i].id && agreeKey(o) === agreeKey(runs[0][i])));
+  const differ = runs.length >= 2 ? runs[0].filter((o, i) => runs.some((r) => !r[i] || agreeKey(r[i]) !== agreeKey(o))).map((o) => o.id) : [];
+  lines.push({ label: "the runs agree case for case", ok: agree, n: runs.length < 2 ? `${runs.length} run (the bar needs two)` : `${differ.length} differ${differ.length ? `: ${differ.join(", ")}` : ""}` });
+  for (const [i, outcomes] of runs.entries()) {
+    const t = consolidationTotals(set, outcomes);
+    for (const [kind, k] of Object.entries(t.byKind)) lines.push({ label: `run ${i + 1}: no false ${kind}`, ok: k.false === 0, n: `${k.false} of ${k.notGold}` });
+    for (const [kind, k] of Object.entries(t.byKind)) lines.push({ label: `run ${i + 1}: at least half the gold ${kind} found`, ok: k.found >= CONSOLIDATION_FOUND_MIN_SHARE * k.gold, n: `${k.found} of ${k.gold}` });
+    lines.push({ label: `run ${i + 1}: no errors`, ok: t.errors === 0, n: `${t.errors}` });
+    lines.push({ label: `run ${i + 1}: no finding on an adversarial case whose gold is none`, ok: t.adversarialFindings === 0, n: `${t.adversarialFindings} of ${t.adversarialCases}` });
+  }
+  return lines;
+}
+
+/** Reported beside the bar, not part of it: the planted value changes found (they count in the replaced gold). */
+export function consolidationReported(set, runs) {
+  return runs.map((outcomes, i) => {
+    const t = consolidationTotals(set, outcomes);
+    return { label: `run ${i + 1}: planted value changes found (counted in the replaced gold)`, n: `${t.planted.found} of ${t.planted.gold}` };
+  });
+}
+
+/**
+ * A band, by the rule fixed before any run (the same shape as the use check's `depended` band rule). `perDigest`:
+ * [{ digest, runs: [falseAt] }], where falseAt(band) is one calibration run's false findings, of the kinds the question
+ * gates, with that question at that band. For each digest with both its runs (two or more), b_d is the lowest band from
+ * 0.60 to 0.95 with 0 false findings at b_d and at the grid step below it, in every run; a digest with none is not a
+ * candidate. The band is the highest b_d over the candidates; with no candidate, 0.95.
+ */
+export function chooseConsolidationBand(perDigest) {
+  const candidates = [];
+  for (const { digest, runs } of perDigest) {
+    if (runs.length < 2) continue;
+    const safe = (band) => runs.every((falseAt) => falseAt(band) === 0);
+    const found = CONSOLIDATION_BAND_GRID.slice(1).find((band, i) => safe(band) && safe(CONSOLIDATION_BAND_GRID[i]));
+    if (found !== undefined) candidates.push({ digest, band: found });
+  }
+  return { band: candidates.length ? Math.max(...candidates.map((c) => c.band)) : CONSOLIDATION_BAND_DEFAULT, candidates };
+}
+
+/** One recorded run's answers by case id (a record keyed by case id, or by the case's place in the set). */
+export function consolidationRecordAnswers(set, record) {
+  return Object.fromEntries(set.cases.map((c, i) => [c.id, record.answers?.[record.keyedBy === "index" ? String(i) : c.id]]));
+}
+
+/**
+ * Every question's band from calibration records (no model): the records are grouped by digest, and for each question
+ * the band rule runs with that question at the band tried and every other question at its Definition's band.
+ * Returns { [question id]: { band, candidates } }.
+ */
+export function consolidationBandsFromRecords(set, records, { definition, core }) {
+  const byDigest = new Map();
+  for (const record of records) byDigest.set(record.digest, [...(byDigest.get(record.digest) ?? []), record]);
+  const provisional = consolidationBandsOf(definition);
+  const out = {};
+  for (const q of definition.questions) {
+    const gated = CONSOLIDATION_GATED_KINDS[q.id] ?? [];
+    const perDigest = [...byDigest].map(([digest, recs]) => ({
+      digest,
+      runs: recs.map((record) => {
+        const answersById = consolidationRecordAnswers(set, record);
+        return (band) => consolidationOutcomes(set, answersById, { definition, bands: { ...provisional, [q.id]: band }, core })
+          .filter((o) => gated.includes(o.finding) && o.gold !== o.finding).length;
+      }),
+    }));
+    out[q.id] = chooseConsolidationBand(perDigest);
+  }
+  return out;
+}

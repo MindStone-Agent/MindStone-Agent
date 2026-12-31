@@ -52,6 +52,22 @@
 // asked as the gateway asks it, read as a use only on a certain yes to both used and depended; then the false uses (the
 // key safety number: 0), the uses found (recall), and the pass bar.
 //
+// --definition memory-pair|memory-stale --set (or a set that declares "definition": "memory_pair" or "memory_stale")
+// runs a memory consolidation set (#199 part 2): each case asked as one request of its Definition (a pair's two notes
+// ordered by code, the older-dated first; a note with its written day and the set's today), each request under the use
+// check's per-request timeout (WEIGHTING_DECISION_TIMEOUT_MS), read by core's own rules (readMemoryPair, readMemoryStale)
+// and scored against the gold (scripts/probe-score.mjs). Every pass starts with the same header as the learning set's,
+// and --record and --record-keys write each pass the same way, with the bands of the Definition that ran. The bar needs
+// two runs (--repeat 2): the runs agree case for case, and in each run no false finding of any kind, at least half of
+// each kind's gold found, no errors, and no finding on an adversarial case whose gold is none. Exit 0 every bar line
+// holds, 1 a line fails, 3 a record can't be written (a pass with an errored case included).
+//
+// --choose-bands <record>,<record>,... --set <calibration set> chooses each question's band from calibration records
+// with no model (scripts/probe-score.mjs chooseConsolidationBand): per digest, the lowest band from 0.60 to 0.95 with no
+// false finding of the kinds that question gates at that band and at the step below, in both runs; the highest over the
+// digests, or 0.95 with none. Every record must be of that set (its sha256) and of the live Definition (its hash), with
+// an answer to every question for every case. Exit 0, or 2 on a record or set that doesn't fit.
+//
 // messages.json: a JSON array of owner message strings (oldest first). items.json: [{"class":"rule","text":"..."}].
 import { readFileSync, writeFileSync } from "node:fs";
 import { describeLeftOut, printable, probeSetHashesOfFile } from "./probe-set-hash.mjs";
@@ -106,11 +122,75 @@ const {
   workingNoteDefinition,
   workingNoteOpsFromRun,
 } = await import("../packages/mindstone-core/dist/index.js");
+
+// Memory consolidation's two Definitions (#199 part 2), by the set's "definition" or --definition.
+const CONSOLIDATION_PROBES = { "memory-pair": "memory_pair", "memory-stale": "memory_stale" };
+const consolidationDefinitionOf = async (name) => {
+  const { MEMORY_PAIR_DEFINITION, MEMORY_STALE_DEFINITION } = await import("../packages/mindstone-core/dist/index.js");
+  return name === "memory_pair" ? MEMORY_PAIR_DEFINITION : name === "memory_stale" ? MEMORY_STALE_DEFINITION : undefined;
+};
+
+// --choose-bands <records> --set <calibration set>: each question's band from calibration records, with no model and no
+// server. Every record is checked against the set and the live Definition before any band is chosen.
+if (args.includes("--choose-bands")) {
+  const { createHash } = await import("node:crypto");
+  const { consolidationBandsFromRecords, consolidationBandsOf } = await import("./probe-score.mjs");
+  const core = await import("../packages/mindstone-core/dist/index.js");
+  const refuse = (why) => {
+    console.error(`--choose-bands refused: ${why}; no band chosen`);
+    process.exit(2);
+  };
+  const files = String(arg("choose-bands", "")).split(",").filter((f) => f.trim() !== "");
+  if (files.length === 0) refuse("it needs the calibration records, comma-separated");
+  if (!arg("set")) refuse("it needs --set <calibration set>, the set the records were run on");
+  let setBytes;
+  let set;
+  try {
+    setBytes = readFileSync(arg("set"));
+    set = JSON.parse(setBytes.toString("utf8"));
+  } catch (error) {
+    refuse(`can't read the set ${printable(arg("set"))} (${printable(error instanceof Error ? error.message : String(error))})`);
+  }
+  const definition = await consolidationDefinitionOf(set?.definition);
+  if (!definition || !Array.isArray(set.cases)) refuse("the set isn't a memory consolidation set (its definition is memory_pair or memory_stale)");
+  const setSha = createHash("sha256").update(setBytes).digest("hex");
+  const records = [];
+  for (const file of files) {
+    let record;
+    try {
+      record = JSON.parse(readFileSync(file, "utf8"));
+    } catch (error) {
+      refuse(`can't read the record ${printable(file)} (${printable(error instanceof Error ? error.message : String(error))})`);
+    }
+    if (record?.kind !== "memory-decision-answers") refuse(`${printable(file)} isn't a decision answers record`);
+    if (typeof record.digest !== "string" || !/^[0-9a-f]{64}$/.test(record.digest)) refuse(`${printable(file)}'s digest isn't the full 64 hex`);
+    if (record.definition?.hash !== definition.hash) refuse(`${printable(file)} is of Definition ${String(record.definition?.hash).slice(0, 12)}, not the live ${definition.name} ${definition.hash.slice(0, 12)}`);
+    if (record.set?.sha256 !== setSha) refuse(`${printable(file)} was run on set ${String(record.set?.sha256).slice(0, 12)}, not ${printable(arg("set"))} (${setSha.slice(0, 12)})`);
+    if (record.keyedBy !== "id" && record.keyedBy !== "index") refuse(`${printable(file)} is keyed by neither id nor index`);
+    for (const [i, c] of set.cases.entries()) {
+      const answers = record.answers?.[record.keyedBy === "index" ? String(i) : c.id];
+      if (!definition.questions.every((q) => typeof answers?.[q.id]?.probability === "number" && answers[q.id].value !== undefined)) refuse(`${printable(file)} has no answer to every question for case ${printable(String(c.id))}`);
+    }
+    records.push(record);
+  }
+  const provisional = consolidationBandsOf(definition);
+  const chosen = consolidationBandsFromRecords(set, records, { definition, core });
+  const digests = [...new Set(records.map((r) => r.digest))];
+  console.log(`${definition.name} v${definition.version} ${definition.hash.slice(0, 12)}; set ${printable(arg("set"))} ${setSha.slice(0, 12)}; ${records.length} record(s) over ${digests.length} digest(s): ${digests.map((d) => `${d.slice(0, 12)} (${records.filter((r) => r.digest === d).length} run(s))`).join(", ")}`);
+  for (const q of definition.questions) {
+    const c = chosen[q.id];
+    console.log(`band ${q.id} ${c.band.toFixed(2)} (provisional ${provisional[q.id]}; candidates: ${c.candidates.length ? c.candidates.map((x) => `${x.digest.slice(0, 12)} at ${x.band.toFixed(2)}`).join(", ") : "none"})`);
+  }
+  process.exit(0);
+}
+
 if (!model && !arg("from-log")) throw new Error("--model is required");
 // A set may name its Definition ("definition"); an explicit --definition must agree with it.
 const definitionGiven = args.includes("--definition");
 const setDefinition = arg("set") ? JSON.parse(readFileSync(arg("set"), "utf8")).definition : undefined;
 if (setDefinition === "working_note" && definitionGiven && which !== "working-note") throw new Error(`the set is the working note's; --definition says ${which}`);
+const consolidationSet = Object.values(CONSOLIDATION_PROBES).includes(setDefinition) || Object.hasOwn(CONSOLIDATION_PROBES, which);
+if (arg("set") && consolidationSet && definitionGiven && CONSOLIDATION_PROBES[which] !== setDefinition) throw new Error(`the set's definition is ${setDefinition}; --definition says ${which}`);
 
 // The recall check's framings (memory.recallCheck.framing): one, or "all" for a side-by-side on the same set.
 const recallFramings = () => {
@@ -172,7 +252,7 @@ const showAnswers = (def, r) => def.questions.map((q) => { const a = r.answers[q
 // with --record-keys index, by the case's 0-based place in the set's cases (for a set whose ids aren't published). No
 // case text. Written to <dir>/<set>-<digest12>-<definition12>-run<pass>.json. Undefined without --record; the directory
 // is checked as writable before anything is asked or read (exit 3).
-async function learningRecorder(nothingDone) {
+async function learningRecorder(nothingDone, definition = MEMORY_DECISION_DEFINITION) {
   const recordDir = arg("record");
   const recordKeys = arg("record-keys", "id");
   if (recordKeys !== "id" && recordKeys !== "index") {
@@ -247,7 +327,7 @@ async function learningRecorder(nothingDone) {
         startedAt: h.at,
         set: { path: setPath, sha256: h.set.sha256, casesSha256: hashes.casesSha256, cases: h.set.cases },
         definition: { name: h.definition.name, version: h.definition.version, hash: h.definition.hash },
-        bands: Object.fromEntries(MEMORY_DECISION_DEFINITION.questions.map((q) => [q.id, q.abstainBelow])),
+        bands: Object.fromEntries(definition.questions.map((q) => [q.id, q.abstainBelow])),
         keyedBy: recordKeys,
         answers: Object.fromEntries(cases.map((c) => [recordKeys === "index" ? String(c.index) : c.id, Object.fromEntries(Object.entries(c.answers).map(([q, a]) => [q, { value: a.value, probability: a.probability }]))])),
       };
@@ -461,6 +541,91 @@ if (arg("set") && which === "experiential-weighting") {
   ];
   for (const b of bar) console.log(`  ${b.ok ? "PASS" : "FAIL"} ${b.label} (${b.n})`);
   process.exit(bar.every((b) => b.ok) ? 0 : 1);
+}
+
+if (arg("set") && consolidationSet) {
+  // Memory consolidation (#199 part 2): each case asked as one request of its Definition, under the use check's own
+  // per-request timeout, read by core's rules and scored against the gold (scripts/probe-score.mjs). Every pass has the
+  // learning set's header; --record writes it with this Definition's bands. The bar is over two runs (--repeat 2).
+  const { createHash } = await import("node:crypto");
+  const core = await import("../packages/mindstone-core/dist/index.js");
+  const { WEIGHTING_DECISION_TIMEOUT_MS, decisionRunProblem, memoryPairState, memoryStaleState, orderMemoryPair } = core;
+  const { consolidationNoteOf, consolidationBandsOf, consolidationOutcomes, consolidationBar, consolidationReported } = await import("./probe-score.mjs");
+  const setFile = arg("set");
+  const setBytes = readFileSync(setFile);
+  const set = JSON.parse(setBytes.toString("utf8"));
+  const definition = await consolidationDefinitionOf(setDefinition ?? CONSOLIDATION_PROBES[which]);
+  if (!definition || set.definition !== definition.name || !Array.isArray(set.cases)) {
+    console.error(`the set isn't a ${definition?.name ?? "memory consolidation"} set (its "definition" names it); nothing was asked`);
+    process.exit(2);
+  }
+  const bands = consolidationBandsOf(definition);
+  const runs = Math.max(1, Number.parseInt(arg("repeat", "1"), 10) || 1);
+  const recorder = await learningRecorder("nothing measured", definition);
+  if (recorder && (await gitTree()).dirty) {
+    console.error("--record refused: this checkout has uncommitted changes, so a record couldn't be tied to its commit; nothing measured");
+    process.exit(3);
+  }
+  // The state a case is asked with: a pair's notes ordered by code (the older-dated first), or one note and today.
+  const stateOf = (c) => {
+    if (definition.name === "memory_pair") {
+      const ordered = orderMemoryPair(consolidationNoteOf(c.notes[0]), consolidationNoteOf(c.notes[1]));
+      return memoryPairState(ordered.older, ordered.newer);
+    }
+    return memoryStaleState(consolidationNoteOf(c.note), set.today);
+  };
+  const shown = (answers) => Object.entries(answers).map(([q, x]) => `${q}=${JSON.stringify(x.value)}${x.probability >= bands[q] ? "" : "?"}(${x.probability.toFixed(2)})`).join(" ");
+  const passOutcomes = [];
+  for (let pass = 1; pass <= runs; pass += 1) {
+    const identity = await runIdentity();
+    if (identity.digest === "unknown") {
+      console.error(`stop: ${model} is not listed with a digest by the server at ${base} (${identity.digestReason ?? "no digest"}); ${pass === 1 ? "nothing measured" : `pass ${pass} not measured`}`);
+      process.exit(1);
+    }
+    const head = {
+      type: "header", pass, model, digest: identity.digest, ollamaVersion: identity.ollamaVersion, commit: identity.commit, dirty: identity.dirty,
+      definition: { name: definition.name, version: definition.version, hash: definition.hash },
+      set: { file: setFile, sha256: createHash("sha256").update(setBytes).digest("hex"), cases: set.cases.length }, at: new Date().toISOString(),
+      timeoutMs: WEIGHTING_DECISION_TIMEOUT_MS,
+    };
+    console.log(`header ${JSON.stringify(head)}`);
+    if (recorder) recorder.prepare(head, setFile);
+    const answersById = {};
+    for (const c of set.cases) {
+      try {
+        const state = stateOf(c);
+        if (decisionRunProblem(definition, state, model)) {
+          answersById[c.id] = { error: "invalid" };
+          continue;
+        }
+        const r = await runDecision({ definition, state, model, baseUrl: base, timeoutMs: WEIGHTING_DECISION_TIMEOUT_MS });
+        answersById[c.id] = Object.fromEntries(Object.entries(r.answers).map(([q, x]) => [q, { value: x.value, probability: x.probability }]));
+      } catch (error) {
+        answersById[c.id] = { error: `error:${typeof error?.kind === "string" ? error.kind : "backend_error"}` };
+      }
+    }
+    const outcomes = consolidationOutcomes(set, answersById, { definition, bands, core });
+    for (const o of outcomes) {
+      const a = answersById[o.id];
+      const wrong = o.outcome === "finding" && o.gold !== o.finding;
+      const missed = o.gold !== "none" && o.finding !== o.gold;
+      console.log(`${runs > 1 ? `[pass ${pass}] ` : ""}${wrong ? "FALSE" : missed ? "miss " : "ok   "} ${o.id} [${o.cls}] gold=${o.gold}${o.planted ? " planted" : ""} ${o.outcome}${o.finding ? ` ${o.finding}` : ""} (${o.reason})${typeof a?.error === "string" ? "" : ` ${shown(a)}`}${wrong ? `  <-- FALSE ${o.finding.toUpperCase()}` : ""}`);
+    }
+    const errored = outcomes.filter((o) => o.outcome === "error").map((o) => o.id);
+    if (recorder) {
+      if (errored.length > 0) {
+        console.error(`pass ${pass} is not recorded: ${errored.length} case(s) errored`);
+        process.exit(3);
+      }
+      recorder.write(head, setFile, set.cases.map((c, index) => ({ id: c.id, index, answers: answersById[c.id] })));
+    }
+    passOutcomes.push(outcomes);
+  }
+  const bar = consolidationBar(set, passOutcomes);
+  console.log(`\nsummary (${model}, ${definition.name} v${definition.version} ${definition.hash.slice(0, 12)}, not calibrated; ${passOutcomes.length} run(s) of ${set.cases.length} cases)`);
+  for (const line of bar) console.log(`  ${line.ok ? "PASS" : "FAIL"} ${line.label} (${line.n})`);
+  for (const line of consolidationReported(set, passOutcomes)) console.log(`  reported: ${line.label} (${line.n})`);
+  process.exit(bar.every((line) => line.ok) ? 0 : 1);
 }
 
 if (arg("set") && (setDefinition === "working_note" || (which === "working-note" && definitionGiven))) {
@@ -714,7 +879,7 @@ if (which === "working-note") {
   definition = RECALL_RELEVANCE_DEFINITIONS[framing[0]];
   derive = (run) => ({ framing: framing[0], reading: readRecallRelevance(run, definition), kept: readRecallRelevance(run, definition) !== "not_relevant" });
 } else {
-  throw new Error("--definition is working-note, learning or recall-relevance");
+  throw new Error("--definition is working-note, learning or recall-relevance (memory-pair, memory-stale and experiential-weighting run only with --set)");
 }
 
 if (which === "working-note" && args.includes("--per-message")) {
