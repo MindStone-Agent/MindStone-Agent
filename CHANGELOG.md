@@ -20,6 +20,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 - **Implicit learning leaves quoted lines and attached files out of what it reads (#317).** Lines that start with `>`, the Console's attached-file block and the gateway's notes for an attachment are left out of what the learning decision and the memory writer read, by one shared function (`ownerWordsForDecision`). A message with no typed words left, or whose file block can't be told apart from what was typed, asks nothing (`skipped_owner_words`, with the reason). The writer is told that words the owner passed on from someone else are recorded by no kind. `scripts/probe-decision.mjs` reads a message the same way. Implicit learning stays off by default.
   - `npm run smoke:memory-learning` (U1, U20 to U24, G17, G17b) and `npm run smoke:decision` (D13d) cover it; `npm run smoke:owner-words-mutation` undoes each rule and must fail the row named for it.
 
+### Fixed
+- **The working-note smoke's CHANGELOG row passes after a release (#888).** WP8 in `scripts/smoke-working-note.sh` read the working-note probe set's entry from Unreleased alone, so the 0.3.24-beta release, which moved that entry into its own section, turned the smoke red. It now finds the entry under Unreleased or in the released section that holds it, through `scripts/lib/changelog-sections.mjs`, which `scripts/check-local-provider-key-fix-docs.mjs` now uses too. `npm run check:changelog-readers`, now part of README's "Before merge" command, fails when a code file under `scripts/` names the Unreleased heading itself, or names `CHANGELOG.md` without importing that helper (a short list names the files that mention it without reading it), and its `--selftest` shows it firing on seeded scripts.
+
 ## [0.3.24-beta] - 2026-12-30
 
 Tested with **MindStone Console 0.2.19-beta**.
