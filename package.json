@@ -91,6 +91,7 @@
     "check:api-error-codes": "node scripts/check-api-error-codes.mjs --selftest",
     "check:mutation-anchors": "./scripts/check-mutation-anchors.sh",
     "check:port-listeners": "./scripts/check-port-listeners.sh",
+    "check:changelog-readers": "node scripts/check-changelog-readers.mjs --selftest",
     "check:agent-file-paths": "node scripts/check-agent-file-paths.mjs",
     "smoke:mutation-anchors-check": "./scripts/smoke-mutation-anchors-check.sh",
     "smoke:console-identity-old-gateway": "./scripts/smoke-console-identity-old-gateway.sh",
