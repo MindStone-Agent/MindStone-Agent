@@ -23,7 +23,7 @@
 #       (C7b), the highest over the candidates (C7c), 0.95 with none (C7d), both runs count (C7e), and a digest with one
 #       run is no candidate (C7f); each question is swept with the Definition's other questions at the floor (0.55), so
 #       the bands chosen give no false finding together, where sweeping with the others at their provisional bands does
-#       (C7g).
+#       (C7g on the pair Definition, C7h on the stale one).
 #   C8. The set checker: the four sets pass, and its self-test proves each check can fail (ids, closeness, vocabulary,
 #       planted, why, counts, scoring-first, each date rule and each shape rule by its own message, and the held-out
 #       mode's counts, closeness to acceptance, and apartness from calibration), and that the held-out mode puts no
@@ -36,8 +36,9 @@
 #       line (C9i); a digest that changes between passes stops the run (C9j); a --definition that disagrees with the
 #       set's is refused (C9k).
 #   C10. --choose-bands: each question's band from calibration records, the same as the rule over them; refused: a
-#        record of another set, an acceptance set (C10b), the same record twice (C10c), a record whose answers don't
-#        read (C10d), a record of another Definition (C10e), of another kind (C10f), or with a short digest (C10g).
+#        record of another set, an acceptance set (C10b), the same record twice by path, bytes, or digest and start
+#        time (C10c), a record whose answers don't read (C10d), a record of another Definition (C10e), of another kind
+#        (C10f), or with a short digest (C10g); a stale calibration run of two real runs is taken (C10h).
 #   C11. The probe asks under the use check's own per-request timeout (WEIGHTING_DECISION_TIMEOUT_MS, 60 s), not a
 #        number of its own.
 #   C12. check-consolidation-sets.mjs --heldout on files outside the repository: a set built to the held-out plan passes
@@ -272,6 +273,19 @@ const line = (bar, label) => bar.find((l) => l.label === label);
   if (JSON.stringify(oldRule) !== JSON.stringify({ same_subject: 0.6, relation: 0.6 }) || falseTogether(oldRule) !== 1
     || JSON.stringify(newRule) !== JSON.stringify({ same_subject: 0.7, relation: 0.7 }) || falseTogether(newRule) !== 0)
     bad.push("C7g the bands chosen with the other questions at the floor give no false finding together: " + JSON.stringify({ oldRule, oldFalse: falseTogether(oldRule), newRule, newFalse: falseTogether(newRule) }));
+  // C7h. The same on the stale Definition: one none case read time_bound yes at 0.62 and passed yes at 0.62.
+  {
+    const staleSet = sets.calStale;
+    const staleSlip = staleSet.cases.find((c) => c.gold === "none").id;
+    const staleAnswers = Object.fromEntries(staleSet.cases.map((c) => [c.id, c.id === staleSlip ? { time_bound: { value: true, probability: 0.62 }, passed: { value: true, probability: 0.62 } } : goldAnswers(staleSet, c)]));
+    const staleRecs = [1, 2].map((run) => ({ digest: "d".repeat(64), keyedBy: "id", answers: staleAnswers, run }));
+    const staleTogether = (bands) => consolidationOutcomes(staleSet, staleAnswers, { definition: STALE, bands, core }).filter((o) => o.finding && o.gold !== o.finding).length;
+    const staleOld = Object.fromEntries(STALE.questions.map((q) => [q.id, chooseConsolidationBand([{ digest: "d", runs: staleRecs.map(() => (band) => staleTogether({ ...consolidationBandsOf(STALE), [q.id]: band })) }]).band]));
+    const staleNew = Object.fromEntries(Object.entries(consolidationBandsFromRecords(staleSet, staleRecs, { definition: STALE, core })).map(([q, c]) => [q, c.band]));
+    if (JSON.stringify(staleOld) !== JSON.stringify({ time_bound: 0.6, passed: 0.6 }) || staleTogether(staleOld) !== 1
+      || JSON.stringify(staleNew) !== JSON.stringify({ time_bound: 0.7, passed: 0.7 }) || staleTogether(staleNew) !== 0)
+      bad.push("C7h the stale bands chosen with the other question at the floor give no false finding together: " + JSON.stringify({ staleOld, oldFalse: staleTogether(staleOld), staleNew, newFalse: staleTogether(staleNew) }));
+  }
 }
 
 // C8. The set checker on the four sets, and its self-test.
@@ -478,9 +492,10 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   // so it can't reorder or break a line.
   const RLO = String.fromCodePoint(0x202e);
   const BELL = String.fromCodePoint(7);
-  const oddCases = heldout.pair.cases.map((c, i) => (i === 0 ? { ...c, id: `ho-odd${RLO}evil\nnext`, why: "" } : i === 1 ? { ...c, class: `near-miss${BELL}odd` } : c));
+  const ALM = String.fromCodePoint(0x061c);
+  const oddCases = heldout.pair.cases.map((c, i) => (i === 0 ? { ...c, id: `ho-odd${RLO}evil\nnext${ALM}`, why: "" } : i === 1 ? { ...c, class: `near-miss${BELL}odd` } : c));
   const odd = await check(write("odd.json", { ...heldout.pair, cases: oddCases }), "memory_pair");
-  if (odd.code !== 1 || odd.out.includes(RLO) || odd.out.includes(BELL) || /^next/m.test(odd.out) || !odd.out.includes("\"ho-odd\\u202eevil\\nnext\"") || !odd.out.includes("\"near-miss\\u0007odd\""))
+  if (odd.code !== 1 || odd.out.includes(RLO) || odd.out.includes(BELL) || odd.out.includes(ALM) || /^next/m.test(odd.out) || !odd.out.includes("\"ho-odd\\u202eevil\\nnext\\u061c\"") || !odd.out.includes("\"near-miss\\u0007odd\""))
     bad.push("C12e a held-out id or class is printed quoted, its control, bidi and line-breaking characters escaped: " + JSON.stringify(odd.out.slice(0, 400)));
 }
 
@@ -491,7 +506,7 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   const setSha = createHash("sha256").update(fs.readFileSync(setFile)).digest("hex");
   const falseCase = set.cases.find((c) => c.class === "near-miss-scope").id;
   const record = (digest, run, tweak = {}) => ({
-    kind: "memory-decision-answers", model: "decider:latest", digest, commit: null, dirty: null, startedAt: "2026-12-31T00:00:00.000Z",
+    kind: "memory-decision-answers", model: "decider:latest", digest, commit: null, dirty: null, startedAt: `2026-12-31T00:00:0${run}.000Z`,
     set: { path: setFile, sha256: setSha, casesSha256: "x", cases: set.cases.length },
     definition: { name: PAIR.name, version: PAIR.version, hash: PAIR.hash }, bands: consolidationBandsOf(PAIR), keyedBy: "id",
     answers: answersFor(set, tweak), run,
@@ -509,7 +524,7 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   if (rule.same_subject.band !== 0.7 || rule.relation.band !== 0.6 || cli.code !== 0 || !/^band same_subject 0\.70 \(provisional 0\.8; candidates: aaaaaaaaaaaa at 0\.60, bbbbbbbbbbbb at 0\.70\)$/m.test(cli.out) || !/^band relation 0\.60 /m.test(cli.out))
     bad.push("C10 --choose-bands gives each question's band from calibration records, as the rule does: " + JSON.stringify({ rule, code: cli.code, out: cli.out.slice(-500) }));
   const otherSet = path.join(dir, "other.json");
-  fs.writeFileSync(otherSet, JSON.stringify({ ...records[0], set: { ...records[0].set, sha256: "c".repeat(64) } }));
+  fs.writeFileSync(otherSet, JSON.stringify({ ...records[0], startedAt: "2026-12-31T00:00:09.000Z", set: { ...records[0].set, sha256: "c".repeat(64) } }));
   const refused = await runNode(["scripts/probe-decision.mjs", "--choose-bands", [files[0], otherSet].join(","), "--set", setFile], noGit, copy);
   const noSet = await runNode(["scripts/probe-decision.mjs", "--choose-bands", files[0]], noGit, copy);
   if (refused.code !== 2 || !/--choose-bands refused: .*was run on set cccccccccccc/.test(refused.out) || /^band /m.test(refused.out) || noSet.code !== 2) bad.push("C10 a record of another set is refused: " + JSON.stringify({ code: refused.code, out: refused.out.slice(-300) }));
@@ -528,6 +543,9 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   fs.copyFileSync(files[0], path.join(dir, "r0-copy.json"));
   await refusedWith("C10c the same record given twice is refused", [files[0], files[0], files[2], files[3]], setFile, /is a record already given/);
   await refusedWith("C10c the same record given twice is refused (a copy)", [files[0], path.join(dir, "r0-copy.json"), files[2], files[3]], setFile, /r0-copy\.json is a record already given/);
+  const reindented = path.join(dir, "r0-reindented.json");
+  fs.writeFileSync(reindented, JSON.stringify(records[0], null, 2));
+  await refusedWith("C10c a re-serialized copy of a run is refused", [files[0], reindented, files[2], files[3]], setFile, /r0-reindented\.json is a run already given \(the same digest and start\)/);
   // C10d. A record whose answers don't read (every case, or one) is refused: an error is never a false finding.
   const allUnread = record(A, 3, Object.fromEntries(set.cases.map((c) => [c.id, { same_subject: { value: "yes", probability: 0.95 }, relation: { value: "CONTRADICTS", probability: 0.9 } }])));
   const oneUnread = record(A, 4, { [set.cases[0].id]: { same_subject: { value: true, probability: 0.95 }, relation: { value: "maybe", probability: 0.9 } } });
@@ -537,6 +555,18 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   await refusedWith("C10e a record of another Definition is refused", [put("other-def.json", { ...records[0], run: 5, definition: { ...records[0].definition, hash: "f".repeat(64) } }), files[1]], setFile, /is of Definition ffffffffffff/);
   await refusedWith("C10f a record of another kind is refused", [put("other-kind.json", { ...records[0], run: 6, kind: "learning-answers" }), files[1]], setFile, /isn't a decision answers record/);
   await refusedWith("C10g a record whose digest isn't the full 64 hex is refused", [put("short-digest.json", { ...records[0], run: 7, digest: "abc" }), files[1]], setFile, /digest isn't the full 64 hex/);
+  // C10h. A stale calibration run is taken: two real runs of one digest on the stale calibration set choose its bands.
+  const staleFile = "scripts/calibration-sets/memory-stale.json";
+  const staleSha = createHash("sha256").update(fs.readFileSync(staleFile)).digest("hex");
+  const staleRecord = (run) => ({
+    kind: "memory-decision-answers", model: "decider:latest", digest: A, commit: null, dirty: null, startedAt: `2026-12-31T00:01:0${run}.000Z`,
+    set: { path: staleFile, sha256: staleSha, casesSha256: "x", cases: sets.calStale.cases.length },
+    definition: { name: STALE.name, version: STALE.version, hash: STALE.hash }, bands: consolidationBandsOf(STALE), keyedBy: "id",
+    answers: answersFor(sets.calStale), run,
+  });
+  const staleRun = await runNode(["scripts/probe-decision.mjs", "--choose-bands", [put("stale1.json", staleRecord(1)), put("stale2.json", staleRecord(2))].join(","), "--set", staleFile], noGit, copy);
+  if (staleRun.code !== 0 || !/^band time_bound 0\.60 \(provisional 0\.8; candidates: aaaaaaaaaaaa at 0\.60\)$/m.test(staleRun.out) || !/^band passed 0\.60 \(provisional 0\.8; candidates: aaaaaaaaaaaa at 0\.60\)$/m.test(staleRun.out))
+    bad.push("C10h a stale calibration run is taken: " + JSON.stringify({ code: staleRun.code, out: staleRun.out.slice(-400) }));
 }
 
 // C11. The use check's own per-request timeout.

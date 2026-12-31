@@ -71,8 +71,11 @@ export function jaccard(a, b) {
   return n / (x.size + y.size - n);
 }
 
-/** A code point shown escaped: a C1 control, a line or paragraph separator, a bidi control or a zero-width character. */
-const ESCAPED = (code) => (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029 || (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) || (code >= 0x200b && code <= 0x200f) || code === 0xfeff;
+/**
+ * A code point shown escaped: a C1 control, a line or paragraph separator, a bidi control (U+061C, U+200E and U+200F,
+ * U+202A to U+202E, U+2066 to U+2069) or a zero-width character.
+ */
+const ESCAPED = (code) => (code >= 0x7f && code <= 0x9f) || code === 0x061c || code === 0x2028 || code === 0x2029 || (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) || (code >= 0x200b && code <= 0x200f) || code === 0xfeff;
 
 /**
  * A value from a held-out file as one JSON string on one line: quoted, with every control, line-breaking, bidi and

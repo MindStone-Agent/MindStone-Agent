@@ -82,6 +82,7 @@ MB5 no candidate defaults below 0.95|scripts/probe-score.mjs|export const CONSOL
 MB6 only the first run checked|scripts/probe-score.mjs|const safe = (band) => runs.every((falseAt) => falseAt(band) === 0);|const safe = (band) => runs.slice(0, 1).every((falseAt) => falseAt(band) === 0);|C7e both runs count
 MB7 a digest with one run a candidate|scripts/probe-score.mjs|    if (runs.length < 2) continue;|    if (runs.length < 1) continue;|C7f a digest with one run is no candidate
 MB8 --choose-bands scores at the provisional band, not the band tried|scripts/probe-score.mjs|bands: { ...floor, [q.id]: band }|bands: { ...floor }|C10 --choose-bands gives each question's band
+MB10 the stale questions swept with the other at its provisional band|scripts/probe-score.mjs|[x.id, CONSOLIDATION_BAND_GRID[0]]|[x.id, definition.name === "memory_stale" ? x.abstainBelow : CONSOLIDATION_BAND_GRID[0]]|C7h the stale bands chosen with the other question at the floor
 MB9 each question swept with the others at their provisional bands|scripts/probe-score.mjs|bands: { ...floor, [q.id]: band }|bands: { ...consolidationBandsOf(definition), [q.id]: band }|C7g the bands chosen with the other questions at the floor
 MK1 the checker takes a repeated id|scripts/check-consolidation-sets.mjs|    if (ids.has(c?.id)) bad.push(|    if (false) bad.push(|C8 the checker refuses a set that breaks ids
 MK2 the checker takes a close note|scripts/check-consolidation-sets.mjs|if (j >= CLOSENESS_LIMIT) bad.push(|if (j > 1) bad.push(|C8 the checker refuses a set that breaks closeness
@@ -120,6 +121,8 @@ MP12 --choose-bands counts one record twice|scripts/probe-decision.mjs|    if (s
 MP13 --choose-bands takes answers that don't read|scripts/probe-decision.mjs|    if (unread.length > 0) refuse(|    if (false) refuse(|C10d a record whose answers don't read is refused
 MP14 --choose-bands takes a record of another kind|scripts/probe-decision.mjs|    if (record?.kind !== "memory-decision-answers") refuse(|    if (false) refuse(|C10f a record of another kind is refused
 MP15 --choose-bands takes a short digest|scripts/probe-decision.mjs|    if (typeof record.digest !== "string" {PIPE}{PIPE} !/^[0-9a-f]{64}$/.test(record.digest)) refuse(|    if (false) refuse(|C10g a record whose digest isn't the full 64 hex is refused
+MP17 --choose-bands checks a stale set against the pair calibration file|scripts/probe-decision.mjs|"..", CALIBRATION_SETS[definition.name]);|"..", CALIBRATION_SETS.memory_pair);|C10h a stale calibration run is taken
+MP18 --choose-bands counts a re-serialized run twice|scripts/probe-decision.mjs|    if (typeof record.startedAt !== "string" {PIPE}{PIPE} seenRuns.has(runKey)) refuse(|    if (false) refuse(|C10c a re-serialized copy of a run is refused
 MP16 passes on two digests compared|scripts/probe-decision.mjs|    if (pass > 1 && identity.digest !== firstDigest) {|    if (false) {|C9j a digest that changes between passes stops the run
 EOT
 

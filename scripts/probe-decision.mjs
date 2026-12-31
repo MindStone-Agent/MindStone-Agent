@@ -68,7 +68,8 @@
 // false finding of the kinds that question gates at that band and at the step below, in both runs, with the
 // Definition's other questions held at the grid's floor (0.55); the highest over the digests, or 0.95 with none. The set
 // must be this checkout's calibration set for its Definition (an acceptance set is refused), and every record must be
-// of that set (its sha256) and of the live Definition (its hash), given once (the same path or bytes twice is refused),
+// of that set (its sha256) and of the live Definition (its hash), given once (the same path, the same bytes, or the same
+// digest and start time twice is refused),
 // with an answer that reads for every question of every case (a record with any case that reads as an error is
 // refused). Exit 0, or 2 on a record or set that doesn't fit.
 //
@@ -177,6 +178,7 @@ if (args.includes("--choose-bands")) {
   // Each run counts once: a record given twice, by the same path or with the same bytes, is refused.
   const seenPaths = new Set();
   const seenContents = new Set();
+  const seenRuns = new Set();
   const records = [];
   for (const file of files) {
     let record;
@@ -199,6 +201,11 @@ if (args.includes("--choose-bands")) {
     seenContents.add(contentSha);
     if (record?.kind !== "memory-decision-answers") refuse(`${printable(file)} isn't a decision answers record`);
     if (typeof record.digest !== "string" || !/^[0-9a-f]{64}$/.test(record.digest)) refuse(`${printable(file)}'s digest isn't the full 64 hex`);
+    // A run is its digest and its start time (each pass's header has its own): a re-serialized copy of a record has other
+    // bytes but the same run, so it's refused too.
+    const runKey = `${record.digest}|${record.startedAt}`;
+    if (typeof record.startedAt !== "string" || seenRuns.has(runKey)) refuse(`${printable(file)} is a run already given (the same digest and start); each run counts once`);
+    seenRuns.add(runKey);
     if (record.definition?.hash !== definition.hash) refuse(`${printable(file)} is of Definition ${String(record.definition?.hash).slice(0, 12)}, not the live ${definition.name} ${definition.hash.slice(0, 12)}`);
     if (record.set?.sha256 !== setSha) refuse(`${printable(file)} was run on set ${String(record.set?.sha256).slice(0, 12)}, not ${printable(arg("set"))} (${setSha.slice(0, 12)})`);
     if (record.keyedBy !== "id" && record.keyedBy !== "index") refuse(`${printable(file)} is keyed by neither id nor index`);
