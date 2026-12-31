@@ -33,6 +33,8 @@
 #   U7f-b. The cap counts live jobs only: while one job is held, its conversation sends 20 turns (19 superseded, each
 #          giving its place back at once); another conversation's turn is then checked, nothing is skipped_queue, and
 #          at most 2 jobs are live in the burst.
+#   U7f-c. At the cap (16 live jobs from 16 conversations, one running): a new conversation's turn is skipped_queue; a
+#          newer turn of a conversation whose job is waiting still fits, supersedes it and is checked.
 #   U7g. Timeouts: a decision request past its deadline is a DecisionError marked timedOut, and the check's event
 #        counts timeouts apart from (and among) its errors.
 #   U8c. The run decision (useCheckRunFor, pure) in each state with an injected table: off; on by hand on any digest;
@@ -43,11 +45,18 @@
 #       writers are free to switch.
 #   U8v. The switch fails closed, on tev1's digest with the real table: absent or exactly "default" runs by default,
 #        exactly true on by hand, and every other value (false, "false", "off", 0, 1, null, "", "true", "on",
-#        "Default", "default ", {}, []) is off; an unlisted value is carried for doctor's warning, the config's check
-#        refuses writing one (not one already in the file), and writing one is never free. The same for every level
-#        above it: memory.experientialWeighting or memory itself present but not a plain object (false, null, a
-#        string, a number, an array, true) reads off with its own reason, is refused when written, and neither writing
-#        it nor leaving it for the default is free.
+#        "Default", "default ", {}, []) is off; an unlisted value is carried for doctor's warning and the config's check
+#        refuses writing one (not one already in the file). The same for every level above it:
+#        memory.experientialWeighting or memory itself present but not a plain object (false, null, a string, a number,
+#        an array, true) reads off with its own reason and is refused by the config's check when written.
+#        The permission (the advanced-settings walk, changedPaths then isAdvancedChange, as PATCH /admin/config and the
+#        agents writes run it): a write under memory compares experientialWeightingSwitch on the config before and
+#        after; a change needs what an `enabled` change needs (to off free, to on unless it was on, to the default
+#        when it was off). From each malformed shape (memory false, [] or null; memory.experientialWeighting false,
+#        "off" or []) a write of a sibling key only (memory.autoRecall, or memory.experientialWeighting.readCounts or
+#        agentFeedback) moves off to the default and isn't free; the same write with enabled false is free. A sibling
+#        write that leaves the switch as it was (a well-formed level, or an enabled that isn't a boolean and stays) is
+#        free. An unlisted value, or a malformed level, written over on reads off, so it is free like false.
 #   U8b. The digest read (/api/tags, main's shared reader): a listed digest reads, a sha256: prefix taken off and the
 #        hex lowercased; a remote entry reads marked remote (U8c: the use check reads it as unreadable); a missing
 #        model, an HTTP error and a malformed digest don't. The measured table matches on the digest and the live Definition, bands and echo
@@ -93,6 +102,11 @@
 #        not_weightable, whether recall injected it, B's memory search showed it or B's memory read opened it, and no
 #        decision request carries its text; A's own turn counts it.
 #   G8. The admin API: the use check on needs the advanced permission; agentFeedback false removes the tool; doctor.
+#   G22. The switch's state rule over HTTP, an admin without the permission: PATCH /admin/config/memory from a
+#        malformed level (memory false or null; memory.experientialWeighting false, "off" or []) with a sibling key
+#        only is refused (403, file unchanged); with enabled false, or a sibling write that leaves the switch as it
+#        was, it is saved. PATCH /admin/agents/<id> with a malformed level in the file is saved (it writes nothing
+#        under memory).
 #   G20. The three states on the real path (the gateway's own table, nothing added): by default on an unmeasured digest
 #        the check stays off (no request, no event; with nothing measured the digest isn't even asked for), and so with
 #        /api/tags failing and with false; on, forced by hand, the check runs end to end on the same unmeasured digest
@@ -115,6 +129,8 @@
 #        hit the reply uses and depends on counts (via search, asked with the snippet shown); one it doesn't use
 #        doesn't; while the check runs a read is judged by it (a not-depended read doesn't count); with the check off a
 #        read counts as before (G3, G3b, G5c).
+#   G21f. With the check switched off, the agent's search and read still write memory_tool_found (tool and ids), and no
+#         check runs.
 #   G10. The person's helped through POST /admin/memory/feedback: GET /admin/conversations/<id>/memories lists the
 #        memory (injected, canMark); the click applies, logged as the owner's with its reason and audited without text;
 #        the next turn's recall event shows the target ahead, its recency at or below the plain one's.
@@ -687,6 +703,39 @@ for (const [label, settings] of [["critical", { critical: true }], ["evergreen",
   if (of(0) !== "checked" || of(20) !== "checked" || of(21) !== "checked" || tally.skipped_superseded !== 19 || tally.skipped_queue || maxLive > 2 || q.liveJobs !== 0) bad.push("U7f-b one conversation's burst doesn't fill the cap; another conversation's turn is checked: " + JSON.stringify({ x0: of(0), x20: of(20), y: of(21), tally, maxLive, liveAfter: q.liveJobs }));
 }
 
+// U7f-c. A newer turn of a conversation with a waiting job fits at the cap: c0's job is held (running), c1 to c15 each
+// queue one job (16 live, the cap). A turn from a new conversation (c16) is dropped (skipped_queue); a newer turn of c5
+// (whose job is waiting) still fits, supersedes c5's waiting job and is checked, and the live jobs stay at 16.
+{
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const asked = [];
+  const events = [];
+  const no = { type: "noul", value: false, probability: 0.95, certain: true };
+  const q = new ExperientialWeightingQueue({
+    decide: async ({ state }) => {
+      asked.push(String(state.memory));
+      if (String(state.memory).includes("held")) await gate;
+      return { answers: { used: no, depended: no, contradicted: no }, requests: 1 };
+    },
+    appendEvent: (ev) => events.push(ev),
+    paths,
+  });
+  const turn = (conv, n, text) => ({ config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } }, memory: { experientialWeighting: { enabled: true } } }, paths, sessionKey: `agent:default:u7fc-${conv}`, agentId: "default", runId: `r-u7fc-${n}`, userEntry: { id: `u-u7fc-${n}`, role: "user", text: "Which notes matter?" }, assistantEntry: { id: `a-u7fc-${n}`, role: "assistant", text: "These." }, callerKey: "install-owner", injected: [{ id: "memory:memory/ew-cand-12.md", sourceId: "memory:memory/ew-cand-12.md", chunkId: "memory:memory/ew-cand-12.md#0", kind: "custom", text }] });
+  q.enqueue(turn("c0", 0, "held note."));
+  for (let i = 0; i < 200 && asked.length < 1; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  for (let c = 1; c <= 15; c += 1) q.enqueue(turn(`c${c}`, c, `c${c} note.`));
+  const liveAtCap = q.liveJobs;
+  q.enqueue(turn("c16", 16, "c16 note."));
+  q.enqueue(turn("c5", 17, "c5 newer note."));
+  const liveAfterNewer = q.liveJobs;
+  release();
+  await q.idle();
+  const of = (n) => events.find((ev) => ev.runId === `r-u7fc-${n}`)?.metadata?.outcome;
+  if (liveAtCap !== 16 || of(16) !== "skipped_queue" || of(17) !== "checked" || of(5) !== "skipped_superseded" || liveAfterNewer !== 16 || q.liveJobs !== 0) bad.push("U7f-c at the cap, a newer turn of a conversation with a waiting job fits; a new conversation's doesn't: " + JSON.stringify({ liveAtCap, c16: of(16), c5newer: of(17), c5older: of(5), liveAfterNewer, liveAfter: q.liveJobs }));
+}
+
 // U7g. Timeouts: the decision client marks a request whose deadline ran out (timedOut), and the check's event counts
 // those apart (counts.timeouts) as well as among its errors.
 {
@@ -793,7 +842,9 @@ if (isAdvancedChange("memory.experientialWeighting.enabled", ew(undefined), ew(t
     if (listed !== (settings.unlistedSwitch === undefined) || (!listed && !/isn't true, false or "default"/.test(settings.reason ?? ""))) bad.push(`U8v enabled ${label}: an unlisted value is carried for doctor, a listed one isn't: ` + JSON.stringify(settings));
     const issues = validateMindStoneConfig(config).filter((i) => i.includes(P));
     if (listed === (issues.length > 0)) bad.push(`U8v enabled ${label}: the config's check ${listed ? "refused a listed value" : "should refuse an unlisted value"}: ` + JSON.stringify(issues));
-    if (!listed && (!isAdvancedChange(P, ew(value), ew(false)) || !isAdvancedChange(P, ew(value), {}))) bad.push(`U8v enabled ${label}: writing an unlisted value should never be free`);
+    // The permission follows the switch's state: an unlisted value reads off, so writing it is judged as writing off
+    // (free, from off or the default); the config's check above refuses it.
+    if (!listed && (isAdvancedChange(P, ew(value), ew(false)) || isAdvancedChange(P, ew(value), {}))) bad.push(`U8v enabled ${label}: writing an unlisted value reads off, so it is free like false`);
   }
   // "default" is the default: free from on or the default, not from off (false, or an unlisted value read as off).
   if (isAdvancedChange(P, ew("default"), ew(true)) || isAdvancedChange(P, ew("default"), {}) || isAdvancedChange(P, ew(undefined), ew("default"))) bad.push('U8v "default" from on or the default (and back) should be free');
@@ -819,10 +870,39 @@ if (isAdvancedChange("memory.experientialWeighting.enabled", ew(undefined), ew(t
     if (settings.unlistedSwitch === undefined || !(settings.reason ?? "").includes(`${level} is ${JSON.stringify(value)}, which isn't an object`)) bad.push(`U8v ${label}: its own reason, carried for doctor: ` + JSON.stringify(settings));
     if (!validateMindStoneConfig(config).some((i) => i === `${level} must be an object (or removed)`)) bad.push(`U8v ${label}: the config's check should refuse writing it: ` + JSON.stringify(validateMindStoneConfig(config)));
     if (validateMindStoneConfig(config, { before: config }).some((i) => i.includes("must be an object"))) bad.push(`U8v ${label}: already in the file, it shouldn't block an unrelated save`);
-    if (free(config, { routing: decider, memory: { experientialWeighting: { enabled: true } } }) || free(config, { routing: decider })) bad.push(`U8v ${label}: writing it should not be free`);
+    // Written over on, it reads off: free, like writing false (the config's check refuses writing it).
+    if (!free(config, { routing: decider, memory: { experientialWeighting: { enabled: true } } })) bad.push(`U8v ${label}: written over on, it reads off, so it is free like false`);
     for (const next of [{ routing: decider, memory: { experientialWeighting: { enabled: "default" } } }, { routing: decider, memory: { experientialWeighting: {} } }, { routing: decider }]) {
       if (free(next, config)) bad.push(`U8v leaving ${label} for the default should not be free (it was off): ` + JSON.stringify(next));
     }
+  }
+  // A write of sibling keys only (no `enabled` path in the walk) out of each malformed shape moves the switch from off to
+  // the default: not free. With enabled false in the same write the switch stays off: free.
+  const siblingCases = [
+    ...[false, [], null].map((value) => [`memory ${JSON.stringify(value)}`, { routing: decider, memory: value }, { routing: decider, memory: { autoRecall: false } }, { routing: decider, memory: { autoRecall: false, experientialWeighting: { enabled: false } } }]),
+    ...[false, "off", []].flatMap((value) => [
+      [`memory.experientialWeighting ${JSON.stringify(value)} (readCounts)`, { routing: decider, memory: { experientialWeighting: value } }, { routing: decider, memory: { experientialWeighting: { readCounts: true } } }, { routing: decider, memory: { experientialWeighting: { readCounts: true, enabled: false } } }],
+      [`memory.experientialWeighting ${JSON.stringify(value)} (agentFeedback)`, { routing: decider, memory: { experientialWeighting: value } }, { routing: decider, memory: { experientialWeighting: { agentFeedback: false } } }, { routing: decider, memory: { experientialWeighting: { agentFeedback: false, enabled: false } } }],
+    ]),
+  ];
+  for (const [label, before, sibling, siblingOff] of siblingCases) {
+    const walked = changedPaths(before, sibling);
+    if (walked.some((p) => p.endsWith(".enabled")) || walked.length === 0) bad.push(`U8v ${label}: the sibling write's paths should name no enabled key: ` + JSON.stringify(walked));
+    if (experientialWeightingSwitch(before) !== "off" || experientialWeightingSwitch(sibling) !== "default") bad.push(`U8v ${label}: the sibling write moves the switch from off to the default`);
+    if (free(sibling, before)) bad.push(`U8v ${label}: a write of a sibling key only moves off to the default, so it isn't free: ` + JSON.stringify(walked));
+    if (!free(siblingOff, before)) bad.push(`U8v ${label}: the same write with enabled false keeps the switch off, so it is free`);
+  }
+  // A sibling write that leaves the switch as it was is free: a well-formed level (off, the default, on by hand), and an
+  // enabled that isn't a boolean, which stays and reads off before and after.
+  const unchangedCases = [
+    ["enabled false", { routing: decider, memory: { autoRecall: true, experientialWeighting: { enabled: false } } }, { routing: decider, memory: { autoRecall: false, experientialWeighting: { enabled: false } } }],
+    ["the default", { routing: decider, memory: { autoRecall: true, experientialWeighting: {} } }, { routing: decider, memory: { autoRecall: false, experientialWeighting: { readCounts: true } } }],
+    ["on by hand", { routing: decider, memory: { experientialWeighting: { enabled: true } } }, { routing: decider, memory: { experientialWeighting: { enabled: true, readCounts: false } } }],
+    ['enabled "off" (not a boolean)', { routing: decider, memory: { autoRecall: true, experientialWeighting: { enabled: "off" } } }, { routing: decider, memory: { autoRecall: false, experientialWeighting: { enabled: "off" } } }],
+  ];
+  for (const [label, before, after] of unchangedCases) {
+    if (experientialWeightingSwitch(before) !== experientialWeightingSwitch(after)) bad.push(`U8v ${label}: the case should leave the switch as it was`);
+    if (!free(after, before)) bad.push(`U8v ${label}: a sibling write that leaves the switch as it was is free: ` + JSON.stringify(changedPaths(before, after).filter((p) => isAdvancedChange(p, after, before))));
   }
 }
 
@@ -2185,6 +2265,15 @@ await chat(`Read it.\nM-CALL mindstone_memory_read {"id":"${KAYAK_RACK}"}`, { co
 await waitFor(() => eventsOf("ew-g11e", "memory_experiential_weighting").length > 0, 10000);
 const e11e = eventsOf("ew-g11e", "memory_experiential_weighting").at(-1)?.metadata;
 if (viaOf(e11e, KAYAK_RACK)?.via !== "read" || viaOf(e11e, KAYAK_RACK)?.outcome !== "counted" || fm("ew-kayak-rack.md").hits !== "2") bad.push("G21 aread the check finds used counts: " + JSON.stringify({ memories: e11e?.memories, hits: fm("ew-kayak-rack.md").hits }));
+// G21f. With the check switched off, the agent's search and read still leave their memory_tool_found event (the one
+// onFound writes it on every turn; only the candidates wait for a turn the check could judge).
+setConfig((c) => { c.memory.experientialWeighting = { enabled: false }; });
+await chat(`Find it.\nM-CALL mindstone_memory_search {"query":"kayak rack straps"}`, { conv: "ew-g21f-search" });
+await chat(`Read it.\nM-CALL mindstone_memory_read {"id":"${TENT}"}`, { conv: "ew-g21f-read" });
+await waitFor(() => eventsOf("ew-g21f-search", "memory_tool_found").length > 0 && eventsOf("ew-g21f-read", "memory_tool_found").length > 0, 5000);
+const f21s = eventsOf("ew-g21f-search", "memory_tool_found").at(-1)?.metadata;
+const f21r = eventsOf("ew-g21f-read", "memory_tool_found").at(-1)?.metadata;
+if (f21s?.tool !== "search" || !f21s.ids?.length || f21r?.tool !== "read" || !f21r.ids?.includes(TENT) || eventsOf("ew-g21f-search", "memory_experiential_weighting").length || eventsOf("ew-g21f-read", "memory_experiential_weighting").length) bad.push("G21f with the check off, search and read still write memory_tool_found (and no check runs): " + JSON.stringify({ search: f21s, read: f21r }));
 setConfig((c) => { c.memory.autoRecall = true; delete c.memory.experientialWeighting; });
 
 // G8. The admin API and doctor.
@@ -2208,6 +2297,39 @@ let doc2 = "";
 try { doc2 = execFileSync("./scripts/mindstone", ["doctor"], { encoding: "utf8", env: process.env }); } catch (error) { doc2 = String(error.stdout ?? ""); }
 fs.writeFileSync(statePath, goodState);
 if (!/Experiential weighting is paused: its state file can't be read/.test(doc2.replace(/\n\s+/g, " "))) bad.push("G8 doctor should say weighting is paused on an unreadable state: " + doc2.split("\n").filter((l) => /xperiential/.test(l)).join(" | "));
+
+// G22. The switch's state rule over HTTP, through both surfaces that run the advanced-settings walk, for an admin
+// without the permission. PATCH /admin/config/memory: from a malformed level, a write of a sibling key only moves the
+// switch from off to the default and is refused (403, the file unchanged); the same write with enabled false, and a
+// sibling write that leaves the switch as it was, are saved. PATCH /admin/agents/<id> (agents-write.ts; it writes
+// nothing under memory, so it can't move the switch): with a malformed level in the file, an agent change is saved.
+{
+  const memoryBefore = readConfig().memory;
+  const rows = [
+    ["memory.experientialWeighting false, readCounts only", (c) => { c.memory.experientialWeighting = false; }, { experientialWeighting: { readCounts: true } }, 403],
+    ['memory.experientialWeighting "off", readCounts only', (c) => { c.memory.experientialWeighting = "off"; }, { experientialWeighting: { readCounts: true } }, 403],
+    ["memory.experientialWeighting [], agentFeedback only", (c) => { c.memory.experientialWeighting = []; }, { experientialWeighting: { agentFeedback: false } }, 403],
+    ["memory false, autoRecall only", (c) => { c.memory = false; }, { autoRecall: false }, 403],
+    ["memory null, autoRecall only", (c) => { c.memory = null; }, { autoRecall: false }, 403],
+    ["memory.experientialWeighting false, readCounts with enabled false", (c) => { c.memory.experientialWeighting = false; }, { experientialWeighting: { readCounts: true, enabled: false } }, 200],
+    ['enabled "off" (not a boolean), autoRecall only: the switch stays off', (c) => { c.memory.experientialWeighting = { enabled: "off" }; }, { autoRecall: false }, 200],
+    ["enabled false, autoRecall only: the switch stays off", (c) => { c.memory.experientialWeighting = { enabled: false }; }, { autoRecall: false }, 200],
+    ["the default (no experientialWeighting), readCounts and autoRecall: the switch stays the default", (c) => { delete c.memory.experientialWeighting; }, { autoRecall: false, experientialWeighting: { readCounts: true } }, 200],
+  ];
+  for (const [label, arrange, body, want] of rows) {
+    setConfig((c) => { c.memory = { ...memoryBefore, autoRecall: true }; delete c.memory.experientialWeighting; arrange(c); });
+    const fileBefore = JSON.stringify(readConfig().memory);
+    const res = await patch(body);
+    const unchanged = JSON.stringify(readConfig().memory) === fileBefore;
+    if (res.status !== want || (want === 403 && !unchanged) || (want === 200 && unchanged)) bad.push(`G22 PATCH /admin/config/memory, ${label}: want ${want}: ` + JSON.stringify({ status: res.status, body: res.body, unchanged }));
+  }
+  setConfig((c) => { c.memory = { ...memoryBefore, experientialWeighting: false }; });
+  const listed = await fetch(`${process.env.BASE}/admin/agents`, { headers: adminAs("admin-a") }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) }));
+  const agent = listed.body?.agents?.[0];
+  const agentRes = agent ? await fetch(`${process.env.BASE}/admin/agents/${encodeURIComponent(agent.id)}`, { method: "PATCH", headers: { ...adminAs("admin-a"), "if-match": agent.etag }, body: JSON.stringify({ purpose: "Keeps the trail and gear notes in order." }) }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) })) : undefined;
+  if (!agent || agentRes?.status !== 200 || readConfig().memory?.experientialWeighting !== false) bad.push("G22 PATCH /admin/agents/<id> with a malformed level in the file: the agent change is saved, the level left as it was: " + JSON.stringify({ listed: listed.status, agent: agent?.id, res: agentRes }));
+  setConfig((c) => { c.memory = memoryBefore; });
+}
 
 const rejected = records().filter((r) => r.rejected);
 if (rejected.length) bad.push("the stub refused requests: " + JSON.stringify(rejected));

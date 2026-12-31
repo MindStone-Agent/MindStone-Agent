@@ -201,7 +201,8 @@ for (const intervals of byConversation.values()) {
 p(`health: events ${checks.length} (${[...outcomes].sort().map(([k, n]) => `${k} ${n}`).join(", ") || "none"}); requests ${sum((m) => m.requests)}; errors ${sum((m) => m.counts?.errors)}; timeouts ${sum((m) => m.counts?.timeouts)}`);
 // The denominator: every turn the check was due on, and what became of it. A turn replaced by a newer one of its
 // conversation (skipped_superseded) or dropped at the queue's cap (skipped_queue) was not checked: both count here,
-// beside the requests that timed out.
+// beside the requests that timed out. Both fail closed (no hit); a replaced turn's reads count as reads, and a dropped
+// turn's reads are not counted.
 const outcomeCount = (outcome) => outcomes.get(outcome) ?? 0;
 const queueDropped = outcomeCount("skipped_queue");
 const replaced = outcomeCount("skipped_superseded");

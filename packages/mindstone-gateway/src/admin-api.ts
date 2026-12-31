@@ -24,9 +24,7 @@ import {
   type MindStoneConfig,
   BUILT_IN_MINDSTONE_PROFILES,
   isSetupIncomplete,
-  useCheckSwitchListed,
-  useCheckSwitchOf,
-  useCheckMalformedParent,
+  experientialWeightingSwitch,
 } from "@mindstone-agent/core";
 
 /** A refusal's `code` (#845): admin_api_disabled (404), admin_credential_required (401) or admin_role_required (403). */
@@ -476,18 +474,16 @@ const autoRecallOffOrUnchanged: Check = (value, previous) =>
 /** An opt-in that is off when absent: off (false or removed) is free, leaving it on is free, on from off is not. */
 const optInOffOrUnchanged: Check = (value, previous) => value === false || value === undefined || (value === true && previous === true);
 /**
- * A switch whose absence (or "default") means the per-digest default, which can be on (#199 part 1: the use check on a
- * measured decision model's digest): false is free; true needs the permission unless it was already on; the default
- * (removed, or "default") is free unless it was off, since leaving off can turn it on. The previous value is read as
- * the check reads it, so an unlisted value there counts as off. A value the docs don't list isn't free (and the
- * config's own check refuses it).
+ * The use check's switch (#199 part 1), by its state as the check reads it (experientialWeightingSwitch): whether moving
+ * it from `before` to `next` is free. Off is free; on needs the permission unless it was on; the default (which can be
+ * on, on a measured decision model's digest) needs it when it was off. isAdvancedChange applies it to every write under
+ * memory, comparing the switch on the config before and after the write.
  */
-const perModelDefaultOffOrUnchanged: Check = (value, previous) => {
-  if (!useCheckSwitchListed(value)) return false;
-  const next = useCheckSwitchOf(value);
-  const before = useCheckSwitchOf(previous);
+function switchStateChangeFree(next: "on" | "off" | "default", before: "on" | "off" | "default"): boolean {
   return next === "off" || (next === "on" && before === "on") || (next === "default" && before !== "off");
-};
+}
+/** The switch's own key: its change is judged by the switch's state in isAdvancedChange, so the key adds no rule. */
+const judgedBySwitchState: Check = () => true;
 /**
  * The web tools are on unless `enabled` is false (#342), so a missing value is on: turning them off is
  * free, and so is keeping them on; anything that turns them on from off (true, null, or removing the
@@ -620,9 +616,10 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // How the recall check asks (#317 PR C): which Definition, not whether anything is sent, so it is free.
   { pattern: "memory.recallCheck.framing", value: oneOf("direct", "useful", "two_question") },
   // Experiential weighting (#188, #199 part 1): the automatic use check sends the owner's typed words, the reply and
-  // the memories the turn showed the agent to the local decision model. Absent, it runs on a measured digest only;
-  // false is free; true, or removing an explicit false, needs the permission.
-  { pattern: "memory.experientialWeighting.enabled", value: perModelDefaultOffOrUnchanged },
+  // the memories the turn showed the agent to the local decision model. Absent, it runs on a measured digest only.
+  // Its permission is judged in isAdvancedChange by the switch's state before and after the write (any write under
+  // memory), not by this key: to off is free; to on, or to the default from off, needs the permission.
+  { pattern: "memory.experientialWeighting.enabled", value: judgedBySwitchState },
   // The default-on writers (a memory read counts as a use; the agent's memory_feedback tool) send nothing anywhere:
   // changing either is free.
   { pattern: "memory.experientialWeighting.readCounts", value: isBool },
@@ -710,11 +707,14 @@ export function isAdvancedChange(path: string, nextConfig: unknown, previousConf
     const next = valueAt(nextConfig, "routing.availableModels");
     return !(next === undefined || modelAllowlist({ routing: { availableModels: next as string[] } }).kind === "list");
   }
-  // The use check's switch (#199 part 1): a level above it that isn't an object reads as off, so the leaf rule reads the
-  // switch as the check does. Writing such a level isn't free, and leaving one (it was off) is judged as leaving off.
-  if (path === "memory.experientialWeighting.enabled") {
-    if (useCheckMalformedParent(nextConfig)) return true;
-    if (useCheckMalformedParent(previousConfig)) return !perModelDefaultOffOrUnchanged(valueAt(nextConfig, path), false);
+  // The use check's switch (#199 part 1): a write under memory computes experientialWeightingSwitch on the config before
+  // and after it. If they differ, the write needs exactly the permission an `enabled` change needs (switchStateChangeFree:
+  // to off is free; to on needs it unless it was on; to the default needs it when it was off, since the default can be
+  // on). Which keys the write names doesn't enter into it; a write that leaves the switch as it was isn't refused here.
+  if (path === "memory" || path.startsWith("memory.")) {
+    const before = experientialWeightingSwitch(previousConfig as MindStoneConfig | undefined);
+    const after = experientialWeightingSwitch(nextConfig as MindStoneConfig | undefined);
+    if (after !== before && !switchStateChangeFree(after, before)) return true;
   }
   const rule = SAFE_SETTINGS.find((candidate) => matchesPattern(candidate.pattern, path));
   if (!rule) return true;
