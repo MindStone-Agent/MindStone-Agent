@@ -43,7 +43,7 @@ const SETS = {
 };
 // What each set's --cases-hash names as left out (each fragment must appear).
 const LEFT_OUT = {
-  learning: ["about (top level)", "scoring (top level)", "why x1 (cases[].why x1)"],
+  learning: ["about (top level)", "scoring (top level)", "why x37 (cases[].why x37)"],
   "working-note": ["about (top level)", "scoring (top level)", "why x92 (", "cases[].why x37", "cases[].add[].why x33", "cases[].allow[].why x13", "cases[].close[].why x5", "cases[].duplicate[].why x4"],
   "use-check": ["description (top level)", "why x42 (cases[].why x42)"],
   recall: ["about (top level)", "why x235 (cases[].candidates[].why x235)"],

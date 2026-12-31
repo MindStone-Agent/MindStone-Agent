@@ -38,7 +38,8 @@
 #        none for a pass with an errored case or a --record that can't be written (D13e).
 #        --from-log: the same records rebuilt from a scored run's --log, byte for byte, refused on a Definition hash
 #        that isn't the log's, a digest short of 64 hex, a dirty tree, the bands' file changed since the logged commit, one certain flag or kept
-#        kind that doesn't follow, or an errored case (D13f).
+#        kind that doesn't follow, an errored case, or a set that isn't the one a pass read, pass 2's alone included
+#        (D13f); a refusal writes no pass.
 #   D14. The implicit_learning entry in the measured-digest table: its bands are the live Definition's, and its dev records
 #        re-scored against the set give its counts, the same verdict per case in both passes.
 #   D10. The byte budget: 12 messages of 2,000 CJK characters (and JSON escapes) fit under 65,536 bytes by a
@@ -937,6 +938,8 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   // A set file that isn't the one the run read (its sha256 another): nothing is written, pass 1 included.
   fs.writeFileSync(path.join(repo, "scripts/probe-sets/other.json"), fs.readFileSync("scripts/probe-sets/learning.json", "utf8") + "\n");
   await refusedWith("a set that isn't the run's is refused", (ls) => { ls.filter((l) => l.type === "header").forEach((h) => { h.set.file = "scripts/probe-sets/other.json"; }); return ls; }, /the set scripts\/probe-sets\/other\.json isn't the one pass 1 read/);
+  // Only pass 2 read another set (its sha256 another): pass 1 matches, and it isn't written either.
+  await refusedWith("a second pass from another set is refused, pass 1 included", (ls) => { ls.find((l) => l.type === "header" && l.pass === 2).set.sha256 = "0".repeat(64); return ls; }, /the set scripts\/probe-sets\/learning\.json isn't the one pass 2 read/);
   // A dirty tree, then the bands' file changed (and committed) since the logged commit.
   fs.appendFileSync(path.join(repo, "scripts/probe-sets/learning.json"), "\n");
   const dirtyDir = dirIn("dirty");

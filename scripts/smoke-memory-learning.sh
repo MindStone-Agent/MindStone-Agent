@@ -1000,14 +1000,17 @@ if (onceCheck?.severity !== "pass" || !/decider-once passed the gateway's probe/
 // measured-digest table, is validated by the gate and then asked nothing; the event names its digest, the measured model
 // and the fix. Back on a measured model, the next turn learns at once.
 setConfig((c) => { c.routing.backgroundDecisionModel = "stub/tev1:latest"; });
+// The learned-memory route (the Console's learning panel reads it) says whether learning runs on the configured model.
+const learned19 = async () => (await fetch(`${process.env.BASE}/admin/memory/learned`, { headers: admin }).then((r) => r.json())).decisionModel?.learning;
+// Read before any turn on this model, so nothing is held: the route reads the digest status itself.
+const l19first = await learned19();
+if (l19first?.support !== "unsupported" || l19first.digest !== "7e5700000000") bad.push("G19 the learned route, read before any turn on the model: " + JSON.stringify(l19first));
 const before19 = records().length;
 const g19 = await chat("LEARN-FACT the owner's boat is green");
 const e19 = await waitDecision(g19.conv);
 const sent19 = records().slice(before19).filter((r) => r.role === "decision");
 if (e19?.metadata?.outcome !== "skipped_unsupported_model" || e19.metadata.support !== "unsupported" || e19.metadata.digest !== "7e5700000000" || JSON.stringify(e19.metadata.measured) !== '["nimble:latest 6aa3fde96874"]'
   || e19.metadata.suggested !== "nimble:latest" || !/Set routing\.backgroundDecisionModel to nimble:latest \(measured\)/.test(e19.text ?? "") || sent19.length) bad.push("G19 an unmeasured digest is asked nothing, and the event names the measured model: " + JSON.stringify({ m: e19?.metadata, text: e19?.text, sent: sent19.length }));
-// The learned-memory route (the Console's learning panel reads it) says whether learning runs on the configured model.
-const learned19 = async () => (await fetch(`${process.env.BASE}/admin/memory/learned`, { headers: admin }).then((r) => r.json())).decisionModel?.learning;
 const l19 = await learned19();
 if (l19?.support !== "unsupported" || l19.digest !== "7e5700000000" || JSON.stringify(l19.measured) !== '["nimble:latest 6aa3fde96874"]' || l19.suggested !== "nimble:latest") bad.push("G19 the learned route, an unmeasured digest: " + JSON.stringify(l19));
 // Doctor says the same: learning is off for this model, with the fix naming the measured one.
