@@ -16,7 +16,7 @@
  * of their own; a feature doesn't pass one, and no caller does today. The shared table's entries, their groups and their
  * parameters are frozen all the way down (freezeMeasuredDigests), so nothing changes an entry after it is built.
  */
-import { ollamaModelDigest, type OllamaDigestReading } from "./model.js";
+import { ollamaModelDigest, ollamaServerVersion, type OllamaDigestReading, type OllamaVersionReading } from "./model.js";
 
 export type MeasuredDigest = {
   /** The feature measured, for example "experiential_weighting". */
@@ -144,6 +144,14 @@ export function measuredDigestFor(digest: string | undefined, group: string, liv
 /** Reads a model's digest from its Ollama (/api/tags; /api/show carries none): the one digest reader features share. */
 export function readModelDigest(target: { baseUrl: string; model: string }, options: { timeoutMs?: number; fetchImpl?: typeof fetch } = {}): Promise<OllamaDigestReading> {
   return ollamaModelDigest({ baseUrl: target.baseUrl, model: target.model, timeoutMs: options.timeoutMs ?? 3_000, ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}) });
+}
+
+/**
+ * Reads the Ollama server's version (/api/version at the decisions' server root), for a recorded run to name: the one
+ * version reader, beside the one digest reader, by the same request rules (ollamaServerVersion).
+ */
+export function readModelServerVersion(target: { baseUrl: string }, options: { timeoutMs?: number; fetchImpl?: typeof fetch } = {}): Promise<OllamaVersionReading> {
+  return ollamaServerVersion({ baseUrl: target.baseUrl, timeoutMs: options.timeoutMs ?? 3_000, ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}) });
 }
 
 /**

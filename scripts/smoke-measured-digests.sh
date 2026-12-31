@@ -22,7 +22,10 @@
 #        is not measured, and implicit_learning's other digests are unsupported; with a table, measured, unsupported (naming what is
 #        measured), and unreadable for a digest that can't be read, one not read, and a remote entry.
 #   MD5. One reader: scripts/probe-decision.mjs reads the digest through readModelDigest and builds no /api/tags request
-#        of its own (the working-note smoke's WP3 runs its digest rules end to end).
+#        of its own (the working-note smoke's WP3 runs its digest rules end to end); its server version through
+#        readModelServerVersion, with no /api/version request of its own.
+#   MD6. The version reader (readModelServerVersion): the decisions' server root, a 2xx only, no redirect followed, and
+#        the version read as data (a short printable string); not ok, with the reason, otherwise.
 # Binds no fixed port.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,7 +38,7 @@ node --input-type=module <<'JS'
 import fs from "node:fs";
 import { createServer } from "node:http";
 const core = await import("./packages/mindstone-core/dist/index.js");
-const { readModelDigest, ollamaModelDigest, measuredDigestFor, measuredDigestsOf, measuredDigestStatus, measuredDigestStatusText, freezeMeasuredDigests, MEASURED_DIGESTS } = core;
+const { readModelDigest, readModelServerVersion, ollamaModelDigest, measuredDigestFor, measuredDigestsOf, measuredDigestStatus, measuredDigestStatusText, freezeMeasuredDigests, MEASURED_DIGESTS } = core;
 const bad = [];
 const D = "7954dce22bc6c29c3b119656207681d12cb34434fed7caa086bfbc919bef0740";
 const E = "6aa3fde96874d5d9f03306e795016e232610aaa5f19efcb107bf9311c712ccd9";
@@ -189,7 +192,40 @@ const table = [entryOf()];
 // MD5. One reader.
 {
   const src = fs.readFileSync("scripts/probe-decision.mjs", "utf8");
-  if (!/readModelDigest\(\{ baseUrl: base, model \}/.test(src) || /api\/tags`/.test(src) || /fetch\([^\n]*api\/tags/.test(src) || /serverJson\(\s*["'`]\/api\/tags/.test(src)) bad.push("MD5 probe-decision.mjs should read the digest through readModelDigest and ask /api/tags nothing itself");
+  if (!/readModelDigest\(\{ baseUrl: base, model \}/.test(src) || /api\/tags`/.test(src) || /ollamaServerRoot\(/.test(src)) bad.push("MD5 probe-decision.mjs should read the digest through readModelDigest and ask /api/tags nothing itself");
+  if (!/readModelServerVersion\(\{ baseUrl: base \}/.test(src) || /api\/version`/.test(src)) bad.push("MD5 probe-decision.mjs should read the server's version through readModelServerVersion and build no /api/version request itself");
+}
+
+// MD6. The one version reader (readModelServerVersion): /api/version at the decisions' server root (a base with /v1
+// reads the root's, not /v1/api/version), a 2xx only, no redirect followed, and the version read as data (a non-empty
+// printable string of at most 64 characters); anything else is not ok, with the reason. The server root comes back
+// either way.
+{
+  let mode = "full";
+  const elsewhere = createServer((req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ version: "9.9.9-elsewhere" })); });
+  await new Promise((resolve) => elsewhere.listen(0, "127.0.0.1", resolve));
+  const server = createServer((req, res) => {
+    const send = (status, text) => { res.writeHead(status, { "content-type": "application/json" }); res.end(text); };
+    if (req.url !== "/api/version") return send(404, JSON.stringify({ version: "404-body" }));
+    if (mode === "redirect") { res.writeHead(302, { location: `http://127.0.0.1:${elsewhere.address().port}/api/version` }); res.end(); return; }
+    const bodies = { full: { version: "0.40.21" }, 203: { version: "0.40.21" }, 500: { version: "0.40.21" }, missing: {}, number: { version: 40 }, empty: { version: "" }, long: { version: "1".repeat(65) }, control: { version: "0.40\n21" } };
+    if (mode === "nonjson") return send(200, "0.40.21");
+    return send(mode === "500" ? 500 : mode === "203" ? 203 : 200, JSON.stringify(bodies[mode]));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const root = `http://127.0.0.1:${server.address().port}`;
+  for (const m of ["full", "203"]) {
+    mode = m;
+    const r = await readModelServerVersion({ baseUrl: `${root}/v1` });
+    if (!r.ok || r.version !== "0.40.21" || r.serverRoot !== root) bad.push(`MD6 ${m}: the root's version through a /v1 base: ` + JSON.stringify(r));
+  }
+  for (const m of ["500", "redirect", "nonjson", "missing", "number", "empty", "long", "control"]) {
+    mode = m;
+    const r = await readModelServerVersion({ baseUrl: `${root}/v1` });
+    if (r.ok || !r.reason || r.serverRoot !== root) bad.push(`MD6 ${m} should not read a version: ` + JSON.stringify(r));
+  }
+  await new Promise((resolve) => server.close(resolve));
+  await new Promise((resolve) => elsewhere.close(resolve));
 }
 
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }

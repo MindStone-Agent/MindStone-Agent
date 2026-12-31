@@ -32,8 +32,8 @@
 // --set runs a labelled probe set (the learning decision): per case the answers, the kinds kept, pass or fail
 // (strict: every expected kind kept and nothing outside expect and allowExtra; scripts/probe-score.mjs) and the
 // kinds over and under, then the pass bar. --reply-for replaces one case's reply. Each pass starts with a header (the
-// model's digest from /api/tags by the shared reader, which must list it with 12 or more hex digits, and /api/version,
-// both on the decisions' server root with no redirect followed; the commit and whether the tree is dirty, both null outside a git
+// model's digest from /api/tags by the shared reader, which must list it with 12 or more hex digits, and the server's
+// version by the shared version reader, both on the decisions' server root with no redirect followed; the commit and whether the tree is dirty, both null outside a git
 // repo; the Definition's hash; the set's sha256); --log <file> writes it all as JSONL; --repeat N
 // runs the set N times and exits 2 when a case's kept kinds, pass or guard result differ between passes.
 // --record <dir> writes each pass as one numbers-only record, <set>-<digest12>-<definition12>-run<pass>.json: the
@@ -97,8 +97,8 @@ const {
   recallRelevanceState,
   memoryDecisionFromRun,
   memoryDecisionStateWithinLimits,
-  ollamaServerRoot,
   readModelDigest,
+  readModelServerVersion,
   runDecision,
   WORKING_NOTE_ADD_MAX,
   workingNoteDecisionInput,
@@ -118,17 +118,6 @@ const recallFramings = () => {
   if (!RECALL_CHECK_FRAMINGS.includes(f)) throw new Error(`--framing is ${RECALL_CHECK_FRAMINGS.join(", ")} or all`);
   return [f];
 };
-// One GET on the server root the decisions go to, for the server's version a recorded run names: the JSON of a 2xx
-// answer within 10 s, else null. No redirect is followed (as the decision client follows none).
-const serverJson = async (path) => {
-  try {
-    const response = await fetch(`${ollamaServerRoot(base)}${path}`, { redirect: "error", signal: AbortSignal.timeout(10_000) });
-    if (!response.ok) return null;
-    return await response.json();
-  } catch {
-    return null;
-  }
-};
 // The model's digest as the server lists it, by the shared reader (core decision/measured-digests.ts, readModelDigest):
 // GET /api/tags on the same server root the decisions go to, a 2xx only, no redirect followed, and hex only (at least 12
 // digits after an optional sha256: prefix), so a recorded run names the weights it measured: the whole hex digest,
@@ -136,16 +125,16 @@ const serverJson = async (path) => {
 // both use it.
 const listedDigest = async () => {
   const reading = await readModelDigest({ baseUrl: base, model }, { timeoutMs: 10_000 });
-  return reading.ok ? reading.digest : "unknown";
+  return reading.ok ? { digest: reading.digest } : { digest: "unknown", reason: reading.reason };
 };
 // The working note's line names the digest's first 12 digits, as `ollama list` does.
 const modelDigest = async () => {
-  const digest = await listedDigest();
+  const { digest } = await listedDigest();
   return digest === "unknown" ? digest : digest.slice(0, 12);
 };
-// What a recorded run measured, read in one place: the digest (listedDigest), the server's version (GET /api/version
-// through serverJson; null when it can't be read), and the commit and whether the tracked tree is dirty (both null
-// outside a git repo).
+// What a recorded run measured, read in one place: the digest (listedDigest, with the reader's reason when it can't be
+// read), the server's version (the shared version reader, readModelServerVersion; null when it can't be read), and the
+// commit and whether the tracked tree is dirty (both null outside a git repo). The runner builds no server request.
 const runIdentity = async () => {
   const { execFileSync } = await import("node:child_process");
   const { dirname } = await import("node:path");
@@ -157,13 +146,14 @@ const runIdentity = async () => {
       return null;
     }
   };
-  const digest = await listedDigest();
-  const version = (await serverJson("/api/version"))?.version;
-  const ollamaVersion = typeof version === "string" ? version : null;
+  const { digest, reason: digestReason } = await listedDigest();
+  const version = await readModelServerVersion({ baseUrl: base }, { timeoutMs: 10_000 });
+  const ollamaVersion = version.ok ? version.version : null;
   const commit = git("rev-parse", "HEAD");
   const status = commit === null ? null : git("status", "--porcelain", "--untracked-files=no");
   return {
     digest,
+    digestReason,
     ollamaVersion,
     commit,
     dirty: status === null ? null : status !== "",
@@ -551,7 +541,7 @@ if (arg("set")) {
   const header = async (pass) => {
     const id = await runIdentity();
     if (id.digest === "unknown") {
-      console.error(`stop: ${model} is not listed with a digest by ${ollamaServerRoot(base)}/api/tags (or the answer wasn't JSON in a 2xx within 10 s, was a redirect, or its digest isn't 12 or more hex digits); ${pass === 1 ? "nothing measured" : `pass ${pass} not measured`}`);
+      console.error(`stop: ${model} is not listed with a digest by the server at ${base} (${id.digestReason ?? "no digest"}); ${pass === 1 ? "nothing measured" : `pass ${pass} not measured`}`);
       process.exit(1);
     }
     const h = {
