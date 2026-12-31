@@ -2380,12 +2380,12 @@ function decisionModelStatus(config: MindStoneConfig | undefined): Record<string
 }
 
 /** The gate's own state for doctor, when the doctor's probe can't finish in time. */
-function decisionGateDoctorState(config: MindStoneConfig | undefined): { ok: boolean; refused?: boolean; error?: string; fix?: string; notChecked?: boolean; fromGateway?: boolean; calibrated: false; support?: MeasuredDigestStatus } {
+function decisionGateDoctorState(config: MindStoneConfig | undefined): { ok: boolean; refused?: boolean; error?: string; fix?: string; notChecked?: boolean; fromGateway?: boolean; calibrated: false; support?: MeasuredDigestStatus; supportAt?: number } {
   const settings = memoryLearningSettings(config);
   const held = decisionGate.refusal(settings.decision);
-  // Learning's digest status as last read (none read yet: not checked).
-  const lastRead = memoryLearning.lastSupport(settings.decision)?.status;
-  const support = lastRead ? { support: lastRead } : {};
+  // Learning's digest status as last read, with when it was read (none read yet: not checked).
+  const lastRead = memoryLearning.lastSupport(settings.decision);
+  const support = lastRead ? { support: lastRead.status, supportAt: lastRead.at } : {};
   if (held) return { ok: false, refused: true, error: held.reason, ...(held.fix ? { fix: held.fix } : {}), calibrated: false, ...support };
   if (decisionGate.validated(settings.decision)) return { ok: true, fromGateway: true, calibrated: false, ...support };
   return { ok: false, notChecked: true, calibrated: false, ...support };

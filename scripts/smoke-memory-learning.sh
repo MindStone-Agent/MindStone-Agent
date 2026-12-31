@@ -1052,7 +1052,7 @@ setConfig((c) => { c.routing.backgroundDecisionModel = "stub/decider-once"; });
 const gOnce = await chat("LEARN-NONE the gateway validates decider-once");
 await waitDecision(gOnce.conv);
 const onceCheck = await consoleLearning();
-if (onceCheck?.severity !== "pass" || !/decider-once passed the gateway's probe/.test(onceCheck.detail ?? "")) bad.push("G11 the Console's doctor, the gateway's own validation: " + JSON.stringify(onceCheck));
+if (onceCheck?.severity !== "pass" || !/decider-once passed the gateway's probe/.test(onceCheck.detail ?? "") || !/digest 6aa3fde96874 passed learning's measurement[^|]*\(read at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\)/.test(onceCheck.detail ?? "")) bad.push("G11 the Console's doctor, the gateway's own validation: " + JSON.stringify(onceCheck));
 // G19. Learning runs only on a measured digest: tev1:latest, whose digest (the stub's 7e57...01) has no entry in the
 // measured-digest table, is validated by the gate and then asked nothing; the event names its digest, the measured model
 // and the fix. Back on a measured model, the next turn learns at once.

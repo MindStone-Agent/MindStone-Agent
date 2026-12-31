@@ -534,7 +534,10 @@ if (onNone.asked || onNone.model !== undefined) bad.push("D9 onboarding without 
 const dPending = doctorFor(cfg("ollama/tev1:latest"), { ok: false, notChecked: true, calibrated: false });
 if (dPending?.severity !== "info" || !/not checked yet/.test(dPending.detail) || /not reachable/.test(dPending.detail) || !/not calibrated/.test(dPending.detail)) bad.push("D9 doctor, a probe it couldn't wait for: " + JSON.stringify(dPending));
 const dGate = doctorFor(cfg("ollama/tev1:latest"), { ok: true, fromGateway: true, calibrated: false });
-if (dGate?.severity !== "pass" || !/passed the gateway's probe/.test(dGate.detail)) bad.push("D9 doctor, the gateway's own validation: " + JSON.stringify(dGate));
+if (dGate?.severity !== "pass" || !/passed the gateway's probe/.test(dGate.detail) || /read at/.test(dGate.detail)) bad.push("D9 doctor, the gateway's own validation: " + JSON.stringify(dGate));
+// A digest status the gateway read earlier (its own state, when doctor can't wait) says when it was read.
+const dGateRead = doctorFor(cfg("ollama/tev1:latest"), { ok: true, fromGateway: true, calibrated: false, support: { state: "unsupported", digest: "7e57" + "0".repeat(59) + "1", measured: ["nimble:latest 6aa3fde96874"] }, supportAt: Date.UTC(2026, 11, 31, 10, 0, 0) });
+if (dGateRead?.severity !== "warn" || !/has not passed learning's measurement \(measured: nimble:latest 6aa3fde96874\) \(read at 2026-12-31T10:00:00\.000Z\), so no turn is learned from/.test(dGateRead.detail ?? "")) bad.push("D9 doctor, the gateway's last read says when it was read: " + JSON.stringify(dGateRead));
 if (!/^Learning from conversations and the working note's background updates are off/.test(dChat?.title ?? "") || !/^Learning from conversations and the working note's background updates are off/.test(dRefused?.title ?? "")) bad.push("D9 a refused decision model's doctor title says off: " + JSON.stringify([dChat?.title, dRefused?.title]));
 
 // D10. The byte budget.

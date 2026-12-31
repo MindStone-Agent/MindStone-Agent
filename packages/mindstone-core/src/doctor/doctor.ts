@@ -100,7 +100,7 @@ export type MindStoneDoctorOptions = {
    * decision model is refused, whether it answers on /v1/systemone, and the writer. With no decision model
    * set, `suggestion` names a tev1 tag the Ollama provider lists.
    */
-  learningProbe?: { ok: boolean; error?: string; latencyMs?: number; writer?: { ok: boolean; detail: string }; refused?: boolean; fix?: string; calibrated?: false; suggestion?: string; suggestionNeedsProvider?: boolean; notChecked?: boolean; fromGateway?: boolean; support?: MeasuredDigestStatus };
+  learningProbe?: { ok: boolean; error?: string; latencyMs?: number; writer?: { ok: boolean; detail: string }; refused?: boolean; fix?: string; calibrated?: false; suggestion?: string; suggestionNeedsProvider?: boolean; notChecked?: boolean; fromGateway?: boolean; support?: MeasuredDigestStatus; supportAt?: number };
   /** The file whose presence says this process runs in a container. Defaults to `/.dockerenv`; tests pass their own. */
   containerMarkerPath?: string;
   /**
@@ -896,12 +896,14 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     // Learning runs only on a decision model whose digest passed its measurement (the measured-digest table).
     const support = probe?.support;
     const suggested = learningSuggestedModel();
-    const measured = support?.state === "measured" ? `; ${measuredDigestStatusText(support, "learning")}` : support ? "" : "; its digest not checked against learning's measurement";
+    // A status the gateway read earlier (its own state, when this check can't wait for a probe) says when it was read.
+    const readAt = typeof probe?.supportAt === "number" && Number.isFinite(probe.supportAt) ? ` (read at ${new Date(probe.supportAt).toISOString()})` : "";
+    const measured = support?.state === "measured" ? `; ${measuredDigestStatusText(support, "learning")}${readAt}` : support ? "" : "; its digest not checked against learning's measurement";
     // A model that is refused, or doesn't answer, is reported as such below; this is for one that answers (or whose digest
     // is listed and isn't measured).
     const reachable = probe?.ok === true || support?.state === "unsupported";
     if (support && support.state !== "measured" && !probe?.refused && reachable) {
-      check(checks, "warn", "memory.learning", "Learning from conversations is off for this decision model", `learning runs only on a decision model whose digest passed its measurement, and for ${learning.decisionModel} ${measuredDigestStatusText(support, "learning")}, so no turn is learned from. Fix: ${suggested ? `set routing.backgroundDecisionModel to ${learning.decision ? `${learning.decision.providerId}/` : ""}${suggested} (measured; on the Ollama host: ollama pull ${suggested}) to learn from conversations` : "none: no decision model is measured for learning yet"}; ${calibration}, ${writer}${where}`);
+      check(checks, "warn", "memory.learning", "Learning from conversations is off for this decision model", `learning runs only on a decision model whose digest passed its measurement, and for ${learning.decisionModel} ${measuredDigestStatusText(support, "learning")}${readAt}, so no turn is learned from. Fix: ${suggested ? `set routing.backgroundDecisionModel to ${learning.decision ? `${learning.decision.providerId}/` : ""}${suggested} (measured; on the Ollama host: ollama pull ${suggested}) to learn from conversations` : "none: no decision model is measured for learning yet"}; ${calibration}, ${writer}${where}`);
     } else if (!probe) {
       check(checks, where || writerBroken ? "warn" : "info", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} (not checked), ${calibration}, ${writer}${where}`);
     } else if (probe.notChecked) {
