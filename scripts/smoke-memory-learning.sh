@@ -55,6 +55,8 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+source "${SCRIPT_DIR}/lib/port-listeners.sh"
+port_listeners_require
 TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-memory-learning-smoke.XXXXXX")"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 93))"
@@ -585,14 +587,16 @@ delete c.memory.embeddingProvider;
 c.channels = { ...(c.channels ?? {}), loopback: { enabled: true, allowedSenders: ["owner1"], ownerSenders: ["owner1"], pollMs: 100 } };
 fs.writeFileSync(p, JSON.stringify(c, null, 2));'
 # The port must be free: a gateway left on it would answer /health and take every request, so this smoke's rows would
-# read events from a runtime that isn't theirs.
-if (exec 3<>"/dev/tcp/127.0.0.1/${GATEWAY_PORT}") 2>/dev/null; then fail "port ${GATEWAY_PORT} is already in use; not starting a gateway beside it"; fi
+# read events from a runtime that isn't theirs (exits 1, and the logs so far are kept).
+require_port_free "${GATEWAY_PORT}"
 ./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway.log" 2>&1 &
 gateway_pid=$!
 for _ in $(seq 1 40); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null || fail "the gateway did not start"
-# And the gateway answering is this one: still running, with no failed listen in its log.
-if ! kill -0 "${gateway_pid}" 2>/dev/null || grep -q "EADDRINUSE" "${TEMP_RUNTIME}/gateway.log"; then fail "the gateway answering on ${GATEWAY_PORT} isn't the one this smoke started"; fi
+# And the gateway answering is this one: the process listening on the port is the one this smoke started
+# (start-gateway.sh execs node, so its PID is the gateway's).
+listening="$(port_listener_pids "${GATEWAY_PORT}")" || fail "can't list the listeners on ${GATEWAY_PORT}"
+if ! grep -qx "${gateway_pid}" <<<"${listening}"; then fail "the gateway answering on ${GATEWAY_PORT} isn't the one this smoke started (listening: $(echo ${listening}); started: ${gateway_pid})"; fi
 
 BASE="http://127.0.0.1:${GATEWAY_PORT}" node --input-type=module <<'JS' || fail "gateway checks (see above)"
 import fs from "node:fs";
