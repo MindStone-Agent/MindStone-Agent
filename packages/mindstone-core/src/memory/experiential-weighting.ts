@@ -150,25 +150,6 @@ export function experientialWeightingSettings(config: MindStoneConfig | undefine
   return { on: true, ...(toggle === "default" ? { byDefault: true } : {}), ...base, ...(decision.target ? { decision: decision.target } : {}) };
 }
 
-/** The decision model's digest, and the measured entry per group it matches (none when the digest can't be read). */
-export type UseCheckDigestState = { digest?: string; error?: string; passed: Partial<Record<UseCheckGroup, MeasuredDigest>> };
-
-/** Reads the decision model's digest (the shared reader) and matches it against the shared measured table. */
-export async function useCheckDigestState(target: Pick<DecisionModelTarget, "baseUrl" | "model">, options: { timeoutMs?: number; fetchImpl?: typeof fetch; table?: readonly MeasuredDigest[] } = {}): Promise<UseCheckDigestState> {
-  const reading = await readModelDigest(target, options);
-  if (!reading.ok) return { error: reading.reason, passed: {} };
-  // The shared reader marks a remote entry and leaves refusing it to its caller: the use check runs on a local model only.
-  if (reading.remote) return { error: "Ollama serves the model remotely", passed: {} };
-  const live = useCheckLive();
-  const table = options.table ?? MEASURED_DIGESTS;
-  const passed: UseCheckDigestState["passed"] = {};
-  for (const group of ["recall", "search"] as const) {
-    const entry = useCheckDigestPassed(reading.digest, group, live, table);
-    if (entry) passed[group] = entry;
-  }
-  return { digest: reading.digest, passed };
-}
-
 /** Whether a turn's job runs the check, and how; or why not. */
 export type UseCheckRun =
   | { run: true; byDefault: boolean; digest?: string; search: boolean }

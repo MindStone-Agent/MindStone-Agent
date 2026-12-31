@@ -48,8 +48,9 @@
 #        above it: memory.experientialWeighting or memory itself present but not a plain object (false, null, a
 #        string, a number, an array, true) reads off with its own reason, is refused when written, and neither writing
 #        it nor leaving it for the default is free.
-#   U8b. The digest read (/api/tags): a listed 64-hex digest reads; a missing model, an HTTP error, a remote entry and
-#        a malformed digest don't. The measured table matches on the digest and the live Definition, bands and echo
+#   U8b. The digest read (/api/tags, main's shared reader): a listed digest reads, a sha256: prefix taken off and the
+#        hex lowercased; a remote entry reads marked remote (U8c: the use check reads it as unreadable); a missing
+#        model, an HTTP error and a malformed digest don't. The measured table matches on the digest and the live Definition, bands and echo
 #        threshold, not on the tag's name.
 #   U9. memory_feedback: offered only on the owner's own trusted Console turn (not a bare service-token caller's, a
 #       connector's, a non-owner's, a delegated child's, an edit's, or with it switched off); an unknown memory and
@@ -744,6 +745,8 @@ for (const [label, settings] of [["critical", { critical: true }], ["evergreen",
     ["default, nothing measured", useCheckRunFor(def, read(D), []), { run: false, why: "no_measured_digest" }],
     ["default, digest unreadable", useCheckRunFor(def, unreadable, table), { run: false, why: "digest_unreadable" }],
     ["default, digest not read", useCheckRunFor(def, undefined, table), { run: false, why: "digest_unreadable" }],
+    ["default, a measured digest served remotely", useCheckRunFor(def, { ...read(S), remote: true }, table), { run: false, why: "digest_unreadable" }],
+    ["on by hand, a digest served remotely (not recorded)", useCheckRunFor(hand, { ...read(S), remote: true }, table), { run: true, byDefault: false, search: true }],
     ["default, unmeasured digest", useCheckRunFor(def, read("b".repeat(64)), table), { run: false, why: "digest_not_measured" }],
     ["default, measured for recall only", useCheckRunFor(def, read(D), table), { run: true, byDefault: true, digest: D, search: false }],
     ["default, measured for both", useCheckRunFor(def, read(S), table), { run: true, byDefault: true, digest: S, search: true }],
@@ -830,10 +833,16 @@ if (isAdvancedChange("memory.experientialWeighting.enabled", ew(undefined), ew(t
   const read = (fetchImpl, model = "decider") => ollamaModelDigest({ baseUrl: "http://127.0.0.1:9", model, fetchImpl });
   const ok = await read(tags({ models: [{ name: "decider:latest", model: "decider:latest", digest: D1 }] }));
   if (!ok.ok || ok.digest !== D1) bad.push("U8b a listed digest reads (decider is decider:latest): " + JSON.stringify(ok));
-  for (const [label, f] of [["a missing model", tags({ models: [{ name: "other", digest: D1 }] })], ["an HTTP error", tags({}, 500)], ["a remote entry", tags({ models: [{ name: "decider", digest: D1, remote_host: "https://ollama.com" }] })], ["a malformed digest", tags({ models: [{ name: "decider", digest: "sha256:" + D1 }] })], ["no listing", tags({})], ["a refused connection", async () => { throw new Error("ECONNREFUSED"); }]]) {
+  for (const [label, f] of [["a missing model", tags({ models: [{ name: "other", digest: D1 }] })], ["an HTTP error", tags({}, 500)], ["a malformed digest", tags({ models: [{ name: "decider", digest: "not-a-digest" }] })], ["no listing", tags({})], ["a refused connection", async () => { throw new Error("ECONNREFUSED"); }]]) {
     const r = await read(f);
     if (r.ok || !r.reason) bad.push(`U8b ${label} should not read: ` + JSON.stringify(r));
   }
+  // The shared reader takes an optional sha256: prefix and lowercases; a remote entry reads, marked remote, and the use
+  // check refuses it itself (useCheckRunFor reads it as unreadable).
+  const prefixed = await read(tags({ models: [{ name: "decider", digest: "sha256:" + D1.toUpperCase() }] }));
+  if (!prefixed.ok || prefixed.digest !== D1) bad.push("U8b a sha256: prefixed digest reads, lowercased: " + JSON.stringify(prefixed));
+  const remote = await read(tags({ models: [{ name: "decider", digest: D1, remote_host: "https://ollama.com" }] }));
+  if (!remote.ok || remote.remote !== true) bad.push("U8b a remote entry reads, marked remote: " + JSON.stringify(remote));
   // The shared reader (decision/measured-digests.ts) reads the same as ollamaModelDigest.
   const shared = await readModelDigest({ baseUrl: "http://127.0.0.1:9", model: "decider" }, { fetchImpl: tags({ models: [{ name: "decider", digest: D1 }] }) });
   if (!shared.ok || shared.digest !== D1) bad.push("U8b the shared digest reader: " + JSON.stringify(shared));
@@ -2041,7 +2050,7 @@ tagsFor(process.env.EW_DIGEST_OTHER);
   if (!/is off/.test(consoleLine?.title ?? "") || !/dddddddddddd[^|]*has not passed/.test(consoleLine?.detail ?? "")) bad.push("G20 doctor (GET /admin/doctor) on an unmeasured digest: " + JSON.stringify(consoleLine));
 }
 for (const [label, act, conv, doctorWant] of [
-  ["/api/tags failing", () => setTags({ status: 500 }), "ew-g10c", /the automatic use check is off[^|]*its digest couldn't be read from its Ollama's \/api\/tags \(\/api\/tags answered HTTP 500\)/],
+  ["/api/tags failing", () => setTags({ status: 500 }), "ew-g10c", /the automatic use check is off[^|]*the digest couldn't be read \(\/api\/tags answered HTTP 500\), so it counts as not measured for the use check; the check stays off until it can be read/],
   ["the switch false", () => { tagsFor(process.env.EW_DIGEST_OTHER); setConfig((c) => { c.memory.experientialWeighting = { enabled: false }; }); }, "ew-g10e", /the automatic use check is off[^|]*memory\.experientialWeighting\.enabled is false/],
 ]) {
   act();
@@ -2078,7 +2087,7 @@ setConfig((c) => { delete c.memory.experientialWeighting; });
   // checked after it is a result, not a race.
   if (!(await waitFor(() => roleCount("tags") > tags0, 10000))) bad.push("G20m default with a measured digest in the table: the job should read the decision model's digest");
   const docNimble = doctorCli();
-  if (!/the automatic use check is off[^|]*digest 6aa3fde96874\) has not passed the use check's measurement \(the measured digests: tev1:latest 7954dce22bc6 \(recall and search\)\)/.test(docNimble)) bad.push("G20m doctor on nimble's digest: " + ewLine(docNimble));
+  if (!/the automatic use check is off[^|]*digest 6aa3fde96874 has not passed the use check's measurement \(measured: tev1:latest 7954dce22bc6\)/.test(docNimble)) bad.push("G20m doctor on nimble's digest: " + ewLine(docNimble));
   tagsFor(process.env.EW_DIGEST_TEV1);
   await chat("Tell me about the glacier trail", { conv: "ew-g10m-tev1" });
   await waitFor(() => eventsOf("ew-g10m-tev1", "memory_experiential_weighting").length > 0, 10000);
@@ -2087,7 +2096,7 @@ setConfig((c) => { delete c.memory.experientialWeighting; });
   // Exactly one hit added in all: the tev1 turn's (a check on the nimble turn would add a second).
   if (em?.outcome !== "checked" || em.byDefault !== true || em.digest !== "7954dce22bc6" || by(em, "ew-use-both") !== "counted" || roleCount("check") === checks0 || hitsOf() !== hits0 + 1) bad.push("G20m default on tev1's digest runs and counts, and nimble's added no hit: " + JSON.stringify({ outcome: em?.outcome, byDefault: em?.byDefault, digest: em?.digest, both: by(em, "ew-use-both"), checks: roleCount("check") - checks0, hits: [hits0, hitsOf()] }));
   const docTev1 = doctorCli();
-  if (!/Experiential weighting: the automatic use check is on by default[^|]*digest 7954dce22bc6\) passed the use check's measurement: recalled and read memories: 0 false uses of 29, 10 of 13 uses found; search hits: 0 false uses of 24, 11 of 14 uses found/.test(docTev1)) bad.push("G20m doctor on tev1's digest: " + ewLine(docTev1));
+  if (!/Experiential weighting: the automatic use check is on by default[^|]*digest 7954dce22bc6 passed the use check's measurement \(tev1:latest, measured 2026-12-30 at commit 030c0f265d76\)/.test(docTev1)) bad.push("G20m doctor on tev1's digest: " + ewLine(docTev1));
 }
 
 // G20v. The switch's values on the real path, on tev1's digest: only true and the default (absent or exactly

@@ -960,7 +960,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       const search = reading.status.search.state === "measured" ? "" : "; search hits are not asked about on this digest (not measured for them)";
       check(checks, "pass", "memory.experientialWeighting", "Experiential weighting: the automatic use check is on by default", `${writersText}. Decision model ${weighting.decisionModel}: ${statusText(reading, "recall")}; ${asks}${search}`);
     } else if (reading?.status.recall.state === "unreadable") {
-      check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off", `${writersText}. Decision model ${weighting.decisionModel}: ${statusText(reading, "recall")}`);
+      check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off", `${writersText}. Decision model ${weighting.decisionModel}: ${statusText(reading, "recall")}; the check stays off until it can be read`);
     } else if (reading) {
       check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off", `${writersText}. Decision model ${weighting.decisionModel}: ${statusText(reading, "recall")}; memory.experientialWeighting.enabled true turns it on by hand (the advanced-settings permission)`);
     } else {
