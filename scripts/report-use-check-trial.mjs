@@ -1,61 +1,130 @@
 #!/usr/bin/env node
 // The use check's trial counts (#199 part 1): read-only, from one install's data dir, for a time window.
 //
-//   node scripts/report-use-check-trial.mjs --data <dataDir> --from <iso> --to <iso> [--sample 30 --seed <n>] [--gateway-log <file>]
+//   node scripts/report-use-check-trial.mjs --data <dataDir> --from <iso> --to <iso> --gateway-log <file>
+//        [--sample 30] [--seed <n>] [--transcripts <dir>]
+//
+// --from and --to carry a time zone (Z or an offset); the window is [from, to). --seed is an integer, 0 to 2^32 - 1.
+// --transcripts defaults to <dataDir>/transcripts (set it when MINDSTONE_AGENT_TRANSCRIPT_DIR points elsewhere).
+// --gateway-log is the gateway's log for the window (it holds the failures no event records); without it the report
+// prints "bar 4 unverified" and exits 3.
+//
+// Exit codes: 0 the report, nothing failing; 1 a failing count (bar 1: a use-check hit NOT-SHOWN, or not counted on
+// its own turn's event; a turn that showed a memory with no use-check event); 2 an input error, with no report (a
+// usage error, a file or folder not found, a line that isn't JSON: named on stderr); 3 the report, nothing failing,
+// bar 4 unverified (no --gateway-log).
 //
 // Reads, and writes nothing:
 //   <dataDir>/logs/recall-usage.jsonl   one line per ranked recall candidate (core memory/recall-usage.ts)
 //   <dataDir>/logs/memory-weights.jsonl one line per weight change (core memory/experiential-weights.ts, appendLog)
-//   <dataDir>/transcripts/*.jsonl       each conversation's entries: the turn's recall and memory-tool events, its reply,
-//                                       and the use check's own event
-// Prints counts and ids only: no chat, memory, query or reply text (the recall log's `query` is not read). A memory
-// id can still be words of the owner's choosing: an owner's memory file is named by its path (memory:memory/<name>.md),
-// so a labeler's brief and the report treat ids as the owner's text. It reads the default agent's data dir; a User
-// agent's store (<dataDir>/agents/<id>/) is out of its reach.
+//   <transcripts>/*.jsonl               each conversation's entries: the turn's recall and memory-tool events, its
+//                                       reply, and the use check's own event (regular files only)
+// Prints counts and ids only: no chat, memory, query or reply text (the recall log's `query` is not read). Ids can
+// still carry the owner's words or identifiers: an owner's memory file is named by its path (memory:memory/<name>.md),
+// and a transcript chunk's id holds its session key, base64url-encoded (the Console user and conversation, or a
+// connector's sender). A labeler's brief and the report treat every id as the owner's text. It reads the default
+// agent's data dir; a User agent's store (<dataDir>/agents/<id>/) is out of its reach.
+//
+// Windowing: turns by their reply's time (a run's assistant entry). Bar 1 joins every use-check hit in the weight log,
+// whatever its time: a hit is written after its turn's reply, so a turn inside the window can have its hit after --to
+// (the check was off before the deploy, so there are none earlier). EW2, the hit sample and the hits by source count a
+// line on a turn by that turn's reply time, and a line with no turn by its own time.
 //
 // The join (a turn is a run id):
 //   - the use check's hit names the reply's entry id (`turnId`, gateway experiential-weighting.ts, recordAutomaticUse
 //     and the event's turnId), and the reply's entry carries the run id (gateway index.ts, the assistant entry);
 //   - a memory read's and memory_feedback's lines name the owner's message's entry id; a user entry carries no run id
 //     (core transcript/store.ts, createTranscriptEntry), so it belongs to the run of the next entry in the same
-//     conversation that has one;
-//   - the turn's shown set: the ids on its `memory_recall_injected` event (gateway index.ts) and on its
-//     `memory_tool_found` events (what the memory search showed or the memory read opened; written from #879 on).
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+//     conversation that has one, the use check's own (late) event excepted;
+//   - the turn's shown set, documents and chunks apart: the documents and chunks on its `memory_recall_injected` event
+//     (gateway index.ts), the chunks a memory search showed and the documents a memory read opened (`memory_tool_found`,
+//     from #879 on). A hit is shown when its memory is a shown document, its chunk a shown chunk, or a shown chunk's
+//     document (a chunk id is its document's id and "#<ordinal>", core sqlite-memory.ts); a document's own id is never
+//     cut, so a document id ending in "#<digits>" names only itself;
+//   - each use-check hit is also checked against its own turn's event: the event lists the memory as `counted`.
+//
+// Sample rows are one JSON object each after "sample-hit <n> " or "sample-shown <n> " (and NOT-SHOWN rows after
+// "NOT-SHOWN "), every character past ASCII escaped (\uXXXX), so `JSON.parse(line.slice(line.indexOf("{")))` gives the
+// ids back exactly: sample (hit or shown), memoryId, turnId, runId, via (recall, search, read: every way the turn showed
+// the memory), chunkIds, recallSha256 (the injected chunks' hashes, from the recall event) and searchPositions (for
+// each search that showed it: the found event's ordinal in the turn and the chunk's place in its ids, from 1). Ids and
+// hashes only.
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-const args = process.argv.slice(2);
-const arg = (name, fallback) => {
-  const i = args.indexOf(`--${name}`);
-  return i >= 0 && args[i + 1] !== undefined ? args[i + 1] : fallback;
+const USAGE = "usage: node scripts/report-use-check-trial.mjs --data <dataDir> --from <iso with zone> --to <iso with zone> --gateway-log <file> [--sample 30] [--seed <0..2^32-1>] [--transcripts <dir>]";
+const fail = (message) => {
+  console.error(message);
+  process.exit(2);
+};
+
+// --- Arguments: known flags only, each with a value that isn't another flag. ---
+const FLAGS = new Set(["data", "from", "to", "sample", "seed", "gateway-log", "transcripts"]);
+const given = new Map();
+const argv = process.argv.slice(2);
+for (let i = 0; i < argv.length; i += 2) {
+  const flag = argv[i];
+  const value = argv[i + 1];
+  if (!flag.startsWith("--") || !FLAGS.has(flag.slice(2))) fail(`unknown argument: ${flag}\n${USAGE}`);
+  if (value === undefined || value.startsWith("--")) fail(`${flag} needs a value\n${USAGE}`);
+  if (given.has(flag.slice(2))) fail(`${flag} given twice\n${USAGE}`);
+  given.set(flag.slice(2), value);
+}
+const arg = (name, fallback) => given.get(name) ?? fallback;
+const ZONED = /(?:Z|[+-]\d{2}:\d{2})$/;
+const timeArg = (name) => {
+  const text = arg(name);
+  if (!text || !ZONED.test(text) || !Number.isFinite(Date.parse(text))) fail(`--${name} must be a time with its zone (Z or +hh:mm)\n${USAGE}`);
+  return Date.parse(text);
 };
 const data = arg("data");
-const from = Date.parse(arg("from", ""));
-const to = Date.parse(arg("to", ""));
+if (!data) fail(USAGE);
+const from = timeArg("from");
+const to = timeArg("to");
+if (!(to > from)) fail(`--to must be after --from\n${USAGE}`);
 const sampleSize = Number(arg("sample", "30"));
 const seed = Number(arg("seed", "1"));
+if (!Number.isInteger(sampleSize) || sampleSize < 0) fail(`--sample must be a whole number\n${USAGE}`);
+if (!Number.isInteger(seed) || seed < 0 || seed >= 2 ** 32) fail(`--seed must be a whole number from 0 to 2^32 - 1\n${USAGE}`);
 const gatewayLog = arg("gateway-log");
-if (!data || !Number.isFinite(from) || !Number.isFinite(to) || !(to > from) || !Number.isInteger(sampleSize) || sampleSize < 0 || !Number.isInteger(seed)) {
-  console.error("usage: node scripts/report-use-check-trial.mjs --data <dataDir> --from <iso> --to <iso> [--sample 30 --seed <n>] [--gateway-log <file>]");
-  process.exit(2);
-}
+const transcriptDir = arg("transcripts", join(data, "transcripts"));
 const inWindow = (ts) => {
   const t = Date.parse(ts ?? "");
   return Number.isFinite(t) && t >= from && t < to;
 };
 
-let unreadable = 0;
+// --- The inputs: each must be there, and every line must be JSON (a cut or broken line fails closed). ---
+const kindOf = (path) => {
+  try {
+    const stat = lstatSync(path);
+    return stat.isFile() ? "file" : stat.isDirectory() ? "dir" : "other";
+  } catch {
+    return "missing";
+  }
+};
+const weightsFile = join(data, "logs", "memory-weights.jsonl");
+const recallFile = join(data, "logs", "recall-usage.jsonl");
+const missing = [];
+if (kindOf(data) !== "dir") missing.push(`${data} (the data dir)`);
+if (kindOf(weightsFile) !== "file") missing.push(weightsFile);
+if (kindOf(recallFile) !== "file") missing.push(recallFile);
+if (kindOf(transcriptDir) !== "dir") missing.push(`${transcriptDir} (the transcripts folder)`);
+if (gatewayLog !== undefined && kindOf(gatewayLog) !== "file") missing.push(`${gatewayLog} (the gateway log)`);
+if (missing.length) fail(`not found: ${missing.join("; ")}`);
+const filesRead = [];
 const jsonl = (file) => {
-  if (!existsSync(file)) return [];
   const out = [];
-  for (const line of readFileSync(file, "utf8").split("\n")) {
+  let n = 0;
+  for (const [index, line] of readFileSync(file, "utf8").split("\n").entries()) {
     if (!line.trim()) continue;
+    n += 1;
     try {
       out.push(JSON.parse(line));
     } catch {
-      unreadable += 1;
+      fail(`unreadable: ${file} line ${index + 1} isn't JSON (a cut or broken line); nothing is reported`);
     }
   }
+  filesRead.push([file, n]);
   return out;
 };
 
@@ -64,7 +133,7 @@ const runs = new Map();
 const runOf = (runId, sessionKey) => {
   let run = runs.get(runId);
   if (!run) {
-    run = { runId, sessionKey, shown: new Set(), injected: [], tools: { search: 0, read: 0 }, toolIds: new Set(), readIds: new Set(), feedbackIds: new Set(), assistantId: undefined, assistantTs: undefined, checks: [] };
+    run = { runId, sessionKey, docIds: new Set(), chunkIds: new Set(), recallHash: new Map(), recallDocs: new Set(), searches: [], readIds: new Set(), tools: { search: 0, read: 0 }, feedbackIds: new Set(), assistantId: undefined, assistantTs: undefined, checks: [] };
     runs.set(runId, run);
   }
   return run;
@@ -72,16 +141,17 @@ const runOf = (runId, sessionKey) => {
 const runOfReply = new Map();
 const runOfMessage = new Map();
 let toolEvents = 0;
-const transcriptDir = join(data, "transcripts");
-const files = existsSync(transcriptDir) ? readdirSync(transcriptDir).filter((f) => f.endsWith(".jsonl")).sort() : [];
-for (const file of files) {
+const transcriptFiles = readdirSync(transcriptDir).filter((f) => f.endsWith(".jsonl") && kindOf(join(transcriptDir, f)) === "file").sort();
+for (const file of transcriptFiles) {
   const waiting = [];
   for (const entry of jsonl(join(transcriptDir, file))) {
     if (entry?.role === "user" && typeof entry.id === "string") waiting.push(entry.id);
     if (typeof entry?.runId !== "string") continue;
-    for (const id of waiting.splice(0)) runOfMessage.set(id, entry.runId);
-    const run = runOf(entry.runId, file);
     const meta = entry.metadata ?? {};
+    // The use check's event is written after the reply and can land after the owner's next message: it doesn't take
+    // that message into its run.
+    if (meta.event !== "memory_experiential_weighting") for (const id of waiting.splice(0)) runOfMessage.set(id, entry.runId);
+    const run = runOf(entry.runId, file);
     if (entry.role === "assistant" && typeof entry.id === "string") {
       run.assistantId = entry.id;
       run.assistantTs = entry.timestamp;
@@ -90,40 +160,60 @@ for (const file of files) {
     if (meta.event === "memory_recall_injected" && Array.isArray(meta.hits)) {
       for (const hit of meta.hits) {
         if (typeof hit?.id === "string") {
-          run.shown.add(hit.id);
-          run.injected.push(hit.id);
+          run.docIds.add(hit.id);
+          run.recallDocs.add(hit.id);
         }
-        if (typeof hit?.chunkId === "string") run.shown.add(hit.chunkId);
+        if (typeof hit?.chunkId === "string") {
+          run.chunkIds.add(hit.chunkId);
+          if (typeof hit.sha256 === "string") run.recallHash.set(hit.chunkId, hit.sha256);
+          else run.recallHash.set(hit.chunkId, undefined);
+        }
       }
     }
     if (meta.event === "memory_tool_found" && Array.isArray(meta.ids)) {
       toolEvents += 1;
       const tool = meta.tool === "read" ? "read" : "search";
-      for (const id of meta.ids) {
-        if (typeof id !== "string") continue;
-        run.shown.add(id);
-        run.toolIds.add(id);
+      const ids = meta.ids.filter((id) => typeof id === "string");
+      if (tool === "search") run.searches.push(ids);
+      for (const id of ids) {
         run.tools[tool] += 1;
-        if (tool === "read") run.readIds.add(id);
+        // A search's ids are chunk ids; a read's is the document's id.
+        if (tool === "read") {
+          run.docIds.add(id);
+          run.readIds.add(id);
+        } else run.chunkIds.add(id);
       }
     }
     if (meta.event === "agent_memory_feedback" && typeof meta.memoryId === "string") run.feedbackIds.add(meta.memoryId);
     if (meta.event === "memory_experiential_weighting") run.checks.push({ ts: entry.timestamp, meta });
   }
 }
-// A chunk's id is its document's id and "#<ordinal>" (core sqlite-memory.ts); only that suffix is cut, so a "#" in a
-// file's own name stays.
+// A chunk's id is its document's id and "#<ordinal>" (core sqlite-memory.ts); only that suffix is cut, and only from a
+// chunk id, so a "#" in a file's own name stays and a document id is matched whole.
 const base = (id) => String(id).replace(/#\d+$/, "");
 const shownIn = (run, memoryId, chunkId) => {
   if (!run) return false;
-  if (run.shown.has(memoryId) || (chunkId && run.shown.has(chunkId))) return true;
-  for (const id of run.shown) if (base(id) === memoryId) return true;
+  if (run.docIds.has(memoryId) || (chunkId && run.chunkIds.has(chunkId))) return true;
+  for (const id of run.chunkIds) if (base(id) === memoryId) return true;
   return false;
 };
 const windowRuns = [...runs.values()].filter((run) => inWindow(run.assistantTs));
+// How a run showed a memory: every way, its chunks, the injected chunks' hashes and each search's place.
+const howShown = (run, memoryId) => {
+  const via = [];
+  const chunkIds = [...run.chunkIds].filter((id) => base(id) === memoryId || id === memoryId).sort(byText);
+  const injectedChunks = [...run.recallHash.keys()].filter((id) => base(id) === memoryId);
+  if (run.recallDocs.has(memoryId) || injectedChunks.length) via.push("recall");
+  const searchPositions = [];
+  run.searches.forEach((ids, n) => ids.forEach((id, i) => { if (base(id) === memoryId || id === memoryId) searchPositions.push({ search: n + 1, position: i + 1 }); }));
+  if (searchPositions.length) via.push("search");
+  if (run.readIds.has(memoryId)) via.push("read");
+  const recallSha256 = injectedChunks.sort(byText).map((id) => run.recallHash.get(id)).filter((h) => typeof h === "string");
+  return { via, chunkIds, recallSha256, searchPositions };
+};
 
 // --- The recall-usage log: auto-recall turns and what they injected. ---
-const recall = jsonl(join(data, "logs", "recall-usage.jsonl")).filter((row) => row?.path === "auto" && inWindow(row.ts));
+const recall = jsonl(recallFile).filter((row) => row?.path === "auto" && inWindow(row.ts));
 const recallTurns = new Map();
 for (const row of recall) {
   const turn = recallTurns.get(row.ts) ?? { injected: 0 };
@@ -132,41 +222,74 @@ for (const row of recall) {
 }
 const injectedRows = recall.filter((row) => row.injected === true);
 
-// --- The weight log: hits by source and reason; the use check's hits. ---
-const weights = jsonl(join(data, "logs", "memory-weights.jsonl")).filter((line) => inWindow(line?.ts));
+// --- The weight log: hits by source and reason; the use check's hits. Exact duplicate lines count once. ---
+const allWeights = [];
+let duplicateLines = 0;
+{
+  const seen = new Set();
+  for (const line of jsonl(weightsFile)) {
+    const key = JSON.stringify(line);
+    if (seen.has(key)) {
+      duplicateLines += 1;
+      continue;
+    }
+    seen.add(key);
+    allWeights.push(line);
+  }
+}
+// A line's turn: the run its turnId names (a reply's id, or an owner message's); its time for the window is that
+// turn's reply time, and its own time when it names no turn this install's transcripts hold.
+const runOfLine = (line) => runs.get(runOfReply.get(line?.turnId) ?? runOfMessage.get(line?.turnId) ?? "");
+const lineInWindow = (line) => {
+  const run = runOfLine(line);
+  return run?.assistantTs ? inWindow(run.assistantTs) : inWindow(line?.ts);
+};
+const isUseHit = (line) => (line?.changes?.hits?.delta ?? 0) > 0 && line.source === "auto" && line.reason === "decision_used_and_depended";
+const weights = allWeights.filter(lineInWindow);
 const hitLines = weights.filter((line) => (line.changes?.hits?.delta ?? 0) > 0);
 const bySource = new Map();
 for (const line of hitLines) {
   const key = `${line.source ?? "?"}/${line.reason ?? "-"}`;
   bySource.set(key, (bySource.get(key) ?? 0) + 1);
 }
-const useHits = hitLines.filter((line) => line.source === "auto" && line.reason === "decision_used_and_depended");
-const readLines = weights.filter((line) => line.source === "auto" && line.reason === "memory_read");
-const agentLines = weights.filter((line) => line.source === "agent");
+// Bar 1 joins every use-check hit in the log, whatever its time (see the header).
+const barOneHits = allWeights.filter(isUseHit);
+const readLines = allWeights.filter((line) => line.source === "auto" && line.reason === "memory_read");
+const agentLines = allWeights.filter((line) => line.source === "agent");
 const sameRunMessage = (lines, memoryId, runId) => lines.some((line) => line.memoryId === memoryId && runOfMessage.get(line.turnId) === runId);
 
 const out = [];
 const p = (line) => out.push(line);
-p(`use check trial report: window ${new Date(from).toISOString()} to ${new Date(to).toISOString()}`);
-p("note: memory ids can be file names the owner chose (memory:memory/<name>.md): treat them as the owner's text");
-p(`turns: auto-recall ${recallTurns.size}; with an injected memory ${[...recallTurns.values()].filter((t) => t.injected > 0).length}`);
-p(`injected: lines ${injectedRows.length}; distinct ids ${new Set(injectedRows.map((row) => row.source_path ?? row.chunk_id)).size}`);
+// One JSON object, every character past ASCII escaped, so the ids parse back exactly and print as they are.
+const json = (value) => JSON.stringify(value).replace(/[\u007f-￿]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+p(`use check trial report: window ${new Date(from).toISOString()} to ${new Date(to).toISOString()} (turns by their reply's time)`);
+p("note: ids can carry the owner's words or identifiers (memory:memory/<name>.md, a transcript chunk's session key): treat them as the owner's text");
+p(`turns: auto-recall ${recallTurns.size}; with an injected memory ${[...recallTurns.values()].filter((t) => t.injected > 0).length}; replies in the transcripts ${windowRuns.filter((r) => r.assistantId).length}`);
+p(`injected: lines ${injectedRows.length}; distinct memories ${new Set(injectedRows.map((row) => base(row.chunk_id ?? row.source_path))).size}`);
 p(`shown by the memory tools: search ${windowRuns.reduce((n, r) => n + r.tools.search, 0)}; read ${windowRuns.reduce((n, r) => n + r.tools.read, 0)}${toolEvents ? "" : " (no memory_tool_found event in the transcripts: search and read shown sets aren't recorded before #879)"}`);
 for (const [key, n] of [...bySource].sort()) p(`hits: ${key} ${n}`);
 
-// Pass-bar item 1: every use-check hit joined to its turn's shown set.
-const joined = useHits.map((line) => {
+// Pass-bar item 1: every use-check hit joined to its turn's shown set, and listed as counted on that turn's event.
+let failing = 0;
+const joined = barOneHits.map((line) => {
   const runId = runOfReply.get(line.turnId);
   const run = runId ? runs.get(runId) : undefined;
-  return { line, runId, run, shown: shownIn(run, line.memoryId, line.chunkId) };
+  const shown = shownIn(run, line.memoryId, line.chunkId);
+  const counted = Boolean(run?.checks.some((c) => Array.isArray(c.meta.memories) && c.meta.memories.some((entry) => entry?.memoryId === line.memoryId && entry.outcome === "counted")));
+  return { line, runId, run, shown, counted };
 });
 const notShown = joined.filter((j) => !j.shown);
-p(`use-check hits: ${useHits.length}; joined to a shown set ${joined.length - notShown.length}; NOT-SHOWN ${notShown.length}`);
-for (const j of notShown) p(`NOT-SHOWN memory=${j.line.memoryId} turn=${j.line.turnId ?? "none"} run=${j.runId ?? "none"}${j.run ? ` shown=${j.run.shown.size}` : " (no reply entry with that id)"}`);
+const notCounted = joined.filter((j) => j.shown && !j.counted);
+const inWindowHits = joined.filter((j) => (j.run?.assistantTs ? inWindow(j.run.assistantTs) : inWindow(j.line.ts)));
+failing += notShown.length + notCounted.length;
+p(`use-check hits: in the window ${inWindowHits.length}; in the log (bar 1) ${joined.length}; joined to a shown set ${joined.length - notShown.length}; NOT-SHOWN ${notShown.length}; shown but not counted on their turn's event ${notCounted.length}`);
+for (const j of notShown) p(`NOT-SHOWN ${json({ memoryId: j.line.memoryId, turnId: j.line.turnId ?? null, runId: j.runId ?? null, ...(j.run ? { shownDocuments: j.run.docIds.size, shownChunks: j.run.chunkIds.size } : { note: "no reply entry with that id" }) })}`);
+for (const j of notCounted) p(`NOT-COUNTED-ON-EVENT ${json({ memoryId: j.line.memoryId, turnId: j.line.turnId ?? null, runId: j.runId ?? null })}`);
 
-// EW2: distinct shown memories that gained a use-check hit on a turn with no memory read and no memory_feedback for them.
+// EW2: distinct shown memories that gained a use-check hit on a turn (in the window) with no memory read and no
+// memory_feedback for them.
 const ew2 = new Set();
-for (const j of joined) {
+for (const j of inWindowHits) {
   if (!j.shown || !j.run) continue;
   const { memoryId } = j.line;
   if (sameRunMessage(readLines, memoryId, j.runId) || j.run.readIds.has(memoryId)) continue;
@@ -175,7 +298,7 @@ for (const j of joined) {
 }
 p(`EW2: ${ew2.size} distinct memories`);
 
-// Health, from the use check's own events (and the gateway's log when one is given).
+// Health, from the use check's own events, and the gateway's log for what no event records.
 const checks = windowRuns.flatMap((run) => run.checks.map((c) => ({ ...c, run })));
 const outcomes = new Map();
 for (const c of checks) outcomes.set(c.meta.outcome, (outcomes.get(c.meta.outcome) ?? 0) + 1);
@@ -187,6 +310,7 @@ const pct = (values, q) => {
 };
 const checked = checks.filter((c) => c.meta.outcome === "checked");
 const own = checked.map((c) => c.meta.durationMs).filter((v) => typeof v === "number");
+const perRequest = checked.filter((c) => typeof c.meta.durationMs === "number" && Number(c.meta.requests) > 0).map((c) => Math.round(c.meta.durationMs / c.meta.requests));
 const after = checked.map((c) => Date.parse(c.ts) - Date.parse(c.run.assistantTs)).filter((v) => Number.isFinite(v));
 let maxInFlight = 0;
 const byConversation = new Map();
@@ -198,28 +322,46 @@ for (const c of checked) {
 for (const intervals of byConversation.values()) {
   for (const [start] of intervals) maxInFlight = Math.max(maxInFlight, intervals.filter(([s, e]) => s <= start && start < e).length);
 }
-p(`health: events ${checks.length} (${[...outcomes].sort().map(([k, n]) => `${k} ${n}`).join(", ") || "none"}); requests ${sum((m) => m.requests)}; errors ${sum((m) => m.counts?.errors)}; timeouts ${sum((m) => m.counts?.timeouts)}`);
+p(`health: events ${checks.length} (${[...outcomes].sort().map(([k, n]) => `${k} ${n}`).join(", ") || "none"}); requests answered ${sum((m) => m.requests)}; errors ${sum((m) => m.counts?.errors)}; timeouts ${sum((m) => m.counts?.timeouts)}`);
 // The denominator: every turn the check was due on, and what became of it. A turn replaced by a newer one of its
 // conversation (skipped_superseded) or dropped at the queue's cap (skipped_queue) was not checked: both count here,
 // beside the requests that timed out. Both fail closed (no hit); a replaced turn's reads count as reads, and a dropped
-// turn's reads are not counted.
+// turn's reads are not counted. A turn in the window that showed a memory and has no use-check event at all is its own
+// category (no_event), and a failing count: no event says whether the check ran.
 const outcomeCount = (outcome) => outcomes.get(outcome) ?? 0;
 const queueDropped = outcomeCount("skipped_queue");
 const replaced = outcomeCount("skipped_superseded");
-p(`coverage: checks due ${checks.length}: checked ${checked.length}; replaced by a newer turn (skipped_superseded) ${replaced}; dropped at the queue cap (skipped_queue) ${queueDropped}; other skips ${checks.length - checked.length - replaced - queueDropped}; requests timed out ${sum((m) => m.counts?.timeouts)}`);
+const noEvent = windowRuns.filter((run) => run.assistantId && (run.docIds.size > 0 || run.chunkIds.size > 0) && run.checks.length === 0);
+failing += noEvent.length;
+p(`coverage: checks due ${checks.length}: checked ${checked.length}; replaced by a newer turn (skipped_superseded) ${replaced}; dropped at the queue cap (skipped_queue) ${queueDropped}; other skips ${checks.length - checked.length - replaced - queueDropped}; requests timed out ${sum((m) => m.counts?.timeouts)}; no_event ${noEvent.length} (turns that showed a memory and have no use-check event)`);
+for (const run of noEvent) p(`NO-EVENT ${json({ runId: run.runId, turnId: run.assistantId })}`);
 p(`health: max checks pending per conversation ${maxInFlight} (from reply to the check's event)`);
-p(`health: check time ms p50 ${pct(own, 0.5)} p95 ${pct(own, 0.95)}; reply to event ms p50 ${pct(after, 0.5)} p95 ${pct(after, 0.95)}`);
-if (gatewayLog) {
-  const text = existsSync(gatewayLog) ? readFileSync(gatewayLog, "utf8") : undefined;
-  const failures = text === undefined ? "not found" : String((text.match(/the automatic use check failed|a use the decision model found could not be recorded|the use check could not be recorded/g) ?? []).length);
-  p(`health: gateway log failure lines ${failures}`);
+p(`health: per check, ms p50 ${pct(own, 0.5)} p95 ${pct(own, 0.95)}; per answered request (a check's time over its requests), ms p50 ${pct(perRequest, 0.5)} p95 ${pct(perRequest, 0.95)}; reply to event, ms p50 ${pct(after, 0.5)} p95 ${pct(after, 0.95)}`);
+// The gateway log: what no event records (a job that threw, a hit or an event that couldn't be written, a found event
+// that couldn't be written, a read not counted). Its lines are counted in the window by their own time when they carry
+// one; lines with no time can't be windowed, and the report says so.
+const GATEWAY_FAILURES = /the automatic use check failed|a use the decision model found could not be recorded|the use check could not be recorded|recording what a memory (?:search|read) found failed|a memory read was not counted as a use/;
+let barFourUnverified = false;
+if (gatewayLog !== undefined) {
+  const lines = readFileSync(gatewayLog, "utf8").split("\n").filter((l) => l.trim());
+  filesRead.push([gatewayLog, lines.length]);
+  const timeOf = (l) => {
+    const m = /^\[?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))/.exec(l);
+    return m ? m[1] : undefined;
+  };
+  const failures = lines.filter((l) => GATEWAY_FAILURES.test(l));
+  const timed = failures.filter((l) => timeOf(l) !== undefined);
+  const untimed = failures.length - timed.length;
+  const inside = timed.filter((l) => inWindow(timeOf(l))).length;
+  p(`health: gateway log failure lines ${inside + untimed} (${inside} in the window by their own time; ${untimed} with no time, counted from the whole file)`);
 } else {
-  p("health: gateway log not given (the lines above come from the check's own events)");
+  barFourUnverified = true;
+  p("health: bar 4 unverified: no --gateway-log (a job that throws writes no event; the counts above come from the check's own events)");
 }
 
-// Seeded samples, ids only. Each sample has its own generator (the seed, and the seed + 1), so one doesn't shift when
-// the other's list changes; the lists sort by code unit, not by the host's locale, so a seed gives the same sample on
-// any machine.
+// Seeded samples, ids only, one JSON object per row. Each sample has its own generator (the seed, and the seed + 1),
+// so one doesn't shift when the other's list changes; the lists sort by code unit, not by the host's locale, so a seed
+// gives the same sample on any machine.
 const generator = (start) => {
   let a = start >>> 0;
   return () => {
@@ -238,10 +380,15 @@ const sample = (list, rng) => {
   }
   return copy.slice(0, sampleSize);
 };
-const byKey = (key) => (x, y) => (key(x) < key(y) ? -1 : key(x) > key(y) ? 1 : 0);
-const hitKeys = joined.map((j) => ({ memoryId: j.line.memoryId, turnId: j.line.turnId ?? "none", runId: j.runId ?? "none", ts: j.line.ts })).sort(byKey((h) => `${h.ts}\u0000${h.memoryId}`));
-for (const [i, h] of sample(hitKeys, generator(seed)).entries()) p(`sample-hit ${i + 1} memory=${h.memoryId} turn=${h.turnId} run=${h.runId}`);
-const pairs = windowRuns.flatMap((run) => [...new Set([...run.injected, ...run.toolIds].map(base))].map((memoryId) => ({ memoryId, runId: run.runId, turnId: run.assistantId }))).sort(byKey((s) => `${s.runId}\u0000${s.memoryId}`));
-for (const [i, s] of sample(pairs, generator(seed + 1)).entries()) p(`sample-shown ${i + 1} memory=${s.memoryId} turn=${s.turnId} run=${s.runId}`);
-if (unreadable) p(`unreadable lines skipped: ${unreadable}`);
+function byText(x, y) {
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+const byKey = (key) => (x, y) => byText(key(x), key(y));
+const row = (kind, memoryId, run, turnId) => ({ sample: kind, memoryId, turnId: turnId ?? null, runId: run?.runId ?? null, ...(run ? howShown(run, memoryId) : { via: [], chunkIds: [], recallSha256: [], searchPositions: [] }) });
+const hitRows = inWindowHits.map((j) => ({ key: `${j.line.ts}\u0000${j.line.memoryId}`, value: row("hit", j.line.memoryId, j.run, j.line.turnId) })).sort(byKey((h) => h.key));
+for (const [i, h] of sample(hitRows, generator(seed)).entries()) p(`sample-hit ${i + 1} ${json(h.value)}`);
+const pairs = windowRuns.flatMap((run) => [...new Set([...run.docIds, ...[...run.chunkIds].map(base)])].map((memoryId) => ({ key: `${run.runId}\u0000${memoryId}`, value: row("shown", memoryId, run, run.assistantId) }))).sort(byKey((s) => s.key));
+for (const [i, s] of sample(pairs, generator(seed + 1)).entries()) p(`sample-shown ${i + 1} ${json(s.value)}`);
+p(`read: ${filesRead.map(([file, n]) => `${file} (${n} lines)`).join("; ")}${duplicateLines ? `; exact duplicate weight lines counted once: ${duplicateLines}` : ""}`);
 console.log(out.join("\n"));
+process.exitCode = failing > 0 ? 1 : barFourUnverified ? 3 : 0;

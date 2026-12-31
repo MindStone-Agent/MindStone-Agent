@@ -130,6 +130,14 @@
 #         name kept); EW2; seeded samples, ids only and stable; no text; the denominator with the turns replaced
 #         (skipped_superseded) and dropped at the cap (skipped_queue) beside the timeouts; and search and read hits
 #         joined through #879's memory_tool_found (core's event name).
+#   R7 to R16. The count script's review rows: a NOT-SHOWN hit written after --to on a turn inside the window is
+#         caught (R7); a cut line, a missing data dir and a missing log exit 2 with no report (R8); a turn that showed
+#         a memory with no use-check event is no_event and failing (R9); without --gateway-log, "bar 4 unverified" and
+#         exit 3, with it exit 0 (R10); odd ids (spaces and key-like text, a newline, NFC and NFD, U+202E) parse back
+#         exactly from the JSON rows (R11); a memory_feedback event alone keeps a memory out of EW2 (R12); the samples
+#         match golden lines (R13); a hit its own turn's event doesn't list as counted fails (R14); a document id
+#         ending in "#<digits>" is matched whole (R15); the gateway log's five failure texts, windowed by their own
+#         time when they carry one (R16).
 #   G20f. Data classification on the check's job: a Confidential turn, the decision model cleared for Internal only,
 #         records skipped_classification and asks the decision model nothing.
 #   G21. Search hits and reads as candidates (the check on by hand), through the memory tools' one onFound: a search
@@ -1141,12 +1149,12 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   }
 }
 
-// R1 to R6. The trial's count script (scripts/report-use-check-trial.mjs) on a fixture data dir: counts, the shown-set
+// R1 to R16. The trial's count script (scripts/report-use-check-trial.mjs) on a fixture data dir: counts, the shown-set
 // join to the hit's own turn (NOT-SHOWN hits, one shown on another turn), the EW2 rule (a memory read or memory_feedback
-// on the turn excludes a memory), the seeded samples (the same seed prints the same ids), no text in the output, and
-// the denominator (skipped_superseded and skipped_queue beside the timeouts).
+// on the turn excludes a memory), the seeded samples (the same seed prints the same ids), no text in the output, the
+// denominator (skipped_superseded and skipped_queue beside the timeouts), and the review's rows (R7 to R16, header).
 {
-  const { execFileSync: runScript } = await import("node:child_process");
+  const { spawnSync: spawnScript } = await import("node:child_process");
   const dataDir = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "ew-trial-"));
   fs.mkdirSync(path.join(dataDir, "logs"));
   fs.mkdirSync(path.join(dataDir, "transcripts"));
@@ -1162,22 +1170,35 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
     { ts: at(12), path: "auto", query: Q, source_type: "custom", source_path: "memory/m3.md", chunk_id: "memory:memory/m3.md#0", rank: 1, injected: false },
     { ts: at(12), path: "manual", query: Q, source_type: "custom", source_path: "memory/m1.md", chunk_id: "memory:memory/m1.md#0", rank: 1, injected: false },
     { ts: "2026-11-30T10:00:00.000Z", path: "auto", query: Q, source_type: "custom", source_path: "memory/m8.md", chunk_id: "memory:memory/m8.md#0", rank: 1, injected: true },
+    // Exactly at --to: outside the window ([from, to)).
+    { ts: "2026-12-02T00:00:00.000Z", path: "auto", query: Q, source_type: "custom", source_path: "memory/m3.md", chunk_id: "memory:memory/m3.md#0", rank: 1, injected: true },
   ]);
   const m = (n) => `memory:memory/m${n}.md`;
   // A memory file whose own name holds a "#": only the chunk's "#<ordinal>" is cut when its search hit is matched.
   const NOTE = "memory:memory/notes#2.md";
   const ev = (runId, ts, metadata) => ({ id: `e-${runId}-${metadata.event}-${ts}`, sessionKey: "agent:default:t1", agentId: "default", role: "event", text: "SECRET-EVENT-TEXT", timestamp: ts, runId, metadata });
+  const counted = (...ids) => ids.map(([memoryId, via, outcome = "counted"]) => ({ memoryId, chunkId: `${memoryId}#0`, via, outcome }));
+  // A turn before the window (r0): its hit is in bar 1's join (every hit in the log), not in the window's counts.
+  lines("transcripts/t0.jsonl", [
+    { id: "u0", sessionKey: "agent:default:t0", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: "2026-11-30T10:00:00.000Z" },
+    { id: "e0", sessionKey: "agent:default:t0", agentId: "default", role: "event", text: "x", timestamp: "2026-11-30T10:00:00.000Z", runId: "r0", metadata: { event: "memory_recall_injected", hits: [{ id: m(8), chunkId: `${m(8)}#0` }] } },
+    { id: "a0", sessionKey: "agent:default:t0", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: "2026-11-30T10:00:01.000Z", runId: "r0" },
+    { id: "e0b", sessionKey: "agent:default:t0", agentId: "default", role: "event", text: "x", timestamp: "2026-11-30T10:00:02.000Z", runId: "r0", metadata: { event: "memory_experiential_weighting", outcome: "checked", turnId: "a0", requests: 1, durationMs: 9, counts: { errors: 0 }, memories: counted([m(8), "recall"]) } },
+  ]);
   lines("transcripts/t1.jsonl", [
     { id: "u1", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(10) },
-    ev("r1", at(10), { event: "memory_recall_injected", query: Q, hits: [{ id: m(1), chunkId: `${m(1)}#0` }, { id: m(2), chunkId: `${m(2)}#0` }] }),
+    ev("r1", at(10), { event: "memory_recall_injected", query: Q, hits: [{ id: m(1), chunkId: `${m(1)}#0`, sha256: "sha-m1" }, { id: m(2), chunkId: `${m(2)}#0` }, { id: m(12), chunkId: `${m(12)}#0` }] }),
     ev("r1", at(10, 1), { event: core.MEMORY_TOOL_FOUND_EVENT, tool: "search", ids: [`${m(6)}#0`, `${NOTE}#0`] }),
     { id: "a1", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(10, 1), runId: "r1" },
-    ev("r1", at(10, 3), { event: "memory_experiential_weighting", outcome: "checked", turnId: "a1", requests: 3, durationMs: 1500, counts: { errors: 1, timeouts: 1 } }),
+    // R12. A prevented the cap stopped: no weight line, only the agent_memory_feedback event names m1.
+    ev("r1", at(10, 2), { event: "agent_memory_feedback", outcome: "capped", feedback: "prevented", memoryId: m(1) }),
+    ev("r1", at(10, 3), { event: "memory_experiential_weighting", outcome: "checked", turnId: "a1", requests: 3, durationMs: 1500, counts: { errors: 1, timeouts: 1 }, memories: counted([m(1), "recall"], [m(2), "recall"], [m(12), "recall", "not_used"], [m(6), "search"], [NOTE, "search"]) }),
     { id: "u2", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(11) },
-    ev("r2", at(11), { event: "memory_recall_injected", query: Q, hits: [{ id: m(4), chunkId: `${m(4)}#0` }] }),
+    // doc#1: a configured local document whose own id ends in "#<digits>" (its chunk doc#1#0).
+    ev("r2", at(11), { event: "memory_recall_injected", query: Q, hits: [{ id: m(4), chunkId: `${m(4)}#0` }, { id: "doc#1", chunkId: "doc#1#0" }] }),
     ev("r2", at(11, 1), { event: core.MEMORY_TOOL_FOUND_EVENT, tool: "read", ids: [m(7)] }),
     { id: "a2", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(11, 1), runId: "r2" },
-    ev("r2", at(11, 2), { event: "memory_experiential_weighting", outcome: "checked", turnId: "a2", requests: 2, durationMs: 800, counts: { errors: 0 } }),
+    ev("r2", at(11, 2), { event: "memory_experiential_weighting", outcome: "checked", turnId: "a2", requests: 2, durationMs: 800, counts: { errors: 0 }, memories: counted([m(4), "recall"], [m(7), "read"]) }),
     { id: "u3", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(12) },
     { id: "a3", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(12, 1), runId: "r3" },
     // Two turns the check was due on and didn't run: one dropped at the queue's cap, one replaced by a newer turn.
@@ -1187,6 +1208,10 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
     { id: "u5", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(12, 20) },
     { id: "a5", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(12, 21), runId: "r5" },
     ev("r5", at(12, 22), { event: "memory_experiential_weighting", outcome: "skipped_superseded", turnId: "a5" }),
+    // R9. A turn that showed a memory and has no use-check event at all.
+    { id: "u6", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(12, 29) },
+    ev("r6", at(12, 29), { event: "memory_recall_injected", query: Q, hits: [{ id: m(5), chunkId: `${m(5)}#0` }] }),
+    { id: "a6", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(12, 30), runId: "r6" },
   ]);
   const hit = (memoryId, turnId, extra = {}) => ({ ts: at(13), memoryId, source: "auto", reason: "decision_used_and_depended", turnId, changes: { hits: { delta: 1, total: 1 } }, ...extra });
   lines("logs/memory-weights.jsonl", [
@@ -1204,29 +1229,118 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
     hit(NOTE, "a1"),
     { ts: at(13), memoryId: m(1), source: "owner", changes: { critical: { value: true } } },
     hit(m(1), "a1", { ts: "2026-11-30T10:00:00.000Z" }),
+    // R7: a hit on m11 (shown nowhere) written 20 s after --to, on a1 (inside the window).
+    hit(m(11), "a1", { ts: "2026-12-02T00:00:20.000Z" }),
+    // R14: m12 was shown on a1 and its event says not_used, yet a hit names it.
+    hit(m(12), "a1"),
+    // R15: only doc#1 was shown on a2.
+    hit("doc", "a2"),
+    // r0's own hit, before the window.
+    hit(m(8), "a0", { ts: "2026-11-30T10:00:05.000Z" }),
   ]);
-  const report = (seed = "7") => runScript(process.execPath, ["scripts/report-use-check-trial.mjs", "--data", dataDir, "--from", "2026-12-01T00:00:00Z", "--to", "2026-12-02T00:00:00Z", "--sample", "3", "--seed", seed], { encoding: "utf8" });
-  const out = report();
+  const gwLog = path.join(dataDir, "gateway.log");
+  fs.writeFileSync(gwLog, "[mindstone] gateway listening\n");
+  const run = (args) => spawnScript(process.execPath, ["scripts/report-use-check-trial.mjs", ...args], { encoding: "utf8" });
+  const report = (seed = "7", size = "3", log = gwLog) => run(["--data", dataDir, "--from", "2026-12-01T00:00:00Z", "--to", "2026-12-02T00:00:00Z", "--sample", size, "--seed", seed, "--gateway-log", log]);
+  const res = report();
+  const out = res.stdout;
   const has = (line) => out.split("\n").includes(line);
-  // R1. Counts.
-  for (const line of ["turns: auto-recall 3; with an injected memory 2", "injected: lines 3; distinct ids 3", "shown by the memory tools: search 2; read 1", "hits: agent/- 1", "hits: auto/decision_used_and_depended 9", "hits: auto/memory_read 1", "health: events 4 (checked 2, skipped_queue 1, skipped_superseded 1); requests 5; errors 1; timeouts 1", "health: max checks pending per conversation 1 (from reply to the check's event)", "health: check time ms p50 800 p95 1500; reply to event ms p50 1000 p95 2000", "note: memory ids can be file names the owner chose (memory:memory/<name>.md): treat them as the owner's text"]) if (!has(line)) bad.push(`R1 the trial report should print "${line}": ` + out);
-  // R2. The join, to the hit's own turn only: a memory no turn showed (m9), a reply no transcript holds, and a memory
+  const rowsOf = (text, prefix) => text.split("\n").filter((l) => l.startsWith(prefix)).map((l) => JSON.parse(l.slice(l.indexOf("{"))));
+  // R1. Counts (turns by their reply's time); the fixture has failing hits, so the exit is 1.
+  if (res.status !== 1) bad.push(`R1 the trial report with failing counts exits 1 (got ${res.status}): ` + res.stderr);
+  for (const line of ["turns: auto-recall 3; with an injected memory 2; replies in the transcripts 6", "injected: lines 3; distinct memories 3", "shown by the memory tools: search 2; read 1", "hits: agent/- 1", "hits: auto/decision_used_and_depended 13", "hits: auto/memory_read 1", "health: events 4 (checked 2, skipped_queue 1, skipped_superseded 1); requests answered 5; errors 1; timeouts 1", "health: max checks pending per conversation 1 (from reply to the check's event)", "health: per check, ms p50 800 p95 1500; per answered request (a check's time over its requests), ms p50 400 p95 500; reply to event, ms p50 1000 p95 2000", "note: ids can carry the owner's words or identifiers (memory:memory/<name>.md, a transcript chunk's session key): treat them as the owner's text"]) if (!has(line)) bad.push(`R1 the trial report should print "${line}": ` + out);
+  // R2. The join, to the hit's own turn only: a memory no turn showed (m9), a reply no transcript holds (m10), a memory
   // shown on another turn of the conversation (m4, shown on a2, hit naming a1) are NOT-SHOWN; a file named with a "#"
-  // matches its own searched chunk.
-  if (!has("use-check hits: 9; joined to a shown set 6; NOT-SHOWN 3") || !has(`NOT-SHOWN memory=${m(9)} turn=a2 run=r2 shown=3`) || !has(`NOT-SHOWN memory=${m(10)} turn=a-missing run=none (no reply entry with that id)`) || !has(`NOT-SHOWN memory=${m(4)} turn=a1 run=r1 shown=6`)) bad.push("R2 the trial report joins each use-check hit to its own turn's shown set: " + out);
-  // R3. EW2: m1 (injected), m6 and notes#2 (searched) count; m2 (read on the turn), m4 (memory_feedback on a2; not shown
-  // on a1), m7 (opened by the read) don't.
+  // matches its own searched chunk. Every hit in the log is joined (bar 1), the old hit on a0 (before the window) too.
+  const notShownRows = rowsOf(out, "NOT-SHOWN ").map((r) => `${r.memoryId}|${r.turnId}`).sort();
+  const wantNotShown = [`${m(9)}|a2`, `${m(10)}|a-missing`, `${m(4)}|a1`, `${m(11)}|a1`, "doc|a2"].sort();
+  if (!has("use-check hits: in the window 13; in the log (bar 1) 14; joined to a shown set 9; NOT-SHOWN 5; shown but not counted on their turn's event 1") || JSON.stringify(notShownRows) !== JSON.stringify(wantNotShown) || rowsOf(out, "NOT-SHOWN ").find((r) => r.memoryId === m(10))?.note !== "no reply entry with that id") bad.push("R2 the trial report joins each use-check hit to its own turn's shown set: " + JSON.stringify(notShownRows) + " " + out);
+  // R3. EW2: m6 and notes#2 (searched) and m12 (injected) count; m1 (a memory_feedback event on the turn, R12), m2 (read
+  // on the turn), m4 (memory_feedback on a2), m7 (opened by the read) don't; m8's turn is outside the window.
   if (!has("EW2: 3 distinct memories")) bad.push("R3 the trial report's EW2 leaves out a memory read or given feedback on the turn: " + out);
   // R5. The denominator: the turns the check was due on, with the ones replaced and the ones dropped at the cap.
-  if (!has("coverage: checks due 4: checked 2; replaced by a newer turn (skipped_superseded) 1; dropped at the queue cap (skipped_queue) 1; other skips 0; requests timed out 1")) bad.push("R5 the trial report counts the turns replaced and dropped at the cap beside the timeouts: " + out);
+  if (!has("coverage: checks due 4: checked 2; replaced by a newer turn (skipped_superseded) 1; dropped at the queue cap (skipped_queue) 1; other skips 0; requests timed out 1; no_event 1 (turns that showed a memory and have no use-check event)")) bad.push("R5 the trial report counts the turns replaced and dropped at the cap beside the timeouts: " + out);
   // R6. Search and read hits join through #879's memory_tool_found (core's event name, and its shape: tool and ids on
   // the turn's run): m6 and notes#2 (a search's chunk ids) and m7 (a read's document id) each join their turn's shown
   // set, so none of them is NOT-SHOWN.
-  if (core.MEMORY_TOOL_FOUND_EVENT !== "memory_tool_found" || [m(6), m(7), NOTE].some((id) => out.includes(`NOT-SHOWN memory=${id} `)) || !has("shown by the memory tools: search 2; read 1")) bad.push("R6 the trial report joins search and read hits through memory_tool_found: " + out);
-  // R4. The samples: ids only, the same seed prints the same lines, and no text anywhere.
+  if (core.MEMORY_TOOL_FOUND_EVENT !== "memory_tool_found" || [m(6), m(7), NOTE].some((id) => notShownRows.some((r) => r.startsWith(`${id}|`))) || !has("shown by the memory tools: search 2; read 1")) bad.push("R6 the trial report joins search and read hits through memory_tool_found: " + out);
+  // R7. A NOT-SHOWN hit written 20 s after --to, on a turn inside the window (a1), is caught.
+  if (!notShownRows.includes(`${m(11)}|a1`)) bad.push("R7 a NOT-SHOWN hit after --to on a turn in the window is caught: " + out);
+  // R9. A turn that showed a memory (r6, injected m5) with no use-check event: no_event, a failing count.
+  if (JSON.stringify(rowsOf(out, "NO-EVENT ")) !== JSON.stringify([{ runId: "r6", turnId: "a6" }])) bad.push("R9 a turn that showed a memory with no use-check event is NO-EVENT: " + out);
+  // R14. A shown hit its own turn's event doesn't list as counted (m12: the event says not_used) fails.
+  if (JSON.stringify(rowsOf(out, "NOT-COUNTED-ON-EVENT ")) !== JSON.stringify([{ memoryId: m(12), turnId: "a1", runId: "r1" }])) bad.push("R14 a hit its turn's event doesn't count is NOT-COUNTED-ON-EVENT: " + out);
+  // R15. Only doc#1 (its chunk doc#1#0) shown on a2; a hit on "doc" is NOT-SHOWN (a document id is matched whole).
+  if (!notShownRows.includes("doc|a2")) bad.push("R15 a document id ending in #<digits> is matched whole: " + out);
+  // R4. The samples: one JSON object per row, ids only, the same seed prints the same lines, and no text anywhere.
   const samples = (text) => text.split("\n").filter((l) => l.startsWith("sample-"));
-  if (samples(out).length !== 6 || JSON.stringify(samples(out)) !== JSON.stringify(samples(report())) || samples(out).some((l) => !/^sample-(hit|shown) \d+ memory=\S+ turn=\S+ run=\S+$/.test(l))) bad.push("R4 the trial report's seeded samples: 3 hits and 3 shown pairs, ids only, the same for the same seed: " + JSON.stringify(samples(out)));
-  if (/SECRET/.test(out + report("8"))) bad.push("R4 the trial report printed text");
+  const sampleKeys = ["sample", "memoryId", "turnId", "runId", "via", "chunkIds", "recallSha256", "searchPositions"];
+  const parsedSamples = samples(out).map((l) => { try { return JSON.parse(l.slice(l.indexOf("{"))); } catch { return undefined; } });
+  if (samples(out).length !== 6 || JSON.stringify(samples(out)) !== JSON.stringify(samples(report().stdout)) || parsedSamples.some((s) => !s || JSON.stringify(Object.keys(s)) !== JSON.stringify(sampleKeys)) || samples(out).some((l) => /[^\x20-\x7e]/.test(l))) bad.push("R4 the trial report's seeded samples: 3 hits and 3 shown pairs, one ASCII JSON object each, the same for the same seed: " + JSON.stringify(samples(out)));
+  // The search hit's row carries where the search showed it, and an injected one its recall hash.
+  const sm6 = rowsOf(out, "sample-").find((s) => s.memoryId === m(6));
+  const all = report("7", "50");
+  const allRows = rowsOf(all.stdout, "sample-hit ");
+  const r6row = allRows.find((s) => s.memoryId === m(6));
+  const r1row = allRows.find((s) => s.memoryId === m(1));
+  if (JSON.stringify(r6row?.searchPositions) !== JSON.stringify([{ search: 1, position: 1 }]) || JSON.stringify(r6row?.via) !== JSON.stringify(["search"]) || JSON.stringify(r1row?.recallSha256) !== JSON.stringify(["sha-m1"]) || JSON.stringify(r1row?.via) !== JSON.stringify(["recall"])) bad.push("R4 a sample row carries via, chunk ids, the recall hash and the search position: " + JSON.stringify([sm6, r6row, r1row]));
+  if (/SECRET/.test(out + report("8").stdout + res.stderr)) bad.push("R4 the trial report printed text");
+  // R10. A clean install (one turn, its hit counted on its event): exit 0 with --gateway-log, and without it "bar 4
+  // unverified" and exit 3.
+  const clean = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "ew-trial-clean-"));
+  fs.mkdirSync(path.join(clean, "logs"));
+  fs.mkdirSync(path.join(clean, "transcripts"));
+  const put = (dir, file, rows) => fs.writeFileSync(path.join(dir, file), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const cleanRun = (ids, opts = {}) => {
+    put(clean, "logs/recall-usage.jsonl", [{ ts: at(10), path: "auto", query: Q, source_type: "custom", source_path: "memory/x.md", chunk_id: `${ids[0]}#0`, rank: 1, injected: true }]);
+    put(clean, "transcripts/c1.jsonl", [
+      { id: "u1", sessionKey: "agent:default:c1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(10) },
+      { id: "e1", sessionKey: "agent:default:c1", agentId: "default", role: "event", text: "x", timestamp: at(10), runId: "r1", metadata: { event: "memory_recall_injected", hits: ids.map((id) => ({ id, chunkId: `${id}#0`, sha256: "h" })) } },
+      { id: "a1", sessionKey: "agent:default:c1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(10, 1), runId: "r1" },
+      { id: "e2", sessionKey: "agent:default:c1", agentId: "default", role: "event", text: "x", timestamp: at(10, 2), runId: "r1", metadata: { event: "memory_experiential_weighting", outcome: "checked", turnId: "a1", requests: ids.length, durationMs: 10, counts: { errors: 0, timeouts: 0 }, memories: ids.map((id) => ({ memoryId: id, chunkId: `${id}#0`, via: "recall", outcome: "counted" })) } },
+    ]);
+    put(clean, "logs/memory-weights.jsonl", ids.map((id) => ({ ts: at(10, 3), memoryId: id, source: "auto", reason: "decision_used_and_depended", turnId: "a1", chunkId: `${id}#0`, changes: { hits: { delta: 1, total: 1 } } })));
+    return run(["--data", clean, "--from", "2026-12-01T00:00:00Z", "--to", "2026-12-02T00:00:00Z", ...(opts.args ?? [])]);
+  };
+  const withLog = cleanRun([m(1)], { args: ["--gateway-log", gwLog] });
+  const withoutLog = cleanRun([m(1)]);
+  if (withLog.status !== 0 || withLog.stdout.includes("bar 4 unverified") || withoutLog.status !== 3 || !withoutLog.stdout.includes("health: bar 4 unverified: no --gateway-log")) bad.push("R10 without --gateway-log the report says bar 4 is unverified and exits 3; with it, 0: " + JSON.stringify([withLog.status, withoutLog.status, withoutLog.stdout.slice(-300)]));
+  // R11. Odd ids, each injected and hit on one turn: every sample row parses back to exactly the ids, by code unit.
+  const odd = ["memory:memory/plan turn=a9 run=r9.md", "memory:memory/forged.md turn=a1 run=r1\nsample-hit 9 memory=memory:memory/x.md", "memory:memory/café.md", "memory:memory/café.md", "memory:memory/‮evil.md"];
+  const oddOut = cleanRun(odd, { args: ["--gateway-log", gwLog, "--sample", "10"] });
+  const oddHits = rowsOf(oddOut.stdout, "sample-hit ").map((r) => r.memoryId).sort();
+  const oddShown = rowsOf(oddOut.stdout, "sample-shown ").map((r) => r.memoryId).sort();
+  if (oddOut.status !== 0 || JSON.stringify(oddHits) !== JSON.stringify([...odd].sort()) || JSON.stringify(oddShown) !== JSON.stringify([...odd].sort()) || samples(oddOut.stdout).length !== 10 || /[^\x20-\x7e\n]/.test(oddOut.stdout)) bad.push("R11 odd ids parse back exactly from the JSON rows: " + JSON.stringify([oddOut.status, oddHits, oddShown]));
+  // R13. The samples are pinned: ids B, a, é, z, A, _x, m10, m9, all injected and hit on a1, --seed 5 --sample 4.
+  const golden = ["B", "a", "é", "z", "A", "_x", "m10", "m9"].map((x) => `memory:memory/${x}.md`);
+  const gold = cleanRun(golden, { args: ["--gateway-log", gwLog, "--seed", "5", "--sample", "4"] });
+  const want = ["sample-hit 1 m10", "sample-hit 2 _x", "sample-hit 3 z", "sample-hit 4 A", "sample-shown 1 é", "sample-shown 2 m9", "sample-shown 3 z", "sample-shown 4 _x"];
+  const got = samples(gold.stdout).map((l) => `${l.split(" ").slice(0, 2).join(" ")} ${JSON.parse(l.slice(l.indexOf("{"))).memoryId.replace("memory:memory/", "").replace(/\.md$/, "")}`);
+  if (JSON.stringify(got) !== JSON.stringify(want)) bad.push("R13 the samples match the golden lines: " + JSON.stringify(got));
+  // R8. Fail closed: a cut weight line, a missing data dir and a missing gateway log each exit 2 with no report.
+  fs.appendFileSync(path.join(clean, "logs/memory-weights.jsonl"), JSON.stringify({ ts: at(10, 4), memoryId: m(1), source: "auto" }).slice(0, 30));
+  const cut = run(["--data", clean, "--from", "2026-12-01T00:00:00Z", "--to", "2026-12-02T00:00:00Z", "--gateway-log", gwLog]);
+  const noData = run(["--data", path.join(clean, "nope"), "--from", "2026-12-01T00:00:00Z", "--to", "2026-12-02T00:00:00Z", "--gateway-log", gwLog]);
+  const noLog = report("7", "3", path.join(dataDir, "missing.log"));
+  const noZone = run(["--data", dataDir, "--from", "2026-12-01T00:00:00", "--to", "2026-12-02T00:00:00Z", "--gateway-log", gwLog]);
+  if (cut.status !== 2 || cut.stdout !== "" || !/unreadable: .*memory-weights\.jsonl line \d+/.test(cut.stderr) || noData.status !== 2 || noData.stdout !== "" || !/not found: /.test(noData.stderr) || noLog.status !== 2 || noLog.stdout !== "" || !/not found: .*missing\.log/.test(noLog.stderr) || noZone.status !== 2) bad.push("R8 unreadable input fails closed (exit 2, named, no report): " + JSON.stringify([cut.status, cut.stderr, noData.status, noData.stderr, noLog.status, noLog.stderr, noZone.status]));
+  // R16. The gateway log: the five failure texts in the window count; one before the window doesn't; one with no time
+  // is counted from the whole file, and the line says so.
+  const gw2 = path.join(dataDir, "gateway2.log");
+  const tIn = "2026-12-01T12:00:00.000Z";
+  fs.writeFileSync(gw2, [
+    `${tIn} [mindstone] the automatic use check failed: x`,
+    `${tIn} [mindstone] a use the decision model found could not be recorded: x`,
+    `${tIn} [mindstone] the use check could not be recorded: x`,
+    `${tIn} [mindstone] recording what a memory search found failed: x`,
+    `${tIn} [mindstone] a memory read was not counted as a use: x`,
+    "2026-11-30T12:00:00.000Z [mindstone] the automatic use check failed: before",
+    "[mindstone] recording what a memory read found failed: no time",
+    `${tIn} [mindstone] gateway listening`,
+  ].join("\n") + "\n");
+  const g16 = report("7", "3", gw2);
+  if (!g16.stdout.split("\n").includes("health: gateway log failure lines 6 (5 in the window by their own time; 1 with no time, counted from the whole file)")) bad.push("R16 the gateway log's failure lines, windowed by their own time: " + g16.stdout);
+  fs.rmSync(clean, { recursive: true, force: true });
   fs.rmSync(dataDir, { recursive: true, force: true });
 }
 
