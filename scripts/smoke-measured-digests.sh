@@ -15,11 +15,14 @@
 #        (a rename, an undefined value, an extra or a missing name, a name held only through a prototype don't match); a
 #        feature or Definition hash that is absent or empty on both sides doesn't; nor a group named like an
 #        Object.prototype member (constructor, toString, __proto__) that the entry doesn't list.
-#   MD3. Per feature: one feature's entries don't count for another (measuredDigestsOf); the shared table is empty and
-#        frozen, and a table's entries, groups and parameters are frozen all the way down (a write has no effect).
-#   MD4. Doctor's status (measuredDigestStatus, measuredDigestStatusText): with the shared, empty table every feature's
-#        digest is not measured, as before the table existed; with a table, measured, unsupported (naming what is
-#        measured), and unreadable for a digest that can't be read, one not read, and a remote entry.
+#   MD3. Per feature: one feature's entries don't count for another (measuredDigestsOf); the shared table is frozen and
+#        every shared entry is a real measurement (frozen all the way down; each group's two records and each
+#        calibration record exist on disk and name its Definition hash, the group records its digest too); a table's
+#        entries, groups and parameters are frozen all the way down (a write has no effect).
+#   MD4. Doctor's status (measuredDigestStatus, measuredDigestStatusText): with the shared table, a feature with no
+#        entry is not measured, as before the table existed, and another digest is unsupported for the use check,
+#        naming tev1's entry; with a table, measured, unsupported (naming what is measured), and unreadable for a
+#        digest that can't be read, one not read, and a remote entry.
 #   MD5. One reader: scripts/probe-decision.mjs reads the digest through readModelDigest and builds no /api/tags request
 #        of its own (the working-note smoke's WP3 runs its digest rules end to end).
 # Binds no fixed port.
@@ -139,7 +142,29 @@ const table = [entryOf()];
 {
   const other = [entryOf({ feature: "g" })];
   if (measuredDigestsOf("f", other).length !== 0 || measuredDigestsOf("g", other).length !== 1) bad.push("MD3 one feature's entries don't count for another");
-  if (MEASURED_DIGESTS.length !== 0 || !Object.isFrozen(MEASURED_DIGESTS)) bad.push("MD3 the shared table is empty and frozen: " + JSON.stringify(MEASURED_DIGESTS));
+  if (!Object.isFrozen(MEASURED_DIGESTS)) bad.push("MD3 the shared table is frozen");
+  // Every shared entry is a real measurement: frozen all the way down, and each group's two answer records, and each
+  // calibration record, are files on disk (paths from the repository root) that name the entry's Definition hash; a
+  // group's records also name its digest. (Calibration records are every measured digest's runs, so they may name
+  // another digest.)
+  for (const e of MEASURED_DIGESTS) {
+    const label = `${e.feature} ${String(e.digest).slice(0, 12)}`;
+    if (!Object.isFrozen(e) || !Object.isFrozen(e.parameters) || !Object.isFrozen(e.groups)) bad.push(`MD3 the shared entry ${label} is frozen all the way down`);
+    const record = (path) => { try { return JSON.parse(fs.readFileSync(path, "utf8")); } catch { return undefined; } };
+    const groups = Object.entries(e.groups ?? {});
+    if (!groups.length) bad.push(`MD3 the shared entry ${label} lists a group`);
+    for (const [group, g] of groups) {
+      if (g.records?.length !== 2) bad.push(`MD3 ${label} ${group}: two records`);
+      for (const path of g.records ?? []) {
+        const r = record(path);
+        if (!r || r.digest !== e.digest || r.definition?.hash !== e.definition?.hash) bad.push(`MD3 ${label} ${group}: the record ${path} should exist and name the entry's digest and Definition hash: ` + JSON.stringify(r ? { digest: r.digest, hash: r.definition?.hash } : "missing"));
+      }
+    }
+    for (const path of e.calibration ?? []) {
+      const r = record(path);
+      if (!r || r.definition?.hash !== e.definition?.hash) bad.push(`MD3 ${label}: the calibration record ${path} should exist and name the entry's Definition hash`);
+    }
+  }
   if (measuredDigestStatus({ ok: true, digest: D, remote: false }, "recall", live, other).state !== "not_measured") bad.push("MD3 another feature's entry leaves this feature not measured");
   // A table's entries are frozen all the way down, and a write into one has no effect.
   const built = freezeMeasuredDigests([entryOf()]);
@@ -162,7 +187,11 @@ const table = [entryOf()];
 // MD4. Doctor's status.
 {
   const ok = (digest, remote = false) => ({ ok: true, digest, remote });
-  for (const feature of ["experiential_weighting", "implicit_learning", "f"]) {
+  // The use check has an entry (tev1's): another digest is unsupported for it, and the line names tev1.
+  const ewLive = { feature: "experiential_weighting", hash: core.EXPERIENTIAL_WEIGHTING_DEFINITION.hash, parameters: core.useCheckParameters(core.useCheckLive()) };
+  const ew = measuredDigestStatus(ok(E), "recall", ewLive);
+  if (ew.state !== "unsupported" || measuredDigestStatusText(ew, "experiential_weighting") !== "digest 6aa3fde96874 has not passed experiential_weighting's measurement (measured: tev1:latest 7954dce22bc6)") bad.push("MD4 with the shared table, another digest is unsupported for the use check, naming tev1: " + JSON.stringify(ew));
+  for (const feature of ["implicit_learning", "f"]) {
     const s = measuredDigestStatus(ok(D), "recall", { ...live, feature });
     if (s.state !== "not_measured" || measuredDigestStatusText(s, feature) !== `no decision model's digest has passed ${feature}'s measurement yet`) bad.push(`MD4 with the shared table, ${feature} is not measured: ` + JSON.stringify(s));
   }

@@ -76,7 +76,25 @@ export type MemoryToolsOptions = {
   agentId?: string;
   /** The agent store searched (#391): its recall-usage log gets the manual search's line. Absent: the default store. */
   paths?: MindStoneRuntimePaths;
+  /**
+   * The automatic use check (#199 part 1): called with the memories a search showed (each with the snippet shown,
+   * not its whole text) or the document a read opened (its text as shown). A callback, so none of this text goes
+   * into the tool result's details. A failure here is the caller's: it is caught and the tool's result stands.
+   */
+  onShown?: (shown: { tool: "search" | "read"; memories: ShownMemory[] }) => void;
 };
+
+/** A memory as a memory tool showed it to the agent: `text` is exactly what was shown. */
+export type ShownMemory = Pick<MemoryHit, "id" | "chunkId" | "sourceId" | "kind" | "text" | "title" | "timestamp" | "metadata">;
+
+function reportShown(options: Pick<MemoryToolsOptions, "onShown">, tool: "search" | "read", memories: ShownMemory[]): void {
+  if (!options.onShown || memories.length === 0) return;
+  try {
+    options.onShown({ tool, memories });
+  } catch (error) {
+    console.warn(`[mindstone] recording what a memory tool showed failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
 
 /** The zone relative dates resolve in: the process's TZ when it names a valid zone, else UTC. */
 export function memorySearchTimeZone(env: NodeJS.ProcessEnv = process.env): string {
@@ -157,6 +175,11 @@ function truncateSnippet(text: string, maxChars = SNIPPET_CHARS): string {
   return normalized.length <= maxChars ? normalized : `${normalized.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
+/** A chunk's text as `mindstone_memory_search` shows it (masked, then cut): the one rule, for its readers too. */
+export function memorySearchSnippet(text: string): string {
+  return truncateSnippet(redactSecrets(text));
+}
+
 export function resolveMemorySearchLimit(value: unknown): number {
   const parsed = typeof value === "number" ? value : typeof value === "string" ? Number.parseInt(value, 10) : Number.NaN;
   return Number.isFinite(parsed) && parsed > 0 ? Math.min(Math.floor(parsed), MEMORY_SEARCH_MAX_LIMIT) : MEMORY_SEARCH_DEFAULT_LIMIT;
@@ -196,7 +219,7 @@ function formatResult(entry: Dated, index: number, timeZone: string): string {
   const where = kind === "conversation"
     ? `conversation ${memoryConversationLabel(hit.metadata?.sessionKey) ?? hit.sourceId} (id; no title stored)${typeof hit.metadata?.role === "string" ? ` · ${hit.metadata.role}` : ""}`
     : `${redactSecrets(hit.title ?? relativePath ?? hit.id)} · read id: ${relativePath ?? hit.id}`;
-  return [`${index + 1}. [${kind}] ${when} · ${where}`, `   ${truncateSnippet(redactSecrets(hit.text))}`].join("\n");
+  return [`${index + 1}. [${kind}] ${when} · ${where}`, `   ${memorySearchSnippet(hit.text)}`].join("\n");
 }
 
 function textResult(text: string, details?: Record<string, unknown>): MemoryToolResult {
@@ -341,6 +364,7 @@ export async function runMemorySearch(params: MemorySearchParams, options: Memor
   }
   // Manual recall is logged as such (#36), with what was shown. Fail-open.
   logRecallUsage("manual", query || `(newest first${filterLine ? `: ${filterLine}` : ""})`, matched.slice(0, shown).map((entry) => entry.hit), new Set(), options.paths);
+  reportShown(options, "search", matched.slice(0, shown).map(({ hit }) => ({ id: hit.id, chunkId: hit.chunkId, sourceId: hit.sourceId, kind: hit.kind, text: memorySearchSnippet(hit.text), ...(hit.title !== undefined ? { title: hit.title } : {}), ...(hit.timestamp !== undefined ? { timestamp: hit.timestamp } : {}), ...(hit.metadata ? { metadata: hit.metadata } : {}) })));
   return textResult(lines.join("\n"), {
     ...details,
     provider: provider.id,
@@ -363,7 +387,7 @@ function documentMatchesId(document: MemoryDocument, id: string): boolean {
 }
 
 /** One read, as the tool runs it: only a document the caller lists, never an arbitrary path. */
-export function runMemoryRead(idValue: unknown, options: Pick<MemoryToolsOptions, "documents">): MemoryToolResult {
+export function runMemoryRead(idValue: unknown, options: Pick<MemoryToolsOptions, "documents" | "onShown">): MemoryToolResult {
   const id = typeof idValue === "string" ? idValue.trim() : "";
   if (!id) return textResult("id is required", { error: "missing_id" });
   const documents = options.documents();
@@ -372,6 +396,7 @@ export function runMemoryRead(idValue: unknown, options: Pick<MemoryToolsOptions
     return textResult(`No MindStone memory document matched '${id}'. Search memory first, then read by id or runtime-relative path.`, { found: false, id, documents: documents.length });
   }
   const relativePath = typeof document.metadata?.relativePath === "string" ? document.metadata.relativePath : undefined;
+  reportShown(options, "read", [{ id: document.id, chunkId: document.id, sourceId: document.id, kind: document.kind, text: redactSecrets(document.text.trim()), ...(document.title !== undefined ? { title: document.title } : {}), ...(document.timestamp !== undefined ? { timestamp: document.timestamp } : {}), ...(document.metadata ? { metadata: document.metadata } : {}) }]);
   return textResult(
     [
       `MindStone memory document: ${redactSecrets(document.title ?? document.id)}`,

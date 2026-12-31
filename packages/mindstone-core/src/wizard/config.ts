@@ -10,6 +10,7 @@ import { webToolsConfigIssues } from "../tools/web-config.js";
 import { kbSearchConfigIssues } from "../tools/kb-search-config.js";
 import { todoConfigIssues } from "../tools/todo.js";
 import { skillsConfigIssues } from "../skills/prompt.js";
+import { useCheckMalformedParent, useCheckSwitchListed } from "../memory/use-check-switch.js";
 import { classificationPolicyFor } from "../classification/ledger.js";
 import { loadMindStoneConfig, resolveConfigPath, resolvePathRelativeToConfig } from "../config/load.js";
 import { configWriteTarget, writeFileAtomicSync } from "../config/write.js";
@@ -271,6 +272,20 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
   const identityMode = config.onboarding?.identity?.mode;
   if (identityMode !== undefined && !["defer", "seed", "custom"].includes(identityMode)) {
     issues.push("onboarding.identity.mode must be defer, seed, or custom");
+  }
+  // The use check's switch (#199 part 1): a value the docs don't list reads as off; a write that sets one is refused
+  // (one already in the file doesn't block an unrelated save, and doctor warns about it).
+  const useCheckSwitch = config.memory?.experientialWeighting?.enabled as unknown;
+  const useCheckSwitchBefore = (options.before as { memory?: { experientialWeighting?: { enabled?: unknown } } } | undefined)?.memory?.experientialWeighting?.enabled;
+  if (!useCheckSwitchListed(useCheckSwitch) && JSON.stringify(useCheckSwitch) !== JSON.stringify(useCheckSwitchBefore)) {
+    issues.push('memory.experientialWeighting.enabled must be true, false or "default" (or removed)');
+  }
+  // The levels above it, `memory` and `memory.experientialWeighting`: present but not an object reads as off too, and
+  // writing one is refused the same way (unless it is unchanged).
+  const malformedParent = useCheckMalformedParent(config);
+  const malformedBefore = useCheckMalformedParent(options.before);
+  if (malformedParent && !(malformedBefore?.path === malformedParent.path && JSON.stringify(malformedBefore.value) === JSON.stringify(malformedParent.value))) {
+    issues.push(`${malformedParent.path} must be an object (or removed)`);
   }
 
   const routingMode = config.routing?.mode;
@@ -1537,7 +1552,8 @@ async function chooseEmbeddingProvider(prompter: MindStonePrompter, current?: st
 }
 
 /**
- * The background decision model (#317 phase 2): learning and the working note run only once one is chosen.
+ * The background decision model (#317 phase 2): learning and the working note run only once one is chosen, and the
+ * automatic use check (#199 part 1) runs on it by default when its digest is a measured one.
  * A decision model (tev1, nimble) answers typed questions over Ollama's /v1/systemone; a chat model is
  * refused in this slot. tev1 is offered first, and is the default when the local Ollama lists it.
  */
@@ -1558,7 +1574,7 @@ async function chooseDecisionModel(prompter: MindStonePrompter, current: string 
     { value: "custom", label: "Another decision model", hint: "provider/model on a local Ollama provider; chat and cloud models are refused" },
   );
   const choice = await prompter.select<Choice>({
-    message: "Background decision model (used only once implicit learning is turned on; not calibrated)",
+    message: "Background decision model (the automatic use check runs on it when its digest has passed its measurement; implicit learning only once turned on; not calibrated)",
     options: choices,
     initialValue: current ? "current" : tev1Tag ? "tev1" : "off",
   });

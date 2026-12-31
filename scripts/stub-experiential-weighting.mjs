@@ -7,7 +7,7 @@
 //     EW-BOTH     used yes 0.95, depended yes 0.95 (a use)
 //     EW-USEDONLY used yes 0.95, depended no 0.95 (not a use: one yes is not enough)
 //     EW-DEPONLY  used no 0.95, depended yes 0.95 (not a use)
-//     EW-UNSURE   used yes 0.7, depended yes 0.7 (under the 0.8 band: uncertain, not a use)
+//     EW-UNSURE   used yes 0.7, depended yes 0.7 (used under its 0.8 band: uncertain, not a use)
 //     EW-ERR      HTTP 500 (an error, not a use)
 //     EW-CONTRA   used no, depended no, contradicted yes 0.95 (recorded only)
 //     anything else: both no at 0.95
@@ -17,7 +17,10 @@
 //     anything else: "EW-CHAT-OK".
 // Each request is recorded to STUB_EW_RECORD as one JSON line: decision requests { role: "probe" | "check" | "show" |
 // "tags", model, state, questionIds, rejected? }; chat requests { role: "chat", system, user, toolMessages, tools }.
-import { appendFileSync } from "node:fs";
+//   GET /api/tags: when the file STUB_EW_TAGS names exists, it is read on every request: { "status": 500 } answers
+//   that status, { "models": [...] } lists those models (with their digests); otherwise the default listing (tev1 and
+//   nimble, no digests), so the use check's decision model has no readable digest.
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { handleOllamaDecisionRoutes } from "./stub-systemone.mjs";
 
@@ -77,6 +80,14 @@ const server = createServer((req, res) => {
   req.on("data", (chunk) => { chunks.push(chunk); });
   req.on("end", () => {
     const raw = Buffer.concat(chunks);
+    const tagsFile = process.env.STUB_EW_TAGS;
+    if (req.method === "GET" && req.url?.startsWith("/api/tags") && tagsFile && existsSync(tagsFile)) {
+      record({ role: "tags" });
+      const spec = JSON.parse(readFileSync(tagsFile, "utf8"));
+      res.writeHead(spec.status ?? 200, { "content-type": "application/json" });
+      res.end(JSON.stringify(spec.status && spec.status !== 200 ? { error: "stub tags are down" } : { models: spec.models ?? [] }));
+      return;
+    }
     if (handleOllamaDecisionRoutes(req, raw, res, decisionOptions)) return;
     if (req.method === "GET" && req.url?.startsWith("/v1/models")) {
       res.writeHead(200, { "content-type": "application/json" });

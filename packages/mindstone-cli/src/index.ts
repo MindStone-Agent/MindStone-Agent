@@ -31,6 +31,7 @@ import {
   getCurrentHandoffStatus,
   getMindStoneChannelCatalog,
   getMindStoneDoctorReport,
+  useCheckDoctorReading,
   sandboxProjectDoctorResult,
   getMindStoneSystemStatus,
   getSqliteMemoryIndexStats,
@@ -2421,10 +2422,13 @@ async function main(): Promise<void> {
       : undefined;
     // The background decision model (#317 phase 2): the decision probe, with its full 120 s (a cold load is slow).
     const learningProbe = await probeLearningDecisionModel(loaded.config, { agentDir: loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir, timeoutMs: DECISION_PROBE_TIMEOUT_MS });
+    // The use check's decision model digest (#199 part 1): read from its Ollama's /api/tags.
+    const useCheckDigest = await useCheckDoctorReading(loaded.config, paths);
     // The project folder (#613): asked of the sandbox on a stack (in the gateway's container); nothing otherwise.
     const sandboxProjectResult = await sandboxProjectDoctorResult(process.env);
     const report = getMindStoneDoctorReport({
       ...(sandboxProjectResult ? { sandboxProjectResult } : {}),
+      ...(useCheckDigest ? { useCheckDigest } : {}),
       providerDiscovery: {
         providerCount: discovery.providers.length,
         modelCount: discovery.models.length,

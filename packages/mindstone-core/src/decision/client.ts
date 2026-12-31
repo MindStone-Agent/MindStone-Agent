@@ -53,13 +53,22 @@ export type DecisionErrorKind =
 export class DecisionError extends Error {
   readonly kind: DecisionErrorKind;
   readonly status?: number;
-  constructor(kind: DecisionErrorKind, message: string, status?: number) {
+  /** The request's deadline ran out (no answer in time, busy or not). */
+  readonly timedOut?: boolean;
+  constructor(kind: DecisionErrorKind, message: string, status?: number, extra: { timedOut?: boolean } = {}) {
     super(message);
     this.name = "DecisionError";
     this.kind = kind;
     if (status !== undefined) this.status = status;
+    if (extra.timedOut) this.timedOut = true;
   }
 }
+
+/** The error for a deadline that ran out: busy when the server has said it was busy (a count of those answers). */
+const deadlineError = (busy: number | boolean): DecisionError =>
+  busy
+    ? new DecisionError("backend_busy", "backend busy: the deadline ran out while the server was busy", undefined, { timedOut: true })
+    : new DecisionError("backend_error", "no answer before the deadline", undefined, { timedOut: true });
 
 const blank = (value: unknown): boolean => typeof value !== "string" || value.trim() === "";
 
@@ -180,7 +189,7 @@ export async function postSystemOne(options: SystemOneCallOptions): Promise<Reco
   for (let attempt = 0; ; attempt += 1) {
     const remaining = options.deadline - now();
     if (options.startBy !== undefined && now() >= options.startBy) throw new DecisionError("backend_error", "the caller's start-by time passed: nothing more is sent");
-    if (remaining <= 0) throw busy ? new DecisionError("backend_busy", "backend busy: the deadline ran out while the server was busy") : new DecisionError("backend_error", "no answer before the deadline");
+    if (remaining <= 0) throw deadlineError(busy);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), remaining);
     const started = now();
@@ -193,8 +202,8 @@ export async function postSystemOne(options: SystemOneCallOptions): Promise<Reco
     } catch (error) {
       options.onAttempt?.({ ok: false, durationMs: now() - started });
       if (error instanceof DecisionError) throw error;
-      if (busy && controller.signal.aborted) throw new DecisionError("backend_busy", "backend busy: the deadline ran out while the server was busy");
-      throw new DecisionError("backend_error", controller.signal.aborted ? "no answer before the deadline" : "the decision model's server could not be reached");
+      if (controller.signal.aborted) throw deadlineError(busy);
+      throw new DecisionError("backend_error", "the decision model's server could not be reached");
     } finally {
       clearTimeout(timer);
     }

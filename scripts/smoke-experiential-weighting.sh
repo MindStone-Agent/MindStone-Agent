@@ -16,15 +16,82 @@
 #       (runMemorySearch) and weights:false stay raw; a KB hit is untouched.
 #   U7. The use check's Definition and reading: only a certain yes to BOTH used and depended is a use; one request per
 #       memory with only its state; invalid, error and refused change nothing.
-#   U8. Settings: the use check is off by default and turning it on needs the advanced permission; the default-on
+#   U7b. textHolds (the core "does text A already hold text B" helper) and the echo reading: the owner's typed words
+#        holding what the reply took from the memory make a both-yes an echo (no change); topic words alone, a negation
+#        the memory adds (said another way in the reply) and no shared words do not; the threshold is a parameter.
+#   U7c. The candidates: injected, then what the search showed or a read opened, one per memory, the fullest text the
+#        agent saw; search hits left out on a digest not measured for them; at most 12 asked a turn, injected first.
+#   U7d. The queue with a measured table injected through its constructor: a classification skip is recorded only on a
+#        measured digest; a tag changed to an unmeasured digest (read anew each job) asks and records nothing and the
+#        turn's deferred reads count as reads; a digest measured for recall only asks no search hit; with the real,
+#        empty table the digest isn't asked for.
+#   U7e. The classification a turn's check runs under (the line index.ts passes to the queue): the same for a check that
+#        may run by default as for one on by hand; none when it can't run or classification is off.
+#   U7f. At most one job per conversation waits: a newer turn supersedes the same conversation's job that hasn't
+#        started (skipped_superseded, nothing asked, its deferred read counted as a read); another conversation's job
+#        runs; one request in flight at a time.
+#   U7f-b. The cap counts live jobs only: while one job is held, its conversation sends 20 turns (19 superseded, each
+#          giving its place back at once); another conversation's turn is then checked, nothing is skipped_queue, and
+#          at most 2 jobs are live in the burst.
+#   U7f-c. At the cap (16 live jobs from 16 conversations, one running): a new conversation's turn is skipped_queue; a
+#          newer turn of a conversation whose job is waiting still fits, supersedes it and is checked.
+#   U7h. The invariant: every due turn ends in exactly one terminal event (terminal checked, skipped with skipReason, or
+#        error with errorClass only), across checked, both classification skips, the queue's cap, superseded, no typed
+#        words, switched off at the job's start, the digest unreadable and unmeasured, a refused model on two turns
+#        (one event each) and a job that throws. No event carries an error's message.
+#   U7i. The gateway closes: a held job and two waiting jobs each get exactly one skipped_shutdown, and nothing after;
+#        a job closed during its digest read writes no second event; a turn queued after the close, while another job
+#        waits on its decision request, gets its one skipped_shutdown at once (in enqueue).
+#   U7j. The run journal and the in-flight markers (run-journal.ts): a job mid-flight has its marker (ids only); a run
+#        that ends then leaves it, and the next start record carries it, read before the markers are cleared; a clean
+#        close drops the marker with its skipped_shutdown, and the close record follows those events; a job dropped
+#        with its store leaves none; 25 starts, 25 records (never trimmed); the host's boot time reads.
+#   U7k. The built gateway writes the start record before it listens, and closes through endRun.
+#   U7g. Timeouts: a decision request past its deadline is a DecisionError marked timedOut, and the check's event
+#        counts timeouts apart from (and among) its errors.
+#   U8c. The run decision (useCheckRunFor, pure) in each state with an injected table: off; on by hand on any digest;
+#        by default only on a digest measured for recall (search hits only when measured for them), off with nothing
+#        measured, an unreadable or unmeasured digest, or an entry for another Definition.
+#   U8. Settings: the switch is three-state (false off, true on by hand, absent the per-digest default); true, or
+#       removing an explicit false, needs the advanced permission; false and removing true are free; the default-on
 #       writers are free to switch.
+#   U8v. The switch fails closed, on tev1's digest with the real table: absent or exactly "default" runs by default,
+#        exactly true on by hand, and every other value (false, "false", "off", 0, 1, null, "", "true", "on",
+#        "Default", "default ", {}, []) is off; an unlisted value is carried for doctor's warning and the config's check
+#        refuses writing one (not one already in the file). The same for every level above it:
+#        memory.experientialWeighting or memory itself present but not a plain object (false, null, a string, a number,
+#        an array, true) reads off with its own reason and is refused by the config's check when written.
+#        The permission (the advanced-settings walk, changedPaths then isAdvancedChange, as PATCH /admin/config and the
+#        agents writes run it): a write under memory compares experientialWeightingSwitch on the config before and
+#        after; a change needs what an `enabled` change needs (to off free, to on unless it was on, to the default
+#        when it was off). From each malformed shape (memory false, [] or null; memory.experientialWeighting false,
+#        "off" or []) a write of a sibling key only (memory.autoRecall, or memory.experientialWeighting.readCounts or
+#        agentFeedback) moves off to the default and isn't free; the same write with enabled false is free. A sibling
+#        write that leaves the switch as it was (a well-formed level, or an enabled that isn't a boolean and stays) is
+#        free. An unlisted value, or a malformed level, written over on reads off, so it is free like false. Each
+#        direction: toward on (the default to on, off to on) needs the permission; toward off (enabled false, or
+#        memory or memory.experientialWeighting written as false or "off", from the default or on) is free, and the
+#        config's check still refuses the malformed value.
+#   U8b. The digest read (/api/tags, main's shared reader): a listed digest reads, a sha256: prefix taken off and the
+#        hex lowercased; a remote entry reads marked remote (U8c: the use check reads it as unreadable); a missing
+#        model, an HTTP error and a malformed digest don't. The measured table matches on the digest and the live Definition, bands and echo
+#        threshold, not on the tag's name.
 #   U9. memory_feedback: offered only on the owner's own trusted Console turn (not a bare service-token caller's, a
 #       connector's, a non-owner's, a delegated child's, an edit's, or with it switched off); an unknown memory and
 #       another person's chat-derived memory are refused with the same words; a read of another person's memory is not
 #       counted; the tools statement carries the when-to-use line.
 #   U10. The weight log: every field change, source, ids, deltas or values, time; no text from any memory or message.
 #   U11. The probe set is well formed; probe-decision.mjs --definition experiential-weighting --set passes a gold stub
-#        and fails a stub that answers one false use.
+#        and fails a stub that answers one false use; fails a stub that finds 6 of 13 uses (the found line) and passes
+#        one that finds 7; reads an echo as an echo, not a false use; scores the search group; the sweep re-reads each
+#        band; --record writes numbers only. The sets' own check (scripts/check-use-check-sets.mjs, with its self-test)
+#        passes: kinds as planned, a why on every case, the calibration set apart from the probe sets, the echo
+#        threshold the rule's choice. The script's header names only npm scripts that exist.
+#   U20. The measured table and its evidence: every entry's Definition hash, bands and echo threshold are the live
+#        ones and its two answer records per group re-read to pass the bar case for case; the depended band is the
+#        rule's choice on the committed calibration records (0.8 with none), and each entry lists every one of them;
+#        the live code matches tev1's entry and one altered value doesn't; MEMORY_STRATEGY.md states the bar's lines
+#        and names the measured digests (or that none has passed).
 #   U12. The person's own helped and prevented (recordOwnerFeedback): hits or prevented +1 and last_applied, logged
 #        source owner with reason owner_helped or owner_prevented; the owner's own caps, apart from the read, agent and
 #        use-check caps in both directions (they first, or the person first); a sidecar memory and a chunk id; an unreadable state refuses; memory_tool_found is not indexed.
@@ -40,11 +107,77 @@
 #       the memory's rank.
 #   G5. Ownership: admin B can't bump, read or set admin A's learned memory (same 404 as an unknown id); A can, and
 #       sees it in their learned listing with its weights and weight changes; B's listing doesn't show it.
+#   G5c. With the use check off (a read counts at once): a service-token read naming admin A's session doesn't bump A's
+#        memory; A's own read does.
 #   G6. "thanks, that helped" with no tool call writes nothing; nothing ever asks the decision model while the use
 #       check is off.
 #   G7. The use check on: one request per injected memory with only its state; only both-yes counts; event and log
 #       hold no text; usage ledger rows under experiential_weighting.
+#   G7b. The check's owner is the trusted caller: admin B's turn written into admin A's session lists A's memory
+#        not_weightable, whether recall injected it, B's memory search showed it or B's memory read opened it, and no
+#        decision request carries its text; A's own turn counts it.
 #   G8. The admin API: the use check on needs the advanced permission; agentFeedback false removes the tool; doctor.
+#   G22. The switch's state rule over HTTP, an admin without the permission: PATCH /admin/config/memory from a
+#        malformed level (memory false or null; memory.experientialWeighting false, "off" or []) with a sibling key
+#        only is refused (403, file unchanged); with enabled false, or a sibling write that leaves the switch as it
+#        was, it is saved. Each direction: the default or on to off (enabled false) is saved, off to on (enabled true)
+#        is refused. PATCH /admin/agents/<id> with a malformed level in the file is saved (it writes nothing under
+#        memory).
+#   G23. The config PATCH validates, then walks: memory.experientialWeighting false or "off" over an absent section is
+#        422 "invalid" with the check's words, the file unchanged (not 200, not 403); a write that both fails the check
+#        and needs the permission is 422 "invalid"; the permission alone (recallCheck on) is 403 "advanced".
+#   G20. The three states on the real path (the gateway's own table, nothing added): by default on an unmeasured digest
+#        the check stays off (no request; one skipped_digest_unmeasured event; with nothing measured the digest isn't
+#        even asked for), and so with /api/tags failing (skipped_digest_unreadable); switched off, the turn isn't due
+#        (no event, no useCheckDue mark); on, forced by hand, the check runs end to end on the same unmeasured digest
+#        (the event names it, byDefault false). Doctor says which, on the CLI and GET /admin/doctor.
+#   G20m. Default on the real path against the gateway's own entry (tev1's digest): the decision model listing nimble's
+#         digest reads it and stays off (no request, one skipped_digest_unmeasured event naming the digest, no hit
+#         added); listing tev1's digest under the same tag
+#         name, the check runs by default (byDefault true, the digest named) and counts (one hit in all, so nimble's
+#         added none; its absence is checked after the tev1 turn's event, which can only follow its job). Doctor says which.
+#   G20v. The switch's values on tev1's digest, on the real path: only true, absent and "default" run; false, every
+#         unlisted value, and memory.experientialWeighting or memory that isn't an object write no event and add no
+#         hit; doctor warns about enabled "false", memory.experientialWeighting false and memory false.
+#   R1 to R6. The trial's count script on a fixture data dir: the counts; each use-check hit joined to its own turn's
+#         shown set (NOT-SHOWN for a memory shown nowhere, on another turn, or with no reply entry; a "#" in a file's
+#         name kept); EW2; seeded samples, ids only and stable; no text; the denominator with the turns replaced
+#         (skipped_superseded) and dropped at the cap (skipped_queue) beside the timeouts; and search and read hits
+#         joined through #879's memory_tool_found (core's event name).
+#   R7 to R16. The count script's review rows: a NOT-SHOWN hit written after --to on a turn inside the window is
+#         caught (R7); a cut line, a missing data dir and a missing log exit 2 with no report (R8); a turn that showed
+#         a memory with no use-check event is no_event and failing (R9); without --gateway-log, "bar 4 unverified" and
+#         exit 3, with it exit 0 (R10); odd ids (spaces and key-like text, a newline, NFC and NFD, U+202E) parse back
+#         exactly from the JSON rows (R11); a memory_feedback event alone keeps a memory out of EW2 (R12); the samples
+#         match golden lines (R13); a hit its own turn's event doesn't list as counted fails (R14); a document id
+#         ending in "#<digits>" is matched whole (R15); the gateway log's five failure texts, windowed by their own
+#         time when they carry one (R16); the shown sample is weightable memories on due turns, the rest counted by
+#         why (not_weightable, turn_not_due) (R17). NO-EVENT turns by their unclean end, from the run journal
+#         (gateway/runs.jsonl) and the operator notes, never the gateway log: an operator note between the reply and the
+#         next start is excused (R18); with none, unknown and against bar 4, and a clean close with no event unknown too
+#         (R19); a start whose inflightAtPriorEnd isn't empty is crash_use_check with its STOP line, before a reboot or
+#         a note (R20); no start after it, unexplained and against bar 4 (R21); four in an hour, the storm's STOP line
+#         (R22); skipped_shutdown is a skip (R23); a host boot after the reply is host_reboot, excused (R24); a note
+#         after the next start excuses nothing, one at the start does (R25); a journal of 25 starts is read whole
+#         (R26); a record or note of the wrong shape fails closed (R27); a recent due turn with no event while the
+#         gateway is up is pending, out of bar 4 and the storm, exit 4, and two hours old it is unexplained (R28).
+#   P1 to P5. The labeler's packet script: each row's user message, the memory as shown (an injected chunk verified by
+#         its hash, a search snippet, a document as read) and the reply; a marker in each thing taken out (hits and
+#         last_applied, use-check and feedback events, memory_feedback tool calls) never reaches it; an unverified chunk
+#         has no text; an output folder inside the data dir, a link or one holding files is refused; a bad row writes
+#         nothing. P6 to P8: a read the turn didn't do is a note, not the document; with no recall index a file memory's
+#         one chunk is rebuilt and verifies against its real hash; a row that can't be shown faithfully is
+#         labelable false, with the packet's unlabelable line. G24: the count script and the packet over this smoke's
+#         own gateway data dir (memory.vectorStore "memory"), verified counts by way shown. G25: the gateway's own run
+#         journal starts with a start record written before its first turn, each start with the host's boot time.
+#   G20f. Data classification on the check's job: a Confidential turn, the decision model cleared for Internal only,
+#         records skipped_classification and asks the decision model nothing.
+#   G21. Search hits and reads as candidates (the check on by hand), through the memory tools' one onFound: a search
+#        hit the reply uses and depends on counts (via search, asked with the snippet shown); one it doesn't use
+#        doesn't; while the check runs a read is judged by it (a not-depended read doesn't count); with the check off a
+#        read counts as before (G3, G3b, G5c).
+#   G21f. With the check switched off, the agent's search and read still write memory_tool_found (tool and ids), and no
+#         check runs.
 #   G10. The person's helped through POST /admin/memory/feedback: GET /admin/conversations/<id>/memories lists the
 #        memory (injected, canMark); the click applies, logged as the owner's with its reason and audited without text;
 #        the next turn's recall event shows the target ahead, its recency at or below the plain one's.
@@ -99,12 +232,19 @@ const {
   experientialLogPath, experientialStatePath, rankMemoryHitsWithScri, recentWeightChanges,
   weightingConversationKey, adminMayManageMemory, learnedMemoryOwnerKey, experientialStateProblem,
   recordLastRecalled, readLastRecalled,
+  textHolds, holdTokens, readWeightingOutcome, USE_CHECK_ECHO_THRESHOLD, useCheckLive, useCheckDigestPassed,
+  experientialWeightingSwitch, ollamaModelDigest, upsertIsolatedProvider, useCheckRunFor, useCheckNeedsDigest,
+  MEASURED_DIGESTS, measuredDigestFor, readModelDigest, USE_CHECK_FEATURE, useCheckParameters, useCheckMeasurements,
+  validateMindStoneConfig, DecisionError,
 } = core;
+const USE_CHECK_MEASURED = useCheckMeasurements();
 const { consoleConversationSessionKey } = await import("./packages/mindstone-gateway/dist/index.js");
-const { memoryFeedbackToolForTurn, countMemoryRead } = await import("./packages/mindstone-gateway/dist/experiential-weighting.js");
+const { memoryFeedbackToolForTurn, countMemoryRead, useCheckCandidates, ExperientialWeightingQueue, useCheckTurnClassification } = await import("./packages/mindstone-gateway/dist/experiential-weighting.js");
 const { toolsStatement } = await import("./packages/mindstone-gateway/dist/pi-tools-statement-extension.js");
-const { isAdvancedChange } = await import("./packages/mindstone-gateway/dist/admin-api.js");
+const { isAdvancedChange, changedPaths } = await import("./packages/mindstone-gateway/dist/admin-api.js");
 const bad = [];
+// A later step that throws still reports the rows that failed before it, by name (a kill is a named row, not a crash).
+process.on("exit", (code) => { if (code !== 0 && bad.length && !bad.printed) console.error(bad.map((b) => "FAIL " + b).join("\n")); });
 const paths = runtimePathsFromEnv();
 fs.mkdirSync(paths.memoryDir, { recursive: true });
 const write = (rel, text) => { const p = path.join(paths.dataDir, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); return p; };
@@ -433,10 +573,718 @@ for (const [label, settings] of [["critical", { critical: true }], ["evergreen",
   if (states.some((s) => Object.keys(s).sort().join() !== "memory,owner_message,reply") || states.some((s) => s.memory.includes("Cafe") && s.memory.includes("4471"))) bad.push("U7 each request holds only its own memory");
 }
 
+// U7b. textHolds and the echo reading.
+{
+  // The helper itself: its own threshold (a parameter), normalization, negations, nothing considered.
+  const h = (holder, text, within, threshold) => textHolds({ holder, text, ...(within !== undefined ? { within } : {}), threshold });
+  if (!h("the heron dock gate code", "Heron dock gate code", undefined, 1).held) bad.push("U7b a text the holder has word for word is held");
+  const half = h("heron gate", "heron gate quay pier", undefined, 0.5);
+  if (!half.held || half.share !== 0.5 || half.considered !== 4 || h("heron gate", "heron gate quay pier", undefined, 0.6).held) bad.push("U7b the threshold is the caller's: " + JSON.stringify(half));
+  if (!holdTokens("It doesn’t open; WON'T close").has("not") || holdTokens("doesn't").has("doesn") || !holdTokens("Larkin’s ＨＯＵＳＥ").has("house") || !holdTokens("Larkin's").has("larkin") || holdTokens("Larkin's").has("s")) bad.push("U7b normalization: " + JSON.stringify([...holdTokens("It doesn’t open; WON'T close"), ...holdTokens("Larkin’s ＨＯＵＳＥ")]));
+  if (h("anything", "Quay pier", "nothing alike", 0).held || h("anything", "Quay pier", "nothing alike", 0).considered !== 0) bad.push("U7b no word considered is not held");
+  // The echo reading: a certain both-yes.
+  const both = { answers: { used: { type: "noul", value: true, probability: 0.95, certain: true }, depended: { type: "noul", value: true, probability: 0.95, certain: true } } };
+  const read = (ownerMessage, memoryText, reply) => readWeightingOutcome(both, { ownerMessage, memoryText, reply });
+  if (read("The shed code is 5521; text it to the gardener.", "The shed code is 5521.", "Hi, the shed code is 5521.") !== "echo") bad.push("U7b the owner's own words, repeated: an echo");
+  if (read("What's the shed code?", "Shed code: 5521.", "The shed code is 5521.") !== "used") bad.push("U7b the owner's topic words only (the memory gives the value): a use");
+  if (read("Should I accept a meeting on Friday?", "The owner doesn't accept meetings on Friday.", "Since you don't accept anything on Friday, decline it.") !== "used") bad.push("U7b a negation the memory adds: a use");
+  if (read("Should I accept the Friday meeting?", "The owner doesn't accept meetings on Friday.", "Your Friday stays meeting-free, so decline; accept a Thursday slot instead.") !== "used") bad.push("U7b a negation the reply words another way: still a use");
+  if (read("Thanks.", "Quay pier lamp.", "You're welcome.") !== "used") bad.push("U7b no shared words: the model's answer stands");
+  if (USE_CHECK_ECHO_THRESHOLD <= 0.5 || USE_CHECK_ECHO_THRESHOLD > 1) bad.push("U7b the echo threshold");
+  // Through the runner: an echo candidate's outcome is echo, and its answers are still recorded.
+  const echoed = await weighInjectedMemories({
+    ownerMessage: "The shed code is 5521; text it to the gardener.", reply: "Hi, the shed code is 5521.", model: "decider",
+    candidates: [{ key: "e1", text: "The shed code is 5521." }],
+    decide: async () => ({ ...both, answers: { ...both.answers, contradicted: { type: "noul", value: false, probability: 0.9, certain: true } }, requests: 1 }),
+  });
+  if (echoed[0]?.outcome !== "echo" || echoed[0]?.answers?.used?.value !== true) bad.push("U7b the runner's echo: " + JSON.stringify(echoed));
+}
+
+// U7c. The candidates and the per-turn cap.
+{
+  const hit = (n, text = `Note ${n}.`) => ({ id: `memory:memory/ew-cand-${n}.md`, sourceId: `memory:memory/ew-cand-${n}.md`, chunkId: `memory:memory/ew-cand-${n}.md#0`, kind: "custom", text });
+  const shown = [{ via: "search", memory: hit("a", "snippet a") }, { via: "search", memory: hit("b", "snippet b") }, { via: "read", memory: hit("c", "read c") }, { via: "read", memory: hit("b", "read b whole") }, { via: "search", memory: hit("d", "snippet d") }];
+  const c1 = useCheckCandidates([hit("a", "injected a")], shown, { search: true });
+  if (c1.map((c) => `${c.memoryKey.slice(-7)}:${c.via}:${c.hit.text}`).join("|") !== "nd-a.md:recall:injected a|nd-b.md:read:read b whole|nd-c.md:read:read c|nd-d.md:search:snippet d") bad.push("U7c one per memory, the fullest text: " + JSON.stringify(c1.map((c) => [c.memoryKey, c.via, c.hit.text])));
+  const c2 = useCheckCandidates([hit("a", "injected a")], shown, { search: false });
+  if (c2.map((c) => c.via).join() !== "recall,read,read") bad.push("U7c search hits left out when not measured for them: " + JSON.stringify(c2.map((c) => [c.memoryKey, c.via])));
+  // The queue, on by hand: 10 injected and 5 search hits (all different memories), one also injected: 12 asked.
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  upsertIsolatedProvider(agentDir, "stub", { name: "Ollama stub", baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "k", models: [{ id: "decider" }] }, { replace: true });
+  for (let i = 0; i < 15; i += 1) fs.writeFileSync(path.join(paths.memoryDir, `ew-cand-${i}.md`), `Candidate note ${i}.\n`);
+  const asked = [];
+  const events = [];
+  const queue = new ExperientialWeightingQueue({ decide: async ({ state }) => { asked.push(state.memory); return { answers: { used: { type: "noul", value: false, probability: 0.95, certain: true }, depended: { type: "noul", value: false, probability: 0.95, certain: true }, contradicted: { type: "noul", value: false, probability: 0.95, certain: true } }, requests: 1 }; }, appendEvent: (e) => events.push(e), paths });
+  const injected = Array.from({ length: 10 }, (_, i) => hit(i, `Candidate note ${i}.`));
+  const searched = [...Array.from({ length: 5 }, (_, i) => ({ via: "search", memory: hit(10 + i, `snippet ${10 + i}`) })), { via: "search", memory: hit(0, "snippet 0") }];
+  queue.enqueue({ config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } }, memory: { experientialWeighting: { enabled: true } } }, paths, sessionKey: "agent:default:main", agentId: "default", runId: "r-cap", userEntry: { id: "u-cap", role: "user", text: "Which notes matter here?" }, assistantEntry: { id: "a-cap", role: "assistant", text: "These ones." }, callerKey: "install-owner", injected, shown: searched });
+  await queue.idle();
+  const e = events.at(-1)?.metadata;
+  const viaOf = (n) => e?.memories?.find((m) => m.memoryId === `memory:memory/ew-cand-${n}.md`);
+  if (asked.length !== 12 || e?.counts?.skippedPastMax !== 3 || viaOf(0)?.via !== "recall" || viaOf(10)?.via !== "search" || viaOf(11)?.via !== "search" || viaOf(12) || asked.filter((m) => m.includes("Candidate note 0.")).length !== 1) bad.push("U7c the cap: 12 asked, injected first, each memory once: " + JSON.stringify({ asked: asked.length, counts: e?.counts, memories: e?.memories?.map((m) => [m.memoryId, m.via]) }));
+  if (e?.byDefault !== false || e?.digest !== undefined) bad.push("U7c on by hand, with no digest read: " + JSON.stringify({ byDefault: e?.byDefault, digest: e?.digest }));
+}
+
+// U7d. On by default: a classification skip is recorded only once the digest shows the check would run; on an
+// unmeasured digest the turn's deferred reads count as reads, and nothing is asked or recorded.
+{
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  const D = "e".repeat(64);
+  const live = useCheckLive();
+  // A measured table injected through the queue's constructor (unit tests only; the gateway passes none, so it reads
+  // the shared MEASURED_DIGESTS, and nothing outside the code adds to that).
+  const entry = (digest, groups) => ({ feature: USE_CHECK_FEATURE, tag: "stub/decider", digest, definition: { name: "experiential_weighting", version: 1, hash: live.hash }, parameters: useCheckParameters(live), commit: "u", measured: "u", groups });
+  const g = { counts: { falseUses: 0, notUses: 1, found: 1, goldUses: 1 }, records: ["u", "u"] };
+  const table = [entry(D, { recall: g })];
+  // One queue, the digest its fetch lists changed between turns (a tag pulled): each job reads it anew.
+  let listed = D;
+  let tagsAsked = 0;
+  const tagsFetch = async () => { tagsAsked += 1; return new Response(JSON.stringify({ models: [{ name: "decider", model: "decider", digest: listed }] }), { status: 200, headers: { "content-type": "application/json" } }); };
+  const asked = [];
+  const events = [];
+  const q = new ExperientialWeightingQueue({ decide: async ({ state }) => { asked.push(state.memory); return { answers: { used: { type: "noul", value: false, probability: 0.95, certain: true }, depended: { type: "noul", value: false, probability: 0.95, certain: true }, contradicted: { type: "noul", value: false, probability: 0.95, certain: true } }, requests: 1 }; }, appendEvent: (ev) => events.push(ev), paths, fetchImpl: tagsFetch, measuredTable: table });
+  const turn = (n, extra = {}) => ({ config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } } }, paths, sessionKey: `agent:default:u7d-${n}`, agentId: "default", runId: `r-u7d-${n}`, userEntry: { id: `u-u7d-${n}`, role: "user", text: "Which notes matter?" }, assistantEntry: { id: `a-u7d-${n}`, role: "assistant", text: "These." }, callerKey: "install-owner", injected: [{ id: "memory:memory/ew-cand-1.md", sourceId: "memory:memory/ew-cand-1.md", chunkId: "memory:memory/ew-cand-1.md#0", kind: "custom", text: "Candidate note 1." }], ...extra });
+  q.enqueue(turn(1, { classification: { skip: "above the decision model's level" } }));
+  await q.idle();
+  const e1 = events.at(-1)?.metadata;
+  if (asked.length || e1?.outcome !== "skipped_classification" || e1?.byDefault !== true || e1?.digest !== D.slice(0, 12)) bad.push("U7d a measured digest's classification skip: " + JSON.stringify(events.map((ev) => ev.metadata)));
+  // The tag now names an unmeasured digest: its one terminal event (skipped_digest_unmeasured), nothing asked, the
+  // deferred read counted as a read.
+  listed = "f".repeat(64);
+  const n1 = events.length;
+  const hitsOf = () => readExperientialFields(resolveWeightableMemories(["memory:memory/ew-cand-2.md"], { paths }).get("memory:memory/ew-cand-2.md"), { paths }).hits ?? 0;
+  const hitsBefore = hitsOf();
+  q.enqueue(turn(2, { classification: { skip: "above the decision model's level" }, shown: [{ via: "read", memory: { id: "memory:memory/ew-cand-2.md", sourceId: "memory:memory/ew-cand-2.md", chunkId: "memory:memory/ew-cand-2.md", kind: "custom", text: "Candidate note 2." } }], deferredReads: ["memory:memory/ew-cand-2.md"] }));
+  await q.idle();
+  if (asked.length || events.length !== n1 + 1 || events.at(-1)?.metadata?.outcome !== "skipped_digest_unmeasured" || events.at(-1)?.metadata?.digest !== "ffffffffffff" || hitsOf() !== hitsBefore + 1) bad.push("U7d an unmeasured digest: skipped_digest_unmeasured, nothing asked, the deferred read counted: " + JSON.stringify({ events: events.slice(n1).map((ev) => ev.metadata), hitsBefore, hitsAfter: hitsOf() }));
+  // Measured for recall only: the injected memory is asked, the search hit isn't (counted on the event).
+  listed = D;
+  q.enqueue(turn(3, { shown: [{ via: "search", memory: { id: "memory:memory/ew-cand-3.md", sourceId: "memory:memory/ew-cand-3.md", chunkId: "memory:memory/ew-cand-3.md#0", kind: "custom", text: "snippet 3" } }] }));
+  await q.idle();
+  const e3 = events.at(-1)?.metadata;
+  if (asked.length !== 1 || e3?.counts?.searchNotAsked !== 1 || e3?.byDefault !== true || e3?.memories?.some((m) => m.via === "search")) bad.push("U7d a digest measured for recall only asks no search hit: " + JSON.stringify({ asked: asked.length, counts: e3?.counts }));
+  // With nothing measured (an empty table), a default turn doesn't ask for the digest.
+  {
+    const before = tagsAsked;
+    let asked0 = 0;
+    const events0 = [];
+    const q0 = new ExperientialWeightingQueue({ decide: async () => { asked0 += 1; throw new Error("not asked"); }, appendEvent: (ev) => events0.push(ev), paths, fetchImpl: tagsFetch, measuredTable: [] });
+    q0.enqueue(turn(4));
+    await q0.idle();
+    if (tagsAsked !== before) bad.push(`U7d with no measured digest, /api/tags should not be asked (asked ${tagsAsked - before} times)`);
+    if (asked0 || events0.length !== 1 || events0[0].metadata?.outcome !== "skipped_digest_unmeasured" || "digest" in events0[0].metadata) bad.push("U7d with no measured digest, a default turn asks nothing and records skipped_digest_unmeasured: " + JSON.stringify({ asked: asked0, events: events0.map((ev) => ev.metadata) }));
+  }
+}
+
+// U7f. At most one job per conversation waits: while a slow job runs, a newer turn's job supersedes the same
+// conversation's job that hasn't started (skipped_superseded: nothing asked, its deferred reads counted as reads);
+// another conversation's job still runs; one job runs at a time in all.
+{
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const asked = [];
+  const events = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const no = { type: "noul", value: false, probability: 0.95, certain: true };
+  const q = new ExperientialWeightingQueue({
+    decide: async ({ state }) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      asked.push(String(state.memory));
+      if (String(state.memory).includes("slow")) await gate;
+      inFlight -= 1;
+      return { answers: { used: no, depended: no, contradicted: no }, requests: 1 };
+    },
+    appendEvent: (ev) => events.push(ev),
+    paths,
+  });
+  const READ = "memory:memory/ew-cand-13.md";
+  const hitsOf = () => readExperientialFields(resolveWeightableMemories([READ], { paths }).get(READ), { paths }).hits ?? 0;
+  const turn = (conv, n, text, extra = {}) => ({ config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } }, memory: { experientialWeighting: { enabled: true } } }, paths, sessionKey: `agent:default:u7f-${conv}`, agentId: "default", runId: `r-u7f-${n}`, userEntry: { id: `u-u7f-${n}`, role: "user", text: "Which notes matter?" }, assistantEntry: { id: `a-u7f-${n}`, role: "assistant", text: "These." }, callerKey: "install-owner", injected: [{ id: "memory:memory/ew-cand-14.md", sourceId: "memory:memory/ew-cand-14.md", chunkId: "memory:memory/ew-cand-14.md#0", kind: "custom", text }], ...extra });
+  const hits0 = hitsOf();
+  q.enqueue(turn("x", 1, "slow note one."));
+  for (let i = 0; i < 200 && asked.length < 1; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  q.enqueue(turn("x", 2, "note two.", { shown: [{ via: "read", memory: { id: READ, sourceId: READ, chunkId: READ, kind: "custom", text: "Candidate note 13." } }], deferredReads: [READ] }));
+  q.enqueue(turn("y", 3, "note three."));
+  q.enqueue(turn("x", 4, "note four."));
+  release();
+  await q.idle();
+  const outcomes = events.map((ev) => [ev.runId, ev.metadata?.outcome]);
+  const of = (n) => events.find((ev) => ev.runId === `r-u7f-${n}`)?.metadata?.outcome;
+  if (of(1) !== "checked" || of(2) !== "skipped_superseded" || of(3) !== "checked" || of(4) !== "checked" || asked.some((m) => m.includes("note two")) || !asked.some((m) => m.includes("note four")) || !asked.some((m) => m.includes("note three"))) bad.push("U7f a newer turn supersedes the same conversation's waiting job, not another's: " + JSON.stringify({ outcomes, asked }));
+  if (hitsOf() !== hits0 + 1) bad.push(`U7f the superseded turn's deferred read counts as a read (hits ${hits0} to ${hitsOf()})`);
+  if (maxInFlight !== 1) bad.push(`U7f one job at a time in all (at most ${maxInFlight} requests in flight)`);
+}
+
+// U7f-b. The cap counts live jobs only: while x's first job is held, x sends 20 turns, each replacing the one before
+// (which gives its place back at once); y's turn then fits and is checked, and the live jobs never pass 2 in x's burst.
+{
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const asked = [];
+  const events = [];
+  const no = { type: "noul", value: false, probability: 0.95, certain: true };
+  const q = new ExperientialWeightingQueue({
+    decide: async ({ state }) => {
+      asked.push(String(state.memory));
+      if (String(state.memory).includes("held")) await gate;
+      return { answers: { used: no, depended: no, contradicted: no }, requests: 1 };
+    },
+    appendEvent: (ev) => events.push(ev),
+    paths,
+  });
+  const turn = (conv, n, text) => ({ config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } }, memory: { experientialWeighting: { enabled: true } } }, paths, sessionKey: `agent:default:u7fb-${conv}`, agentId: "default", runId: `r-u7fb-${n}`, userEntry: { id: `u-u7fb-${n}`, role: "user", text: "Which notes matter?" }, assistantEntry: { id: `a-u7fb-${n}`, role: "assistant", text: "These." }, callerKey: "install-owner", injected: [{ id: "memory:memory/ew-cand-12.md", sourceId: "memory:memory/ew-cand-12.md", chunkId: "memory:memory/ew-cand-12.md#0", kind: "custom", text }] });
+  q.enqueue(turn("x", 0, "held note."));
+  for (let i = 0; i < 200 && asked.length < 1; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  let maxLive = q.liveJobs;
+  for (let n = 1; n <= 20; n += 1) {
+    q.enqueue(turn("x", n, `x note ${n}.`));
+    maxLive = Math.max(maxLive, q.liveJobs);
+  }
+  q.enqueue(turn("y", 21, "y note."));
+  release();
+  await q.idle();
+  const of = (n) => events.find((ev) => ev.runId === `r-u7fb-${n}`)?.metadata?.outcome;
+  const tally = {};
+  for (const ev of events) tally[ev.metadata?.outcome] = (tally[ev.metadata?.outcome] ?? 0) + 1;
+  if (of(0) !== "checked" || of(20) !== "checked" || of(21) !== "checked" || tally.skipped_superseded !== 19 || tally.skipped_queue || maxLive > 2 || q.liveJobs !== 0) bad.push("U7f-b one conversation's burst doesn't fill the cap; another conversation's turn is checked: " + JSON.stringify({ x0: of(0), x20: of(20), y: of(21), tally, maxLive, liveAfter: q.liveJobs }));
+}
+
+// U7f-c. A newer turn of a conversation with a waiting job fits at the cap: c0's job is held (running), c1 to c15 each
+// queue one job (16 live, the cap). A turn from a new conversation (c16) is dropped (skipped_queue); a newer turn of c5
+// (whose job is waiting) still fits, supersedes c5's waiting job and is checked, and the live jobs stay at 16.
+{
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const asked = [];
+  const events = [];
+  const no = { type: "noul", value: false, probability: 0.95, certain: true };
+  const q = new ExperientialWeightingQueue({
+    decide: async ({ state }) => {
+      asked.push(String(state.memory));
+      if (String(state.memory).includes("held")) await gate;
+      return { answers: { used: no, depended: no, contradicted: no }, requests: 1 };
+    },
+    appendEvent: (ev) => events.push(ev),
+    paths,
+  });
+  const turn = (conv, n, text) => ({ config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } }, memory: { experientialWeighting: { enabled: true } } }, paths, sessionKey: `agent:default:u7fc-${conv}`, agentId: "default", runId: `r-u7fc-${n}`, userEntry: { id: `u-u7fc-${n}`, role: "user", text: "Which notes matter?" }, assistantEntry: { id: `a-u7fc-${n}`, role: "assistant", text: "These." }, callerKey: "install-owner", injected: [{ id: "memory:memory/ew-cand-12.md", sourceId: "memory:memory/ew-cand-12.md", chunkId: "memory:memory/ew-cand-12.md#0", kind: "custom", text }] });
+  q.enqueue(turn("c0", 0, "held note."));
+  for (let i = 0; i < 200 && asked.length < 1; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  for (let c = 1; c <= 15; c += 1) q.enqueue(turn(`c${c}`, c, `c${c} note.`));
+  const liveAtCap = q.liveJobs;
+  q.enqueue(turn("c16", 16, "c16 note."));
+  q.enqueue(turn("c5", 17, "c5 newer note."));
+  const liveAfterNewer = q.liveJobs;
+  release();
+  await q.idle();
+  const of = (n) => events.find((ev) => ev.runId === `r-u7fc-${n}`)?.metadata?.outcome;
+  if (liveAtCap !== 16 || of(16) !== "skipped_queue" || of(17) !== "checked" || of(5) !== "skipped_superseded" || liveAfterNewer !== 16 || q.liveJobs !== 0) bad.push("U7f-c at the cap, a newer turn of a conversation with a waiting job fits; a new conversation's doesn't: " + JSON.stringify({ liveAtCap, c16: of(16), c5newer: of(17), c5older: of(5), liveAfterNewer, liveAfter: q.liveJobs }));
+}
+
+// U7h. The invariant: every due turn ends in exactly one terminal use-check event. One queue, a run that mixes checked,
+// every skip reason it can reach here (classification by hand and by default, the queue's cap, superseded, no typed
+// words, switched off at the job's start, the digest unreadable, the digest unmeasured), a refused decision model on
+// two turns (one event each) and a job that throws (error, its class only). Due turns (each one enqueued) equal the
+// terminal events, one per turn: none missing, none doubled.
+{
+  const { DecisionModelRefusedError } = await import("./packages/mindstone-gateway/dist/decision-model.js");
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  const live = useCheckLive();
+  const D = "d".repeat(64);
+  const table = [{ feature: USE_CHECK_FEATURE, tag: "stub/decider", digest: D, definition: { name: "experiential_weighting", version: 1, hash: live.hash }, parameters: useCheckParameters(live), commit: "u", measured: "u", groups: { recall: { counts: { falseUses: 0, notUses: 1, found: 1, goldUses: 1 }, records: ["u", "u"] } } }];
+  const byHand = { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } }, memory: { experientialWeighting: { enabled: true } } };
+  const byDefault = { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } } };
+  const switchedOff = { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } }, memory: { experientialWeighting: { enabled: false } } };
+  // Per job, in order: the config its start reads (or a throw), and for a default job the /api/tags answer.
+  const configs = [];
+  const tagAnswers = [];
+  let currentTags;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const events = [];
+  const no = { type: "noul", value: false, probability: 0.95, certain: true };
+  const q = new ExperientialWeightingQueue({
+    decide: async ({ state }) => {
+      if (String(state.memory).includes("held")) await gate;
+      if (String(state.memory).includes("refuse")) throw new DecisionModelRefusedError("the decision model is refused SECRET-REFUSAL-TEXT");
+      return { answers: { used: no, depended: no, contradicted: no }, requests: 1 };
+    },
+    appendEvent: (ev) => events.push(ev),
+    paths,
+    // A job whose store wrapper throws after the job wrote its terminal event: no second event.
+    inStore: async (p, work) => {
+      const result = await work();
+      if (p?.throwAfter) throw new RangeError("SECRET-AFTER-TEXT");
+      return result;
+    },
+    // Each job's start reads its config here, and sets what /api/tags answers for that job (the reader may ask more than once).
+    liveConfig: () => {
+      const next = configs.shift();
+      currentTags = tagAnswers.shift();
+      if (next === "throw") throw new TypeError("SECRET-THROWN-TEXT");
+      return next;
+    },
+    fetchImpl: async () => (currentTags === "down" ? new Response("{}", { status: 500 }) : new Response(JSON.stringify({ models: [{ name: "decider", model: "decider", digest: currentTags }] }), { status: 200, headers: { "content-type": "application/json" } })),
+    measuredTable: table,
+  });
+  const due = [];
+  let n = 0;
+  const turn = (conv, config, text, extra = {}) => {
+    n += 1;
+    const t = { config, paths: extra.throwAfter ? { ...paths, throwAfter: true } : paths, sessionKey: `agent:default:u7h-${conv}`, agentId: "default", runId: `r-u7h-${n}`, userEntry: { id: `u-u7h-${n}`, role: "user", text: extra.owner ?? "Which notes matter?" }, assistantEntry: { id: `a-u7h-${n}`, role: "assistant", text: "These." }, callerKey: "install-owner", injected: [{ id: "memory:memory/ew-cand-12.md", sourceId: "memory:memory/ew-cand-12.md", chunkId: "memory:memory/ew-cand-12.md#0", kind: "custom", text }], ...(extra.classification ? { classification: extra.classification } : {}) };
+    due.push({ runId: t.runId, want: extra.want });
+    return t;
+  };
+  // Batch 1: the cap. A held job (checked), 15 waiting jobs of other conversations (checked, but c5's superseded), a
+  // new conversation's turn at the cap (skipped_queue), and a newer turn of c5 (checked).
+  const job = (config) => {
+    configs.push(config);
+    tagAnswers.push(undefined);
+  };
+  q.enqueue(turn("c0", byHand, "held note.", { want: "checked" }));
+  job(byHand);
+  for (let i = 0; i < 200 && configs.length; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  for (let c = 1; c <= 15; c += 1) {
+    q.enqueue(turn(`c${c}`, byHand, `c${c} note.`, { want: c === 5 ? "skipped_superseded" : "checked" }));
+    job(byHand);
+  }
+  q.enqueue(turn("c16", byHand, "c16 note.", { want: "skipped_queue" }));
+  q.enqueue(turn("c5", byHand, "c5 newer note.", { want: "checked" }));
+  job(byHand);
+  release();
+  await q.idle();
+  // Batch 2: every other path, one job each, in this order.
+  const plan = [
+    ["classification by hand", byHand, "note.", { classification: { skip: "above the decision model's level" }, want: "skipped_classification", noJob: true }],
+    ["no typed words", byHand, "note.", { owner: "> quoted only", want: "skipped_no_typed_text" }],
+    ["switched off at the job's start", byHand, "note.", { start: switchedOff, want: "skipped_switched_off" }],
+    ["the digest unreadable", byDefault, "note.", { tags: "down", want: "skipped_digest_unreadable" }],
+    ["the digest unmeasured", byDefault, "note.", { tags: "e".repeat(64), want: "skipped_digest_unmeasured" }],
+    ["classification by default", byDefault, "note.", { tags: D, classification: { skip: "above the decision model's level" }, want: "skipped_classification" }],
+    ["refused, first turn", byHand, "refuse note.", { want: "refused" }],
+    ["refused, second turn", byHand, "refuse note.", { want: "refused" }],
+    ["a job that throws", byHand, "note.", { start: "throw", want: "error" }],
+    ["a job that throws after its terminal event", byHand, "note.", { throwAfter: true, want: "checked" }],
+    ["checked by default", byDefault, "note.", { tags: D, want: "checked" }],
+  ];
+  for (const [label, config, text, extra] of plan) {
+    q.enqueue(turn(label.replace(/\W+/g, "-"), config, text, extra));
+    if (!extra.noJob) {
+      configs.push(extra.start ?? config);
+      tagAnswers.push(extra.tags);
+    }
+  }
+  await q.idle();
+  const byRun = new Map();
+  for (const ev of events) byRun.set(ev.runId, [...(byRun.get(ev.runId) ?? []), ev.metadata]);
+  const wrong = due.filter((d) => (byRun.get(d.runId) ?? []).length !== 1 || byRun.get(d.runId)[0].outcome !== d.want);
+  const kinds = events.map((ev) => ev.metadata?.terminal);
+  const strays = events.filter((ev) => !due.some((d) => d.runId === ev.runId));
+  const errorEvent = events.find((ev) => ev.metadata?.outcome === "error")?.metadata;
+  const refusedEvents = events.filter((ev) => ev.metadata?.outcome === "refused").map((ev) => ev.metadata);
+  if (wrong.length || events.length !== due.length || strays.length || kinds.some((k) => !["checked", "skipped", "error"].includes(k))) bad.push("U7h every due turn ends in exactly one terminal event: " + JSON.stringify({ due: due.length, events: events.length, wrong: wrong.map((d) => [d.runId, d.want, (byRun.get(d.runId) ?? []).map((m) => m.outcome)]) }));
+  if (errorEvent?.terminal !== "error" || errorEvent.errorClass !== "TypeError" || refusedEvents.length !== 2 || refusedEvents.some((m) => m.terminal !== "error" || m.errorClass !== "DecisionModelRefusedError") || events.some((ev) => ev.metadata?.terminal === "skipped" && ev.metadata.skipReason !== ev.metadata.outcome.slice("skipped_".length))) bad.push("U7h the terminal fields: error by its class, skipped by its reason: " + JSON.stringify({ errorEvent, refusedEvents }));
+  if (/SECRET/.test(JSON.stringify(events))) bad.push("U7h an event carries an error's message text: " + JSON.stringify(events.filter((ev) => /SECRET/.test(JSON.stringify(ev))).map((ev) => ev.metadata)));
+  if (q.liveJobs !== 0) bad.push(`U7h the queue drains (${q.liveJobs} live)`);
+}
+
+// U7i. The gateway closes (closeForShutdown, first in close()): a held job and two waiting jobs of two other
+// conversations each get exactly one skipped_shutdown; releasing the held job afterwards adds no event, and the waiting
+// jobs ask nothing.
+{
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const asked = [];
+  const events = [];
+  const no = { type: "noul", value: false, probability: 0.95, certain: true };
+  const q = new ExperientialWeightingQueue({
+    decide: async ({ state }) => {
+      asked.push(String(state.memory));
+      if (String(state.memory).includes("held")) await gate;
+      return { answers: { used: no, depended: no, contradicted: no }, requests: 1 };
+    },
+    appendEvent: (ev) => events.push(ev),
+    paths,
+  });
+  const turn = (conv, n, text) => ({ config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } }, memory: { experientialWeighting: { enabled: true } } }, paths, sessionKey: `agent:default:u7i-${conv}`, agentId: "default", runId: `r-u7i-${n}`, userEntry: { id: `u-u7i-${n}`, role: "user", text: "Which notes matter?" }, assistantEntry: { id: `a-u7i-${n}`, role: "assistant", text: "These." }, callerKey: "install-owner", injected: [{ id: "memory:memory/ew-cand-12.md", sourceId: "memory:memory/ew-cand-12.md", chunkId: "memory:memory/ew-cand-12.md#0", kind: "custom", text }] });
+  q.enqueue(turn("x", 0, "held note."));
+  for (let i = 0; i < 200 && asked.length < 1; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  q.enqueue(turn("y", 1, "y note."));
+  q.enqueue(turn("z", 2, "z note."));
+  q.closeForShutdown();
+  const atClose = events.map((ev) => [ev.runId, ev.metadata?.outcome, ev.metadata?.terminal, ev.metadata?.skipReason]);
+  release();
+  await q.idle();
+  const want = [["r-u7i-0", "skipped_shutdown", "skipped", "shutdown"], ["r-u7i-1", "skipped_shutdown", "skipped", "shutdown"], ["r-u7i-2", "skipped_shutdown", "skipped", "shutdown"]];
+  const after = events.map((ev) => [ev.runId, ev.metadata?.outcome, ev.metadata?.terminal, ev.metadata?.skipReason]);
+  if (JSON.stringify(atClose) !== JSON.stringify(want) || JSON.stringify(after) !== JSON.stringify(want) || asked.length !== 1 || q.liveJobs !== 0) bad.push("U7i on close each live job's turn gets one skipped_shutdown, and nothing after: " + JSON.stringify({ atClose, after, asked: asked.length, live: q.liveJobs }));
+  // A job closed while it waits on its digest read: the read then answers an unmeasured digest, and the job writes no
+  // second event (its turn already has skipped_shutdown).
+  {
+    const live = useCheckLive();
+    const table = [{ feature: USE_CHECK_FEATURE, tag: "stub/decider", digest: "d".repeat(64), definition: { name: "experiential_weighting", version: 1, hash: live.hash }, parameters: useCheckParameters(live), commit: "u", measured: "u", groups: { recall: { counts: { falseUses: 0, notUses: 1, found: 1, goldUses: 1 }, records: ["u", "u"] } } }];
+    let answer;
+    let fetched = 0;
+    const tagsGate = new Promise((resolve) => { answer = resolve; });
+    const events2 = [];
+    const q2 = new ExperientialWeightingQueue({
+      decide: async () => { throw new Error("not asked"); },
+      appendEvent: (ev) => events2.push(ev),
+      paths,
+      measuredTable: table,
+      fetchImpl: async () => { fetched += 1; await tagsGate; return new Response(JSON.stringify({ models: [{ name: "decider", model: "decider", digest: "e".repeat(64) }] }), { status: 200, headers: { "content-type": "application/json" } }); },
+    });
+    q2.enqueue({ ...turn("w", 9, "default note."), config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } } } });
+    for (let i = 0; i < 200 && !fetched; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    q2.closeForShutdown();
+    answer();
+    await q2.idle();
+    const got2 = events2.map((ev) => ev.metadata?.outcome);
+    if (!fetched || JSON.stringify(got2) !== JSON.stringify(["skipped_shutdown"])) bad.push("U7i a job closed during its digest read writes no second event: " + JSON.stringify({ fetched, got2 }));
+  }
+  // A turn queued after the gateway closed (a request still in flight while it stops), with another job still waiting on
+  // its decision request: the late turn's skipped_shutdown is written at once, in enqueue, not behind that job (the
+  // process can exit before the job settles); after the job is released it still has exactly one.
+  {
+    let release3;
+    const gate3 = new Promise((resolve) => { release3 = resolve; });
+    let asked3 = 0;
+    const events3 = [];
+    const q3 = new ExperientialWeightingQueue({ decide: async () => { asked3 += 1; await gate3; return { answers: { used: no, depended: no, contradicted: no }, requests: 1 }; }, appendEvent: (ev) => events3.push(ev), paths });
+    q3.enqueue(turn("u", 7, "held note."));
+    for (let i = 0; i < 200 && asked3 < 1; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    q3.closeForShutdown();
+    q3.enqueue(turn("v", 8, "late note."));
+    const lateAtOnce = events3.filter((ev) => ev.runId === "r-u7i-8").map((ev) => ev.metadata?.outcome);
+    release3();
+    await q3.idle();
+    const lateAfter = events3.filter((ev) => ev.runId === "r-u7i-8").map((ev) => ev.metadata?.outcome);
+    if (asked3 !== 1 || JSON.stringify(lateAtOnce) !== JSON.stringify(["skipped_shutdown"]) || JSON.stringify(lateAfter) !== JSON.stringify(["skipped_shutdown"])) bad.push("U7i a turn queued after the close, behind a job waiting on its request, ends in one skipped_shutdown at once: " + JSON.stringify({ asked3, lateAtOnce, lateAfter }));
+  }
+}
+
+// U7j. The run journal and the use check's in-flight markers (gateway run-journal.ts; the PM's structural NO-EVENT
+// ruling): a job mid-flight has its marker (ids only); a run that ends then (no close) leaves it, and the next start
+// record carries it, read before the markers are cleared; a clean close writes skipped_shutdown and drops the marker at
+// once, and the close record comes after those events; a job dropped with its store leaves no marker; the journal is
+// appended to, never trimmed, across 25 starts; the host's boot time reads on Linux and macOS.
+{
+  const rj = await import("./packages/mindstone-gateway/dist/run-journal.js");
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  const jdir = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "ew-journal-"));
+  const records = (dir = jdir) => fs.existsSync(rj.runJournalPath(dir)) ? fs.readFileSync(rj.runJournalPath(dir), "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return { unparsed: l }; } }) : [];
+  const markerFiles = () => fs.existsSync(rj.inflightMarkerDir(jdir)) ? fs.readdirSync(rj.inflightMarkerDir(jdir)).map((f) => { try { return JSON.parse(fs.readFileSync(path.join(rj.inflightMarkerDir(jdir), f), "utf8")); } catch { return { unparsed: f }; } }) : [];
+  const markerKeys = () => markerFiles().map((m) => m.turnKey).sort();
+  const no = { type: "noul", value: false, probability: 0.95, certain: true };
+  const turn = (n) => ({ config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } }, memory: { experientialWeighting: { enabled: true } } }, paths, sessionKey: `agent:default:u7j-${n}`, agentId: "default", runId: `r-u7j-${n}`, userEntry: { id: `u-u7j-${n}`, role: "user", text: "Which notes matter?" }, assistantEntry: { id: `a-u7j-${n}`, role: "assistant", text: "These." }, callerKey: "install-owner", injected: [{ id: "memory:memory/ew-cand-12.md", sourceId: "memory:memory/ew-cand-12.md", chunkId: "memory:memory/ew-cand-12.md#0", kind: "custom", text: "held note." }] });
+  const held = (events, extra = {}) => {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let asked = 0;
+    const q = new ExperientialWeightingQueue({ decide: async () => { asked += 1; await gate; return { answers: { used: no, depended: no, contradicted: no }, requests: 1 }; }, appendEvent: (ev) => events.push(ev), paths, inflight: rj.inflightMarkers(() => jdir), ...extra });
+    return { q, release: () => release(), asked: () => asked };
+  };
+  const waitFor = async (ok) => { for (let i = 0; i < 200 && !ok(); i += 1) await new Promise((resolve) => setTimeout(resolve, 10)); };
+  // A job mid-flight when its run ends with no close (a crash or a kill): the next start record carries its marker.
+  {
+    const events = [];
+    const h = held(events);
+    h.q.enqueue(turn(0));
+    await waitFor(() => h.asked() >= 1);
+    const midFlight = markerFiles();
+    const start = rj.recordRunStart(jdir, { now: 1000, pid: 11, hostBootAt: 500 });
+    const after = markerKeys();
+    const last = records().at(-1);
+    if (JSON.stringify(midFlight.map((m) => Object.keys(m).sort())) !== JSON.stringify([["startedAt", "turnKey"]]) || midFlight[0]?.turnKey !== "r-u7j-0/a-u7j-0") bad.push("U7j a job mid-flight has its in-flight marker, ids only: " + JSON.stringify(midFlight));
+    if (JSON.stringify(start.inflightAtPriorEnd) !== JSON.stringify(["r-u7j-0/a-u7j-0"]) || after.length !== 0 || JSON.stringify(last) !== JSON.stringify({ start: 1000, pid: 11, hostBootAt: 500, inflightAtPriorEnd: ["r-u7j-0/a-u7j-0"] })) bad.push("U7j the next start record carries the marker the run left, read before the markers are cleared: " + JSON.stringify({ start, after, last }));
+    h.release();
+    await h.q.idle();
+  }
+  // A clean close: skipped_shutdown and the marker gone at once (the job still held), then the close record.
+  {
+    const events = [];
+    const h = held(events);
+    h.q.enqueue(turn(1));
+    await waitFor(() => h.asked() >= 1);
+    const before = markerKeys();
+    const order = [];
+    const atClose = {};
+    await rj.endRun(h.q, jdir, async () => { order.push("stop"); }, (dir) => {
+      atClose.events = events.map((ev) => ev.metadata?.outcome);
+      atClose.markers = markerKeys();
+      order.push("close");
+      rj.recordRunClose(dir, { now: 2000, pid: 11 });
+    });
+    h.release();
+    await h.q.idle();
+    if (JSON.stringify(before) !== JSON.stringify(["r-u7j-1/a-u7j-1"]) || JSON.stringify(atClose.markers) !== JSON.stringify([])) bad.push("U7j a clean close drops the job's marker with its skipped_shutdown: " + JSON.stringify({ before, atClose }));
+    if (JSON.stringify(order) !== JSON.stringify(["stop", "close"]) || JSON.stringify(atClose.events) !== JSON.stringify(["skipped_shutdown"]) || JSON.stringify(records().at(-1)) !== JSON.stringify({ close: 2000, pid: 11 }) || events.length !== 1) bad.push("U7j the close record comes after the skipped_shutdown events: " + JSON.stringify({ order, atClose, last: records().at(-1), events: events.length }));
+  }
+  // A job dropped with its removed store (inStore answers undefined): no event, and its marker goes.
+  {
+    const events = [];
+    const h = held(events, { inStore: async () => undefined });
+    h.q.enqueue(turn(2));
+    await h.q.idle();
+    if (markerKeys().length !== 0 || events.length !== 0) bad.push("U7j a job dropped with its store leaves no in-flight marker: " + JSON.stringify({ markers: markerKeys(), events: events.length }));
+  }
+  // The journal is appended to, never trimmed: 25 starts, 25 records, in order.
+  {
+    const many = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "ew-journal-many-"));
+    for (let i = 0; i < 25; i += 1) rj.recordRunStart(many, { now: 10_000 + i, pid: 7, hostBootAt: null });
+    const got = records(many).map((r) => r.start);
+    if (JSON.stringify(got) !== JSON.stringify(Array.from({ length: 25 }, (_, i) => 10_000 + i))) bad.push("U7j the run journal keeps every start, past 20: " + JSON.stringify(got));
+    fs.rmSync(many, { recursive: true, force: true });
+  }
+  // The host's boot time: a time in the past on Linux and macOS, else null.
+  {
+    const boot = rj.hostBootAt();
+    const ok = ["linux", "darwin"].includes(process.platform) ? Number.isFinite(boot) && boot > 0 && boot <= Date.now() : boot === null;
+    if (!ok) bad.push(`U7j the host's boot time reads on ${process.platform}: ${boot}`);
+  }
+  fs.rmSync(jdir, { recursive: true, force: true });
+}
+
+// U7k. The gateway writes the run journal's start record before it listens (before it can take a turn), and its close
+// goes through endRun: read from the built gateway.
+{
+  const built = fs.readFileSync("./packages/mindstone-gateway/dist/index.js", "utf8");
+  const startAt = built.indexOf("recordRunStart(runtimePathsFromEnv().dataDir)");
+  const listenAt = built.indexOf("server.listen(port, host, () => {");
+  if (startAt < 0 || listenAt < 0 || startAt > listenAt || !built.includes("await endRun(experientialWeighting, runtimePathsFromEnv().dataDir,")) bad.push("U7k the start record is written before the gateway listens, and close() ends through endRun: " + JSON.stringify({ startAt, listenAt }));
+}
+
+// U7g. Timeouts: the decision client marks a request whose deadline ran out (timedOut), and the check's event counts
+// those apart (counts.timeouts) as well as among its errors.
+{
+  const { postSystemOne } = core;
+  const hang = (_url, init) => new Promise((_resolve, reject) => { init.signal.addEventListener("abort", () => reject(new Error("aborted"))); });
+  let thrown;
+  try {
+    await postSystemOne({ baseUrl: "http://127.0.0.1:9", body: { model: "m", state: { a: "b" }, questions: { q: { type: "noul", instructions: "Is it?", criteria: { true: "Yes.", false: "No." } } } }, deadline: Date.now() + 50, fetchImpl: hang });
+  } catch (error) {
+    thrown = error;
+  }
+  if (!(thrown instanceof DecisionError) || thrown.timedOut !== true) bad.push("U7g a request past its deadline is a DecisionError marked timedOut: " + String(thrown?.message ?? thrown));
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  const events = [];
+  const late = new DecisionError("backend_error", "no answer before the deadline", undefined, { timedOut: true });
+  const down = new DecisionError("backend_error", "the decision model's server could not be reached");
+  const q = new ExperientialWeightingQueue({ decide: async ({ state }) => { throw String(state.memory).includes("late") ? late : down; }, appendEvent: (ev) => events.push(ev), paths });
+  q.enqueue({ config: { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } }, memory: { experientialWeighting: { enabled: true } } }, paths, sessionKey: "agent:default:u7g", agentId: "default", runId: "r-u7g", userEntry: { id: "u-u7g", role: "user", text: "Which notes matter?" }, assistantEntry: { id: "a-u7g", role: "assistant", text: "These." }, callerKey: "install-owner", injected: [11, 12].map((n) => ({ id: `memory:memory/ew-cand-${n}.md`, sourceId: `memory:memory/ew-cand-${n}.md`, chunkId: `memory:memory/ew-cand-${n}.md#0`, kind: "custom", text: n === 11 ? "late note." : "down note." })) });
+  await q.idle();
+  const counts = events.at(-1)?.metadata?.counts;
+  if (counts?.timeouts !== 1 || counts?.errors !== 2) bad.push("U7g the event counts one timeout among two errors: " + JSON.stringify(counts));
+}
+
+// U7e. The classification a turn's check job runs under: the same for a check that may run by default as for one on
+// by hand (the line index.ts passes to the queue), none when the check can't run or classification is off.
+{
+  const { classificationPolicyFor } = core;
+  const loaded = classificationPolicyFor({ classification: { enabled: true, models: { clearance: [{ match: "*", level: "internal" }] } } });
+  const ledger = (level) => ({ level, labels: [], reasons: [], added: { level, reasons: [] } });
+  const classified = { loaded, ledger: ledger("confidential"), fullLedger: ledger("confidential") };
+  const forSettings = (settings) => useCheckTurnClassification({ classified, settings, sessionKey: "agent:default:u7e" });
+  const byDefault = forSettings({ on: true, byDefault: true, decisionModel: "stub/decider" });
+  const byHand = forSettings({ on: true, decisionModel: "stub/decider" });
+  if (!byDefault?.skip || !byHand?.skip) bad.push("U7e a Confidential turn's check is skipped, on by default as on by hand: " + JSON.stringify({ byDefault, byHand }));
+  if (forSettings({ on: false, decisionModel: "stub/decider" }) !== undefined || useCheckTurnClassification({ settings: { on: true, byDefault: true, decisionModel: "stub/decider" }, sessionKey: "s" }) !== undefined) bad.push("U7e none when the check can't run or classification is off");
+}
+
+// U8c. The run decision (pure), each state with an injected measured table.
+{
+  const live = useCheckLive();
+  const D = "a".repeat(64);
+  const S = "9".repeat(64);
+  const entry = (digest, groups, over = {}) => ({ feature: USE_CHECK_FEATURE, tag: "x", digest, definition: { name: "experiential_weighting", version: 1, hash: live.hash }, parameters: useCheckParameters(live), commit: "u", measured: "u", groups, ...over });
+  const g = { counts: { falseUses: 0, notUses: 1, found: 1, goldUses: 1 }, records: ["u", "u"] };
+  const table = [entry(D, { recall: g }), entry(S, { recall: g, search: g })];
+  const decision = { name: "stub/decider", providerId: "stub", model: "decider", baseUrl: "http://127.0.0.1:9" };
+  const off = { on: false };
+  const hand = { on: true, decision };
+  const def = { on: true, byDefault: true, decision };
+  const read = (digest) => ({ ok: true, digest });
+  const unreadable = { ok: false, reason: "down" };
+  const cases = [
+    ["off", useCheckRunFor(off, read(D), table), { run: false, why: "off" }],
+    ["on by hand, unmeasured digest", useCheckRunFor(hand, read("b".repeat(64)), table), { run: true, byDefault: false, digest: "b".repeat(64), search: true }],
+    ["on by hand, nothing measured, digest unreadable", useCheckRunFor(hand, unreadable, []), { run: true, byDefault: false, search: true }],
+    ["default, nothing measured", useCheckRunFor(def, read(D), []), { run: false, why: "no_measured_digest" }],
+    ["default, digest unreadable", useCheckRunFor(def, unreadable, table), { run: false, why: "digest_unreadable" }],
+    ["default, digest not read", useCheckRunFor(def, undefined, table), { run: false, why: "digest_unreadable" }],
+    ["default, a measured digest served remotely", useCheckRunFor(def, { ...read(S), remote: true }, table), { run: false, why: "digest_unreadable" }],
+    ["on by hand, a digest served remotely (not recorded)", useCheckRunFor(hand, { ...read(S), remote: true }, table), { run: true, byDefault: false, search: true }],
+    ["default, unmeasured digest", useCheckRunFor(def, read("b".repeat(64)), table), { run: false, why: "digest_not_measured" }],
+    ["default, measured for recall only", useCheckRunFor(def, read(D), table), { run: true, byDefault: true, digest: D, search: false }],
+    ["default, measured for both", useCheckRunFor(def, read(S), table), { run: true, byDefault: true, digest: S, search: true }],
+    ["default, an entry for another Definition", useCheckRunFor(def, read(D), [entry(D, { recall: g }, { definition: { name: "experiential_weighting", version: 1, hash: "0".repeat(64) } })]), { run: false, why: "digest_not_measured" }],
+  ];
+  for (const [label, got, want] of cases) if (JSON.stringify(got) !== JSON.stringify(want)) bad.push(`U8c ${label}: ` + JSON.stringify(got) + " not " + JSON.stringify(want));
+  if (useCheckNeedsDigest(def, []) || !useCheckNeedsDigest(def, table) || !useCheckNeedsDigest(hand, []) || useCheckNeedsDigest(off, table)) bad.push("U8c whether the digest is read: by hand always, by default only with something measured, off never");
+}
+
 // U8. Settings.
-if (experientialWeightingOn(undefined) || experientialWeightingOn({ memory: { experientialWeighting: {} } }) || experientialWeightingSettings({ routing: { backgroundDecisionModel: "x/y" } }).on) bad.push("U8 the use check should be off by default");
-if (!isAdvancedChange("memory.experientialWeighting.enabled", { memory: { experientialWeighting: { enabled: true } } }, {})) bad.push("U8 turning the use check on should need the permission");
-if (isAdvancedChange("memory.experientialWeighting.enabled", { memory: { experientialWeighting: { enabled: false } } }, { memory: { experientialWeighting: { enabled: true } } })) bad.push("U8 off should be free");
+if (experientialWeightingOn(undefined) || experientialWeightingOn({ memory: { experientialWeighting: {} } }) || experientialWeightingSettings({ routing: { backgroundDecisionModel: "x/y" } }).on) bad.push("U8 no decision model that resolves: not on");
+if (experientialWeightingSwitch(undefined) !== "default" || experientialWeightingSwitch({ memory: { experientialWeighting: { enabled: false } } }) !== "off" || experientialWeightingSwitch({ memory: { experientialWeighting: { enabled: true } } }) !== "on") bad.push("U8 the three states");
+{
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  const withModel = (enabled) => ({ routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } }, memory: { experientialWeighting: enabled === undefined ? {} : { enabled } } });
+  const d = experientialWeightingSettings(withModel(undefined));
+  if (!d.on || d.byDefault !== true || !d.decision) bad.push("U8 absent with a decision model: may run, by default (a measured digest decides): " + JSON.stringify(d));
+  const off = experientialWeightingSettings(withModel(false));
+  if (off.on) bad.push("U8 false is off, whatever the digest");
+  const hand = experientialWeightingSettings(withModel(true));
+  if (!hand.on || hand.byDefault) bad.push("U8 true is on by hand: " + JSON.stringify(hand));
+}
+const ew = (enabled) => ({ memory: { experientialWeighting: enabled === undefined ? {} : { enabled } } });
+if (!isAdvancedChange("memory.experientialWeighting.enabled", ew(true), {})) bad.push("U8 turning the use check on by hand should need the permission");
+if (!isAdvancedChange("memory.experientialWeighting.enabled", ew(undefined), ew(false))) bad.push("U8 removing an explicit false (back to the default, which can be on) should need the permission");
+if (isAdvancedChange("memory.experientialWeighting.enabled", ew(false), ew(true)) || isAdvancedChange("memory.experientialWeighting.enabled", ew(false), {})) bad.push("U8 off should be free");
+if (isAdvancedChange("memory.experientialWeighting.enabled", ew(undefined), ew(true)) || isAdvancedChange("memory.experientialWeighting.enabled", ew(true), ew(true))) bad.push("U8 removing an explicit true, or leaving it, should be free");
+// U8v. The switch fails closed: absent or exactly "default" is the per-digest default, exactly true is on by hand, and
+// any other value is off, with tev1's digest read and the real table (its entry). An unlisted value is never a free
+// change, the config's own check refuses writing one, and the settings carry it for doctor's warning.
+{
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  const tev1 = { ok: true, digest: "7954dce22bc6c29c3b119656207681d12cb34434fed7caa086bfbc919bef0740" };
+  const P = "memory.experientialWeighting.enabled";
+  // [value, the switch, runs, byDefault]
+  const values = [[undefined, "default", true, true], ["default", "default", true, true], [true, "on", true, false], [false, "off", false], ["false", "off", false], ["off", "off", false], ["no", "off", false], [0, "off", false], [1, "off", false], [null, "off", false], ["", "off", false], ["true", "off", false], ["on", "off", false], ["Default", "off", false], ["default ", "off", false], [{}, "off", false], [[], "off", false]];
+  for (const [value, want, runs, byDefault] of values) {
+    const label = value === undefined ? "absent" : JSON.stringify(value);
+    const config = { routing: { backgroundDecisionModel: "stub/decider", pi: { agentDir } }, memory: { experientialWeighting: value === undefined ? {} : { enabled: value } } };
+    const settings = experientialWeightingSettings(config);
+    const run = useCheckRunFor(settings, tev1);
+    if (experientialWeightingSwitch(config) !== want || run.run !== runs || (runs && run.byDefault !== byDefault) || (!runs && run.why !== "off")) bad.push(`U8v enabled ${label} on tev1's digest: ` + JSON.stringify({ switch: experientialWeightingSwitch(config), run }));
+    const listed = value === undefined || value === true || value === false || value === "default";
+    if (listed !== (settings.unlistedSwitch === undefined) || (!listed && !/isn't true, false or "default"/.test(settings.reason ?? ""))) bad.push(`U8v enabled ${label}: an unlisted value is carried for doctor, a listed one isn't: ` + JSON.stringify(settings));
+    const issues = validateMindStoneConfig(config).filter((i) => i.includes(P));
+    if (listed === (issues.length > 0)) bad.push(`U8v enabled ${label}: the config's check ${listed ? "refused a listed value" : "should refuse an unlisted value"}: ` + JSON.stringify(issues));
+    // The permission follows the switch's state: an unlisted value reads off, so writing it is judged as writing off
+    // (free, from off or the default); the config's check above refuses it.
+    if (!listed && (isAdvancedChange(P, ew(value), ew(false)) || isAdvancedChange(P, ew(value), {}))) bad.push(`U8v enabled ${label}: writing an unlisted value reads off, so it is free like false`);
+  }
+  // "default" is the default: free from on or the default, not from off (false, or an unlisted value read as off).
+  if (isAdvancedChange(P, ew("default"), ew(true)) || isAdvancedChange(P, ew("default"), {}) || isAdvancedChange(P, ew(undefined), ew("default"))) bad.push('U8v "default" from on or the default (and back) should be free');
+  if (!isAdvancedChange(P, ew("default"), ew(false)) || !isAdvancedChange(P, ew(undefined), ew("false")) || !isAdvancedChange(P, ew("default"), ew(0))) bad.push('U8v "default" or removing it, from off (false or an unlisted value), should need the permission');
+  // An unlisted value already in the file doesn't block an unrelated save.
+  const kept = { memory: { experientialWeighting: { enabled: "false" } } };
+  if (validateMindStoneConfig(kept, { before: kept }).some((i) => i.includes(P))) bad.push("U8v an unlisted value already in the file blocked an unrelated save");
+  // Every level above the switch: `memory.experientialWeighting`, and `memory` itself, present but not a plain object,
+  // reads off on tev1's digest, carries its own reason for doctor, is refused by the config's check unless unchanged,
+  // and writing it (or leaving it for the default) isn't free. Paths as the admin API walks them (changedPaths).
+  const decider = { backgroundDecisionModel: "stub/decider", pi: { agentDir } };
+  const notObjects = [false, null, "off", 0, 1, "", [], ["enabled"], true];
+  const parentCases = [
+    ...notObjects.map((value) => ["memory.experientialWeighting", value, { routing: decider, memory: { experientialWeighting: value } }]),
+    ...notObjects.map((value) => ["memory", value, { routing: decider, memory: value }]),
+  ];
+  const free = (next, prev) => !changedPaths(prev, next).some((p) => isAdvancedChange(p, next, prev));
+  for (const [level, value, config] of parentCases) {
+    const label = `${level} ${JSON.stringify(value)}`;
+    const settings = experientialWeightingSettings(config);
+    const run = useCheckRunFor(settings, tev1);
+    if (experientialWeightingSwitch(config) !== "off" || run.run !== false || run.why !== "off") bad.push(`U8v ${label} on tev1's digest reads off: ` + JSON.stringify({ switch: experientialWeightingSwitch(config), run }));
+    if (settings.unlistedSwitch === undefined || !(settings.reason ?? "").includes(`${level} is ${JSON.stringify(value)}, which isn't an object`)) bad.push(`U8v ${label}: its own reason, carried for doctor: ` + JSON.stringify(settings));
+    if (!validateMindStoneConfig(config).some((i) => i === `${level} must be an object (or removed)`)) bad.push(`U8v ${label}: the config's check should refuse writing it: ` + JSON.stringify(validateMindStoneConfig(config)));
+    if (validateMindStoneConfig(config, { before: config }).some((i) => i.includes("must be an object"))) bad.push(`U8v ${label}: already in the file, it shouldn't block an unrelated save`);
+    // Written over on, it reads off: free, like writing false (the config's check refuses writing it).
+    if (!free(config, { routing: decider, memory: { experientialWeighting: { enabled: true } } })) bad.push(`U8v ${label}: written over on, it reads off, so it is free like false`);
+    for (const next of [{ routing: decider, memory: { experientialWeighting: { enabled: "default" } } }, { routing: decider, memory: { experientialWeighting: {} } }, { routing: decider }]) {
+      if (free(next, config)) bad.push(`U8v leaving ${label} for the default should not be free (it was off): ` + JSON.stringify(next));
+    }
+  }
+  // A write of sibling keys only (no `enabled` path in the walk) out of each malformed shape moves the switch from off to
+  // the default: not free. With enabled false in the same write the switch stays off: free.
+  const siblingCases = [
+    ...[false, [], null].map((value) => [`memory ${JSON.stringify(value)}`, { routing: decider, memory: value }, { routing: decider, memory: { autoRecall: false } }, { routing: decider, memory: { autoRecall: false, experientialWeighting: { enabled: false } } }]),
+    ...[false, "off", []].flatMap((value) => [
+      [`memory.experientialWeighting ${JSON.stringify(value)} (readCounts)`, { routing: decider, memory: { experientialWeighting: value } }, { routing: decider, memory: { experientialWeighting: { readCounts: true } } }, { routing: decider, memory: { experientialWeighting: { readCounts: true, enabled: false } } }],
+      [`memory.experientialWeighting ${JSON.stringify(value)} (agentFeedback)`, { routing: decider, memory: { experientialWeighting: value } }, { routing: decider, memory: { experientialWeighting: { agentFeedback: false } } }, { routing: decider, memory: { experientialWeighting: { agentFeedback: false, enabled: false } } }],
+    ]),
+  ];
+  for (const [label, before, sibling, siblingOff] of siblingCases) {
+    const walked = changedPaths(before, sibling);
+    if (walked.some((p) => p.endsWith(".enabled")) || walked.length === 0) bad.push(`U8v ${label}: the sibling write's paths should name no enabled key: ` + JSON.stringify(walked));
+    if (experientialWeightingSwitch(before) !== "off" || experientialWeightingSwitch(sibling) !== "default") bad.push(`U8v ${label}: the sibling write moves the switch from off to the default`);
+    if (free(sibling, before)) bad.push(`U8v ${label}: a write of a sibling key only moves off to the default, so it isn't free: ` + JSON.stringify(walked));
+    if (!free(siblingOff, before)) bad.push(`U8v ${label}: the same write with enabled false keeps the switch off, so it is free`);
+  }
+  // Each direction through the walk. Toward on needs the permission: off to the default (the sibling rows above), the
+  // default to on, and off to on. Toward off is free, a malformed value into off included (the config's check still
+  // refuses writing that value when it isn't already in the file).
+  for (const [label, before, after] of [["the default to on", { routing: decider }, { routing: decider, memory: { experientialWeighting: { enabled: true } } }], ["off to on", { routing: decider, memory: { experientialWeighting: { enabled: false } } }, { routing: decider, memory: { experientialWeighting: { enabled: true } } }]]) {
+    if (free(after, before)) bad.push(`U8v ${label} needs the permission`);
+  }
+  const towardOff = [
+    ["the default to off (enabled false, beside a sibling)", { routing: decider, memory: { experientialWeighting: { readCounts: true } } }, { routing: decider, memory: { experientialWeighting: { readCounts: true, enabled: false } } }, false],
+    ["on to off (enabled false)", { routing: decider, memory: { experientialWeighting: { enabled: true } } }, { routing: decider, memory: { experientialWeighting: { enabled: false } } }, false],
+    ["the default to off (memory false)", { routing: decider }, { routing: decider, memory: false }, true],
+    ["the default to off (memory.experientialWeighting false)", { routing: decider, memory: { autoRecall: true } }, { routing: decider, memory: { autoRecall: true, experientialWeighting: false } }, true],
+    ['the default to off (memory.experientialWeighting "off" over {})', { routing: decider, memory: { experientialWeighting: {} } }, { routing: decider, memory: { experientialWeighting: "off" } }, true],
+    ["on to off (memory.experientialWeighting false)", { routing: decider, memory: { experientialWeighting: { enabled: true } } }, { routing: decider, memory: { experientialWeighting: false } }, true],
+  ];
+  for (const [label, before, after, malformed] of towardOff) {
+    if (experientialWeightingSwitch(after) !== "off" || experientialWeightingSwitch(before) === "off") bad.push(`U8v ${label}: the case should move the switch to off`);
+    if (!free(after, before)) bad.push(`U8v ${label}: toward off is free: ` + JSON.stringify(changedPaths(before, after).filter((p) => isAdvancedChange(p, after, before))));
+    if (malformed && !validateMindStoneConfig(after, { before }).some((i) => i.includes("must be an object"))) bad.push(`U8v ${label}: the config's check still refuses writing the malformed value`);
+  }
+  // A sibling write that leaves the switch as it was is free: a well-formed level (off, the default, on by hand), and an
+  // enabled that isn't a boolean, which stays and reads off before and after.
+  const unchangedCases = [
+    ["enabled false", { routing: decider, memory: { autoRecall: true, experientialWeighting: { enabled: false } } }, { routing: decider, memory: { autoRecall: false, experientialWeighting: { enabled: false } } }],
+    ["the default", { routing: decider, memory: { autoRecall: true, experientialWeighting: {} } }, { routing: decider, memory: { autoRecall: false, experientialWeighting: { readCounts: true } } }],
+    ["on by hand", { routing: decider, memory: { experientialWeighting: { enabled: true } } }, { routing: decider, memory: { experientialWeighting: { enabled: true, readCounts: false } } }],
+    ['enabled "off" (not a boolean)', { routing: decider, memory: { autoRecall: true, experientialWeighting: { enabled: "off" } } }, { routing: decider, memory: { autoRecall: false, experientialWeighting: { enabled: "off" } } }],
+  ];
+  for (const [label, before, after] of unchangedCases) {
+    if (experientialWeightingSwitch(before) !== experientialWeightingSwitch(after)) bad.push(`U8v ${label}: the case should leave the switch as it was`);
+    if (!free(after, before)) bad.push(`U8v ${label}: a sibling write that leaves the switch as it was is free: ` + JSON.stringify(changedPaths(before, after).filter((p) => isAdvancedChange(p, after, before))));
+  }
+}
+
+// U8b. The digest read and the measured table.
+{
+  const D1 = "a".repeat(64);
+  const tags = (body, status = 200) => async () => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const read = (fetchImpl, model = "decider") => ollamaModelDigest({ baseUrl: "http://127.0.0.1:9", model, fetchImpl });
+  const ok = await read(tags({ models: [{ name: "decider:latest", model: "decider:latest", digest: D1 }] }));
+  if (!ok.ok || ok.digest !== D1) bad.push("U8b a listed digest reads (decider is decider:latest): " + JSON.stringify(ok));
+  for (const [label, f] of [["a missing model", tags({ models: [{ name: "other", digest: D1 }] })], ["an HTTP error", tags({}, 500)], ["a malformed digest", tags({ models: [{ name: "decider", digest: "not-a-digest" }] })], ["no listing", tags({})], ["a refused connection", async () => { throw new Error("ECONNREFUSED"); }]]) {
+    const r = await read(f);
+    if (r.ok || !r.reason) bad.push(`U8b ${label} should not read: ` + JSON.stringify(r));
+  }
+  // The shared reader takes an optional sha256: prefix and lowercases; a remote entry reads, marked remote, and the use
+  // check refuses it itself (useCheckRunFor reads it as unreadable).
+  const prefixed = await read(tags({ models: [{ name: "decider", digest: "sha256:" + D1.toUpperCase() }] }));
+  if (!prefixed.ok || prefixed.digest !== D1) bad.push("U8b a sha256: prefixed digest reads, lowercased: " + JSON.stringify(prefixed));
+  const remote = await read(tags({ models: [{ name: "decider", digest: D1, remote_host: "https://ollama.com" }] }));
+  if (!remote.ok || remote.remote !== true) bad.push("U8b a remote entry reads, marked remote: " + JSON.stringify(remote));
+  // The shared reader (decision/measured-digests.ts) reads the same as ollamaModelDigest.
+  const shared = await readModelDigest({ baseUrl: "http://127.0.0.1:9", model: "decider" }, { fetchImpl: tags({ models: [{ name: "decider", digest: D1 }] }) });
+  if (!shared.ok || shared.digest !== D1) bad.push("U8b the shared digest reader: " + JSON.stringify(shared));
+  // The shared table's entries: a feature, named parameters, free-form groups with counts (no use-check names in the shape).
+  const live = useCheckLive();
+  const params = useCheckParameters(live);
+  const entry = (over = {}) => ({ feature: USE_CHECK_FEATURE, tag: "decider:latest", digest: D1, definition: { name: "experiential_weighting", version: EXPERIENTIAL_WEIGHTING_DEFINITION.version, hash: live.hash }, parameters: { ...params }, commit: "c", measured: "2027-01-01", groups: { recall: { counts: { falseUses: 0, notUses: 29, found: 7, goldUses: 13 }, records: ["a", "b"] } }, ...over });
+  if (!useCheckDigestPassed(D1, "recall", live, [entry()])) bad.push("U8b a measured digest passes");
+  if (useCheckDigestPassed(D1, "search", live, [entry()])) bad.push("U8b a digest measured for recall only does not pass for search hits");
+  if (useCheckDigestPassed("b".repeat(64), "recall", live, [entry()])) bad.push("U8b another digest does not pass");
+  if (useCheckDigestPassed(D1, "recall", live, [entry({ definition: { name: "experiential_weighting", version: 1, hash: "0".repeat(64) } })])) bad.push("U8b an entry for another Definition hash does not pass");
+  if (useCheckDigestPassed(D1, "recall", live, [entry({ parameters: { ...params, depended: params.depended - 0.05 } })]) || useCheckDigestPassed(D1, "recall", live, [entry({ parameters: { ...params, echoThreshold: params.echoThreshold - 0.1 } })])) bad.push("U8b an entry for other bands or another echo threshold does not pass");
+  if (useCheckDigestPassed("decider:latest", "recall", live, [entry()]) || useCheckDigestPassed(undefined, "recall", live, [entry()])) bad.push("U8b a tag name or nothing is not a digest");
+  // Another feature's entry for the same digest (implicit learning, say) is not the use check's, and the reverse.
+  const other = entry({ feature: "memory_decision" });
+  if (useCheckDigestPassed(D1, "recall", live, [other]) || useCheckMeasurements([other]).length !== 0) bad.push("U8b another feature's entry does not pass for the use check");
+  if (!measuredDigestFor(D1, "recall", { feature: "memory_decision", hash: live.hash, parameters: params }, [other])) bad.push("U8b the shared matcher finds another feature's own entry");
+  if (MEASURED_DIGESTS.some((e) => typeof e.feature !== "string" || !e.parameters || Object.values(e.groups ?? {}).some((g) => !g.counts || g.records?.length !== 2))) bad.push("U8b a shared table entry without a feature, parameters, or counts and two records per group");
+}
 if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { experientialWeighting: { agentFeedback: false } } }, {}) || isAdvancedChange("memory.experientialWeighting.readCounts", { memory: { experientialWeighting: { readCounts: true } } }, { memory: { experientialWeighting: { readCounts: false } } })) bad.push("U8 the default-on writers should be free to switch");
 
 // U9. memory_feedback's gate and refusals; a read's owner rule.
@@ -515,6 +1363,534 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   if (set.cases.length < 40) bad.push(`U11 the set has ${set.cases.length} cases`);
   for (const k of ["restated", "ignored", "other-memory", "contradicted", "generic", "tone-only"]) if (!kinds.has(k)) bad.push(`U11 no ${k} case`);
   if (new Set(set.cases.map((c) => c.id)).size !== set.cases.length) bad.push("U11 a repeated id");
+  // U11e. The probe script's header names only npm scripts that exist.
+  const header = fs.readFileSync("scripts/probe-decision.mjs", "utf8").split("\n").filter((l) => l.startsWith("//")).join("\n");
+  const scripts = JSON.parse(fs.readFileSync("package.json", "utf8")).scripts;
+  const named = [...header.matchAll(/npm run ([\w:.-]+)/g)].map((m) => m[1]);
+  if (!named.length || named.some((s) => !(s in scripts))) bad.push("U11e probe-decision.mjs's header names npm scripts that don't exist: " + JSON.stringify(named.filter((s) => !(s in scripts))));
+}
+
+// U20. The measured table and its evidence; the band rule; the docs.
+{
+  const { scoreWeightingAnswers, weightingPassBar, chooseDependedBand, WEIGHTING_BAR_LABELS, DEPENDED_BAND_DEFAULT } = await import("./scripts/probe-score.mjs");
+  const { quotableOwnerText } = core;
+  const { AGENT_SAVE_STAND_INS } = await import("./packages/mindstone-gateway/dist/agent-saves.js");
+  const { createHash } = await import("node:crypto");
+  const live = useCheckLive();
+  const textsOf = (c) => { const q = quotableOwnerText(c.owner, { standIns: AGENT_SAVE_STAND_INS }); const owner = q.ok ? q.text.replace(/\n{3,}/g, "\n\n").trim() : ""; return owner ? { ownerMessage: owner, memoryText: c.memory.text, reply: c.reply } : undefined; };
+  const readRecord = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+  const setOf = (record) => { const raw = fs.readFileSync(record.set.path, "utf8"); return { set: JSON.parse(raw), sha: createHash("sha256").update(raw).digest("hex") }; };
+  const score = (record, band = live.bands.depended) => { const { set } = setOf(record); return scoreWeightingAnswers(set, record.answers, { usedBand: live.bands.used, dependedBand: band, echoThreshold: live.echoThreshold, readOutcome: readWeightingOutcome, textsOf }); };
+  // Every "passed" claim re-read from its two records with the code as it runs now.
+  for (const e of USE_CHECK_MEASURED) {
+    if (e.definition?.hash !== live.hash || JSON.stringify(e.parameters) !== JSON.stringify(useCheckParameters(live))) bad.push(`U20 ${e.tag} ${e.digest.slice(0, 12)}: the entry is for another Definition, band or echo threshold than the code's`);
+    for (const [group, g] of Object.entries(e.groups ?? {})) {
+      const runs = g.records.map(readRecord);
+      if (runs.length !== 2) bad.push(`U20 ${e.tag} ${group}: two records`);
+      const scored = runs.map((r) => {
+        const { sha } = setOf(r);
+        if (r.digest !== e.digest || r.definition?.hash !== live.hash || r.set.sha256 !== sha) bad.push(`U20 ${e.tag} ${group}: a record for another digest, Definition or set (${r.set.path})`);
+        return score(r);
+      });
+      for (const [i, s] of scored.entries()) {
+        const t = s.groups[group];
+        if (!t || weightingPassBar(t).some((b) => !b.ok)) bad.push(`U20 ${e.tag} ${group} run ${i + 1} doesn't pass the bar re-read: ` + JSON.stringify(t));
+        if (i === 0 && t && (t.falseUses !== g.counts?.falseUses || t.found !== g.counts?.found || t.goldUses !== g.counts?.goldUses || t.notUses !== g.counts?.notUses)) bad.push(`U20 ${e.tag} ${group}: the table's counts aren't the record's: ` + JSON.stringify([g, t]));
+      }
+      if (scored.length === 2 && JSON.stringify(scored[0].readings) !== JSON.stringify(scored[1].readings)) bad.push(`U20 ${e.tag} ${group}: the two runs differ case for case`);
+    }
+  }
+  // The depended band is the rule's choice on the committed calibration records (the default with none).
+  const recDir = "scripts/measurements/experiential-weighting";
+  const calRecords = fs.existsSync(recDir) ? fs.readdirSync(recDir).filter((f) => f.endsWith(".json")).map((f) => readRecord(path.join(recDir, f))).filter((r) => r.set?.path === "scripts/calibration-sets/experiential-weighting.json" && r.definition?.hash === live.hash) : [];
+  const byDigest = new Map();
+  for (const r of calRecords) byDigest.set(r.digest, [...(byDigest.get(r.digest) ?? []), r]);
+  const chosen = chooseDependedBand([...byDigest].map(([digest, rs]) => ({ digest, runs: rs.map((r) => (band) => Object.values(score(r, band).groups).reduce((n, t) => n + t.falseUses, 0)) })));
+  if (chosen.band !== live.bands.depended) bad.push(`U20 the depended band ${live.bands.depended} is not the rule's choice ${chosen.band} on the ${calRecords.length} committed calibration records`);
+  if (!calRecords.length && live.bands.depended !== DEPENDED_BAND_DEFAULT) bad.push("U20 with no calibration record the band stays the default");
+  // The live code matches tev1's entry in the shared table, for both groups, through the shared matcher; one value
+  // changed (each parameter by name, the Definition hash, the feature, the digest by one hex) matches nothing.
+  {
+    const TEV1 = "7954dce22bc6c29c3b119656207681d12cb34434fed7caa086bfbc919bef0740";
+    const params = useCheckParameters(live);
+    const liveMatch = { feature: USE_CHECK_FEATURE, hash: live.hash, parameters: params };
+    const entry = MEASURED_DIGESTS.find((e) => e.feature === USE_CHECK_FEATURE && e.digest === TEV1);
+    if (!entry || measuredDigestFor(TEV1, "recall", liveMatch) !== entry || measuredDigestFor(TEV1, "search", liveMatch) !== entry || useCheckDigestPassed(TEV1, "recall", live) !== entry) bad.push("U20 the live code should match tev1's entry for both groups: " + JSON.stringify({ params, hash: live.hash, entry: entry && { parameters: entry.parameters, hash: entry.definition.hash } }));
+    if (JSON.stringify(Object.keys(params).sort()) !== JSON.stringify(Object.keys(entry?.parameters ?? {}).sort())) bad.push("U20 the entry's parameter names are the live code's: " + JSON.stringify([Object.keys(params), Object.keys(entry?.parameters ?? {})]));
+    const altered = [
+      ...Object.keys(params).map((name) => [`${name} + 0.05`, { ...liveMatch, parameters: { ...params, [name]: params[name] + 0.05 } }, TEV1]),
+      ["another Definition hash", { ...liveMatch, hash: `${live.hash.slice(0, -1)}${live.hash.endsWith("0") ? "1" : "0"}` }, TEV1],
+      ["another feature", { ...liveMatch, feature: "implicit_learning" }, TEV1],
+      ["the digest's last hex changed", liveMatch, `${TEV1.slice(0, -1)}1`],
+    ];
+    for (const [label, alteredLive, digest] of altered) if (measuredDigestFor(digest, "recall", alteredLive)) bad.push(`U20 ${label} should match no entry`);
+  }
+  // Each entry names the calibration records its band was chosen on: every committed one (the rule's choice is over all
+  // of them, every digest's), each a file here.
+  const calFiles = fs.existsSync(recDir) ? fs.readdirSync(recDir).filter((f) => f.endsWith(".json")).map((f) => path.join(recDir, f)).filter((p) => { const r = readRecord(p); return r.set?.path === "scripts/calibration-sets/experiential-weighting.json" && r.definition?.hash === live.hash; }).sort() : [];
+  for (const e of USE_CHECK_MEASURED) {
+    const listed = [...(e.calibration ?? [])].sort();
+    if (!calFiles.length || JSON.stringify(listed) !== JSON.stringify(calFiles)) bad.push(`U20 ${e.tag}: the entry's calibration records aren't the committed ones: ` + JSON.stringify({ listed, committed: calFiles }));
+  }
+  // The rule itself can choose: a digest safe from 0.65 (and at 0.60) is a candidate at 0.65; one with a false use everywhere isn't.
+  const rule = chooseDependedBand([{ digest: "x", runs: [(b) => (b >= 0.6 ? 0 : 1)] }, { digest: "y", runs: [() => 1] }]);
+  if (rule.band !== 0.65 || rule.candidates.length !== 1) bad.push("U20 the band rule: " + JSON.stringify(rule));
+  if (chooseDependedBand([{ digest: "x", runs: [(b) => (b >= 0.7 ? 0 : 1)] }, { digest: "z", runs: [(b) => (b >= 0.75 ? 0 : 1)] }]).band !== 0.8) bad.push("U20 the band is the highest candidate's");
+  // The docs: MEMORY_STRATEGY.md states the bar's lines and names the measured digests, or that none has passed.
+  const strategy = fs.readFileSync("docs/refactor/MEMORY_STRATEGY.md", "utf8");
+  const section = strategy.slice(strategy.indexOf("## Experiential weighting"), strategy.indexOf("## Working note"));
+  for (const label of Object.values(WEIGHTING_BAR_LABELS)) if (!section.includes(label)) bad.push(`U20 MEMORY_STRATEGY.md's use-check bar is missing the line "${label}"`);
+  if (!USE_CHECK_MEASURED.length && !section.includes("No decision model's digest has passed the use check's measurement yet")) bad.push("U20 MEMORY_STRATEGY.md should say no digest has passed yet");
+  for (const e of USE_CHECK_MEASURED) if (!section.includes(e.digest.slice(0, 12))) bad.push(`U20 MEMORY_STRATEGY.md doesn't name the measured digest ${e.digest.slice(0, 12)}`);
+  for (const doc of ["README.md", "docs/operations/LOCAL_MODELS.md"]) {
+    const text = fs.readFileSync(doc, "utf8");
+    for (const tag of ["tev1", "nimble"]) {
+      const claims = new RegExp(`use check[^.]*\\b${tag}\\b[^.]*passed|passed[^.]*\\b${tag}\\b[^.]*use check`, "i").test(text);
+      if (claims && !USE_CHECK_MEASURED.some((e) => e.tag.startsWith(tag))) bad.push(`U20 ${doc} says ${tag} passed the use check's measurement, and the table has no ${tag} entry`);
+    }
+  }
+  // The reverse: with a digest in the table, no sentence about the use check says none has passed or calls it opt-in.
+  if (USE_CHECK_MEASURED.length) {
+    for (const doc of ["README.md", "docs/refactor/MEMORY_STRATEGY.md", "docs/operations/LOCAL_MODELS.md"]) {
+      const stale = fs.readFileSync(doc, "utf8").split(/(?<=\.)\s+/).filter((s) => /use check/i.test(s) && /none has yet|no digest has passed|no decision model's digest has passed|\bopt-in\b/i.test(s));
+      if (stale.length) bad.push(`U20 ${doc} still says the use check is opt-in or that no digest has passed: ` + stale.map((s) => s.slice(0, 160)).join(" | "));
+    }
+  }
+}
+
+// R1 to R16. The trial's count script (scripts/report-use-check-trial.mjs) on a fixture data dir: counts, the shown-set
+// join to the hit's own turn (NOT-SHOWN hits, one shown on another turn), the EW2 rule (a memory read or memory_feedback
+// on the turn excludes a memory), the seeded samples (the same seed prints the same ids), no text in the output, the
+// denominator (skipped_superseded and skipped_queue beside the timeouts), and the review's rows (R7 to R16, header).
+{
+  const { spawnSync: spawnScript } = await import("node:child_process");
+  const dataDir = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "ew-trial-"));
+  fs.mkdirSync(path.join(dataDir, "logs"));
+  fs.mkdirSync(path.join(dataDir, "transcripts"));
+  const at = (h, s = 0) => new Date(Date.UTC(2026, 11, 1, h, 0, s)).toISOString();
+  const lines = (file, rows) => fs.writeFileSync(path.join(dataDir, file), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const Q = "SECRET-QUERY-TEXT";
+  lines("logs/recall-usage.jsonl", [
+    { ts: at(10), path: "auto", query: Q, source_type: "custom", source_path: "memory/m1.md", chunk_id: "memory:memory/m1.md#0", rank: 1, injected: true },
+    { ts: at(10), path: "auto", query: Q, source_type: "custom", source_path: "memory/m2.md", chunk_id: "memory:memory/m2.md#0", rank: 2, injected: true },
+    { ts: at(10), path: "auto", query: Q, source_type: "custom", source_path: "memory/m3.md", chunk_id: "memory:memory/m3.md#0", rank: 3, injected: false },
+    { ts: at(11), path: "auto", query: Q, source_type: "custom", source_path: "memory/m4.md", chunk_id: "memory:memory/m4.md#0", rank: 1, injected: true },
+    { ts: at(11), path: "auto", query: Q, source_type: "custom", source_path: "memory/m5.md", chunk_id: "memory:memory/m5.md#0", rank: 2, injected: false },
+    { ts: at(12), path: "auto", query: Q, source_type: "custom", source_path: "memory/m3.md", chunk_id: "memory:memory/m3.md#0", rank: 1, injected: false },
+    { ts: at(12), path: "manual", query: Q, source_type: "custom", source_path: "memory/m1.md", chunk_id: "memory:memory/m1.md#0", rank: 1, injected: false },
+    { ts: "2026-11-30T10:00:00.000Z", path: "auto", query: Q, source_type: "custom", source_path: "memory/m8.md", chunk_id: "memory:memory/m8.md#0", rank: 1, injected: true },
+    // Exactly at --to: outside the window ([from, to)).
+    { ts: "2026-12-02T00:00:00.000Z", path: "auto", query: Q, source_type: "custom", source_path: "memory/m3.md", chunk_id: "memory:memory/m3.md#0", rank: 1, injected: true },
+  ]);
+  const m = (n) => `memory:memory/m${n}.md`;
+  // A memory file whose own name holds a "#": only the chunk's "#<ordinal>" is cut when its search hit is matched.
+  const NOTE = "memory:memory/notes#2.md";
+  const ev = (runId, ts, metadata) => ({ id: `e-${runId}-${metadata.event}-${ts}`, sessionKey: "agent:default:t1", agentId: "default", role: "event", text: "SECRET-EVENT-TEXT", timestamp: ts, runId, metadata });
+  const counted = (...ids) => ids.map(([memoryId, via, outcome = "counted"]) => ({ memoryId, chunkId: `${memoryId}#0`, via, outcome }));
+  // A turn before the window (r0): its hit is in bar 1's join (every hit in the log), not in the window's counts.
+  lines("transcripts/t0.jsonl", [
+    { id: "u0", sessionKey: "agent:default:t0", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: "2026-11-30T10:00:00.000Z" },
+    { id: "e0", sessionKey: "agent:default:t0", agentId: "default", role: "event", text: "x", timestamp: "2026-11-30T10:00:00.000Z", runId: "r0", metadata: { event: "memory_recall_injected", hits: [{ id: m(8), chunkId: `${m(8)}#0` }] } },
+    { id: "a0", sessionKey: "agent:default:t0", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: "2026-11-30T10:00:01.000Z", runId: "r0", metadata: { useCheckDue: true } },
+    { id: "e0b", sessionKey: "agent:default:t0", agentId: "default", role: "event", text: "x", timestamp: "2026-11-30T10:00:02.000Z", runId: "r0", metadata: { event: "memory_experiential_weighting", outcome: "checked", turnId: "a0", requests: 1, durationMs: 9, counts: { errors: 0 }, memories: counted([m(8), "recall"]) } },
+  ]);
+  lines("transcripts/t1.jsonl", [
+    { id: "u1", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(10) },
+    ev("r1", at(10), { event: "memory_recall_injected", query: Q, hits: [{ id: m(1), chunkId: `${m(1)}#0`, sha256: "sha-m1" }, { id: m(2), chunkId: `${m(2)}#0` }, { id: m(12), chunkId: `${m(12)}#0` }] }),
+    ev("r1", at(10, 1), { event: core.MEMORY_TOOL_FOUND_EVENT, tool: "search", ids: [`${m(6)}#0`, `${NOTE}#0`] }),
+    { id: "a1", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(10, 1), runId: "r1", metadata: { useCheckDue: true } },
+    // R12. A prevented the cap stopped: no weight line, only the agent_memory_feedback event names m1.
+    ev("r1", at(10, 2), { event: "agent_memory_feedback", outcome: "capped", feedback: "prevented", memoryId: m(1) }),
+    ev("r1", at(10, 3), { event: "memory_experiential_weighting", outcome: "checked", turnId: "a1", requests: 3, durationMs: 1500, counts: { errors: 1, timeouts: 1 }, memories: counted([m(1), "recall"], [m(2), "recall"], [m(12), "recall", "not_used"], [m(6), "search"], [NOTE, "search"]) }),
+    { id: "u2", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(11) },
+    // doc#1: a configured local document whose own id ends in "#<digits>" (its chunk doc#1#0).
+    ev("r2", at(11), { event: "memory_recall_injected", query: Q, hits: [{ id: m(4), chunkId: `${m(4)}#0` }, { id: "doc#1", chunkId: "doc#1#0" }] }),
+    ev("r2", at(11, 1), { event: core.MEMORY_TOOL_FOUND_EVENT, tool: "read", ids: [m(7)] }),
+    { id: "a2", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(11, 1), runId: "r2", metadata: { useCheckDue: true } },
+    ev("r2", at(11, 2), { event: "memory_experiential_weighting", outcome: "checked", turnId: "a2", requests: 2, durationMs: 800, counts: { errors: 0 }, memories: counted([m(4), "recall"], [m(7), "read"]) }),
+    { id: "u3", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(12) },
+    { id: "a3", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(12, 1), runId: "r3" },
+    // Two turns the check was due on and didn't run: one dropped at the queue's cap, one replaced by a newer turn.
+    { id: "u4", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(12, 10) },
+    { id: "a4", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(12, 11), runId: "r4", metadata: { useCheckDue: true } },
+    ev("r4", at(12, 12), { event: "memory_experiential_weighting", outcome: "skipped_queue", turnId: "a4" }),
+    { id: "u5", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(12, 20) },
+    { id: "a5", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(12, 21), runId: "r5", metadata: { useCheckDue: true } },
+    ev("r5", at(12, 22), { event: "memory_experiential_weighting", outcome: "skipped_superseded", turnId: "a5" }),
+    // R9. A turn that showed a memory and has no use-check event at all.
+    { id: "u6", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(12, 29) },
+    ev("r6", at(12, 29), { event: "memory_recall_injected", query: Q, hits: [{ id: m(5), chunkId: `${m(5)}#0` }] }),
+    { id: "a6", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(12, 30), runId: "r6", metadata: { useCheckDue: true } },
+    // R17. A turn not due a check (say a non-owner's) that showed m3: left out of the shown sample (turn_not_due).
+    { id: "u7", sessionKey: "agent:default:t1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(12, 40) },
+    ev("r7", at(12, 40), { event: "memory_recall_injected", query: Q, hits: [{ id: m(3), chunkId: `${m(3)}#0` }] }),
+    { id: "a7", sessionKey: "agent:default:t1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(12, 41), runId: "r7" },
+  ]);
+  // The memory files the shown sample resolves (weightable); doc#1 is no configured document, so it isn't.
+  fs.mkdirSync(path.join(dataDir, "memory"));
+  for (const id of [m(1), m(2), m(3), m(4), m(5), m(6), m(7), m(12), NOTE]) fs.writeFileSync(path.join(dataDir, "memory", id.slice("memory:memory/".length)), "---\nname: x\n---\n\nSECRET-MEMORY-TEXT\n");
+  const hit = (memoryId, turnId, extra = {}) => ({ ts: at(13), memoryId, source: "auto", reason: "decision_used_and_depended", turnId, changes: { hits: { delta: 1, total: 1 } }, ...extra });
+  lines("logs/memory-weights.jsonl", [
+    hit(m(1), "a1"),
+    hit(m(6), "a1", { chunkId: `${m(6)}#0` }),
+    hit(m(2), "a1"),
+    { ts: at(13), memoryId: m(2), source: "auto", reason: "memory_read", turnId: "u1", changes: { hits: { delta: 1, total: 2 } } },
+    hit(m(4), "a2"),
+    { ts: at(13), memoryId: m(4), source: "agent", turnId: "u2", changes: { hits: { delta: 1, total: 2 } } },
+    hit(m(7), "a2"),
+    hit(m(9), "a2"),
+    hit(m(10), "a-missing"),
+    // A hit on m4 naming turn a1: m4 was shown on a2, not on a1.
+    hit(m(4), "a1"),
+    hit(NOTE, "a1"),
+    { ts: at(13), memoryId: m(1), source: "owner", changes: { critical: { value: true } } },
+    hit(m(1), "a1", { ts: "2026-11-30T10:00:00.000Z" }),
+    // R7: a hit on m11 (shown nowhere) written 20 s after --to, on a1 (inside the window).
+    hit(m(11), "a1", { ts: "2026-12-02T00:00:20.000Z" }),
+    // R14: m12 was shown on a1 and its event says not_used, yet a hit names it.
+    hit(m(12), "a1"),
+    // R15: only doc#1 was shown on a2.
+    hit("doc", "a2"),
+    // r0's own hit, before the window.
+    hit(m(8), "a0", { ts: "2026-11-30T10:00:05.000Z" }),
+  ]);
+  const gwLog = path.join(dataDir, "gateway.log");
+  fs.writeFileSync(gwLog, "[mindstone] gateway listening\n");
+  const run = (args) => spawnScript(process.execPath, ["scripts/report-use-check-trial.mjs", ...args], { encoding: "utf8" });
+  const report = (seed = "7", size = "3", log = gwLog) => run(["--data", dataDir, "--from", "2026-12-01T00:00:00Z", "--to", "2026-12-02T00:00:00Z", "--sample", size, "--seed", seed, "--gateway-log", log]);
+  const res = report();
+  const out = res.stdout;
+  const has = (line) => out.split("\n").includes(line);
+  // A row that doesn't parse is kept as { unparsed } so the row's own check fails by name, not by a crash.
+  const rowsOf = (text, prefix) => text.split("\n").filter((l) => l.startsWith(prefix)).map((l) => { try { return JSON.parse(l.slice(l.indexOf("{"))); } catch { return { unparsed: l }; } });
+  // R1. Counts (turns by their reply's time); the fixture has failing hits, so the exit is 1.
+  if (res.status !== 1) bad.push(`R1 the trial report with failing counts exits 1 (got ${res.status}): ` + res.stderr);
+  for (const line of ["turns: auto-recall 3; with an injected memory 2; replies in the transcripts 7", "injected: lines 3; distinct memories 3", "shown by the memory tools: search 2; read 1", "hits: agent/- 1", "hits: auto/decision_used_and_depended 13", "hits: auto/memory_read 1", "health: events 4 (checked 2, skipped_queue 1, skipped_superseded 1); requests answered 5; errors 1; timeouts 1", "health: max checks pending per conversation 1 (from reply to the check's event)", "health: per check, ms p50 800 p95 1500; per answered request (a check's time over its requests), ms p50 400 p95 500; reply to event, ms p50 1000 p95 2000", "note: ids can carry the owner's words or identifiers (memory:memory/<name>.md, a transcript chunk's session key): treat them as the owner's text"]) if (!has(line)) bad.push(`R1 the trial report should print "${line}": ` + out);
+  // R2. The join, to the hit's own turn only: a memory no turn showed (m9), a reply no transcript holds (m10), a memory
+  // shown on another turn of the conversation (m4, shown on a2, hit naming a1) are NOT-SHOWN; a file named with a "#"
+  // matches its own searched chunk. Every hit in the log is joined (bar 1), the old hit on a0 (before the window) too.
+  const notShownRows = rowsOf(out, "NOT-SHOWN ").map((r) => `${r.memoryId}|${r.turnId}`).sort();
+  const wantNotShown = [`${m(9)}|a2`, `${m(10)}|a-missing`, `${m(4)}|a1`, `${m(11)}|a1`, "doc|a2"].sort();
+  if (!has("use-check hits: in the window 13; in the log (bar 1) 14; joined to a shown set 9; NOT-SHOWN 5; shown but not counted on their turn's event 1") || JSON.stringify(notShownRows) !== JSON.stringify(wantNotShown) || rowsOf(out, "NOT-SHOWN ").find((r) => r.memoryId === m(10))?.note !== "no reply entry with that id") bad.push("R2 the trial report joins each use-check hit to its own turn's shown set: " + JSON.stringify(notShownRows) + " " + out);
+  // R3. EW2: m6 and notes#2 (searched) and m12 (injected) count; m1 (a memory_feedback event on the turn, R12), m2 (read
+  // on the turn), m4 (memory_feedback on a2), m7 (opened by the read) don't; m8's turn is outside the window.
+  if (!has("EW2: 3 distinct memories")) bad.push("R3 the trial report's EW2 leaves out a memory read or given feedback on the turn: " + out);
+  // R5. The denominator: the turns the check was due on, with the ones replaced and the ones dropped at the cap.
+  if (!has("coverage: turns due 5: checked 2; skipped 2 (queue 1, superseded 1); error 0; replaced by a newer turn (skipped_superseded) 1; dropped at the queue cap (skipped_queue) 1; requests timed out 1; no_event 1 (due, no terminal event); doubled 0; events on turns not marked due 0")) bad.push("R5 the trial report counts the turns replaced and dropped at the cap beside the timeouts: " + out);
+  // R6. Search and read hits join through #879's memory_tool_found (core's event name, and its shape: tool and ids on
+  // the turn's run): m6 and notes#2 (a search's chunk ids) and m7 (a read's document id) each join their turn's shown
+  // set, so none of them is NOT-SHOWN.
+  if (core.MEMORY_TOOL_FOUND_EVENT !== "memory_tool_found" || [m(6), m(7), NOTE].some((id) => notShownRows.some((r) => r.startsWith(`${id}|`))) || !has("shown by the memory tools: search 2; read 1")) bad.push("R6 the trial report joins search and read hits through memory_tool_found: " + out);
+  // R7. A NOT-SHOWN hit written 20 s after --to, on a turn inside the window (a1), is caught.
+  if (!notShownRows.includes(`${m(11)}|a1`)) bad.push("R7 a NOT-SHOWN hit after --to on a turn in the window is caught: " + out);
+  // R9. A turn that showed a memory (r6, injected m5) with no use-check event: no_event, a failing count.
+  if (JSON.stringify(rowsOf(out, "NO-EVENT ")) !== JSON.stringify([{ runId: "r6", turnId: "a6", uncleanEnd: null, class: "unexplained" }])) bad.push("R9 a turn that showed a memory with no use-check event is NO-EVENT: " + out);
+  // R14. A shown hit its own turn's event doesn't list as counted (m12: the event says not_used) fails.
+  if (JSON.stringify(rowsOf(out, "NOT-COUNTED-ON-EVENT ")) !== JSON.stringify([{ memoryId: m(12), turnId: "a1", runId: "r1" }])) bad.push("R14 a hit its turn's event doesn't count is NOT-COUNTED-ON-EVENT: " + out);
+  // R15. Only doc#1 (its chunk doc#1#0) shown on a2; a hit on "doc" is NOT-SHOWN (a document id is matched whole).
+  if (!notShownRows.includes("doc|a2")) bad.push("R15 a document id ending in #<digits> is matched whole: " + out);
+  // R4. The samples: one JSON object per row, ids only, the same seed prints the same lines, and no text anywhere.
+  const samples = (text) => text.split("\n").filter((l) => l.startsWith("sample-"));
+  const sampleKeys = ["sample", "memoryId", "turnId", "runId", "via", "chunkIds", "recallSha256", "searchPositions"];
+  const parsedSamples = samples(out).map((l) => { try { return JSON.parse(l.slice(l.indexOf("{"))); } catch { return undefined; } });
+  if (samples(out).length !== 6 || JSON.stringify(samples(out)) !== JSON.stringify(samples(report().stdout)) || parsedSamples.some((s) => !s || JSON.stringify(Object.keys(s)) !== JSON.stringify(sampleKeys)) || samples(out).some((l) => /[^\x20-\x7e]/.test(l))) bad.push("R4 the trial report's seeded samples: 3 hits and 3 shown pairs, one ASCII JSON object each, the same for the same seed: " + JSON.stringify(samples(out)));
+  // The search hit's row carries where the search showed it, and an injected one its recall hash.
+  const sm6 = rowsOf(out, "sample-").find((s) => s.memoryId === m(6));
+  const all = report("7", "50");
+  const allRows = rowsOf(all.stdout, "sample-hit ");
+  const r6row = allRows.find((s) => s.memoryId === m(6));
+  const r1row = allRows.find((s) => s.memoryId === m(1));
+  if (JSON.stringify(r6row?.searchPositions) !== JSON.stringify([{ search: 1, position: 1 }]) || JSON.stringify(r6row?.via) !== JSON.stringify(["search"]) || JSON.stringify(r1row?.recallSha256) !== JSON.stringify(["sha-m1"]) || JSON.stringify(r1row?.via) !== JSON.stringify(["recall"])) bad.push("R4 a sample row carries via, chunk ids, the recall hash and the search position: " + JSON.stringify([sm6, r6row, r1row]));
+  if (/SECRET/.test(out + report("8").stdout + res.stderr)) bad.push("R4 the trial report printed text");
+  // R17. The shown sample: weightable memories on due turns only; doc#1 (not weightable) and m3 (shown on a turn not
+  // due) are left out, and counted by why.
+  const shownAll = rowsOf(all.stdout, "sample-shown ").map((s) => s.memoryId);
+  if (!all.stdout.split("\n").includes("shown sample population: 8 weightable memories shown on due turns (left out: not_weightable 1, turn_not_due 1)") || shownAll.length !== 8 || shownAll.includes("doc#1") || shownAll.includes(m(3))) bad.push("R17 the shown sample is weightable memories on due turns: " + JSON.stringify(shownAll) + " " + all.stdout.split("\n").find((l) => l.startsWith("shown sample population")));
+  // R10. A clean install (one turn, its hit counted on its event): exit 0 with --gateway-log, and without it "bar 4
+  // unverified" and exit 3.
+  const clean = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "ew-trial-clean-"));
+  fs.mkdirSync(path.join(clean, "logs"));
+  fs.mkdirSync(path.join(clean, "transcripts"));
+  const put = (dir, file, rows) => fs.writeFileSync(path.join(dir, file), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const cleanRun = (ids, opts = {}) => {
+    fs.rmSync(path.join(clean, "memory"), { recursive: true, force: true });
+    fs.mkdirSync(path.join(clean, "memory"));
+    for (const id of ids) fs.writeFileSync(path.join(clean, "memory", id.slice("memory:memory/".length)), "---\nname: x\n---\n\nSECRET-MEMORY-TEXT\n");
+    put(clean, "logs/recall-usage.jsonl", [{ ts: at(10), path: "auto", query: Q, source_type: "custom", source_path: "memory/x.md", chunk_id: `${ids[0]}#0`, rank: 1, injected: true }]);
+    put(clean, "transcripts/c1.jsonl", [
+      { id: "u1", sessionKey: "agent:default:c1", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: at(10) },
+      { id: "e1", sessionKey: "agent:default:c1", agentId: "default", role: "event", text: "x", timestamp: at(10), runId: "r1", metadata: { event: "memory_recall_injected", hits: ids.map((id) => ({ id, chunkId: `${id}#0`, sha256: "h" })) } },
+      { id: "a1", sessionKey: "agent:default:c1", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: at(10, 1), runId: "r1", metadata: { useCheckDue: true } },
+      { id: "e2", sessionKey: "agent:default:c1", agentId: "default", role: "event", text: "x", timestamp: at(10, 2), runId: "r1", metadata: { event: "memory_experiential_weighting", outcome: "checked", terminal: "checked", turnId: "a1", requests: ids.length, durationMs: 10, counts: { errors: 0, timeouts: 0 }, memories: ids.map((id) => ({ memoryId: id, chunkId: `${id}#0`, via: "recall", outcome: "counted" })) } },
+      ...(opts.doubled ? [{ id: "e3", sessionKey: "agent:default:c1", agentId: "default", role: "event", text: "x", timestamp: at(10, 3), runId: "r1", metadata: { event: "memory_experiential_weighting", outcome: "skipped_queue", terminal: "skipped", skipReason: "queue", turnId: "a1" } }] : []),
+    ]);
+    put(clean, "logs/memory-weights.jsonl", ids.map((id) => ({ ts: at(10, 3), memoryId: id, source: "auto", reason: "decision_used_and_depended", turnId: "a1", chunkId: `${id}#0`, changes: { hits: { delta: 1, total: 1 } } })));
+    return run(["--data", clean, "--from", "2026-12-01T00:00:00Z", "--to", "2026-12-02T00:00:00Z", ...(opts.args ?? [])]);
+  };
+  // R9b. A due turn with two terminal events is DOUBLED, a failing count (exit 1).
+  const twice = cleanRun([m(1)], { args: ["--gateway-log", gwLog], doubled: true });
+  if (twice.status !== 1 || JSON.stringify(rowsOf(twice.stdout, "DOUBLED ")) !== JSON.stringify([{ runId: "r1", turnId: "a1", events: 2 }])) bad.push("R9 a due turn with two terminal events is DOUBLED: " + JSON.stringify([twice.status, twice.stdout]));
+  const withLog = cleanRun([m(1)], { args: ["--gateway-log", gwLog] });
+  const withoutLog = cleanRun([m(1)]);
+  if (withLog.status !== 0 || withLog.stdout.includes("bar 4 unverified") || withoutLog.status !== 3 || !withoutLog.stdout.includes("health: bar 4 unverified: no --gateway-log")) bad.push("R10 without --gateway-log the report says bar 4 is unverified and exits 3; with it, 0: " + JSON.stringify([withLog.status, withoutLog.status, withoutLog.stdout.slice(-300)]));
+  // R11. Odd ids, each injected and hit on one turn: every sample row parses back to exactly the ids, by code unit.
+  const odd = ["memory:memory/plan turn=a9 run=r9.md", "memory:memory/forged.md turn=a1 run=r1\nsample-hit 9 memory=x.md", `memory:memory/caf${String.fromCharCode(0xe9)}.md`, `memory:memory/cafe${String.fromCharCode(0x301)}.md`, `memory:memory/${String.fromCharCode(0x202e)}evil.md`];
+  const oddOut = cleanRun(odd, { args: ["--gateway-log", gwLog, "--sample", "10"] });
+  const oddHits = rowsOf(oddOut.stdout, "sample-hit ").map((r) => r.memoryId).sort();
+  const oddShown = rowsOf(oddOut.stdout, "sample-shown ").map((r) => r.memoryId).sort();
+  if (oddOut.status !== 0 || JSON.stringify(oddHits) !== JSON.stringify([...odd].sort()) || JSON.stringify(oddShown) !== JSON.stringify([...odd].sort()) || samples(oddOut.stdout).length !== 10 || /[^\x20-\x7e\n]/.test(oddOut.stdout)) bad.push("R11 odd ids parse back exactly from the JSON rows: " + JSON.stringify([oddOut.status, oddHits, oddShown]));
+  // R13. The samples are pinned: ids B, a, e-acute (U+00E9), z, A, _x, m10, m9, all injected and hit on a1, --seed 5 --sample 4.
+  const golden = ["B", "a", String.fromCharCode(0xe9), "z", "A", "_x", "m10", "m9"].map((x) => `memory:memory/${x}.md`);
+  const gold = cleanRun(golden, { args: ["--gateway-log", gwLog, "--seed", "5", "--sample", "4"] });
+  const want = ["sample-hit 1 m10", "sample-hit 2 _x", "sample-hit 3 z", "sample-hit 4 A", `sample-shown 1 ${String.fromCharCode(0xe9)}`, "sample-shown 2 m9", "sample-shown 3 z", "sample-shown 4 _x"];
+  const got = samples(gold.stdout).map((l) => { let id; try { id = JSON.parse(l.slice(l.indexOf("{"))).memoryId; } catch { id = `unparsed ${l}`; } return `${l.split(" ").slice(0, 2).join(" ")} ${String(id).replace("memory:memory/", "").replace(/\.md$/, "")}`; });
+  if (JSON.stringify(got) !== JSON.stringify(want)) bad.push("R13 the samples match the golden lines: " + JSON.stringify(got));
+  // R8. Fail closed: a cut weight line, a missing data dir and a missing gateway log each exit 2 with no report.
+  fs.appendFileSync(path.join(clean, "logs/memory-weights.jsonl"), JSON.stringify({ ts: at(10, 4), memoryId: m(1), source: "auto" }).slice(0, 30));
+  const cut = run(["--data", clean, "--from", "2026-12-01T00:00:00Z", "--to", "2026-12-02T00:00:00Z", "--gateway-log", gwLog]);
+  const noData = run(["--data", path.join(clean, "nope"), "--from", "2026-12-01T00:00:00Z", "--to", "2026-12-02T00:00:00Z", "--gateway-log", gwLog]);
+  const noLog = report("7", "3", path.join(dataDir, "missing.log"));
+  const noZone = run(["--data", dataDir, "--from", "2026-12-01T00:00:00", "--to", "2026-12-02T00:00:00Z", "--gateway-log", gwLog]);
+  if (cut.status !== 2 || cut.stdout !== "" || !/unreadable: .*memory-weights\.jsonl line \d+/.test(cut.stderr) || noData.status !== 2 || noData.stdout !== "" || !/not found: /.test(noData.stderr) || noLog.status !== 2 || noLog.stdout !== "" || !/not found: .*missing\.log/.test(noLog.stderr) || noZone.status !== 2) bad.push("R8 unreadable input fails closed (exit 2, named, no report): " + JSON.stringify([cut.status, cut.stderr, noData.status, noData.stderr, noLog.status, noLog.stderr, noZone.status]));
+  // R16. The gateway log: the five failure texts in the window count; one before the window doesn't; one with no time
+  // is counted from the whole file, and the line says so.
+  const gw2 = path.join(dataDir, "gateway2.log");
+  const tIn = "2026-12-01T12:00:00.000Z";
+  fs.writeFileSync(gw2, [
+    `${tIn} [mindstone] the automatic use check failed: x`,
+    `${tIn} [mindstone] a use the decision model found could not be recorded: x`,
+    `${tIn} [mindstone] the use check could not be recorded: x`,
+    `${tIn} [mindstone] recording what a memory search found failed: x`,
+    `${tIn} [mindstone] a memory read was not counted as a use: x`,
+    "2026-11-30T12:00:00.000Z [mindstone] the automatic use check failed: before",
+    "[mindstone] recording what a memory read found failed: no time",
+    `${tIn} [mindstone] gateway listening`,
+  ].join("\n") + "\n");
+  const g16 = report("7", "3", gw2);
+  if (!g16.stdout.split("\n").includes("health: gateway log failure lines 6 (5 in the window by their own time; 1 with no time, counted from the whole file)")) bad.push("R16 the gateway log's failure lines, windowed by their own time: " + g16.stdout);
+  // R18 to R27. NO-EVENT turns and their unclean ends (the PM's structural ruling): due turns with no event, the
+  // gateway's run journal (gateway/runs.jsonl: start and close records) and the operator notes (gateway/
+  // operator-notes.jsonl, or --operator-notes). The gateway log holds a crash's stack naming the use check in every
+  // case, to show the log's text decides nothing.
+  {
+    const ne = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "ew-trial-ne-"));
+    const t = (h, mi, s = 0) => Date.UTC(2026, 11, 1, h, mi, s);
+    const iso = (ms) => new Date(ms).toISOString();
+    const STACK_UC = ["TypeError: SECRET-CRASH-TEXT", "    at weigh (file:///x/packages/mindstone-gateway/dist/experiential-weighting.js:10:5)", "", "Node.js v24.22.3"];
+    const start = (ms, extra = {}) => ({ start: ms, pid: 7, hostBootAt: t(8, 0), inflightAtPriorEnd: [], ...extra });
+    const close = (ms) => ({ close: ms, pid: 7 });
+    const note = (ms, action = "stop") => ({ at: iso(ms), by: "ops", action });
+    const neRun = ({ turns, events = {}, journal, notes, notesArg, window = ["2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z"] }) => {
+      fs.rmSync(ne, { recursive: true, force: true });
+      for (const d of ["logs", "transcripts", "gateway"]) fs.mkdirSync(path.join(ne, d), { recursive: true });
+      fs.writeFileSync(path.join(ne, "logs", "recall-usage.jsonl"), "");
+      fs.writeFileSync(path.join(ne, "logs", "memory-weights.jsonl"), "");
+      const rowsNe = [];
+      turns.forEach((ms, k) => {
+        rowsNe.push({ id: `u${k}`, sessionKey: "agent:default:ne", agentId: "default", role: "user", text: "SECRET-CHAT-TEXT", timestamp: iso(ms) });
+        rowsNe.push({ id: `e${k}`, sessionKey: "agent:default:ne", agentId: "default", role: "event", text: "x", timestamp: iso(ms), runId: `r${k}`, metadata: { event: "memory_recall_injected", hits: [{ id: m(1), chunkId: `${m(1)}#0` }] } });
+        rowsNe.push({ id: `a${k}`, sessionKey: "agent:default:ne", agentId: "default", role: "assistant", text: "SECRET-REPLY-TEXT", timestamp: iso(ms + 1000), runId: `r${k}`, metadata: { useCheckDue: true } });
+        if (events[k]) rowsNe.push({ id: `c${k}`, sessionKey: "agent:default:ne", agentId: "default", role: "event", text: "x", timestamp: iso(ms + 2000), runId: `r${k}`, metadata: { event: "memory_experiential_weighting", turnId: `a${k}`, ...events[k] } });
+      });
+      fs.writeFileSync(path.join(ne, "transcripts", "ne.jsonl"), rowsNe.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      const jsonLines = (rows) => rows.map((r) => (typeof r === "string" ? r : JSON.stringify(r))).join("\n") + "\n";
+      if (journal) fs.writeFileSync(path.join(ne, "gateway", "runs.jsonl"), jsonLines(journal));
+      const logFile = path.join(ne, "gateway.log");
+      fs.writeFileSync(logFile, STACK_UC.join("\n") + "\n");
+      const args = ["--data", ne, "--from", window[0], "--to", window[1], "--gateway-log", logFile];
+      if (notes) fs.writeFileSync(path.join(ne, "gateway", "operator-notes.jsonl"), jsonLines(notes));
+      if (notesArg) {
+        if (notesArg.notes) fs.writeFileSync(path.join(ne, "notes-elsewhere.jsonl"), jsonLines(notesArg.notes));
+        args.push("--operator-notes", path.join(ne, "notes-elsewhere.jsonl"));
+      }
+      const r = run(args);
+      return { status: r.status, out: r.stdout, err: r.stderr, rows: rowsOf(r.stdout, "NO-EVENT "), lines: r.stdout.split("\n") };
+    };
+    const S0 = t(9, 0);
+    const S = t(10, 5);
+    const checkedLater = { 1: { outcome: "checked", terminal: "checked" } };
+    const tally = (against, cuc, unknown, unexplained, excused, reboot, operator) => `bar 4 NO-EVENT tally: against it ${against} (crash_use_check ${cuc}, unknown ${unknown}, unexplained ${unexplained}); excused ${excused} (host_reboot ${reboot}, operator ${operator})`;
+    // R18. A NO-EVENT turn (reply 10:00:01), the gateway started again at 10:05 with no job in flight and the host not
+    // rebooted, and an operator note (a stop at 10:03, in the default notes file): operator, excused; nothing fails.
+    const r18 = neRun({ turns: [t(10, 0), t(11, 0)], events: checkedLater, journal: [start(S0), start(S)], notes: [note(t(10, 3))] });
+    if (r18.status !== 0 || JSON.stringify(r18.rows) !== JSON.stringify([{ runId: "r0", turnId: "a0", uncleanEnd: iso(S), class: "operator" }]) || !r18.lines.includes(tally(0, 0, 0, 0, 1, 0, 1)) || !r18.lines.includes("unclean ends: 1")) bad.push("R18 a NO-EVENT with an operator note between its reply and the next start is excused: " + JSON.stringify([r18.status, r18.out, r18.err]));
+    // R19. The same with no note (and no notes file): unknown, against bar 4 (exit 1). A NO-EVENT turn whose run closed
+    // cleanly (a close record before the next start) is unknown too, with that close.
+    const r19 = neRun({ turns: [t(10, 0), t(11, 0)], events: checkedLater, journal: [start(S0), start(S)] });
+    const r19b = neRun({ turns: [t(10, 0), t(11, 0)], events: checkedLater, journal: [start(S0), close(t(10, 4)), start(S, { inflightAtPriorEnd: ["r0/a0"] })] });
+    if (r19.status !== 1 || r19.rows[0]?.class !== "unknown" || !r19.lines.includes(tally(1, 0, 1, 0, 0, 0, 0)) || !r19.lines.includes("unclean ends: 1 (no operator notes file: no note is known)") || r19b.status !== 1 || JSON.stringify(r19b.rows) !== JSON.stringify([{ runId: "r0", turnId: "a0", uncleanEnd: null, cleanClose: iso(t(10, 4)), class: "unknown" }])) bad.push("R19 a NO-EVENT with no cause is unknown, against bar 4: " + JSON.stringify([r19.status, r19.out, r19b.status, r19b.rows]));
+    // R20. The next start's inflightAtPriorEnd isn't empty: crash_use_check and the STOP line, though the host's boot
+    // time is after the reply and an operator note is in time (the crash comes first).
+    const r20 = neRun({ turns: [t(10, 0), t(11, 0)], events: checkedLater, journal: [start(S0), start(S, { hostBootAt: t(10, 4), inflightAtPriorEnd: ["r0/a0"] })], notes: [note(t(10, 3), "kill")] });
+    if (r20.status !== 1 || r20.rows[0]?.class !== "crash_use_check" || !r20.lines.includes("STOP: a crash in the use-check path") || !r20.lines.includes(tally(1, 1, 0, 0, 0, 0, 0)) || /SECRET/.test(r20.out)) bad.push("R20 a job in flight at the unclean end is crash_use_check with the STOP line: " + JSON.stringify([r20.status, r20.rows, r20.out]));
+    // R21. A NO-EVENT turn with no start after it: unexplained, against bar 4.
+    const r21 = neRun({ turns: [t(10, 0)], journal: [start(S0)] });
+    if (r21.status !== 1 || JSON.stringify(r21.rows) !== JSON.stringify([{ runId: "r0", turnId: "a0", uncleanEnd: null, class: "unexplained" }]) || !r21.lines.includes(tally(1, 0, 0, 1, 0, 0, 0))) bad.push("R21 an unexplained NO-EVENT counts against bar 4: " + JSON.stringify([r21.status, r21.out]));
+    // R22. Four NO-EVENT turns within an hour: the storm's STOP line; three don't make one.
+    const r22 = neRun({ turns: [t(10, 0), t(10, 10), t(10, 20), t(10, 30)], journal: [start(S0)] });
+    const r22b = neRun({ turns: [t(10, 0), t(10, 10), t(10, 20)], journal: [start(S0)] });
+    if (!r22.lines.some((l) => l.startsWith("STOP: NO-EVENT storm (4 NO-EVENT turns between ")) || r22b.lines.some((l) => l.startsWith("STOP: NO-EVENT storm"))) bad.push("R22 more than 3 NO-EVENT turns in an hour is a STOP line: " + JSON.stringify([r22.out, r22b.out]));
+    // R23. skipped_shutdown is a skip in the denominator.
+    const r23 = neRun({ turns: [t(10, 0)], events: { 0: { outcome: "skipped_shutdown", terminal: "skipped", skipReason: "shutdown" } }, journal: [start(S0)] });
+    if (r23.status !== 0 || !r23.lines.some((l) => l.startsWith("coverage: turns due 1: checked 0; skipped 1 (shutdown 1); error 0;"))) bad.push("R23 skipped_shutdown counts as a skip in coverage: " + JSON.stringify([r23.status, r23.out]));
+    // R24. No job in flight, the host booted at 10:04 (after the reply): host_reboot, excused, though a note is in time.
+    const r24 = neRun({ turns: [t(10, 0), t(11, 0)], events: checkedLater, journal: [start(S0), start(S, { hostBootAt: t(10, 4) })], notes: [note(t(10, 3), "reboot")] });
+    if (r24.status !== 0 || JSON.stringify(r24.rows) !== JSON.stringify([{ runId: "r0", turnId: "a0", uncleanEnd: iso(S), class: "host_reboot" }]) || !r24.lines.includes(tally(0, 0, 0, 0, 1, 1, 0))) bad.push("R24 a host reboot after the reply is host_reboot, excused: " + JSON.stringify([r24.status, r24.out]));
+    // R25. An operator note after the next start (10:06, given by --operator-notes) excuses nothing: unknown; one at the
+    // start's own time excuses.
+    const r25 = neRun({ turns: [t(10, 0), t(11, 0)], events: checkedLater, journal: [start(S0), start(S)], notesArg: { notes: [note(t(10, 6))] } });
+    const r25b = neRun({ turns: [t(10, 0), t(11, 0)], events: checkedLater, journal: [start(S0), start(S)], notesArg: { notes: [note(S)] } });
+    if (r25.status !== 1 || r25.rows[0]?.class !== "unknown" || r25b.status !== 0 || r25b.rows[0]?.class !== "operator") bad.push("R25 a note after the next start excuses nothing; one at it does: " + JSON.stringify([r25.status, r25.rows, r25b.status, r25b.rows]));
+    // R26. A journal of 25 starts, one a minute from 09:00, the turn's reply at 09:00:11 and the 09:01 start carrying its
+    // job: read whole (not the last 20), crash_use_check.
+    const many = Array.from({ length: 25 }, (_, i) => start(t(9, i), i === 1 ? { inflightAtPriorEnd: ["r0/a0"] } : {}));
+    const r26 = neRun({ turns: [t(9, 0, 10)], journal: many });
+    if (JSON.stringify(r26.rows) !== JSON.stringify([{ runId: "r0", turnId: "a0", uncleanEnd: iso(t(9, 1)), class: "crash_use_check" }])) bad.push("R26 the whole run journal is read, past 20 starts: " + JSON.stringify([r26.status, r26.rows]));
+    // R27. Fail closed: a journal record that is neither a start nor a close, a note with no "by", and --operator-notes
+    // naming a file that isn't there each exit 2 with no report.
+    const r27a = neRun({ turns: [t(10, 0)], journal: [start(S0), { start: "10:05", pid: 7 }] });
+    const r27b = neRun({ turns: [t(10, 0)], journal: [start(S0)], notes: [{ at: iso(t(10, 3)), action: "stop" }] });
+    const r27c = neRun({ turns: [t(10, 0)], journal: [start(S0)], notesArg: {} });
+    if (r27a.status !== 2 || r27a.out !== "" || !/runs\.jsonl record 2 isn't a start or a close record/.test(r27a.err) || r27b.status !== 2 || !/operator-notes\.jsonl note 1 isn't/.test(r27b.err) || r27c.status !== 2 || !/not found: .*notes-elsewhere\.jsonl/.test(r27c.err)) bad.push("R27 a malformed journal record or note, or a notes file not found, fails closed: " + JSON.stringify([r27a.status, r27a.err, r27b.status, r27b.err, r27c.status, r27c.err]));
+    // R28. Pending: the gateway still up (the journal's last record a start before the reply) and the reply a minute old,
+    // as when the report runs while the check is still queued: four such turns are pending, listed by id on the
+    // "pending:" line, in neither bar 4 nor the storm, and the report exits 4. The same turn with its reply two hours
+    // old is unexplained, against bar 4, exit 1.
+    const now = Date.now();
+    const nowWindow = [new Date(now - 86_400_000).toISOString(), new Date(now + 86_400_000).toISOString()];
+    const r28 = neRun({ turns: [now - 61_000, now - 51_000, now - 41_000, now - 31_000], journal: [start(now - 3_600_000)], window: nowWindow });
+    const r28b = neRun({ turns: [now - 2 * 3_600_000], journal: [start(now - 3 * 3_600_000)], window: nowWindow });
+    const pendingLine = r28.lines.find((l) => l.startsWith("pending: ")) ?? "";
+    const pendingIds = (() => { try { return JSON.parse(pendingLine.slice(pendingLine.indexOf("["))); } catch { return { unparsed: pendingLine }; } })();
+    if (r28.status !== 4 || !pendingLine.startsWith("pending: 4 ") || JSON.stringify(pendingIds) !== JSON.stringify([0, 1, 2, 3].map((k) => ({ runId: `r${k}`, turnId: `a${k}` }))) || r28.rows.length !== 0 || !r28.lines.includes(tally(0, 0, 0, 0, 0, 0, 0)) || r28.lines.some((l) => l.startsWith("STOP:"))) bad.push("R28 a recent due turn with no event while the gateway is up is pending, out of bar 4 and the storm, exit 4: " + JSON.stringify([r28.status, r28.out]));
+    if (r28b.status !== 1 || JSON.stringify(r28b.rows) !== JSON.stringify([{ runId: "r0", turnId: "a0", uncleanEnd: null, class: "unexplained" }]) || r28b.lines.some((l) => l.startsWith("pending: "))) bad.push("R28 a due turn with no event two hours old is unexplained, not pending: " + JSON.stringify([r28b.status, r28b.out]));
+    fs.rmSync(ne, { recursive: true, force: true });
+  }
+  fs.rmSync(clean, { recursive: true, force: true });
+  fs.rmSync(dataDir, { recursive: true, force: true });
+}
+
+// P1 to P5. The labeler's packet (scripts/use-check-label-packet.mjs) on a fixture install: each row's user message,
+// the memory as shown (an injected chunk verified by its hash, a search snippet at its position, a document as read)
+// and the reply (P1); a marker in each thing taken out (the hits and last_applied keys, a use-check event, a feedback
+// event, a memory_feedback tool call in the reply's content and as its own entry) never reaches the packet (P2); an
+// injected chunk whose hash doesn't match is written unverified, with no text (P3); an output folder inside the data
+// dir, a symbolic link or a folder already holding files is refused with exit 2 and nothing written (P4); the list's
+// row naming no reply is refused with nothing written (P5).
+{
+  const { spawnSync } = await import("node:child_process");
+  const { createHash } = await import("node:crypto");
+  const { DatabaseSync } = await import("node:sqlite");
+  const root = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "ew-packet-"));
+  const data = path.join(root, "data");
+  fs.mkdirSync(path.join(data, "transcripts"), { recursive: true });
+  fs.mkdirSync(path.join(data, "memory"), { recursive: true });
+  fs.mkdirSync(path.join(data, "vectors"), { recursive: true });
+  const M1 = "memory:memory/p1.md";
+  const M2 = "memory:memory/p2.md";
+  const M3 = "memory:memory/p3.md";
+  const one = "---\nname: one\nhits: 3 MARK-HITS\nlast_applied: MARK-LAST-APPLIED\n---\n\nMemory one body PACKET-M1.\n";
+  const two = "---\nname: two\nhits: 9 MARK-HITS-TWO\n---\n\nMemory two body PACKET-M2.\n";
+  const three = "Memory three body PACKET-M3.";
+  fs.writeFileSync(path.join(data, "memory", "p1.md"), one);
+  fs.writeFileSync(path.join(data, "memory", "p2.md"), two);
+  const sha = (text) => createHash("sha256").update(text).digest("hex");
+  const db = new DatabaseSync(path.join(data, "vectors", "memory.sqlite"));
+  db.exec("CREATE TABLE memory_chunks (chunk_id TEXT PRIMARY KEY, text TEXT NOT NULL)");
+  for (const [id, text] of [[`${M1}#0`, one], [`${M2}#0`, two], [`${M3}#0`, three]]) db.prepare("INSERT INTO memory_chunks (chunk_id, text) VALUES (?, ?)").run(id, text);
+  db.close();
+  const e = (id, role, extra) => ({ id, sessionKey: "agent:default:p", agentId: "default", role, timestamp: "2026-12-01T10:00:00.000Z", ...extra });
+  fs.writeFileSync(path.join(data, "transcripts", "p.jsonl"), [
+    e("u1", "user", { text: "Owner asks PACKET-USER" }),
+    // m2 is injected too, so its search snippet can be verified against the recall hash (a search records none).
+    e("i1", "event", { runId: "r1", text: "Injected 3 recalled memory chunk(s) into prompt context.", metadata: { event: "memory_recall_injected", hits: [{ id: M1, chunkId: `${M1}#0`, sha256: sha(one) }, { id: M2, chunkId: `${M2}#0`, sha256: sha(two) }, { id: M3, chunkId: `${M3}#0`, sha256: sha("what was injected then") }] } }),
+    e("f1", "event", { runId: "r1", text: "The agent's memory search brought up 1 memory id(s).", metadata: { event: "memory_tool_found", tool: "search", ids: [`${M2}#0`] } }),
+    e("f2", "event", { runId: "r1", text: "The agent's memory read brought up 1 memory id(s).", metadata: { event: "memory_tool_found", tool: "read", ids: [M1] } }),
+    e("t1", "tool", { runId: "r1", text: "MARK-FBENTRY", metadata: { toolName: "memory_feedback" } }),
+    e("a1", "assistant", { runId: "r1", text: "PACKET-REPLY", content: [{ type: "toolCall", name: "memory_feedback", arguments: { memoryId: M1, note: "MARK-FBCALL" } }, { type: "toolCall", name: "mindstone_memory_search", arguments: { query: "PACKET-QUERY" } }] }),
+    e("g1", "event", { runId: "r1", text: "MARK-FEEDBACK", metadata: { event: "agent_memory_feedback", outcome: "applied", memoryId: M1, note: "MARK-FEEDBACK" } }),
+    e("c1", "event", { runId: "r1", text: "Use check: MARK-USECHECK", metadata: { event: "memory_experiential_weighting", outcome: "checked", memories: [{ memoryId: M1, outcome: "counted", note: "MARK-USECHECK" }] } }),
+  ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const listFile = path.join(root, "list.jsonl");
+  fs.writeFileSync(listFile, [
+    { sample: "hit", memoryId: M1, turnId: "a1", runId: "r1", via: ["recall", "read"], chunkIds: [`${M1}#0`], recallSha256: [sha(one)], searchPositions: [] },
+    { memoryId: M2, turnId: "a1", via: ["search"], chunkIds: [`${M2}#0`], recallSha256: [], searchPositions: [{ search: 1, position: 1 }] },
+    { memoryId: M3, turnId: "a1", via: ["recall"], chunkIds: [`${M3}#0`], recallSha256: [], searchPositions: [] },
+    // P6: p2 was searched (and injected), never read on this turn.
+    { memoryId: M2, turnId: "a1", via: ["read"], chunkIds: [], recallSha256: [], searchPositions: [] },
+  ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const packet = (out, list = listFile) => spawnSync(process.execPath, ["scripts/use-check-label-packet.mjs", "--data", data, "--list", list, "--out", out], { encoding: "utf8" });
+  const out = path.join(root, "packet");
+  const res = packet(out);
+  const files = fs.existsSync(out) ? fs.readdirSync(out).sort() : [];
+  const read = (f) => JSON.parse(fs.readFileSync(path.join(out, f), "utf8"));
+  const [p1, p2, p3, p4] = files.length === 4 ? files.map(read) : [];
+  // P1. What each row holds.
+  const recall1 = p1?.shown.find((s) => s.via === "recall");
+  const read1 = p1?.shown.find((s) => s.via === "read");
+  const search2 = p2?.shown.find((s) => s.via === "search");
+  if (res.status !== 0 || JSON.stringify(files) !== JSON.stringify(["row-1.json", "row-2.json", "row-3.json", "row-4.json"]) || search2?.verified !== true || p1?.labelable !== true || p2?.labelable !== true || p1?.userMessage !== "Owner asks PACKET-USER" || p1?.reply?.text !== "PACKET-REPLY" || recall1?.verified !== true || !recall1.text.includes("Memory one body PACKET-M1.") || !recall1.text.includes("name: one") || !read1?.text?.includes("Memory one body PACKET-M1.") || search2?.position !== 1 || !search2?.text?.includes("Memory two body PACKET-M2.") || JSON.stringify(p1?.reply?.toolCalls?.map((c) => c.name)) !== JSON.stringify(["mindstone_memory_search"]) || !p1?.turn?.some((t) => t.event === "memory_tool_found")) bad.push("P1 the packet's rows: " + JSON.stringify({ status: res.status, stderr: res.stderr, files, p1, p2 }));
+  // P2. Nothing taken out reaches the packet.
+  const all = files.map((f) => fs.readFileSync(path.join(out, f), "utf8")).join("\n");
+  for (const marker of ["MARK-HITS", "MARK-LAST-APPLIED", "MARK-USECHECK", "MARK-FEEDBACK", "MARK-FBCALL", "MARK-FBENTRY"]) if (all.includes(marker)) bad.push(`P2 the packet holds ${marker}, which is taken out`);
+  // P3. An injected chunk whose hash doesn't match the recall event's: unverified, no text.
+  const recall3 = p3?.shown.find((s) => s.via === "recall");
+  if (recall3?.verified !== false || "text" in (recall3 ?? {}) || all.includes("PACKET-M3")) bad.push("P3 an injected chunk with another hash is written unverified, with no text: " + JSON.stringify(recall3));
+  // P4. The output folder: inside the data dir, a symbolic link, or one already holding files: exit 2, nothing written.
+  const empty = path.join(root, "empty");
+  fs.mkdirSync(empty);
+  const link = path.join(root, "link");
+  fs.symlinkSync(empty, link);
+  const full = path.join(root, "full");
+  fs.mkdirSync(full);
+  fs.writeFileSync(path.join(full, "keep.txt"), "x");
+  const inData = packet(path.join(data, "packet"));
+  const viaLink = packet(link);
+  const notEmpty = packet(full);
+  const intoEmpty = packet(empty);
+  if (inData.status !== 2 || !/inside the data dir/.test(inData.stderr) || fs.existsSync(path.join(data, "packet")) || viaLink.status !== 2 || !/symbolic link/.test(viaLink.stderr) || fs.readdirSync(empty).length !== 4 || notEmpty.status !== 2 || !/already holds files/.test(notEmpty.stderr) || JSON.stringify(fs.readdirSync(full)) !== JSON.stringify(["keep.txt"]) || intoEmpty.status !== 0) bad.push("P4 the packet's folder refusals: " + JSON.stringify([inData.status, inData.stderr, viaLink.status, viaLink.stderr, notEmpty.status, notEmpty.stderr, intoEmpty.status, intoEmpty.stderr]));
+  // P5. A row naming no reply: refused, nothing written.
+  const badList = path.join(root, "bad.jsonl");
+  fs.writeFileSync(badList, JSON.stringify({ memoryId: M1, turnId: "a1", via: ["recall"], chunkIds: [`${M1}#0`] }) + "\n" + JSON.stringify({ memoryId: M1, turnId: "a-none", via: ["recall"] }) + "\n");
+  const out5 = path.join(root, "packet5");
+  const res5 = packet(out5, badList);
+  if (res5.status !== 2 || !/row 2: no reply entry/.test(res5.stderr) || fs.existsSync(out5)) bad.push("P5 a row naming no reply is refused with nothing written: " + JSON.stringify([res5.status, res5.stderr]));
+  // P6. A row naming p2 as read, on a turn that only searched it: the note, not the document.
+  const read4 = p4?.shown?.find((s) => s.via === "read");
+  if (read4?.note !== "the turn's reads don't include this memory" || "text" in (read4 ?? {}) || JSON.stringify(p4 ?? {}).includes("PACKET-M2")) bad.push("P6 a read the turn didn't do is a note, not the document: " + JSON.stringify(p4));
+  // P8. Rows the packet can't show faithfully (row 3: an injected chunk with another hash; row 4: a read not done) are
+  // labelable false with their reasons, and the packet prints them.
+  const wantUnlabelable = `unlabelable 2 ${JSON.stringify([{ row: 3, memoryId: M3, turnId: "a1" }, { row: 4, memoryId: M2, turnId: "a1" }])}`;
+  if (p3?.labelable !== false || !p3?.unlabelable?.length || p4?.labelable !== false || !res.stdout.split("\n").includes(wantUnlabelable)) bad.push("P8 the packet marks rows it can't show faithfully and prints them: " + JSON.stringify([p3?.labelable, p3?.unlabelable, p4?.labelable, res.stdout]));
+  // P7. An install with no recall index (no vectors/ folder): the file memory's one chunk, rebuilt by core's
+  // localRecallChunk, verifies against the recall hash its text gives (as the gateway's local provider hashes it).
+  {
+    const data7 = path.join(root, "data7");
+    fs.mkdirSync(path.join(data7, "transcripts"), { recursive: true });
+    fs.mkdirSync(path.join(data7, "memory"), { recursive: true });
+    const Q1 = "memory:memory/q1.md";
+    fs.writeFileSync(path.join(data7, "memory", "q1.md"), "---\nname: q\nhits: 2 MARK-HITS-Q\n---\n\nMemory q body PACKET-Q1.\n");
+    const paths7 = core.runtimePathsFromEnv({ MINDSTONE_AGENT_DATA_DIR: data7, MINDSTONE_AGENT_RUNTIME_DIR: root, MINDSTONE_AGENT_ROOT: path.dirname(root) });
+    const doc7 = core.discoverFileMemoryDocuments({ paths: paths7 }).find((d) => d.id === Q1);
+    const chunk7 = doc7 ? core.localRecallChunk(doc7) : undefined;
+    const e7 = (id, role, extra) => ({ id, sessionKey: "agent:default:q", agentId: "default", role, timestamp: "2026-12-01T10:00:00.000Z", ...extra });
+    fs.writeFileSync(path.join(data7, "transcripts", "q.jsonl"), [
+      e7("uq", "user", { text: "Owner asks" }),
+      e7("iq", "event", { runId: "rq", text: "x", metadata: { event: "memory_recall_injected", hits: [{ id: Q1, chunkId: chunk7?.chunkId, sha256: chunk7 ? sha(chunk7.text) : "none" }] } }),
+      e7("aq", "assistant", { runId: "rq", text: "Reply" }),
+    ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const list7 = path.join(root, "list7.jsonl");
+    fs.writeFileSync(list7, JSON.stringify({ memoryId: Q1, turnId: "aq", via: ["recall"], chunkIds: [`${Q1}#0`] }) + "\n");
+    const out7 = path.join(root, "packet7");
+    const res7 = spawnSync(process.execPath, ["scripts/use-check-label-packet.mjs", "--data", data7, "--list", list7, "--out", out7], { encoding: "utf8" });
+    const row7 = fs.existsSync(path.join(out7, "row-1.json")) ? JSON.parse(fs.readFileSync(path.join(out7, "row-1.json"), "utf8")) : undefined;
+    const recall7 = row7?.shown?.find((s) => s.via === "recall");
+    if (res7.status !== 0 || chunk7?.chunkId !== `${Q1}#0` || recall7?.verified !== true || !recall7.text?.includes("Memory q body PACKET-Q1.") || recall7.text.includes("MARK-HITS-Q") || row7?.labelable !== true) bad.push("P7 with no recall index, a file memory's chunk is rebuilt and verifies: " + JSON.stringify([res7.status, res7.stderr, chunk7?.chunkId, row7]));
+    // The packet's files are the owner's only: the folder 0700, each row 0600.
+    const mode = (p) => (fs.statSync(p).mode & 0o777).toString(8);
+    if (mode(out7) !== "700" || mode(path.join(out7, "row-1.json")) !== "600") bad.push("P7 the packet's folder is 0700 and its rows 0600: " + JSON.stringify([mode(out7), fs.existsSync(path.join(out7, "row-1.json")) ? mode(path.join(out7, "row-1.json")) : null]));
+  }
+  fs.rmSync(root, { recursive: true, force: true });
 }
 
 // U12. The person's own helped and prevented (#188): source owner with its reason, last_applied, the owner's own caps.
@@ -644,7 +2020,7 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
 }
 
 fs.rmSync(unitRoot, { recursive: true, force: true });
-if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
+if (bad.length) { bad.printed = true; console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 console.log("units ok");
 JS
 
@@ -717,17 +2093,32 @@ probe_failed=""
 node --input-type=module >"${TEMP_RUNTIME}/gold.json" <<'JS' &
 import fs from "node:fs";
 import { startSystemOneStub } from "./scripts/stub-systemone.mjs";
-import { recallCandidateMemoryText } from "./packages/mindstone-core/dist/index.js";
-const set = JSON.parse(fs.readFileSync("scripts/probe-sets/experiential-weighting.json", "utf8"));
-const gold = new Map(set.cases.map((c) => [recallCandidateMemoryText(c.memory.text, c.memory.title), c]));
-const firstNotUsed = set.cases.find((c) => !(c.used && c.depended));
+import { recallCandidateMemoryText, quotableOwnerText } from "./packages/mindstone-core/dist/index.js";
+import { AGENT_SAVE_STAND_INS } from "./packages/mindstone-gateway/dist/agent-saves.js";
+const files = ["scripts/probe-sets/experiential-weighting.json", "scripts/probe-sets/experiential-weighting-search.json", "scripts/calibration-sets/experiential-weighting.json"];
+const sets = files.map((f) => JSON.parse(fs.readFileSync(f, "utf8")).cases);
+const all = sets.flat();
+// A case is found by its owner's typed words and its memory, as the request carries them.
+const keyOf = (owner, memory) => `${owner}\u0000${memory}`;
+const typed = (c) => { const q = quotableOwnerText(c.owner, { standIns: AGENT_SAVE_STAND_INS }); return q.ok ? q.text.replace(/\n{3,}/g, "\n\n").trim() : ""; };
+const gold = new Map(all.map((c) => [keyOf(typed(c), recallCandidateMemoryText(c.memory.text, c.memory.title)), c]));
+const probe = sets[0];
+const firstNotUsed = probe.find((c) => !(c.used && c.depended));
+const goldUses = probe.filter((c) => c.used && c.depended);
 const { port } = await startSystemOneStub({
   needs: (id) => ({ used: ["owner_message", "memory", "reply"], depended: ["owner_message", "memory", "reply"], contradicted: ["owner_message", "memory"] })[id],
   answer: ({ model, state, id }) => {
-    const c = gold.get(state.memory);
+    const c = gold.get(keyOf(state.owner_message, state.memory));
     if (!c) return { noul: 0.5 };
+    const isUse = c.used && c.depended;
     // "spoil": one case that is not a use answered as a certain use (a false use).
     if (model === "spoil" && c === firstNotUsed && id !== "contradicted") return { noul: 0.97 };
+    // "spoil-echo": the probe set's echo-city (the owner says the city) answered as a certain use: the echo check reads it.
+    if (model === "spoil-echo" && c.id === "echo-city" && id !== "contradicted") return { noul: 0.97 };
+    // "found6" / "found7": only the first 6 or 7 gold uses answered as uses; the rest depended a certain no.
+    if ((model === "found6" || model === "found7") && isUse && id === "depended" && goldUses.indexOf(c) >= Number(model.slice(-1))) return { noul: 0.03 };
+    // "sweep": every gold use's depended a yes at 0.75 (between the 0.70 and 0.80 bands).
+    if (model === "sweep" && isUse && id === "depended") return { noul: 0.75 };
     const v = id === "used" ? c.used : id === "depended" ? c.depended : Boolean(c.contradicted);
     return { noul: v ? 0.97 : 0.03 };
   },
@@ -746,7 +2137,34 @@ if node scripts/probe-decision.mjs --base "http://127.0.0.1:${GOLD_PORT}" --mode
   echo "FAIL U11 a stub with one false use should fail the probe set"; probe_failed=1
 fi
 grep -q "false uses 1 of" "${TEMP_RUNTIME}/probe-spoil.txt" && grep -q "FALSE USE" "${TEMP_RUNTIME}/probe-spoil.txt" || { echo "FAIL U11 the spoiled summary should count one false use"; tail -n 8 "${TEMP_RUNTIME}/probe-spoil.txt"; probe_failed=1; }
+probe() { node scripts/probe-decision.mjs --base "http://127.0.0.1:${GOLD_PORT}" --model "$1" --definition experiential-weighting "${@:2}"; }
+# The found line can fail: 6 of 13 gold uses found fails on it alone; 7 of 13 passes.
+if probe found6 --set scripts/probe-sets/experiential-weighting.json >"${TEMP_RUNTIME}/probe-found6.txt" 2>&1; then echo "FAIL U11 a stub finding 6 of 13 uses should fail the found line"; probe_failed=1; fi
+grep -q "FAIL at least half the gold uses found (6/13" "${TEMP_RUNTIME}/probe-found6.txt" && grep -q "PASS no false use" "${TEMP_RUNTIME}/probe-found6.txt" || { echo "FAIL U11 the found6 bar lines"; tail -n 8 "${TEMP_RUNTIME}/probe-found6.txt"; probe_failed=1; }
+probe found7 --set scripts/probe-sets/experiential-weighting.json >"${TEMP_RUNTIME}/probe-found7.txt" 2>&1 || { echo "FAIL U11 a stub finding 7 of 13 uses should pass"; tail -n 8 "${TEMP_RUNTIME}/probe-found7.txt"; probe_failed=1; }
+# An echo the model reads as a use is scored as the gateway reads it: an echo, not a false use.
+probe spoil-echo --set scripts/probe-sets/experiential-weighting.json >"${TEMP_RUNTIME}/probe-echo.txt" 2>&1 || { echo "FAIL U11 an echo answered as a use should be read as an echo (no false use)"; tail -n 8 "${TEMP_RUNTIME}/probe-echo.txt"; probe_failed=1; }
+grep -qE "^ok   echo-city .* echo$" "${TEMP_RUNTIME}/probe-echo.txt" && grep -q "echo 1;" "${TEMP_RUNTIME}/probe-echo.txt" || { echo "FAIL U11 the echo reading in the script"; grep -E "echo-city|echo [0-9]" "${TEMP_RUNTIME}/probe-echo.txt"; probe_failed=1; }
+# Both sets in one run, each scored with its own bar; the search group's summary is its own.
+probe gold --set scripts/probe-sets/experiential-weighting.json --set scripts/probe-sets/experiential-weighting-search.json >"${TEMP_RUNTIME}/probe-both.txt" 2>&1 || { echo "FAIL U11 the gold stub should pass both sets"; tail -n 12 "${TEMP_RUNTIME}/probe-both.txt"; probe_failed=1; }
+grep -q "set experiential-weighting-search.json, group search" "${TEMP_RUNTIME}/probe-both.txt" && grep -q "false uses 0 of 24; uses found 14 of 14" "${TEMP_RUNTIME}/probe-both.txt" || { echo "FAIL U11 the search group's summary"; grep -A2 "group search" "${TEMP_RUNTIME}/probe-both.txt"; probe_failed=1; }
+# The sweep re-reads each band from the recorded answers, and --record writes numbers only.
+mkdir -p "${TEMP_RUNTIME}/records"
+probe sweep --set scripts/calibration-sets/experiential-weighting.json --sweep depended=0.70:0.80:0.05 --record "${TEMP_RUNTIME}/records" --run 1 --commit 0123456789abcdef >"${TEMP_RUNTIME}/probe-sweep.txt" 2>&1 || true
+grep -q "depended 0.70: false uses 0; found 40 of 40" "${TEMP_RUNTIME}/probe-sweep.txt" && grep -q "depended 0.80: false uses 0; found 0 of 40" "${TEMP_RUNTIME}/probe-sweep.txt" || { echo "FAIL U11 the sweep should re-read each band"; grep -E "^  depended" "${TEMP_RUNTIME}/probe-sweep.txt"; probe_failed=1; }
+node -e '
+const fs = require("fs"); const dir = process.argv[1];
+const files = fs.readdirSync(dir); const bad = [];
+if (files.length !== 1 || !/^calibration-sets-experiential-weighting-nodigest-[0-9a-f]{12}-run1\.json$/.test(files[0])) bad.push("the record file: " + files);
+const r = JSON.parse(fs.readFileSync(dir + "/" + files[0], "utf8"));
+if (r.set.path !== "scripts/calibration-sets/experiential-weighting.json" || !/^[0-9a-f]{64}$/.test(r.set.sha256) || Object.keys(r.answers).length !== 108 || r.commit !== "0123456789abcdef") bad.push("the record: " + JSON.stringify({ set: r.set, n: Object.keys(r.answers).length }));
+for (const a of Object.values(r.answers)) for (const v of Object.values(a)) if (Object.keys(v).sort().join() !== "probability,value") bad.push("an answer holds more than value and probability: " + JSON.stringify(v));
+const raw = fs.readFileSync(dir + "/" + files[0], "utf8");
+for (const word of ["Granite", "Sagebrush", "Pinecone", "timber-falls", "Corrin"]) if (raw.includes(word)) bad.push("the record holds text: " + word);
+if (bad.length) { console.error("FAIL U11 " + bad.slice(0, 5).join("; ")); process.exit(1); }' "${TEMP_RUNTIME}/records" || probe_failed=1
 kill "${gold_pid}" >/dev/null 2>&1 || true; wait "${gold_pid}" 2>/dev/null || true; gold_pid=""
+# The sets' own check: kinds as planned, a why each, the calibration set apart from the probe sets, the echo threshold.
+node scripts/check-use-check-sets.mjs --selftest >"${TEMP_RUNTIME}/sets.txt" 2>&1 || { echo "FAIL U11 the use check's sets:"; tail -n 12 "${TEMP_RUNTIME}/sets.txt"; probe_failed=1; }
 
 if [[ "${EW_UNITS_ONLY:-}" == "1" ]]; then
   if [[ -n "${units_failed}" || -n "${probe_failed}" ]]; then echo "FAIL: unit checks (see above)" >&2; exit 1; fi
@@ -758,6 +2176,13 @@ fi
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
 export STUB_EW_RECORD="${TEMP_RUNTIME}/stub.jsonl"
 : >"${STUB_EW_RECORD}"
+# G20: the stub's /api/tags listing (absent until a row writes it: then the decision model has no digest). The
+# gateway reads the real measured table only; the smoke adds nothing to it.
+export STUB_EW_TAGS="${TEMP_RUNTIME}/tags.json"
+export EW_DIGEST_OTHER="$(printf 'd%.0s' $(seq 1 64))"
+# G20m: the two digests measured (as Ollama's /api/tags listed them on 2026-12-30), written here rather than read from the table.
+export EW_DIGEST_TEV1="7954dce22bc6c29c3b119656207681d12cb34434fed7caa086bfbc919bef0740"
+export EW_DIGEST_NIMBLE="6aa3fde96874d5d9f03306e795016e232610aaa5f19efcb107bf9311c712ccd9"
 node scripts/stub-experiential-weighting.mjs >"${TEMP_RUNTIME}/stub.json" &
 stub_pid=$!
 for _ in $(seq 1 50); do [[ -s "${TEMP_RUNTIME}/stub.json" ]] && break; sleep 0.1; done
@@ -813,13 +2238,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
-import { runtimePathsFromEnv, parseMarkdown, experientialLogPath, EXPERIENTIAL_WEIGHTING_DEFINITION } from "./packages/mindstone-core/dist/index.js";
+import { runtimePathsFromEnv, parseMarkdown, experientialLogPath, EXPERIENTIAL_WEIGHTING_DEFINITION, useCheckMeasurements } from "./packages/mindstone-core/dist/index.js";
+const USE_CHECK_MEASURED_LENGTH = useCheckMeasurements().length;
 const root = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
 const paths = runtimePathsFromEnv();
 const configPath = `${root}/mindstone/config.json`;
 const readConfig = () => JSON.parse(fs.readFileSync(configPath, "utf8"));
 const setConfig = (change) => { const c = readConfig(); change(c); fs.writeFileSync(configPath, JSON.stringify(c, null, 2)); };
 const bad = [];
+// A later step that throws still reports the rows that failed before it, by name (a kill is a named row, not a crash).
+process.on("exit", (code) => { if (code !== 0 && bad.length && !bad.printed) console.error(bad.map((b) => "FAIL " + b).join("\n")); });
 const auth = { authorization: `Bearer ${process.env.EW_TOKEN}` };
 const adminAs = (user) => ({ ...auth, "x-mindstone-admin-token": process.env.EW_ADMIN_TOKEN, "x-mindstone-user-role": "admin", "x-mindstone-user-id": user, "content-type": "application/json" });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -981,11 +2409,22 @@ if (stateAfterBroken !== "{ broken") bad.push("G4c an unreadable sidecar should 
 fs.writeFileSync(statePathLr, goodLr);
 if (brokenTurn && !eventsOf(brokenTurn.conv, "memory_recall_injected").length) bad.push("G4c the turn with an unreadable sidecar should still recall");
 
-// G3. A read is a use; a read loop in one turn counts once.
+// G3. With the use check off (here: the decision model's digest can't be read, so the default is off), a read is a use;
+// a read loop in one turn counts once. The read waits for the turn's check job, which counts it when the check doesn't run.
 const hitsBefore = Number(fm("ew-a-plain.md").hits ?? 0);
 await chat(`Read it.\nM-CALLS [["mindstone_memory_read",{"id":"${PLAIN}"}],["mindstone_memory_read",{"id":"${PLAIN}"}],["mindstone_memory_read",{"id":"${PLAIN}"}]]`, { conv: "ew-g3" });
+await waitFor(() => Number(fm("ew-a-plain.md").hits ?? 0) > hitsBefore, 5000);
+await waitFor(() => false, 500);
 if (Number(fm("ew-a-plain.md").hits ?? 0) !== hitsBefore + 1) bad.push("G3 a read loop should count once: " + JSON.stringify(fm("ew-a-plain.md")));
 if (!logLines().some((l) => l.memoryId === PLAIN && l.source === "auto" && l.reason === "memory_read")) bad.push("G3 the read's log line");
+const g3Events = eventsOf("ew-g3", "memory_experiential_weighting").map((e) => e.metadata?.outcome);
+if (JSON.stringify(g3Events) !== JSON.stringify(["skipped_digest_unreadable"])) bad.push("G3 the use check doesn't run with no readable digest: its one event is skipped_digest_unreadable: " + JSON.stringify(g3Events));
+// G3b. The switch false: the check can't run, so a read counts at once, as before.
+setConfig((c) => { c.memory.experientialWeighting = { enabled: false }; });
+const hits3b = Number(fm("ew-a-plain.md").hits ?? 0);
+await chat(`Read it.\nM-CALL mindstone_memory_read {"id":"${PLAIN}"}`, { conv: "ew-g3b" });
+if (Number(fm("ew-a-plain.md").hits ?? 0) !== hits3b + 1) bad.push("G3b with the check switched off, a read counts at once: " + JSON.stringify(fm("ew-a-plain.md")));
+setConfig((c) => { delete c.memory.experientialWeighting; });
 
 // G5. Ownership: admin A's learned memory.
 const save = await chat(`My mooring buoy is painted orange.\nM-CALL memory_save {"kind":"fact","quote":"My mooring buoy is painted orange."}`, { conv: "ew-g5" });
@@ -1029,18 +2468,31 @@ if (fm(learnedFileRel).prevented !== prevBefore || spoofEvents.some((e) => e.met
 // A service-token turn (no Console headers) that reads admin A's memory doesn't count it, and is never offered memory_feedback.
 const hitsBefore5 = fm(learnedFileRel).hits;
 const bareTurn = await chat(`Read.\nM-CALLS [["mindstone_memory_read",{"id":"${LEARNED}"}]]`, { bare: true });
+await waitFor(() => false, 800);
 if (bareTurn.tools.includes("memory_feedback") || fm(learnedFileRel).hits !== hitsBefore5) bad.push("G5b a service-token read of admin A's memory: " + JSON.stringify([bareTurn.tools, fm(learnedFileRel).hits, hitsBefore5]));
 if (!bareTurn.toolMessages.some((m) => /orange/.test(m))) bad.push("G5b the precondition: the service-token turn read the memory");
 // Test 1 (service-token spoof): a service-token turn whose metadata.sessionKey names admin A's session reads A's learned
 // memory; A's hits stay unchanged (who the turn is for never comes from the session key).
 const hitsBeforeSpoof = fm(learnedFileRel).hits;
 const spoofRead = await chat(`Read.\nM-CALLS [["mindstone_memory_read",{"id":"${LEARNED}"}]]`, { bare: true, metadata: { sessionKey: aSession } });
+await waitFor(() => false, 800);
 if (!spoofRead.toolMessages.some((m) => /orange/.test(m))) bad.push("G5b service-token spoof: the precondition, the turn read the memory");
 if (fm(learnedFileRel).hits !== hitsBeforeSpoof) bad.push("G5b service-token spoof: a service-token turn naming admin A's session bumped A's memory: " + JSON.stringify([hitsBeforeSpoof, fm(learnedFileRel).hits]));
 // Test 2: admin A reads their own learned memory through the gateway: hits +1.
 const hitsBeforeOwn = Number(fm(learnedFileRel).hits ?? 0);
 await chat(`Read.\nM-CALLS [["mindstone_memory_read",{"id":"${LEARNED}"}]]`, { conv: "ew-g5own-read" });
+await waitFor(() => Number(fm(learnedFileRel).hits ?? 0) > hitsBeforeOwn, 5000);
 if (Number(fm(learnedFileRel).hits ?? 0) !== hitsBeforeOwn + 1) bad.push("G5b admin A's own read of their memory should count: " + JSON.stringify([hitsBeforeOwn, fm(learnedFileRel).hits]));
+// G5c. The same with the use check switched off, where a read counts at once (not deferred to the check's job): a
+// service-token turn naming admin A's session doesn't bump A's memory, and admin A's own read does.
+setConfig((c) => { c.memory.experientialWeighting = { enabled: false }; });
+const hitsBefore5c = fm(learnedFileRel).hits;
+const spoof5c = await chat(`Read.\nM-CALLS [["mindstone_memory_read",{"id":"${LEARNED}"}]]`, { bare: true, metadata: { sessionKey: aSession } });
+if (!spoof5c.toolMessages.some((m) => /orange/.test(m)) || fm(learnedFileRel).hits !== hitsBefore5c) bad.push("G5c with the check off, a service-token turn naming admin A's session bumped A's memory: " + JSON.stringify([hitsBefore5c, fm(learnedFileRel).hits]));
+const own5c = Number(fm(learnedFileRel).hits ?? 0);
+await chat(`Read.\nM-CALLS [["mindstone_memory_read",{"id":"${LEARNED}"}]]`, { conv: "ew-g5c-own" });
+if (Number(fm(learnedFileRel).hits ?? 0) !== own5c + 1) bad.push("G5c with the check off, admin A's own read counts at once: " + JSON.stringify([own5c, fm(learnedFileRel).hits]));
+setConfig((c) => { delete c.memory.experientialWeighting; });
 // Undo of admin A's memory by admin B is refused like an unknown id.
 const undo = (id, user) => fetch(`${process.env.BASE}/admin/memory/learned/${id}/undo`, { method: "POST", headers: adminAs(user), body: "{}" }).then(async (r) => ({ status: r.status, body: await r.json() }));
 const undoB = await undo(savedEvent.learnedId, "admin-b");
@@ -1270,7 +2722,8 @@ if (g15off.tools.includes("memory_feedback") || off15.status !== 200 || off15.bo
 // G16. Across every list fetched above (each checked as it arrived): at least these were seen, so the check ran.
 if (listsSeen < 6 || itemsSeen < 5) bad.push(`G16 the precondition: the lists checked (${listsSeen} lists, ${itemsSeen} items)`);
 
-// G6. Thanks writes nothing; the use check is off by default.
+// G6. Thanks writes nothing, and nothing has asked the decision model yet: the check is on by default only on a measured
+// digest, and the stub lists no digest until G20.
 const linesBefore = logLines().length;
 await chat("thanks, that helped");
 if (logLines().length !== linesBefore) bad.push("G6 a thanks turn wrote to the weight log");
@@ -1317,6 +2770,20 @@ await waitFor(() => eventsOf("ew-g7kayak", "memory_experiential_weighting").leng
 const eSpoof = eventsOf("ew-g7kayak", "memory_experiential_weighting").at(-1)?.metadata;
 if (eSpoof?.memories?.find((m) => m.memoryId === KAYAK)?.outcome !== "not_weightable") bad.push("G7b admin B's turn naming admin A's session: A's memory should be not_weightable: " + JSON.stringify(eSpoof?.memories));
 if (fm(kayakRel).hits !== undefined) bad.push("G7b admin B's turn bumped admin A's memory: " + JSON.stringify(fm(kayakRel)));
+// The same when B's memory search shows A's memory, or B's memory read opens it (auto-recall off, so only the tool
+// shows it): listed not_weightable with its via, no decision request carries its text, and no hit.
+setConfig((c) => { c.memory.autoRecall = false; });
+for (const [via, call] of [["search", 'M-CALL mindstone_memory_search {"query":"kayak paddle"}'], ["read", `M-CALL mindstone_memory_read {"id":"${KAYAK}"}`]]) {
+  const before = eventsOf("ew-g7kayak", "memory_experiential_weighting").length;
+  const checksBefore = records().filter((r) => r.role === "check").length;
+  await chat(`Look it up.\n${call}`, { user: "admin-b", conv: `ew-g7b-spoof-${via}`, metadata: { sessionKey: kayakEvent?.sessionKey } });
+  await waitFor(() => eventsOf("ew-g7kayak", "memory_experiential_weighting").length > before, 10000);
+  const eTool = eventsOf("ew-g7kayak", "memory_experiential_weighting").at(-1)?.metadata;
+  const mine = eventsOf("ew-g7kayak", "memory_experiential_weighting").length > before ? eTool?.memories?.find((m) => m.memoryId === KAYAK) : undefined;
+  const sent = records().filter((r) => r.role === "check").slice(checksBefore).some((r) => /kayak paddle/i.test(String(r.state?.memory ?? "")));
+  if (mine?.via !== via || mine?.outcome !== "not_weightable" || sent || fm(kayakRel).hits !== undefined) bad.push(`G7b admin B's ${via} of admin A's memory: not_weightable, nothing sent: ` + JSON.stringify({ memory: mine, sent, hits: fm(kayakRel).hits }));
+}
+setConfig((c) => { c.memory.autoRecall = true; });
 // Admin A's own turn: counted.
 await chat("Tell me about the kayak paddle", { conv: "ew-g7kayak-own" });
 await waitFor(() => eventsOf("ew-g7kayak-own", "memory_experiential_weighting").length > 0, 10000);
@@ -1329,6 +2796,182 @@ const undoB2 = await undoAs(kayakEvent?.metadata?.learnedId, "admin-b");
 const undoUnknown = await undoAs("20260101T000000000Z-00000001", "admin-b");
 const undoA2 = await undoAs(kayakEvent?.metadata?.learnedId, "admin-a");
 if (undoA1.status !== 200 || undoB2.status !== 404 || undoB2.body.error !== undoUnknown.body.error || undoA2.status !== 409) bad.push("G7b undo of an undone memory: " + JSON.stringify([undoA1, undoB2, undoUnknown, undoA2]));
+
+// G20. The three states on the real path (the gateway's own measured table; the smoke adds nothing to it). The stub's
+// /api/tags gives the decision model an unmeasured digest.
+const setTags = (spec) => fs.writeFileSync(process.env.STUB_EW_TAGS, JSON.stringify(spec));
+const tagsFor = (digest) => setTags({ models: [{ name: "decider", model: "decider", digest }] });
+const roleCount = (role) => records().filter((r) => r.role === role).length;
+const doctorCli = () => { try { return execFileSync("./scripts/mindstone", ["doctor"], { encoding: "utf8", env: process.env }).replace(/\n\s+/g, " "); } catch (error) { return String(error.stdout ?? "").replace(/\n\s+/g, " "); } };
+const ewLine = (doc) => doc.split("\n").filter((l) => /xperiential weighting: the automatic/.test(l)).join(" | ");
+const consoleEwLine = async () => (await fetch(`${process.env.BASE}/admin/doctor`, { headers: adminAs("admin-a") }).then((r) => r.json())).report?.checks?.find((c) => c.id === "memory.experientialWeighting");
+// Default, an unmeasured digest: the check stays off (no request, no event), and with nothing measured the job doesn't
+// even ask for the digest. Doctor (CLI and Console) reads it and says it hasn't passed.
+setConfig((c) => { delete c.memory.experientialWeighting; });
+tagsFor(process.env.EW_DIGEST_OTHER);
+{
+  const checks0 = roleCount("check");
+  const tags0 = roleCount("tags");
+  await chat("Tell me about the glacier trail", { conv: "ew-g10a" });
+  await waitFor(() => false, 1500);
+  const g20a = eventsOf("ew-g10a", "memory_experiential_weighting").map((e) => e.metadata);
+  if (g20a.length !== 1 || g20a[0].outcome !== "skipped_digest_unmeasured" || g20a[0].terminal !== "skipped" || roleCount("check") !== checks0) bad.push("G20 default on an unmeasured digest: no check runs, one skipped_digest_unmeasured event: " + JSON.stringify(g20a));
+  if (USE_CHECK_MEASURED_LENGTH === 0 && roleCount("tags") !== tags0) bad.push("G20 default with nothing measured: the job should not ask for the digest");
+  const doc = doctorCli();
+  if (!/the automatic use check is off[^|]*digest dddddddddddd[^|]*has not passed the use check's measurement/.test(doc)) bad.push("G20 doctor (CLI) on an unmeasured digest: " + ewLine(doc));
+  const consoleLine = await consoleEwLine();
+  if (!/is off/.test(consoleLine?.title ?? "") || !/dddddddddddd[^|]*has not passed/.test(consoleLine?.detail ?? "")) bad.push("G20 doctor (GET /admin/doctor) on an unmeasured digest: " + JSON.stringify(consoleLine));
+}
+for (const [label, act, conv, doctorWant, wantEvents] of [
+  ["/api/tags failing", () => setTags({ status: 500 }), "ew-g10c", /the automatic use check is off[^|]*the digest couldn't be read \(\/api\/tags answered HTTP 500\), so it counts as not measured for the use check; the check stays off until it can be read/, ["skipped_digest_unreadable"]],
+  // Switched off: the turn isn't due, so it has no event (and its reply carries no useCheckDue mark).
+  ["the switch false", () => { tagsFor(process.env.EW_DIGEST_OTHER); setConfig((c) => { c.memory.experientialWeighting = { enabled: false }; }); }, "ew-g10e", /the automatic use check is off[^|]*memory\.experientialWeighting\.enabled is false/, []],
+]) {
+  act();
+  const before = roleCount("check");
+  await chat("Tell me about the glacier trail", { conv });
+  await waitFor(() => false, 1500);
+  const got = eventsOf(conv, "memory_experiential_weighting").map((e) => e.metadata?.outcome);
+  const marked = entriesOf(conv).filter((e) => e.role === "assistant" && e.metadata?.useCheckDue === true).length;
+  if (JSON.stringify(got) !== JSON.stringify(wantEvents) || marked !== wantEvents.length || roleCount("check") !== before) bad.push(`G20 ${label}: no check runs; the due turns' events ${JSON.stringify(wantEvents)}: ` + JSON.stringify({ got, marked }));
+  const doc = doctorCli();
+  if (!doctorWant.test(doc)) bad.push(`G20 doctor with ${label}: ` + ewLine(doc));
+}
+// On, forced by hand, the same unmeasured digest: the check runs end to end with no measured claim (the event names
+// the digest and byDefault false), and doctor warns.
+setConfig((c) => { c.memory.experientialWeighting = { enabled: true }; });
+tagsFor(process.env.EW_DIGEST_OTHER);
+await chat("Tell me about the glacier trail", { conv: "ew-g10on" });
+await waitFor(() => eventsOf("ew-g10on", "memory_experiential_weighting").length > 0, 10000);
+const e10on = eventsOf("ew-g10on", "memory_experiential_weighting").at(-1)?.metadata;
+if (e10on?.outcome !== "checked" || e10on.byDefault !== false || e10on.digest !== "dddddddddddd" || by(e10on, "ew-use-both") !== "counted") bad.push("G20 on by hand on an unmeasured digest runs: " + JSON.stringify({ outcome: e10on?.outcome, byDefault: e10on?.byDefault, digest: e10on?.digest, memories: e10on?.memories }));
+const doc10on = doctorCli();
+if (!/Experiential weighting: the automatic use check is on by hand, on a digest that has not passed its measurement[^|]*digest dddddddddddd/.test(doc10on)) bad.push("G20 doctor on by hand on an unmeasured digest: " + ewLine(doc10on));
+
+// G20m. Default on the real path, against the gateway's own table (its one entry, tev1's digest): the decision model's
+// tag lists nimble's digest, then tev1's. The tag's name stays "decider", so only the digest can decide.
+setConfig((c) => { delete c.memory.experientialWeighting; });
+{
+  const hitsOf = () => Number(fm("ew-use-both.md").hits ?? 0);
+  tagsFor(process.env.EW_DIGEST_NIMBLE);
+  const checks0 = roleCount("check");
+  const tags0 = roleCount("tags");
+  const hits0 = hitsOf();
+  await chat("Tell me about the glacier trail", { conv: "ew-g10m-nimble" });
+  // The nimble turn's job has read the digest (it decides from that alone, with no other request) before the listing
+  // changes; the tev1 turn's event below then proves it has finished (one job at a time, in order), so the absence
+  // checked after it is a result, not a race.
+  if (!(await waitFor(() => roleCount("tags") > tags0, 10000))) bad.push("G20m default with a measured digest in the table: the job should read the decision model's digest");
+  const docNimble = doctorCli();
+  if (!/the automatic use check is off[^|]*digest 6aa3fde96874 has not passed the use check's measurement \(measured: tev1:latest 7954dce22bc6\)/.test(docNimble)) bad.push("G20m doctor on nimble's digest: " + ewLine(docNimble));
+  tagsFor(process.env.EW_DIGEST_TEV1);
+  await chat("Tell me about the glacier trail", { conv: "ew-g10m-tev1" });
+  await waitFor(() => eventsOf("ew-g10m-tev1", "memory_experiential_weighting").length > 0, 10000);
+  const nimbleEvents = eventsOf("ew-g10m-nimble", "memory_experiential_weighting").map((e) => e.metadata);
+  if (nimbleEvents.length !== 1 || nimbleEvents[0].outcome !== "skipped_digest_unmeasured" || nimbleEvents[0].digest !== "6aa3fde96874") bad.push("G20m default on nimble's digest (not in the table): no check, one skipped_digest_unmeasured event naming the digest: " + JSON.stringify(nimbleEvents));
+  const em = eventsOf("ew-g10m-tev1", "memory_experiential_weighting").at(-1)?.metadata;
+  // Exactly one hit added in all: the tev1 turn's (a check on the nimble turn would add a second).
+  if (em?.outcome !== "checked" || em.byDefault !== true || em.digest !== "7954dce22bc6" || by(em, "ew-use-both") !== "counted" || roleCount("check") === checks0 || hitsOf() !== hits0 + 1) bad.push("G20m default on tev1's digest runs and counts, and nimble's added no hit: " + JSON.stringify({ outcome: em?.outcome, byDefault: em?.byDefault, digest: em?.digest, both: by(em, "ew-use-both"), checks: roleCount("check") - checks0, hits: [hits0, hitsOf()] }));
+  const docTev1 = doctorCli();
+  if (!/Experiential weighting: the automatic use check is on by default[^|]*digest 7954dce22bc6 passed the use check's measurement \(tev1:latest, measured 2026-12-30 at commit 030c0f265d76\)/.test(docTev1)) bad.push("G20m doctor on tev1's digest: " + ewLine(docTev1));
+}
+
+// G20v. The switch's values on the real path, on tev1's digest: only true and the default (absent or exactly
+// "default") run the check; every other value (false, and each unlisted one), and a level above it that isn't an
+// object (memory.experientialWeighting, or memory itself), is off, adds no hit and writes no event, and doctor warns
+// about each unlisted one. The off values' turns go first; each listed value's turn then waits for its own event, and
+// with one job at a time in order, the last event proves every earlier job finished.
+{
+  const hitsOf = () => Number(fm("ew-use-both.md").hits ?? 0);
+  tagsFor(process.env.EW_DIGEST_TEV1);
+  const hits0 = hitsOf();
+  const memory0 = readConfig().memory;
+  const doctorWarns = {
+    'enabled "false"': /\[warn\][^|]*the automatic use check is off, its setting holds a value it doesn't know[^|]*memory\.experientialWeighting\.enabled is "false", which isn't true, false or "default"/,
+    "memory.experientialWeighting false": /\[warn\][^|]*the automatic use check is off, its setting holds a value it doesn't know[^|]*memory\.experientialWeighting is false, which isn't an object/,
+    "memory false": /\[warn\][^|]*the automatic use check is off, its setting holds a value it doesn't know[^|]*memory is false, which isn't an object/,
+  };
+  const offCases = [
+    ...[false, "false", "off", 0, 1, null, "", "true", "on", "Default"].map((value) => [`enabled ${JSON.stringify(value)}`, (c) => { c.memory.experientialWeighting = { enabled: value }; }]),
+    ...[false, null, "off", []].map((value) => [`memory.experientialWeighting ${JSON.stringify(value)}`, (c) => { c.memory.experientialWeighting = value; }]),
+    ...[false, null].map((value) => [`memory ${JSON.stringify(value)}`, (c) => { c.memory = value; }]),
+  ];
+  for (const [i, [label, act]] of offCases.entries()) {
+    setConfig(act);
+    await chat("Tell me about the glacier trail", { conv: `ew-g10v-off-${i}` });
+    if (doctorWarns[label]) {
+      const docBad = doctorCli();
+      if (!doctorWarns[label].test(docBad)) bad.push(`G20v doctor warns about ${label}: ` + ewLine(docBad));
+    }
+  }
+  setConfig((c) => { c.memory = memory0; });
+  for (const [label, act, byDefault] of [['"default"', () => setConfig((c) => { c.memory.experientialWeighting = { enabled: "default" }; }), true], ["true", () => setConfig((c) => { c.memory.experientialWeighting = { enabled: true }; }), false], ["absent", () => setConfig((c) => { delete c.memory.experientialWeighting; }), true]]) {
+    act();
+    const conv = `ew-g10v-on-${label.replace(/"/g, "")}`;
+    await chat("Tell me about the glacier trail", { conv });
+    await waitFor(() => eventsOf(conv, "memory_experiential_weighting").length > 0, 10000);
+    const ev = eventsOf(conv, "memory_experiential_weighting").at(-1)?.metadata;
+    if (ev?.outcome !== "checked" || ev.byDefault !== byDefault || ev.digest !== "7954dce22bc6" || by(ev, "ew-use-both") !== "counted") bad.push(`G20v enabled ${label} on tev1's digest runs: ` + JSON.stringify({ outcome: ev?.outcome, byDefault: ev?.byDefault, digest: ev?.digest, both: by(ev, "ew-use-both") }));
+  }
+  const offEvents = offCases.map(([label], i) => [label, eventsOf(`ew-g10v-off-${i}`, "memory_experiential_weighting").map((e) => e.metadata?.outcome)]).filter(([, outcomes]) => outcomes.length);
+  if (offEvents.length || hitsOf() !== hits0 + 3) bad.push("G20v every other value is off on tev1's digest: no event, no hit (3 hits in all, the listed values'): " + JSON.stringify({ offEvents, hits: [hits0, hitsOf()] }));
+}
+
+// G20f. Data classification on the check's job (the line index.ts passes to the queue): a Confidential turn, with the
+// decision model cleared for Internal only, records skipped_classification and sends the decision model nothing.
+setConfig((c) => { c.classification = { enabled: true, models: { clearance: [{ match: "stub/chat", level: "restricted" }, { match: "*", level: "internal" }] } }; });
+{
+  const checks0 = roleCount("check");
+  const res = await fetch(`${process.env.BASE}/v1/chat/completions`, { method: "POST", headers: { ...auth, "content-type": "application/json", "x-mindstone-user-role": "admin", "x-mindstone-user-id": "admin-a", "x-mindstone-conversation-id": "ew-g10f" }, body: JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: "Tell me about the glacier trail" }], mindstone: { classification: "confidential" } }) });
+  const raw = await res.text();
+  await waitFor(() => eventsOf("ew-g10f", "memory_experiential_weighting").length > 0, 10000);
+  const e10f = eventsOf("ew-g10f", "memory_experiential_weighting").at(-1)?.metadata;
+  if (res.status !== 200 || e10f?.outcome !== "skipped_classification" || roleCount("check") !== checks0) bad.push("G20f a Confidential turn's check is skipped by classification, nothing sent: " + JSON.stringify({ status: res.status, raw: raw.slice(0, 200), event: e10f, checks: roleCount("check") - checks0 }));
+}
+setConfig((c) => { delete c.classification; delete c.memory.experientialWeighting; });
+fs.rmSync(process.env.STUB_EW_TAGS, { force: true });
+
+// G21. Search hits and reads as candidates (the check on by hand; auto-recall off, so only the tools show them).
+// Longer than a search snippet (360 characters): the check is asked about the snippet the agent saw, not the whole note.
+fs.writeFileSync(memFile("ew-kayak-rack.md"), `Kayak rack straps EW-BOTH. ${"The straps are kept in the blue crate by the garage door. ".repeat(10)}TAILWORD-KAYAK.\n`);
+fs.writeFileSync(memFile("ew-tent-pole.md"), "Tent pole sleeve EW-USEDONLY.\n");
+const KAYAK_RACK = "memory:memory/ew-kayak-rack.md";
+const TENT = "memory:memory/ew-tent-pole.md";
+const viaOf = (event, id) => event?.memories?.find((m) => m.memoryId === id);
+setConfig((c) => { c.memory.autoRecall = false; c.memory.experientialWeighting = { enabled: true }; });
+const checks11 = records().filter((r) => r.role === "check").length;
+await chat(`Find it.\nM-CALL mindstone_memory_search {"query":"kayak rack straps"}`, { conv: "ew-g11a" });
+await waitFor(() => eventsOf("ew-g11a", "memory_experiential_weighting").length > 0, 10000);
+const e11 = eventsOf("ew-g11a", "memory_experiential_weighting").at(-1)?.metadata;
+const kayakAsked = records().filter((r) => r.role === "check").slice(checks11).find((r) => String(r.state?.memory ?? "").includes("Kayak rack straps EW-BOTH."));
+if (!kayakAsked || String(kayakAsked.state.memory).includes("TAILWORD-KAYAK") || !String(kayakAsked.state.memory).includes("…")) bad.push("G21 asearch hit is asked with the snippet the search showed: " + String(kayakAsked?.state?.memory ?? "").slice(-120));
+if (viaOf(e11, KAYAK_RACK)?.via !== "search" || viaOf(e11, KAYAK_RACK)?.outcome !== "counted" || fm("ew-kayak-rack.md").hits !== "1" || !kayakAsked) bad.push("G21 asearch hit the reply used and depended on counts, asked with its snippet: " + JSON.stringify({ memories: e11?.memories, hits: fm("ew-kayak-rack.md").hits, asked: Boolean(kayakAsked) }));
+await chat(`Find it.\nM-CALL mindstone_memory_search {"query":"tent pole sleeve"}`, { conv: "ew-g11b" });
+await waitFor(() => eventsOf("ew-g11b", "memory_experiential_weighting").length > 0, 10000);
+const e11b = eventsOf("ew-g11b", "memory_experiential_weighting").at(-1)?.metadata;
+if (viaOf(e11b, TENT)?.outcome !== "not_depended" || fm("ew-tent-pole.md").hits !== undefined) bad.push("G21 asearch hit not depended on doesn't count: " + JSON.stringify({ memories: e11b?.memories, hits: fm("ew-tent-pole.md").hits }));
+// (A digest measured for recall only asks no search hit: U7d and U8c, with an injected table.)
+// While the check runs, a read is one of its candidates: a read it finds not depended on doesn't count, at once or later.
+await chat(`Read it.\nM-CALL mindstone_memory_read {"id":"${TENT}"}`, { conv: "ew-g11d" });
+await waitFor(() => eventsOf("ew-g11d", "memory_experiential_weighting").length > 0, 10000);
+await waitFor(() => false, 500);
+const e11d = eventsOf("ew-g11d", "memory_experiential_weighting").at(-1)?.metadata;
+if (viaOf(e11d, TENT)?.via !== "read" || viaOf(e11d, TENT)?.outcome !== "not_depended" || fm("ew-tent-pole.md").hits !== undefined || logLines().some((l) => l.memoryId === TENT)) bad.push("G21 aread the check finds not depended on doesn't count: " + JSON.stringify({ memories: e11d?.memories, hits: fm("ew-tent-pole.md").hits }));
+// And a read it finds used and depended on counts, once.
+await chat(`Read it.\nM-CALL mindstone_memory_read {"id":"${KAYAK_RACK}"}`, { conv: "ew-g11e" });
+await waitFor(() => eventsOf("ew-g11e", "memory_experiential_weighting").length > 0, 10000);
+const e11e = eventsOf("ew-g11e", "memory_experiential_weighting").at(-1)?.metadata;
+if (viaOf(e11e, KAYAK_RACK)?.via !== "read" || viaOf(e11e, KAYAK_RACK)?.outcome !== "counted" || fm("ew-kayak-rack.md").hits !== "2") bad.push("G21 aread the check finds used counts: " + JSON.stringify({ memories: e11e?.memories, hits: fm("ew-kayak-rack.md").hits }));
+// G21f. With the check switched off, the agent's search and read still leave their memory_tool_found event (the one
+// onFound writes it on every turn; only the candidates wait for a turn the check could judge).
+setConfig((c) => { c.memory.experientialWeighting = { enabled: false }; });
+await chat(`Find it.\nM-CALL mindstone_memory_search {"query":"kayak rack straps"}`, { conv: "ew-g21f-search" });
+await chat(`Read it.\nM-CALL mindstone_memory_read {"id":"${TENT}"}`, { conv: "ew-g21f-read" });
+await waitFor(() => eventsOf("ew-g21f-search", "memory_tool_found").length > 0 && eventsOf("ew-g21f-read", "memory_tool_found").length > 0, 5000);
+const f21s = eventsOf("ew-g21f-search", "memory_tool_found").at(-1)?.metadata;
+const f21r = eventsOf("ew-g21f-read", "memory_tool_found").at(-1)?.metadata;
+if (f21s?.tool !== "search" || !f21s.ids?.length || f21r?.tool !== "read" || !f21r.ids?.includes(TENT) || eventsOf("ew-g21f-search", "memory_experiential_weighting").length || eventsOf("ew-g21f-read", "memory_experiential_weighting").length) bad.push("G21f with the check off, search and read still write memory_tool_found (and no check runs): " + JSON.stringify({ search: f21s, read: f21r }));
+setConfig((c) => { c.memory.autoRecall = true; delete c.memory.experientialWeighting; });
 
 // G8. The admin API and doctor.
 const patch = (body) => fetch(`${process.env.BASE}/admin/config/memory`, { method: "PATCH", headers: adminAs("admin-a"), body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) }));
@@ -1352,9 +2995,110 @@ try { doc2 = execFileSync("./scripts/mindstone", ["doctor"], { encoding: "utf8",
 fs.writeFileSync(statePath, goodState);
 if (!/Experiential weighting is paused: its state file can't be read/.test(doc2.replace(/\n\s+/g, " "))) bad.push("G8 doctor should say weighting is paused on an unreadable state: " + doc2.split("\n").filter((l) => /xperiential/.test(l)).join(" | "));
 
+// G22. The switch's state rule over HTTP, through both surfaces that run the advanced-settings walk, for an admin
+// without the permission. PATCH /admin/config/memory: from a malformed level, a write of a sibling key only moves the
+// switch from off to the default and is refused (403, the file unchanged); the same write with enabled false, and a
+// sibling write that leaves the switch as it was, are saved. PATCH /admin/agents/<id> (agents-write.ts; it writes
+// nothing under memory, so it can't move the switch): with a malformed level in the file, an agent change is saved.
+{
+  const memoryBefore = readConfig().memory;
+  const rows = [
+    ["memory.experientialWeighting false, readCounts only", (c) => { c.memory.experientialWeighting = false; }, { experientialWeighting: { readCounts: true } }, 403],
+    ['memory.experientialWeighting "off", readCounts only', (c) => { c.memory.experientialWeighting = "off"; }, { experientialWeighting: { readCounts: true } }, 403],
+    ["memory.experientialWeighting [], agentFeedback only", (c) => { c.memory.experientialWeighting = []; }, { experientialWeighting: { agentFeedback: false } }, 403],
+    ["memory false, autoRecall only", (c) => { c.memory = false; }, { autoRecall: false }, 403],
+    ["memory null, autoRecall only", (c) => { c.memory = null; }, { autoRecall: false }, 403],
+    ["memory.experientialWeighting false, readCounts with enabled false", (c) => { c.memory.experientialWeighting = false; }, { experientialWeighting: { readCounts: true, enabled: false } }, 200],
+    ['enabled "off" (not a boolean), autoRecall only: the switch stays off', (c) => { c.memory.experientialWeighting = { enabled: "off" }; }, { autoRecall: false }, 200],
+    ["enabled false, autoRecall only: the switch stays off", (c) => { c.memory.experientialWeighting = { enabled: false }; }, { autoRecall: false }, 200],
+    ["the default (no experientialWeighting), readCounts and autoRecall: the switch stays the default", (c) => { delete c.memory.experientialWeighting; }, { autoRecall: false, experientialWeighting: { readCounts: true } }, 200],
+    ["the default to off (enabled false): toward off is free", (c) => { delete c.memory.experientialWeighting; }, { experientialWeighting: { enabled: false } }, 200],
+    ["on to off (enabled false): toward off is free", (c) => { c.memory.experientialWeighting = { enabled: true }; }, { experientialWeighting: { enabled: false } }, 200],
+    ["off to on (enabled true): toward on needs the permission", (c) => { c.memory.experientialWeighting = { enabled: false }; }, { experientialWeighting: { enabled: true } }, 403],
+  ];
+  for (const [label, arrange, body, want] of rows) {
+    setConfig((c) => { c.memory = { ...memoryBefore, autoRecall: true }; delete c.memory.experientialWeighting; arrange(c); });
+    const fileBefore = JSON.stringify(readConfig().memory);
+    const res = await patch(body);
+    const unchanged = JSON.stringify(readConfig().memory) === fileBefore;
+    if (res.status !== want || (want === 403 && !unchanged) || (want === 200 && unchanged)) bad.push(`G22 PATCH /admin/config/memory, ${label}: want ${want}: ` + JSON.stringify({ status: res.status, body: res.body, unchanged }));
+  }
+  setConfig((c) => { c.memory = { ...memoryBefore, experientialWeighting: false }; });
+  const listed = await fetch(`${process.env.BASE}/admin/agents`, { headers: adminAs("admin-a") }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) }));
+  const agent = listed.body?.agents?.[0];
+  const agentRes = agent ? await fetch(`${process.env.BASE}/admin/agents/${encodeURIComponent(agent.id)}`, { method: "PATCH", headers: { ...adminAs("admin-a"), "if-match": agent.etag }, body: JSON.stringify({ purpose: "Keeps the trail and gear notes in order." }) }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) })) : undefined;
+  if (!agent || agentRes?.status !== 200 || readConfig().memory?.experientialWeighting !== false) bad.push("G22 PATCH /admin/agents/<id> with a malformed level in the file: the agent change is saved, the level left as it was: " + JSON.stringify({ listed: listed.status, agent: agent?.id, res: agentRes }));
+  setConfig((c) => { c.memory = memoryBefore; });
+}
+
+// G23. The config PATCH's order: validate (validateMindStoneConfig), then the walk. A malformed value written toward off
+// over an absent section is refused by the config's check, 422 with code "invalid" and the check's words, the file
+// unchanged: not saved (200) and not a permission refusal (403; the walk alone finds it free, toward off). A write that
+// both fails the check and needs the permission gets the check's 422; the permission's 403 alone is the control.
+// (`memory: false` can't be sent here: the route's body is the section, an object.)
+{
+  const memoryBefore = readConfig().memory;
+  const rows = [
+    ["memory.experientialWeighting false over an absent section", {}, { experientialWeighting: false }, 422, "invalid", "memory.experientialWeighting must be an object (or removed)"],
+    ['memory.experientialWeighting "off" over an absent section', {}, { experientialWeighting: "off" }, 422, "invalid", "memory.experientialWeighting must be an object (or removed)"],
+    ["an unlisted enabled and recallCheck on in one write: the check answers first", {}, { experientialWeighting: { enabled: "bogus" }, recallCheck: { enabled: true } }, 422, "invalid", 'memory.experientialWeighting.enabled must be true, false or "default" (or removed)'],
+    ["recallCheck on alone (the control): the permission's refusal", {}, { recallCheck: { enabled: true } }, 403, "advanced", undefined],
+  ];
+  for (const [label, , body, wantStatus, wantCode, wantError] of rows) {
+    setConfig((c) => { c.memory = { ...memoryBefore }; delete c.memory.experientialWeighting; delete c.memory.recallCheck; });
+    const fileBefore = JSON.stringify(readConfig().memory);
+    const res = await patch(body);
+    const errors = (res.body?.errors ?? []).map((e) => e.error);
+    const unchanged = JSON.stringify(readConfig().memory) === fileBefore;
+    if (res.status !== wantStatus || res.body?.code !== wantCode || (wantError && !errors.includes(wantError)) || !unchanged) bad.push(`G23 PATCH /admin/config/memory, ${label}: want ${wantStatus} ${wantCode}: ` + JSON.stringify({ status: res.status, code: res.body?.code, errors, unchanged }));
+  }
+  setConfig((c) => { c.memory = memoryBefore; });
+}
+
+// G24. The count script and the packet over this smoke's own gateway data dir (memory.vectorStore "memory", no recall
+// index): the injected chunks' text, rebuilt from the memory files, verifies against the gateway's own recall hashes.
+{
+  const { spawnSync } = await import("node:child_process");
+  const dataDir = paths.dataDir;
+  const out24 = fs.mkdtempSync(path.join(process.env.TMPDIR || path.dirname(root), "ew-g24-"));
+  const report24 = spawnSync(process.execPath, ["scripts/report-use-check-trial.mjs", "--data", dataDir, "--from", "2020-01-01T00:00:00Z", "--to", "2100-01-01T00:00:00Z", "--gateway-log", path.join(root, "gateway.log"), "--sample", "40", "--seed", "11"], { encoding: "utf8" });
+  const sampleRows = report24.stdout.split("\n").filter((l) => l.startsWith("sample-")).map((l) => JSON.parse(l.slice(l.indexOf("{"))));
+  const list24 = path.join(out24, "list.jsonl");
+  fs.writeFileSync(list24, sampleRows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const packetDir = path.join(out24, "packet");
+  const packet24 = spawnSync(process.execPath, ["scripts/use-check-label-packet.mjs", "--data", dataDir, "--list", list24, "--out", packetDir], { encoding: "utf8" });
+  const rows24 = fs.existsSync(packetDir) ? fs.readdirSync(packetDir).map((f) => JSON.parse(fs.readFileSync(path.join(packetDir, f), "utf8"))) : [];
+  const tally = {};
+  for (const r of rows24) for (const s of r.shown) {
+    const k = (tally[s.via] ??= { shown: 0, verified: 0, withText: 0 });
+    k.shown += 1;
+    if (s.verified === true) k.verified += 1;
+    if (typeof s.text === "string") k.withText += 1;
+  }
+  const unlabelableLine = packet24.stdout.split("\n").find((l) => l.startsWith("unlabelable ")) ?? "";
+  console.log(`G24 packet over the gateway's data dir: rows ${rows24.length}; by way shown ${JSON.stringify(tally)}; ${unlabelableLine.split(" ").slice(0, 2).join(" ")}`);
+  if (![0, 1, 4].includes(report24.status) || !sampleRows.length || packet24.status !== 0 || !(tally.recall?.verified > 0) || rows24.length !== sampleRows.length) bad.push("G24 the packet over the gateway's own data dir verifies injected chunks: " + JSON.stringify({ report: report24.status, reportErr: report24.stderr.slice(0, 300), samples: sampleRows.length, packet: packet24.status, packetErr: packet24.stderr.slice(0, 300), tally }));
+  fs.rmSync(out24, { recursive: true, force: true });
+}
+
+// G25. The run journal on the real gateway (gateway/runs.jsonl): its first record is a start, written before the
+// gateway took a turn (before the first transcript entry), every record a start or a close, and each start carries
+// the host's boot time (Linux and macOS) and its in-flight list.
+{
+  const journalFile = path.join(paths.dataDir, "gateway", "runs.jsonl");
+  const recs = fs.existsSync(journalFile) ? fs.readFileSync(journalFile, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return { unparsed: l }; } }) : [];
+  const starts = recs.filter((r) => Number.isFinite(r.start));
+  const tdir = path.join(paths.dataDir, "transcripts");
+  const times = fs.existsSync(tdir) ? fs.readdirSync(tdir).filter((f) => f.endsWith(".jsonl")).flatMap((f) => fs.readFileSync(path.join(tdir, f), "utf8").split("\n").filter(Boolean).map((l) => { try { return Date.parse(JSON.parse(l).timestamp); } catch { return NaN; } })).filter(Number.isFinite) : [];
+  const firstEntry = times.length ? Math.min(...times) : NaN;
+  const bootOk = (r) => (["linux", "darwin"].includes(process.platform) ? Number.isFinite(r.hostBootAt) && r.hostBootAt > 0 && r.hostBootAt <= r.start : r.hostBootAt === null);
+  console.log(`G25 run journal: records ${recs.length}; starts ${starts.length}; first start ${starts[0] ? new Date(starts[0].start).toISOString() : "none"}; first transcript entry ${Number.isFinite(firstEntry) ? new Date(firstEntry).toISOString() : "none"}; hostBootAt ${starts[0]?.hostBootAt ?? "none"}`);
+  if (!starts.length || recs[0] !== starts[0] || !(starts[0].start < firstEntry) || recs.some((r) => !Number.isFinite(r.start) && !Number.isFinite(r.close)) || starts.some((r) => !Number.isInteger(r.pid) || !Array.isArray(r.inflightAtPriorEnd) || !bootOk(r))) bad.push("G25 the gateway's run journal starts with a start record written before its first turn, with the host's boot time: " + JSON.stringify({ recs: recs.slice(0, 5), firstEntry }));
+}
+
 const rejected = records().filter((r) => r.rejected);
 if (rejected.length) bad.push("the stub refused requests: " + JSON.stringify(rejected));
-if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
+if (bad.length) { bad.printed = true; console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 console.log("gateway ok");
 JS
 

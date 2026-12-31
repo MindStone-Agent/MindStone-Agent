@@ -91,6 +91,12 @@ function chunkFromDocument(document: MemoryDocument, ordinal: number): MemoryHit
   };
 }
 
+/** The one chunk the local recall provider (memory.vectorStore "memory") makes of a document: its id and text. */
+export function localRecallChunk(document: MemoryDocument): { chunkId: string; text: string } {
+  const hit = chunkFromDocument(document, 0);
+  return { chunkId: hit.chunkId, text: hit.text };
+}
+
 export class LocalMemoryRecallProvider implements MemoryRecallProvider {
   readonly id = "local";
   readonly #documents: MemoryDocument[];

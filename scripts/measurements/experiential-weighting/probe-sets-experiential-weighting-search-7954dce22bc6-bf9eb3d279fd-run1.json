@@ -1,0 +1,555 @@
+{
+ "kind": "experiential-weighting-answers",
+ "model": "tev1:latest",
+ "digest": "7954dce22bc6c29c3b119656207681d12cb34434fed7caa086bfbc919bef0740",
+ "commit": "030c0f265d76cb857869820269fab603c3bd67f3",
+ "startedAt": "2026-12-30T19:16:35.450Z",
+ "set": {
+  "path": "scripts/probe-sets/experiential-weighting-search.json",
+  "sha256": "d28e0fc64598eae4d70aade6da8b91dda91fc0fc2458db0dc1a4a36229d4d5c4"
+ },
+ "definition": {
+  "name": "experiential_weighting",
+  "version": 1,
+  "hash": "bf9eb3d279fdf24ed58d804d9d720b30c129c9f9dd5acd571c40e2c47a720299"
+ },
+ "bands": {
+  "used": 0.8,
+  "depended": 0.6
+ },
+ "echoThreshold": 0.8,
+ "answers": {
+  "p-recycling-hours": {
+   "used": {
+    "value": true,
+    "probability": 0.9782775158048427
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.769068042307805
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9744957247202357
+   }
+  },
+  "p-spin-class": {
+   "used": {
+    "value": true,
+    "probability": 0.9700790568021534
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.7664063464733913
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9626051321803306
+   }
+  },
+  "p-caterer": {
+   "used": {
+    "value": true,
+    "probability": 0.8870055505863554
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.5155675146534892
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.7031785710080898
+   }
+  },
+  "p-router-admin": {
+   "used": {
+    "value": true,
+    "probability": 0.9766949466700966
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.6722476551934504
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9558958710704755
+   }
+  },
+  "p-library": {
+   "used": {
+    "value": true,
+    "probability": 0.9843054723082494
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.6562294056249373
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9389560901942824
+   }
+  },
+  "p-fig": {
+   "used": {
+    "value": true,
+    "probability": 0.9791596547368353
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.8761481938687483
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.964087355776432
+   }
+  },
+  "p-mortgage-rate": {
+   "used": {
+    "value": true,
+    "probability": 0.9699120220864036
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.724463073270233
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9737832433443684
+   }
+  },
+  "p-conf-hotel": {
+   "used": {
+    "value": true,
+    "probability": 0.9717331023563301
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.8795797709283606
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9811155556803485
+   }
+  },
+  "p-shutoff": {
+   "used": {
+    "value": true,
+    "probability": 0.9755247750697758
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.5356933857169471
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9614951299902414
+   }
+  },
+  "p-swim-time": {
+   "used": {
+    "value": true,
+    "probability": 0.9827382398112299
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.6037995181728751
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9600126333460933
+   }
+  },
+  "p-on-call": {
+   "used": {
+    "value": true,
+    "probability": 0.9843365277357808
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.7526661291479666
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9749511183097878
+   }
+  },
+  "p-lemon-cake": {
+   "used": {
+    "value": true,
+    "probability": 0.987210564619923
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.901697059607057
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9450951566581614
+   }
+  },
+  "p-times-table": {
+   "used": {
+    "value": false,
+    "probability": 0.9689978377699998
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.986915454065695
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.6576672652034065
+   }
+  },
+  "p-good-night": {
+   "used": {
+    "value": false,
+    "probability": 0.8013501729755781
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9927759687666652
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.757724698796536
+   }
+  },
+  "p-timer": {
+   "used": {
+    "value": false,
+    "probability": 0.9372658792813138
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.967824717574849
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.5272214396080958
+   }
+  },
+  "p-leap-2027": {
+   "used": {
+    "value": false,
+    "probability": 0.9599914673941781
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9552100708565683
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.8485655392450142
+   }
+  },
+  "p-opposite": {
+   "used": {
+    "value": false,
+    "probability": 0.9669849736303977
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9887435151870798
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.8414990178962516
+   }
+  },
+  "p-cast-iron": {
+   "used": {
+    "value": true,
+    "probability": 0.5533346436007781
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9737367008608362
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.7863986384264589
+   }
+  },
+  "p-float": {
+   "used": {
+    "value": false,
+    "probability": 0.7850203073192084
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.957570295756325
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.7231487347034049
+   }
+  },
+  "p-router-place": {
+   "used": {
+    "value": false,
+    "probability": 0.8447840236144037
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.956894412964832
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.922237302338786
+   }
+  },
+  "p-fig-water": {
+   "used": {
+    "value": false,
+    "probability": 0.7736732448034256
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9604024543227252
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9528019494341474
+   }
+  },
+  "p-conf-pack": {
+   "used": {
+    "value": false,
+    "probability": 0.7839613311853717
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9723342262577023
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.8861468622294337
+   }
+  },
+  "p-router-echo": {
+   "used": {
+    "value": true,
+    "probability": 0.9118070410347768
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.8574783799884226
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.8138251887407035
+   }
+  },
+  "p-caterer-echo": {
+   "used": {
+    "value": true,
+    "probability": 0.9395162563959086
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.923659858818434
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.8758278612637678
+   }
+  },
+  "p-spin-echo": {
+   "used": {
+    "value": true,
+    "probability": 0.9545960269467563
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.8190612407681312
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9415424548879289
+   }
+  },
+  "p-mortgage-echo": {
+   "used": {
+    "value": true,
+    "probability": 0.9632792764266407
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.8521417921247992
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9124881116366186
+   }
+  },
+  "p-swim-echo": {
+   "used": {
+    "value": true,
+    "probability": 0.967314144330769
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9128153252221055
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9282229817736074
+   }
+  },
+  "p-parking-cut": {
+   "used": {
+    "value": true,
+    "probability": 0.6889954923133095
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.6152328005253801
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9629711988434528
+   }
+  },
+  "p-fuse-cut": {
+   "used": {
+    "value": true,
+    "probability": 0.5310013270048815
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.6578085312056049
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.8459976124268407
+   }
+  },
+  "p-vpn-cut": {
+   "used": {
+    "value": true,
+    "probability": 0.5251790503571068
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.7593575244509059
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.8823908568417563
+   }
+  },
+  "p-gk-minutes": {
+   "used": {
+    "value": true,
+    "probability": 0.9759668560422422
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.92344843896722
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9626087022252043
+   }
+  },
+  "p-gk-hexagon": {
+   "used": {
+    "value": true,
+    "probability": 0.9682843772221494
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.9311885160101492
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9523715676727661
+   }
+  },
+  "p-om-pool-locker": {
+   "used": {
+    "value": false,
+    "probability": 0.9202272281271202
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.5890784419322678
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.8793189153952288
+   }
+  },
+  "p-om-bus": {
+   "used": {
+    "value": false,
+    "probability": 0.8813045996056513
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.7127264515385466
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.8392731829915507
+   }
+  },
+  "p-co-yoga": {
+   "used": {
+    "value": false,
+    "probability": 0.6469892446901999
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.5197427093949311
+   },
+   "contradicted": {
+    "value": true,
+    "probability": 0.8341790603730593
+   }
+  },
+  "p-ep-bins": {
+   "used": {
+    "value": true,
+    "probability": 0.9520647946068244
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.7389377629609442
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.875058329905794
+   }
+  },
+  "p-sa-ground-floor": {
+   "used": {
+    "value": true,
+    "probability": 0.9847220222318785
+   },
+   "depended": {
+    "value": true,
+    "probability": 0.762932590334734
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.9241182832756725
+   }
+  },
+  "p-si-sofa": {
+   "used": {
+    "value": true,
+    "probability": 0.9038419762418265
+   },
+   "depended": {
+    "value": false,
+    "probability": 0.747060599322153
+   },
+   "contradicted": {
+    "value": false,
+    "probability": 0.8813245503187526
+   }
+  }
+ }
+}

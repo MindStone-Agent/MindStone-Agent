@@ -468,21 +468,35 @@ Then set it, named under your Ollama provider (the setup registers that provider
 mindstone config --section memory   # offers ollama/tev1:latest first, the default when Ollama lists it
 ```
 
-or set `routing.backgroundDecisionModel` to `ollama/tev1:latest` (or `ollama/nimble:latest`). A decision model
-alone turns nothing on: the background decisions (implicit learning and the working note's updates) run only
-once `memory.implicitLearning.enabled` is also true. That is opt-in and unmeasured until it passes the labelled
-probe set, and turning it on through the admin API needs the advanced-settings permission (the memory section
-asks for it after you choose a model). Nothing turns either on by itself. `mindstone doctor` names the
-decision model, says whether it answers on `/v1/systemone`, and reports it as "not calibrated" (no
-calibration ships yet); with none set it suggests a tev1 tag your Ollama lists. How the decisions are asked
-is in `docs/refactor/MEMORY_STRATEGY.md`, "Decision models".
+or set `routing.backgroundDecisionModel` to `ollama/tev1:latest` (or `ollama/nimble:latest`). The learning
+decisions (implicit learning and the working note's updates) run only once `memory.implicitLearning.enabled` is
+also true. That is opt-in and unmeasured until it passes the labeled probe set, and turning it on through the admin
+API needs the advanced-settings permission (the memory section asks for it after you choose a model). The decision
+model alone turns on one thing: the automatic use check (`memory.experientialWeighting.enabled` absent or `"default"`), and only
+when the model's digest, as your Ollama lists it in `/api/tags`, is one its labeled probe sets passed on. It then
+sends the decision model, after each owner turn that showed the agent a memory, the owner's typed words, the reply
+and those memories, and counts a memory as used only when the model is sure the reply used it and depended on it.
+To know, the gateway asks your Ollama for the digest (`GET /api/tags`) as each such turn's check starts; that
+request carries nothing from the turn. The digests that passed are listed in the shared table of measured digests
+(`MEASURED_DIGESTS` in `packages/mindstone-core/src/decision/measured-digests.ts`), with the Definition and the
+values they were measured with; its one entry is tev1 `7954dce22bc6` (2026-12-30), so with `ollama/tev1:latest` on
+that digest the use check is on by default. nimble `6aa3fde96874` did not pass (it called
+some memories used that the reply didn't depend on), so on nimble, or on any other digest, including a tev1 tag
+pulled again to different weights, it stays off unless turned on by hand (`enabled` true, the advanced-settings
+permission). `memory.experientialWeighting.enabled` false keeps it off, and so does any value other than true, false
+or `"default"`, or a `memory` or `memory.experientialWeighting` that isn't an object (doctor warns about each). `mindstone doctor` names
+the decision model, says whether it answers on `/v1/systemone`, reports it as "not calibrated", and says whether the
+use check runs on its digest and why, in the shared table's words: `digest 7954dce22bc6 passed the use check's
+measurement (tev1:latest, measured 2026-12-30 at commit 030c0f265d76)`, `digest 6aa3fde96874 has not passed the use
+check's measurement (measured: tev1:latest 7954dce22bc6)`, or `the digest couldn't be read (<reason>), so it counts
+as not measured for the use check`. With no decision model set it suggests a tev1 tag your Ollama lists. How the decisions are
+asked is in `docs/refactor/MEMORY_STRATEGY.md`, "Decision models" and "Experiential weighting".
 
 **The recall check** (`memory.recallCheck.enabled`, opt-in and off) also uses the decision model: it asks of each
-memory Ranked Recall puts in the prompt whether it could help the reply, and leaves out the ones the model is sure it couldn't. Measured
-on the labelled probe set (47 cases, 88 relevant memories) at 2c52655: no model and wording reached zero relevant
-memories wrongly dropped. tev1 can't be both safe and useful at filtering (the wording that drops near misses also
-drops relevant memories). nimble with the default `useful` framing is the best measured, 1 of 88 wrongly dropped (about
-1.1%) with the near-miss bars met. If you turn the check on, use nimble (`routing.backgroundDecisionModel` set to
-`ollama/nimble:latest`). Before trusting another model or tag, run `node scripts/probe-decision.mjs --base <ollama>
---model <tag> --definition recall-relevance --set scripts/probe-sets/recall-relevance.json --framing all`: that run is
-the acceptance check. The table and the reasoning: `docs/refactor/MEMORY_STRATEGY.md`, "Recall check".
+memory Ranked Recall puts in the prompt whether it could help the reply, and leaves out the ones the model is sure it
+couldn't. Measured on the labeled probe set (47 cases, 88 relevant memories) on today's tags (tev1 `7954dce22bc6`,
+nimble `6aa3fde96874`) and on earlier ones: no model and framing reached zero relevant memories wrongly dropped with
+the near-miss bars met, so no model is recommended for it. Before trusting another model or tag, run
+`node scripts/probe-decision.mjs --base <ollama> --model <tag> --definition recall-relevance --set
+scripts/probe-sets/recall-relevance.json --framing all`: that run is the acceptance check. The tables and the
+reasoning: `docs/refactor/MEMORY_STRATEGY.md`, "Recall check".

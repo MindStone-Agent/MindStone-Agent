@@ -54,7 +54,7 @@ export function recallCheckForTurn(
   // The owner's own turn, or a User agent's own owner on its own store (#391).
   if ((input.audience !== "owner" && input.audience !== "agent_owner") || input.delegateChild) return undefined;
   const settings = recallCheckSettings(input.config);
-  // The framing's own Definition (memory.recallCheck.framing; "direct" by default).
+  // The framing's own Definition (memory.recallCheck.framing; "useful" by default).
   const definition = RECALL_RELEVANCE_DEFINITIONS[recallCheckFraming(input.config)];
   if (settings.refused) {
     const reason = redactSecrets(`the decision model ${settings.decisionModel ?? ""} is refused: ${settings.refused.reason}`).slice(0, 300);

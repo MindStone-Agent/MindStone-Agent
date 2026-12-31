@@ -74,7 +74,9 @@ the reader keeps upper case|packages/mindstone-core/src/decision/model.ts|    re
 the reader doesn't mark a remote entry|packages/mindstone-core/src/decision/model.ts|    return { ok: true, digest: hex.toLowerCase(), remote: ollamaMarksRemote(entry) };|    return { ok: true, digest: hex.toLowerCase(), remote: false };
 the reader asks the base URL's origin, not the server root|packages/mindstone-core/src/decision/model.ts|`${ollamaServerRoot(options.baseUrl)}/api/tags`, { method: "GET" }, controller.signal);\n    if (tags.status < 200|`${new URL(options.baseUrl).origin}/api/tags`, { method: "GET" }, controller.signal);\n    if (tags.status < 200
 the reader matches exact names only (the tag rule dropped)|packages/mindstone-core/src/decision/model.ts|?? listed.find((m) => tagsOf(m).some((tag) => normalizeOllamaTag(tag) === wanted));|?? listed.find((m) => tagsOf(m).some((tag) => tag === wanted && false));
-the probe keeps a reader of its own|scripts/probe-decision.mjs|  const reading = await readModelDigest({ baseUrl: base, model }, { timeoutMs: 10_000 });|  const reading = await (async () => ({ ok: false, reason: "its own reader" }))({ baseUrl: base, model }, { timeoutMs: 10_000 });
+the probe keeps a reader of its own|scripts/probe-decision.mjs|const readDigest = () => readModelDigest({ baseUrl: base, model }, { timeoutMs: 10_000 });|const readDigest = () => (async () => ({ ok: false, reason: "its own reader" }))({ baseUrl: base, model }, { timeoutMs: 10_000 });
+a shared entry names a record that isn't on disk|packages/mindstone-core/src/decision/measured-digests.ts|          `${EW_RECORDS}/probe-sets-experiential-weighting-7954dce22bc6-bf9eb3d279fd-run2.json`,|          `${EW_RECORDS}/probe-sets-experiential-weighting-7954dce22bc6-bf9eb3d279fd-run3.json`,
+a shared entry names another digest's record|packages/mindstone-core/src/decision/measured-digests.ts|          `${EW_RECORDS}/probe-sets-experiential-weighting-search-7954dce22bc6-bf9eb3d279fd-run1.json`,|          `${EW_RECORDS}/probe-sets-experiential-weighting-search-6aa3fde96874-bf9eb3d279fd-run1.json`,
 EOT
 
 killed=0

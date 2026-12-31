@@ -19,7 +19,8 @@
 #       quoted text, or a message whose rule is refused, adds nothing).
 #   D9. Setup: tev1 is the memory section's default when Ollama lists it, off otherwise, and onboarding offers it;
 #       doctor names the decision model and "not calibrated", warns with the fix for a refused one, suggests tev1,
-#       and reports a probe it couldn't wait for as "not checked yet".
+#       and reports a probe it couldn't wait for as "not checked yet". The prompt says the use check runs on a decision
+#       model whose digest has passed its measurement (#199 part 1).
 #   D11. Replayed real-model answers (the live check, #339): a shared request answering identically for every
 #        message no longer drives ops (each message is asked in its own request); the rule gate is per item; a
 #        message holding a fact and a rule gives both.
@@ -414,6 +415,8 @@ const wizard = async (tags, current, implicit = false) => {
   const prompter = {
     note: async () => undefined, confirm: async ({ message }) => (/implicit learning/.test(message) ? implicit : false), text: async () => "",
     select: async ({ message, options, initialValue }) => {
+      // #199 part 1: the prompt says the use check runs on a measured decision model by default.
+      if (/Background decision model/.test(message) && !/automatic use check runs on it when its digest has passed its measurement/.test(message)) bad.push("D9 the decision model prompt should name the use check: " + message);
       if (/Background decision model/.test(message)) { initial = initialValue; return initialValue; }
       if (message === "Vector store") return "sqlite-vec";
       if (message === "Embedding provider") return "unset";

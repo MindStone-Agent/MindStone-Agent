@@ -24,6 +24,7 @@ import {
   type MindStoneConfig,
   BUILT_IN_MINDSTONE_PROFILES,
   isSetupIncomplete,
+  experientialWeightingSwitch,
 } from "@mindstone-agent/core";
 
 /** A refusal's `code` (#845): admin_api_disabled (404), admin_credential_required (401) or admin_role_required (403). */
@@ -473,6 +474,18 @@ const autoRecallOffOrUnchanged: Check = (value, previous) =>
 /** An opt-in that is off when absent: off (false or removed) is free, leaving it on is free, on from off is not. */
 const optInOffOrUnchanged: Check = (value, previous) => value === false || value === undefined || (value === true && previous === true);
 /**
+ * The use check's switch (#199 part 1), by its state as the check reads it (experientialWeightingSwitch): whether moving
+ * it from `before` to `next` is free. Turning the check off is free, because it fails closed. A change that can turn it
+ * on needs the permission: off to the default (on for a measured digest), the default to on, and off to on. Every other
+ * change (toward off, or on by hand to the default) is free. isAdvancedChange applies it to every write under memory,
+ * comparing the switch on the config before and after the write.
+ */
+function switchStateChangeFree(next: "on" | "off" | "default", before: "on" | "off" | "default"): boolean {
+  return next === "off" || (next === "on" && before === "on") || (next === "default" && before !== "off");
+}
+/** The switch's own key: its change is judged by the switch's state in isAdvancedChange, so the key adds no rule. */
+const judgedBySwitchState: Check = () => true;
+/**
  * The web tools are on unless `enabled` is false (#342), so a missing value is on: turning them off is
  * free, and so is keeping them on; anything that turns them on from off (true, null, or removing the
  * key or the whole block) needs the permission.
@@ -526,7 +539,10 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "routing.availableModels", value: (value) => value === undefined || modelAllowlist({ routing: { availableModels: value as string[] } }).kind === "list" },
   // The background decision model and writer (#317 phase 2): each sends every owner turn to its
   // model's provider in the background, so setting or changing one needs the permission, like a
-  // provider. Clearing one is free (no decision model means learning is off).
+  // provider. Clearing one is free (no decision model means learning is off). A decision model whose
+  // digest is a measured one also turns the use check on by default (#199 part 1), which sends it the
+  // owner's typed words, the reply and the memories the turn showed the agent; it is local only (a cloud or
+  // remote model is refused in this slot).
   { pattern: "routing.backgroundDecisionModel", value: onlyCleared },
   { pattern: "routing.backgroundWriterModel", value: onlyCleared },
   { pattern: "routing.defaultAgentId", value: isId },
@@ -600,9 +616,16 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "memory.recallCheck.enabled", value: optInOffOrUnchanged },
   // How the recall check asks (#317 PR C): which Definition, not whether anything is sent, so it is free.
   { pattern: "memory.recallCheck.framing", value: oneOf("direct", "useful", "two_question") },
-  // Experiential weighting (#188, #199 part 1): the automatic use check is opt-in like the recall check (it sends the
-  // owner's messages, replies and recalled memories to the decision model); off is free, on needs the permission.
-  { pattern: "memory.experientialWeighting.enabled", value: optInOffOrUnchanged },
+  // Experiential weighting (#188, #199 part 1): the automatic use check sends the owner's typed words, the reply and
+  // the memories the turn showed the agent to the local decision model. Absent, it runs on a measured digest only.
+  // Its permission is judged in isAdvancedChange by the switch's state before and after the write (any write under
+  // memory), not by this key: to off is free; to on, or to the default from off, needs the permission.
+  { pattern: "memory.experientialWeighting.enabled", value: judgedBySwitchState },
+  // `memory` or `memory.experientialWeighting` written as a value that isn't an object (the walk names the level
+  // itself only then): its one effect is the switch (it reads off), so it too is judged by the switch's state alone.
+  // Into off is free; the config's own check refuses writing such a value unless it is already in the file.
+  { pattern: "memory", value: judgedBySwitchState },
+  { pattern: "memory.experientialWeighting", value: judgedBySwitchState },
   // The default-on writers (a memory read counts as a use; the agent's memory_feedback tool) send nothing anywhere:
   // changing either is free.
   { pattern: "memory.experientialWeighting.readCounts", value: isBool },
@@ -689,6 +712,15 @@ export function isAdvancedChange(path: string, nextConfig: unknown, previousConf
   if (path.startsWith("routing.availableModels.")) {
     const next = valueAt(nextConfig, "routing.availableModels");
     return !(next === undefined || modelAllowlist({ routing: { availableModels: next as string[] } }).kind === "list");
+  }
+  // The use check's switch (#199 part 1): a write under memory computes experientialWeightingSwitch on the config before
+  // and after it. If they differ, the write needs exactly the permission an `enabled` change needs (switchStateChangeFree:
+  // to off is free; to on needs it unless it was on; to the default needs it when it was off, since the default can be
+  // on). Which keys the write names doesn't enter into it; a write that leaves the switch as it was isn't refused here.
+  if (path === "memory" || path.startsWith("memory.")) {
+    const before = experientialWeightingSwitch(previousConfig as MindStoneConfig | undefined);
+    const after = experientialWeightingSwitch(nextConfig as MindStoneConfig | undefined);
+    if (after !== before && !switchStateChangeFree(after, before)) return true;
   }
   const rule = SAFE_SETTINGS.find((candidate) => matchesPattern(candidate.pattern, path));
   if (!rule) return true;

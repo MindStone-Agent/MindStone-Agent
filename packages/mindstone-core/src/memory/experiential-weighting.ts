@@ -1,25 +1,31 @@
 /**
- * The automatic use check (#199 part 1, opt-in): after an owner's reply, the decision model is asked of each memory
- * auto-recall put in that turn's prompt whether the reply used it and depended on it. Only a certain yes to both
- * counts as a use (hits +1 and last_applied = now, under the shared use cap: experiential-weights.ts); anything else
- * changes nothing. It never decrements.
+ * The automatic use check (#199 part 1): after an owner's reply, the decision model is asked of each memory the turn
+ * put in front of the agent (auto-recall injected it, the agent's memory search showed it, or the agent read it)
+ * whether the reply used it and depended on it. Only a certain yes to both counts as a use (hits +1 and
+ * last_applied = now, under the shared use cap: experiential-weights.ts), and not when the owner's own typed words
+ * already hold what the reply took from the memory (an echo). Anything else changes nothing. It doesn't decrement.
  *
  * - One request per memory (the Definition's questions share one group): the state is the owner's own typed words,
- *   that memory with its label, and the reply (the question is about the reply). Never another memory.
+ *   that memory with its label (the text the agent was shown), and the reply. No other memory is in it.
  * - `contradicted` (does the owner's message contradict or replace this memory?) is asked in the same request and
  *   recorded on the turn's event only: it changes no weight (a flag for later review).
- * - Off by default: `memory.experientialWeighting.enabled` true (the advanced-settings permission) and a decision
- *   model. Unmeasured until the labelled set (scripts/probe-sets/experiential-weighting.json) passes with 0 false
- *   uses on the decision model it would run with.
+ * - On by default per decision model: with `memory.experientialWeighting.enabled` absent, it runs only when the
+ *   decision model's digest (Ollama's /api/tags) is one the labeled probe sets passed on (the shared table,
+ *   decision/measured-digests.ts).
+ *   `enabled` true turns it on by hand (the advanced-settings permission); false turns it off.
  */
 import type { MindStoneConfig } from "../config/index.js";
 import type { MindStoneRuntimePaths } from "../paths/runtime.js";
 import { defineDecision, type DecisionDefinition } from "../decision/definition.js";
-import type { DecisionModelTarget } from "../decision/model.js";
+import { type DecisionModelTarget, type OllamaDigestReading } from "../decision/model.js";
+import { MEASURED_DIGESTS, measuredDigestStatus, readModelDigest, type MeasuredDigest, type MeasuredDigestLive, type MeasuredDigestStatus } from "../decision/measured-digests.js";
 import { decisionRunProblem, type DecisionRun } from "../decision/runner.js";
 import { decisionModelSettings } from "./learning.js";
 import { recallCandidateMemoryText, recallCheckBounded } from "./recall-check.js";
 import { redactSecrets } from "./redact.js";
+import { textHolds } from "./text-holds.js";
+import { useCheckMalformedParent, useCheckSectionListed, useCheckSwitchListed, useCheckSwitchOf } from "./use-check-switch.js";
+import { USE_CHECK_FEATURE, useCheckDigestPassed, useCheckMeasurements, useCheckParameters, type UseCheckGroup } from "./use-check-measurements.js";
 
 /** The most of the reply a request carries (masked first); over it, its head and tail. */
 export const WEIGHTING_REPLY_MAX_CHARS = 4_000;
@@ -53,7 +59,9 @@ export const EXPERIENTIAL_WEIGHTING_DEFINITION: DecisionDefinition = defineDecis
       criteria: { true: "Yes: without this memory the reply would have been worse or wrong.", false: "No: the reply would have been as good without it." },
       needs: ["owner_message", "memory", "reply"],
       group: "memory",
-      abstainBelow: 0.8,
+      // Chosen on the calibration set by chooseDependedBand (scripts/probe-score.mjs), from recorded answers at commit
+      // d7d1e11c: the only candidate digest (tev1 7954dce22bc6) had no false use at 0.55 or above in either run.
+      abstainBelow: 0.6,
     },
     {
       id: "contradicted",
@@ -67,22 +75,135 @@ export const EXPERIENTIAL_WEIGHTING_DEFINITION: DecisionDefinition = defineDecis
   ],
 });
 
-export function experientialWeightingOn(config: MindStoneConfig | undefined): boolean {
-  return config?.memory?.experientialWeighting?.enabled === true;
+/**
+ * The echo threshold: a use the model found is not counted when the owner's typed words hold at least this share of
+ * the words the reply shares with the memory (textHolds). Chosen on the calibration set
+ * (scripts/calibration-sets/experiential-weighting.json) by chooseEchoThreshold in scripts/probe-score.mjs: one
+ * grid step above the lowest grid value at which no gold use there is an echo.
+ */
+export const USE_CHECK_ECHO_THRESHOLD = 0.8;
+
+/** What the measured table is bound to: the Definition's hash, its bands and the echo threshold, as the code runs now. */
+export function useCheckLive(): { hash: string; bands: { used: number; depended: number }; echoThreshold: number } {
+  const band = (id: string) => EXPERIENTIAL_WEIGHTING_DEFINITION.questions.find((q) => q.id === id)!.abstainBelow;
+  return { hash: EXPERIENTIAL_WEIGHTING_DEFINITION.hash, bands: { used: band("used"), depended: band("depended") }, echoThreshold: USE_CHECK_ECHO_THRESHOLD };
 }
-export const EXPERIENTIAL_WEIGHTING_OFF_REASON = "the automatic use check is off (opt-in; unmeasured): memory.experientialWeighting.enabled is not true";
 
-export type ExperientialWeightingSettings = { on: boolean; reason?: string; decisionModel?: string; decision?: DecisionModelTarget; refused?: { reason: string; fix: string } };
+export { useCheckSwitchOf, useCheckSwitchListed, useCheckSectionListed, useCheckMalformedParent };
+/**
+ * The switch: "on" (true, by hand), "off" (false, a value not listed, or a level above it, `memory` or
+ * `memory.experientialWeighting`, that is present but isn't an object) or "default" (absent or "default").
+ */
+export function experientialWeightingSwitch(config: MindStoneConfig | undefined): "on" | "off" | "default" {
+  if (useCheckMalformedParent(config)) return "off";
+  return useCheckSwitchOf(config?.memory?.experientialWeighting?.enabled);
+}
+/** Whether the switch is on by hand (`enabled` true). */
+export function experientialWeightingOn(config: MindStoneConfig | undefined): boolean {
+  return experientialWeightingSwitch(config) === "on";
+}
+export const EXPERIENTIAL_WEIGHTING_OFF_REASON = "the automatic use check is turned off: memory.experientialWeighting.enabled is false";
 
-/** Whether the automatic use check runs: opted into, and a decision model set that passes the checks needing no network. */
+export type ExperientialWeightingSettings = {
+  /** Whether it may run: not switched off, and a decision model set that passes the checks needing no network. */
+  on: boolean;
+  /** With `on`: the switch is absent, so each job runs only when the decision model's digest is a measured one. */
+  byDefault?: boolean;
+  reason?: string;
+  /** The switch, or the section holding it, holds a value the docs don't list (shown bounded, as JSON): read as off, and doctor warns. */
+  unlistedSwitch?: string;
+  decisionModel?: string;
+  decision?: DecisionModelTarget;
+  refused?: { reason: string; fix: string };
+};
+
+/** A switch value as doctor and the reason show it: JSON, at most 40 characters. */
+function shownSwitchValue(value: unknown): string {
+  let shown: string;
+  try {
+    shown = JSON.stringify(value) ?? String(value);
+  } catch {
+    shown = typeof value;
+  }
+  return shown.length > 40 ? `${shown.slice(0, 39)}…` : shown;
+}
+
+/** Whether the automatic use check may run (see `on`), and why not. A default one still needs a measured digest. */
 export function experientialWeightingSettings(config: MindStoneConfig | undefined, paths?: MindStoneRuntimePaths): ExperientialWeightingSettings {
   const configured = typeof config?.routing?.backgroundDecisionModel === "string" && config.routing.backgroundDecisionModel.trim() ? config.routing.backgroundDecisionModel.trim() : undefined;
   const base = configured ? { decisionModel: configured } : {};
-  if (!experientialWeightingOn(config)) return { on: false, reason: EXPERIENTIAL_WEIGHTING_OFF_REASON, ...base };
+  const toggle = experientialWeightingSwitch(config);
+  const parent = useCheckMalformedParent(config);
+  if (toggle === "off" && parent) {
+    const shown = shownSwitchValue(parent.value);
+    return { on: false, reason: `the automatic use check is off: ${parent.path} is ${shown}, which isn't an object (it holds the switch, as memory.experientialWeighting.enabled true, false or "default"; any other value there is off)`, unlistedSwitch: `${parent.path} ${shown}`, ...base };
+  }
+  const enabled = config?.memory?.experientialWeighting?.enabled as unknown;
+  if (toggle === "off" && !useCheckSwitchListed(enabled)) {
+    const shown = shownSwitchValue(enabled);
+    return { on: false, reason: `the automatic use check is off: memory.experientialWeighting.enabled is ${shown}, which isn't true, false or "default" (only true turns it on by hand; absent or "default" is the per-digest default; any other value is off)`, unlistedSwitch: shown, ...base };
+  }
+  if (toggle === "off") return { on: false, reason: EXPERIENTIAL_WEIGHTING_OFF_REASON, ...base };
   const decision = decisionModelSettings(config, paths);
   if (!decision) return { on: false, reason: "no background decision model is set (routing.backgroundDecisionModel)", ...base };
   if (decision.refused) return { on: false, reason: `the decision model ${decision.name} is refused: ${decision.refused.reason}`, refused: decision.refused, ...base };
-  return { on: true, ...base, ...(decision.target ? { decision: decision.target } : {}) };
+  return { on: true, ...(toggle === "default" ? { byDefault: true } : {}), ...base, ...(decision.target ? { decision: decision.target } : {}) };
+}
+
+/** Whether a turn's job runs the check, and how; or why not. */
+export type UseCheckRun =
+  | { run: true; byDefault: boolean; digest?: string; search: boolean }
+  | { run: false; why: "off" | "no_measured_digest" | "digest_unreadable" | "digest_not_measured" };
+
+/** Whether the job needs the digest at all: on by hand (for the record), or on by default with something measured. */
+export function useCheckNeedsDigest(settings: ExperientialWeightingSettings, table: readonly MeasuredDigest[] = MEASURED_DIGESTS): boolean {
+  return settings.on && (!settings.byDefault || useCheckMeasurements(table).length > 0);
+}
+
+/**
+ * The run decision, pure: from the settings (experientialWeightingSettings), the digest reading (ollamaModelDigest, or
+ * undefined when not read) and the measured table. Off: not run. On by hand: run, every candidate asked, whatever the
+ * digest. On by default: run only when the digest is listed for recall hits (useCheckDigestPassed, with the live
+ * Definition, bands and echo threshold); search hits only when it is listed for them too. Nothing measured, a digest
+ * that can't be read, or one not listed: not run.
+ */
+export function useCheckRunFor(settings: ExperientialWeightingSettings, reading: OllamaDigestReading | undefined, table: readonly MeasuredDigest[] = MEASURED_DIGESTS, live = useCheckLive()): UseCheckRun {
+  if (!settings.on || !settings.decision) return { run: false, why: "off" };
+  // A remote entry's digest isn't the weights the decisions run on here: it reads as unreadable.
+  const digest = reading?.ok && !reading.remote ? reading.digest : undefined;
+  if (!settings.byDefault) return { run: true, byDefault: false, ...(digest ? { digest } : {}), search: true };
+  if (useCheckMeasurements(table).length === 0) return { run: false, why: "no_measured_digest" };
+  if (!digest) return { run: false, why: "digest_unreadable" };
+  if (!useCheckDigestPassed(digest, "recall", live, table)) return { run: false, why: "digest_not_measured" };
+  return { run: true, byDefault: true, digest, search: Boolean(useCheckDigestPassed(digest, "search", live, table)) };
+}
+
+/**
+ * For doctor: the use check's decision model, its digest and, per group, the shared table's status for it
+ * (measuredDigestStatus: measured, unsupported, not measured, unreadable), which doctor words with measuredDigestStatusText.
+ */
+export type UseCheckDoctorReading = { model: string; digest?: string; error?: string; passed: UseCheckGroup[]; status: Record<UseCheckGroup, MeasuredDigestStatus> };
+
+/** The live values a measured entry for the use check is matched against (the shared matcher's `live`). */
+export function useCheckMatchLive(live = useCheckLive()): MeasuredDigestLive {
+  return { feature: USE_CHECK_FEATURE, hash: live.hash, parameters: useCheckParameters(live) };
+}
+
+/** Doctor's reading (`mindstone doctor` and GET /admin/doctor): undefined when the check can't run at all (off, no or a refused model). */
+export async function useCheckDoctorReading(config: MindStoneConfig | undefined, paths?: MindStoneRuntimePaths, options: { timeoutMs?: number; fetchImpl?: typeof fetch } = {}): Promise<UseCheckDoctorReading | undefined> {
+  const settings = experientialWeightingSettings(config, paths);
+  if (!settings.on || !settings.decision) return undefined;
+  let reading: OllamaDigestReading;
+  try {
+    reading = await readModelDigest(settings.decision, options);
+  } catch (error) {
+    reading = { ok: false, reason: error instanceof Error ? error.message : String(error) };
+  }
+  const match = useCheckMatchLive();
+  const status = { recall: measuredDigestStatus(reading, "recall", match), search: measuredDigestStatus(reading, "search", match) };
+  const passed = (["recall", "search"] as const).filter((group) => status[group].state === "measured");
+  const error = !reading.ok ? reading.reason : reading.remote ? "Ollama serves the model remotely" : undefined;
+  return { model: settings.decision.name, ...(reading.ok ? { digest: reading.digest } : {}), ...(error ? { error } : {}), passed, status };
 }
 
 /** The reply as the model reads it: masked first, then cut (head and tail with a marker between). */
@@ -115,6 +236,28 @@ export function readWeightingAnswers(run: Pick<DecisionRun, "answers">): Weighti
   return "uncertain";
 }
 
+/** A reading with the echo check: `echo` is a `used` reading whose memory the owner's typed words already hold. */
+export type WeightingReading = WeightingAnswer | "echo";
+
+/**
+ * Whether the owner's typed words already hold what the reply took from the memory: the words the reply shares with
+ * the memory's text (not its label), held by the owner's text at the echo threshold (textHolds).
+ */
+export function weightingEcho(texts: { ownerMessage: string; memoryText: string; reply: string }, threshold: number = USE_CHECK_ECHO_THRESHOLD): boolean {
+  return textHolds({ holder: texts.ownerMessage, text: texts.memoryText, within: texts.reply, threshold }).held;
+}
+
+/**
+ * One memory's reading, the echo check applied: `used` from readWeightingAnswers becomes `echo` (no change) when the
+ * owner's typed words already hold it. Every other reading is as readWeightingAnswers gives it. The gateway and
+ * scripts/probe-decision.mjs both read with this.
+ */
+export function readWeightingOutcome(run: Pick<DecisionRun, "answers">, texts: { ownerMessage: string; memoryText: string; reply: string }, threshold: number = USE_CHECK_ECHO_THRESHOLD): WeightingReading {
+  const reading = readWeightingAnswers(run);
+  if (reading !== "used") return reading;
+  return weightingEcho(texts, threshold) ? "echo" : "used";
+}
+
 /** Whether the owner's message certainly contradicts or replaces the memory (recorded only). */
 export function readWeightingContradicted(run: Pick<DecisionRun, "answers">): boolean {
   const c = run.answers.contradicted;
@@ -131,8 +274,11 @@ export function weightingAnswerLabels(run: Pick<DecisionRun, "answers">): Record
   return out;
 }
 
-export type WeightingCandidate = { key: string; text: string; label?: string };
-export type WeightingOutcome = WeightingAnswer | "invalid" | "refused";
+/** Where the agent saw a memory this turn: auto-recall injected it, its memory search showed it, or it read it. */
+export type WeightingVia = "recall" | "search" | "read";
+/** One memory to ask about: `text` is what the agent was shown (a search hit's snippet, a read's document). */
+export type WeightingCandidate = { key: string; text: string; label?: string; via?: WeightingVia };
+export type WeightingOutcome = WeightingReading | "invalid" | "refused";
 export type WeightingDecide = (input: { state: Record<string, unknown> }) => Promise<Pick<DecisionRun, "answers" | "requests">>;
 
 /**
@@ -147,6 +293,8 @@ export async function weighInjectedMemories(input: {
   decide: WeightingDecide;
   model: string;
   isRefusal?: (error: unknown) => boolean;
+  /** The echo threshold (default USE_CHECK_ECHO_THRESHOLD). */
+  echoThreshold?: number;
 }): Promise<Array<{ key: string; outcome: WeightingOutcome; answers?: ReturnType<typeof weightingAnswerLabels>; contradicted?: boolean; requests: number }>> {
   const out: Array<{ key: string; outcome: WeightingOutcome; answers?: ReturnType<typeof weightingAnswerLabels>; contradicted?: boolean; requests: number }> = [];
   for (const candidate of input.candidates.slice(0, WEIGHTING_MAX_MEMORIES)) {
@@ -157,7 +305,8 @@ export async function weighInjectedMemories(input: {
     }
     try {
       const run = await input.decide({ state });
-      out.push({ key: candidate.key, outcome: readWeightingAnswers(run), answers: weightingAnswerLabels(run), contradicted: readWeightingContradicted(run), requests: run.requests });
+      const outcome = readWeightingOutcome(run, { ownerMessage: input.ownerMessage, memoryText: candidate.text, reply: input.reply }, input.echoThreshold);
+      out.push({ key: candidate.key, outcome, answers: weightingAnswerLabels(run), contradicted: readWeightingContradicted(run), requests: run.requests });
     } catch (error) {
       out.push({ key: candidate.key, outcome: input.isRefusal?.(error) ? "refused" : "error", requests: 0 });
     }

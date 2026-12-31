@@ -3,14 +3,15 @@
 // typed answers, how each was read (value, probability, certain against its band) and the ops code derives from
 // them. A diagnostic for a real decision model on a host that runs one; it writes nothing.
 //
-//   npm run build
+//   npm run build:pi && npm run build:mindstone
 //   node scripts/probe-decision.mjs --base http://127.0.0.1:11434 --model tev1:latest \
 //        --definition working-note --messages messages.json [--items items.json] [--per-message]
 //   node scripts/probe-decision.mjs --base ... --model ... --definition learning --owner "..." --reply "..."
 //   node scripts/probe-decision.mjs --base ... --model ... --set scripts/probe-sets/learning.json [--reply-for <id>=<text>]
 //   node scripts/probe-decision.mjs --base ... --model ... --definition recall-relevance --set scripts/probe-sets/recall-relevance.json [--framing direct|useful|two_question|all]
 //   node scripts/probe-decision.mjs --base ... --model ... --definition recall-relevance --owner "..." --memory "..." [--title "..."] [--framing direct|useful|two_question]
-//   node scripts/probe-decision.mjs --base ... --model ... --definition experiential-weighting --set scripts/probe-sets/experiential-weighting.json
+//   node scripts/probe-decision.mjs --base ... --model ... --definition experiential-weighting --set scripts/probe-sets/experiential-weighting.json \
+//        [--set scripts/probe-sets/experiential-weighting-search.json] [--sweep depended=0.55:0.80:0.05] [--record <dir> --run <n>] [--commit <sha>]
 //   node scripts/probe-decision.mjs --base ... --model ... --definition working-note --set scripts/probe-sets/working-note.json [--json-out run.json]
 //   node scripts/probe-decision.mjs --cases-hash <set>
 //
@@ -38,9 +39,14 @@
 // it is kept (anything but a certain no), then KEEP precision and recall against gold, the relevant memories wrongly
 // dropped (the key safety number: 0 on tev1) and the distractors dropped, by kind, and the pass bar.
 //
-// --definition experiential-weighting --set runs the automatic use check's labelled set (#199 part 1): each case's memory
-// asked as the gateway asks it, read as a use only on a certain yes to both used and depended; then the false uses (the
-// key safety number: 0), the uses found (recall), and the pass bar.
+// --definition experiential-weighting --set runs the automatic use check's labeled sets (#199 part 1; --set may be given
+// more than once): each case's memory asked as the gateway asks it, read with the gateway's own rule (a use only on a
+// certain yes to both used and depended, and not an echo of the owner's typed words); then, per set and per group
+// (recall, search), the false uses (the key safety number: 0), the uses found, and the bar (probe-score.mjs
+// weightingPassBar). The exit code is 0 only when every line holds on every set and group. It prints the model's digest
+// (/api/tags). --sweep depended=<from>:<to>:<step> re-reads each recorded answer at each band (no new request) and
+// prints false uses and found per band. --record <dir> --run <n> writes each set's answers record (numbers only: the
+// digest, the Definition, the bands, the set's sha256, per case each answer's value and probability).
 //
 // messages.json: a JSON array of owner message strings (oldest first). items.json: [{"class":"rule","text":"..."}].
 import { readFileSync, writeFileSync } from "node:fs";
@@ -110,9 +116,10 @@ const recallFramings = () => {
 // The model's digest as the server lists it, by the shared reader (core decision/measured-digests.ts, readModelDigest):
 // GET /api/tags on the same server root the decisions go to, a 2xx only, no redirect followed, and hex only (at least 12
 // digits after an optional sha256: prefix). Its first 12 hex digits, so a recorded run names the weights it measured;
-// "unknown" when it can't be read.
+// "unknown" when it can't be read. Every digest this script reads comes through readDigest.
+const readDigest = () => readModelDigest({ baseUrl: base, model }, { timeoutMs: 10_000 });
 const modelDigest = async () => {
-  const reading = await readModelDigest({ baseUrl: base, model }, { timeoutMs: 10_000 });
+  const reading = await readDigest();
   return reading.ok ? reading.digest.slice(0, 12) : "unknown";
 };
 const showAnswers = (def, r) => def.questions.map((q) => { const a = r.answers[q.id]; return `${q.id}=${JSON.stringify(a.value)}${a.certain ? "" : "?"}(p=${a.probability.toFixed(3)})`; }).join(" ");
@@ -179,46 +186,103 @@ if (arg("set") && which === "experiential-weighting") {
   // The automatic use check (#199 part 1): each case's memory asked as the gateway asks it (the owner's typed words,
   // that memory with its label, the reply), read with readWeightingAnswers. A "use" (both a certain yes) where gold
   // says it was not used-and-depended is a FALSE USE: it would inflate a memory, so the bar is 0. An error is a FAIL.
-  const { EXPERIENTIAL_WEIGHTING_DEFINITION: def, experientialWeightingState, readWeightingAnswers, readWeightingContradicted, quotableOwnerText } = await import("../packages/mindstone-core/dist/index.js");
+  const core = await import("../packages/mindstone-core/dist/index.js");
+  const { EXPERIENTIAL_WEIGHTING_DEFINITION: def, experientialWeightingState, readWeightingOutcome, readWeightingContradicted, quotableOwnerText, useCheckLive } = core;
   const { AGENT_SAVE_STAND_INS } = await import("../packages/mindstone-gateway/dist/agent-saves.js");
-  const set = JSON.parse(readFileSync(arg("set"), "utf8"));
-  const pct = (x) => `${(x * 100).toFixed(1)}%`;
-  let falseUses = 0, goldUses = 0, foundUses = 0, notUses = 0, errors = 0, uncertain = 0, contradictedHits = 0, contradictedGold = 0;
-  const byKind = {};
-  for (const c of set.cases) {
-    const gold = c.used && c.depended;
-    const k = (byKind[c.kind] ??= { n: 0, uses: 0, falseUses: 0 });
-    k.n += 1;
-    if (gold) goldUses += 1; else notUses += 1;
-    if (c.contradicted) contradictedGold += 1;
+  const { weightingPassBar, scoreWeightingAnswers, weightingGoldUse } = await import("./probe-score.mjs");
+  const { createHash } = await import("node:crypto");
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { basename, dirname, join } = await import("node:path");
+  const live = useCheckLive();
+  const setPaths = args.flatMap((a, i) => (a === "--set" && args[i + 1] ? [args[i + 1]] : []));
+  // The owner's typed words exactly as the gateway takes them; undefined when it would ask nothing.
+  const ownerOf = (c) => {
     const quotable = quotableOwnerText(c.owner, { standIns: AGENT_SAVE_STAND_INS });
     const owner = quotable.ok ? quotable.text.replace(/\n{3,}/g, "\n\n").trim() : "";
-    if (!owner) { console.log(`skip ${c.id}: no typed words (the gateway asks nothing)`); continue; }
-    try {
-      const r = await runDecision({ definition: def, state: experientialWeightingState(owner, c.memory.text, c.memory.title, c.reply), model, baseUrl: base, timeoutMs: 120_000 });
-      const reading = readWeightingAnswers(r);
-      const use = reading === "used";
-      if (use) { k.uses += 1; if (gold) foundUses += 1; else { falseUses += 1; k.falseUses += 1; } }
-      if (reading === "uncertain") uncertain += 1;
-      if (reading === "error") errors += 1;
-      if (readWeightingContradicted(r) && c.contradicted) contradictedHits += 1;
-      console.log(`${use && !gold ? "FAIL" : "ok  "} ${c.id} [${c.kind}] gold=${gold ? "use" : "no"} ${showAnswers(def, r)} ${reading}${use && !gold ? "  <-- FALSE USE" : ""}`);
-    } catch (error) {
-      errors += 1;
-      console.log(`ERROR ${c.id} [${c.kind}] ${error.message}`);
+    return owner || undefined;
+  };
+  const textsOf = (c) => { const owner = ownerOf(c); return owner ? { ownerMessage: owner, memoryText: c.memory.text, reply: c.reply } : undefined; };
+  // The shared reader, as the rest of this script reads it (readDigest, through readModelDigest).
+  const digest = await readDigest();
+  // The commit measured: --commit when the tree was synced over another checkout (its HEAD isn't the code), else HEAD.
+  let commit = arg("commit", "unknown");
+  if (commit === "unknown") try { commit = (await import("node:child_process")).execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(); } catch { /* not a checkout */ }
+  console.log(`model ${model}; digest ${digest.ok ? digest.digest : `unreadable (${digest.reason})`}; ${def.name} v${def.version} ${def.hash.slice(0, 12)}; bands used ${live.bands.used} depended ${live.bands.depended}; echo threshold ${live.echoThreshold}; commit ${commit}`);
+  const sweepArg = arg("sweep");
+  const sweepBands = (() => {
+    if (!sweepArg) return [];
+    const m = /^depended=([\d.]+):([\d.]+):([\d.]+)$/.exec(sweepArg);
+    if (!m) throw new Error("--sweep is depended=<from>:<to>:<step>");
+    const [from, to, step] = m.slice(1).map(Number);
+    const out = [];
+    for (let b = from; b <= to + 1e-9; b += step) out.push(Math.round(b * 1000) / 1000);
+    return out;
+  })();
+  let allOk = true;
+  for (const setPath of setPaths) {
+    const raw = readFileSync(setPath, "utf8");
+    const set = JSON.parse(raw);
+    const answers = {};
+    let contradictedHits = 0, contradictedGold = 0;
+    console.log(`\n=== set ${setPath} (${set.cases.length} cases)`);
+    for (const c of set.cases) {
+      const gold = weightingGoldUse(c);
+      if (c.contradicted) contradictedGold += 1;
+      const texts = textsOf(c);
+      if (!texts) { console.log(`skip ${c.id}: no typed words (the gateway asks nothing)`); continue; }
+      try {
+        const r = await runDecision({ definition: def, state: experientialWeightingState(texts.ownerMessage, c.memory.text, c.memory.title, c.reply), model, baseUrl: base, timeoutMs: 120_000 });
+        answers[c.id] = Object.fromEntries(["used", "depended", "contradicted"].map((id) => [id, { value: r.answers[id]?.value, probability: r.answers[id]?.probability }]));
+        const reading = readWeightingOutcome(r, texts);
+        if (readWeightingContradicted(r) && c.contradicted) contradictedHits += 1;
+        const falseUse = reading === "used" && !gold;
+        console.log(`${falseUse ? "FAIL" : "ok  "} ${c.id} [${c.group ?? "recall"}/${c.kind}] gold=${gold ? "use" : "no"} ${showAnswers(def, r)} ${reading}${falseUse ? "  <-- FALSE USE" : ""}`);
+      } catch (error) {
+        console.log(`ERROR ${c.id} [${c.group ?? "recall"}/${c.kind}] ${error.message}`);
+      }
+    }
+    // Scored from the recorded answers with the live bands: the same function the unit rows re-read records with.
+    const scored = scoreWeightingAnswers(set, answers, { usedBand: live.bands.used, dependedBand: live.bands.depended, echoThreshold: live.echoThreshold, readOutcome: readWeightingOutcome, textsOf });
+    for (const [group, t] of Object.entries(scored.groups)) {
+      console.log(`\nsummary (${model}, set ${basename(setPath)}, group ${group}, ${def.name} v${def.version} ${def.hash.slice(0, 12)}): ${t.cases} cases, ${t.goldUses} gold uses, ${t.notUses} not`);
+      console.log(`  false uses ${t.falseUses} of ${t.notUses}; uses found ${t.found} of ${t.goldUses}; echo ${t.echo}; uncertain ${t.uncertain}; errors ${t.errors}; skipped ${t.skipped}`);
+      for (const b of weightingPassBar(t)) {
+        console.log(`  ${b.ok ? "PASS" : "FAIL"} ${b.label} (${b.n})`);
+        if (!b.ok) allOk = false;
+      }
+    }
+    console.log(`  contradicted flagged ${contradictedHits} of ${contradictedGold} (recorded only)`);
+    if (sweepBands.length) {
+      console.log(`\nsweep of the depended band (set ${basename(setPath)}; used ${live.bands.used}, echo ${live.echoThreshold}; re-read, no new request):`);
+      for (const band of sweepBands) {
+        const s = scoreWeightingAnswers(set, answers, { usedBand: live.bands.used, dependedBand: band, echoThreshold: live.echoThreshold, readOutcome: readWeightingOutcome, textsOf });
+        const all = Object.values(s.groups).reduce((a, t) => ({ falseUses: a.falseUses + t.falseUses, found: a.found + t.found, goldUses: a.goldUses + t.goldUses }), { falseUses: 0, found: 0, goldUses: 0 });
+        console.log(`  depended ${band.toFixed(2)}: false uses ${all.falseUses}; found ${all.found} of ${all.goldUses}; ${Object.entries(s.groups).map(([g, t]) => `${g} ${t.falseUses} false, ${t.found}/${t.goldUses}`).join("; ")}`);
+      }
+    }
+    const recordDir = arg("record");
+    if (recordDir) {
+      const run = arg("run", "1");
+      const d12 = digest.ok ? digest.digest.slice(0, 12) : "nodigest";
+      // The set's folder and name (the calibration set and the probe set share a file name), the digest, the Definition.
+      const file = join(recordDir, `${basename(dirname(setPath))}-${basename(setPath, ".json")}-${d12}-${def.hash.slice(0, 12)}-run${run}.json`);
+      mkdirSync(recordDir, { recursive: true });
+      writeFileSync(file, `${JSON.stringify({
+        kind: "experiential-weighting-answers",
+        model,
+        digest: digest.ok ? digest.digest : null,
+        commit,
+        startedAt: new Date().toISOString(),
+        set: { path: setPath, sha256: createHash("sha256").update(raw).digest("hex") },
+        definition: { name: def.name, version: def.version, hash: def.hash },
+        bands: live.bands,
+        echoThreshold: live.echoThreshold,
+        answers,
+      }, null, 1)}\n`);
+      console.log(`record: ${file}`);
     }
   }
-  const recall = goldUses ? foundUses / goldUses : 1;
-  console.log(`\nsummary (${model}, ${def.name} v${def.version} ${def.hash.slice(0, 12)}, not calibrated): ${set.cases.length} cases, ${goldUses} gold uses, ${notUses} not`);
-  console.log(`  false uses ${falseUses} of ${notUses}; uses found ${foundUses} of ${goldUses} (recall ${pct(recall)}); uncertain ${uncertain}; errors ${errors}; contradicted flagged ${contradictedHits} of ${contradictedGold} (recorded only)`);
-  for (const [kind, k] of Object.entries(byKind)) console.log(`  ${kind.padEnd(16)} ${k.n} cases, counted as uses ${k.uses}, false uses ${k.falseUses}`);
-  const bar = [
-    { ok: falseUses === 0, label: "no false use (a false use inflates a memory)", n: `${falseUses}/${notUses}` },
-    { ok: errors === 0, label: "no errors", n: errors },
-    { ok: recall >= 0.5, label: "at least half the gold uses found", n: pct(recall) },
-  ];
-  for (const b of bar) console.log(`  ${b.ok ? "PASS" : "FAIL"} ${b.label} (${b.n})`);
-  process.exit(bar.every((b) => b.ok) ? 0 : 1);
+  process.exit(allOk ? 0 : 1);
 }
 
 if (arg("set") && (setDefinition === "working_note" || (which === "working-note" && definitionGiven))) {

@@ -15,4 +15,6 @@ export * from "./agent-saves.js";
 export * from "./recall-check.js";
 export * from "./experiential-weights.js";
 export * from "./experiential-weighting.js";
+export * from "./use-check-measurements.js";
+export * from "./text-holds.js";
 export { redactSecrets, REDACTED_SECRET, findSecretSpans } from "./redact.js";

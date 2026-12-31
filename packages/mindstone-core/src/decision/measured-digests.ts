@@ -10,10 +10,11 @@
  * scripts/measurements/<feature>/), which the feature's own rows re-read.
  *
  * Only a real measurement goes in the table: nothing outside this file (no setting, no environment variable) adds an
- * entry. It is empty: no feature reads it yet, and with no entry every feature's digest reads as not measured.
+ * entry. One feature reads it: the automatic use check (`experiential_weighting`, #199 part 1), measured on tev1's
+ * digest. Every other feature's digest reads as not measured.
  *
  * Every function here takes a `table` last, defaulting to the shared one. That argument is for tests, which pass a table
- * of their own; a feature doesn't pass one, and no caller does today. The shared table's entries, their groups and their
+ * of their own; a feature doesn't pass one in production (the use check's queue takes one only from a unit test). The shared table's entries, their groups and their
  * parameters are frozen all the way down (freezeMeasuredDigests), so nothing changes an entry after it is built.
  */
 import { ollamaModelDigest, type OllamaDigestReading } from "./model.js";
@@ -56,8 +57,47 @@ export function freezeMeasuredDigests(entries: readonly MeasuredDigest[]): reado
   return deepFreeze([...entries]);
 }
 
-/** The measured table. Empty: no digest has an entry for any feature yet. */
-export const MEASURED_DIGESTS: readonly MeasuredDigest[] = freezeMeasuredDigests([]);
+const EW_RECORDS = "scripts/measurements/experiential-weighting";
+
+/** The measured table. */
+export const MEASURED_DIGESTS: readonly MeasuredDigest[] = freezeMeasuredDigests([
+  // The automatic use check on tev1 (#199 part 1): both groups passed the bar in two runs that agree case for case, at
+  // the depended band the calibration rule chose (0.60, chooseDependedBand over both measured digests' calibration
+  // runs, set 2da2caef) and the echo threshold its rule chose (0.8). The parameters' names are the ones the live code
+  // passes (useCheckParameters). nimble (6aa3fde96874) failed the bar's no-false-use line in both groups and has no
+  // entry.
+  {
+    feature: "experiential_weighting",
+    tag: "tev1:latest",
+    digest: "7954dce22bc6c29c3b119656207681d12cb34434fed7caa086bfbc919bef0740",
+    definition: { name: "experiential_weighting", version: 1, hash: "bf9eb3d279fdf24ed58d804d9d720b30c129c9f9dd5acd571c40e2c47a720299" },
+    parameters: { used: 0.8, depended: 0.6, echoThreshold: 0.8 },
+    commit: "030c0f265d76cb857869820269fab603c3bd67f3",
+    measured: "2026-12-30",
+    groups: {
+      recall: {
+        counts: { falseUses: 0, notUses: 29, found: 10, goldUses: 13 },
+        records: [
+          `${EW_RECORDS}/probe-sets-experiential-weighting-7954dce22bc6-bf9eb3d279fd-run1.json`,
+          `${EW_RECORDS}/probe-sets-experiential-weighting-7954dce22bc6-bf9eb3d279fd-run2.json`,
+        ],
+      },
+      search: {
+        counts: { falseUses: 0, notUses: 24, found: 11, goldUses: 14 },
+        records: [
+          `${EW_RECORDS}/probe-sets-experiential-weighting-search-7954dce22bc6-bf9eb3d279fd-run1.json`,
+          `${EW_RECORDS}/probe-sets-experiential-weighting-search-7954dce22bc6-bf9eb3d279fd-run2.json`,
+        ],
+      },
+    },
+    calibration: [
+      `${EW_RECORDS}/calibration-sets-experiential-weighting-7954dce22bc6-bf9eb3d279fd-run1.json`,
+      `${EW_RECORDS}/calibration-sets-experiential-weighting-7954dce22bc6-bf9eb3d279fd-run2.json`,
+      `${EW_RECORDS}/calibration-sets-experiential-weighting-6aa3fde96874-bf9eb3d279fd-run1.json`,
+      `${EW_RECORDS}/calibration-sets-experiential-weighting-6aa3fde96874-bf9eb3d279fd-run2.json`,
+    ],
+  },
+]);
 
 const DIGEST = /^[0-9a-f]{64}$/;
 
