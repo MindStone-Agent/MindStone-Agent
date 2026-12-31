@@ -201,9 +201,27 @@ async function learningRecorder(nothingDone) {
   };
   return {
     keys: recordKeys,
+    // The set's cases-only hash (#883's probeSetHashesOfFile), from the set file itself, which must be the one the pass
+    // read (its sha256 the pass's); exit 3 otherwise, before anything of the pass is written.
+    prepare(h, setFile) {
+      let hashes;
+      try {
+        hashes = probeSetHashesOfFile(setFile);
+      } catch (error) {
+        const why = error instanceof Error ? error.message : String(error);
+        console.error(`can't hash the set ${printable(setFile)} (${printable(why)}); pass ${h.pass} is not recorded`);
+        process.exit(3);
+      }
+      if (hashes.fileSha256 !== h.set.sha256) {
+        console.error(`the set ${printable(setFile)} isn't the one pass ${h.pass} read (sha256 ${hashes.fileSha256.slice(0, 12)}, the run's ${String(h.set.sha256).slice(0, 12)}); pass ${h.pass} is not recorded`);
+        process.exit(3);
+      }
+      return hashes;
+    },
     // h: the pass's header; cases: [{ id, index, answers }] in the set's order.
     write(h, setFile, cases) {
       const setPath = pathFromRoot(setFile);
+      const hashes = this.prepare(h, setFile);
       const record = {
         kind: "memory-decision-answers",
         model: h.model,
@@ -211,7 +229,7 @@ async function learningRecorder(nothingDone) {
         commit: h.commit,
         dirty: h.dirty,
         startedAt: h.at,
-        set: { path: setPath, sha256: h.set.sha256, cases: h.set.cases },
+        set: { path: setPath, sha256: h.set.sha256, casesSha256: hashes.casesSha256, cases: h.set.cases },
         definition: { name: h.definition.name, version: h.definition.version, hash: h.definition.hash },
         bands: Object.fromEntries(MEMORY_DECISION_DEFINITION.questions.map((q) => [q.id, q.abstainBelow])),
         keyedBy: recordKeys,
@@ -316,6 +334,7 @@ if (arg("from-log")) {
     entries.sort((a, b) => a.index - b.index);
     toWrite.push([h, entries]);
   }
+  for (const [h] of toWrite) recorder.prepare(h, setFile);
   for (const [h, entries] of toWrite) recorder.write(h, setFile, entries);
   process.exit(0);
 }

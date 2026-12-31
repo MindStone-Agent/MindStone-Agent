@@ -5,8 +5,8 @@ The records behind the `implicit_learning` entry in `packages/mindstone-core/src
 commit `f4986d0b`, each set twice.
 
 Numbers only. Each file is one pass, as `node scripts/probe-decision.mjs --record` writes it: the model, its digest,
-the commit and dirty flag, when the pass started, the set's path and sha256, the Definition, every band the
-Definition reads, and each case's answers (value and probability). No case text.
+the commit and dirty flag, when the pass started, the set's path, sha256 and cases-only hash (`casesSha256`, from
+`scripts/probe-set-hash.mjs`), the Definition, every band the Definition reads, and each case's answers (value and probability). No case text.
 
 ## How they were made
 
@@ -19,6 +19,7 @@ record's commit. The replay checks that before it writes anything:
 - `packages/mindstone-core/src/memory/learning.ts` (which holds the bands) is the same as at the logged commit;
 - every logged answer's `certain` flag follows from its probability and band;
 - every case's logged kept kinds follow from its answers.
+- the set file is the one the run read (its sha256 the log's), and the record's `casesSha256` is computed from it.
 
 One mismatch refuses the whole replay.
 
@@ -27,7 +28,8 @@ One mismatch refuses the whole replay.
 - **dev:** `scripts/probe-sets/learning.json` (sha256 `e76a22b5…`, 48 cases), keyed by case id.
   Files `probe-sets-learning-6aa3fde96874-e28572eddda8-run{1,2}.json`.
 - **heldout:** a held-out set kept off the repository (`learning-heldout.json`, sha256
-  `98e58b4e0e7aa230fffc19e7fc2add0cd48a12571a7857e5a28dad458ed96a9d`, 33 cases), keyed by each case's 0-based place in
+  `98e58b4e0e7aa230fffc19e7fc2add0cd48a12571a7857e5a28dad458ed96a9d`, cases sha256
+  `3560d8184d7dbc35f35d9977f19bb64fee38dd61643cd3c8f22cfef9bcbad017`, 33 cases), keyed by each case's 0-based place in
   that file's `cases` array, so its case ids aren't published. Anyone holding the file can rebuild the records byte for
   byte (`--from-log <log> --record <dir> --record-keys index --set learning-heldout.json`). Files
   `learning-heldout-6aa3fde96874-e28572eddda8-run{1,2}.json`.
