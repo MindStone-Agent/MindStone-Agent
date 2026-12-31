@@ -293,7 +293,8 @@ const runIdentity = async () => {
 const showAnswers = (def, r) => def.questions.map((q) => { const a = r.answers[q.id]; return `${q.id}=${JSON.stringify(a.value)}${a.certain ? "" : "?"}(p=${a.probability.toFixed(3)})`; }).join(" ");
 
 // A learning record (--record; the measured-digest table's format): one pass, numbers only. The digest, commit and dirty
-// flag, the pass's start, the set's path (from the repository root, or its file name when it lies outside) and sha256,
+// flag, the pass's start, the Ollama server's version from the pass's header (null when /api/version couldn't be read;
+// the key is always written), the set's path (from the repository root, or its file name when it lies outside) and sha256,
 // the Definition, every band the Definition reads, and each case's answers (value and probability), keyed by case id or,
 // with --record-keys index, by the case's 0-based place in the set's cases (for a set whose ids aren't published). No
 // case text. Written to <dir>/<set>-<digest12>-<definition12>-run<pass>.json. Undefined without --record; the directory
@@ -371,6 +372,7 @@ async function learningRecorder(nothingDone, definition = MEMORY_DECISION_DEFINI
         commit: h.commit,
         dirty: h.dirty,
         startedAt: h.at,
+        ollamaVersion: typeof h.ollamaVersion === "string" ? h.ollamaVersion : null,
         set: { path: setPath, sha256: h.set.sha256, casesSha256: hashes.casesSha256, cases: h.set.cases },
         definition: { name: h.definition.name, version: h.definition.version, hash: h.definition.hash },
         bands: Object.fromEntries(definition.questions.map((q) => [q.id, q.abstainBelow])),

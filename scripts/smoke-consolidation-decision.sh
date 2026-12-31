@@ -34,7 +34,8 @@
 #       dated note is sent as older whatever the set's order (C9g); a held-out set outside the repository runs by its
 #       absolute path and records by place (C9h); every request's state is core's, masked and bounded with its label
 #       line (C9i); a digest that changes between passes stops the run (C9j); a --definition that disagrees with the
-#       set's is refused (C9k).
+#       set's is refused (C9k); every record, consolidation and learning alike, carries the server's version from its
+#       pass's header, null when /api/version can't be read (C9l).
 #   C10. --choose-bands: each question's band from calibration records, the same as the rule over them; refused: a
 #        record of another set, an acceptance set (C10b), the same record twice by path, bytes, or digest and start
 #        time (C10c), a record whose answers don't read (C10d), a record of another Definition (C10e), of another kind
@@ -68,7 +69,8 @@ import {
   CONSOLIDATION_BAND_GRID, CONSOLIDATION_CLASSES, chooseConsolidationBand, consolidationBandsFromRecords, consolidationBandsOf, consolidationBar,
   consolidationOutcomes, consolidationReported, consolidationTotals,
 } from "./scripts/probe-score.mjs";
-import { startSystemOneStub, choiceAnswer, DEFAULT_TAGS } from "./scripts/stub-systemone.mjs";
+import { createServer } from "node:http";
+import { startSystemOneStub, choiceAnswer, defaultAnswer, handleOllamaDecisionRoutes, DEFAULT_TAGS, STUB_OLLAMA_VERSION } from "./scripts/stub-systemone.mjs";
 
 const {
   MEMORY_PAIR_DEFINITION: PAIR, MEMORY_STALE_DEFINITION: STALE, MEMORY_CONSOLIDATION_FEATURE, consolidationMeasuredLive,
@@ -311,7 +313,7 @@ const runNode = (args, env = {}, cwd = process.cwd()) => new Promise((resolve) =
 // The probe runs in a copy of the scripts (no .git: a record there names commit null and dirty null) over this tree's
 // built packages, against a stub whose answers the rows set.
 const copy = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "probe-tree");
-for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-set-hash.mjs", "scripts/check-consolidation-sets.mjs", "scripts/probe-sets/memory-pair.json", "scripts/probe-sets/memory-stale.json", "scripts/calibration-sets/memory-pair.json", "scripts/calibration-sets/memory-stale.json"]) {
+for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-set-hash.mjs", "scripts/check-consolidation-sets.mjs", "scripts/probe-sets/learning.json", "scripts/probe-sets/memory-pair.json", "scripts/probe-sets/memory-stale.json", "scripts/calibration-sets/memory-pair.json", "scripts/calibration-sets/memory-stale.json"]) {
   fs.mkdirSync(path.dirname(path.join(copy, f)), { recursive: true });
   fs.copyFileSync(f, path.join(copy, f));
 }
@@ -350,7 +352,7 @@ const stub = await startSystemOneStub({
   respond: ({ state }) => (mode === "error" && String(state.memory ?? "").includes(sets.stale.cases[3].note.text) ? { status: 400, text: "{}" } : undefined),
   answer: ({ state, id, question }) => {
     const { set, c } = caseOf(state);
-    if (!c) return question.type === "noul" ? { noul: 0.95 } : choiceAnswer(question, "compatible", 0.9);
+    if (!c) return defaultAnswer({ question });
     if (mode === "default") return question.type === "noul" ? { noul: 0.95 } : choiceAnswer(question, "compatible", 0.9);
     let a = goldAnswers(set, c)[id];
     if (mode === "flip" && c.id === sets.pair.cases[0].id && id === "relation") {
@@ -455,6 +457,30 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   const mismatch = await probe(["--definition", "memory-stale", "--set", "scripts/probe-sets/memory-pair.json"]);
   if (mismatch.code === 0 || !/the set's definition is memory_pair; --definition says memory-stale/.test(mismatch.out) || /^header /m.test(mismatch.out))
     bad.push("C9k a --definition that disagrees with the set's Definition is refused before anything is asked: " + JSON.stringify({ code: mismatch.code, tail: mismatch.out.slice(-300) }));
+  // C9l. Every record carries the server's version from its pass's header: a consolidation record and a learning record
+  // carry what the stub's /api/version serves, and a server whose version can't be read gives null, the key still written.
+  const learnDir = recordDir("c9-learning");
+  await probe(["--set", "scripts/probe-sets/learning.json", "--record", learnDir]);
+  const noVersionPort = Number(process.env.CONSOLIDATION_STUB_PORT) + 2;
+  const noVersion = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (d) => chunks.push(d));
+    req.on("end", () => {
+      if ((req.url ?? "").startsWith("/api/version")) { res.writeHead(404, { "content-type": "application/json" }); res.end("{}"); return; }
+      if (!handleOllamaDecisionRoutes(req, Buffer.concat(chunks), res, { answer: defaultAnswer })) { res.writeHead(404); res.end(); }
+    });
+  });
+  await new Promise((resolve) => noVersion.listen(noVersionPort, "127.0.0.1", resolve));
+  const nvDir = recordDir("c9-no-version");
+  await runNode(["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${noVersionPort}`, "--model", "tev1:latest", "--set", "scripts/probe-sets/memory-stale.json", "--record", nvDir], noGit, copy);
+  await new Promise((resolve) => noVersion.close(resolve));
+  const firstRecord = (d) => { const names = filesIn(d); return names.length ? read(path.join(d, names[0])) : null; };
+  const pairRecord = firstRecord(dir);
+  const learnRecord = firstRecord(learnDir);
+  const nvRecord = firstRecord(nvDir);
+  if (pairRecord?.ollamaVersion !== STUB_OLLAMA_VERSION || learnRecord?.ollamaVersion !== STUB_OLLAMA_VERSION || learnRecord?.definition?.name !== "memory_decision"
+    || !nvRecord || !Object.hasOwn(nvRecord, "ollamaVersion") || nvRecord.ollamaVersion !== null)
+    bad.push("C9l every record carries the server's version, null when it can't be read: " + JSON.stringify({ pair: pairRecord?.ollamaVersion, learning: learnRecord?.ollamaVersion, learningDefinition: learnRecord?.definition?.name, noVersion: nvRecord ? (Object.hasOwn(nvRecord, "ollamaVersion") ? nvRecord.ollamaVersion : "missing") : "no record", served: STUB_OLLAMA_VERSION }));
 }
 
 // C12. The held-out mode of the set checker, on files outside the repository.

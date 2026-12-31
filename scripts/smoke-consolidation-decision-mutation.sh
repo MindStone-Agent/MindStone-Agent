@@ -123,6 +123,7 @@ MP14 --choose-bands takes a record of another kind|scripts/probe-decision.mjs|  
 MP15 --choose-bands takes a short digest|scripts/probe-decision.mjs|    if (typeof record.digest !== "string" {PIPE}{PIPE} !/^[0-9a-f]{64}$/.test(record.digest)) refuse(|    if (false) refuse(|C10g a record whose digest isn't the full 64 hex is refused
 MP17 --choose-bands checks a stale set against the pair calibration file|scripts/probe-decision.mjs|"..", CALIBRATION_SETS[definition.name]);|"..", CALIBRATION_SETS.memory_pair);|C10h a stale calibration run is taken
 MP18 --choose-bands counts a re-serialized run twice|scripts/probe-decision.mjs|    if (typeof record.startedAt !== "string" {PIPE}{PIPE} seenRuns.has(runKey)) refuse(|    if (false) refuse(|C10c a re-serialized copy of a run is refused
+MP19 the record writer drops the server's version|scripts/probe-decision.mjs|        ollamaVersion: typeof h.ollamaVersion === "string" ? h.ollamaVersion : null,\n||C9l every record carries the server's version
 MP16 passes on two digests compared|scripts/probe-decision.mjs|    if (pass > 1 && identity.digest !== firstDigest) {|    if (false) {|C9j a digest that changes between passes stops the run
 EOT
 
