@@ -785,6 +785,8 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   const run13d = await runNode13d(["--set", set13d]);
   const one13d = await runNode13d(["--definition", "learning", "--owner", "> QUOTED-13D only a quote", "--reply", "Noted."]);
   await stub13d.close();
+  // The two cases' lines as the runner printed them, kept in the log whether the row passes or not.
+  console.log("D13d case lines: " + JSON.stringify(run13d.out.split("\n").filter((l) => / (quote-only|typed-beside-quote) \[/.test(l))));
   if (!/^(PASS|FAIL) quote-only \[residual\] outcome skipped \(no_typed_words\); kept \[\]/m.test(run13d.out) || !/^(PASS|FAIL) typed-beside-quote \[residual\] outcome kept;/m.test(run13d.out)
     || seen13d.some((st) => st.includes("QUOTED-13D")) || !seen13d.some((st) => st.includes("My notebook is green.")) || !/skipped: no_typed_words/.test(one13d.out))
     bad.push("D13d the runner asks nothing about a case of quoted lines only, and never sends a quoted line: " + JSON.stringify({ cases: run13d.out.split("\n").filter((l) => / (quote-only|typed-beside-quote) \[/.test(l)), one: one13d.out.slice(-200), quotedSent: seen13d.filter((st) => st.includes("QUOTED-13D")).length }));
