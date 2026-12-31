@@ -79,7 +79,8 @@ const ollamaTag = (name: string): string => {
  * is named on the configured model's provider, with the digest it was measured at, since the name alone doesn't make a
  * model supported. When the configured model already names the measured tag (provider/nimble:latest) on another digest,
  * setting it again changes nothing, and pulling the tag fetches its newest weights, not the measured ones: the fix
- * then names the digest it has and the measured one, and says learning stays off on it until that digest is measured.
+ * then names the digest it has and the measured one, and says learning stays off on it until that digest is measured;
+ * or, when its digest couldn't be read, says so, and that each turn is skipped until it reads as the measured one.
  * Undefined when no model is measured for learning. `sameTag` says which of the two it is.
  */
 export function learningUnsupportedFix(
@@ -93,10 +94,18 @@ export function learningUnsupportedFix(
   if (!tag || !measured12) return undefined;
   const name = `${decision.providerId}/${decision.model}`;
   if (ollamaTag(decision.model) === ollamaTag(tag)) {
-    const has = status.state === "unsupported" ? `its digest ${status.digest.slice(0, 12)}` : "its digest, which couldn't be read,";
+    // Its digest when it was read (unsupported). Unread (a failed read, a model the server doesn't list, or one served
+    // remotely), it may still be the measured one: the turn is skipped, and learning runs once it reads as measured.
+    const has = status.state === "unsupported" ? status.digest.slice(0, 12) : undefined;
+    if (has === undefined) {
+      return {
+        sameTag: true,
+        text: `${name} already names ${tag}, but its digest couldn't be read, so learning skips each turn until it reads as the measured one (${measured12}); setting the same model again changes nothing`,
+      };
+    }
     return {
       sameTag: true,
-      text: `${name} already names ${tag}, but ${has} isn't the measured one (${measured12}), so learning stays off on it until that digest is measured; setting the same model again changes nothing`,
+      text: `${name} already names ${tag}, but its digest ${has} isn't the measured one (${measured12}), so learning stays off on it until that digest is measured; setting the same model again changes nothing`,
     };
   }
   return {

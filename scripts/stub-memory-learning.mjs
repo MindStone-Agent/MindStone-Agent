@@ -108,6 +108,7 @@ function decisionAnswer({ state, id, question }) {
 
 export const REPULLED_DIGEST = `5eed${"0".repeat(60)}`;
 const REPULLED_TAGS = DEFAULT_TAGS.map((t) => (t.name === "nimble:latest" ? { ...t, digest: REPULLED_DIGEST } : t));
+const UNLISTED_TAGS = DEFAULT_TAGS.filter((t) => t.name !== "nimble:latest");
 const decisionOptions = {
   answer: decisionAnswer,
   needs: learningNeeds,
@@ -144,11 +145,14 @@ const server = createServer((req, res) => {
     // Buffers joined, so a multi-byte character split across chunks stays whole and the raw length is measured.
     const raw = Buffer.concat(chunks);
     const body = raw.toString("utf-8");
-    // /repulled/...: the same decision routes as a second Ollama server whose nimble:latest is other weights (a re-pull),
-    // listed under a digest the measured-digest table doesn't have (G19).
-    if (req.url?.startsWith("/repulled/")) {
-      req.url = req.url.slice("/repulled".length);
-      if (handleOllamaDecisionRoutes(req, raw, res, { ...decisionOptions, tags: REPULLED_TAGS })) return;
+    // /repulled/... and /unlisted/...: the same decision routes as two more Ollama servers (G19): one whose nimble:latest
+    // is other weights (a re-pull), listed under a digest the measured-digest table doesn't have; one that lists no
+    // nimble at all, so its digest can't be read (it still answers on /v1/systemone).
+    for (const [prefix, tags] of [["/repulled", REPULLED_TAGS], ["/unlisted", UNLISTED_TAGS]]) {
+      if (req.url?.startsWith(`${prefix}/`)) {
+        req.url = req.url.slice(prefix.length);
+        if (handleOllamaDecisionRoutes(req, raw, res, { ...decisionOptions, tags })) return;
+      }
     }
     if (handleOllamaDecisionRoutes(req, raw, res, decisionOptions)) return;
     if (req.method === "GET" && req.url?.startsWith("/v1/models")) {

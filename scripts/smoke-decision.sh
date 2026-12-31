@@ -913,6 +913,14 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   const again = await runIn(learningArgs(rec.port, "--record", recDir, "--log", againLog));
   if (again.code !== 3 || !/a record for pass 1 is already at .*-run1\.json; nothing is overwritten/.test(again.out) || /^summary \(|^header /m.test(again.out) || readRec(recDir, 1).text !== r1.text || fs.existsSync(againLog))
     bad.push("D13e --record into a folder holding the pass's record stops before anything is asked: " + JSON.stringify({ code: again.code, log: fs.existsSync(againLog), out: again.out.slice(-300) }));
+  // --repeat 2 into a folder holding pass 2's record alone: refused before pass 1 is asked or logged (pass 1 checks
+  // every pass's record), with no --log created.
+  const onlyRun2 = dirIn("d13e-run2");
+  fs.copyFileSync(path.join(recDir, recName(2)), path.join(onlyRun2, recName(2)));
+  const run2Log = path.join(repo, "..", "d13e-run2.jsonl");
+  const run2Again = await runIn(learningArgs(rec.port, "--repeat", "2", "--record", onlyRun2, "--log", run2Log));
+  if (run2Again.code !== 3 || !/a record for pass 2 is already at .*-run2\.json; nothing is overwritten/.test(run2Again.out) || /^header /m.test(run2Again.out) || fs.existsSync(run2Log) || JSON.stringify(filesIn(onlyRun2)) !== JSON.stringify([recName(2)]))
+    bad.push("D13e --repeat into a folder holding a later pass's record stops before pass 1 is asked: " + JSON.stringify({ code: run2Again.code, log: fs.existsSync(run2Log), files: filesIn(onlyRun2), out: run2Again.out.slice(-300) }));
   // --log names a file already there: refused before anything is asked, its bytes as they were.
   const keptLog = path.join(repo, "..", "d13e-kept.jsonl");
   fs.writeFileSync(keptLog, "KEEP-13E-LOG\n");
@@ -941,7 +949,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   const plantedSet = path.join(repo, "..", "d13e-planted.json");
   fs.writeFileSync(plantedSet, "PLANTED-13E-SECRET not a set\n");
   const plantedRun = await runIn(["--base", "http://127.0.0.1:1", "--model", "tev1:latest", "--set", plantedSet]);
-  if (plantedRun.code !== 2 || !/can't read --set .*d13e-planted\.json \(not JSON\)/.test(plantedRun.out) || /PLANTED-13E/.test(plantedRun.out))
+  if (plantedRun.code !== 2 || !/can't read --set .*d13e-planted\.json \(not JSON\)/.test(plantedRun.out) || /PLANTED/.test(plantedRun.out))
     bad.push("D13e a --set that isn't JSON is refused by name, without its content: " + JSON.stringify({ code: plantedRun.code, out: plantedRun.out.slice(-300) }));
   // D13f: --from-log rebuilds the records of a run already scored from its own --log, with no model call, and they are
   // byte for byte what --record wrote in that run. Any refusal (a Definition hash that isn't the log's, uncommitted
@@ -1059,7 +1067,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     fs.writeFileSync(notLog, `${JSON.stringify(logLines[0])}\nPLANTED-13F-SECRET is not a line of a log\n`);
     const d2 = dirIn("notlog");
     const r2 = await runIn(["--from-log", notLog, "--record", d2]);
-    if (r2.code !== 3 || !/can't read .*d13f-notlog\.jsonl \(line 2 of it isn't JSON\)/.test(r2.out) || /PLANTED-13F/.test(r2.out) || filesIn(d2).length) bad.push("D13f a log line that isn't JSON is refused by its number, without its text: " + JSON.stringify({ code: r2.code, out: r2.out.slice(-300) }));
+    if (r2.code !== 3 || !/can't read .*d13f-notlog\.jsonl \(line 2 of it isn't JSON\)/.test(r2.out) || /PLANTED/.test(r2.out) || filesIn(d2).length) bad.push("D13f a log line that isn't JSON is refused by its number, without its text: " + JSON.stringify({ code: r2.code, out: r2.out.slice(-300) }));
   }
   // A record already in --record is never overwritten: pass 2's file is there, so nothing is written, pass 1 included,
   // and the file there is left as it was.

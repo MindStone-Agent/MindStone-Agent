@@ -363,7 +363,7 @@ if (arg("from-log")) {
   if (!head.ok || !status.ok) refuse("this checkout isn't a git tree, so the bands can't be tied to a commit");
   if (status.out !== "") refuse("this checkout has uncommitted changes");
   // The log, capped (readCapped): a refusal names the file and why, never a line of it. Below, a refusal names the pass
-  // and the field, never the value the log holds there.
+  // and the field, never the value the log holds there, except a refused set's path (its first 200 characters).
   let lines;
   try {
     const text = readCapped(arg("from-log"), LOG_MAX_BYTES).toString("utf8");
@@ -418,7 +418,7 @@ if (arg("from-log")) {
     } catch {
       real = undefined;
     }
-    if (!real || !real.startsWith(`${setsDir}${sep}`)) refuse(`the log's set ${printable(setFile)} isn't a file in this checkout's scripts/probe-sets; give the set the run used with --set`);
+    if (!real || !real.startsWith(`${setsDir}${sep}`)) refuse(`the log's set ${printable(setFile.slice(0, 200))} isn't a file in this checkout's scripts/probe-sets; give the set the run used with --set`);
   }
   const bandOf = Object.fromEntries(live.questions.map((q) => [q.id, q.abstainBelow]));
   // Every pass is checked before any record is written: a refusal leaves nothing behind.
@@ -664,8 +664,8 @@ if (arg("set")) {
   // changes (untracked files aside), each by its own name, before anything is asked or opened for writing.
   if (recorder) {
     const tree = await gitTree();
-    if (tree.commit === null) {
-      console.error("--record refused: this checkout isn't a git tree, so a record couldn't be tied to a commit; nothing measured");
+    if (tree.commit === null || tree.dirty === null) {
+      console.error("--record refused: this checkout isn't a git tree (or git can't read its status), so a record couldn't be tied to a commit; nothing measured");
       process.exit(3);
     }
     if (tree.dirty) {
@@ -713,7 +713,10 @@ if (arg("set")) {
       set: { file: setFile, sha256: createHash("sha256").update(setBytes).digest("hex"), cases: set.cases.length }, at: new Date().toISOString(),
     };
     // With --record, the pass's record is checked before anything of it is asked or logged (its set, its pass, and no
-    // record already there), so a refusal costs no model time and writes nothing.
+    // record already there), so a refusal costs no model time and writes nothing. Pass 1 also checks every later pass's
+    // record (under the digest read now), so a record already there for any pass refuses the run before anything is
+    // logged; a later pass is checked again at its own header.
+    if (recorder && pass === 1) for (let later = 2; later <= repeat; later += 1) recorder.prepare({ ...h, pass: later }, setFile);
     if (recorder) recorder.prepare(h, setFile);
     console.log(`header ${JSON.stringify(h)}`);
     log(h);

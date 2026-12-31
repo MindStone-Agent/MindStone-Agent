@@ -283,7 +283,9 @@ node --input-type=module -e '
 import { startSystemOneStub, DEFAULT_TAGS } from "./scripts/stub-systemone.mjs";
 const tags = DEFAULT_TAGS.map((t) => (t.name === "nimble:latest" ? { ...t, digest: `5eed${"0".repeat(60)}` } : t));
 const { port } = await startSystemOneStub({ tags });
-process.stdout.write(`${JSON.stringify({ port })}\n`);
+// A server that lists no nimble: the probe still answers, and the digest is unread.
+const unlisted = await startSystemOneStub({ tags: DEFAULT_TAGS.filter((t) => t.name !== "nimble:latest") });
+process.stdout.write(`${JSON.stringify({ port, unlisted: unlisted.port })}\n`);
 ' >"$TMP_DIR/repulled.json" &
 repulled_pid=$!
 trap 'kill "$systemone_pid" "$repulled_pid" >/dev/null 2>&1 || true; rm -rf "$TMP_DIR"' EXIT
@@ -295,6 +297,14 @@ grep -q "Learning from conversations is off for this decision model" <<<"$line"
 grep -q "for ollama/nimble:latest digest 5eed00000000 has not passed learning's measurement (measured: nimble:latest 6aa3fde96874)" <<<"$line"
 grep -q "Fix: ollama/nimble:latest already names nimble:latest, but its digest 5eed00000000 isn't the measured one (6aa3fde96874), so learning stays off on it until that digest is measured; setting the same model again changes nothing" <<<"$line"
 if grep -Eq "ollama pull|set routing\.backgroundDecisionModel to" <<<"$line"; then echo "FAIL: (learning) the same tag on other weights is told to set it again, or to pull it"; exit 1; fi
+# nimble:latest with its digest unread (the server lists no nimble): the fix says the digest couldn't be read and that
+# each turn is skipped until it reads as the measured one, not that it isn't the measured one.
+UNLISTED_PORT="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).unlisted)' "$TMP_DIR/repulled.json")"
+SYSTEMONE_PORT="$UNLISTED_PORT" set_decision "ollama/nimble:latest"
+line="$(learning_line)"; printf '%s\n' "$line"
+grep -q "Learning from conversations is off for this decision model" <<<"$line"
+grep -q "Fix: ollama/nimble:latest already names nimble:latest, but its digest couldn't be read, so learning skips each turn until it reads as the measured one (6aa3fde96874); setting the same model again changes nothing" <<<"$line"
+if grep -Eq "isn't the measured one|ollama pull|set routing\.backgroundDecisionModel to" <<<"$line"; then echo "FAIL: (learning) an unread digest is called another one, or the fix sets or pulls"; exit 1; fi
 kill "$repulled_pid" >/dev/null 2>&1 || true
 trap 'kill "$systemone_pid" >/dev/null 2>&1 || true; rm -rf "$TMP_DIR"' EXIT
 set_decision "ollama/llama3.2:3b"

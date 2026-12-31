@@ -30,8 +30,8 @@
 #        outside comments (a // or /* inside a string or a regex literal opens none) it names no fetch, undici,
 #        XMLHttpRequest or WebSocket, and no http, https, http2, net, tls, dgram or undici module (bare or node:). This
 #        catches an accidental second reader; out of its scope are a name built from pieces (globalThis["fe" + "tch"]),
-#        a request made by a subprocess (the runner runs git through child_process), and a regex literal right after a
-#        ")" or "}", which it reads as a division.
+#        a request made by a subprocess (the runner runs git through child_process), a regex literal right after a ")"
+#        (read as a division), and a division right after a "}" (read as a regex).
 #   MD6. The version reader (readModelServerVersion): the decisions' server root, a 2xx only, no redirect followed, and
 #        the version read as data (a short printable string); not ok, with the reason, otherwise.
 # Binds no fixed port.
@@ -253,8 +253,9 @@ const table = [entryOf()];
   // through core's readers, and a decision's through runDecision). Comments are left out; strings, regex literals and
   // code are not (a // or /* inside a regex, its class included, opens no comment). This catches an accidental second
   // reader; out of its scope are a name built from pieces (globalThis["fe" + "tch"]), a request made by a subprocess
-  // (the runner runs git through child_process), and a regex literal right after a ")" or "}" (read as a division, as
-  // in "if (x) /re/.test(s)"), which could hide the code after it up to the next "/".
+  // (the runner runs git through child_process), a regex literal right after a ")" (read as a division, as in
+  // "if (x) /re/.test(s)", which could hide the code after it up to the next "/"), and a division right after a "}"
+  // (read as a regex).
   // A "/" opens a regex literal where a value is expected: at the start, after an operator or opening punctuation, or
   // after a keyword that takes a value; after a name, a number, ")" or "]" it is a division.
   const regexCanStart = (before) => {
@@ -312,8 +313,8 @@ const table = [entryOf()];
     ["const half = total / 2; const r = fetch; // a / b", '["fetch"]'],
     ["const q = (a + b) / 2 / c; fetch(u);", '["fetch"]'],
     ["return /[/*]/.test(s) && fetch;", '["fetch"]'],
-    // A "/" inside a class doesn't end the regex: read as its end, the quote after it would open a string.
-    ["const re = /[\"/']/; fetch(u);", '["fetch"]'],
+    // A "/" inside a class doesn't end the regex: read as its end, the "/*" after it would open a comment and hide the rest.
+    ["const re = /[//*]/; fetch(u);", '["fetch"]'],
   ];
   for (const [text, want] of cases) if (JSON.stringify(sinksIn(text)) !== want) bad.push("MD5 the network-primitive check reads " + JSON.stringify(text) + " as " + JSON.stringify(sinksIn(text)) + ", not " + want);
   const sinks = sinksIn(src);

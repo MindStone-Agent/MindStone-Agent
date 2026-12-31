@@ -590,7 +590,9 @@ const result = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + 
 const plain = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "plain", { name: "Plain chat server", baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "chat" }] });
 // An Ollama server whose nimble:latest is other weights (the /repulled routes of the stub, G19): the same tag, another digest.
 const repulled = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "repulled", { name: "Ollama re-pulled", baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/repulled/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "chat" }] });
-if (!result.wrote || !plain.wrote || !repulled.wrote) { console.error("could not register the stub providers: " + (result.error ?? plain.error ?? repulled.error)); process.exit(1); }'
+// One that lists no nimble (the /unlisted routes): the same tag, its digest unread.
+const unlisted = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "unlisted", { name: "Ollama unlisted", baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/unlisted/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "chat" }] });
+if (!result.wrote || !plain.wrote || !repulled.wrote || !unlisted.wrote) { console.error("could not register the stub providers: " + (result.error ?? plain.error ?? repulled.error ?? unlisted.error)); process.exit(1); }'
 node -e '
 const fs = require("fs"); const root = process.env.MINDSTONE_AGENT_RUNTIME_DIR; const p = root + "/mindstone/config.json";
 const c = JSON.parse(fs.readFileSync(p, "utf8"));
@@ -1094,6 +1096,17 @@ if (e19r?.metadata?.outcome !== "skipped_unsupported_model" || e19r.metadata.dig
   bad.push("G19 the measured tag on other weights: the event names both digests and sets nothing: " + JSON.stringify({ m: e19r?.metadata, text: e19r?.text, sent: sent19r.length }));
 const doctor19r = doctor().replace(/\n\s+/g, " ");
 if (!doctor19r.includes(`Fix: ${fix19r}`) || /ollama pull|Fix: set routing\.backgroundDecisionModel to repulled/.test(doctor19r)) bad.push("G19 doctor, the measured tag on other weights: " + doctor19r.split(/(?=\[)/).filter((l) => l.includes("earning")).join(" | "));
+// G19, the measured tag with its digest unread: unlisted/nimble:latest names the measured tag, and its server lists no
+// nimble (a failed read, as for a model served remotely): the event says the digest couldn't be read and that each turn
+// is skipped until it reads as the measured one, not that it isn't the measured one.
+setConfig((c) => { c.routing.backgroundDecisionModel = "unlisted/nimble:latest"; });
+const before19u = records().length;
+const g19u = await chat("LEARN-FACT the owner's kayak is yellow");
+const e19u = await waitDecision(g19u.conv);
+const sent19u = records().slice(before19u).filter((r) => r.role === "decision");
+const fix19u = "unlisted/nimble:latest already names nimble:latest, but its digest couldn't be read, so learning skips each turn until it reads as the measured one (6aa3fde96874); setting the same model again changes nothing";
+if (e19u?.metadata?.outcome !== "skipped_unsupported_model" || e19u.metadata.support !== "unreadable" || e19u.metadata.fix !== fix19u || "suggestedName" in e19u.metadata || /isn't the measured one|stays off/.test(e19u.text ?? "") || sent19u.length)
+  bad.push("G19 the measured tag with its digest unread: the event says it couldn't be read, and sets nothing: " + JSON.stringify({ m: e19u?.metadata, text: e19u?.text, sent: sent19u.length }));
 setConfig((c) => { c.routing.backgroundDecisionModel = "stub/decider"; });
 const doctor19b = doctor().replace(/\n\s+/g, " ");
 if (!/Learning from conversations is on[^\n]*digest 6aa3fde96874 passed learning's measurement \(nimble:latest, measured 2026-12-30 at commit f4986d0b366b\)/.test(doctor19b)) bad.push("G19 doctor, a measured digest: " + doctor19b.split(/(?=\[)/).filter((l) => l.includes("earning")).join(" | "));
