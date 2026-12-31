@@ -916,10 +916,13 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   // --repeat 2 into a folder holding pass 2's record alone: refused before pass 1 is asked or logged (pass 1 checks
   // every pass's record), with no --log created.
   const onlyRun2 = dirIn("d13e-run2");
-  fs.copyFileSync(path.join(recDir, recName(2)), path.join(onlyRun2, recName(2)));
+  // A placeholder under pass 2's name (the runner only checks the name is taken), so the row holds whatever the runs
+  // above wrote: a mutant that renames the records still reaches the FAIL lines.
+  const run2There = path.join(onlyRun2, recName(2));
+  fs.writeFileSync(run2There, "KEEP-13E-RUN2\n");
   const run2Log = path.join(repo, "..", "d13e-run2.jsonl");
   const run2Again = await runIn(learningArgs(rec.port, "--repeat", "2", "--record", onlyRun2, "--log", run2Log));
-  if (run2Again.code !== 3 || !/a record for pass 2 is already at .*-run2\.json; nothing is overwritten/.test(run2Again.out) || /^header /m.test(run2Again.out) || fs.existsSync(run2Log) || JSON.stringify(filesIn(onlyRun2)) !== JSON.stringify([recName(2)]))
+  if (run2Again.code !== 3 || !/a record for pass 2 is already at .*-run2\.json; nothing is overwritten/.test(run2Again.out) || /^header /m.test(run2Again.out) || fs.existsSync(run2Log) || JSON.stringify(filesIn(onlyRun2)) !== JSON.stringify([recName(2)]) || fs.readFileSync(run2There, "utf8") !== "KEEP-13E-RUN2\n")
     bad.push("D13e --repeat into a folder holding a later pass's record stops before pass 1 is asked: " + JSON.stringify({ code: run2Again.code, log: fs.existsSync(run2Log), files: filesIn(onlyRun2), out: run2Again.out.slice(-300) }));
   // --log names a file already there: refused before anything is asked, its bytes as they were.
   const keptLog = path.join(repo, "..", "d13e-kept.jsonl");
@@ -943,7 +946,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   const noGitDir = dirIn("nogit-records");
   const noGitLog = path.join(repo, "..", "d13e-nogit.jsonl");
   const noGitRun = await runAt(noGit, learningArgs(1, "--record", noGitDir, "--log", noGitLog));
-  if (noGitRun.code !== 3 || !/--record refused: this checkout isn't a git tree, so a record couldn't be tied to a commit/.test(noGitRun.out) || /uncommitted/.test(noGitRun.out) || filesIn(noGitDir).length || fs.existsSync(noGitLog))
+  if (noGitRun.code !== 3 || !/--record refused: this checkout isn't a git tree \(or git can't read its status\), so a record couldn't be tied to a commit/.test(noGitRun.out) || /uncommitted/.test(noGitRun.out) || filesIn(noGitDir).length || fs.existsSync(noGitLog))
     bad.push("D13e --record refuses a checkout that isn't a git tree, by that name, before anything is asked: " + JSON.stringify({ code: noGitRun.code, files: filesIn(noGitDir), log: fs.existsSync(noGitLog), out: noGitRun.out.slice(-300) }));
   // A file that isn't JSON given as --set: refused by name, without a word of it (the parser's message quotes it).
   const plantedSet = path.join(repo, "..", "d13e-planted.json");
