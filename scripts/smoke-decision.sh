@@ -854,7 +854,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   fs.mkdirSync(recIdx, { recursive: true });
   const recName = (pass) => `probe-sets-learning-7e5700000000-${MEMORY_DECISION_DEFINITION.hash.slice(0, 12)}-run${pass}.json`;
   // --record refuses a tree with uncommitted changes, so these rows need the changes committed (a copy with no .git,
-  // as the mutation checks run, records with dirty null): said once, plainly, instead of every row failing.
+  // as the mutation checks run, records with dirty null): the cause is said once, plainly, ahead of the rows it fails.
   if (headStatus) bad.push("D13e --record needs this checkout's tracked changes committed first (git status shows changes): commit, then run smoke:decision");
   const recRun = await run13({ port: rec.port, args: ["--repeat", "2", "--record", recDir] });
   const recIndexRun = await run13({ port: rec.port, args: ["--record", recIdx, "--record-keys", "index"] });
