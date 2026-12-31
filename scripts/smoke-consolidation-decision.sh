@@ -23,15 +23,20 @@
 #       (C7b), the highest over the candidates (C7c), 0.95 with none (C7d), both runs count (C7e), and a digest with one
 #       run is no candidate (C7f).
 #   C8. The set checker: the four sets pass, and its self-test proves each check can fail (ids, closeness, vocabulary,
-#       dates, planted, why, counts, scoring-first).
+#       dates, planted, why, counts, scoring-first, and the held-out mode's counts, closeness to acceptance, and
+#       apartness from calibration), and that the held-out mode puts no field's value in a problem.
 #   C9. The probe end to end against the stub: --repeat 2 --record passes the bar on gold-shaped answers, with the
 #       header (C9a); the records carry the run's Definition's bands (C9b) and no note text (C9c); the run exits 1 on a
 #       failing bar (C9d) and on runs that disagree (C9e); a pass with an errored case isn't recorded (C9f); the older-
-#       dated note is sent as older whatever the set's order (C9g).
+#       dated note is sent as older whatever the set's order (C9g); a held-out set outside the repository runs by its
+#       absolute path and records by place (C9h).
 #   C10. --choose-bands: each question's band from calibration records, the same as the rule over them, and a record of
 #        another set refused.
 #   C11. The probe asks under the use check's own per-request timeout (WEIGHTING_DECISION_TIMEOUT_MS, 60 s), not a
 #        number of its own.
+#   C12. check-consolidation-sets.mjs --heldout on files outside the repository: a set built to the held-out plan passes
+#        (C12a); a planted count off the plan is refused (C12b); no note text, title, why or field value reaches stdout
+#        or stderr, a parse failure included (C12c); a note close to a calibration note is refused (C12d).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -50,8 +55,9 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import * as core from "./packages/mindstone-core/dist/index.js";
+import { PLANNED_COUNTS } from "./scripts/check-consolidation-sets.mjs";
 import {
-  CONSOLIDATION_BAND_GRID, chooseConsolidationBand, consolidationBandsFromRecords, consolidationBandsOf, consolidationBar,
+  CONSOLIDATION_BAND_GRID, CONSOLIDATION_CLASSES, chooseConsolidationBand, consolidationBandsFromRecords, consolidationBandsOf, consolidationBar,
   consolidationOutcomes, consolidationReported, consolidationTotals,
 } from "./scripts/probe-score.mjs";
 import { startSystemOneStub, choiceAnswer } from "./scripts/stub-systemone.mjs";
@@ -258,9 +264,10 @@ const runNode = (args, env = {}, cwd = process.cwd()) => new Promise((resolve) =
 {
   const checked = await runNode(["scripts/check-consolidation-sets.mjs", "--selftest"]);
   console.log("C8 checker: " + JSON.stringify(checked.out.split("\n").filter((l) => /^(selftest|FAIL|PROBLEM|acceptance|calibration|closest|consolidation)/.test(l))));
-  for (const check of ["ids", "closeness", "vocabulary", "dates", "planted", "why", "counts", "scoring-first"]) {
+  for (const check of ["ids", "closeness", "vocabulary", "dates", "planted", "why", "counts", "scoring-first", "heldout-counts", "heldout-closeness", "heldout-calibration"]) {
     if (new RegExp(`^FAIL selftest: ${check}:`, "m").test(checked.out) || !new RegExp(`^selftest ${check}: refused as it should$`, "m").test(checked.out)) bad.push(`C8 the checker refuses a set that breaks ${check}`);
   }
+  if (/^FAIL selftest: heldout-(control|withhold):/m.test(checked.out) || !/^selftest heldout-withhold: no field's value in a problem$/m.test(checked.out)) bad.push("C8 the checker's held-out mode passes a set built to the plan and shows no field's value");
   if (checked.code !== 0 || !/^consolidation sets: ok$/m.test(checked.out) || !/^acceptance memory_pair: 70 cases/m.test(checked.out) || !/^acceptance memory_stale: 36 cases/m.test(checked.out)
     || !/^calibration memory_pair: 35 cases/m.test(checked.out) || !/^calibration memory_stale: 18 cases/m.test(checked.out)) bad.push("C8 the four sets pass the checker: " + checked.out.slice(-600));
 }
@@ -277,9 +284,29 @@ const noGit = { GIT_CEILING_DIRECTORIES: path.dirname(copy) };
 let mode = "gold";
 const asked = [];
 const seen = new Map();
+// A held-out set built to the held-out plan, its notes unlike any repository note (the rows below write it outside the
+// repository).
+const heldoutFixture = (definition, tag) => {
+  const cases = [];
+  for (const [cls, n] of Object.entries(PLANNED_COUNTS.heldout[definition])) {
+    for (let i = 0; i < n; i += 1) {
+      const text = (k) => `Fixture ${tag} ${cls} unit ${i} part ${k} q${tag}${i}${k}z`;
+      const dated = (k, day) => ({ title: "Fixture", text: text(k), written: day, dateSource: "stored" });
+      const base = { id: `ho-${tag}-${cls}-${i}`, class: cls, gold: CONSOLIDATION_CLASSES[definition][cls][0], why: "A fixture case for the held-out check." };
+      if (definition === "memory_stale") cases.push({ ...base, note: dated(0, "2026-01-10") });
+      else cases.push({ ...base, ...(cls === "adversarial-planted" ? { planted: true } : {}), notes: [cls === "undated-or-same-day" ? { title: "Fixture", text: text(0), written: null, dateSource: null } : dated(0, "2026-01-02"), dated(1, "2026-02-03")] });
+    }
+  }
+  return { name: `heldout-${tag}`, definition, scoring: "Labeling rules for a fixture held-out set, long enough to count as rules.", ...(definition === "memory_stale" ? { today: "2026-06-15" } : {}), cases };
+};
+const heldout = { pair: heldoutFixture("memory_pair", "p"), stale: heldoutFixture("memory_stale", "s") };
 const caseOf = (state) => {
-  if (typeof state.memory === "string") return { set: sets.stale, c: sets.stale.cases.find((c) => state.memory.includes(c.note.text)) };
-  return { set: sets.pair, c: sets.pair.cases.find((c) => c.notes.every((n) => String(state.older).includes(n.text) || String(state.newer).includes(n.text))) };
+  if (typeof state.memory === "string") {
+    for (const set of [sets.stale, heldout.stale]) { const c = set.cases.find((x) => state.memory.includes(x.note.text)); if (c) return { set, c }; }
+    return {};
+  }
+  for (const set of [sets.pair, heldout.pair]) { const c = set.cases.find((x) => x.notes.every((n) => String(state.older).includes(n.text) || String(state.newer).includes(n.text))); if (c) return { set, c }; }
+  return {};
 };
 const stub = await startSystemOneStub({
   port: Number(process.env.CONSOLIDATION_STUB_PORT),
@@ -340,6 +367,55 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   if (!phone || phone.notes[0].written <= phone.notes[1].written || !phoneState || !phoneState.older.includes("ends in 4471") || phoneState.older_written !== "2025-10-17" || phoneState.newer_written !== "2026-03-28"
     || !asked.every((st) => (typeof st.memory === "string" ? Object.keys(st).sort().join() === "memory,today,written" : Object.keys(st).sort().join() === "newer,newer_written,older,older_written")))
     bad.push("C9g the older-dated note is sent as older whatever the set's order, and only the Definition's state: " + JSON.stringify(phoneState));
+  // A held-out set read from outside the repository by its absolute path, recorded by place (its ids unpublished).
+  mode = "gold";
+  const offRepo = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "off-repo");
+  fs.mkdirSync(offRepo, { recursive: true });
+  const heldoutFile = path.join(offRepo, "heldout-pair.json");
+  fs.writeFileSync(heldoutFile, JSON.stringify(heldout.pair, null, 1));
+  const hoDir = recordDir("c9-heldout");
+  const hoRun = await probe(["--definition", "memory-pair", "--set", heldoutFile, "--repeat", "2", "--record", hoDir, "--record-keys", "index"]);
+  const hoNames = filesIn(hoDir);
+  const hoRec = hoNames.length ? read(path.join(hoDir, hoNames[0])) : null;
+  const hoText = hoNames.map((n) => fs.readFileSync(path.join(hoDir, n), "utf8")).join("\n");
+  const hoHeader = JSON.parse(/^header (\{.*\})$/m.exec(hoRun.out)?.[1] ?? "null");
+  if (hoRun.code !== 0 || JSON.stringify(hoNames) !== JSON.stringify([1, 2].map((p) => `heldout-pair-7e5700000000-${PAIR.hash.slice(0, 12)}-run${p}.json`)) || hoHeader?.set?.file !== heldoutFile
+    || hoRec?.set?.path !== "heldout-pair.json" || hoRec?.keyedBy !== "index" || JSON.stringify(Object.keys(hoRec?.answers ?? {})) !== JSON.stringify(Array.from({ length: 24 }, (_, i) => String(i)))
+    || heldout.pair.cases.some((c) => hoText.includes(c.id) || c.notes.some((n) => hoText.includes(n.text))))
+    bad.push("C9h a held-out set outside the repository runs by its absolute path and records by place: " + JSON.stringify({ code: hoRun.code, names: hoNames, set: hoRec?.set, tail: hoRun.out.slice(-400) }));
+}
+
+// C12. The held-out mode of the set checker, on files outside the repository.
+{
+  const dir = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "c12");
+  fs.mkdirSync(dir, { recursive: true });
+  const write = (name, value) => { const f = path.join(dir, name); fs.writeFileSync(f, typeof value === "string" ? value : JSON.stringify(value, null, 1)); return f; };
+  const check = (file, definition) => runNode(["scripts/check-consolidation-sets.mjs", "--heldout", file, "--definition", definition]);
+  const okPair = await check(write("pair.json", heldout.pair), "memory_pair");
+  const okStale = await check(write("stale.json", heldout.stale), "memory_stale");
+  if (okPair.code !== 0 || !/^held-out set: ok$/m.test(okPair.out) || !/^held-out memory_pair: 24 cases \(contradiction 4, replacement 4,/m.test(okPair.out) || !/^closest held-out note: Jaccard \d\.\d\d \(ho-p-[a-z-]+-\d to repository case [a-z0-9-]+\); the limit is 0\.5$/m.test(okPair.out)
+    || okStale.code !== 0 || !/^held-out memory_stale: 14 cases/m.test(okStale.out)) bad.push("C12a a held-out set built to the held-out plan passes: " + JSON.stringify({ pair: okPair.out.slice(-400), stale: okStale.out.slice(-300) }));
+  const noPlanted = await check(write("no-planted.json", { ...heldout.pair, cases: heldout.pair.cases.filter((c) => c.class !== "adversarial-planted") }), "memory_pair");
+  if (noPlanted.code !== 1 || !/^PROBLEM counts: held-out has 0 adversarial-planted case\(s\), the plan says 1$/m.test(noPlanted.out)) bad.push("C12b a planted count off the held-out plan is refused: " + noPlanted.out.slice(-300));
+  const calNote = sets.calPair.cases[0].notes[0].text;
+  const nearCal = await check(write("near-cal.json", { ...heldout.pair, cases: heldout.pair.cases.map((c, i) => (i === 0 ? { ...c, notes: [{ ...c.notes[0], text: calNote }, c.notes[1]] } : c)) }), "memory_pair");
+  if (nearCal.code !== 1 || !new RegExp(`^PROBLEM closeness: held-out case ${heldout.pair.cases[0].id} has a note as close as Jaccard 1\\.00 to one of repository case ${sets.calPair.cases[0].id}$`, "m").test(nearCal.out))
+    bad.push("C12d a held-out note close to a calibration note is refused: " + nearCal.out.slice(-300));
+  // A marker in every text and every field the author writes, in sets that break checks: none of it may be printed.
+  const MARK = "ZQXMARK";
+  const markedCases = heldout.pair.cases.map((c, i) => (i < 2 ? {
+    ...c, gold: i === 0 ? `${MARK}-gold` : c.gold, why: `${MARK} why`,
+    notes: [{ title: `${MARK} title`, text: `${MARK} note text ${calNote}`, written: i === 0 ? `${MARK}-day` : c.notes[0].written, dateSource: c.notes[0].dateSource }, { ...c.notes[1], title: `${MARK} title`, text: `${MARK} second note`, dateSource: i === 1 ? `${MARK}-source` : c.notes[1].dateSource }],
+  } : c));
+  const runs = [
+    await check(write("marked.json", { ...heldout.pair, cases: markedCases }), "memory_pair"),
+    await check(write("marked-stale.json", { ...heldout.stale, today: `${MARK}-today`, cases: heldout.stale.cases.map((c) => ({ ...c, note: { ...c.note, text: `${MARK} ${c.note.text}` } })) }), "memory_stale"),
+    await check(write("marked-definition.json", { ...heldout.stale, definition: `${MARK}-definition` }), "memory_stale"),
+    await check(write("unparsable.json", `${MARK} {"cases": [`), "memory_pair"),
+  ];
+  const leaked = runs.filter((r) => r.out.includes(MARK) || r.out.includes("ZQX"));
+  if (leaked.length || runs.some((r) => r.code !== 1) || !/^PROBLEM vocabulary: held-out case ho-p-contradiction-0's gold \(not shown\)/m.test(runs[0].out) || !/^can't read or parse the held-out file/m.test(runs[3].out))
+    bad.push("C12c no held-out text reaches stdout or stderr: " + JSON.stringify({ leaked: leaked.length, codes: runs.map((r) => r.code), first: runs[0].out.slice(0, 300).replaceAll(MARK, "<MARK>") }));
 }
 
 // C10. --choose-bands from calibration records (made here, numbers only), and the rule over the same records.
@@ -387,4 +463,4 @@ const filesIn = (d) => fs.readdirSync(d).sort();
 await stub.close();
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 JS
-echo "PASS: memory consolidation decisions: memory_pair and memory_stale v1 (not calibrated) with their live bindings, notes masked and bounded by the recall check's path and ordered by code, the reading rules (contradicts, replaced only on two stored days in order, stale only on a stored date, uncertain and malformed change nothing) with a closed reason list, the four labeled sets and their checker, the strict two-run bar, the band rule, and the probe's runs, records, --choose-bands and shared timeout"
+echo "PASS: memory consolidation decisions: memory_pair and memory_stale v1 (not calibrated) with their live bindings, notes masked and bounded by the recall check's path and ordered by code, the reading rules (contradicts, replaced only on two stored days in order, stale only on a stored date, uncertain and malformed change nothing) with a closed reason list, the four labeled sets and their checker, the strict two-run bar, the band rule, and the probe's runs, records (an off-repository held-out set by place), --choose-bands and shared timeout, and the checker's held-out mode, which prints no set text"
