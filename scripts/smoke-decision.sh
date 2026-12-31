@@ -972,7 +972,8 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   // replay runs and gives the same answers by place; without it, it is refused. A --set that is a folder, or over its
   // 4 MiB cap, is refused by name.
   {
-    const offDir = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "d13f-offrepo");
+    // Its own folder: dirIn's output folders are d13f-<name> beside the repo, and one of those must not hold the set.
+    const offDir = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "heldout-source");
     fs.rmSync(offDir, { recursive: true, force: true });
     fs.mkdirSync(offDir);
     const offSet = path.join(offDir, "learning-heldout.json");
@@ -991,7 +992,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     const asBig = await runIn(["--from-log", offLog, "--record", dirIn("offrepo-big"), "--record-keys", "index", "--set", bigSet]);
     if (offRun.code !== 0 || !jo || jo.keyedBy !== "index" || jo.set?.path !== "learning-heldout.json" || JSON.stringify(Object.values(jo.answers)) !== JSON.stringify(Object.values(jd13?.answers ?? {}))
       || offNoSet.code !== 3 || !/the log's set .*learning-heldout\.json isn't a file in this checkout's scripts\/probe-sets; give the set the run used with --set/.test(offNoSet.out) || filesIn(path.join(repo, "..", "d13f-offrepo-noset")).length
-      || asDir.code !== 2 || !/can't read --set .*d13f-offrepo \(not a regular file\)/.test(asDir.out)
+      || asDir.code !== 2 || !/can't read --set .*heldout-source \(not a regular file\)/.test(asDir.out)
       || asBig.code !== 2 || !/can't read --set .*big\.json \(4194305 bytes, over the cap of 4194304\)/.test(asBig.out))
       bad.push("D13f an explicit --set outside the repo replays a held-out log, a log-named one outside scripts/probe-sets is refused, and a --set folder or one over its cap is refused: " + JSON.stringify({ code: offRun.code, files: offFiles, path: jo?.set?.path, out: offRun.out.slice(-300), noSet: offNoSet.out.slice(-200), dir: asDir.out.slice(-200), big: asBig.out.slice(-200) }));
   }
