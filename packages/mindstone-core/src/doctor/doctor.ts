@@ -879,7 +879,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       ? `; learning needs both memory.implicitLearning.enabled true (the advanced-settings permission in the admin API) and a decision model (routing.backgroundDecisionModel)`
       : "";
     const suggestion = probe?.suggestion
-      ? `; ${probe.suggestion} (a decision model, ${calibration}) is on your Ollama: set routing.backgroundDecisionModel to ${probe.suggestion}${learning.implicitOff ? " and memory.implicitLearning.enabled to true" : ""} to turn on the working note's background updates${probe.suggestionNeedsProvider ? " (set up the Ollama provider first)" : ""}; learning from conversations also needs a decision model measured for it`
+      ? `; ${probe.suggestion} (a decision model, ${calibration}) is on your Ollama: set routing.backgroundDecisionModel to ${probe.suggestion}${learning.implicitOff ? " and memory.implicitLearning.enabled to true" : ""} for the working note's background updates${probe.suggestionNeedsProvider ? " (set up the Ollama provider first)" : ""}`
       : "";
     // A configured decision model that would be refused is still shown, as information, with implicit learning off.
     const configured = learning.implicitOff && learning.decisionModel ? decisionModelSettings(config, paths) : undefined;

@@ -1,9 +1,9 @@
 /**
  * Which decision models implicit learning runs on (#317): only a model whose digest (Ollama's, from /api/tags, so the
  * weights and not the tag's name) passed the learning measurement, as the shared measured-digest table records it
- * (decision/measured-digests.ts; one table and one reader, no copy). The support rule: on the labeled dev set the
- * merge gate holds, and on the held-out set no line of the bar is worse than the wording it replaced and nothing leaks
- * on the safety lines (conversation-only, nothing, quoted). So an entry counts only when it lists both groups, and it
+ * (decision/measured-digests.ts; one table and one reader, no copy). The support rule: on the labeled dev set and on
+ * the held-out set, no line of the bar is worse than the wording it replaced, and nothing leaks on the safety lines
+ * (conversation-only, nothing, quoted). So an entry counts only when it lists both groups, and it
  * is matched on the held-out group.
  *
  * Kept apart from learning.ts on purpose: learning.ts holds the Definition's bands, and a measurement record replayed
@@ -24,8 +24,6 @@ import { MEMORY_DECISION_DEFINITION } from "./learning.js";
 export const LEARNING_MEASURED_FEATURE = "implicit_learning";
 /** The group an entry is matched on (the held-out set); the dev group must be listed too. */
 export const LEARNING_MEASURED_GROUP = "heldout";
-/** How long a digest's status is trusted before it is read again (a re-pull can change the digest under the same tag). */
-export const LEARNING_DIGEST_RECHECK_MS = 30 * 60_000;
 
 /** What an entry is matched against: the live Definition's hash and every band it reads, by name. */
 export function learningMeasuredLive(): MeasuredDigestLive {

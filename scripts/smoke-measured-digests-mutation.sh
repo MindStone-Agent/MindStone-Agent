@@ -80,6 +80,8 @@ the version read from a non-2xx answer|packages/mindstone-core/src/decision/mode
 the version request follows a redirect|packages/mindstone-core/src/decision/model.ts|    const answer = await getJson(options.fetchImpl ?? fetch, `${serverRoot}/api/version`, { method: "GET" }, controller.signal);|    const answer = await (options.fetchImpl ?? fetch)(`${serverRoot}/api/version`, { signal: controller.signal }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => undefined) }));
 the version not checked as data|packages/mindstone-core/src/decision/model.ts|    if (typeof version !== "string" {PIPE}{PIPE} version.length === 0 {PIPE}{PIPE} version.length > OLLAMA_VERSION_MAX_CHARS {PIPE}{PIPE} !/^[\x21-\x7e]+$/.test(version)) return|    if (typeof version !== "string") return
 the probe keeps a version reader of its own|scripts/probe-decision.mjs|  const version = await readModelServerVersion({ baseUrl: base }, { timeoutMs: 10_000 });|  const version = await (async () => ({ ok: true, version: "its own" }))();
+the probe builds a request of its own with fetch|scripts/probe-decision.mjs|const base = arg("base", "http://127.0.0.1:11434");\n|const base = arg("base", "http://127.0.0.1:11434");\nconst ownVersion = () => fetch(new URL("/api/version", base));\n
+the probe imports a network module|scripts/probe-decision.mjs|import { readFileSync, writeFileSync } from "node:fs";\n|import { readFileSync, writeFileSync } from "node:fs";\nimport "node:http";\n
 EOT
 
 killed=0

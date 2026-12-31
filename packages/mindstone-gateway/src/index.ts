@@ -2374,8 +2374,8 @@ function decisionModelStatus(config: MindStoneConfig | undefined): Record<string
     calibrated: false,
     calibration: DECISION_NOT_CALIBRATED,
     ...(refused ? { refused: { reason: refused.reason, ...(refused.fix ? { fix: refused.fix } : {}) } } : {}),
-    // Whether learning runs on this model: its digest's status against the measured-digest table, as learning holds it.
-    ...(settings.on && settings.decision ? { learning: learningSupportBody(memoryLearning.heldSupport(settings.decision)) } : {}),
+    // Whether learning runs on this model: its digest's status against the measured-digest table, as last read, and when.
+    ...(settings.on && settings.decision ? { learning: learningSupportBody(memoryLearning.lastSupport(settings.decision)?.status, memoryLearning.lastSupport(settings.decision)?.at) } : {}),
   };
 }
 
@@ -2383,9 +2383,9 @@ function decisionModelStatus(config: MindStoneConfig | undefined): Record<string
 function decisionGateDoctorState(config: MindStoneConfig | undefined): { ok: boolean; refused?: boolean; error?: string; fix?: string; notChecked?: boolean; fromGateway?: boolean; calibrated: false; support?: MeasuredDigestStatus } {
   const settings = memoryLearningSettings(config);
   const held = decisionGate.refusal(settings.decision);
-  // Learning's digest status as learning holds it (none held: not checked).
-  const heldSupport = memoryLearning.heldSupport(settings.decision);
-  const support = heldSupport ? { support: heldSupport } : {};
+  // Learning's digest status as last read (none read yet: not checked).
+  const lastRead = memoryLearning.lastSupport(settings.decision)?.status;
+  const support = lastRead ? { support: lastRead } : {};
   if (held) return { ok: false, refused: true, error: held.reason, ...(held.fix ? { fix: held.fix } : {}), calibrated: false, ...support };
   if (decisionGate.validated(settings.decision)) return { ok: true, fromGateway: true, calibrated: false, ...support };
   return { ok: false, notChecked: true, calibrated: false, ...support };
@@ -6182,7 +6182,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
-    // Learning's digest status is read now when it isn't held, so the answer says whether learning runs on the model.
+    // Learning's digest status is read now, so the answer says whether learning runs on the model at this moment.
     const learningNow = memoryLearningSettings(gateConfig.config);
     if (learningNow.on && learningNow.decision) await memoryLearning.support(learningNow.decision);
     const answer = learnedListAnswer(data.store, { config: gateConfig.config, viewerKey: userId ? consoleUserOwnerKey(userId) : undefined, limit: url.searchParams.get("limit"), before: url.searchParams.get("before"), decisionModel: decisionModelStatus(gateConfig.config) });

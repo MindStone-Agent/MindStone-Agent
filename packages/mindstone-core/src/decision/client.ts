@@ -164,6 +164,25 @@ export type SystemOneCallOptions = {
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/** One /v1/systemone exchange as a decision made it: the HTTP status, the question ids and state keys sent, the raw answer. */
+export type DecisionExchange = { status: number; questions: string[]; state: string[]; response: string };
+
+/**
+ * A fetch for runDecision (its `fetchImpl`) that keeps each exchange for a debugging print, so a caller such as the
+ * probe runner holds no network primitive of its own. The request rules are runDecision's, unchanged.
+ */
+export function decisionExchangeRecorder(): { fetchImpl: typeof fetch; exchanges: DecisionExchange[] } {
+  const exchanges: DecisionExchange[] = [];
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const body = JSON.parse(String(init?.body)) as { questions?: Record<string, unknown>; state?: Record<string, unknown> };
+    const response = await fetch(input, init);
+    const text = await response.clone().text();
+    exchanges.push({ status: response.status, questions: Object.keys(body.questions ?? {}), state: Object.keys(body.state ?? {}), response: text });
+    return response;
+  };
+  return { fetchImpl, exchanges };
+}
+
 /**
  * One /v1/systemone request: checked locally, sent, retried on 429/529 until the deadline. Resolves with the
  * response's `answers` object; throws DecisionError.

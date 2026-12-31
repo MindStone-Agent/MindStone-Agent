@@ -34,7 +34,6 @@ import {
   firstOllamaProvider,
   learningDigestStatus,
   learningSuggestedModel,
-  LEARNING_DIGEST_RECHECK_MS,
   measuredDigestStatusText,
   memoryConversationLabel,
   memoryDecisionFromRun,
@@ -195,13 +194,15 @@ export function decisionErrorText(error: unknown): string {
  * not_measured, unreadable, or not_checked (learning hasn't read it yet); the digest's first 12 hex when known; the
  * measured models; and the model a person can switch to.
  */
-export function learningSupportBody(status: MeasuredDigestStatus | undefined): Record<string, unknown> {
+/** The learned route's word on the digest: the last read's status, and when it was read (`checkedAt`). */
+export function learningSupportBody(status: MeasuredDigestStatus | undefined, at?: number): Record<string, unknown> {
   const suggested = learningSuggestedModel();
   return {
     support: status?.state ?? "not_checked",
     ...(status?.state === "measured" || status?.state === "unsupported" ? { digest: status.digest.slice(0, 12) } : {}),
     ...(status?.state === "unsupported" ? { measured: status.measured } : {}),
     ...(status?.state === "unreadable" ? { reason: redactSecrets(status.reason).slice(0, 300) } : {}),
+    ...(status && at !== undefined ? { checkedAt: new Date(at).toISOString() } : {}),
     ...(suggested ? { suggested } : {}),
   };
 }
@@ -227,12 +228,13 @@ export class MemoryLearningQueue {
   /** The refusal last recorded: a refused model is recorded once, not on every turn. */
   #refusalRecorded: string | undefined;
   /**
-   * Each decision model's digest status for learning (measured, unsupported, not measured, unreadable), keyed by its
-   * server and tag, with when it was read. Whatever the state, it is read again after LEARNING_DIGEST_RECHECK_MS (a re-pull
-   * can change the digest under the same tag) and after a decision failure; another model or server is a new key, read
-   * at once.
+   * Each decision model's last digest status for learning (measured, unsupported, not measured, unreadable), keyed by its
+   * server and tag, with when it was read: for the learned-memory route and doctor to show. Learning never reuses it: the
+   * digest is read before every decision (a re-pull can change it under the same tag), and a failed read is never kept.
    */
-  readonly #support = new Map<string, { status: MeasuredDigestStatus; at: number }>();
+  readonly #lastRead = new Map<string, { status: MeasuredDigestStatus; at: number }>();
+  /** A digest read in flight, per server and tag: callers at the same moment share it; none is reused once it is done. */
+  readonly #reading = new Map<string, Promise<MeasuredDigestStatus>>();
   /** The unsupported status last recorded: recorded once per model, state and digest, not on every turn. */
   #unsupportedRecorded: string | undefined;
 
@@ -353,31 +355,37 @@ export class MemoryLearningQueue {
     }
   }
 
-  /** The digest status learning holds for this model, or undefined when none is held or it is older than the window. */
-  heldSupport(target: DecisionModelTarget | undefined): MeasuredDigestStatus | undefined {
+  /** The digest status last read for this model, with when (epoch ms), or undefined when none was read: to show only. */
+  lastSupport(target: DecisionModelTarget | undefined): { status: MeasuredDigestStatus; at: number } | undefined {
     if (!target) return undefined;
-    const held = this.#support.get(`${target.baseUrl}|${target.model}`);
-    return held && this.#now() - held.at < LEARNING_DIGEST_RECHECK_MS ? held.status : undefined;
+    return this.#lastRead.get(`${target.baseUrl}|${target.model}`);
   }
 
-  /** The status as learning would use it (the held one, else read now and held): for the learning status route. */
+  /** The digest status read now (shared with a read already in flight): for the learning status route. */
   support(target: DecisionModelTarget): Promise<MeasuredDigestStatus> {
     return this.#supportOf(target);
   }
 
-  /** The decision model's digest status for learning, read again when it is older than LEARNING_DIGEST_RECHECK_MS. */
+  /** The decision model's digest status for learning, read now: before every decision, never from an earlier read. */
   async #supportOf(target: DecisionModelTarget): Promise<MeasuredDigestStatus> {
     const key = `${target.baseUrl}|${target.model}`;
-    const held = this.#support.get(key);
-    if (held && this.#now() - held.at < LEARNING_DIGEST_RECHECK_MS) return held.status;
-    let status: MeasuredDigestStatus;
-    try {
-      status = await this.#deps.digestStatus({ baseUrl: target.baseUrl, model: target.model });
-    } catch (error) {
-      status = { state: "unreadable", reason: error instanceof Error ? error.message : String(error) };
-    }
-    this.#support.set(key, { status, at: this.#now() });
-    return status;
+    const inFlight = this.#reading.get(key);
+    if (inFlight) return inFlight;
+    const read: Promise<MeasuredDigestStatus> = (async () => {
+      // After this tick, so the read is in the map before it can end, and leaves it as it ends.
+      await null;
+      let status: MeasuredDigestStatus;
+      try {
+        status = await this.#deps.digestStatus({ baseUrl: target.baseUrl, model: target.model });
+      } catch (error) {
+        status = { state: "unreadable", reason: error instanceof Error ? error.message : String(error) };
+      }
+      this.#lastRead.set(key, { status, at: this.#now() });
+      if (this.#reading.get(key) === read) this.#reading.delete(key);
+      return status;
+    })();
+    this.#reading.set(key, read);
+    return read;
   }
 
   async #learn(turn: LearningTurn, target: DecisionModelTarget, writerModel: string | undefined): Promise<void> {
@@ -466,8 +474,6 @@ export class MemoryLearningQueue {
         return;
       }
       const message = decisionErrorText(error);
-      // A failure reads the digest again before the next decision (the model may have been re-pulled).
-      this.#support.delete(`${target.baseUrl}|${target.model}`);
       const pause = this.#failed();
       console.warn(`[mindstone] the background decision model ${decisionModel} failed (${message}); decisions pause for ${Math.round(pause / 1000)} s`);
       this.#record(turn, "failed", { model: decisionModel, purpose: "memory_decision", durationMs: this.#now() - started, error: message, pausedForMs: pause });

@@ -90,6 +90,7 @@ if (args.includes("--cases-hash")) {
 
 const {
   MEMORY_DECISION_DEFINITION,
+  decisionExchangeRecorder,
   RECALL_CHECK_DEFAULT_FRAMING,
   RECALL_CHECK_FRAMINGS,
   RECALL_RELEVANCE_DEFINITIONS,
@@ -135,7 +136,7 @@ const modelDigest = async () => {
 // What a recorded run measured, read in one place: the digest (listedDigest, with the reader's reason when it can't be
 // read), the server's version (the shared version reader, readModelServerVersion; null when it can't be read), and the
 // commit and whether the tracked tree is dirty (both null outside a git repo). The runner builds no server request.
-const runIdentity = async () => {
+const gitTree = async () => {
   const { execFileSync } = await import("node:child_process");
   const { dirname } = await import("node:path");
   const { fileURLToPath } = await import("node:url");
@@ -146,17 +147,21 @@ const runIdentity = async () => {
       return null;
     }
   };
+  const commit = git("rev-parse", "HEAD");
+  const status = commit === null ? null : git("status", "--porcelain", "--untracked-files=no");
+  return { commit, dirty: status === null ? null : status !== "" };
+};
+const runIdentity = async () => {
   const { digest, reason: digestReason } = await listedDigest();
   const version = await readModelServerVersion({ baseUrl: base }, { timeoutMs: 10_000 });
   const ollamaVersion = version.ok ? version.version : null;
-  const commit = git("rev-parse", "HEAD");
-  const status = commit === null ? null : git("status", "--porcelain", "--untracked-files=no");
+  const { commit, dirty } = await gitTree();
   return {
     digest,
     digestReason,
     ollamaVersion,
     commit,
-    dirty: status === null ? null : status !== "",
+    dirty,
   };
 };
 const showAnswers = (def, r) => def.questions.map((q) => { const a = r.answers[q.id]; return `${q.id}=${JSON.stringify(a.value)}${a.certain ? "" : "?"}(p=${a.probability.toFixed(3)})`; }).join(" ");
@@ -295,6 +300,8 @@ if (arg("from-log")) {
   // A pass is a whole number from 1, once each: it names the record's file.
   for (const h of headers) if (!Number.isInteger(h.pass) || h.pass < 1) refuse(`a header's pass ${printable(String(h.pass)).slice(0, 40)} isn't a whole number from 1`);
   if (new Set(headers.map((h) => h.pass)).size !== headers.length) refuse("two headers give the same pass");
+  // A record names a commit, so a run made on a tree with uncommitted changes can't make one.
+  for (const h of headers) if (h.dirty !== false) refuse(`pass ${h.pass} was run on a tree with uncommitted changes (dirty ${String(h.dirty).slice(0, 10)})`);
   const live = MEMORY_DECISION_DEFINITION;
   // The digest the table matches on is the full 64 hex (the shared reader's); a log with less can't make a record.
   for (const h of headers) if (typeof h.digest !== "string" || !/^[0-9a-f]{64}$/.test(h.digest)) refuse(`pass ${h.pass}'s digest ${String(h.digest).slice(0, 16)} isn't the full 64 hex`);
@@ -561,6 +568,15 @@ if (arg("set")) {
   const log = (entry) => { if (logFile) appendFileSync(logFile, `${JSON.stringify(entry)}\n`); };
   // --record <dir>: each pass as one numbers-only record, written after the pass (learningRecorder).
   const recorder = await learningRecorder("nothing measured");
+  // A record is tied to its commit, so --record refuses a checkout with uncommitted changes (untracked files aside),
+  // before anything is asked. Outside a git checkout a record names no commit (null), and no reader takes it.
+  if (recorder) {
+    const tree = await gitTree();
+    if (tree.dirty) {
+      console.error("--record refused: this checkout has uncommitted changes, so a record couldn't be tied to its commit; nothing measured");
+      process.exit(3);
+    }
+  }
   const header = async (pass) => {
     const id = await runIdentity();
     if (id.digest === "unknown") {
@@ -574,6 +590,9 @@ if (arg("set")) {
     };
     console.log(`header ${JSON.stringify(h)}`);
     log(h);
+    // With --record, the pass's record is checked before anything of it is asked (its set, its pass, and no record
+    // already there), so a refusal costs no model time.
+    if (recorder) recorder.prepare(h, setFile);
     return h;
   };
   // The owner's own typed words, as the gateway takes them for learning (quoted lines, an attached file's text and
@@ -659,14 +678,8 @@ if (arg("set")) {
   process.exit(passes.every((p) => p.bar.every((b) => b.ok)) ? 0 : 1);
 }
 
-const exchanges = [];
-const fetchImpl = async (url, init) => {
-  const body = JSON.parse(String(init.body));
-  const response = await fetch(url, init);
-  const text = await response.clone().text();
-  exchanges.push({ status: response.status, questions: Object.keys(body.questions), state: Object.keys(body.state), response: text });
-  return response;
-};
+// Each exchange kept for the print below, by core's recorder (the runner holds no network primitive of its own).
+const { fetchImpl, exchanges } = decisionExchangeRecorder();
 
 let definition;
 let state;

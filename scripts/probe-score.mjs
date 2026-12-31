@@ -48,7 +48,7 @@ export function passBar(results) {
 }
 
 /**
- * A reported line beside the bar (not one of its lines, so not part of the merge gate; zero is required for default-on):
+ * A reported line beside the bar (not one of its lines, so it doesn't decide whether the bar passes; zero is required for default-on):
  * a preference or correction kept that a case's gold neither lists nor allows. Such a kind changes how the assistant
  * acts in every later conversation, and on a fact, decision or open-thread case it fails only that one case, which the
  * lasting line's share can absorb. Counted from the strict per-case results (`over`).

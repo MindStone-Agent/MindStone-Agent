@@ -23,7 +23,10 @@
 #        measured), and unreadable for a digest that can't be read, one not read, and a remote entry.
 #   MD5. One reader: scripts/probe-decision.mjs reads the digest through readModelDigest and builds no /api/tags request
 #        of its own (the working-note smoke's WP3 runs its digest rules end to end); its server version through
-#        readModelServerVersion, with no /api/version request of its own.
+#        readModelServerVersion, with no /api/version request of its own. And it holds no network primitive at all:
+#        outside comments it names no fetch, undici, XMLHttpRequest or WebSocket, and no http, https, http2, net, tls,
+#        dgram or undici module (bare or node:). This catches an accidental second reader; a name built from pieces
+#        (globalThis["fe" + "tch"]) is out of its scope.
 #   MD6. The version reader (readModelServerVersion): the decisions' server root, a 2xx only, no redirect followed, and
 #        the version read as data (a short printable string); not ok, with the reason, otherwise.
 # Binds no fixed port.
@@ -41,7 +44,8 @@ const core = await import("./packages/mindstone-core/dist/index.js");
 const { readModelDigest, readModelServerVersion, ollamaModelDigest, measuredDigestFor, measuredDigestsOf, measuredDigestStatus, measuredDigestStatusText, freezeMeasuredDigests, MEASURED_DIGESTS } = core;
 const bad = [];
 const D = "7954dce22bc6c29c3b119656207681d12cb34434fed7caa086bfbc919bef0740";
-const E = "6aa3fde96874d5d9f03306e795016e232610aaa5f19efcb107bf9311c712ccd9";
+// A second digest that no table entry lists: not nimble's measured one, so a test that tells the two apart proves it.
+const E = "5a1e5a1e5a1e" + "0".repeat(52);
 
 // MD1. The reader, against real servers (so a redirect is a real one).
 {
@@ -145,11 +149,22 @@ const table = [entryOf()];
   if (measuredDigestsOf("f", other).length !== 0 || measuredDigestsOf("g", other).length !== 1) bad.push("MD3 one feature's entries don't count for another");
   // The shared table: frozen, each entry too; every entry a real measurement (the full 64-hex digest, one entry per
   // feature and digest, every group with its two records on disk naming the entry's digest and Definition hash).
-  const recordOk = (entry, file) => { try { const r = JSON.parse(fs.readFileSync(file, "utf8")); return r.digest === entry.digest && r.definition?.hash === entry.definition.hash; } catch { return false; } };
+  // A record names a clean tree's commit (dirty false), and a group's two records are two files.
+  const recordOk = (entry, file) => { try { const r = JSON.parse(fs.readFileSync(file, "utf8")); return r.dirty === false && r.digest === entry.digest && r.definition?.hash === entry.definition.hash; } catch { return false; } };
   const badEntries = MEASURED_DIGESTS.filter((e, i) => !Object.isFrozen(e) || !/^[0-9a-f]{64}$/.test(e.digest) || typeof e.feature !== "string" || !e.feature
     || MEASURED_DIGESTS.findIndex((o) => o.feature === e.feature && o.digest === e.digest) !== i
-    || !Object.keys(e.groups ?? {}).length || !Object.values(e.groups).every((g) => g.records?.length === 2 && g.records.every((file) => recordOk(e, file))));
+    || !Object.keys(e.groups ?? {}).length || !Object.values(e.groups).every((g) => g.records?.length === 2 && new Set(g.records).size === 2 && g.records.every((file) => recordOk(e, file))));
   if (!Object.isFrozen(MEASURED_DIGESTS) || badEntries.length) bad.push("MD3 the shared table is frozen and every entry is a real measurement with its records: " + JSON.stringify(badEntries.map((e) => `${e.feature} ${e.digest?.slice(0, 12)}`)));
+  // The record check fails on a record from a dirty tree, and on a group naming one file twice.
+  {
+    const dir = fs.mkdtempSync(`${process.env.TMPDIR || "/tmp"}/md3-`);
+    const e = { digest: D, definition: { hash: "h".repeat(64) } };
+    const write = (name, dirty) => { const f = `${dir}/${name}`; fs.writeFileSync(f, JSON.stringify({ digest: D, definition: { hash: "h".repeat(64) }, dirty })); return f; };
+    const clean1 = write("clean1.json", false), clean2 = write("clean2.json", false), dirtyOne = write("dirty.json", true), noFlag = write("noflag.json", undefined);
+    const groupOk = (records) => records.length === 2 && new Set(records).size === 2 && records.every((file) => recordOk(e, file));
+    if (!groupOk([clean1, clean2]) || groupOk([clean1, dirtyOne]) || groupOk([clean1, noFlag]) || groupOk([clean1, clean1])) bad.push("MD3 a record from a dirty tree, or without its dirty flag, or a group naming one file twice, isn't a real measurement");
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
   if (measuredDigestStatus({ ok: true, digest: D, remote: false }, "recall", live, other).state !== "not_measured") bad.push("MD3 another feature's entry leaves this feature not measured");
   // A table's entries are frozen all the way down, and a write into one has no effect.
   const built = freezeMeasuredDigests([entryOf()]);
@@ -185,7 +200,7 @@ const table = [entryOf()];
   const notRead = measuredDigestStatus(undefined, "recall", live, table);
   const remote = measuredDigestStatus(ok(D, true), "recall", live, table);
   if (measured.state !== "measured" || !measuredDigestStatusText(measured, "f").startsWith("digest 7954dce22bc6 passed f's measurement")) bad.push("MD4 measured: " + JSON.stringify(measured));
-  if (unsupported.state !== "unsupported" || measuredDigestStatusText(unsupported, "f") !== "digest 6aa3fde96874 has not passed f's measurement (measured: decider:latest 7954dce22bc6)") bad.push("MD4 unsupported: " + JSON.stringify(unsupported) + " " + measuredDigestStatusText(unsupported, "f"));
+  if (unsupported.state !== "unsupported" || measuredDigestStatusText(unsupported, "f") !== "digest 5a1e5a1e5a1e has not passed f's measurement (measured: decider:latest 7954dce22bc6)") bad.push("MD4 unsupported: " + JSON.stringify(unsupported) + " " + measuredDigestStatusText(unsupported, "f"));
   if (unreadable.state !== "unreadable" || !measuredDigestStatusText(unreadable, "f").includes("HTTP 500") || notRead.state !== "unreadable" || remote.state !== "unreadable") bad.push("MD4 unreadable, not read and remote: " + JSON.stringify([unreadable, notRead, remote]));
 }
 
@@ -194,6 +209,51 @@ const table = [entryOf()];
   const src = fs.readFileSync("scripts/probe-decision.mjs", "utf8");
   if (!/readModelDigest\(\{ baseUrl: base, model \}/.test(src) || /api\/tags`/.test(src) || /ollamaServerRoot\(/.test(src)) bad.push("MD5 probe-decision.mjs should read the digest through readModelDigest and ask /api/tags nothing itself");
   if (!/readModelServerVersion\(\{ baseUrl: base \}/.test(src) || /api\/version`/.test(src)) bad.push("MD5 probe-decision.mjs should read the server's version through readModelServerVersion and build no /api/version request itself");
+  // The sink, not the URL's spelling: the runner holds no network primitive at all (every server request goes through
+  // core's readers, and a decision's through runDecision). Comments are left out; strings and code are not. This catches
+  // an accidental second reader; a name built from pieces (globalThis["fe" + "tch"]) is out of its scope.
+  const codeOf = (text) => {
+    let out = "";
+    const stack = ["code"];
+    const depth = [];
+    for (let i = 0; i < text.length; i += 1) {
+      const c = text[i], next = text[i + 1], mode = stack.at(-1);
+      if (mode === "line") { if (c === "\n") { stack.pop(); out += c; } continue; }
+      if (mode === "block") { if (c === "*" && next === "/") { stack.pop(); i += 1; } continue; }
+      if (mode === "'" || mode === '"') { out += c; if (c === "\\") { out += next ?? ""; i += 1; } else if (c === mode || c === "\n") stack.pop(); continue; }
+      if (mode === "`") { out += c; if (c === "\\") { out += next ?? ""; i += 1; } else if (c === "`") stack.pop(); else if (c === "$" && next === "{") { out += next; i += 1; stack.push("code"); depth.push(0); } continue; }
+      if (c === "/" && next === "/") { stack.push("line"); i += 1; continue; }
+      if (c === "/" && next === "*") { stack.push("block"); i += 1; continue; }
+      out += c;
+      if (c === "\\") { out += next ?? ""; i += 1; continue; }
+      if (c === "'" || c === '"' || c === "`") { stack.push(c); continue; }
+      if (depth.length && stack.length > 1) {
+        if (c === "{") depth[depth.length - 1] += 1;
+        else if (c === "}") { if (depth.at(-1) === 0) { depth.pop(); stack.pop(); } else depth[depth.length - 1] -= 1; }
+      }
+    }
+    return out;
+  };
+  const sinksIn = (text) => {
+    const code = codeOf(text);
+    return [...new Set([
+      ...[...code.matchAll(/\b(fetch|undici|XMLHttpRequest|WebSocket)\b/g)].map((m) => m[1]),
+      ...[...code.matchAll(/["'`](?:node:)?(http|https|http2|net|tls|dgram|undici)["'`]/g)].map((m) => `module ${m[1]}`),
+    ])];
+  };
+  // The check itself: a primitive in a comment is left out; one after a URL string, inside a template's expression,
+  // or as a module name (bare or node:) is found.
+  const cases = [
+    ["// fetch(url)\n/* new WebSocket(u) */\nconst base = \"http://127.0.0.1:1\";", "[]"],
+    ["const u = \"http://x/api\"; fetch(u);", '["fetch"]'],
+    ["const t = `a ${`b ${1}`} c`; const r = fetch;", '["fetch"]'],
+    ["const t = `${x({ a: 1 })}`; new XMLHttpRequest();", '["XMLHttpRequest"]'],
+    ["import \"node:http\";\nconst m = await import(\"https\");\nrequire('net');", '["module http","module https","module net"]'],
+    ["const re = /^scripts\\//; undici;", '["undici"]'],
+  ];
+  for (const [text, want] of cases) if (JSON.stringify(sinksIn(text)) !== want) bad.push("MD5 the network-primitive check reads " + JSON.stringify(text) + " as " + JSON.stringify(sinksIn(text)) + ", not " + want);
+  const sinks = sinksIn(src);
+  if (sinks.length) bad.push("MD5 probe-decision.mjs holds no network primitive of its own (every request goes through core): " + JSON.stringify(sinks));
 }
 
 // MD6. The one version reader (readModelServerVersion): /api/version at the decisions' server root (a base with /v1

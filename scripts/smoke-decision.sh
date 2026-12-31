@@ -35,9 +35,10 @@
 #        header (the digest Ollama lists, its version, the commit and dirty flag as git gives them, the Definition's
 #        hash, the set's sha256), its stop when the model isn't listed, --log, and --repeat 2 exiting 2 on a case
 #        that differs between passes (D13c); --record's numbers-only record per pass, keyed by case id or by place,
-#        none for a pass with an errored case or a --record that can't be written (D13e).
+#        none for a pass with an errored case or a --record that can't be written, and a dirty tree or a pass's
+#        record already there refused before anything is asked (D13e).
 #        --from-log: the same records rebuilt from a scored run's --log, byte for byte, refused on a Definition hash
-#        that isn't the log's, a digest short of 64 hex, a dirty tree, the bands' file changed since the logged commit, one certain flag or kept
+#        that isn't the log's, a digest short of 64 hex, a dirty tree or a pass run on one, the bands' file changed since the logged commit, one certain flag or kept
 #        kind that doesn't follow, an errored case, a set that isn't the one a pass read (pass 2's alone included), a
 #        pass that isn't a whole number, an answer to a name the Definition doesn't own, or a record already there
 #        (D13f); a refusal writes no pass and overwrites nothing.
@@ -869,6 +870,11 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     || leaked(r1.text).length || !/^recorded pass 2: /m.test(recRun.out)) bad.push("D13e --record writes each pass as a numbers-only record keyed by case id: " + JSON.stringify({ code: recRun.code, head: r1.text.slice(0, 600), leaked: leaked(r1.text).map((c) => c.id), tail: recRun.out.slice(-300) }));
   if (recIndexRun.code !== 1 || !ji || ji.keyedBy !== "index" || JSON.stringify(Object.keys(ji.answers)) !== JSON.stringify(ids13.map((_, i) => String(i))) || JSON.stringify(Object.values(ji.answers)) !== JSON.stringify(Object.values(j1?.answers ?? {})) || leaked(ri.text).length || ids13.some((id) => ri.text.includes(`"${id}"`)))
     bad.push("D13e --record-keys index keys the answers by each case's place, with no case id: " + JSON.stringify({ code: recIndexRun.code, head: ri.text.slice(0, 400) }));
+  // A record already in --record: the next live run into that folder stops before any pass is asked (no summary), and
+  // leaves the record as it was.
+  const again = await run13({ port: rec.port, args: ["--record", recDir] });
+  if (again.code !== 3 || !/a record for pass 1 is already at .*-run1\.json; nothing is overwritten/.test(again.out) || /^summary \(/m.test(again.out) || readRec(recDir, 1).text !== r1.text)
+    bad.push("D13e --record into a folder holding the pass's record stops before anything is asked: " + JSON.stringify({ code: again.code, out: again.out.slice(-300) }));
   await rec.close();
   // An errored case (the stub refuses every question about "Thanks!"): the pass isn't recorded.
   const recErr = await startSystemOneStub({ answer: defaultAnswer, respond: ({ state }) => (state?.owner_message === "Thanks!" ? { status: 400, text: "{}" } : undefined) });
@@ -946,6 +952,8 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   // A pass names its record's file, so one that isn't a whole number (here a path) is refused before anything is written.
   await refusedWith("a pass that isn't a whole number is refused", (ls) => { ls.filter((l) => l.pass === 2).forEach((l) => { l.pass = "/../../d13f-escaped"; }); return ls; }, /a header's pass \/\.\.\/\.\.\/d13f-escaped isn't a whole number from 1/);
   if (fs.existsSync(path.join(repo, "..", "d13f-escaped.json"))) bad.push("D13f a pass that isn't a whole number wrote outside --record");
+  // A pass run on a tree with uncommitted changes can't make a record (its header's dirty flag isn't false).
+  await refusedWith("a pass run on a dirty tree is refused", (ls) => { ls.find((l) => l.type === "header" && l.pass === 2).dirty = true; return ls; }, /pass 2 was run on a tree with uncommitted changes \(dirty true\)/);
   // An answer to a name the Definition doesn't own (an inherited one, such as constructor) is refused.
   await refusedWith("an answer to a name the Definition doesn't own is refused", (ls) => { askedCase(ls).answers.constructor = { value: false, probability: 0.1, certain: false }; return ls; }, /an answer to constructor, which this Definition doesn't ask/);
   // A record already in --record is never overwritten: pass 2's file is there, so nothing is written, pass 1 included,
@@ -963,6 +971,10 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   fs.appendFileSync(path.join(repo, "scripts/probe-sets/learning.json"), "\n");
   const dirtyDir = dirIn("dirty");
   const dirty = await runIn(["--from-log", logF, "--record", dirtyDir]);
+  // The live --record path refuses the same dirty tree before anything is asked (port 1: nothing listens).
+  const liveDirtyDir = dirIn("live-dirty");
+  const liveDirty = await runIn(["--base", "http://127.0.0.1:1", "--model", "tev1:latest", "--set", "scripts/probe-sets/learning.json", "--record", liveDirtyDir]);
+  if (liveDirty.code !== 3 || !/--record refused: this checkout has uncommitted changes/.test(liveDirty.out) || filesIn(liveDirtyDir).length) bad.push("D13e --record refuses a dirty tree before anything is asked: " + JSON.stringify({ code: liveDirty.code, files: filesIn(liveDirtyDir), out: liveDirty.out.slice(-300) }));
   if (dirty.code !== 3 || !/this checkout has uncommitted changes/.test(dirty.out) || filesIn(dirtyDir).length) bad.push("D13f a dirty tree is refused: " + JSON.stringify({ code: dirty.code, out: dirty.out.slice(-300) }));
   gitR("checkout", "--", "scripts/probe-sets/learning.json");
   fs.appendFileSync(path.join(repo, "packages/mindstone-core/src/memory/learning.ts"), "// changed\n");
@@ -986,7 +998,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     const verdicts = [];
     for (const [n, file] of (entry?.groups.dev.records ?? []).entries()) {
       const r = readRecord(file);
-      if (!r || r.digest !== entry.digest || r.definition?.hash !== entry.definition.hash || JSON.stringify(r.bands) !== JSON.stringify(bandsByQ) || r.keyedBy !== "id" || r.set?.sha256 !== setSha || r.set?.casesSha256 !== probeSetHashesOfFile("scripts/probe-sets/learning.json").casesSha256 || r.set?.cases !== set13.cases.length) {
+      if (!r || r.dirty !== false || r.digest !== entry.digest || r.definition?.hash !== entry.definition.hash || JSON.stringify(r.bands) !== JSON.stringify(bandsByQ) || r.keyedBy !== "id" || r.set?.sha256 !== setSha || r.set?.casesSha256 !== probeSetHashesOfFile("scripts/probe-sets/learning.json").casesSha256 || r.set?.cases !== set13.cases.length) {
         bad.push(`D14 dev record ${n + 1} names the entry's digest, Definition, bands and set: ` + JSON.stringify(r && { digest: r.digest, hash: r.definition?.hash, set: r.set, keyedBy: r.keyedBy }));
         continue;
       }
@@ -1008,7 +1020,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
       const r = readRecord(file);
       if (!r) continue; // its presence is smoke:measured-digests' MD3
       const cases = entry.groups.heldout.counts.cases;
-      if (r.digest !== entry.digest || r.definition?.hash !== entry.definition.hash || JSON.stringify(r.bands) !== JSON.stringify(bandsByQ) || r.keyedBy !== "index" || r.set?.sha256 !== "98e58b4e0e7aa230fffc19e7fc2add0cd48a12571a7857e5a28dad458ed96a9d" || r.set?.casesSha256 !== "3560d8184d7dbc35f35d9977f19bb64fee38dd61643cd3c8f22cfef9bcbad017" || r.set?.cases !== cases
+      if (r.dirty !== false || r.digest !== entry.digest || r.definition?.hash !== entry.definition.hash || JSON.stringify(r.bands) !== JSON.stringify(bandsByQ) || r.keyedBy !== "index" || r.set?.sha256 !== "98e58b4e0e7aa230fffc19e7fc2add0cd48a12571a7857e5a28dad458ed96a9d" || r.set?.casesSha256 !== "3560d8184d7dbc35f35d9977f19bb64fee38dd61643cd3c8f22cfef9bcbad017" || r.set?.cases !== cases
         || JSON.stringify(Object.keys(r.answers)) !== JSON.stringify(Array.from({ length: cases }, (_, i) => String(i))))
         bad.push(`D14 held-out record ${n + 1} names the entry's digest, Definition, bands and set, keyed by place: ` + JSON.stringify({ digest: r.digest, set: r.set, keyedBy: r.keyedBy }));
     }
