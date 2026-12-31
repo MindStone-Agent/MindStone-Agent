@@ -8,6 +8,7 @@
  "set": {
   "path": "scripts/probe-sets/learning.json",
   "sha256": "e76a22b58881074e52c7bc9c6c618aa49772144b56c0866c6970daf0ba86a59e",
+  "casesSha256": "c3f0eb3022fc502549a34bca10d6f916bba69aa5c429f4a5bd0938a9007dadc0",
   "cases": 48
  },
  "definition": {
