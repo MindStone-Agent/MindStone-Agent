@@ -24,7 +24,7 @@ import { decisionModelSettings } from "./learning.js";
 import { recallCandidateMemoryText, recallCheckBounded } from "./recall-check.js";
 import { redactSecrets } from "./redact.js";
 import { textHolds } from "./text-holds.js";
-import { useCheckSwitchListed, useCheckSwitchOf } from "./use-check-switch.js";
+import { useCheckMalformedParent, useCheckSectionListed, useCheckSwitchListed, useCheckSwitchOf } from "./use-check-switch.js";
 import { useCheckDigestPassed, useCheckMeasurements, type UseCheckGroup } from "./use-check-measurements.js";
 
 /** The most of the reply a request carries (masked first); over it, its head and tail. */
@@ -89,9 +89,13 @@ export function useCheckLive(): { hash: string; bands: { used: number; depended:
   return { hash: EXPERIENTIAL_WEIGHTING_DEFINITION.hash, bands: { used: band("used"), depended: band("depended") }, echoThreshold: USE_CHECK_ECHO_THRESHOLD };
 }
 
-export { useCheckSwitchOf, useCheckSwitchListed };
-/** The switch: "on" (true, by hand), "off" (false, or a value not listed) or "default" (absent or "default"). */
+export { useCheckSwitchOf, useCheckSwitchListed, useCheckSectionListed, useCheckMalformedParent };
+/**
+ * The switch: "on" (true, by hand), "off" (false, a value not listed, or a level above it, `memory` or
+ * `memory.experientialWeighting`, that is present but isn't an object) or "default" (absent or "default").
+ */
 export function experientialWeightingSwitch(config: MindStoneConfig | undefined): "on" | "off" | "default" {
+  if (useCheckMalformedParent(config)) return "off";
   return useCheckSwitchOf(config?.memory?.experientialWeighting?.enabled);
 }
 /** Whether the switch is on by hand (`enabled` true). */
@@ -106,7 +110,7 @@ export type ExperientialWeightingSettings = {
   /** With `on`: the switch is absent, so each job runs only when the decision model's digest is a measured one. */
   byDefault?: boolean;
   reason?: string;
-  /** The switch holds a value the docs don't list (shown bounded, as JSON): read as off, and doctor warns. */
+  /** The switch, or the section holding it, holds a value the docs don't list (shown bounded, as JSON): read as off, and doctor warns. */
   unlistedSwitch?: string;
   decisionModel?: string;
   decision?: DecisionModelTarget;
@@ -129,7 +133,12 @@ export function experientialWeightingSettings(config: MindStoneConfig | undefine
   const configured = typeof config?.routing?.backgroundDecisionModel === "string" && config.routing.backgroundDecisionModel.trim() ? config.routing.backgroundDecisionModel.trim() : undefined;
   const base = configured ? { decisionModel: configured } : {};
   const toggle = experientialWeightingSwitch(config);
-  const enabled = config?.memory?.experientialWeighting?.enabled;
+  const parent = useCheckMalformedParent(config);
+  if (toggle === "off" && parent) {
+    const shown = shownSwitchValue(parent.value);
+    return { on: false, reason: `the automatic use check is off: ${parent.path} is ${shown}, which isn't an object (it holds the switch, as memory.experientialWeighting.enabled true, false or "default"; any other value there is off)`, unlistedSwitch: `${parent.path} ${shown}`, ...base };
+  }
+  const enabled = config?.memory?.experientialWeighting?.enabled as unknown;
   if (toggle === "off" && !useCheckSwitchListed(enabled)) {
     const shown = shownSwitchValue(enabled);
     return { on: false, reason: `the automatic use check is off: memory.experientialWeighting.enabled is ${shown}, which isn't true, false or "default" (only true turns it on by hand; absent or "default" is the per-digest default; any other value is off)`, unlistedSwitch: shown, ...base };

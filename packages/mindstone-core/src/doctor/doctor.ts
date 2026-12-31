@@ -956,7 +956,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   const asks = "after an owner's reply, each memory the turn showed the agent (injected by auto-recall, shown by its memory search or read) is asked whether the reply used it and depended on it, and only a certain yes to both, not an echo of the owner's own words, counts as a use";
   if (weighting.unlistedSwitch !== undefined) {
     // A value the docs don't list reads as off (it fails closed); doctor says so, since the owner meant something else.
-    check(checks, "warn", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off, memory.experientialWeighting.enabled holds a value it doesn't know", `${writersText}. ${weighting.reason}. Fix: set it to true, false or "default", or remove it (removing it or "default" is the per-digest default, which needs the advanced-settings permission when it was off)`);
+    check(checks, "warn", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off, its setting holds a value it doesn't know", `${writersText}. ${weighting.reason}. Fix: make memory and memory.experientialWeighting objects, and set memory.experientialWeighting.enabled to true, false or "default", or remove it (removing it or "default" is the per-digest default, which needs the advanced-settings permission when it was off)`);
   } else if (weighting.refused) {
     check(checks, "warn", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off, the decision model is refused", `${writersText}. Decision model ${weighting.decisionModel} (${calibration}): ${weighting.refused.reason}. Fix: ${weighting.refused.fix}`);
   } else if (!weighting.on) {

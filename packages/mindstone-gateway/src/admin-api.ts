@@ -26,6 +26,7 @@ import {
   isSetupIncomplete,
   useCheckSwitchListed,
   useCheckSwitchOf,
+  useCheckMalformedParent,
 } from "@mindstone-agent/core";
 
 export type AdminGateDecision = { allowed: true; admin: boolean } | { allowed: false; status: number; error: string };
@@ -707,6 +708,12 @@ export function isAdvancedChange(path: string, nextConfig: unknown, previousConf
   if (path.startsWith("routing.availableModels.")) {
     const next = valueAt(nextConfig, "routing.availableModels");
     return !(next === undefined || modelAllowlist({ routing: { availableModels: next as string[] } }).kind === "list");
+  }
+  // The use check's switch (#199 part 1): a level above it that isn't an object reads as off, so the leaf rule reads the
+  // switch as the check does. Writing such a level isn't free, and leaving one (it was off) is judged as leaving off.
+  if (path === "memory.experientialWeighting.enabled") {
+    if (useCheckMalformedParent(nextConfig)) return true;
+    if (useCheckMalformedParent(previousConfig)) return !perModelDefaultOffOrUnchanged(valueAt(nextConfig, path), false);
   }
   const rule = SAFE_SETTINGS.find((candidate) => matchesPattern(candidate.pattern, path));
   if (!rule) return true;

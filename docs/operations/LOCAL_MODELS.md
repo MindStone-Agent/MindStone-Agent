@@ -482,7 +482,7 @@ request carries nothing from the turn. One digest has passed: tev1 `7954dce22bc6
 some memories used that the reply didn't depend on), so on nimble, or on any other digest, including a tev1 tag
 pulled again to different weights, it stays off unless turned on by hand (`enabled` true, the advanced-settings
 permission). `memory.experientialWeighting.enabled` false keeps it off, and so does any value other than true, false
-or `"default"` (doctor warns about one). `mindstone doctor` names
+or `"default"`, or a `memory` or `memory.experientialWeighting` that isn't an object (doctor warns about each). `mindstone doctor` names
 the decision model, says whether it answers on `/v1/systemone`, reports it as "not calibrated", and says whether the
 use check runs on its digest and why; with none set it suggests a tev1 tag your Ollama lists. How the decisions are
 asked is in `docs/refactor/MEMORY_STRATEGY.md`, "Decision models" and "Experiential weighting".

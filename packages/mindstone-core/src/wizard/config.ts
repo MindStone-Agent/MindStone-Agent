@@ -10,7 +10,7 @@ import { webToolsConfigIssues } from "../tools/web-config.js";
 import { kbSearchConfigIssues } from "../tools/kb-search-config.js";
 import { todoConfigIssues } from "../tools/todo.js";
 import { skillsConfigIssues } from "../skills/prompt.js";
-import { useCheckSwitchListed } from "../memory/use-check-switch.js";
+import { useCheckMalformedParent, useCheckSwitchListed } from "../memory/use-check-switch.js";
 import { classificationPolicyFor } from "../classification/ledger.js";
 import { loadMindStoneConfig, resolveConfigPath, resolvePathRelativeToConfig } from "../config/load.js";
 import { configWriteTarget, writeFileAtomicSync } from "../config/write.js";
@@ -279,6 +279,13 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
   const useCheckSwitchBefore = (options.before as { memory?: { experientialWeighting?: { enabled?: unknown } } } | undefined)?.memory?.experientialWeighting?.enabled;
   if (!useCheckSwitchListed(useCheckSwitch) && JSON.stringify(useCheckSwitch) !== JSON.stringify(useCheckSwitchBefore)) {
     issues.push('memory.experientialWeighting.enabled must be true, false or "default" (or removed)');
+  }
+  // The levels above it, `memory` and `memory.experientialWeighting`: present but not an object reads as off too, and
+  // writing one is refused the same way (unless it is unchanged).
+  const malformedParent = useCheckMalformedParent(config);
+  const malformedBefore = useCheckMalformedParent(options.before);
+  if (malformedParent && !(malformedBefore?.path === malformedParent.path && JSON.stringify(malformedBefore.value) === JSON.stringify(malformedParent.value))) {
+    issues.push(`${malformedParent.path} must be an object (or removed)`);
   }
 
   const routingMode = config.routing?.mode;

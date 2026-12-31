@@ -136,7 +136,8 @@ export type MindStoneMemoryConfig = {
     /**
      * The automatic use check. Absent or "default": on only when the decision model's digest (Ollama's /api/tags) is
      * one the labeled probe sets passed on (the shared table, decision/measured-digests.ts). True: on by hand (the
-     * advanced-settings permission). False: off (free). Any other value is off, and doctor warns. Removing an explicit
+     * advanced-settings permission). False: off (free). Any other value is off, and doctor warns, as is a `memory` or
+     * `memory.experientialWeighting` that isn't an object. Removing an explicit
      * false, or setting "default" over it, needs the permission.
      */
     enabled?: boolean | "default";

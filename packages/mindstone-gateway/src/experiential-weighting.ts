@@ -295,8 +295,9 @@ type MemoryResult = { memoryId: string; chunkId: string; via: WeightingVia; outc
 type WeighMode = { byDefault: boolean; digest?: string; search: boolean };
 
 /**
- * After an owner's reply, one turn at a time on a later tick, at most WEIGHTING_QUEUE_MAX waiting and at most one
- * waiting per conversation (a newer turn's job supersedes one that hasn't started: skipped_superseded). Nothing runs unless
+ * After an owner's reply, one turn at a time on a later tick, at most WEIGHTING_QUEUE_MAX live jobs and at most one
+ * waiting per conversation (a newer turn's job supersedes one that hasn't started, which gives its place back at once
+ * and records skipped_superseded). Nothing runs unless
  * the check may run (in the config as it is when the turn's job starts: not switched off, a decision model set and not
  * refused) and, on by default, the decision model's digest (read from its Ollama's /api/tags as each job starts) is a
  * measured one. When it doesn't run, the turn's deferred reads count as reads did before (no event is written).
@@ -315,6 +316,11 @@ export class ExperientialWeightingQueue {
 
   idle(): Promise<void> {
     return this.#tail;
+  }
+
+  /** The live jobs (running or waiting) the cap counts; superseded ones aren't. Read only, for the smoke's rows. */
+  get liveJobs(): number {
+    return this.#waiting;
   }
 
   /** The turn's agent store: its own paths, else the deps'. */
@@ -346,15 +352,20 @@ export class ExperientialWeightingQueue {
       this.#record(turn, "skipped_classification", { model: settings.decisionModel, reason: turn.classification.skip });
       return;
     }
-    if (this.#waiting >= WEIGHTING_QUEUE_MAX) {
+    // At most one job per conversation waits (and one job runs at a time in all): a newer turn's job takes the place of
+    // the same conversation's job that hasn't started, so a slow decision model can't pile up one conversation's turns.
+    // The cap counts live jobs only: a superseded job gives its place back at once (its link in the chain only counts
+    // its reads and records skipped_superseded), so a newer turn of a conversation with a waiting job always fits.
+    const conversation = weightingConversationKey(turn.sessionKey);
+    const earlier = this.#waitingByConversation.get(conversation);
+    if (this.#waiting >= WEIGHTING_QUEUE_MAX && !earlier) {
       this.#record(turn, "skipped_queue", { model: settings.decisionModel });
       return;
     }
-    // At most one job per conversation waits (and one job runs at a time in all): a newer turn's job takes the place of
-    // the same conversation's job that hasn't started, so a slow decision model can't pile up one conversation's turns.
-    const conversation = weightingConversationKey(turn.sessionKey);
-    const earlier = this.#waitingByConversation.get(conversation);
-    if (earlier) earlier.superseded = true;
+    if (earlier && !earlier.superseded) {
+      earlier.superseded = true;
+      this.#waiting -= 1; // the superseded job's place, given back now
+    }
     const slot = { superseded: false };
     this.#waitingByConversation.set(conversation, slot);
     this.#waiting += 1;
@@ -403,7 +414,8 @@ export class ExperientialWeightingQueue {
         console.warn(`[mindstone] the automatic use check failed: ${error instanceof Error ? error.message : String(error)}`);
       })
       .finally(() => {
-        this.#waiting -= 1;
+        // A superseded job gave its place back when it was superseded.
+        if (!slot.superseded) this.#waiting -= 1;
       });
   }
 

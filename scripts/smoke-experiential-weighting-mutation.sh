@@ -81,7 +81,16 @@ writing an unlisted switch value is free|packages/mindstone-gateway/src/admin-ap
 an unlisted value already off becomes the default for free|packages/mindstone-gateway/src/admin-api.ts|  const before = useCheckSwitchOf(previous);|  const before = previous === false ? "off" : useCheckSwitchOf(previous) === "off" ? "default" : useCheckSwitchOf(previous);
 the config's check accepts an unlisted switch value|packages/mindstone-core/src/wizard/config.ts|  if (!useCheckSwitchListed(useCheckSwitch) && JSON.stringify|  if (false && JSON.stringify
 doctor quiet about an unlisted switch value|packages/mindstone-core/src/doctor/doctor.ts|  if (weighting.unlistedSwitch !== undefined) {|  if (weighting.unlistedSwitch === "x-unset") {
-a newer turn leaves the same conversation's waiting job queued|packages/mindstone-gateway/src/experiential-weighting.ts|    if (earlier) earlier.superseded = true;|    void earlier;
+a newer turn leaves the same conversation's waiting job queued|packages/mindstone-gateway/src/experiential-weighting.ts|      earlier.superseded = true;\n|      void earlier;\n
+a superseded job keeps its queue place|packages/mindstone-gateway/src/experiential-weighting.ts|      this.#waiting -= 1; // the superseded job's place, given back now|      void 0; // the superseded job's place, kept
+a level above the switch that isn't an object reads as the default|packages/mindstone-core/src/memory/experiential-weighting.ts|  if (useCheckMalformedParent(config)) return "off";\n|  void useCheckMalformedParent;\n
+memory itself left unchecked (only its experientialWeighting is)|packages/mindstone-core/src/memory/use-check-switch.ts|  if (!useCheckSectionListed(memory)) return { path: "memory", value: memory };\n|
+the config's check accepts a level above the switch that isn't an object|packages/mindstone-core/src/wizard/config.ts|  if (malformedParent && !(|  if (false && malformedParent && !(
+writing a level above the switch that isn't an object is free|packages/mindstone-gateway/src/admin-api.ts|    if (useCheckMalformedParent(nextConfig)) return true;\n|
+leaving a level above the switch that isn't an object is free|packages/mindstone-gateway/src/admin-api.ts|    if (useCheckMalformedParent(previousConfig)) return !perModelDefaultOffOrUnchanged(valueAt(nextConfig, path), false);\n|
+the trial report joins against any turn's shown set|scripts/report-use-check-trial.mjs|  return { line, runId, run, shown: shownIn(run, line.memoryId, line.chunkId) };|  return { line, runId, run, shown: [...runs.values()].some((r) => shownIn(r, line.memoryId, line.chunkId)) };
+the trial report drops the skipped_queue count|scripts/report-use-check-trial.mjs|const queueDropped = outcomeCount("skipped_queue");|const queueDropped = 0;
+the trial report cuts a chunk id at its first #|scripts/report-use-check-trial.mjs|const base = (id) => String(id).replace(/#\d+$/, "");|const base = (id) => String(id).split("#")[0];
 timeouts not counted on the event|packages/mindstone-gateway/src/experiential-weighting.ts|          if ((error as { timedOut?: unknown } {PIPE} null)?.timedOut === true) timeouts += 1;|          void error;
 the client's deadline error not marked as a timeout|packages/mindstone-core/src/decision/client.ts|    if (extra.timedOut) this.timedOut = true;|    void extra;
 the README says no digest has passed the use check|README.md|(today tev1's digest `7954dce22bc6`; nimble's failed, so on nimble it stays off unless turned on by hand)|(none has yet; until then it turns on by hand)
@@ -183,6 +192,9 @@ open(path, "w").write(text)
 PY
   then anchors_only && anchors_stale "${name}" "text not found once"; broken+=("${name} (text not found once)"); continue; fi
   if anchors_only; then anchors_ok; continue; fi
+  # The parse sweep: a script mutant must parse (a TypeScript one must build, below), so a kill is never a crash.
+  if [[ "${file}" == *.mjs ]] && ! node --check "${WORK}/tree/${file}" 2>"${WORK}/check.log"; then broken+=("${name} (does not parse)"); cat "${WORK}/check.log"; continue; fi
+  if [[ "${file}" == *.sh ]] && ! bash -n "${WORK}/tree/${file}" 2>"${WORK}/check.log"; then broken+=("${name} (does not parse)"); cat "${WORK}/check.log"; continue; fi
   if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; continue; fi
   # The mutant is in what was built: the replacement is in the built file and the original is not.
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
@@ -206,8 +218,8 @@ PY
     echo "SURVIVED: ${name}"
   else
     killed=$((killed + 1))
-    # Which checks failed (units U*, gateway G*, the trial report R*), each with its letter (G10m, U7d), and the first failure.
-    echo "killed: ${name} [$(grep -oE '^FAIL [UGR][0-9]+[a-z]?' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
+    # Which checks failed (units U*, gateway G*, the trial report R*), each with its letters (G10m, U7d, U7f-b), and the first failure.
+    echo "killed: ${name} [$(grep -oE '^FAIL [UGR][0-9]+[a-z]?(-[a-z])?' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
   fi
 done <<<"${MUTANTS}"
 if anchors_only; then anchors_finish experiential-weighting "exactly once"; fi
