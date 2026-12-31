@@ -21,7 +21,7 @@ record's commit. The replay checks that before it writes anything:
 - every case's logged kept kinds follow from its answers.
 - the set file is the one the run read (its sha256 the log's), and the record's `casesSha256` is computed from it.
 
-One mismatch refuses the whole replay.
+One mismatch refuses the whole replay, and so does a record already in `--record` (nothing is overwritten), so rebuild into an empty folder and compare.
 
 ## The two groups
 

@@ -331,7 +331,7 @@ export class MemoryLearningQueue {
                     : outcome === "skipped_classification"
                     ? `Memory decision: skipped by data classification (${String(detail.reason ?? "not cleared")}); nothing was sent.`
                     : outcome === "skipped_unsupported_model"
-                    ? `Memory decision: skipped; learning runs only on a decision model whose digest passed its measurement, and ${String(detail.statusText ?? "this one's hasn't")}, so nothing is asked.${typeof detail.suggested === "string" ? ` Set routing.backgroundDecisionModel to ${detail.suggested} (measured) to learn from conversations.` : ""}`
+                    ? `Memory decision: skipped; learning runs only on a decision model whose digest passed its measurement, and ${String(detail.statusText ?? "this one's hasn't")}, so nothing is asked.${typeof detail.suggestedName === "string" ? ` Set routing.backgroundDecisionModel to ${detail.suggestedName} (measured) to learn from conversations.` : ""}`
                     : `Memory decision: ${outcome.replace("_", " ")}, so nothing was kept.`;
     // Which model's failure paused learning: the decision model's own (`failed`), else a writer's.
     const pauseWho = outcome === "failed" ? "The decision model failed" : (Array.isArray(detail.decisions) && (detail.decisions as KindRecord[]).some((r) => r.outcome === "writer_failed")) ? "A writer failed" : "A model failed";
@@ -436,7 +436,8 @@ export class MemoryLearningQueue {
             ...(support.state === "unsupported" ? { measured: support.measured } : {}),
             ...(support.state === "unreadable" ? { reason: redactSecrets(support.reason).slice(0, 300) } : {}),
             statusText: redactSecrets(measuredDigestStatusText(support, "learning")).slice(0, 400),
-            ...(suggested ? { suggested } : {}),
+            // The measured tag, and the setting's value on this model's provider (a decision model is named provider/model).
+            ...(suggested ? { suggested, suggestedName: `${target.providerId}/${suggested}` } : {}),
           });
         }
         return;

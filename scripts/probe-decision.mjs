@@ -175,7 +175,7 @@ async function learningRecorder(nothingDone) {
     process.exit(2);
   }
   if (!recordDir) return undefined;
-  const { statSync, accessSync, constants } = await import("node:fs");
+  const { statSync, accessSync, lstatSync, constants } = await import("node:fs");
   try {
     if (!statSync(recordDir).isDirectory()) throw new Error("not a directory");
     accessSync(recordDir, constants.W_OK);
@@ -189,11 +189,32 @@ async function learningRecorder(nothingDone) {
     const fromRoot = relative(join(dirname(fileURLToPath(import.meta.url)), ".."), file);
     return fromRoot.startsWith("..") || isAbsolute(fromRoot) ? basename(file) : fromRoot.split("\\").join("/");
   };
+  // The pass's record file: its name from the set's path (no directory part), the digest, the Definition and the pass.
+  const fileOf = (h, setFile) => {
+    const slug = pathFromRoot(setFile).replace(/^scripts\//, "").replace(/\.json$/, "").replaceAll("/", "-");
+    return join(recordDir, `${slug}-${h.digest.slice(0, 12)}-${h.definition.hash.slice(0, 12)}-run${h.pass}.json`);
+  };
   return {
     keys: recordKeys,
     // The set's cases-only hash (#883's probeSetHashesOfFile), from the set file itself, which must be the one the pass
-    // read (its sha256 the pass's); exit 3 otherwise, before anything of the pass is written.
+    // read (its sha256 the pass's); and the pass a whole number whose record isn't there yet (nothing is overwritten, and
+    // nothing is written through a link). Exit 3 otherwise, before anything of the pass is written.
     prepare(h, setFile) {
+      if (!Number.isInteger(h.pass) || h.pass < 1) {
+        console.error(`pass ${printable(String(h.pass)).slice(0, 40)} isn't a whole number from 1; nothing of it is recorded`);
+        process.exit(3);
+      }
+      const file = fileOf(h, setFile);
+      let there = true;
+      try {
+        lstatSync(file);
+      } catch {
+        there = false;
+      }
+      if (there) {
+        console.error(`a record for pass ${h.pass} is already at ${printable(file)}; nothing is overwritten`);
+        process.exit(3);
+      }
       let hashes;
       try {
         hashes = probeSetHashesOfFile(setFile);
@@ -225,10 +246,9 @@ async function learningRecorder(nothingDone) {
         keyedBy: recordKeys,
         answers: Object.fromEntries(cases.map((c) => [recordKeys === "index" ? String(c.index) : c.id, Object.fromEntries(Object.entries(c.answers).map(([q, a]) => [q, { value: a.value, probability: a.probability }]))])),
       };
-      const slug = setPath.replace(/^scripts\//, "").replace(/\.json$/, "").replaceAll("/", "-");
-      const file = join(recordDir, `${slug}-${h.digest.slice(0, 12)}-${h.definition.hash.slice(0, 12)}-run${h.pass}.json`);
+      const file = fileOf(h, setFile);
       try {
-        writeFileSync(file, `${JSON.stringify(record, null, 1)}\n`);
+        writeFileSync(file, `${JSON.stringify(record, null, 1)}\n`, { flag: "wx" });
       } catch (error) {
         console.error(`can't write ${file} (${error instanceof Error ? error.message : String(error)}); pass ${h.pass} is not recorded`);
         process.exit(3);
@@ -272,6 +292,9 @@ if (arg("from-log")) {
   }
   const headers = lines.filter((l) => l?.type === "header");
   if (headers.length === 0) refuse("the log has no header");
+  // A pass is a whole number from 1, once each: it names the record's file.
+  for (const h of headers) if (!Number.isInteger(h.pass) || h.pass < 1) refuse(`a header's pass ${printable(String(h.pass)).slice(0, 40)} isn't a whole number from 1`);
+  if (new Set(headers.map((h) => h.pass)).size !== headers.length) refuse("two headers give the same pass");
   const live = MEMORY_DECISION_DEFINITION;
   // The digest the table matches on is the full 64 hex (the shared reader's); a log with less can't make a record.
   for (const h of headers) if (typeof h.digest !== "string" || !/^[0-9a-f]{64}$/.test(h.digest)) refuse(`pass ${h.pass}'s digest ${String(h.digest).slice(0, 16)} isn't the full 64 hex`);
@@ -307,7 +330,7 @@ if (arg("from-log")) {
       if (c.outcome === "error") refuse(`pass ${h.pass}: a case errored`);
       const answers = c.answers ?? {};
       for (const [q, a] of Object.entries(answers)) {
-        if (!(q in bandOf)) refuse(`pass ${h.pass}: an answer to ${q}, which this Definition doesn't ask`);
+        if (!Object.hasOwn(bandOf, q)) refuse(`pass ${h.pass}: an answer to ${q}, which this Definition doesn't ask`);
         if (typeof a?.probability !== "number" || typeof a.certain !== "boolean") refuse(`pass ${h.pass}: an answer to ${q} without its probability or certain flag`);
         if (a.certain !== (a.probability >= bandOf[q])) refuse(`pass ${h.pass}: an answer to ${q} is logged ${a.certain ? "certain" : "uncertain"} at p ${a.probability}, against this band of ${bandOf[q]}`);
       }

@@ -38,8 +38,9 @@
 #        none for a pass with an errored case or a --record that can't be written (D13e).
 #        --from-log: the same records rebuilt from a scored run's --log, byte for byte, refused on a Definition hash
 #        that isn't the log's, a digest short of 64 hex, a dirty tree, the bands' file changed since the logged commit, one certain flag or kept
-#        kind that doesn't follow, an errored case, or a set that isn't the one a pass read, pass 2's alone included
-#        (D13f); a refusal writes no pass.
+#        kind that doesn't follow, an errored case, a set that isn't the one a pass read (pass 2's alone included), a
+#        pass that isn't a whole number, an answer to a name the Definition doesn't own, or a record already there
+#        (D13f); a refusal writes no pass and overwrites nothing.
 #   D14. The implicit_learning entry in the measured-digest table: its bands are the live Definition's, and its dev records
 #        re-scored against the set give its counts, the same verdict per case in both passes.
 #   D10. The byte budget: 12 messages of 2,000 CJK characters (and JSON escapes) fit under 65,536 bytes by a
@@ -942,6 +943,22 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   await refusedWith("a set that isn't the run's is refused", (ls) => { ls.filter((l) => l.type === "header").forEach((h) => { h.set.file = "scripts/probe-sets/other.json"; }); return ls; }, /the set scripts\/probe-sets\/other\.json isn't the one pass 1 read/);
   // Only pass 2 read another set (its sha256 another): pass 1 matches, and it isn't written either.
   await refusedWith("a second pass from another set is refused, pass 1 included", (ls) => { ls.find((l) => l.type === "header" && l.pass === 2).set.sha256 = "0".repeat(64); return ls; }, /the set scripts\/probe-sets\/learning\.json isn't the one pass 2 read/);
+  // A pass names its record's file, so one that isn't a whole number (here a path) is refused before anything is written.
+  await refusedWith("a pass that isn't a whole number is refused", (ls) => { ls.filter((l) => l.pass === 2).forEach((l) => { l.pass = "/../../d13f-escaped"; }); return ls; }, /a header's pass \/\.\.\/\.\.\/d13f-escaped isn't a whole number from 1/);
+  if (fs.existsSync(path.join(repo, "..", "d13f-escaped.json"))) bad.push("D13f a pass that isn't a whole number wrote outside --record");
+  // An answer to a name the Definition doesn't own (an inherited one, such as constructor) is refused.
+  await refusedWith("an answer to a name the Definition doesn't own is refused", (ls) => { askedCase(ls).answers.constructor = { value: false, probability: 0.1, certain: false }; return ls; }, /an answer to constructor, which this Definition doesn't ask/);
+  // A record already in --record is never overwritten: pass 2's file is there, so nothing is written, pass 1 included,
+  // and the file there is left as it was.
+  {
+    const d = dirIn("existing");
+    const h2 = logLines.find((l) => l.type === "header" && l.pass === 2);
+    const there = path.join(d, `probe-sets-learning-${h2.digest.slice(0, 12)}-${h2.definition.hash.slice(0, 12)}-run2.json`);
+    fs.writeFileSync(there, "KEEP-13F\n");
+    const r = await runIn(["--from-log", logF, "--record", d]);
+    if (r.code !== 3 || !/a record for pass 2 is already at .*-run2\.json; nothing is overwritten/.test(r.out) || JSON.stringify(filesIn(d)) !== JSON.stringify([path.basename(there)]) || fs.readFileSync(there, "utf8") !== "KEEP-13F\n")
+      bad.push("D13f a record already there is refused, nothing written or overwritten: " + JSON.stringify({ code: r.code, files: filesIn(d), out: r.out.slice(-300) }));
+  }
   // A dirty tree, then the bands' file changed (and committed) since the logged commit.
   fs.appendFileSync(path.join(repo, "scripts/probe-sets/learning.json"), "\n");
   const dirtyDir = dirIn("dirty");

@@ -879,7 +879,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       ? `; learning needs both memory.implicitLearning.enabled true (the advanced-settings permission in the admin API) and a decision model (routing.backgroundDecisionModel)`
       : "";
     const suggestion = probe?.suggestion
-      ? `; ${probe.suggestion} (a decision model, ${calibration}) is on your Ollama: set routing.backgroundDecisionModel to ${probe.suggestion}${learning.implicitOff ? " and memory.implicitLearning.enabled to true" : ""} to turn learning on${probe.suggestionNeedsProvider ? " (set up the Ollama provider first)" : ""}`
+      ? `; ${probe.suggestion} (a decision model, ${calibration}) is on your Ollama: set routing.backgroundDecisionModel to ${probe.suggestion}${learning.implicitOff ? " and memory.implicitLearning.enabled to true" : ""} to turn on the working note's background updates${probe.suggestionNeedsProvider ? " (set up the Ollama provider first)" : ""}; learning from conversations also needs a decision model measured for it`
       : "";
     // A configured decision model that would be refused is still shown, as information, with implicit learning off.
     const configured = learning.implicitOff && learning.decisionModel ? decisionModelSettings(config, paths) : undefined;
@@ -901,7 +901,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     // is listed and isn't measured).
     const reachable = probe?.ok === true || support?.state === "unsupported";
     if (support && support.state !== "measured" && !probe?.refused && reachable) {
-      check(checks, "warn", "memory.learning", "Learning from conversations is off for this decision model", `learning runs only on a decision model whose digest passed its measurement, and for ${learning.decisionModel} ${measuredDigestStatusText(support, "learning")}, so no turn is learned from. Fix: ${suggested ? `set routing.backgroundDecisionModel to ${suggested} (measured; on the Ollama host: ollama pull ${suggested}) to learn from conversations` : "none: no decision model is measured for learning yet"}; ${calibration}, ${writer}${where}`);
+      check(checks, "warn", "memory.learning", "Learning from conversations is off for this decision model", `learning runs only on a decision model whose digest passed its measurement, and for ${learning.decisionModel} ${measuredDigestStatusText(support, "learning")}, so no turn is learned from. Fix: ${suggested ? `set routing.backgroundDecisionModel to ${learning.decision ? `${learning.decision.providerId}/` : ""}${suggested} (measured; on the Ollama host: ollama pull ${suggested}) to learn from conversations` : "none: no decision model is measured for learning yet"}; ${calibration}, ${writer}${where}`);
     } else if (!probe) {
       check(checks, where || writerBroken ? "warn" : "info", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} (not checked), ${calibration}, ${writer}${where}`);
     } else if (probe.notChecked) {

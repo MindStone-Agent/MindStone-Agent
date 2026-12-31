@@ -1010,12 +1010,12 @@ const g19 = await chat("LEARN-FACT the owner's boat is green");
 const e19 = await waitDecision(g19.conv);
 const sent19 = records().slice(before19).filter((r) => r.role === "decision");
 if (e19?.metadata?.outcome !== "skipped_unsupported_model" || e19.metadata.support !== "unsupported" || e19.metadata.digest !== "7e5700000000" || JSON.stringify(e19.metadata.measured) !== '["nimble:latest 6aa3fde96874"]'
-  || e19.metadata.suggested !== "nimble:latest" || !/Set routing\.backgroundDecisionModel to nimble:latest \(measured\)/.test(e19.text ?? "") || sent19.length) bad.push("G19 an unmeasured digest is asked nothing, and the event names the measured model: " + JSON.stringify({ m: e19?.metadata, text: e19?.text, sent: sent19.length }));
+  || e19.metadata.suggested !== "nimble:latest" || e19.metadata.suggestedName !== "stub/nimble:latest" || !/Set routing\.backgroundDecisionModel to stub\/nimble:latest \(measured\)/.test(e19.text ?? "") || sent19.length) bad.push("G19 an unmeasured digest is asked nothing, and the event names the measured model: " + JSON.stringify({ m: e19?.metadata, text: e19?.text, sent: sent19.length }));
 const l19 = await learned19();
 if (l19?.support !== "unsupported" || l19.digest !== "7e5700000000" || JSON.stringify(l19.measured) !== '["nimble:latest 6aa3fde96874"]' || l19.suggested !== "nimble:latest") bad.push("G19 the learned route, an unmeasured digest: " + JSON.stringify(l19));
 // Doctor says the same: learning is off for this model, with the fix naming the measured one.
 const doctor19 = doctor().replace(/\n\s+/g, " ");
-if (!/Learning from conversations is off for this decision model[^\n]*for stub\/tev1:latest digest 7e5700000000 has not passed learning's measurement \(measured: nimble:latest 6aa3fde96874\)[^\n]*Fix: set routing\.backgroundDecisionModel to nimble:latest \(measured; on the Ollama host: ollama pull nimble:latest\)/.test(doctor19)) bad.push("G19 doctor, an unmeasured digest: " + doctor19.split(/(?=\[)/).filter((l) => l.includes("earning")).join(" | "));
+if (!/Learning from conversations is off for this decision model[^\n]*for stub\/tev1:latest digest 7e5700000000 has not passed learning's measurement \(measured: nimble:latest 6aa3fde96874\)[^\n]*Fix: set routing\.backgroundDecisionModel to stub\/nimble:latest \(measured; on the Ollama host: ollama pull nimble:latest\)/.test(doctor19)) bad.push("G19 doctor, an unmeasured digest: " + doctor19.split(/(?=\[)/).filter((l) => l.includes("earning")).join(" | "));
 setConfig((c) => { c.routing.backgroundDecisionModel = "stub/decider"; });
 const doctor19b = doctor().replace(/\n\s+/g, " ");
 if (!/Learning from conversations is on[^\n]*digest 6aa3fde96874 passed learning's measurement \(nimble:latest, measured 2026-12-30 at commit f4986d0b366b\)/.test(doctor19b)) bad.push("G19 doctor, a measured digest: " + doctor19b.split(/(?=\[)/).filter((l) => l.includes("earning")).join(" | "));
@@ -1033,7 +1033,8 @@ if (!/Learning from conversations is off[^\n]*memory\.learning\.enabled is false
 // No decision model set: off, and the stub Ollama lists tev1:latest, so doctor suggests it (and turns nothing on).
 setConfig((c) => { delete c.memory.learning; delete c.routing.backgroundDecisionModel; });
 out = doctor().replace(/\n\s+/g, " ");
-if (!/Learning from conversations is off[^|]*stub\/tev1:latest \(a decision model, not calibrated\) is on your Ollama/.test(out) || "backgroundDecisionModel" in readConfig().routing) bad.push("G11 doctor, the tev1 suggestion: " + out.split("memory.learning")[1]?.slice(0, 300));
+// tev1 turns on the working note's background updates, not learning, which needs a measured model.
+if (!/Learning from conversations is off[^|]*stub\/tev1:latest \(a decision model, not calibrated\) is on your Ollama[^|]*to turn on the working note's background updates[^|]*; learning from conversations also needs a decision model measured for it/.test(out) || /to turn learning on/.test(out) || "backgroundDecisionModel" in readConfig().routing) bad.push("G11 doctor, the tev1 suggestion: " + out.split("memory.learning")[1]?.slice(0, 300));
 setConfig((c) => { c.routing.backgroundDecisionModel = "stub/nope"; });
 
 // G12. A missing model: the failure is recorded, the next turn is skipped, no call is made.
