@@ -657,9 +657,13 @@ if (which === "working-note") {
   ({ definition, state } = input);
   derive = (run) => workingNoteOpsFromRun(run, { messages: input.messages, items });
 } else if (which === "learning") {
+  // The owner's own typed words, as the gateway reads them (owner-words.ts); none left: nothing is asked.
   const { ownerWordsForDecision } = await import("../packages/mindstone-gateway/dist/owner-words.js");
   const words = ownerWordsForDecision(arg("owner", ""));
-  if (!words.ok) throw new Error(`the gateway would ask nothing about this message (${words.reason})`);
+  if (!words.ok) {
+    console.log(`skipped: ${words.reason} (nothing is asked about this message)`);
+    process.exit(0);
+  }
   state = memoryDecisionStateWithinLimits({ user: { id: "msg-0", text: words.text }, reply: { id: "reply-0", text: arg("reply", "") }, recalledMemoryIds: [] }, model);
   if (!state) throw new Error("the turn does not fit the protocol's limits");
   definition = MEMORY_DECISION_DEFINITION;

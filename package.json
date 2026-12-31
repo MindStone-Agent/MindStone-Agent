@@ -199,6 +199,7 @@
     "smoke:memory-search-tool": "./scripts/smoke-memory-search-tool.sh",
     "smoke:memory-index": "./scripts/smoke-memory-index.sh",
     "smoke:memory-learning": "./scripts/smoke-memory-learning.sh",
+    "smoke:owner-words-mutation": "./scripts/smoke-owner-words-mutation.sh",
     "smoke:working-note": "./scripts/smoke-working-note.sh",
     "smoke:working-note-mutation": "./scripts/smoke-working-note-mutation.sh",
     "smoke:probe-set-hash": "./scripts/smoke-probe-set-hash.sh",
