@@ -56,7 +56,10 @@
 #        "off" or []) a write of a sibling key only (memory.autoRecall, or memory.experientialWeighting.readCounts or
 #        agentFeedback) moves off to the default and isn't free; the same write with enabled false is free. A sibling
 #        write that leaves the switch as it was (a well-formed level, or an enabled that isn't a boolean and stays) is
-#        free. An unlisted value, or a malformed level, written over on reads off, so it is free like false.
+#        free. An unlisted value, or a malformed level, written over on reads off, so it is free like false. Each
+#        direction: toward on (the default to on, off to on) needs the permission; toward off (enabled false, or
+#        memory or memory.experientialWeighting written as false or "off", from the default or on) is free, and the
+#        config's check still refuses the malformed value.
 #   U8b. The digest read (/api/tags, main's shared reader): a listed digest reads, a sha256: prefix taken off and the
 #        hex lowercased; a remote entry reads marked remote (U8c: the use check reads it as unreadable); a missing
 #        model, an HTTP error and a malformed digest don't. The measured table matches on the digest and the live Definition, bands and echo
@@ -105,8 +108,9 @@
 #   G22. The switch's state rule over HTTP, an admin without the permission: PATCH /admin/config/memory from a
 #        malformed level (memory false or null; memory.experientialWeighting false, "off" or []) with a sibling key
 #        only is refused (403, file unchanged); with enabled false, or a sibling write that leaves the switch as it
-#        was, it is saved. PATCH /admin/agents/<id> with a malformed level in the file is saved (it writes nothing
-#        under memory).
+#        was, it is saved. Each direction: the default or on to off (enabled false) is saved, off to on (enabled true)
+#        is refused. PATCH /admin/agents/<id> with a malformed level in the file is saved (it writes nothing under
+#        memory).
 #   G20. The three states on the real path (the gateway's own table, nothing added): by default on an unmeasured digest
 #        the check stays off (no request, no event; with nothing measured the digest isn't even asked for), and so with
 #        /api/tags failing and with false; on, forced by hand, the check runs end to end on the same unmeasured digest
@@ -891,6 +895,25 @@ if (isAdvancedChange("memory.experientialWeighting.enabled", ew(undefined), ew(t
     if (experientialWeightingSwitch(before) !== "off" || experientialWeightingSwitch(sibling) !== "default") bad.push(`U8v ${label}: the sibling write moves the switch from off to the default`);
     if (free(sibling, before)) bad.push(`U8v ${label}: a write of a sibling key only moves off to the default, so it isn't free: ` + JSON.stringify(walked));
     if (!free(siblingOff, before)) bad.push(`U8v ${label}: the same write with enabled false keeps the switch off, so it is free`);
+  }
+  // Each direction through the walk. Toward on needs the permission: off to the default (the sibling rows above), the
+  // default to on, and off to on. Toward off is free, a malformed value into off included (the config's check still
+  // refuses writing that value when it isn't already in the file).
+  for (const [label, before, after] of [["the default to on", { routing: decider }, { routing: decider, memory: { experientialWeighting: { enabled: true } } }], ["off to on", { routing: decider, memory: { experientialWeighting: { enabled: false } } }, { routing: decider, memory: { experientialWeighting: { enabled: true } } }]]) {
+    if (free(after, before)) bad.push(`U8v ${label} needs the permission`);
+  }
+  const towardOff = [
+    ["the default to off (enabled false, beside a sibling)", { routing: decider, memory: { experientialWeighting: { readCounts: true } } }, { routing: decider, memory: { experientialWeighting: { readCounts: true, enabled: false } } }, false],
+    ["on to off (enabled false)", { routing: decider, memory: { experientialWeighting: { enabled: true } } }, { routing: decider, memory: { experientialWeighting: { enabled: false } } }, false],
+    ["the default to off (memory false)", { routing: decider }, { routing: decider, memory: false }, true],
+    ["the default to off (memory.experientialWeighting false)", { routing: decider, memory: { autoRecall: true } }, { routing: decider, memory: { autoRecall: true, experientialWeighting: false } }, true],
+    ['the default to off (memory.experientialWeighting "off" over {})', { routing: decider, memory: { experientialWeighting: {} } }, { routing: decider, memory: { experientialWeighting: "off" } }, true],
+    ["on to off (memory.experientialWeighting false)", { routing: decider, memory: { experientialWeighting: { enabled: true } } }, { routing: decider, memory: { experientialWeighting: false } }, true],
+  ];
+  for (const [label, before, after, malformed] of towardOff) {
+    if (experientialWeightingSwitch(after) !== "off" || experientialWeightingSwitch(before) === "off") bad.push(`U8v ${label}: the case should move the switch to off`);
+    if (!free(after, before)) bad.push(`U8v ${label}: toward off is free: ` + JSON.stringify(changedPaths(before, after).filter((p) => isAdvancedChange(p, after, before))));
+    if (malformed && !validateMindStoneConfig(after, { before }).some((i) => i.includes("must be an object"))) bad.push(`U8v ${label}: the config's check still refuses writing the malformed value`);
   }
   // A sibling write that leaves the switch as it was is free: a well-formed level (off, the default, on by hand), and an
   // enabled that isn't a boolean, which stays and reads off before and after.
@@ -2315,6 +2338,9 @@ if (!/Experiential weighting is paused: its state file can't be read/.test(doc2.
     ['enabled "off" (not a boolean), autoRecall only: the switch stays off', (c) => { c.memory.experientialWeighting = { enabled: "off" }; }, { autoRecall: false }, 200],
     ["enabled false, autoRecall only: the switch stays off", (c) => { c.memory.experientialWeighting = { enabled: false }; }, { autoRecall: false }, 200],
     ["the default (no experientialWeighting), readCounts and autoRecall: the switch stays the default", (c) => { delete c.memory.experientialWeighting; }, { autoRecall: false, experientialWeighting: { readCounts: true } }, 200],
+    ["the default to off (enabled false): toward off is free", (c) => { delete c.memory.experientialWeighting; }, { experientialWeighting: { enabled: false } }, 200],
+    ["on to off (enabled false): toward off is free", (c) => { c.memory.experientialWeighting = { enabled: true }; }, { experientialWeighting: { enabled: false } }, 200],
+    ["off to on (enabled true): toward on needs the permission", (c) => { c.memory.experientialWeighting = { enabled: false }; }, { experientialWeighting: { enabled: true } }, 403],
   ];
   for (const [label, arrange, body, want] of rows) {
     setConfig((c) => { c.memory = { ...memoryBefore, autoRecall: true }; delete c.memory.experientialWeighting; arrange(c); });

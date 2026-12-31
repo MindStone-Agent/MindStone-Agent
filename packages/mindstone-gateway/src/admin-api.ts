@@ -475,9 +475,10 @@ const autoRecallOffOrUnchanged: Check = (value, previous) =>
 const optInOffOrUnchanged: Check = (value, previous) => value === false || value === undefined || (value === true && previous === true);
 /**
  * The use check's switch (#199 part 1), by its state as the check reads it (experientialWeightingSwitch): whether moving
- * it from `before` to `next` is free. Off is free; on needs the permission unless it was on; the default (which can be
- * on, on a measured decision model's digest) needs it when it was off. isAdvancedChange applies it to every write under
- * memory, comparing the switch on the config before and after the write.
+ * it from `before` to `next` is free. Turning the check off is free, because it fails closed. A change that can turn it
+ * on needs the permission: off to the default (on for a measured digest), the default to on, and off to on. Every other
+ * change (toward off, or on by hand to the default) is free. isAdvancedChange applies it to every write under memory,
+ * comparing the switch on the config before and after the write.
  */
 function switchStateChangeFree(next: "on" | "off" | "default", before: "on" | "off" | "default"): boolean {
   return next === "off" || (next === "on" && before === "on") || (next === "default" && before !== "off");
@@ -620,6 +621,11 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // Its permission is judged in isAdvancedChange by the switch's state before and after the write (any write under
   // memory), not by this key: to off is free; to on, or to the default from off, needs the permission.
   { pattern: "memory.experientialWeighting.enabled", value: judgedBySwitchState },
+  // `memory` or `memory.experientialWeighting` written as a value that isn't an object (the walk names the level
+  // itself only then): its one effect is the switch (it reads off), so it too is judged by the switch's state alone.
+  // Into off is free; the config's own check refuses writing such a value unless it is already in the file.
+  { pattern: "memory", value: judgedBySwitchState },
+  { pattern: "memory.experientialWeighting", value: judgedBySwitchState },
   // The default-on writers (a memory read counts as a use; the agent's memory_feedback tool) send nothing anywhere:
   // changing either is free.
   { pattern: "memory.experientialWeighting.readCounts", value: isBool },
