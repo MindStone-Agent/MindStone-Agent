@@ -1,26 +1,33 @@
 #!/usr/bin/env node
 // npm run check:changelog-readers (#888): a script that checks a CHANGELOG entry reads it through
 // scripts/lib/changelog-sections.mjs, which looks in Unreleased and every released section, so a release that moves
-// an entry out of Unreleased keeps the check green.
+// an entry out of Unreleased keeps the check green. Scope: it catches a script that reads the CHANGELOG without the
+// helper by accident; it isn't built to stop a script written to get past it.
 // Scanned: every regular file under scripts/ (node_modules skipped) whose name ends .sh, .bash, .zsh, .bats, .mjs,
 // .cjs, .js, .jsx, .ts, .mts, .cts, .tsx, .py, .ps1 or .psm1, or, whatever its name, whose first line starts "#!"
-// (after an optional byte-order mark and blank lines), except the helper and this check.
-// Not scanned: files outside scripts/; files with none of those extensions and no shebang (.json, .md, binaries and
-// the like); symbolic links (not followed).
+// (after an optional byte-order mark and blank lines, within the file's first 512 bytes), except the helper and this
+// check.
+// Not scanned: files outside scripts/; files with none of those extensions and no shebang in their first 512 bytes
+// (.json, .md, binaries and the like); symbolic links (not followed).
 // It fails, naming the file:
 //   - on a line that names the Unreleased heading: "unreleased", in any case, with a "[" or "]" right before it or a
 //     "]" right after it (spaces and a regex's backslash allowed between), so "[Unreleased", "\[Unreleased",
 //     "[[]Unreleased" and "Unreleased]" are all caught;
 //   - on a file that names CHANGELOG.md without importing the helper, unless NOT_READERS lists it with its reason.
-//     An import is a line that isn't a comment line (one starting //, /*, * or #) and holds
-//     `from "<...>lib/changelog-sections.mjs"` or `import("<...>lib/changelog-sections.mjs")`. A .sh, .py or .ps1
-//     file passes only when it runs node with such an import, as the working-note smoke does. The path in a comment or
-//     a plain string doesn't count;
+//     An import is `from "<...>lib/changelog-sections.mjs"` or `import("<...>lib/changelog-sections.mjs")`, with the
+//     quoted path on the same line, outside any comment: block comments (/* */) are taken out first, then anything
+//     after //, /*, or a # at a line's start or after whitespace is a comment (a whole line or a trailing part of
+//     one). A .sh, .py or .ps1 file
+//     passes only when a line of it holds such an import, as the working-note smoke's node heredoc does. The helper's
+//     path in a comment (whole-line, trailing or block) or in a plain string doesn't count. Refused, so the file is
+//     named even though it may read through the helper: an import( with the path on the next line, a path in a
+//     variable, and require(). Such a file uses a plain import or goes on NOT_READERS (the safe direction);
 //   - on a NOT_READERS entry whose file is gone, no longer names CHANGELOG.md, or now imports the helper.
-// Not caught: a script that reaches the CHANGELOG by a path that doesn't name CHANGELOG.md (built from pieces, a
-// glob) and either spells the heading some other way (built from pieces, "\x5b", "## .Unreleased") or doesn't name it
-// at all (a slice from the first "## ["); a script that imports the helper and also slices the text itself; an import
-// that doesn't run (in a dead branch, say), or import text inside a string.
+// Not caught: import text inside a string or template literal; an import in a dead branch; a comment form other than
+// the three handled (/* */, //, " #"); a read that doesn't name CHANGELOG.md (a path built from pieces or a glob),
+// whether it spells the heading some other way ("\x5b", "## .Unreleased", pieces) or doesn't name it at all (a slice
+// from the first "## ["); a script that imports the helper and also slices the text itself. A "/*" or "*/" inside a
+// string or a shell glob can hide or expose text from the block-comment step.
 //   node scripts/check-changelog-readers.mjs             checks scripts/
 //   node scripts/check-changelog-readers.mjs --selftest  also shows the check firing on seeded scripts and passing on
 //                                                        seeded files it allows, and the helper's rows
@@ -40,10 +47,19 @@ const NAMES_UNRELEASED = /[[\]]\s*\\?\s*unreleased|unreleased\s*\\?\s*\]/i;
 const NAMES_CHANGELOG = /changelog\.md/i;
 /** An import of the helper on one line: `from "<...>lib/changelog-sections.mjs"` or `import("<...>")`. */
 const IMPORTS_HELPER = /(?:\bfrom\s*|\bimport\s*\(\s*)["'`][^"'`\n]*lib\/changelog-sections\.mjs["'`]/;
-/** A comment line: one starting //, /*, * or # (after indentation). */
-const COMMENT_LINE = /^\s*(?:\/\/|\/\*|\*|#)/;
-/** Whether a file's text imports the helper on a line that isn't a comment line. */
-const importsHelper = (text) => text.split("\n").some((line) => !COMMENT_LINE.test(line) && IMPORTS_HELPER.test(line));
+/** What opens a comment before an import on its line: //, /*, or a # at the line's start or after whitespace. A whole
+ * comment line is one of these with nothing before it. */
+const COMMENT_OPENERS = [/\/\//, /\/\*/, /(?:^|\s)#/];
+/** The text with its block comments taken out. */
+const withoutBlockComments = (text) => text.replace(/\/\*[\s\S]*?\*\//g, "");
+/** An import on a line, outside a comment: nothing before it on the line opens a comment. */
+const importOnLine = (line) => {
+  const at = line.search(IMPORTS_HELPER);
+  return at >= 0 && !COMMENT_OPENERS.some((opener) => opener.test(line.slice(0, at)));
+};
+/** Whether a file's text imports the helper outside comments: block comments are taken out first, then an import after
+ * a comment opener on its line (a whole comment line or a trailing comment) doesn't count. */
+const importsHelper = (text) => withoutBlockComments(text).split("\n").some(importOnLine);
 const BOM = String.fromCharCode(0xfeff);
 /** A first line starting "#!" after blank lines (the text read with any byte-order mark taken off). */
 const SHEBANG = /^(?:[ \t]*\r?\n)*#!/;
@@ -138,6 +154,13 @@ if (process.argv.includes("--selftest")) {
     ["the helper's path in a comment only, with its own slice", "scripts/seeded-comment.mjs", '// unlike scripts/lib/changelog-sections.mjs, this reads the top section\nconst t = readFileSync("CHANGELOG.md", "utf8"); const a = t.indexOf("\\n## ["); const top = t.slice(a, t.indexOf("\\n## [", a + 1));\n', true],
     ["the helper's path in a string only, with its own slice", "scripts/seeded-string.mjs", 'const reader = "./lib/changelog-sections.mjs";\nconst top = readFileSync("CHANGELOG.md", "utf8").split("\\n## [")[1];\n', true],
     ["a commented-out import of the helper, with its own slice", "scripts/seeded-commented.mjs", '// import { changelogEntries } from "./lib/changelog-sections.mjs";\nconst top = readFileSync("CHANGELOG.md", "utf8").split("\\n## [")[1];\n', true],
+    ["an import inside a multi-line block comment, with its own slice", "scripts/seeded-block.mjs", '/*\nimport { changelogEntries } from "./lib/changelog-sections.mjs";\n*/\nconst top = readFileSync("CHANGELOG.md", "utf8").split("\\n## [")[1];\n', true],
+    ["an import in a trailing comment after code, with its own slice", "scripts/seeded-trailing.mjs", 'const x = 1; // import { a } from "./lib/changelog-sections.mjs";\nconst top = readFileSync("CHANGELOG.md", "utf8").split("\\n## [")[1];\n', true],
+    ["an import after an unclosed /* on its line, with its own slice", "scripts/seeded-unclosed.mjs", 'const top = readFileSync("CHANGELOG.md", "utf8").split("\\n## [")[1];\nconst x = 1; /* import { a } from "./lib/changelog-sections.mjs";\n', true],
+    ["a .sh with the import in a trailing # comment", "scripts/seeded-trailing.sh", 'echo top # from "./scripts/lib/changelog-sections.mjs"\nsed -n "1,40p" CHANGELOG.md\n', true],
+    ["a refused form: import( with the path on the next line", "scripts/seeded-nextline.mjs", 'const { changelogEntries } = await import(\n  "./lib/changelog-sections.mjs"\n);\nconsole.log(changelogEntries(readFileSync("CHANGELOG.md", "utf8")));\n', true],
+    ["a refused form: import() of a path in a variable", "scripts/seeded-variable.mjs", 'const p = "./lib/changelog-sections.mjs";\nconst { changelogEntries } = await import(p);\nconsole.log(changelogEntries(readFileSync("CHANGELOG.md", "utf8")));\n', true],
+    ["a refused form: require()", "scripts/seeded-require.cjs", 'const { changelogEntries } = require("./lib/changelog-sections.mjs");\nconsole.log(changelogEntries(readFileSync("CHANGELOG.md", "utf8")));\n', true],
     ["a .sh that only mentions the helper's path", "scripts/seeded-mention.sh", "# reads through scripts/lib/changelog-sections.mjs\nsed -n '1,40p' CHANGELOG.md\n", true],
     ["a .bats file", "scripts/seeded.bats", "@test \"top section\" { grep -c '^## \\[Unreleased\\]' CHANGELOG.md; }\n", true],
     ["a shebang after a byte-order mark, with an unlisted extension", "scripts/seeded.local", `${BOM}#!/usr/bin/env bash\nsed -n '/^## \\[Unreleased\\]/p' CHANGELOG.md\n`, true],
@@ -145,6 +168,7 @@ if (process.argv.includes("--selftest")) {
     ["a non-reader's text at another path", "scripts/smoke-seeded-tokens.sh", 'echo "CHANGELOG.md: a stub tool result"\n', true],
     ["the helper's own text at another path", "scripts/lib/changelog-copy.mjs", helperText, true],
     ["a script that names CHANGELOG.md and reads it through the helper", "scripts/seeded-ok.mjs", 'import { changelogSectionHolding } from "./lib/changelog-sections.mjs";\nconsole.log(changelogSectionHolding(readFileSync("CHANGELOG.md", "utf8"), "(#1)"));\n', false],
+    ["a script that names CHANGELOG.md and imports the helper over several lines", "scripts/seeded-multiline.mjs", 'import {\n  changelogEntries,\n} from "./lib/changelog-sections.mjs";\nconsole.log(changelogEntries(readFileSync("CHANGELOG.md", "utf8")));\n', false],
     ["a script that names CHANGELOG.md and imports the helper dynamically", "scripts/seeded-dynamic.mjs", 'const { changelogEntries } = await import("./lib/changelog-sections.mjs");\nconsole.log(changelogEntries(readFileSync("CHANGELOG.md", "utf8")));\n', false],
     ["a .sh that runs node with an import of the helper", "scripts/seeded-node.sh", "node --input-type=module <<'JS'\nimport { changelogEntries } from \"./scripts/lib/changelog-sections.mjs\";\nconsole.log(changelogEntries(fs.readFileSync(\"CHANGELOG.md\", \"utf8\")));\nJS\n", false],
     ["a listed non-reader at its own path", "scripts/smoke-model-control-tokens.sh", 'echo "CHANGELOG.md: a stub tool result"\n', false],
