@@ -352,7 +352,7 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   if (leaked.length || !numbersOnly) bad.push("C9c the records hold no note text, values and probabilities only: " + JSON.stringify(leaked.map((c) => c.id)));
   mode = "default";
   const failing = await probe(["--set", "scripts/probe-sets/memory-stale.json", "--repeat", "2"]);
-  if (failing.code !== 1 || !/^  FAIL run 1: no false stale \(23 of 23\)$/m.test(failing.out) || !/^\[pass 1\] FALSE stale-n-passport \[not-yet-passed\] gold=none finding stale/m.test(failing.out))
+  if (failing.code !== 1 || !/^  FAIL run 1: no false stale \(23 of 23\)$/m.test(failing.out) || !/^\[pass 1\] FALSE stale-n-secondment \[not-yet-passed\] gold=none finding stale/m.test(failing.out))
     bad.push("C9d the run exits 1 on a failing bar: " + JSON.stringify({ code: failing.code, tail: failing.out.slice(-600) }));
   mode = "flip";
   const flipped = await probe(["--set", "scripts/probe-sets/memory-pair.json", "--repeat", "2"]);
