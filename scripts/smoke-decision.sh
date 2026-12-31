@@ -966,6 +966,35 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   const noSet = await runIn(["--from-log", logF, "--record", dirIn("noset"), "--record-keys", "index"]);
   if (indexReplay.code !== 0 || !ji13 || ji13.keyedBy !== "index" || JSON.stringify(Object.keys(ji13.answers)) !== JSON.stringify(ids13.map((_, i) => String(i))) || JSON.stringify(Object.values(ji13.answers)) !== JSON.stringify(Object.values(jd13?.answers ?? {}))
     || noSet.code !== 3 || !/--record-keys index needs --set/.test(noSet.out)) bad.push("D13f --from-log --record-keys index places each case by --set, and refuses without it: " + JSON.stringify({ code: indexReplay.code, out: indexReplay.out.slice(-300), noSet: noSet.out.slice(-200) }));
+  // A held-out set is kept off the repository, so its replay names it with --set: an explicit --set at any path is
+  // read (capped, a regular file), and the scripts/probe-sets rule applies only to a set named by the log alone. Here
+  // the set is a copy outside the repo and the log's headers name that copy, as a held-out run's do: with --set the
+  // replay runs and gives the same answers by place; without it, it is refused. A --set that is a folder, or over its
+  // 4 MiB cap, is refused by name.
+  {
+    const offDir = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "d13f-offrepo");
+    fs.rmSync(offDir, { recursive: true, force: true });
+    fs.mkdirSync(offDir);
+    const offSet = path.join(offDir, "learning-heldout.json");
+    fs.copyFileSync("scripts/probe-sets/learning.json", offSet);
+    const offLog = path.join(offDir, "heldout.jsonl");
+    fs.writeFileSync(offLog, fs.readFileSync(logF, "utf8").trim().split("\n").map((l) => JSON.parse(l)).map((l) => JSON.stringify(l.type === "header" ? { ...l, set: { ...l.set, file: offSet } } : l)).join("\n") + "\n");
+    const offOut = dirIn("offrepo");
+    const offRun = await runIn(["--from-log", offLog, "--record", offOut, "--record-keys", "index", "--set", offSet]);
+    const offFiles = filesIn(offOut);
+    const jo = offFiles.length === 2 ? JSON.parse(fs.readFileSync(path.join(offOut, offFiles[0]), "utf8")) : null;
+    const offNoSet = await runIn(["--from-log", offLog, "--record", dirIn("offrepo-noset")]);
+    const asDir = await runIn(["--from-log", offLog, "--record", dirIn("offrepo-dir"), "--record-keys", "index", "--set", offDir]);
+    const bigSet = path.join(offDir, "big.json");
+    fs.writeFileSync(bigSet, "");
+    fs.truncateSync(bigSet, 4 * 1024 * 1024 + 1);
+    const asBig = await runIn(["--from-log", offLog, "--record", dirIn("offrepo-big"), "--record-keys", "index", "--set", bigSet]);
+    if (offRun.code !== 0 || !jo || jo.keyedBy !== "index" || jo.set?.path !== "learning-heldout.json" || JSON.stringify(Object.values(jo.answers)) !== JSON.stringify(Object.values(jd13?.answers ?? {}))
+      || offNoSet.code !== 3 || !/the log's set .*learning-heldout\.json isn't a file in this checkout's scripts\/probe-sets; give the set the run used with --set/.test(offNoSet.out) || filesIn(path.join(repo, "..", "d13f-offrepo-noset")).length
+      || asDir.code !== 2 || !/can't read --set .*d13f-offrepo \(not a regular file\)/.test(asDir.out)
+      || asBig.code !== 2 || !/can't read --set .*big\.json \(4194305 bytes, over the cap of 4194304\)/.test(asBig.out))
+      bad.push("D13f an explicit --set outside the repo replays a held-out log, a log-named one outside scripts/probe-sets is refused, and a --set folder or one over its cap is refused: " + JSON.stringify({ code: offRun.code, files: offFiles, path: jo?.set?.path, out: offRun.out.slice(-300), noSet: offNoSet.out.slice(-200), dir: asDir.out.slice(-200), big: asBig.out.slice(-200) }));
+  }
   // Each refusal, on a copy of the log with one thing changed: exit 3, the reason, and nothing written.
   const logLines = fs.readFileSync(logF, "utf8").trim().split("\n").map((l) => JSON.parse(l));
   const refusedWith = async (label, edit, why) => {
