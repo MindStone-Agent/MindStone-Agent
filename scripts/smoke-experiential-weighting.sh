@@ -111,6 +111,9 @@
 #        was, it is saved. Each direction: the default or on to off (enabled false) is saved, off to on (enabled true)
 #        is refused. PATCH /admin/agents/<id> with a malformed level in the file is saved (it writes nothing under
 #        memory).
+#   G23. The config PATCH validates, then walks: memory.experientialWeighting false or "off" over an absent section is
+#        422 "invalid" with the check's words, the file unchanged (not 200, not 403); a write that both fails the check
+#        and needs the permission is 422 "invalid"; the permission alone (recallCheck on) is 403 "advanced".
 #   G20. The three states on the real path (the gateway's own table, nothing added): by default on an unmeasured digest
 #        the check stays off (no request, no event; with nothing measured the digest isn't even asked for), and so with
 #        /api/tags failing and with false; on, forced by hand, the check runs end to end on the same unmeasured digest
@@ -2354,6 +2357,30 @@ if (!/Experiential weighting is paused: its state file can't be read/.test(doc2.
   const agent = listed.body?.agents?.[0];
   const agentRes = agent ? await fetch(`${process.env.BASE}/admin/agents/${encodeURIComponent(agent.id)}`, { method: "PATCH", headers: { ...adminAs("admin-a"), "if-match": agent.etag }, body: JSON.stringify({ purpose: "Keeps the trail and gear notes in order." }) }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) })) : undefined;
   if (!agent || agentRes?.status !== 200 || readConfig().memory?.experientialWeighting !== false) bad.push("G22 PATCH /admin/agents/<id> with a malformed level in the file: the agent change is saved, the level left as it was: " + JSON.stringify({ listed: listed.status, agent: agent?.id, res: agentRes }));
+  setConfig((c) => { c.memory = memoryBefore; });
+}
+
+// G23. The config PATCH's order: validate (validateMindStoneConfig), then the walk. A malformed value written toward off
+// over an absent section is refused by the config's check, 422 with code "invalid" and the check's words, the file
+// unchanged: not saved (200) and not a permission refusal (403; the walk alone finds it free, toward off). A write that
+// both fails the check and needs the permission gets the check's 422; the permission's 403 alone is the control.
+// (`memory: false` can't be sent here: the route's body is the section, an object.)
+{
+  const memoryBefore = readConfig().memory;
+  const rows = [
+    ["memory.experientialWeighting false over an absent section", {}, { experientialWeighting: false }, 422, "invalid", "memory.experientialWeighting must be an object (or removed)"],
+    ['memory.experientialWeighting "off" over an absent section', {}, { experientialWeighting: "off" }, 422, "invalid", "memory.experientialWeighting must be an object (or removed)"],
+    ["an unlisted enabled and recallCheck on in one write: the check answers first", {}, { experientialWeighting: { enabled: "bogus" }, recallCheck: { enabled: true } }, 422, "invalid", 'memory.experientialWeighting.enabled must be true, false or "default" (or removed)'],
+    ["recallCheck on alone (the control): the permission's refusal", {}, { recallCheck: { enabled: true } }, 403, "advanced", undefined],
+  ];
+  for (const [label, , body, wantStatus, wantCode, wantError] of rows) {
+    setConfig((c) => { c.memory = { ...memoryBefore }; delete c.memory.experientialWeighting; delete c.memory.recallCheck; });
+    const fileBefore = JSON.stringify(readConfig().memory);
+    const res = await patch(body);
+    const errors = (res.body?.errors ?? []).map((e) => e.error);
+    const unchanged = JSON.stringify(readConfig().memory) === fileBefore;
+    if (res.status !== wantStatus || res.body?.code !== wantCode || (wantError && !errors.includes(wantError)) || !unchanged) bad.push(`G23 PATCH /admin/config/memory, ${label}: want ${wantStatus} ${wantCode}: ` + JSON.stringify({ status: res.status, code: res.body?.code, errors, unchanged }));
+  }
   setConfig((c) => { c.memory = memoryBefore; });
 }
 
