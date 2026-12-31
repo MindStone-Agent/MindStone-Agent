@@ -140,6 +140,7 @@ if (args.includes("--choose-bands")) {
     console.error(`--choose-bands refused: ${why}; no band chosen`);
     process.exit(2);
   };
+  const reasonOf = (thrown) => printable(thrown instanceof Error ? thrown.message : String(thrown));
   const files = String(arg("choose-bands", "")).split(",").filter((f) => f.trim() !== "");
   if (files.length === 0) refuse("it needs the calibration records, comma-separated");
   if (!arg("set")) refuse("it needs --set <calibration set>, the set the records were run on");
@@ -149,7 +150,7 @@ if (args.includes("--choose-bands")) {
     setBytes = readFileSync(arg("set"));
     set = JSON.parse(setBytes.toString("utf8"));
   } catch (error) {
-    refuse(`can't read the set ${printable(arg("set"))} (${printable(error instanceof Error ? error.message : String(error))})`);
+    refuse(`can't read the set ${printable(arg("set"))} (${reasonOf(error)})`);
   }
   const definition = await consolidationDefinitionOf(set?.definition);
   if (!definition || !Array.isArray(set.cases)) refuse("the set isn't a memory consolidation set (its definition is memory_pair or memory_stale)");
@@ -160,7 +161,7 @@ if (args.includes("--choose-bands")) {
     try {
       record = JSON.parse(readFileSync(file, "utf8"));
     } catch (error) {
-      refuse(`can't read the record ${printable(file)} (${printable(error instanceof Error ? error.message : String(error))})`);
+      refuse(`can't read the record ${printable(file)} (${reasonOf(error)})`);
     }
     if (record?.kind !== "memory-decision-answers") refuse(`${printable(file)} isn't a decision answers record`);
     if (typeof record.digest !== "string" || !/^[0-9a-f]{64}$/.test(record.digest)) refuse(`${printable(file)}'s digest isn't the full 64 hex`);
