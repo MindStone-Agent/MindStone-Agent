@@ -274,7 +274,29 @@ set_decision "ollama/tev1:latest"
 line="$(learning_line)"; printf '%s\n' "$line"
 grep -q "Learning from conversations is off for this decision model" <<<"$line"
 grep -q "for ollama/tev1:latest digest 7e5700000000 has not passed learning's measurement (measured: nimble:latest 6aa3fde96874)" <<<"$line"
-grep -q "Fix: set routing.backgroundDecisionModel to ollama/nimble:latest (measured; on the Ollama host: ollama pull nimble:latest)" <<<"$line"
+grep -q "Fix: set routing.backgroundDecisionModel to ollama/nimble:latest (measured at digest 6aa3fde96874; learning runs on it only when the server's nimble:latest has that digest)" <<<"$line"
+if grep -q "ollama pull" <<<"$line"; then echo "FAIL: (learning) the fix suggests a pull, which fetches the newest weights"; exit 1; fi
+# nimble:latest on weights that aren't the measured ones (a second stub lists the same tag under another digest, as a
+# re-pull would): the fix names the digest it has and the measured one and says learning stays off; it doesn't tell the
+# owner to set the model already set, and suggests no pull.
+node --input-type=module -e '
+import { startSystemOneStub, DEFAULT_TAGS } from "./scripts/stub-systemone.mjs";
+const tags = DEFAULT_TAGS.map((t) => (t.name === "nimble:latest" ? { ...t, digest: `5eed${"0".repeat(60)}` } : t));
+const { port } = await startSystemOneStub({ tags });
+process.stdout.write(`${JSON.stringify({ port })}\n`);
+' >"$TMP_DIR/repulled.json" &
+repulled_pid=$!
+trap 'kill "$systemone_pid" "$repulled_pid" >/dev/null 2>&1 || true; rm -rf "$TMP_DIR"' EXIT
+for _ in $(seq 1 50); do [[ -s "$TMP_DIR/repulled.json" ]] && break; sleep 0.1; done
+REPULLED_PORT="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).port)' "$TMP_DIR/repulled.json")"
+SYSTEMONE_PORT="$REPULLED_PORT" set_decision "ollama/nimble:latest"
+line="$(learning_line)"; printf '%s\n' "$line"
+grep -q "Learning from conversations is off for this decision model" <<<"$line"
+grep -q "for ollama/nimble:latest digest 5eed00000000 has not passed learning's measurement (measured: nimble:latest 6aa3fde96874)" <<<"$line"
+grep -q "Fix: ollama/nimble:latest already names nimble:latest, but its digest 5eed00000000 isn't the measured one (6aa3fde96874), so learning stays off on it until that digest is measured; setting the same model again changes nothing" <<<"$line"
+if grep -Eq "ollama pull|set routing\.backgroundDecisionModel to" <<<"$line"; then echo "FAIL: (learning) the same tag on other weights is told to set it again, or to pull it"; exit 1; fi
+kill "$repulled_pid" >/dev/null 2>&1 || true
+trap 'kill "$systemone_pid" >/dev/null 2>&1 || true; rm -rf "$TMP_DIR"' EXIT
 set_decision "ollama/llama3.2:3b"
 line="$(learning_line)"; printf '%s\n' "$line"
 grep -q "decision model ollama/llama3.2:3b is refused (not calibrated): llama3.2:3b is a chat model" <<<"$line"

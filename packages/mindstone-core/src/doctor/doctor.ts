@@ -16,7 +16,7 @@ import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
-import { displayEmbeddingUrl, hostSetOllamaEmbeddingAddress, openAiEmbeddingAddressElsewhere, OPENAI_BASE_URL_NOT_READ, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem, learningSuggestedModel } from "../memory/index.js";
+import { displayEmbeddingUrl, hostSetOllamaEmbeddingAddress, openAiEmbeddingAddressElsewhere, OPENAI_BASE_URL_NOT_READ, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem, learningSuggestedModel, learningUnsupportedFix } from "../memory/index.js";
 import { measuredDigestStatusText, type MeasuredDigestStatus } from "../decision/measured-digests.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { USER_AGENT_ID_PREFIX, agentIdCaseTwins, multiUserEnabled, multiUserMigrationMarkerPath, readMultiUserMigrationMarker, readUserAgentIndex, reservedConfigAgentIdCount } from "../paths/agent.js";
@@ -903,7 +903,10 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     // is listed and isn't measured).
     const reachable = probe?.ok === true || support?.state === "unsupported";
     if (support && support.state !== "measured" && !probe?.refused && reachable) {
-      check(checks, "warn", "memory.learning", "Learning from conversations is off for this decision model", `learning runs only on a decision model whose digest passed its measurement, and for ${learning.decisionModel} ${measuredDigestStatusText(support, "learning")}${readAt}, so no turn is learned from. Fix: ${suggested ? `set routing.backgroundDecisionModel to ${learning.decision ? `${learning.decision.providerId}/` : ""}${suggested} (measured; on the Ollama host: ollama pull ${suggested}) to learn from conversations` : "none: no decision model is measured for learning yet"}; ${calibration}, ${writer}${where}`);
+      // The fix names the measured model and its digest (learningUnsupportedFix): never a pull, which fetches a tag's
+      // newest weights, and never the value already set when the configured model names the measured tag.
+      const fix = learning.decision ? learningUnsupportedFix(learning.decision, support)?.text : suggested ? `set routing.backgroundDecisionModel to ${suggested} on your Ollama provider` : undefined;
+      check(checks, "warn", "memory.learning", "Learning from conversations is off for this decision model", `learning runs only on a decision model whose digest passed its measurement, and for ${learning.decisionModel} ${measuredDigestStatusText(support, "learning")}${readAt}, so no turn is learned from. Fix: ${fix ?? "none: no decision model is measured for learning yet"}; ${calibration}, ${writer}${where}`);
     } else if (!probe) {
       check(checks, where || writerBroken ? "warn" : "info", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} (not checked), ${calibration}, ${writer}${where}`);
     } else if (probe.notChecked) {

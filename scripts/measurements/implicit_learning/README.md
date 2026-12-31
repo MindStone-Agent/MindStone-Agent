@@ -19,9 +19,12 @@ record's commit. The replay checks that before it writes anything:
 - `packages/mindstone-core/src/memory/learning.ts` (which holds the bands) is the same as at the logged commit;
 - every logged answer's `certain` flag follows from its probability and band;
 - every case's logged kept kinds follow from its answers.
-- the set file is the one the run read (its sha256 the log's), and the record's `casesSha256` is computed from it.
+- the set file is the one the run read (its sha256 the log's), and the record's `casesSha256` is computed from it. A
+  set the log names is read only from `scripts/probe-sets` in the checkout; a set kept elsewhere is given with `--set`.
+- every pass was run in a clean git tree (its header's dirty flag is false).
 
-One mismatch refuses the whole replay, and so does a record already in `--record` (nothing is overwritten), so rebuild into an empty folder and compare.
+Every file the replay reads is capped (the log at 64 MiB, a set at 4 MiB), and a refusal names the file and why, never
+what it holds. One mismatch refuses the whole replay, and so does a record already in `--record` (nothing is overwritten), so rebuild into an empty folder and compare.
 
 ## The two groups
 

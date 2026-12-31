@@ -476,7 +476,8 @@ the advanced-settings permission (the memory section asks for it after you choos
 by itself. Learning from conversations runs only on a decision model whose digest passed its measurement, read
 before every decision: today `ollama/nimble:latest` with digest `6aa3fde96874`. On tev1, or on nimble with any other
 digest, the working note still updates, and learning asks nothing (doctor and the Console say so, and name the
-measured model). `mindstone doctor` names the
+measured model; on nimble with another digest they name both digests, since setting it again or pulling the tag
+fetches whatever `:latest` is now, not the measured weights). `mindstone doctor` names the
 decision model, says whether it answers on `/v1/systemone`, and reports it as "not calibrated" (no
 calibration ships yet); with none set it suggests a tev1 tag your Ollama lists. How the decisions are asked
 is in `docs/refactor/MEMORY_STRATEGY.md`, "Decision models".

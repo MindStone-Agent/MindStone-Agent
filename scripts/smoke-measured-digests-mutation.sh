@@ -81,7 +81,12 @@ the version request follows a redirect|packages/mindstone-core/src/decision/mode
 the version not checked as data|packages/mindstone-core/src/decision/model.ts|    if (typeof version !== "string" {PIPE}{PIPE} version.length === 0 {PIPE}{PIPE} version.length > OLLAMA_VERSION_MAX_CHARS {PIPE}{PIPE} !/^[\x21-\x7e]+$/.test(version)) return|    if (typeof version !== "string") return
 the probe keeps a version reader of its own|scripts/probe-decision.mjs|  const version = await readModelServerVersion({ baseUrl: base }, { timeoutMs: 10_000 });|  const version = await (async () => ({ ok: true, version: "its own" }))();
 the probe builds a request of its own with fetch|scripts/probe-decision.mjs|const base = arg("base", "http://127.0.0.1:11434");\n|const base = arg("base", "http://127.0.0.1:11434");\nconst ownVersion = () => fetch(new URL("/api/version", base));\n
-the probe imports a network module|scripts/probe-decision.mjs|import { readFileSync, writeFileSync } from "node:fs";\n|import { readFileSync, writeFileSync } from "node:fs";\nimport "node:http";\n
+the probe imports a network module|scripts/probe-decision.mjs|import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync, writeFileSync } from "node:fs";\n|import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync, writeFileSync } from "node:fs";\nimport "node:http";\n
+MD3 the legacy list ignored|scripts/smoke-measured-digests.sh|    const listed = legacy.has(createHash("sha256").update(bytes).digest("hex"));|    const listed = false;
+MD3 a record with no dirty field taken|scripts/smoke-measured-digests.sh|    if (r?.dirty !== false && !(listed && !Object.hasOwn(r ?? {}, "dirty"))) return|    if (r?.dirty !== false && Object.hasOwn(r ?? {}, "dirty")) return
+MD3 a group naming one file twice taken|scripts/smoke-measured-digests.sh|    if (new Set(records).size !== records.length) return ["one file named twice"];\n|
+MD5 a regex literal read as code|scripts/smoke-measured-digests.sh|      if (c === "/" && regexCanStart(out)) { out += c; stack.push("regex"); continue; }\n|
+MD5 a regex class ends at its first slash|scripts/smoke-measured-digests.sh| else if (c === "[") stack.push("class");|
 EOT
 
 killed=0

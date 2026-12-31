@@ -67,3 +67,40 @@ export function learningMeasuredModels(table: readonly MeasuredDigest[] = MEASUR
 export function learningSuggestedModel(table: readonly MeasuredDigest[] = MEASURED_DIGESTS): string | undefined {
   return learningMeasuredModels(table)[0]?.split(" ")[0];
 }
+
+/** An Ollama model name as Ollama resolves it: lowercase, with ":latest" when it names no tag. */
+const ollamaTag = (name: string): string => {
+  const lower = name.trim().toLowerCase();
+  return lower.includes(":") ? lower : `${lower}:latest`;
+};
+
+/**
+ * The fix for a decision model learning doesn't run on, in one place for doctor and the skip event. The measured model
+ * is named on the configured model's provider, with the digest it was measured at, since the name alone doesn't make a
+ * model supported. When the configured model already names the measured tag (provider/nimble:latest) on another digest,
+ * setting it again changes nothing, and pulling the tag fetches its newest weights, not the measured ones: the fix
+ * then names the digest it has and the measured one, and says learning stays off on it until that digest is measured.
+ * Undefined when no model is measured for learning. `sameTag` says which of the two it is.
+ */
+export function learningUnsupportedFix(
+  decision: { providerId: string; model: string },
+  status: MeasuredDigestStatus,
+  table: readonly MeasuredDigest[] = MEASURED_DIGESTS,
+): { text: string; sameTag: boolean } | undefined {
+  const first = learningMeasuredModels(table)[0];
+  if (!first) return undefined;
+  const [tag, measured12] = first.split(" ");
+  if (!tag || !measured12) return undefined;
+  const name = `${decision.providerId}/${decision.model}`;
+  if (ollamaTag(decision.model) === ollamaTag(tag)) {
+    const has = status.state === "unsupported" ? `its digest ${status.digest.slice(0, 12)}` : "its digest, which couldn't be read,";
+    return {
+      sameTag: true,
+      text: `${name} already names ${tag}, but ${has} isn't the measured one (${measured12}), so learning stays off on it until that digest is measured; setting the same model again changes nothing`,
+    };
+  }
+  return {
+    sameTag: false,
+    text: `set routing.backgroundDecisionModel to ${decision.providerId}/${tag} (measured at digest ${measured12}; learning runs on it only when the server's ${tag} has that digest)`,
+  };
+}

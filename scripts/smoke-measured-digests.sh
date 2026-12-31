@@ -16,18 +16,22 @@
 #        feature or Definition hash that is absent or empty on both sides doesn't; nor a group named like an
 #        Object.prototype member (constructor, toString, __proto__) that the entry doesn't list.
 #   MD3. Per feature: one feature's entries don't count for another (measuredDigestsOf); the shared table is frozen and
-#        every entry is a real measurement (the full digest, its records on disk naming it), and a table's entries,
-#        groups and parameters are frozen all the way down (a write has no effect).
+#        every entry is a real measurement (the full digest; each group's two records two files on disk, naming it, each
+#        from a clean tree: dirty false, or, only for a record whose sha256 is on the legacy list, no dirty field, which
+#        the list is for and which is empty here); the check fails on a dirty record, one with no flag, one file named
+#        twice, and a listed record whose bytes changed, and takes a seeded listed one; and a table's entries, groups and
+#        parameters are frozen all the way down (a write has no effect).
 #   MD4. Doctor's status (measuredDigestStatus, measuredDigestStatusText): with the shared table, a feature with no entry
 #        is not measured, and implicit_learning's other digests are unsupported; with a table, measured, unsupported (naming what is
 #        measured), and unreadable for a digest that can't be read, one not read, and a remote entry.
 #   MD5. One reader: scripts/probe-decision.mjs reads the digest through readModelDigest and builds no /api/tags request
 #        of its own (the working-note smoke's WP3 runs its digest rules end to end); its server version through
 #        readModelServerVersion, with no /api/version request of its own. And it holds no network primitive at all:
-#        outside comments it names no fetch, undici, XMLHttpRequest or WebSocket, and no http, https, http2, net, tls,
-#        dgram or undici module (bare or node:). This catches an accidental second reader; out of its scope are a name
-#        built from pieces (globalThis["fe" + "tch"]) and a request made by a subprocess (the runner runs git through
-#        child_process).
+#        outside comments (a // or /* inside a string or a regex literal opens none) it names no fetch, undici,
+#        XMLHttpRequest or WebSocket, and no http, https, http2, net, tls, dgram or undici module (bare or node:). This
+#        catches an accidental second reader; out of its scope are a name built from pieces (globalThis["fe" + "tch"]),
+#        a request made by a subprocess (the runner runs git through child_process), and a regex literal right after a
+#        ")" or "}", which it reads as a division.
 #   MD6. The version reader (readModelServerVersion): the decisions' server root, a 2xx only, no redirect followed, and
 #        the version read as data (a short printable string); not ok, with the reason, otherwise.
 # Binds no fixed port.
@@ -40,6 +44,7 @@ if [[ "${SMOKE_SKIP_BUILD:-0}" != "1" ]]; then npm run build:mindstone >/dev/nul
 
 node --input-type=module <<'JS'
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 const core = await import("./packages/mindstone-core/dist/index.js");
 const { readModelDigest, readModelServerVersion, ollamaModelDigest, measuredDigestFor, measuredDigestsOf, measuredDigestStatus, measuredDigestStatusText, freezeMeasuredDigests, MEASURED_DIGESTS } = core;
@@ -150,20 +155,54 @@ const table = [entryOf()];
   if (measuredDigestsOf("f", other).length !== 0 || measuredDigestsOf("g", other).length !== 1) bad.push("MD3 one feature's entries don't count for another");
   // The shared table: frozen, each entry too; every entry a real measurement (the full 64-hex digest, one entry per
   // feature and digest, every group with its two records on disk naming the entry's digest and Definition hash).
-  // A record names a clean tree's commit (dirty false), and a group's two records are two files.
-  const recordOk = (entry, file) => { try { const r = JSON.parse(fs.readFileSync(file, "utf8")); return r.dirty === false && r.digest === entry.digest && r.definition?.hash === entry.definition.hash; } catch { return false; } };
+  // A record names a clean tree's commit (dirty false), and a group's two records are two files. One check (groupOk),
+  // used for the shared table and for the rows below that show it can fail.
+  // LEGACY_RECORDS: records made before a record carried its dirty flag, each by the sha256 of its committed bytes. A
+  // listed record is taken without the flag (never with dirty true); a listed record whose bytes change no longer has a
+  // listed hash, so it is refused. Every other record must say dirty false, and one with no dirty field is refused.
+  // Empty here: a branch whose records predate the flag adds their hashes in its own commit, naming where they came from.
+  const LEGACY_RECORDS = new Set([]);
+  const recordProblem = (entry, file, legacy) => {
+    let bytes;
+    let r;
+    try {
+      bytes = fs.readFileSync(file);
+      r = JSON.parse(bytes.toString("utf8"));
+    } catch {
+      return "can't be read as JSON";
+    }
+    const listed = legacy.has(createHash("sha256").update(bytes).digest("hex"));
+    // dirty false; or, on the legacy list only, no dirty field at all (a listed record that says dirty true is refused).
+    if (r?.dirty !== false && !(listed && !Object.hasOwn(r ?? {}, "dirty"))) return Object.hasOwn(r ?? {}, "dirty") ? "dirty isn't false" : "no dirty field, and its sha256 isn't on the legacy list";
+    if (r.digest !== entry.digest || r.definition?.hash !== entry.definition.hash) return "another digest or Definition hash";
+    return undefined;
+  };
+  const groupProblems = (entry, records, legacy = LEGACY_RECORDS) => {
+    if (!Array.isArray(records) || records.length !== 2) return ["not two records"];
+    if (new Set(records).size !== records.length) return ["one file named twice"];
+    return records.flatMap((file) => { const why = recordProblem(entry, file, legacy); return why ? [`${file}: ${why}`] : []; });
+  };
+  const groupOk = (entry, records, legacy) => groupProblems(entry, records, legacy).length === 0;
   const badEntries = MEASURED_DIGESTS.filter((e, i) => !Object.isFrozen(e) || !/^[0-9a-f]{64}$/.test(e.digest) || typeof e.feature !== "string" || !e.feature
     || MEASURED_DIGESTS.findIndex((o) => o.feature === e.feature && o.digest === e.digest) !== i
-    || !Object.keys(e.groups ?? {}).length || !Object.values(e.groups).every((g) => g.records?.length === 2 && new Set(g.records).size === 2 && g.records.every((file) => recordOk(e, file))));
-  if (!Object.isFrozen(MEASURED_DIGESTS) || badEntries.length) bad.push("MD3 the shared table is frozen and every entry is a real measurement with its records: " + JSON.stringify(badEntries.map((e) => `${e.feature} ${e.digest?.slice(0, 12)}`)));
-  // The record check fails on a record from a dirty tree, and on a group naming one file twice.
+    || !Object.keys(e.groups ?? {}).length || !Object.values(e.groups).every((g) => groupOk(e, g.records)));
+  if (!Object.isFrozen(MEASURED_DIGESTS) || badEntries.length) bad.push("MD3 the shared table is frozen and every entry is a real measurement with its records: " + JSON.stringify(badEntries.map((e) => ({ entry: `${e.feature} ${e.digest?.slice(0, 12)}`, problems: Object.values(e.groups ?? {}).flatMap((g) => groupProblems(e, g.records)) }))));
+  // The check fails on a record from a dirty tree, one without its dirty flag, and a group naming one file twice; a
+  // record on the legacy list (seeded here) is taken without the flag, and refused once its bytes change.
   {
     const dir = fs.mkdtempSync(`${process.env.TMPDIR || "/tmp"}/md3-`);
     const e = { digest: D, definition: { hash: "h".repeat(64) } };
     const write = (name, dirty) => { const f = `${dir}/${name}`; fs.writeFileSync(f, JSON.stringify({ digest: D, definition: { hash: "h".repeat(64) }, dirty })); return f; };
     const clean1 = write("clean1.json", false), clean2 = write("clean2.json", false), dirtyOne = write("dirty.json", true), noFlag = write("noflag.json", undefined);
-    const groupOk = (records) => records.length === 2 && new Set(records).size === 2 && records.every((file) => recordOk(e, file));
-    if (!groupOk([clean1, clean2]) || groupOk([clean1, dirtyOne]) || groupOk([clean1, noFlag]) || groupOk([clean1, clean1])) bad.push("MD3 a record from a dirty tree, or without its dirty flag, or a group naming one file twice, isn't a real measurement");
+    if (!groupOk(e, [clean1, clean2]) || groupOk(e, [clean1, dirtyOne]) || groupOk(e, [clean1, noFlag]) || groupOk(e, [clean1, clean1])) bad.push("MD3 a record from a dirty tree, or without its dirty flag, or a group naming one file twice, isn't a real measurement");
+    const legacyFile = write("legacy.json", undefined);
+    const legacy = new Set([createHash("sha256").update(fs.readFileSync(legacyFile)).digest("hex")]);
+    const listedDirty = write("listed-dirty.json", true);
+    const legacyDirty = new Set([...legacy, createHash("sha256").update(fs.readFileSync(listedDirty)).digest("hex")]);
+    if (!groupOk(e, [clean1, legacyFile], legacy) || groupOk(e, [clean1, legacyFile]) || groupOk(e, [clean1, listedDirty], legacyDirty)) bad.push("MD3 a record on the legacy list is taken without its dirty flag (never with dirty true), and only when listed");
+    fs.appendFileSync(legacyFile, " ");
+    const changed = groupProblems(e, [clean1, legacyFile], legacy);
+    if (changed.length !== 1 || !/no dirty field, and its sha256 isn't on the legacy list/.test(changed[0])) bad.push("MD3 a listed record whose bytes change is refused, the reason naming the legacy list: " + JSON.stringify(changed));
     fs.rmSync(dir, { recursive: true, force: true });
   }
   if (measuredDigestStatus({ ok: true, digest: D, remote: false }, "recall", live, other).state !== "not_measured") bad.push("MD3 another feature's entry leaves this feature not measured");
@@ -211,9 +250,20 @@ const table = [entryOf()];
   if (!/readModelDigest\(\{ baseUrl: base, model \}/.test(src) || /api\/tags`/.test(src) || /ollamaServerRoot\(/.test(src)) bad.push("MD5 probe-decision.mjs should read the digest through readModelDigest and ask /api/tags nothing itself");
   if (!/readModelServerVersion\(\{ baseUrl: base \}/.test(src) || /api\/version`/.test(src)) bad.push("MD5 probe-decision.mjs should read the server's version through readModelServerVersion and build no /api/version request itself");
   // The sink, not the URL's spelling: the runner names no network primitive of its own (every server request goes
-  // through core's readers, and a decision's through runDecision). Comments are left out; strings and code are not. This
-  // catches an accidental second reader; a name built from pieces (globalThis["fe" + "tch"]) and a request made by a
-  // subprocess (the runner runs git through child_process) are out of its scope.
+  // through core's readers, and a decision's through runDecision). Comments are left out; strings, regex literals and
+  // code are not (a // or /* inside a regex, its class included, opens no comment). This catches an accidental second
+  // reader; out of its scope are a name built from pieces (globalThis["fe" + "tch"]), a request made by a subprocess
+  // (the runner runs git through child_process), and a regex literal right after a ")" or "}" (read as a division, as
+  // in "if (x) /re/.test(s)"), which could hide the code after it up to the next "/".
+  // A "/" opens a regex literal where a value is expected: at the start, after an operator or opening punctuation, or
+  // after a keyword that takes a value; after a name, a number, ")" or "]" it is a division.
+  const regexCanStart = (before) => {
+    const text = before.trimEnd();
+    if (text === "") return true;
+    if ("(,=:[!&|?{};+-*%<>~^".includes(text.at(-1))) return true;
+    const word = /([A-Za-z_$][\w$]*)$/.exec(text)?.[1];
+    return ["return", "typeof", "case", "in", "of", "void", "delete", "new", "throw", "instanceof", "yield", "await", "else", "do"].includes(word);
+  };
   const codeOf = (text) => {
     let out = "";
     const stack = ["code"];
@@ -223,9 +273,12 @@ const table = [entryOf()];
       if (mode === "line") { if (c === "\n") { stack.pop(); out += c; } continue; }
       if (mode === "block") { if (c === "*" && next === "/") { stack.pop(); i += 1; } continue; }
       if (mode === "'" || mode === '"') { out += c; if (c === "\\") { out += next ?? ""; i += 1; } else if (c === mode || c === "\n") stack.pop(); continue; }
+      if (mode === "regex") { out += c; if (c === "\\") { out += next ?? ""; i += 1; } else if (c === "[") stack.push("class"); else if (c === "/" || c === "\n") stack.pop(); continue; }
+      if (mode === "class") { out += c; if (c === "\\") { out += next ?? ""; i += 1; } else if (c === "]" || c === "\n") stack.pop(); continue; }
       if (mode === "`") { out += c; if (c === "\\") { out += next ?? ""; i += 1; } else if (c === "`") stack.pop(); else if (c === "$" && next === "{") { out += next; i += 1; stack.push("code"); depth.push(0); } continue; }
       if (c === "/" && next === "/") { stack.push("line"); i += 1; continue; }
       if (c === "/" && next === "*") { stack.push("block"); i += 1; continue; }
+      if (c === "/" && regexCanStart(out)) { out += c; stack.push("regex"); continue; }
       out += c;
       if (c === "\\") { out += next ?? ""; i += 1; continue; }
       if (c === "'" || c === '"' || c === "`") { stack.push(c); continue; }
@@ -252,6 +305,15 @@ const table = [entryOf()];
     ["const t = `${x({ a: 1 })}`; new XMLHttpRequest();", '["XMLHttpRequest"]'],
     ["import \"node:http\";\nconst m = await import(\"https\");\nrequire('net');", '["module http","module https","module net"]'],
     ["const re = /^scripts\\//; undici;", '["undici"]'],
+    // A comment opener inside a regex (in its class, or escaped) opens no comment; a division is not a regex.
+    ["const re = /[/*]/; fetch(u);", '["fetch"]'],
+    ["const re = /[//]/g; fetch(u);", '["fetch"]'],
+    ["if (!/^a\\/\\//.test(s)) fetch(u);", '["fetch"]'],
+    ["const half = total / 2; const r = fetch; // a / b", '["fetch"]'],
+    ["const q = (a + b) / 2 / c; fetch(u);", '["fetch"]'],
+    ["return /[/*]/.test(s) && fetch;", '["fetch"]'],
+    // A "/" inside a class doesn't end the regex: read as its end, the quote after it would open a string.
+    ["const re = /[\"/']/; fetch(u);", '["fetch"]'],
   ];
   for (const [text, want] of cases) if (JSON.stringify(sinksIn(text)) !== want) bad.push("MD5 the network-primitive check reads " + JSON.stringify(text) + " as " + JSON.stringify(sinksIn(text)) + ", not " + want);
   const sinks = sinksIn(src);

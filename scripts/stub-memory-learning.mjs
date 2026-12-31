@@ -37,7 +37,7 @@
 //   (a decision's `user` is its state as JSON).
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { handleOllamaDecisionRoutes, scoreAnswer, learningNeeds } from "./stub-systemone.mjs";
+import { DEFAULT_TAGS, handleOllamaDecisionRoutes, scoreAnswer, learningNeeds } from "./stub-systemone.mjs";
 
 const RECORD = process.env.STUB_LEARNING_RECORD;
 const SLOW_MS = Number(process.env.STUB_LEARNING_SLOW_MS ?? 4000);
@@ -106,6 +106,8 @@ function decisionAnswer({ state, id, question }) {
   return { noul: 0.5 };
 }
 
+export const REPULLED_DIGEST = `5eed${"0".repeat(60)}`;
+const REPULLED_TAGS = DEFAULT_TAGS.map((t) => (t.name === "nimble:latest" ? { ...t, digest: REPULLED_DIGEST } : t));
 const decisionOptions = {
   answer: decisionAnswer,
   needs: learningNeeds,
@@ -142,6 +144,12 @@ const server = createServer((req, res) => {
     // Buffers joined, so a multi-byte character split across chunks stays whole and the raw length is measured.
     const raw = Buffer.concat(chunks);
     const body = raw.toString("utf-8");
+    // /repulled/...: the same decision routes as a second Ollama server whose nimble:latest is other weights (a re-pull),
+    // listed under a digest the measured-digest table doesn't have (G19).
+    if (req.url?.startsWith("/repulled/")) {
+      req.url = req.url.slice("/repulled".length);
+      if (handleOllamaDecisionRoutes(req, raw, res, { ...decisionOptions, tags: REPULLED_TAGS })) return;
+    }
     if (handleOllamaDecisionRoutes(req, raw, res, decisionOptions)) return;
     if (req.method === "GET" && req.url?.startsWith("/v1/models")) {
       res.writeHead(200, { "content-type": "application/json" });
