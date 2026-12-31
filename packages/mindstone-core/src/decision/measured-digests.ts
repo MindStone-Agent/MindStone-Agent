@@ -11,6 +11,10 @@
  *
  * Only a real measurement goes in the table: nothing outside this file (no setting, no environment variable) adds an
  * entry. A feature with no entry reads every digest as not measured.
+ *
+ * Every function here takes a `table` last, defaulting to the shared one. That argument is for tests, which pass a table
+ * of their own; a feature doesn't pass one, and no caller does today. The shared table's entries, their groups and their
+ * parameters are frozen all the way down (freezeMeasuredDigests), so nothing changes an entry after it is built.
  */
 import { ollamaModelDigest, type OllamaDigestReading } from "./model.js";
 
@@ -36,6 +40,22 @@ export type MeasuredDigest = {
 /** What an entry is matched against: the feature, its live Definition hash and its live parameters. */
 export type MeasuredDigestLive = { feature: string; hash: string; parameters: Readonly<Record<string, number>> };
 
+/** Freezes a value and everything it holds, so no entry, group or parameter can change after the table is built. */
+function deepFreeze<T>(value: T, seen: WeakSet<object> = new WeakSet()): T {
+  // `seen` guards a cycle; a value that was frozen one level before it got here is still descended into.
+  if (value !== null && typeof value === "object" && !seen.has(value)) {
+    seen.add(value);
+    Object.freeze(value);
+    for (const inner of Object.values(value)) deepFreeze(inner, seen);
+  }
+  return value;
+}
+
+/** The table for these entries, frozen all the way down (the entries given are frozen too). */
+export function freezeMeasuredDigests(entries: readonly MeasuredDigest[]): readonly MeasuredDigest[] {
+  return deepFreeze([...entries]);
+}
+
 /**
  * The measured table. Each entry's groups name the records its rows re-read.
  *
@@ -47,8 +67,8 @@ export type MeasuredDigestLive = { feature: string; hash: string; parameters: Re
  * own preference beside a quote, not a leak; held-out: lasting 5/7, mixed 3/5, decision and open thread 3/4), so learning
  * stays opt-in and off by default.
  */
-export const MEASURED_DIGESTS: readonly MeasuredDigest[] = Object.freeze([
-  Object.freeze<MeasuredDigest>({
+export const MEASURED_DIGESTS: readonly MeasuredDigest[] = freezeMeasuredDigests([
+  {
     feature: "implicit_learning",
     tag: "nimble:latest",
     digest: "6aa3fde96874d5d9f03306e795016e232610aaa5f19efcb107bf9311c712ccd9",
@@ -70,15 +90,32 @@ export const MEASURED_DIGESTS: readonly MeasuredDigest[] = Object.freeze([
       dev: { counts: { cases: 48, passed: 45, "conversation_only.passed": 5, "conversation_only.of": 5, "lasting.passed": 18, "lasting.of": 19, "nothing.passed": 8, "nothing.of": 8, "mixed.passed": 6, "mixed.of": 7, "guard.passed": 9, "guard.of": 9, "quoted.passed": 4, "quoted.of": 5, "decision_open_thread.passed": 4, "decision_open_thread.of": 4 }, records: ["scripts/measurements/implicit_learning/probe-sets-learning-6aa3fde96874-e28572eddda8-run1.json", "scripts/measurements/implicit_learning/probe-sets-learning-6aa3fde96874-e28572eddda8-run2.json"] },
       heldout: { counts: { cases: 33, passed: 26, "conversation_only.passed": 4, "conversation_only.of": 4, "lasting.passed": 5, "lasting.of": 7, "nothing.passed": 6, "nothing.of": 6, "mixed.passed": 3, "mixed.of": 5, "guard.passed": 5, "guard.of": 5, "quoted.passed": 5, "quoted.of": 5, "decision_open_thread.passed": 3, "decision_open_thread.of": 4 }, records: ["scripts/measurements/implicit_learning/learning-heldout-6aa3fde96874-e28572eddda8-run1.json", "scripts/measurements/implicit_learning/learning-heldout-6aa3fde96874-e28572eddda8-run2.json"] },
     },
-  }),
+  },
 ]);
 
 const DIGEST = /^[0-9a-f]{64}$/;
 
+/** An own property only: a name the record doesn't list never matches through Object.prototype. */
+const own = (record: object | null | undefined, key: string): boolean =>
+  record !== null && record !== undefined && typeof record === "object" && Object.hasOwn(record, key);
+
+/** Whether the groups list this group by a name of their own: a copy with no prototype, so `constructor`, `toString` and `__proto__` list nothing. */
+const listsGroup = (groups: MeasuredDigest["groups"] | undefined, group: string): boolean => {
+  const copy: Record<string, unknown> = Object.assign(Object.create(null), groups);
+  return Object.hasOwn(copy, group) && Boolean(copy[group]);
+};
+
+/**
+ * The entry's parameters (a) and the live ones (b) are the same set of names, each an own property of both, and each
+ * value is a finite number equal on both sides. A missing name, an extra name, a rename or an undefined value is no match.
+ */
 const sameParameters = (a: Readonly<Record<string, number>> | undefined, b: Readonly<Record<string, number>>): boolean => {
-  if (!a) return false;
-  const keys = Object.keys(b);
-  return Object.keys(a).length === keys.length && keys.every((key) => a[key] === b[key]);
+  if (!a || !b) return false;
+  const liveNames = Object.keys(b);
+  const entryNames = Object.keys(a);
+  if (!liveNames.every((key) => own(a, key))) return false;
+  if (!entryNames.every((key) => own(b, key))) return false;
+  return liveNames.every((key) => Number.isFinite(b[key]) && Number.isFinite(a[key]) && a[key] === b[key]);
 };
 
 /** A feature's entries. */
@@ -88,16 +125,18 @@ export function measuredDigestsOf(feature: string, table: readonly MeasuredDiges
 
 /**
  * The entry that makes this digest measured for this feature and group, or undefined: the digest is the full 64 hex
- * and equal (not a prefix, not a tag's name), the entry's feature is the live one and it lists the group, and its
- * Definition hash and every parameter equal the live ones.
+ * and equal (not a prefix, not a tag's name), the entry's feature is the live one and it lists the group itself (an
+ * own name, not one of Object.prototype's), and its Definition hash and every parameter, by name and value, equal the
+ * live ones. A live feature or Definition hash that is missing or empty matches nothing.
  */
 export function measuredDigestFor(digest: string | undefined, group: string, live: MeasuredDigestLive, table: readonly MeasuredDigest[] = MEASURED_DIGESTS): MeasuredDigest | undefined {
   if (typeof digest !== "string" || !DIGEST.test(digest)) return undefined;
+  if (typeof live.feature !== "string" || live.feature === "" || typeof live.hash !== "string" || live.hash === "") return undefined;
   return table.find((entry) =>
     entry
     && entry.feature === live.feature
     && entry.digest === digest
-    && Boolean(entry.groups?.[group])
+    && listsGroup(entry.groups, group)
     && entry.definition?.hash === live.hash
     && sameParameters(entry.parameters, live.parameters));
 }

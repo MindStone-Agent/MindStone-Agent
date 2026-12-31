@@ -6,15 +6,20 @@
 #        followed (the server it points at gets no request); hex only, 12 or more digits after an optional sha256:
 #        prefix, returned lowercase without it (64 hex, prefixed upper case, and 12 hex read; a bare prefix, an empty
 #        digest, words and non-hex letters don't); the entry by name or model, exactly or by Ollama's tag rule (decider
-#        is decider:latest); a model it doesn't list isn't read; a remote entry reads, marked remote.
+#        is decider:latest); a name without a tag reads only its :latest entry (a listing holding only decider:7b, or
+#        only decider:latest-old, doesn't read); a model it doesn't list isn't read; a remote entry reads, marked remote.
 #   MD2. The match (measuredDigestFor): only the full 64-hex digest, equal, matches; a tag name, a 12-hex or 63-hex
 #        prefix, upper case, a sha256: prefix, an unreadable digest and another digest don't; nor another group, another
 #        feature, another Definition hash, a parameter with another value, one the entry has and the live code doesn't,
-#        or one the live code has and the entry doesn't.
-#   MD3. Per feature: one feature's entries don't count for another (measuredDigestsOf); the shared table is empty and
-#        frozen.
-#   MD4. Doctor's status (measuredDigestStatus, measuredDigestStatusText): with the shared, empty table every feature's
-#        digest is not measured, as before the table existed; with a table, measured, unsupported (naming what is
+#        or one the live code has and the entry doesn't; the parameter names are one set on both sides, as own properties
+#        (a rename, an undefined value, an extra or a missing name, a name held only through a prototype don't match); a
+#        feature or Definition hash that is absent or empty on both sides doesn't; nor a group named like an
+#        Object.prototype member (constructor, toString, __proto__) that the entry doesn't list.
+#   MD3. Per feature: one feature's entries don't count for another (measuredDigestsOf); the shared table is frozen and
+#        every entry is a real measurement (the full digest, its records on disk naming it), and a table's entries,
+#        groups and parameters are frozen all the way down (a write has no effect).
+#   MD4. Doctor's status (measuredDigestStatus, measuredDigestStatusText): with the shared table, a feature with no entry
+#        is not measured, and implicit_learning's other digests are unsupported; with a table, measured, unsupported (naming what is
 #        measured), and unreadable for a digest that can't be read, one not read, and a remote entry.
 #   MD5. One reader: scripts/probe-decision.mjs reads the digest through readModelDigest and builds no /api/tags request
 #        of its own (the working-note smoke's WP3 runs its digest rules end to end).
@@ -30,7 +35,7 @@ node --input-type=module <<'JS'
 import fs from "node:fs";
 import { createServer } from "node:http";
 const core = await import("./packages/mindstone-core/dist/index.js");
-const { readModelDigest, ollamaModelDigest, measuredDigestFor, measuredDigestsOf, measuredDigestStatus, measuredDigestStatusText, MEASURED_DIGESTS } = core;
+const { readModelDigest, ollamaModelDigest, measuredDigestFor, measuredDigestsOf, measuredDigestStatus, measuredDigestStatusText, freezeMeasuredDigests, MEASURED_DIGESTS } = core;
 const bad = [];
 const D = "7954dce22bc6c29c3b119656207681d12cb34434fed7caa086bfbc919bef0740";
 const E = "6aa3fde96874d5d9f03306e795016e232610aaa5f19efcb107bf9311c712ccd9";
@@ -51,6 +56,8 @@ const E = "6aa3fde96874d5d9f03306e795016e232610aaa5f19efcb107bf9311c712ccd9";
     if (mode === "500") return json(500, { models: [entry(D)] });
     if (mode === "203") return json(203, { models: [entry(D)] });
     if (mode === "remote") return json(200, { models: [entry(D, { remote_host: "https://ollama.com" })] });
+    if (mode === "only7b") return json(200, { models: [{ name: "decider:7b", model: "decider:7b", digest: D }] });
+    if (mode === "latestold") return json(200, { models: [{ name: "decider:latest-old", model: "decider:latest-old", digest: D }] });
     if (mode === "nolist") return json(200, {});
     return json(200, { models: [entry(digests[mode])] });
   });
@@ -71,6 +78,15 @@ const E = "6aa3fde96874d5d9f03306e795016e232610aaa5f19efcb107bf9311c712ccd9";
   const byTag = await read("decider");
   const missing = await read("other");
   if (!byTag.ok || byTag.digest !== D || missing.ok) bad.push("MD1 the entry by Ollama's tag rule, and a model not listed: " + JSON.stringify([byTag, missing]));
+  // A name without a tag reads only its :latest entry, never another tag's digest.
+  for (const m of ["only7b", "latestold"]) {
+    mode = m;
+    const r = await read("decider");
+    if (r.ok) bad.push(`MD1 a name without a tag reads only its :latest entry, not another tag's (${m}): ` + JSON.stringify(r));
+  }
+  mode = "only7b";
+  const tagged = await read("decider:7b");
+  if (!tagged.ok || tagged.digest !== D) bad.push("MD1 a tagged name reads its own tag: " + JSON.stringify(tagged));
   mode = "remote";
   const remote = await read();
   if (!remote.ok || remote.digest !== D || remote.remote !== true) bad.push("MD1 a remote entry reads, marked remote: " + JSON.stringify(remote));
@@ -104,6 +120,20 @@ const table = [entryOf()];
   if (measuredDigestFor(D, "recall", { ...live, parameters: { band: 0.55, echo: 0.8 } }, table)) bad.push("MD2 a parameter with another value should not match");
   if (measuredDigestFor(D, "recall", { ...live, parameters: { band: 0.6 } }, table)) bad.push("MD2 a parameter the entry has and the live code doesn't should not match");
   if (measuredDigestFor(D, "recall", { ...live, parameters: { band: 0.6, echo: 0.8, used: 0.8 } }, table)) bad.push("MD2 a parameter the live code has and the entry doesn't should not match");
+  // The names are the same set on both sides, each an own property, and each value a finite number that is equal.
+  if (measuredDigestFor(D, "recall", { ...live, parameters: { band: 0.6, echo: undefined } }, [entryOf({ parameters: { band: 0.6, echoThreshold: 0.8 } })])) bad.push("MD2 a live parameter that is undefined should not match an entry that names another parameter");
+  if (measuredDigestFor(D, "recall", { ...live, parameters: { band: 0.6, echo: undefined } }, [entryOf({ parameters: { band: 0.6, echo: undefined } })])) bad.push("MD2 an undefined parameter on both sides should not match");
+  if (measuredDigestFor(D, "recall", { ...live, parameters: { band: 0.6, echo: 0.8 } }, [entryOf({ parameters: { band: 0.6, echoThreshold: 0.8 } })])) bad.push("MD2 a renamed parameter (the same values under another name) should not match");
+  if (measuredDigestFor(D, "recall", { ...live, parameters: { band: 0.6, echo: 0.8, used: 0.8 } }, [entryOf({ parameters: Object.assign(Object.create({ used: 0.8 }), { band: 0.6, echo: 0.8 }) })])) bad.push("MD2 an extra live parameter the entry holds only through its prototype should not match");
+  if (measuredDigestFor(D, "recall", { ...live, parameters: { band: 0.6 } }, [entryOf({ parameters: { band: 0.6, echo: 0.8 } })])) bad.push("MD2 a parameter only the entry names should not match");
+  // A feature or Definition hash that is missing or empty on both sides matches nothing.
+  if (measuredDigestFor(D, "recall", { ...live, hash: undefined }, [entryOf({ definition: { name: "n", version: 1 } })])) bad.push("MD2 an absent Definition hash on both sides should not match");
+  if (measuredDigestFor(D, "recall", { ...live, hash: undefined }, [entryOf({ definition: undefined })])) bad.push("MD2 an entry without a Definition and a live hash that is absent should not match");
+  if (measuredDigestFor(D, "recall", { ...live, hash: "" }, [entryOf({ definition: { name: "n", version: 1, hash: "" } })])) bad.push("MD2 an empty Definition hash on both sides should not match");
+  if (measuredDigestFor(D, "recall", { ...live, feature: undefined }, [entryOf({ feature: undefined })])) bad.push("MD2 an absent feature on both sides should not match");
+  if (measuredDigestFor(D, "recall", { ...live, feature: "" }, [entryOf({ feature: "" })])) bad.push("MD2 an empty feature on both sides should not match");
+  // A group the entry doesn't list by its own name doesn't match, whatever Object.prototype holds.
+  for (const g of ["constructor", "toString", "__proto__", "valueOf", "hasOwnProperty"]) if (measuredDigestFor(D, g, live, table)) bad.push(`MD2 a group the entry doesn't list (${g}) should not match`);
 }
 
 // MD3. Per feature, and the shared table.
@@ -118,15 +148,34 @@ const table = [entryOf()];
     || !Object.keys(e.groups ?? {}).length || !Object.values(e.groups).every((g) => g.records?.length === 2 && g.records.every((file) => recordOk(e, file))));
   if (!Object.isFrozen(MEASURED_DIGESTS) || badEntries.length) bad.push("MD3 the shared table is frozen and every entry is a real measurement with its records: " + JSON.stringify(badEntries.map((e) => `${e.feature} ${e.digest?.slice(0, 12)}`)));
   if (measuredDigestStatus({ ok: true, digest: D, remote: false }, "recall", live, other).state !== "not_measured") bad.push("MD3 another feature's entry leaves this feature not measured");
+  // A table's entries are frozen all the way down, and a write into one has no effect.
+  const built = freezeMeasuredDigests([entryOf()]);
+  const first = built[0];
+  for (const [label, value] of [["the table", built], ["an entry", first], ["its Definition", first.definition], ["its parameters", first.parameters], ["its groups", first.groups], ["a group", first.groups.recall], ["its counts", first.groups.recall.counts], ["its records", first.groups.recall.records]]) {
+    if (!Object.isFrozen(value)) bad.push(`MD3 ${label} should be frozen`);
+  }
+  for (const write of [() => { first.digest = E; }, () => { first.parameters.band = 0.1; }, () => { first.groups.recall.counts.falseUses = 9; }, () => { first.groups.recall.records[0] = "x"; }, () => { first.groups.search = {}; }, () => { delete first.parameters.echo; }]) {
+    try { write(); } catch { /* a write into a frozen object throws in strict mode */ }
+  }
+  if (first.digest !== D || first.parameters.band !== 0.6 || "echo" in first.parameters === false || first.groups.recall.counts.falseUses !== 0 || first.groups.recall.records[0] !== "a" || "search" in first.groups) bad.push("MD3 a write into a frozen entry should have no effect: " + JSON.stringify(first));
+  if (measuredDigestFor(D, "recall", live, built) !== first) bad.push("MD3 a frozen entry still matches");
+  // An entry or group frozen one level before it is added is still frozen all the way down; a write into it has no effect.
+  const preFrozen = freezeMeasuredDigests([Object.freeze(entryOf({ groups: Object.freeze({ recall: { counts: { falseUses: 0 }, records: ["a", "b"] } }) }))])[0];
+  if (!Object.isFrozen(preFrozen.parameters) || !Object.isFrozen(preFrozen.groups.recall) || !Object.isFrozen(preFrozen.groups.recall.counts)) bad.push("MD3 an entry or group frozen one level before it is added is still frozen all the way down");
+  try { preFrozen.parameters.band = 0.1; } catch { /* a write into a frozen object throws in strict mode */ }
+  if (preFrozen.parameters.band !== 0.6 || measuredDigestFor(D, "recall", { ...live, parameters: { band: 0.1, echo: 0.8 } }, [preFrozen])) bad.push("MD3 a write into a one-level-frozen entry's parameters should have no effect, and the entry should match only the measured value");
 }
 
 // MD4. Doctor's status.
 {
   const ok = (digest, remote = false) => ({ ok: true, digest, remote });
-  for (const feature of ["experiential_weighting", "implicit_learning", "f"]) {
+  for (const feature of ["experiential_weighting", "f"]) {
     const s = measuredDigestStatus(ok(D), "recall", { ...live, feature });
     if (s.state !== "not_measured" || measuredDigestStatusText(s, feature) !== `no decision model's digest has passed ${feature}'s measurement yet`) bad.push(`MD4 with the shared table, ${feature} is not measured: ` + JSON.stringify(s));
   }
+  // The shared table's one feature (#317): any other digest is unsupported, naming the measured one.
+  const learningOther = measuredDigestStatus(ok(D), "heldout", { ...live, feature: "implicit_learning" });
+  if (learningOther.state !== "unsupported" || JSON.stringify(learningOther.measured) !== '["nimble:latest 6aa3fde96874"]') bad.push("MD4 with the shared table, another digest is unsupported for implicit_learning: " + JSON.stringify(learningOther));
   const measured = measuredDigestStatus(ok(D), "recall", live, table);
   const unsupported = measuredDigestStatus(ok(E), "recall", live, table);
   const unreadable = measuredDigestStatus({ ok: false, reason: "/api/tags answered HTTP 500" }, "recall", live, table);
