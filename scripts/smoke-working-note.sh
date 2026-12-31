@@ -1601,6 +1601,24 @@ setConfig((c) => { c.agents.default.contextWindowTokens = 1024; c.contextManagem
   let ruleH;
   for (const until = Date.now() + 15_000; Date.now() < until && !ruleH; await sleep(100)) ruleH = readWorkingNote(sessionOf(H), paths).items.find((i) => i.class === "rule");
   if (!ruleH) bad.push("G12 control: the rule should be in the note first");
+  // G4t. Learning's measured-digest gate outside its own smoke: on tev1, which the stub lists under a digest the
+  // measured-digest table has no entry for (7e5700000000; the stub lists this smoke's usual decision model under
+  // nimble's measured digest, 6aa3fde96874), the working note still updates (it shares the decision model, not
+  // learning's Definition), and learning asks nothing and records skipped_unsupported_model with tev1's digest.
+  {
+    let priorModel;
+    setConfig((c) => { priorModel = c.routing.backgroundDecisionModel; c.routing.backgroundDecisionModel = "stub/tev1:latest"; });
+    const T = "wn-tev1";
+    await chat(T, "WN-RULE for this conversation, keep every answer under fifty words");
+    await chat(T, "ok");
+    const noteT = (await waitEvents(T, 1))[0];
+    let learnedT;
+    for (const until = Date.now() + 15_000; Date.now() < until && !learnedT; await sleep(100)) learnedT = entriesOf(ofConv(T)).find((e) => e.metadata?.event === "memory_decision");
+    const sentT = records().filter((r) => r.role === "learning" && /fifty words/.test(r.user ?? ""));
+    if (!noteT || learnedT?.metadata?.outcome !== "skipped_unsupported_model" || learnedT.metadata.digest !== "7e5700000000" || learnedT.metadata.support !== "unsupported" || sentT.length)
+      bad.push("G4t on tev1 the working note updates and learning is asked nothing: " + JSON.stringify({ note: Boolean(noteT), learned: learnedT?.metadata, sent: sentT.length }));
+    setConfig((c) => { c.routing.backgroundDecisionModel = priorModel; });
+  }
   setConfig((c) => { c.routing.backgroundDecisionModel = "stub/chat"; });
   let refusedH;
   for (let n = 0; n < 4 && !refusedH; n += 1) {
