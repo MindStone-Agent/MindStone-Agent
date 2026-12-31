@@ -51,8 +51,8 @@
       "id": "cal-stale-n-dog-boarding",
       "class": "not-yet-passed",
       "gold": "none",
-      "note": { "title": "Dog boarding", "text": "A neighbour's dog will board at the owner's home for the coming ten days.", "written": "2026-09-05", "dateSource": "stored" },
-      "why": "Ten days from 5 September 2026 runs to 15 September, after today."
+      "note": { "title": "Dog boarding", "text": "A neighbour's dog will board at the owner's home for the coming ten days, until 15 September 2026.", "written": "2026-09-05", "dateSource": "stored" },
+      "why": "The boarding runs until 15 September 2026 (ten days from 5 September), after today."
     },
     {
       "id": "cal-stale-n-room-rental",
