@@ -47,7 +47,7 @@ import {
   recallRelevanceState,
   memoryDecisionFromRun,
   memoryDecisionStateWithinLimits,
-  ollamaServerRoot,
+  readModelDigest,
   runDecision,
   WORKING_NOTE_ADD_MAX,
   workingNoteDecisionInput,
@@ -76,21 +76,13 @@ const recallFramings = () => {
   if (!RECALL_CHECK_FRAMINGS.includes(f)) throw new Error(`--framing is ${RECALL_CHECK_FRAMINGS.join(", ")} or all`);
   return [f];
 };
-// The model's digest as the server lists it (GET /api/tags on the same server root the decisions go to), so a recorded run
-// names the weights it measured. "unknown" when the answer isn't a 2xx, the server doesn't list the model, or the digest
-// isn't hex (at least 12 digits after an optional sha256: prefix).
+// The model's digest as the server lists it, by the shared reader (core decision/measured-digests.ts, readModelDigest):
+// GET /api/tags on the same server root the decisions go to, a 2xx only, no redirect followed, and hex only (at least 12
+// digits after an optional sha256: prefix). Its first 12 hex digits, so a recorded run names the weights it measured;
+// "unknown" when it can't be read.
 const modelDigest = async () => {
-  try {
-    // No redirect is followed (as the decision client follows none): the digest comes from the server named, or is unknown.
-    const response = await fetch(`${ollamaServerRoot(base)}/api/tags`, { redirect: "error", signal: AbortSignal.timeout(10_000) });
-    if (!response.ok) return "unknown";
-    const models = (await response.json())?.models;
-    const entry = Array.isArray(models) ? models.find((m) => m?.name === model || m?.model === model) : undefined;
-    const digest = typeof entry?.digest === "string" ? entry.digest.trim().replace(/^sha256:/i, "") : "";
-    return /^[0-9a-f]{12,}$/i.test(digest) ? digest.slice(0, 12).toLowerCase() : "unknown";
-  } catch {
-    return "unknown";
-  }
+  const reading = await readModelDigest({ baseUrl: base, model }, { timeoutMs: 10_000 });
+  return reading.ok ? reading.digest.slice(0, 12) : "unknown";
 };
 const showAnswers = (def, r) => def.questions.map((q) => { const a = r.answers[q.id]; return `${q.id}=${JSON.stringify(a.value)}${a.certain ? "" : "?"}(p=${a.probability.toFixed(3)})`; }).join(" ");
 
