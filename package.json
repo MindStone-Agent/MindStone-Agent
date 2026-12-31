@@ -201,6 +201,8 @@
     "smoke:owner-words-mutation": "./scripts/smoke-owner-words-mutation.sh",
     "smoke:working-note": "./scripts/smoke-working-note.sh",
     "smoke:working-note-mutation": "./scripts/smoke-working-note-mutation.sh",
+    "smoke:probe-set-hash": "./scripts/smoke-probe-set-hash.sh",
+    "smoke:probe-set-hash-mutation": "./scripts/smoke-probe-set-hash-mutation.sh",
     "smoke:agent-saves": "./scripts/smoke-agent-saves.sh",
     "smoke:agent-saves-mutation": "./scripts/smoke-agent-saves-mutation.sh",
     "smoke:model-allowlist": "./scripts/smoke-model-allowlist.sh",
