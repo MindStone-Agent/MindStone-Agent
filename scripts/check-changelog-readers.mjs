@@ -17,17 +17,19 @@
 //     An import is `from "<...>lib/changelog-sections.mjs"` or `import("<...>lib/changelog-sections.mjs")`, with the
 //     quoted path on the same line, outside any comment: block comments (/* */) are taken out first, then anything
 //     after //, /*, or a # at a line's start or after whitespace is a comment (a whole line or a trailing part of
-//     one). A .sh, .py or .ps1 file
-//     passes only when a line of it holds such an import, as the working-note smoke's node heredoc does. The helper's
-//     path in a comment (whole-line, trailing or block) or in a plain string doesn't count. Refused, so the file is
-//     named even though it may read through the helper: an import( with the path on the next line, a path in a
-//     variable, and require(). Such a file uses a plain import or goes on NOT_READERS (the safe direction);
+//     one). A .sh, .py or .ps1 file passes only when a line of it holds such an import, as the working-note smoke's
+//     node heredoc does. The helper's path in a comment (whole-line, trailing or block) or in a plain string doesn't
+//     count. Refused, so the file is named even though it may read through the helper: an import( with the path on
+//     the next line, a path in a variable, and require(); also an import on a line where something before it (a
+//     string with // or " #" in it, say) reads as a comment opener, or one that a stray "/*" ... "*/" takes out. Such
+//     a file uses a plain import or goes on NOT_READERS (the safe direction);
 //   - on a NOT_READERS entry whose file is gone, no longer names CHANGELOG.md, or now imports the helper.
 // Not caught: import text inside a string or template literal; an import in a dead branch; a comment form other than
 // the three handled (/* */, //, " #"); a read that doesn't name CHANGELOG.md (a path built from pieces or a glob),
 // whether it spells the heading some other way ("\x5b", "## .Unreleased", pieces) or doesn't name it at all (a slice
-// from the first "## ["); a script that imports the helper and also slices the text itself. A "/*" or "*/" inside a
-// string or a shell glob can hide or expose text from the block-comment step.
+// from the first "## ["); a script that imports the helper and also slices the text itself. A "/*" or "*/" outside a
+// real block comment (in a string, a shell glob, or a // or # comment) can hide or expose text from the block-comment
+// step: hiding an import names the file; exposing one needs a stray "/*" and a later stray "*/" around its comment.
 //   node scripts/check-changelog-readers.mjs             checks scripts/
 //   node scripts/check-changelog-readers.mjs --selftest  also shows the check firing on seeded scripts and passing on
 //                                                        seeded files it allows, and the helper's rows
