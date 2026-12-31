@@ -1030,9 +1030,11 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   // that folder to one, is refused by its name before it is read, and nothing it holds is printed.
   const hostname = (() => { try { return fs.readFileSync("/etc/hostname", "utf8").trim(); } catch { return ""; } })();
   const outsideSet = async (label, file) => {
-    const copy = path.join(repo, "..", `d13f-${label}.jsonl`);
+    // The label has a "/" in it, so the files are named by a slug of it.
+    const slug = label.replace(/[^A-Za-z0-9]+/g, "-");
+    const copy = path.join(repo, "..", `d13f-${slug}.jsonl`);
     fs.writeFileSync(copy, logLines.map((l) => JSON.stringify(l.type === "header" ? { ...l, set: { ...l.set, file } } : l)).join("\n") + "\n");
-    const d = dirIn(label);
+    const d = dirIn(slug);
     const r = await runIn(["--from-log", copy, "--record", d]);
     const shown = hostname.length >= 3 && r.out.includes(hostname);
     if (r.code !== 3 || !/the log's set .* isn't a file in this checkout's scripts\/probe-sets; give the set the run used with --set/.test(r.out) || shown || filesIn(d).length)
