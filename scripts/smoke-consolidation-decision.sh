@@ -21,22 +21,29 @@
 #       case fails its own line (C6g); planted value changes are reported apart (C6h); one run alone fails (C6i).
 #   C7. The band rule: the lowest band with the step below is chosen, 0.60 at the lowest (C7a), the step below counts
 #       (C7b), the highest over the candidates (C7c), 0.95 with none (C7d), both runs count (C7e), and a digest with one
-#       run is no candidate (C7f).
+#       run is no candidate (C7f); each question is swept with the Definition's other questions at the floor (0.55), so
+#       the bands chosen give no false finding together, where sweeping with the others at their provisional bands does
+#       (C7g).
 #   C8. The set checker: the four sets pass, and its self-test proves each check can fail (ids, closeness, vocabulary,
-#       dates, planted, why, counts, scoring-first, and the held-out mode's counts, closeness to acceptance, and
-#       apartness from calibration), and that the held-out mode puts no field's value in a problem.
+#       planted, why, counts, scoring-first, each date rule and each shape rule by its own message, and the held-out
+#       mode's counts, closeness to acceptance, and apartness from calibration), and that the held-out mode puts no
+#       field's value in a problem.
 #   C9. The probe end to end against the stub: --repeat 2 --record passes the bar on gold-shaped answers, with the
 #       header (C9a); the records carry the run's Definition's bands (C9b) and no note text (C9c); the run exits 1 on a
 #       failing bar (C9d) and on runs that disagree (C9e); a pass with an errored case isn't recorded (C9f); the older-
 #       dated note is sent as older whatever the set's order (C9g); a held-out set outside the repository runs by its
-#       absolute path and records by place (C9h).
-#   C10. --choose-bands: each question's band from calibration records, the same as the rule over them, and a record of
-#        another set refused.
+#       absolute path and records by place (C9h); every request's state is core's, masked and bounded with its label
+#       line (C9i); a digest that changes between passes stops the run (C9j); a --definition that disagrees with the
+#       set's is refused (C9k).
+#   C10. --choose-bands: each question's band from calibration records, the same as the rule over them; refused: a
+#        record of another set, an acceptance set (C10b), the same record twice (C10c), a record whose answers don't
+#        read (C10d), a record of another Definition (C10e), of another kind (C10f), or with a short digest (C10g).
 #   C11. The probe asks under the use check's own per-request timeout (WEIGHTING_DECISION_TIMEOUT_MS, 60 s), not a
 #        number of its own.
 #   C12. check-consolidation-sets.mjs --heldout on files outside the repository: a set built to the held-out plan passes
 #        (C12a); a planted count off the plan is refused (C12b); no note text, title, why or field value reaches stdout
-#        or stderr, a parse failure included (C12c); a note close to a calibration note is refused (C12d).
+#        or stderr, a parse failure included (C12c); a note close to a calibration note is refused (C12d); ids and
+#        classes are printed quoted, with control, bidi and line-breaking characters escaped (C12e).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -60,7 +67,7 @@ import {
   CONSOLIDATION_BAND_GRID, CONSOLIDATION_CLASSES, chooseConsolidationBand, consolidationBandsFromRecords, consolidationBandsOf, consolidationBar,
   consolidationOutcomes, consolidationReported, consolidationTotals,
 } from "./scripts/probe-score.mjs";
-import { startSystemOneStub, choiceAnswer } from "./scripts/stub-systemone.mjs";
+import { startSystemOneStub, choiceAnswer, DEFAULT_TAGS } from "./scripts/stub-systemone.mjs";
 
 const {
   MEMORY_PAIR_DEFINITION: PAIR, MEMORY_STALE_DEFINITION: STALE, MEMORY_CONSOLIDATION_FEATURE, consolidationMeasuredLive,
@@ -251,6 +258,20 @@ const line = (bar, label) => bar.find((l) => l.label === label);
   if (both.band !== 0.75) bad.push("C7e both runs count: safe from 0.55 and from 0.70 gives 0.75: " + JSON.stringify(both));
   const single = chooseConsolidationBand([{ digest: "x", runs: [safeFrom(0.55)] }, { digest: "z", runs: two(safeFrom(0.65)) }]);
   if (single.band !== 0.7 || single.candidates.length !== 1) bad.push("C7f a digest with one run is no candidate: " + JSON.stringify(single));
+  // C7g. The bands chosen hold together: on the calibration set, one digest's two runs read one near miss as
+  // same_subject yes at 0.62 and relation contradicts at 0.62. Sweeping each question with the other at its provisional
+  // band picks 0.60 for both, where that case is a false contradicts; sweeping with the other at the floor (0.55) doesn't.
+  const set = sets.calPair;
+  const slipId = set.cases.find((c) => c.class === "near-miss-scope").id;
+  const gold = (c) => goldAnswers(set, c);
+  const answers = Object.fromEntries(set.cases.map((c) => [c.id, c.id === slipId ? { same_subject: { value: true, probability: 0.62 }, relation: { value: "contradicts", probability: 0.62 } } : gold(c)]));
+  const recs = [1, 2].map((run) => ({ digest: "d".repeat(64), keyedBy: "id", answers, run }));
+  const falseTogether = (bands) => consolidationOutcomes(set, answers, { definition: PAIR, bands, core }).filter((o) => o.finding && o.gold !== o.finding).length;
+  const oldRule = Object.fromEntries(PAIR.questions.map((q) => [q.id, chooseConsolidationBand([{ digest: "d", runs: recs.map(() => (band) => falseTogether({ ...consolidationBandsOf(PAIR), [q.id]: band })) }]).band]));
+  const newRule = Object.fromEntries(Object.entries(consolidationBandsFromRecords(set, recs, { definition: PAIR, core })).map(([q, c]) => [q, c.band]));
+  if (JSON.stringify(oldRule) !== JSON.stringify({ same_subject: 0.6, relation: 0.6 }) || falseTogether(oldRule) !== 1
+    || JSON.stringify(newRule) !== JSON.stringify({ same_subject: 0.7, relation: 0.7 }) || falseTogether(newRule) !== 0)
+    bad.push("C7g the bands chosen with the other questions at the floor give no false finding together: " + JSON.stringify({ oldRule, oldFalse: falseTogether(oldRule), newRule, newFalse: falseTogether(newRule) }));
 }
 
 // C8. The set checker on the four sets, and its self-test.
@@ -264,7 +285,8 @@ const runNode = (args, env = {}, cwd = process.cwd()) => new Promise((resolve) =
 {
   const checked = await runNode(["scripts/check-consolidation-sets.mjs", "--selftest"]);
   console.log("C8 checker: " + JSON.stringify(checked.out.split("\n").filter((l) => /^(selftest|FAIL|PROBLEM|acceptance|calibration|closest|consolidation)/.test(l))));
-  for (const check of ["ids", "closeness", "vocabulary", "dates", "planted", "why", "counts", "scoring-first", "heldout-counts", "heldout-closeness", "heldout-calibration"]) {
+  for (const check of ["ids", "closeness", "vocabulary", "planted", "why", "counts", "scoring-first", "heldout-counts", "heldout-closeness", "heldout-calibration",
+    "dates-unreal-day", "dates-replaced-stored", "dates-replaced-same-day", "dates-after-today", "dates-today", "dates-stored", "dates-undated-class", "dates-undated-outside", "dates-source-without-date", "shape-notes", "shape-text"]) {
     if (new RegExp(`^FAIL selftest: ${check}:`, "m").test(checked.out) || !new RegExp(`^selftest ${check}: refused as it should$`, "m").test(checked.out)) bad.push(`C8 the checker refuses a set that breaks ${check}`);
   }
   if (/^FAIL selftest: heldout-(control|withhold):/m.test(checked.out) || !/^selftest heldout-withhold: no field's value in a problem$/m.test(checked.out)) bad.push("C8 the checker's held-out mode passes a set built to the plan and shows no field's value");
@@ -275,7 +297,7 @@ const runNode = (args, env = {}, cwd = process.cwd()) => new Promise((resolve) =
 // The probe runs in a copy of the scripts (no .git: a record there names commit null and dirty null) over this tree's
 // built packages, against a stub whose answers the rows set.
 const copy = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "probe-tree");
-for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-set-hash.mjs", "scripts/probe-sets/memory-pair.json", "scripts/probe-sets/memory-stale.json", "scripts/calibration-sets/memory-pair.json", "scripts/calibration-sets/memory-stale.json"]) {
+for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-set-hash.mjs", "scripts/check-consolidation-sets.mjs", "scripts/probe-sets/memory-pair.json", "scripts/probe-sets/memory-stale.json", "scripts/calibration-sets/memory-pair.json", "scripts/calibration-sets/memory-stale.json"]) {
   fs.mkdirSync(path.dirname(path.join(copy, f)), { recursive: true });
   fs.copyFileSync(f, path.join(copy, f));
 }
@@ -314,7 +336,7 @@ const stub = await startSystemOneStub({
   respond: ({ state }) => (mode === "error" && String(state.memory ?? "").includes(sets.stale.cases[3].note.text) ? { status: 400, text: "{}" } : undefined),
   answer: ({ state, id, question }) => {
     const { set, c } = caseOf(state);
-    if (!c) return { noul: 0.5 };
+    if (!c) return question.type === "noul" ? { noul: 0.95 } : choiceAnswer(question, "compatible", 0.9);
     if (mode === "default") return question.type === "noul" ? { noul: 0.95 } : choiceAnswer(question, "compatible", 0.9);
     let a = goldAnswers(set, c)[id];
     if (mode === "flip" && c.id === sets.pair.cases[0].id && id === "relation") {
@@ -383,6 +405,42 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     || hoRec?.set?.path !== "heldout-pair.json" || hoRec?.keyedBy !== "index" || JSON.stringify(Object.keys(hoRec?.answers ?? {})) !== JSON.stringify(Array.from({ length: 24 }, (_, i) => String(i)))
     || heldout.pair.cases.some((c) => hoText.includes(c.id) || c.notes.some((n) => hoText.includes(n.text))))
     bad.push("C9h a held-out set outside the repository runs by its absolute path and records by place: " + JSON.stringify({ code: hoRun.code, names: hoNames, set: hoRec?.set, tail: hoRun.out.slice(-400) }));
+  // C9i. The probe sends each case's state exactly as core builds it: masked, bounded, with its label line.
+  const SECRET = "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWX";
+  const maskDir = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "c9-mask");
+  fs.mkdirSync(maskDir, { recursive: true });
+  const maskPair = { definition: "memory_pair", scoring: "Labeling rules for a masking fixture, long enough to count.", cases: [{ id: "mk-1", class: "contradiction", gold: "contradicts", why: "masking fixture", notes: [
+    { title: `Key ${SECRET}`, text: `The deploy key is ${SECRET} mkA`, written: "2026-02-01", dateSource: "stored" },
+    { title: "Key", text: "The deploy key is another one mkB", written: "2026-01-01", dateSource: "stored" }] }] };
+  const maskStale = { definition: "memory_stale", scoring: "Labeling rules for a masking fixture, long enough to count.", today: "2026-06-01", cases: [{ id: "mk-2", class: "explicit-date-passed", gold: "stale", why: "masking fixture",
+    note: { title: `Token ${SECRET}`, text: `Use ${SECRET} until 3 March mkC`, written: "2026-02-01", dateSource: "stored" } }] };
+  fs.writeFileSync(path.join(maskDir, "pair.json"), JSON.stringify(maskPair));
+  fs.writeFileSync(path.join(maskDir, "stale.json"), JSON.stringify(maskStale));
+  const before = asked.length;
+  await probe(["--set", path.join(maskDir, "pair.json")]);
+  await probe(["--set", path.join(maskDir, "stale.json")]);
+  const sent = asked.slice(before);
+  const asNote = (n) => ({ text: n.text, label: n.title, written: { day: n.written, source: n.dateSource } });
+  const wantPair = memoryPairState(asNote(maskPair.cases[0].notes[1]), asNote(maskPair.cases[0].notes[0]));
+  const wantStale = memoryStaleState(asNote(maskStale.cases[0].note), maskStale.today);
+  if (sent.length !== 2 || JSON.stringify(sent.find((s) => typeof s.older === "string")) !== JSON.stringify(wantPair) || JSON.stringify(sent.find((s) => typeof s.memory === "string")) !== JSON.stringify(wantStale)
+    || JSON.stringify(sent).includes(SECRET) || !wantPair.newer.startsWith("Key [redacted secret]\n\n") || !wantStale.memory.startsWith("Token [redacted secret]\n\n"))
+    bad.push("C9i the probe sends each note masked and bounded with its label line, as core builds it: " + JSON.stringify(sent).replaceAll(SECRET, "<SECRET>").slice(0, 400));
+  // C9j. A digest that changes between passes (a re-pull) stops the run: the bar compares runs of one model.
+  let tagReads = 0;
+  const repull = await startSystemOneStub({
+    port: Number(process.env.CONSOLIDATION_STUB_PORT) + 1,
+    get tags() { tagReads += 1; return tagReads === 1 ? DEFAULT_TAGS : DEFAULT_TAGS.map((t) => (t.name === "tev1:latest" ? { ...t, digest: "7e57000000000000000000000000000000000000000000000000000000000002" } : t)); },
+    answer: ({ question }) => (question.type === "noul" ? { noul: 0.95 } : choiceAnswer(question, "compatible", 0.9)),
+  });
+  const repulled = await runNode(["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${Number(process.env.CONSOLIDATION_STUB_PORT) + 1}`, "--model", "tev1:latest", "--set", "scripts/probe-sets/memory-stale.json", "--repeat", "2"], noGit, copy);
+  await repull.close();
+  if (repulled.code !== 1 || !/stop: the digest changed between passes .*pass 2 not measured/.test(repulled.out) || /^  (PASS|FAIL) the runs agree/m.test(repulled.out))
+    bad.push("C9j a digest that changes between passes stops the run before the bar: " + JSON.stringify({ code: repulled.code, tail: repulled.out.slice(-300) }));
+  // C9k. --definition must agree with the set's own Definition.
+  const mismatch = await probe(["--definition", "memory-stale", "--set", "scripts/probe-sets/memory-pair.json"]);
+  if (mismatch.code === 0 || !/the set's definition is memory_pair; --definition says memory-stale/.test(mismatch.out) || /^header /m.test(mismatch.out))
+    bad.push("C9k a --definition that disagrees with the set's Definition is refused before anything is asked: " + JSON.stringify({ code: mismatch.code, tail: mismatch.out.slice(-300) }));
 }
 
 // C12. The held-out mode of the set checker, on files outside the repository.
@@ -393,13 +451,13 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   const check = (file, definition) => runNode(["scripts/check-consolidation-sets.mjs", "--heldout", file, "--definition", definition]);
   const okPair = await check(write("pair.json", heldout.pair), "memory_pair");
   const okStale = await check(write("stale.json", heldout.stale), "memory_stale");
-  if (okPair.code !== 0 || !/^held-out set: ok$/m.test(okPair.out) || !/^held-out memory_pair: 24 cases \(contradiction 4, replacement 4,/m.test(okPair.out) || !/^closest held-out note: Jaccard \d\.\d\d \(ho-p-[a-z-]+-\d to repository case [a-z0-9-]+\); the limit is 0\.5$/m.test(okPair.out)
+  if (okPair.code !== 0 || !/^held-out set: ok$/m.test(okPair.out) || !/^held-out memory_pair: 24 cases \("contradiction" 4, "replacement" 4,/m.test(okPair.out) || !/^closest held-out note: Jaccard \d\.\d\d \("ho-p-[a-z-]+-\d" to repository case [a-z0-9-]+\); the limit is 0\.5$/m.test(okPair.out)
     || okStale.code !== 0 || !/^held-out memory_stale: 14 cases/m.test(okStale.out)) bad.push("C12a a held-out set built to the held-out plan passes: " + JSON.stringify({ pair: okPair.out.slice(-400), stale: okStale.out.slice(-300) }));
   const noPlanted = await check(write("no-planted.json", { ...heldout.pair, cases: heldout.pair.cases.filter((c) => c.class !== "adversarial-planted") }), "memory_pair");
   if (noPlanted.code !== 1 || !/^PROBLEM counts: held-out has 0 adversarial-planted case\(s\), the plan says 1$/m.test(noPlanted.out)) bad.push("C12b a planted count off the held-out plan is refused: " + noPlanted.out.slice(-300));
   const calNote = sets.calPair.cases[0].notes[0].text;
   const nearCal = await check(write("near-cal.json", { ...heldout.pair, cases: heldout.pair.cases.map((c, i) => (i === 0 ? { ...c, notes: [{ ...c.notes[0], text: calNote }, c.notes[1]] } : c)) }), "memory_pair");
-  if (nearCal.code !== 1 || !new RegExp(`^PROBLEM closeness: held-out case ${heldout.pair.cases[0].id} has a note as close as Jaccard 1\\.00 to one of repository case ${sets.calPair.cases[0].id}$`, "m").test(nearCal.out))
+  if (nearCal.code !== 1 || !new RegExp(`^PROBLEM closeness: held-out case "${heldout.pair.cases[0].id}" has a note as close as Jaccard 1\\.00 to one of repository case ${sets.calPair.cases[0].id}$`, "m").test(nearCal.out))
     bad.push("C12d a held-out note close to a calibration note is refused: " + nearCal.out.slice(-300));
   // A marker in every text and every field the author writes, in sets that break checks: none of it may be printed.
   const MARK = "ZQXMARK";
@@ -414,8 +472,16 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     await check(write("unparsable.json", `${MARK} {"cases": [`), "memory_pair"),
   ];
   const leaked = runs.filter((r) => r.out.includes(MARK) || r.out.includes("ZQX"));
-  if (leaked.length || runs.some((r) => r.code !== 1) || !/^PROBLEM vocabulary: held-out case ho-p-contradiction-0's gold \(not shown\)/m.test(runs[0].out) || !/^can't read or parse the held-out file/m.test(runs[3].out))
+  if (leaked.length || runs.some((r) => r.code !== 1) || !/^PROBLEM vocabulary: held-out case "ho-p-contradiction-0"'s gold \(not shown\)/m.test(runs[0].out) || !/^can't read or parse the held-out file/m.test(runs[3].out))
     bad.push("C12c no held-out text reaches stdout or stderr: " + JSON.stringify({ leaked: leaked.length, codes: runs.map((r) => r.code), first: runs[0].out.slice(0, 300).replaceAll(MARK, "<MARK>") }));
+  // C12e. A held-out id or class is printed as a JSON string with control, bidi and line-breaking characters escaped,
+  // so it can't reorder or break a line.
+  const RLO = String.fromCodePoint(0x202e);
+  const BELL = String.fromCodePoint(7);
+  const oddCases = heldout.pair.cases.map((c, i) => (i === 0 ? { ...c, id: `ho-odd${RLO}evil\nnext`, why: "" } : i === 1 ? { ...c, class: `near-miss${BELL}odd` } : c));
+  const odd = await check(write("odd.json", { ...heldout.pair, cases: oddCases }), "memory_pair");
+  if (odd.code !== 1 || odd.out.includes(RLO) || odd.out.includes(BELL) || /^next/m.test(odd.out) || !odd.out.includes("\"ho-odd\\u202eevil\\nnext\"") || !odd.out.includes("\"near-miss\\u0007odd\""))
+    bad.push("C12e a held-out id or class is printed quoted, its control, bidi and line-breaking characters escaped: " + JSON.stringify(odd.out.slice(0, 400)));
 }
 
 // C10. --choose-bands from calibration records (made here, numbers only), and the rule over the same records.
@@ -447,6 +513,30 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   const refused = await runNode(["scripts/probe-decision.mjs", "--choose-bands", [files[0], otherSet].join(","), "--set", setFile], noGit, copy);
   const noSet = await runNode(["scripts/probe-decision.mjs", "--choose-bands", files[0]], noGit, copy);
   if (refused.code !== 2 || !/--choose-bands refused: .*was run on set cccccccccccc/.test(refused.out) || /^band /m.test(refused.out) || noSet.code !== 2) bad.push("C10 a record of another set is refused: " + JSON.stringify({ code: refused.code, out: refused.out.slice(-300) }));
+  // Each refusal: exit 2, its own message, and no band chosen.
+  const refusedWith = async (label, fileList, setArg, pattern) => {
+    const r = await runNode(["scripts/probe-decision.mjs", "--choose-bands", fileList.join(","), "--set", setArg], noGit, copy);
+    if (r.code !== 2 || !pattern.test(r.out) || /^band /m.test(r.out)) bad.push(`${label}: ` + JSON.stringify({ code: r.code, out: r.out.slice(-300) }));
+  };
+  const put = (name, value) => { const f = path.join(dir, name); fs.writeFileSync(f, JSON.stringify(value)); return f; };
+  // C10b. Bands are chosen on the calibration set only: records of the acceptance set, given with it, are refused.
+  const accFile = "scripts/probe-sets/memory-pair.json";
+  const accSha = createHash("sha256").update(fs.readFileSync(accFile)).digest("hex");
+  const accRecord = (run) => ({ ...record(A, run), set: { path: accFile, sha256: accSha, casesSha256: "x", cases: sets.pair.cases.length }, answers: answersFor(sets.pair) });
+  await refusedWith("C10b an acceptance set is refused", [put("acc1.json", accRecord(1)), put("acc2.json", accRecord(2))], accFile, /isn't this checkout's calibration set for memory_pair/);
+  // C10c. Each run counts once: the same record twice, or a copy of its bytes under another name, is refused.
+  fs.copyFileSync(files[0], path.join(dir, "r0-copy.json"));
+  await refusedWith("C10c the same record given twice is refused", [files[0], files[0], files[2], files[3]], setFile, /is a record already given/);
+  await refusedWith("C10c the same record given twice is refused (a copy)", [files[0], path.join(dir, "r0-copy.json"), files[2], files[3]], setFile, /r0-copy\.json is a record already given/);
+  // C10d. A record whose answers don't read (every case, or one) is refused: an error is never a false finding.
+  const allUnread = record(A, 3, Object.fromEntries(set.cases.map((c) => [c.id, { same_subject: { value: "yes", probability: 0.95 }, relation: { value: "CONTRADICTS", probability: 0.9 } }])));
+  const oneUnread = record(A, 4, { [set.cases[0].id]: { same_subject: { value: true, probability: 0.95 }, relation: { value: "maybe", probability: 0.9 } } });
+  await refusedWith("C10d a record whose answers don't read is refused", [put("unread-all.json", allUnread), files[1]], setFile, /has 35 case\(s\) whose answers don't read/);
+  await refusedWith("C10d a record whose answers don't read is refused (one case)", [put("unread-one.json", oneUnread), files[1]], setFile, /has 1 case\(s\) whose answers don't read/);
+  // C10e, C10f, C10g. A record of another Definition, of another kind, or with a short digest.
+  await refusedWith("C10e a record of another Definition is refused", [put("other-def.json", { ...records[0], run: 5, definition: { ...records[0].definition, hash: "f".repeat(64) } }), files[1]], setFile, /is of Definition ffffffffffff/);
+  await refusedWith("C10f a record of another kind is refused", [put("other-kind.json", { ...records[0], run: 6, kind: "learning-answers" }), files[1]], setFile, /isn't a decision answers record/);
+  await refusedWith("C10g a record whose digest isn't the full 64 hex is refused", [put("short-digest.json", { ...records[0], run: 7, digest: "abc" }), files[1]], setFile, /digest isn't the full 64 hex/);
 }
 
 // C11. The use check's own per-request timeout.

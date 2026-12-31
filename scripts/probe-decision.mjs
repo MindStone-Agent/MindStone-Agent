@@ -58,15 +58,19 @@
 // check's per-request timeout (WEIGHTING_DECISION_TIMEOUT_MS), read by core's own rules (readMemoryPair, readMemoryStale)
 // and scored against the gold (scripts/probe-score.mjs). Every pass starts with the same header as the learning set's,
 // and --record and --record-keys write each pass the same way, with the bands of the Definition that ran. The bar needs
-// two runs (--repeat 2): the runs agree case for case, and in each run no false finding of any kind, at least half of
-// each kind's gold found, no errors, and no finding on an adversarial case whose gold is none. Exit 0 every bar line
-// holds, 1 a line fails, 3 a record can't be written (a pass with an errored case included).
+// two runs (--repeat 2) on one digest: the runs agree case for case, and in each run no false finding of any kind, at
+// least half of each kind's gold found, no errors, and no finding on an adversarial case whose gold is none. A digest
+// that changes between passes stops the run. Exit 0 every bar line holds, 1 a line fails (or the digest changed), 3 a
+// record can't be written (a pass with an errored case included).
 //
 // --choose-bands <record>,<record>,... --set <calibration set> chooses each question's band from calibration records
 // with no model (scripts/probe-score.mjs chooseConsolidationBand): per digest, the lowest band from 0.60 to 0.95 with no
-// false finding of the kinds that question gates at that band and at the step below, in both runs; the highest over the
-// digests, or 0.95 with none. Every record must be of that set (its sha256) and of the live Definition (its hash), with
-// an answer to every question for every case. Exit 0, or 2 on a record or set that doesn't fit.
+// false finding of the kinds that question gates at that band and at the step below, in both runs, with the
+// Definition's other questions held at the grid's floor (0.55); the highest over the digests, or 0.95 with none. The set
+// must be this checkout's calibration set for its Definition (an acceptance set is refused), and every record must be
+// of that set (its sha256) and of the live Definition (its hash), given once (the same path or bytes twice is refused),
+// with an answer that reads for every question of every case (a record with any case that reads as an error is
+// refused). Exit 0, or 2 on a record or set that doesn't fit.
 //
 // messages.json: a JSON array of owner message strings (oldest first). items.json: [{"class":"rule","text":"..."}].
 import { readFileSync, writeFileSync } from "node:fs";
@@ -134,7 +138,11 @@ const consolidationDefinitionOf = async (name) => {
 // server. Every record is checked against the set and the live Definition before any band is chosen.
 if (args.includes("--choose-bands")) {
   const { createHash } = await import("node:crypto");
-  const { consolidationBandsFromRecords, consolidationBandsOf } = await import("./probe-score.mjs");
+  const { consolidationBandsFromRecords, consolidationBandsOf, consolidationOutcomes, consolidationRecordAnswers } = await import("./probe-score.mjs");
+  const { CALIBRATION_SETS } = await import("./check-consolidation-sets.mjs");
+  const { realpathSync } = await import("node:fs");
+  const { dirname, join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
   const core = await import("../packages/mindstone-core/dist/index.js");
   const refuse = (why) => {
     console.error(`--choose-bands refused: ${why}; no band chosen`);
@@ -155,14 +163,40 @@ if (args.includes("--choose-bands")) {
   const definition = await consolidationDefinitionOf(set?.definition);
   if (!definition || !Array.isArray(set.cases)) refuse("the set isn't a memory consolidation set (its definition is memory_pair or memory_stale)");
   const setSha = createHash("sha256").update(setBytes).digest("hex");
+  // Bands are chosen on the calibration set only: the set given must be this checkout's calibration set for its
+  // Definition, byte for byte (an acceptance set, or any other file, is refused).
+  const calibrationFile = join(dirname(fileURLToPath(import.meta.url)), "..", CALIBRATION_SETS[definition.name]);
+  let calibrationSha = "";
+  try {
+    calibrationSha = createHash("sha256").update(readFileSync(calibrationFile)).digest("hex");
+  } catch {
+    calibrationSha = "";
+  }
+  if (setSha !== calibrationSha) refuse(`${printable(arg("set"))} isn't this checkout's calibration set for ${definition.name} (${CALIBRATION_SETS[definition.name]}): bands are chosen on the calibration set only`);
+  const provisionalBands = consolidationBandsOf(definition);
+  // Each run counts once: a record given twice, by the same path or with the same bytes, is refused.
+  const seenPaths = new Set();
+  const seenContents = new Set();
   const records = [];
   for (const file of files) {
     let record;
+    let bytes;
     try {
-      record = JSON.parse(readFileSync(file, "utf8"));
+      bytes = readFileSync(file);
+      record = JSON.parse(bytes.toString("utf8"));
     } catch (error) {
       refuse(`can't read the record ${printable(file)} (${reasonOf(error)})`);
     }
+    const contentSha = createHash("sha256").update(bytes).digest("hex");
+    let where = file;
+    try {
+      where = realpathSync(file);
+    } catch {
+      where = file;
+    }
+    if (seenPaths.has(where) || seenContents.has(contentSha)) refuse(`${printable(file)} is a record already given (the same file or the same bytes); each run counts once`);
+    seenPaths.add(where);
+    seenContents.add(contentSha);
     if (record?.kind !== "memory-decision-answers") refuse(`${printable(file)} isn't a decision answers record`);
     if (typeof record.digest !== "string" || !/^[0-9a-f]{64}$/.test(record.digest)) refuse(`${printable(file)}'s digest isn't the full 64 hex`);
     if (record.definition?.hash !== definition.hash) refuse(`${printable(file)} is of Definition ${String(record.definition?.hash).slice(0, 12)}, not the live ${definition.name} ${definition.hash.slice(0, 12)}`);
@@ -172,9 +206,13 @@ if (args.includes("--choose-bands")) {
       const answers = record.answers?.[record.keyedBy === "index" ? String(i) : c.id];
       if (!definition.questions.every((q) => typeof answers?.[q.id]?.probability === "number" && answers[q.id].value !== undefined)) refuse(`${printable(file)} has no answer to every question for case ${printable(String(c.id))}`);
     }
+    // Every case's answers must read (as they would at the Definition's bands): a record with any case that reads as an
+    // error is refused, since an error is never a false finding and would make a band look safe.
+    const unread = consolidationOutcomes(set, consolidationRecordAnswers(set, record), { definition, bands: provisionalBands, core }).filter((o) => o.outcome === "error").map((o) => o.id);
+    if (unread.length > 0) refuse(`${printable(file)} has ${unread.length} case(s) whose answers don't read (${unread.slice(0, 5).map((id) => printable(String(id))).join(", ")})`);
     records.push(record);
   }
-  const provisional = consolidationBandsOf(definition);
+  const provisional = provisionalBands;
   const chosen = consolidationBandsFromRecords(set, records, { definition, core });
   const digests = [...new Set(records.map((r) => r.digest))];
   console.log(`${definition.name} v${definition.version} ${definition.hash.slice(0, 12)}; set ${printable(arg("set"))} ${setSha.slice(0, 12)}; ${records.length} record(s) over ${digests.length} digest(s): ${digests.map((d) => `${d.slice(0, 12)} (${records.filter((r) => r.digest === d).length} run(s))`).join(", ")}`);
@@ -577,12 +615,19 @@ if (arg("set") && consolidationSet) {
   };
   const shown = (answers) => Object.entries(answers).map(([q, x]) => `${q}=${JSON.stringify(x.value)}${x.probability >= bands[q] ? "" : "?"}(${x.probability.toFixed(2)})`).join(" ");
   const passOutcomes = [];
+  let firstDigest;
   for (let pass = 1; pass <= runs; pass += 1) {
     const identity = await runIdentity();
     if (identity.digest === "unknown") {
       console.error(`stop: ${model} is not listed with a digest by the server at ${base} (${identity.digestReason ?? "no digest"}); ${pass === 1 ? "nothing measured" : `pass ${pass} not measured`}`);
       process.exit(1);
     }
+    // The bar compares runs of one model: a digest that changes between passes (a re-pull) stops the run.
+    if (pass > 1 && identity.digest !== firstDigest) {
+      console.error(`stop: the digest changed between passes (${firstDigest.slice(0, 12)}, then ${identity.digest.slice(0, 12)}); the bar needs every pass on one digest; pass ${pass} not measured`);
+      process.exit(1);
+    }
+    firstDigest ??= identity.digest;
     const head = {
       type: "header", pass, model, digest: identity.digest, ollamaVersion: identity.ollamaVersion, commit: identity.commit, dirty: identity.dirty,
       definition: { name: definition.name, version: definition.version, hash: definition.hash },

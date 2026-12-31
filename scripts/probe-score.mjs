@@ -579,13 +579,15 @@ export function consolidationRecordAnswers(set, record) {
 
 /**
  * Every question's band from calibration records (no model): the records are grouped by digest, and for each question
- * the band rule runs with that question at the band tried and every other question at its Definition's band.
+ * the band rule runs with that question at the band tried and every other question of the Definition held at the grid's
+ * floor (0.55, below any band the rule can choose). A finding needs every question certain, and a higher band can only
+ * make an answer uncertain, so bands that are each safe with the others at the floor are safe together.
  * Returns { [question id]: { band, candidates } }.
  */
 export function consolidationBandsFromRecords(set, records, { definition, core }) {
   const byDigest = new Map();
   for (const record of records) byDigest.set(record.digest, [...(byDigest.get(record.digest) ?? []), record]);
-  const provisional = consolidationBandsOf(definition);
+  const floor = Object.fromEntries(definition.questions.map((x) => [x.id, CONSOLIDATION_BAND_GRID[0]]));
   const out = {};
   for (const q of definition.questions) {
     const gated = CONSOLIDATION_GATED_KINDS[q.id] ?? [];
@@ -593,7 +595,7 @@ export function consolidationBandsFromRecords(set, records, { definition, core }
       digest,
       runs: recs.map((record) => {
         const answersById = consolidationRecordAnswers(set, record);
-        return (band) => consolidationOutcomes(set, answersById, { definition, bands: { ...provisional, [q.id]: band }, core })
+        return (band) => consolidationOutcomes(set, answersById, { definition, bands: { ...floor, [q.id]: band }, core })
           .filter((o) => gated.includes(o.finding) && o.gold !== o.finding).length;
       }),
     }));

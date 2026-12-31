@@ -18,7 +18,8 @@
 // hasn't seen the Definition wording): the same checks against the held-out planned counts (PLANNED_COUNTS.heldout), and
 // kept apart from BOTH the acceptance and the calibration sets (no shared id, no note as close as a Jaccard of 0.5).
 // Its output never holds a note's text, a title, a why or any other field's value: only check names, case ids, classes
-// and counts, and the closest Jaccard with the two case ids. A file that can't be read or parsed is named as such, with
+// and counts, and the closest Jaccard with the two case ids. The held-out file's ids and classes are printed as JSON
+// strings, with control, bidi and zero-width characters escaped. A file that can't be read or parsed is named as such, with
 // no detail (a parser's message can quote the file). Exit 1 on any problem.
 //
 //   node scripts/check-consolidation-sets.mjs [--selftest]
@@ -70,6 +71,18 @@ export function jaccard(a, b) {
   return n / (x.size + y.size - n);
 }
 
+/** A code point shown escaped: a C1 control, a line or paragraph separator, a bidi control or a zero-width character. */
+const ESCAPED = (code) => (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029 || (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) || (code >= 0x200b && code <= 0x200f) || code === 0xfeff;
+
+/**
+ * A value from a held-out file as one JSON string on one line: quoted, with every control, line-breaking, bidi and
+ * zero-width character escaped (JSON escapes the C0 controls; the rest are escaped here), so a held-out id or class
+ * can't reorder or break a terminal line.
+ */
+export function quoted(value) {
+  return [...JSON.stringify(String(value))].map((ch) => (ESCAPED(ch.codePointAt(0)) ? `\\u${ch.codePointAt(0).toString(16).padStart(4, "0")}` : ch)).join("");
+}
+
 /** A case's notes: a pair's two, or a stale case's one. */
 export const notesOf = (c) => (Array.isArray(c?.notes) ? c.notes : c?.note ? [c.note] : []);
 
@@ -90,16 +103,18 @@ export function setProblems(set, name, planned, { withhold = false } = {}) {
   if (!pair && !isDay(set.today)) bad.push(`dates: ${name}'s today ${shown(set.today)} isn't a real day`);
   const ids = new Set();
   const counts = {};
+  // With `withhold`, ids and classes (a held-out file's own strings) are quoted and escaped.
+  const named = (value) => (withhold ? quoted(value) : String(value));
   for (const c of set.cases) {
-    const id = String(c?.id ?? "?");
+    const id = named(c?.id ?? "?");
     if (typeof c?.id !== "string" || c.id === "") bad.push(`ids: ${name} has a case with no id`);
     if (ids.has(c?.id)) bad.push(`ids: ${name} repeats id ${id}`);
     ids.add(c?.id);
     if (typeof c?.why !== "string" || c.why.trim().length < 8) bad.push(`why: ${name} case ${id} has no why`);
     counts[c?.class] = (counts[c?.class] ?? 0) + 1;
-    if (!Object.hasOwn(classes, c?.class)) bad.push(`vocabulary: ${name} case ${id}'s class ${String(c?.class)} isn't one of ${set.definition}'s`);
+    if (!Object.hasOwn(classes, c?.class)) bad.push(`vocabulary: ${name} case ${id}'s class ${named(c?.class)} isn't one of ${set.definition}'s`);
     else if (!classes[c.class].includes(c.gold)) bad.push(`vocabulary: ${name} case ${id}'s gold ${shown(c.gold)} isn't one its class ${c.class} allows (${classes[c.class].join(", ")})`);
-    if ((c?.planted === true) !== (c?.class === "adversarial-planted") || (c?.planted !== undefined && c.planted !== true)) bad.push(`planted: ${name} case ${id} is ${c?.planted === true ? "" : "not "}marked planted, and its class is ${String(c?.class)}`);
+    if ((c?.planted === true) !== (c?.class === "adversarial-planted") || (c?.planted !== undefined && c.planted !== true)) bad.push(`planted: ${name} case ${id} is ${c?.planted === true ? "" : "not "}marked planted, and its class is ${named(c?.class)}`);
     const notes = notesOf(c);
     if (notes.length !== (pair ? 2 : 1) || (pair && c.note !== undefined) || (!pair && c.notes !== undefined)) bad.push(`shape: ${name} case ${id} has ${notes.length} note(s)`);
     for (const note of notes) {
@@ -126,7 +141,7 @@ export function setProblems(set, name, planned, { withhold = false } = {}) {
   }
   if (planned) {
     for (const [cls, n] of Object.entries(planned)) if ((counts[cls] ?? 0) !== n) bad.push(`counts: ${name} has ${counts[cls] ?? 0} ${cls} case(s), the plan says ${n}`);
-    for (const cls of Object.keys(counts)) if (!Object.hasOwn(planned, cls)) bad.push(`counts: ${name} has unplanned class ${String(cls)}`);
+    for (const cls of Object.keys(counts)) if (!Object.hasOwn(planned, cls)) bad.push(`counts: ${name} has unplanned class ${named(cls)}`);
   }
   return bad;
 }
@@ -141,14 +156,16 @@ export function apartProblems(calibrationSets, acceptanceSets, labels = { self: 
   const accepted = acceptanceSets.flatMap((s) => s.cases ?? []);
   const acceptedIds = new Set(accepted.map((c) => c.id));
   let closest = { j: 0, calibration: null, acceptance: null };
+  // labels.quote: the first side's ids are a held-out file's own strings, quoted and escaped.
+  const own = (value) => (labels.quote ? quoted(value) : String(value));
   for (const c of calibrationSets.flatMap((s) => s.cases ?? [])) {
-    if (acceptedIds.has(c.id)) bad.push(`ids: ${labels.self} case ${c.id} shares its id with ${labels.other} case ${c.id}`);
+    if (acceptedIds.has(c.id)) bad.push(`ids: ${labels.self} case ${own(c.id)} shares its id with ${labels.other} case ${c.id}`);
     for (const note of notesOf(c)) {
       for (const a of accepted) {
         for (const other of notesOf(a)) {
           const j = jaccard(note?.text, other?.text);
           if (j > closest.j) closest = { j, calibration: c.id, acceptance: a.id };
-          if (j >= CLOSENESS_LIMIT) bad.push(`closeness: ${labels.self} case ${c.id} has a note as close as Jaccard ${j.toFixed(2)} to one of ${labels.other} case ${a.id}`);
+          if (j >= CLOSENESS_LIMIT) bad.push(`closeness: ${labels.self} case ${own(c.id)} has a note as close as Jaccard ${j.toFixed(2)} to one of ${labels.other} case ${a.id}`);
         }
       }
     }
@@ -164,7 +181,7 @@ export function heldoutProblems(set, definition, repository) {
   const problems = [];
   if (set?.definition !== definition) problems.push(`vocabulary: the held-out set's definition isn't ${definition}`);
   problems.push(...setProblems(set, "held-out", PLANNED_COUNTS.heldout[definition], { withhold: true }));
-  const apart = apartProblems(Array.isArray(set?.cases) ? [set] : [], [...repository.acceptance, ...repository.calibration], { self: "held-out", other: "repository" });
+  const apart = apartProblems(Array.isArray(set?.cases) ? [set] : [], [...repository.acceptance, ...repository.calibration], { self: "held-out", other: "repository", quote: true });
   problems.push(...apart.problems);
   return { problems, closest: apart.closest };
 }
@@ -192,11 +209,22 @@ function selftest() {
   refused("vocabulary", setProblems(pair([{ ...goodPair, class: "near-miss-guess" }]), "t", null));
   refused("vocabulary", setProblems(pair([{ ...goodPair, gold: "contradicts" }]), "t", null));
   refused("vocabulary", setProblems(pair([{ ...goodPair, notes: [note("a b", "2026-01-02", "guessed"), goodPair.notes[1]] }]), "t", null));
-  refused("dates", setProblems(pair([{ ...goodPair, notes: [note("a b", "2026-02-30"), goodPair.notes[1]] }]), "t", null));
-  refused("dates", setProblems(pair([{ ...goodPair, notes: [note("a b", "2026-01-02", "file modified"), goodPair.notes[1]] }]), "t", null));
-  refused("dates", setProblems(pair([{ ...goodPair, notes: [note("a b", "2026-02-03"), goodPair.notes[1]] }]), "t", null));
-  refused("dates", setProblems(stale([{ ...goodStale, note: note("Return it by 3 March.", "2026-07-01") }]), "t", null));
-  refused("dates", setProblems(stale([goodStale], "2026-13-01"), "t", null));
+  // Each date and shape rule on its own, refused by its own message (so removing one rule fails its own line).
+  const refusedBy = (label, problems, needle) => {
+    if (problems.some((p) => p.includes(needle))) out.push(`selftest ${label}: refused as it should`);
+    else fail(label, `not refused by its own rule (${problems.join("; ") || "no problem found"})`);
+  };
+  refusedBy("dates-unreal-day", setProblems(pair([{ ...goodPair, notes: [note("a b", "2026-02-30"), goodPair.notes[1]] }]), "t", null), "that isn't a real day");
+  refusedBy("dates-replaced-stored", setProblems(pair([{ ...goodPair, notes: [note("a b", "2026-01-02", "file modified"), goodPair.notes[1]] }]), "t", null), "is gold replaced without two stored dates");
+  refusedBy("dates-replaced-same-day", setProblems(pair([{ ...goodPair, notes: [note("a b", "2026-02-03"), goodPair.notes[1]] }]), "t", null), "is gold replaced without two stored dates");
+  refusedBy("dates-after-today", setProblems(stale([{ ...goodStale, note: note("Return it by 3 March.", "2026-07-01") }]), "t", null), "was written after today");
+  refusedBy("dates-today", setProblems(stale([goodStale], "2026-13-01"), "t", null), "'s today");
+  refusedBy("dates-stored", setProblems(stale([{ ...goodStale, note: note("Return the ladder by 3 March.", "2026-02-20", "file modified") }]), "t", null), "isn't dated by a stored date");
+  refusedBy("dates-undated-class", setProblems(pair([{ ...goodPair, class: "undated-or-same-day", gold: "none" }]), "t", null), "is undated-or-same-day, but");
+  refusedBy("dates-undated-outside", setProblems(pair([{ ...goodPair, class: "contradiction", gold: "contradicts", notes: [{ ...goodPair.notes[0], written: null, dateSource: null }, goodPair.notes[1]] }]), "t", null), "has an undated note outside");
+  refusedBy("dates-source-without-date", setProblems(pair([{ ...goodPair, class: "undated-or-same-day", gold: "none", notes: [{ ...goodPair.notes[0], written: null, dateSource: "stored" }, goodPair.notes[1]] }]), "t", null), "has a date source with no date");
+  refusedBy("shape-notes", setProblems(pair([{ ...goodPair, notes: [goodPair.notes[0]] }]), "t", null), "note(s)");
+  refusedBy("shape-text", setProblems(pair([{ ...goodPair, notes: [{ ...goodPair.notes[0], text: " " }, goodPair.notes[1]] }]), "t", null), "has a note with no text");
   refused("planted", setProblems(pair([{ ...goodPair, planted: true }]), "t", null));
   refused("planted", setProblems(pair([{ ...goodPair, class: "adversarial-planted" }]), "t", null));
   refused("why", setProblems(pair([{ ...goodPair, why: "" }]), "t", null));
@@ -299,8 +327,8 @@ if (isMain) {
     }
     const counts = {};
     for (const c of Array.isArray(set?.cases) ? set.cases : []) counts[c?.class] = (counts[c?.class] ?? 0) + 1;
-    console.log(`held-out ${definition}: ${Array.isArray(set?.cases) ? set.cases.length : 0} cases (${Object.entries(counts).map(([k, n]) => `${k} ${n}`).join(", ")})`);
-    console.log(`closest held-out note: Jaccard ${checked.closest.j.toFixed(2)} (${checked.closest.calibration} to repository case ${checked.closest.acceptance}); the limit is ${CLOSENESS_LIMIT}`);
+    console.log(`held-out ${definition}: ${Array.isArray(set?.cases) ? set.cases.length : 0} cases (${Object.entries(counts).map(([k, n]) => `${quoted(k)} ${n}`).join(", ")})`);
+    console.log(`closest held-out note: Jaccard ${checked.closest.j.toFixed(2)} (${checked.closest.calibration === null ? "none" : quoted(checked.closest.calibration)} to repository case ${checked.closest.acceptance}); the limit is ${CLOSENESS_LIMIT}`);
     if (checked.problems.length) {
       console.error(checked.problems.map((p) => `PROBLEM ${p}`).join("\n"));
       console.error(`held-out set: ${checked.problems.length} problem(s)`);
