@@ -61,10 +61,10 @@ an unwritable --json-out found only after the run|scripts/probe-decision.mjs|   
 the early --json-out check empties a prior file|scripts/probe-decision.mjs|      writeFileSync(arg("json-out"), "", { flag: "a" });|      writeFileSync(arg("json-out"), "");
 a --json-out write that fails after the run goes uncaught|scripts/probe-decision.mjs|the run above was not recorded`);\n      process.exit(3);|the run above was not recorded`);\n      throw error;
 a slice cut short to fit is scored|scripts/probe-decision.mjs|      if (!input {PIPE}{PIPE} input.messages.length !== messages.length) throw new Error(|      if (!input) throw new Error(
-the digest follows a redirect|scripts/probe-decision.mjs|{ redirect: "error", signal: AbortSignal.timeout(10_000) }|{ signal: AbortSignal.timeout(10_000) }
-the digest read from a non-2xx answer|scripts/probe-decision.mjs|    if (!response.ok) return "unknown";|    void response.ok;
-the digest not checked for shape|scripts/probe-decision.mjs|    return /^[0-9a-f]{12,}$/i.test(digest) ? digest.slice(0, 12).toLowerCase() : "unknown";|    return digest ? digest.slice(0, 12).toLowerCase() : "unknown";
-the digest read from the base, not the decisions' server root|scripts/probe-decision.mjs|fetch(`${ollamaServerRoot(base)}/api/tags`, {|fetch(new URL("/api/tags", base), {
+the digest follows a redirect|packages/mindstone-core/src/decision/model.ts|  const response = await fetchImpl(url, { ...init, redirect: "error", signal });|  const response = await fetchImpl(url, { ...init, redirect: "follow", signal });
+the digest read from a non-2xx answer|packages/mindstone-core/src/decision/model.ts|    if (tags.status < 200 {PIPE}{PIPE} tags.status > 299) return|    if (tags.status < 100) return
+the digest not checked for shape|packages/mindstone-core/src/decision/model.ts|const LISTED_DIGEST = /^(?:sha256:)?([0-9a-f]{12,})$/i;|const LISTED_DIGEST = /^(?:sha256:)?(.+)$/i;
+the digest read from the base, not the decisions' server root|packages/mindstone-core/src/decision/model.ts|`${ollamaServerRoot(options.baseUrl)}/api/tags`, { method: "GET" }, controller.signal);\n    if (tags.status < 200|`${new URL(options.baseUrl).origin}/api/tags`, { method: "GET" }, controller.signal);\n    if (tags.status < 200
 spurious adds on nothing slices not counted|scripts/probe-score.mjs|  const spuriousOnNothing = nothingSlice ? spurious.length : 0;|  const spuriousOnNothing = 0;
 the nothing line leaves out passing slices|scripts/probe-score.mjs|export const WORKING_NOTE_NOTHING_KINDS = ["nothing", "passing"];|export const WORKING_NOTE_NOTHING_KINDS = ["nothing"];
 real adds kept measured against 70%|scripts/probe-score.mjs|export const WORKING_NOTE_REAL_ADDS_MIN_SHARE = 0.8;|export const WORKING_NOTE_REAL_ADDS_MIN_SHARE = 0.7;
@@ -80,6 +80,10 @@ the reported line counts only rule closes|scripts/probe-score.mjs|    { label: a
 the error line ignores errors|scripts/probe-score.mjs|    { label: errors, ok: t.errors === 0,|    { label: errors, ok: true,
 the stub ignores its port|scripts/stub-systemone.mjs|    server.listen(options.port ?? 0, "127.0.0.1",|    server.listen(0, "127.0.0.1",
 the cap's drops not reported|packages/mindstone-core/src/memory/working-note.ts|  const dropped: WorkingNoteAddOp[] = ranked.slice(WORKING_NOTE_ADD_MAX)|  const dropped: WorkingNoteAddOp[] = ranked.slice(ranked.length)
+WP8 reads the CHANGELOG entry from Unreleased only|scripts/lib/changelog-sections.mjs|  return changelogSections(text).find(|  return changelogSections(text).slice(0, 1).find(
+WP8 counts the intro above Unreleased as a section|scripts/lib/changelog-sections.mjs|  return heading ? text.slice(heading.index)|  return heading ? text.slice(0)
+WP8 finds the Unreleased heading inside a line|scripts/lib/changelog-sections.mjs|  const heading = /^|  const heading = /
+WP8 passes a CHANGELOG without the entry|scripts/lib/changelog-sections.mjs|.find((section) => section.includes(needle))|.find((section) => section.includes(needle) {PIPE}{PIPE} true)
 the maintainer runs without implicit learning|packages/mindstone-core/src/memory/working-note.ts|  if (!implicitLearningOn(config)) return { on: false, reason: IMPLICIT_LEARNING_OFF_REASON, ...base };|  if (!implicitLearningOn(config) && false) return { on: false, reason: IMPLICIT_LEARNING_OFF_REASON, ...base };
 EOT
 

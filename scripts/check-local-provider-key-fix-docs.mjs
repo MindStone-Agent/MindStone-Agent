@@ -9,6 +9,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { changelogEntries } from "./lib/changelog-sections.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const core = await import(pathToFileURL(join(ROOT, "packages/mindstone-core/dist/index.js")).href);
@@ -16,11 +17,8 @@ const texts = core.PROVIDER_KEY_TEXTS;
 const PINNED = Object.values(core.LOCAL_PROVIDER_PRESETS).map((preset) => preset.providerId);
 
 /** The entries of a CHANGELOG text: Unreleased and every released section, so a release that moves an entry
- * out of Unreleased keeps the check green. */
-function entries(changelog) {
-  const start = changelog.indexOf("## [Unreleased]");
-  return start < 0 ? "" : changelog.slice(start);
-}
+ * out of Unreleased keeps the check green (scripts/lib/changelog-sections.mjs, the one CHANGELOG reader). */
+const entries = changelogEntries;
 
 /** The checks over the two texts: each { name, ok }. */
 function checks(doc, changelog) {
