@@ -59,15 +59,12 @@ import {
   type MindStoneRuntimePaths,
   type TranscriptEntry,
 } from "@mindstone-agent/core";
-import { ATTACHMENT_NOT_READ_NOTE, IMAGE_NOTE_PATTERN } from "./console-conversation-path.js";
+import { AGENT_SAVE_STAND_INS } from "./owner-words.js";
 import { learningSourceAllowed, learningTurnHasOutsideText, memoryLearningEligible } from "./memory-learning.js";
 import { workingNoteRewindChange } from "./working-note-rewind.js";
 
-/**
- * What the gateway puts in a message in place of an attachment: an image note (which may hold a vision model's
- * description of the image, never the owner's words) and the note for a file it didn't read. Never quotable.
- */
-export const AGENT_SAVE_STAND_INS: ReadonlyArray<string | RegExp> = [IMAGE_NOTE_PATTERN, ATTACHMENT_NOT_READ_NOTE];
+/** The gateway's stand-ins for an attachment, defined with the owner's-words rule (owner-words.ts) and kept here for its callers. */
+export { AGENT_SAVE_STAND_INS };
 
 export type AgentSaveAppendEvent = (input: { sessionKey: string; agentId: string; runId: string; source?: TranscriptEntry["source"]; text: string; metadata: Record<string, unknown>; paths?: MindStoneRuntimePaths }) => void;
 

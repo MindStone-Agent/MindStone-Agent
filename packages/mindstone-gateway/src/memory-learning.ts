@@ -54,6 +54,7 @@ import {
 } from "@mindstone-agent/core";
 import { DecisionModelRefusedError, type DecideResult, type DecisionCall } from "./decision-model.js";
 import { PiMindStoneProvider } from "./pi-provider.js";
+import { ownerWordsForDecision } from "./owner-words.js";
 
 // Warm timeouts: off the reply path and one turn at a time, so a slow local model (#317 UAT: a loaded
 // 26B Ollama model took over 20 s for one decision) gets room rather than losing the turn.
@@ -165,7 +166,7 @@ export function learningTurnHasOutsideText(entries: TranscriptEntry[], userEntry
   return false;
 }
 
-type Outcome = "kept" | "none" | "invalid" | "uncertain" | "not_owner" | "conversation_only" | "refused" | "failed" | "no_writer" | "writer_failed" | "writer_empty" | "write_failed" | "skipped_backoff" | "skipped_queue" | "skipped_classification";
+type Outcome = "kept" | "none" | "invalid" | "uncertain" | "not_owner" | "conversation_only" | "refused" | "failed" | "no_writer" | "writer_failed" | "writer_empty" | "write_failed" | "skipped_backoff" | "skipped_queue" | "skipped_classification" | "skipped_owner_words";
 
 /** What a decision error says in the record: its kind and message, masked and bounded (never the request's text). */
 export function decisionErrorText(error: unknown): string {
@@ -248,6 +249,8 @@ export class MemoryLearningQueue {
     const decision = detail.decision as MemoryDecision | undefined;
     const base = outcome === "kept" && decision
       ? `Memory decision: kept a ${decision.keep} (importance ${decision.importance.toFixed(2)}).`
+      : outcome === "skipped_owner_words"
+        ? `Memory decision: skipped; ${detail.reason === "file_context_unparsed" ? "an attached file's text couldn't be told apart from what the owner typed" : "the message held no words the owner typed (quoted lines and attached files are left out)"}, so nothing was asked.`
       : outcome === "none"
         ? "Memory decision: nothing to keep."
         : outcome === "invalid"
@@ -292,7 +295,15 @@ export class MemoryLearningQueue {
       this.#record(turn, "skipped_backoff", { model: decisionModel, pausedUntil: new Date(this.#pausedUntil).toISOString() });
       return;
     }
-    const userText = turn.userEntry.text ?? "";
+    // The owner's own typed words only, for the decision and the writer: quoted lines, an attached file's text and
+    // the gateway's attachment notes are left out (owner-words.ts). Nothing typed left, or a file block that can't be
+    // cut cleanly: nothing is asked.
+    const ownerWords = ownerWordsForDecision(turn.userEntry.text ?? "");
+    if (!ownerWords.ok) {
+      this.#record(turn, "skipped_owner_words", { model: decisionModel, reason: ownerWords.reason });
+      return;
+    }
+    const userText = ownerWords.text;
     const replyText = turn.assistantEntry.text ?? "";
     const recalled = [...new Set(turn.recalledMemoryIds)].slice(0, LEARNING_MAX_RECALLED_IDS);
     const learningTurn = { user: { id: turn.userEntry.id, text: userText }, reply: { id: turn.assistantEntry.id, text: replyText }, recalledMemoryIds: recalled };

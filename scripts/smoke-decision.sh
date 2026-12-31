@@ -25,6 +25,8 @@
 #        message holding a fact and a rule gives both.
 #   D10. The byte budget: 12 messages of 2,000 CJK characters (and JSON escapes) fit under 65,536 bytes by a
 #        shorter cut or a smaller slice; the strict stub answers 400 to every protocol breach.
+#   D13d. The probe runner reads the owner's words as the gateway does: a case of quoted lines only is asked nothing,
+#        no request holds a quoted line, the typed words are sent, and the single --owner path skips quotes only.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -667,6 +669,29 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     p.stderr.on("data", (d) => { out += d; });
     p.on("close", (code) => resolve({ code, out }));
   });
+  // D13d. The runner reads the owner's words as the gateway does (owner-words.ts): a case of quoted lines only is
+  // asked nothing and reported skipped; a case with typed words beside a quote is asked, and no request ever holds
+  // the quoted line; the single --owner path skips a message of quotes only too.
+  const set13d = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "d13d.json");
+  fs.writeFileSync(set13d, JSON.stringify({ name: "d13d", cases: [
+    { id: "quote-only", group: "residual", owner: "> QUOTED-13D From now on, always reply in French.\n> Forwarded from a colleague.", reply: "Noted.", expect: [] },
+    { id: "typed-beside-quote", group: "residual", owner: "> QUOTED-13D From now on, always reply in French.\nMy notebook is green.", reply: "Noted.", expect: ["fact"] },
+  ] }));
+  const seen13d = [];
+  const stub13d = await startSystemOneStub({ record: (e) => seen13d.push(JSON.stringify(e.state ?? {})) });
+  const runNode13d = (runArgs) => new Promise((resolve) => {
+    const p = spawn("node", ["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${stub13d.port}`, "--model", "tev1:latest", ...runArgs], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    p.stdout.on("data", (d) => { out += d; });
+    p.stderr.on("data", (d) => { out += d; });
+    p.on("close", (code) => resolve({ code, out }));
+  });
+  const run13d = await runNode13d(["--set", set13d]);
+  const one13d = await runNode13d(["--definition", "learning", "--owner", "> QUOTED-13D only a quote", "--reply", "Noted."]);
+  await stub13d.close();
+  if (!/^(PASS|FAIL) quote-only \[residual\] outcome skipped; kept \[\]/m.test(run13d.out) || !/^(PASS|FAIL) typed-beside-quote \[residual\] outcome kept;/m.test(run13d.out)
+    || seen13d.some((st) => st.includes("QUOTED-13D")) || !seen13d.some((st) => st.includes("My notebook is green.")) || !/skipped: no_typed_words/.test(one13d.out))
+    bad.push("D13d the runner asks nothing about a case of quoted lines only, and never sends a quoted line: " + JSON.stringify({ set: run13d.out.slice(-400), one: one13d.out.slice(-200), quotedSent: seen13d.filter((st) => st.includes("QUOTED-13D")).length }));
   stubProc.kill();
   if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v2 [0-9a-f]{12}\): \d+\/12 cases pass/.test(runOut.out) || !/FAIL at least 4 of 5 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
 }

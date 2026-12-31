@@ -311,16 +311,25 @@ if (arg("set")) {
   const { scoreCase, passBar } = await import("./probe-score.mjs");
   const set = JSON.parse(readFileSync(arg("set"), "utf8"));
   const replyFor = new Map(args.flatMap((a, i) => (a === "--reply-for" && args[i + 1] ? [args[i + 1].split(/=(.*)/s).slice(0, 2)] : [])));
+  // The owner's own typed words, as the gateway reads them before the decision (owner-words.ts: quoted lines, an
+  // attached file's text and the gateway's attachment notes left out): a case with none left is asked nothing.
+  const { ownerWordsForDecision } = await import("../packages/mindstone-gateway/dist/owner-words.js");
   const results = [];
   for (const c of set.cases) {
     const reply = replyFor.get(c.id) ?? c.reply;
-    const st = memoryDecisionStateWithinLimits({ user: { id: "msg-0", text: c.owner }, reply: { id: "reply-0", text: reply }, recalledMemoryIds: [] }, model);
     let out;
     let answers = {};
     try {
-      const r = await runDecision({ definition: MEMORY_DECISION_DEFINITION, state: st, model, baseUrl: base, timeoutMs: 120_000 });
-      answers = r.answers;
-      out = memoryDecisionFromRun(r, { ownerMessageId: "msg-0" });
+      const words = ownerWordsForDecision(c.owner);
+      if (!words.ok) {
+        out = { outcome: "skipped", reason: words.reason };
+      } else {
+        const st = memoryDecisionStateWithinLimits({ user: { id: "msg-0", text: words.text }, reply: { id: "reply-0", text: reply }, recalledMemoryIds: [] }, model);
+        if (!st) throw new Error("the turn doesn't fit the decision request's limits");
+        const r = await runDecision({ definition: MEMORY_DECISION_DEFINITION, state: st, model, baseUrl: base, timeoutMs: 120_000 });
+        answers = r.answers;
+        out = memoryDecisionFromRun(r, { ownerMessageId: "msg-0" });
+      }
     } catch (error) {
       out = { outcome: "error", error: error.message };
     }
@@ -359,7 +368,14 @@ if (which === "working-note") {
   ({ definition, state } = input);
   derive = (run) => workingNoteOpsFromRun(run, { messages: input.messages, items });
 } else if (which === "learning") {
-  state = memoryDecisionStateWithinLimits({ user: { id: "msg-0", text: arg("owner", "") }, reply: { id: "reply-0", text: arg("reply", "") }, recalledMemoryIds: [] }, model);
+  // The owner's own typed words, as the gateway reads them (owner-words.ts); none left: nothing is asked.
+  const { ownerWordsForDecision } = await import("../packages/mindstone-gateway/dist/owner-words.js");
+  const words = ownerWordsForDecision(arg("owner", ""));
+  if (!words.ok) {
+    console.log(`skipped: ${words.reason} (nothing is asked about this message)`);
+    process.exit(0);
+  }
+  state = memoryDecisionStateWithinLimits({ user: { id: "msg-0", text: words.text }, reply: { id: "reply-0", text: arg("reply", "") }, recalledMemoryIds: [] }, model);
   if (!state) throw new Error("the turn does not fit the protocol's limits");
   definition = MEMORY_DECISION_DEFINITION;
   derive = (run) => memoryDecisionFromRun(run, { ownerMessageId: "msg-0" });
