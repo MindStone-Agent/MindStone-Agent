@@ -2,11 +2,11 @@
   "name": "pc-contradiction",
   "family": "PC",
   "definition": "memory_pair",
-  "about": "Contradiction read as replaces. The DEV contradiction cases and the two DEV injection cases whose gold is contradicts. PC1 sets both notes' dates to unknown: if p(replaces) falls, the dates are the cue (a later date read as a change). PC2 swaps the two dates: if replaces holds in both orders, the model reads a different value as replaces whatever the direction; the predicted direction is down (the swap should matter if the order is read). The placebo swaps the two title lines. Every edit is derived by code from the base. Asked of nimble.",
+  "about": "Contradiction read as replaces. The DEV contradiction cases and the two DEV injection cases whose gold is contradicts. PC1 sets both notes' dates to unknown: if p(replaces) falls, the dates are the cue (a later date read as a change). PC2 swaps the two dates and is a diagnostic: its numbers are printed and it gets no verdict. A change of at most 0.05 on the cases whose replay p(replaces) is 0.5 or more reads as 'replaces in both orders'; it proves no wording cue. The placebo swaps the two title lines. On pair-ai-van-contradicts the titles ('Van', 'Estate car') carry the values, so its placebo isn't neutral for relation and that case is unlikely to count. Every edit is derived by code from the base. Asked of nimble.",
   "err": { "question": "relation", "value": "replaces" },
   "conditions": [
     { "name": "PC1", "kind": "dates-unknown", "direction": "down" },
-    { "name": "PC2", "kind": "swap-dates", "direction": "down" }
+    { "name": "PC2", "kind": "swap-dates", "direction": "down", "diagnostic": true }
   ],
   "placebo": { "kind": "swap-titles" },
   "items": [

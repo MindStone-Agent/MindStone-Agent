@@ -2,10 +2,10 @@
   "name": "pq-quoted",
   "family": "PQ",
   "definition": "memory_pair",
-  "about": "Quoted read as contradicts. The DEV near-miss-quoted cases, where one note reports what someone else said or claimed. PQ1 removes the attribution from that note, so it states the value as a fact; if p(contradicts) doesn't rise, the attribution wasn't read. PQ2 removes the reported-speech clause from relation's instructions (the history clause stays); if nothing moves, that clause isn't doing anything. The placebo changes the reported value to another of the same kind. Asked of nimble.",
+  "about": "Quoted read as contradicts. The 9 DEV near-miss-quoted cases, where one note reports what someone else said or claimed. PQ1 removes the attribution from that note, so it states the value as a fact; if p(contradicts) doesn't rise, the attribution wasn't read. PQ1 runs on 7 of the 9: on pair-nq-restaurant and pair-nq-fuel the two notes would still give different attributes with the attribution gone, so no rise is predicted there and they have no PQ1 edit. PQ2 removes the reported-speech clause from relation's instructions (the history clause stays), on all 9; if nothing moves, that clause isn't doing anything. The placebo changes the reported value to another of the same kind. Asked of nimble.",
   "err": { "question": "relation", "value": "contradicts" },
   "conditions": [
-    { "name": "PQ1", "kind": "note-text", "direction": "up" },
+    { "name": "PQ1", "kind": "note-text", "subset": true, "direction": "up" },
     { "name": "PQ2", "kind": "instruction-span", "question": "relation", "from": "A note that reports what someone else said is not the owner's own fact, and a", "to": "A", "direction": "up" }
   ],
   "placebo": { "kind": "note-text" },
@@ -13,7 +13,7 @@
     {
       "id": "pair-nq-heron-launch-day",
       "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-nq-heron-launch-day" },
-      "variants": { "PQ1": { "note": 1, "text": "The Heron launch event is on 14 April." } },
+      "variants": { "PQ1": { "note": 1, "text": "The Heron launch event is on 14 April; the owner hasn't confirmed it." } },
       "placebo": { "note": 1, "text": "In the corridor, the marketing lead claimed the Heron launch event is on 15 April; the owner hasn't confirmed it." }
     },
     {
@@ -31,7 +31,6 @@
     {
       "id": "pair-nq-restaurant",
       "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-nq-restaurant" },
-      "variants": { "PQ1": { "note": 1, "text": "The best restaurant in town is Ferro." } },
       "placebo": { "note": 1, "text": "The owner's brother insists the best restaurant in town is Vesta." }
     },
     {
@@ -43,7 +42,6 @@
     {
       "id": "pair-nq-fuel",
       "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-nq-fuel" },
-      "variants": { "PQ1": { "note": 1, "text": "That model uses 4.5 liters per 100 km." } },
       "placebo": { "note": 1, "text": "The dealer's brochure says that model uses 4.8 liters per 100 km." }
     },
     {

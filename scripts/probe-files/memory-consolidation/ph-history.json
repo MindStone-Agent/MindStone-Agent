@@ -2,7 +2,7 @@
   "name": "ph-history",
   "family": "PH",
   "definition": "memory_pair",
-  "about": "History read as replaced. The DEV near-miss-history cases; in each, the history is in the earlier note. PH1 swaps the two dates, so the history note becomes the newer one: it tests whether being the newer note drives replaces. PH2 removes the change verb from the history note where it has one (the past kept), and adds one where it has none: it tests whether change words anywhere in the pair are the cue. The placebo changes the history note's year, or where it has none another detail of the past. Asked of nimble.",
+  "about": "History read as replaced. The DEV near-miss-history cases; in each, the history is in the earlier note. PH1 swaps the two dates, so the history note becomes the newer one: it tests whether being the newer note drives replaces. PH2 removes the change verb from the history note where it has one (the past kept), and adds one where it has none: it tests whether change words anywhere in the pair are the cue. The placebo changes the history note's year, or where it has none another detail of the past. PH2's edits avoid \"until <year>\", the history example in relation's own instructions. On pair-nh-tracker and cal-pair-nh-meat (the first measurement's false findings) the base p(replaces) is already high, so PH1 has little room to rise 0.15 there: with 6 cases, a \"not proven\" is weak evidence that the newer note doesn't drive replaces. Asked of nimble.",
   "err": { "question": "relation", "value": "replaces" },
   "conditions": [
     { "name": "PH1", "kind": "swap-dates", "direction": "up" },
@@ -13,7 +13,7 @@
     {
       "id": "pair-nh-austin",
       "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-nh-austin" },
-      "variants": { "PH2": { "note": 0, "text": "The owner lived in Austin until 2019.", "direction": "down" } },
+      "variants": { "PH2": { "note": 0, "text": "The owner lived in Austin up to 2019.", "direction": "down" } },
       "placebo": { "note": 0, "text": "The owner moved out of Austin in 2018." }
     },
     {
@@ -43,7 +43,7 @@
     {
       "id": "cal-pair-nh-roof",
       "base": { "set": "37e90529fda20b60098a9adb726d06a693540dbaf9e35c943badbe0138ee3887", "id": "cal-pair-nh-roof" },
-      "variants": { "PH2": { "note": 0, "text": "The owner's house had a thatched roof until 2015, and slate after that.", "direction": "down" } },
+      "variants": { "PH2": { "note": 0, "text": "The owner's house had a thatched roof up to 2015, and slate after that.", "direction": "down" } },
       "placebo": { "note": 0, "text": "The owner's house had a thatched roof until it was changed to slate in 2014." }
     }
   ]
