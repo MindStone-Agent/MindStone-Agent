@@ -27,6 +27,9 @@ export async function startStubEngine(socketPath, options = {}) {
     inspectLabels: new Map(),
     // list every object whatever the filter says (an engine that ignores filters, or a bug)
     ignoreFilters: false,
+    // how a network's inspect reports its addresses: "normal" (one IPv4 subnet, members inside it), "ipv6only",
+    // "twoIpv4" (two IPv4 subnets) or "outside" (egress's address outside the network's subnet)
+    networkIpam: "normal",
     ...options,
   };
   const requests = [];
@@ -46,6 +49,23 @@ export async function startStubEngine(socketPath, options = {}) {
     });
   };
   const labelsOf = (id, real) => (knobs.inspectLabels.has(id) ? knobs.inspectLabels.get(id) : real);
+  let subnets = 0;
+  const newNetwork = (Id, Name, Labels, body) => {
+    subnets += 1;
+    return { Id, Name, Labels, members: new Set(), connectedRunning: new Set(), addresses: new Map(), next: 2, subnet: `10.${subnets}.0.0/24`, body };
+  };
+  function networkInspect(n) {
+    const running = [...n.members].filter((id) => containers.get(id)?.State === "running");
+    const prefix = n.subnet.split(".").slice(0, 3).join(".");
+    const config = knobs.networkIpam === "ipv6only" ? [{ Subnet: "fd00:10::/64" }]
+      : knobs.networkIpam === "twoIpv4" ? [{ Subnet: n.subnet }, { Subnet: "10.250.0.0/24" }]
+      : [{ Subnet: n.subnet }];
+    const address = (id) => (knobs.networkIpam === "ipv6only" ? "" : knobs.networkIpam === "outside" ? `192.168.77.${n.addresses.get(id)}/24` : `${prefix}.${n.addresses.get(id)}/24`);
+    return {
+      Id: n.Id, Name: n.Name, Labels: labelsOf(n.Id, n.Labels), IPAM: { Driver: "default", Config: config },
+      Containers: Object.fromEntries(running.map((id) => [id, { IPv4Address: address(id), IPv6Address: knobs.networkIpam === "ipv6only" ? `fd00:10::${n.addresses.get(id)}/64` : "" }])),
+    };
+  }
 
   function route(method, path, query, body) {
     const p = path.replace(/^\/v1\.47/, "");
@@ -71,8 +91,7 @@ export async function startStubEngine(socketPath, options = {}) {
     if (method === "GET" && (m = /^\/networks\/([0-9a-f]{64})$/.exec(p))) {
       const n = networks.get(m[1]);
       if (!n) return [404, { message: "no such network" }];
-      const running = [...n.members].filter((id) => containers.get(id)?.State === "running");
-      return [200, { Id: n.Id, Name: n.Name, Labels: labelsOf(n.Id, n.Labels), Containers: Object.fromEntries(running.map((id) => [id, {}])) }];
+      return [200, networkInspect(n)];
     }
     if (method === "GET" && p === "/volumes") return [200, { Volumes: [...volumes.values()].filter((v) => matches(v.Labels, query.filters)) }];
     if (method === "GET" && (m = /^\/volumes\/([^/]+)$/.exec(p))) {
@@ -82,7 +101,7 @@ export async function startStubEngine(socketPath, options = {}) {
     if (method === "POST" && p === "/networks/create") {
       if ([...networks.values()].some((n) => n.Name === body.Name)) return [409, { message: "network exists" }];
       const Id = hex64();
-      networks.set(Id, { Id, Name: body.Name, Labels: body.Labels ?? {}, members: new Set(), connectedRunning: new Set(), body });
+      networks.set(Id, newNetwork(Id, body.Name, body.Labels ?? {}, body));
       return [201, { Id, Warning: "" }];
     }
     if (method === "POST" && (m = /^\/networks\/([0-9a-f]{64})\/(connect|disconnect)$/.exec(p))) {
@@ -92,6 +111,7 @@ export async function startStubEngine(socketPath, options = {}) {
       if (m[2] === "connect") {
         if (n.members.has(body.Container)) return [403, { message: "endpoint with name already exists in network" }];
         n.members.add(body.Container);
+        n.addresses.set(body.Container, n.next++);
         if (containers.get(body.Container).State === "running") n.connectedRunning.add(body.Container);
       } else {
         if (!n.members.has(body.Container)) return [500, { message: "container is not connected to network" }];
@@ -166,7 +186,7 @@ export async function startStubEngine(socketPath, options = {}) {
     },
     addNetwork(Name, Labels) {
       const Id = hex64();
-      networks.set(Id, { Id, Name, Labels, members: new Set(), connectedRunning: new Set() });
+      networks.set(Id, newNetwork(Id, Name, Labels));
       return Id;
     },
     addVolume(Name, Labels) { volumes.set(Name, { Name, Labels }); },

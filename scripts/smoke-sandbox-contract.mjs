@@ -69,31 +69,32 @@ const hostConfig = (id, { memoryMb, cpus, pids, workspaceMb }, uid = 1000) => ({
     "/tmp": "rw,noexec,nosuid,nodev,size=512m,mode=1777",
   },
 });
-const baseEnv = (dflt, max) => [
+const baseEnv = (dflt, max, id) => [
   `SANDBOX_TOKEN_SHA256=${TOKEN}`,
   `SANDBOX_DEFAULT_TIMEOUT_SECONDS=${dflt}`,
   `SANDBOX_MAX_TIMEOUT_SECONDS=${max}`,
   "MINDSTONE_SANDBOX_EGRESS_PROXY=http://egress:3128",
   `MINDSTONE_SANDBOX_EGRESS_CREDENTIAL=${CRED}`,
+  `MINDSTONE_SANDBOX_ID=${id}`,
 ];
 const networking = (id) => ({ EndpointsConfig: { [net(id)]: { Aliases: [`sbx-${id}`] } } });
 const SKILLS = { Type: "volume", Source: "mindstone_skill-files", Target: "/skills", ReadOnly: true };
 
 const uaLimits = { memoryMb: 2048, cpus: 1, pids: 256, workspaceMb: 1024, commandTimeoutSeconds: 300 };
 const UA_BODY = {
-  Image: IMAGE, User: "1000:1000", Hostname: "sandbox", Env: baseEnv(300, 300), Labels: labels(UA, uaLimits),
+  Image: IMAGE, User: "1000:1000", Hostname: "sandbox", Env: baseEnv(300, 300, UA), Labels: labels(UA, uaLimits),
   HostConfig: hostConfig(UA, uaLimits), NetworkingConfig: networking(UA),
 };
 const caLimits = { memoryMb: 2048, cpus: 2, pids: 512, workspaceMb: 1024, commandTimeoutSeconds: 1800 };
 const CA_BODY = {
-  Image: IMAGE, User: "1000:1000", Hostname: "sandbox", Env: baseEnv(300, 1800), Labels: labels(CA, caLimits),
+  Image: IMAGE, User: "1000:1000", Hostname: "sandbox", Env: baseEnv(300, 1800, CA), Labels: labels(CA, caLimits),
   HostConfig: { ...hostConfig(CA, caLimits), Mounts: [SKILLS] }, NetworkingConfig: networking(CA),
 };
 const paLimits = { memoryMb: 2048, cpus: 2, pids: 512, workspaceMb: 64, commandTimeoutSeconds: 1800 };
 const PA_BODY = {
   Image: IMAGE, User: "1001:1001", Hostname: "sandbox",
   Env: [
-    ...baseEnv(300, 1800),
+    ...baseEnv(300, 1800, PA),
     "SANDBOX_PROJECT_DIR=/workspace/project",
     "SANDBOX_SCRATCH_DIR=/scratch",
     "SANDBOX_PROJECT_HOST_DIR=/home/dev/game",
@@ -400,6 +401,11 @@ const C5 = [
   ["R4 limits label with a leading zero", shape((b) => { b.Labels["com.mindstone.sandbox.limits"] = b.Labels["com.mindstone.sandbox.limits"].replace("\"cpus\":2", "\"cpus\":02"); })],
   ["R4 another runtime", host((h) => { h.Runtime = "runc"; })],
   ["R4c an image path that climbs", { method: "GET", path: "/v1.47/images/a/../../containers/json" }],
+  // Version 2: the sandbox id names the sandbox, of the body's own kind, and takes no other variable's place.
+  ["R4 a ua- body naming a ca- sandbox id", uaBody((b) => { b.Env[5] = `MINDSTONE_SANDBOX_ID=${CA}`; })],
+  ["R4 a ca- body naming a ua- sandbox id", shape((b) => { b.Env[5] = `MINDSTONE_SANDBOX_ID=${UA}`; })],
+  ["R4 a sandbox id of another form", shape((b) => { b.Env[5] = "MINDSTONE_SANDBOX_ID=sbx-1"; })],
+  ["R4 the sandbox id in the credential's place", shape((b) => { b.Env[4] = `MINDSTONE_SANDBOX_EGRESS_CREDENTIAL=${CA}`; })],
   ["R4 limits label not canonical", shape((b) => { b.Labels["com.mindstone.sandbox.limits"] = JSON.stringify({ cpus: 1, memoryMb: 2048, pids: 256, workspaceMb: 1024, commandTimeoutSeconds: 300 }); })],
 ];
 for (const [what, request] of C5) expectRefused("C5", `${what} is refused`, validateEngineRequest, request);
@@ -440,6 +446,20 @@ expectValid("C7", "a list answer validates", validateGuardAnswer, {
   networks: [{ engineId: EID, name: net(UA), labels: {}, members: [EID] }],
   volumes: [{ name: "mindstone-sbx-orphan-test", labels: {} }],
 });
+// Version 2: egress's address and subnet (connect, list) and the pinned image (state).
+expectValid("C7", "a connect answer with egress's address and subnet validates", validateGuardAnswer, { ok: true, egressAddress: "10.1.0.3", networkSubnet: "10.1.0.0/24" });
+expectValid("C7", "a state answer with the image id validates", validateGuardAnswer, { ok: true, serving: true, imageId: `sha256:${"a".repeat(64)}` });
+expectValid("C7", "a listed network with egress's address validates", validateGuardAnswer, { ok: true, networks: [{ engineId: "e".repeat(64), name: "mindstone-sbx-ua-x", labels: {}, members: [], egressAddress: "10.1.0.3", networkSubnet: "10.1.0.0/24" }] });
+for (const [what, answer] of [
+  ["an address with its prefix length", { ok: true, egressAddress: "10.1.0.3/24" }],
+  ["an address past 255", { ok: true, egressAddress: "10.1.0.256" }],
+  ["an IPv6 address", { ok: true, egressAddress: "fd00:10::3" }],
+  ["a subnet past /32", { ok: true, networkSubnet: "10.1.0.0/33" }],
+  ["a subnet with no length", { ok: true, networkSubnet: "10.1.0.0" }],
+  ["an image id in upper case", { ok: true, imageId: `sha256:${"A".repeat(64)}` }],
+  ["an image by name", { ok: true, imageId: "alpine:latest" }],
+  ["a listed network's address with its prefix", { ok: true, networks: [{ engineId: "e".repeat(64), name: "mindstone-sbx-ua-x", labels: {}, members: [], egressAddress: "10.1.0.3/24" }] }],
+]) expectRefused("C7", `${what} is refused`, validateGuardAnswer, answer);
 expectValid("C7", "a refusal with a code validates", validateGuardAnswer, { ok: false, error: "engine_unsupported", detail: "the engine can't serve Docker API 1.47" });
 expectRefused("C7", "a refusal with an unknown code is refused", validateGuardAnswer, { ok: false, error: "oops" });
 expectRefused("C7", "an answer carrying a token is refused", validateGuardAnswer, { ok: true, token: "x" });

@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/MindStone-Agent/MindStone-Agent/sandbox/control/guard-rpc.schema.json",
-  "title": "Engine guard calls (#396)",
-  "description": "The only calls the engine guard accepts from the sandbox manager. Transport: HTTP/1.1 over the guard's Unix socket, one call per request, POST /v1/call, Content-Type application/json, a body of at most 16384 bytes that is exactly one `call` object. Anything else is refused before any engine request. The answer is one `answer` object. Frozen: a change here is a design change (docs/refactor/MULTI_USER_AGENTS_DESIGN.md section 8.3) and is made in the same PR as the code that needs it. Only the keywords sandbox/control/contract.mjs implements may be used.",
+  "title": "Engine guard calls (#396), version 2",
+  "description": "The only calls the engine guard accepts from the sandbox manager. Transport: HTTP/1.1 over the guard's Unix socket, one call per request, POST /v1/call, Content-Type application/json, a body of at most 16384 bytes that is exactly one `call` object. Anything else is refused before any engine request. The answer is one `answer` object. Frozen: a change here is a design change (docs/refactor/MULTI_USER_AGENTS_DESIGN.md section 8.3) and is made in the same PR as the code that needs it. Only the keywords sandbox/control/contract.mjs implements may be used. Version 2 (#396, the contract PR after S1): the ok answer may carry egressAddress and networkSubnet (connect, and each listed network) and imageId (state).",
   "type": "object",
   "oneOf": [
     { "$ref": "#/$defs/createNetwork" },
@@ -125,6 +125,16 @@
       ]
     },
     "engineId": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "ipv4": {
+      "description": "A dotted IPv4 address with no prefix length.",
+      "type": "string",
+      "pattern": "^(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}$"
+    },
+    "ipv4Subnet": {
+      "description": "An IPv4 subnet in CIDR form.",
+      "type": "string",
+      "pattern": "^(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}/(3[0-2]|[12]?[0-9])$"
+    },
     "labels": {
       "type": "object",
       "additionalProperties": { "type": "string", "maxLength": 1024 }
@@ -142,6 +152,12 @@
             "containerId": { "$ref": "#/$defs/engineId" },
             "removed": { "type": "boolean" },
             "serving": { "type": "boolean" },
+            "egressAddress": {
+              "description": "Contract version 2 (#396): egress's IPv4 address on the sandbox's network, as the engine's network inspect gives it for that network's egress member, with no prefix length. Left out when egress has no IPv4 there, or the network has no single IPv4 subnet, or the address isn't inside it: never a guess. The manager maps it to the sandbox in the egress proxy's network map.",
+              "$ref": "#/$defs/ipv4"
+            },
+            "networkSubnet": { "description": "Contract version 2 (#396): the network's one IPv4 subnet, given with egressAddress.", "$ref": "#/$defs/ipv4Subnet" },
+            "imageId": { "description": "Contract version 2 (#396): the image id the guard pinned at its start, from state. Only ever compared, never pulled.", "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
             "reason": { "type": "string", "maxLength": 512 },
             "containers": {
               "type": "array",
@@ -169,7 +185,9 @@
                   "engineId": { "$ref": "#/$defs/engineId" },
                   "name": { "type": "string", "maxLength": 255 },
                   "labels": { "$ref": "#/$defs/labels" },
-                  "members": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/engineId" } }
+                  "members": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/engineId" } },
+                  "egressAddress": { "$ref": "#/$defs/ipv4" },
+                  "networkSubnet": { "$ref": "#/$defs/ipv4Subnet" }
                 }
               }
             },

@@ -133,6 +133,12 @@ R4c the sink bypassed through a computed process member|FAIL GU19 the engine soc
 R4c the sink bypassed through an escaped name|FAIL GU19 the engine socket is opened in one place only|sandbox/control/guard.mjs|  async function start() {|  async function start() {\n    process.\u0067etBuiltinModule("node:net").createConnection(config.engineSocket).end();
 R4c the sink bypassed through the request socket's class|FAIL GU19 the engine socket is opened in one place only|sandbox/control/guard.mjs|  async function start() {|  async function start() {\n    createServer((req) => new req.socket.constructor().connect(config.engineSocket));
 R4c the sink bypassed through the contract module|FAIL GU19 the engine socket is opened in one place only|sandbox/control/contract.mjs|import { fileURLToPath } from "node:url";|import { fileURLToPath } from "node:url";\nexport { createConnection } from "node:net";
+R4 another sandbox's id passes|FAIL GU15 a template with another sandbox's id in MINDSTONE_SANDBOX_ID is refused by the invariants|sandbox/control/guard.mjs|  if (envValue("MINDSTONE_SANDBOX_ID") !== id) refuse|  if (false) refuse
+egress's address outside the subnet is given|FAIL GU21 an address outside the network's subnet: no address, never a guess|sandbox/control/guard.mjs|    if (!IPV4.test(address) {PIPE}{PIPE} !inSubnet(address, subnets[0])) return {};|    if (!IPV4.test(address)) return {};
+a network with two IPv4 subnets gives an address|FAIL GU21 a network with two IPv4 subnets: no address, never a guess|sandbox/control/guard.mjs|    if (subnets.length !== 1) return {};|    if (subnets.length < 1) return {};
+the address is another member's|FAIL GU21 connect gives egress's address on that network and the network's subnet|sandbox/control/guard.mjs|inspected?.Containers?.[egressId]?.IPv4Address|Object.values(inspected?.Containers ?? {})[0]?.IPv4Address
+state gives no image id|FAIL GU21 state gives the image id the guard pinned|sandbox/control/guard.mjs|...(state.serving ? { imageId: state.imageId } : {}), |
+list gives no addresses|FAIL GU21 list gives each network's egress address|sandbox/control/guard.mjs|          if (inspected.status === 200) Object.assign(n, egressOnNetwork(inspected.json, egress));\n|
 the caseless spellings aren't bound|FAIL GU10 eight read-only .git spellings|sandbox/control/guard.mjs|  const spellings = config.projectCaseless ? GIT_SPELLINGS : [".git"];|  const spellings = [".git"];
 EOT
 

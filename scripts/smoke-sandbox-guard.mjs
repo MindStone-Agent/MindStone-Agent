@@ -104,24 +104,24 @@ async function makeSandbox(env, id, s) {
 
 // --- Fixtures: the create bodies, written here independently of the guard's template code. ---
 const name = (id) => `mindstone-sbx-${id}`;
-const envList = (dflt, max) => [`SANDBOX_TOKEN_SHA256=${TOKEN}`, `SANDBOX_DEFAULT_TIMEOUT_SECONDS=${dflt}`, `SANDBOX_MAX_TIMEOUT_SECONDS=${max}`, "MINDSTONE_SANDBOX_EGRESS_PROXY=http://egress:3128", `MINDSTONE_SANDBOX_EGRESS_CREDENTIAL=${CRED}`];
+const envList = (dflt, max, id) => [`SANDBOX_TOKEN_SHA256=${TOKEN}`, `SANDBOX_DEFAULT_TIMEOUT_SECONDS=${dflt}`, `SANDBOX_MAX_TIMEOUT_SECONDS=${max}`, "MINDSTONE_SANDBOX_EGRESS_PROXY=http://egress:3128", `MINDSTONE_SANDBOX_EGRESS_CREDENTIAL=${CRED}`, `MINDSTONE_SANDBOX_ID=${id}`];
 const labels = (id, limits) => ({ "com.mindstone.sandbox": "1", "com.mindstone.install": INSTALL, "com.mindstone.sandbox.id": id, "com.mindstone.sandbox.token": TOKEN, "com.mindstone.sandbox.image": IMAGE_ID, "com.mindstone.sandbox.limits": `{"memoryMb":${limits.memoryMb},"cpus":${limits.cpus},"pids":${limits.pids},"workspaceMb":${limits.workspaceMb},"commandTimeoutSeconds":${limits.commandTimeoutSeconds}}` });
 const hostBase = (id, mem, cpus, pids) => ({ Init: true, ReadonlyRootfs: true, Privileged: false, CapDrop: ["ALL"], SecurityOpt: ["no-new-privileges:true"], IpcMode: "private", CgroupnsMode: "private", RestartPolicy: { Name: "no" }, NetworkMode: name(id), Memory: mem * 1048576, MemorySwap: mem * 1048576, NanoCpus: cpus * 1e9, PidsLimit: pids });
 const SKILLS = { Type: "volume", Source: "mindstone_skill-files", Target: "/skills", ReadOnly: true };
 const FIXTURE = {
   [UA]: {
-    Image: IMAGE_ID, User: "1000:1000", Hostname: "sandbox", Env: envList(300, 300), Labels: labels(UA, UA_LIMITS),
+    Image: IMAGE_ID, User: "1000:1000", Hostname: "sandbox", Env: envList(300, 300, UA), Labels: labels(UA, UA_LIMITS),
     HostConfig: { ...hostBase(UA, 2048, 1, 256), Tmpfs: { "/workspace": "rw,exec,nosuid,nodev,size=1024m,uid=1000,gid=1000,mode=0755", "/tmp": "rw,noexec,nosuid,nodev,size=512m,mode=1777" } },
     NetworkingConfig: { EndpointsConfig: { [name(UA)]: { Aliases: [`sbx-${UA}`] } } },
   },
   [CA]: {
-    Image: IMAGE_ID, User: "1000:1000", Hostname: "sandbox", Env: envList(300, 1800), Labels: labels(CA, CA_LIMITS),
+    Image: IMAGE_ID, User: "1000:1000", Hostname: "sandbox", Env: envList(300, 1800, CA), Labels: labels(CA, CA_LIMITS),
     HostConfig: { ...hostBase(CA, 2048, 2, 512), Tmpfs: { "/workspace": "rw,exec,nosuid,nodev,size=1024m,uid=1000,gid=1000,mode=0755", "/tmp": "rw,noexec,nosuid,nodev,size=512m,mode=1777" }, Mounts: [SKILLS] },
     NetworkingConfig: { EndpointsConfig: { [name(CA)]: { Aliases: [`sbx-${CA}`] } } },
   },
   [PA]: {
     Image: IMAGE_ID, User: "1001:1001", Hostname: "sandbox",
-    Env: [...envList(300, 1800), "SANDBOX_PROJECT_DIR=/workspace/project", "SANDBOX_SCRATCH_DIR=/scratch", "SANDBOX_PROJECT_HOST_DIR=/home/dev/game", "SANDBOX_PROJECT_EXPECT=native-linux:2049:131074"],
+    Env: [...envList(300, 1800, PA), "SANDBOX_PROJECT_DIR=/workspace/project", "SANDBOX_SCRATCH_DIR=/scratch", "SANDBOX_PROJECT_HOST_DIR=/home/dev/game", "SANDBOX_PROJECT_EXPECT=native-linux:2049:131074"],
     Labels: labels(PA, PA_LIMITS),
     HostConfig: {
       ...hostBase(PA, 2048, 2, 512),
@@ -460,6 +460,34 @@ try {
     check("GU17", "gVisor without a project folder is accepted", none.length === 0, none.join(", "));
   }
 
+  // --- Contract version 2: egress's address and subnet, read from the engine for that network only; the image id. ---
+  {
+    const env = await setup();
+    const state = (await env.call({ call: "state" })).answer;
+    check("GU21", "state gives the image id the guard pinned", state.imageId === IMAGE_ID, JSON.stringify(state));
+    await env.call({ call: "createNetwork", id: UA });
+    const connected = (await env.call({ call: "connect", id: UA })).answer;
+    const net = [...env.stub.networks.values()].find((n) => n.Name === name(UA));
+    const want = `${net.subnet.split(".").slice(0, 3).join(".")}.${net.addresses.get(env.ids.egress)}`;
+    check("GU21", "connect gives egress's address on that network and the network's subnet", connected.egressAddress === want && connected.networkSubnet === net.subnet, JSON.stringify(connected));
+    const listed = (await env.call({ call: "list" })).answer.networks.find((n) => n.name === name(UA));
+    check("GU21", "list gives each network's egress address", listed?.egressAddress === want && listed?.networkSubnet === net.subnet, JSON.stringify(listed));
+    await env.call({ call: "createNetwork", id: CA });
+    await env.call({ call: "connect", id: CA });
+    const other = [...env.stub.networks.values()].find((n) => n.Name === name(CA));
+    const otherAddress = (await env.call({ call: "list" })).answer.networks.find((n) => n.name === name(CA))?.egressAddress;
+    check("GU21", "each network's address is read from that network", otherAddress === `${other.subnet.split(".").slice(0, 3).join(".")}.${other.addresses.get(env.ids.egress)}` && otherAddress !== want, String(otherAddress));
+    for (const [what, ipam] of [["an IPv6-only network", "ipv6only"], ["a network with two IPv4 subnets", "twoIpv4"], ["an address outside the network's subnet", "outside"]]) {
+      env.stub.knobs.networkIpam = ipam;
+      await env.call({ call: "disconnect", id: UA });
+      const answer = (await env.call({ call: "connect", id: UA })).answer;
+      const inList = (await env.call({ call: "list" })).answer.networks.find((n) => n.name === name(UA));
+      check("GU21", `${what}: no address, never a guess`, answer.ok === true && answer.egressAddress === undefined && answer.networkSubnet === undefined && inList?.egressAddress === undefined, JSON.stringify(answer));
+    }
+    env.stub.knobs.networkIpam = "normal";
+    await env.close();
+  }
+
   // --- GU15: assertSandboxBody refuses one change per key, and a template that breaks an invariant. ---
   {
     const { config } = loadGuardConfig({ ...baseEnv("/dev/null"), ...PROJECT_ENV });
@@ -532,6 +560,10 @@ try {
       ["another credential", (b) => { b.Env[4] = `MINDSTONE_SANDBOX_EGRESS_CREDENTIAL=${"B".repeat(43)}`; }],
       ["another egress proxy", (b) => { b.Env[3] = "MINDSTONE_SANDBOX_EGRESS_PROXY=http://attacker:3128"; }],
       ["a variable named twice", (b) => { b.Env[3] = b.Env[0]; }],
+      // Contract version 2: the sandbox's own id, never another's, and never in the credential's place.
+      ["another sandbox's id in MINDSTONE_SANDBOX_ID", (b) => { b.Env[5] = `MINDSTONE_SANDBOX_ID=${PA}`; }],
+      ["no MINDSTONE_SANDBOX_ID", (b) => { b.Env.splice(5, 1); }],
+      ["the sandbox id in the credential's place", (b) => { b.Env[4] = `MINDSTONE_SANDBOX_EGRESS_CREDENTIAL=${CA}`; }],
       ["the guard's socket volume mounted", (b) => { b.HostConfig.Mounts.push({ Type: "volume", Source: "mindstone_guard-socket", Target: "/run/mindstone-guard", ReadOnly: false }); }],
     ];
     // Each must be refused by an R4 rule by name: a TypeError, or any other throw, is not a refusal.
@@ -549,8 +581,8 @@ try {
     const paSpec = spec(PA_LIMITS, true);
     const paTemplate = buildContainerBody(config, PA, paSpec, IMAGE_ID);
     for (const [what, change] of [
-      ["another host folder in SANDBOX_PROJECT_HOST_DIR", (b) => { b.Env[7] = "SANDBOX_PROJECT_HOST_DIR=/home/dev/other"; }],
-      ["another folder identity in SANDBOX_PROJECT_EXPECT", (b) => { b.Env[8] = "SANDBOX_PROJECT_EXPECT=native-linux:1:1"; }],
+      ["another host folder in SANDBOX_PROJECT_HOST_DIR", (b) => { b.Env[8] = "SANDBOX_PROJECT_HOST_DIR=/home/dev/other"; }],
+      ["another folder identity in SANDBOX_PROJECT_EXPECT", (b) => { b.Env[9] = "SANDBOX_PROJECT_EXPECT=native-linux:1:1"; }],
       ["a writable .git", (b) => { b.HostConfig.Mounts[2].ReadOnly = false; }],
       ["a .git bind left out", (b) => { b.HostConfig.Mounts.splice(2, 1); }],
       ["another folder bound", (b) => { b.HostConfig.Mounts[1].Source = "/"; }],

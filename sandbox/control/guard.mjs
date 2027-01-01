@@ -23,7 +23,9 @@ import {
 
 export const API = "/v1.47";
 const GIT_SPELLINGS = [".git", ".giT", ".gIt", ".gIT", ".Git", ".GiT", ".GIt", ".GIT"];
-const BASE_ENV = ["SANDBOX_TOKEN_SHA256", "SANDBOX_DEFAULT_TIMEOUT_SECONDS", "SANDBOX_MAX_TIMEOUT_SECONDS", "MINDSTONE_SANDBOX_EGRESS_PROXY", "MINDSTONE_SANDBOX_EGRESS_CREDENTIAL"];
+// MINDSTONE_SANDBOX_ID (contract version 2) names the sandbox to the egress proxy. It is not a credential: the proxy
+// decides by the network a connection arrives on and the credential, which is pinned here separately.
+const BASE_ENV = ["SANDBOX_TOKEN_SHA256", "SANDBOX_DEFAULT_TIMEOUT_SECONDS", "SANDBOX_MAX_TIMEOUT_SECONDS", "MINDSTONE_SANDBOX_EGRESS_PROXY", "MINDSTONE_SANDBOX_EGRESS_CREDENTIAL", "MINDSTONE_SANDBOX_ID"];
 // SANDBOX_PROJECT_HOST_DIR is #618's (compose.project.yml passes it; the exec server reads it), though the approved
 // plan's list left it out.
 const PROJECT_ENV = ["SANDBOX_PROJECT_DIR", "SANDBOX_SCRATCH_DIR", "SANDBOX_PROJECT_HOST_DIR", "SANDBOX_PROJECT_EXPECT"];
@@ -41,6 +43,17 @@ const FORBIDDEN_HOST = [
   "DnsSearch", "ExtraHosts", "Links", "PortBindings", "PublishAllPorts", "AutoRemove", "ContainerIDFile", "Isolation",
   "Cgroup", "PidMode", "UTSMode", "UsernsMode", "OomScoreAdj", "ShmSize",
 ];
+
+const OCTET = "(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])";
+const IPV4 = new RegExp(`^${OCTET}(\\.${OCTET}){3}$`);
+const IPV4_CIDR = new RegExp(`^${OCTET}(\\.${OCTET}){3}/(3[0-2]|[12]?[0-9])$`);
+const ipv4Number = (address) => address.split(".").reduce((n, octet) => n * 256 + Number(octet), 0);
+/** Whether an IPv4 address is inside an IPv4 CIDR subnet. */
+export function inSubnet(address, cidr) {
+  const [base, bits] = cidr.split("/");
+  const size = 2 ** (32 - Number(bits));
+  return Math.floor(ipv4Number(address) / size) === Math.floor(ipv4Number(base) / size);
+}
 
 export class GuardError extends Error {
   constructor(code, detail) {
@@ -156,6 +169,7 @@ export function buildContainerBody(config, id, spec, imageId) {
     `SANDBOX_MAX_TIMEOUT_SECONDS=${limits.commandTimeoutSeconds}`,
     `MINDSTONE_SANDBOX_EGRESS_PROXY=${EGRESS_PROXY}`,
     `MINDSTONE_SANDBOX_EGRESS_CREDENTIAL=${spec.egressCredential}`,
+    `MINDSTONE_SANDBOX_ID=${id}`,
     ...(project ? [
       "SANDBOX_PROJECT_DIR=/workspace/project",
       "SANDBOX_SCRATCH_DIR=/scratch",
@@ -253,6 +267,7 @@ export function assertSandboxInvariants(body, ctx) {
   if (envValue("SANDBOX_TOKEN_SHA256") !== spec.tokenSha256) refuse("R4 Env", "the token hash isn't the spec's");
   if (envValue("MINDSTONE_SANDBOX_EGRESS_PROXY") !== EGRESS_PROXY) refuse("R4 Env", "another egress proxy");
   if (envValue("MINDSTONE_SANDBOX_EGRESS_CREDENTIAL") !== spec.egressCredential) refuse("R4 Env", "the credential isn't the spec's");
+  if (envValue("MINDSTONE_SANDBOX_ID") !== id) refuse("R4 Env", "MINDSTONE_SANDBOX_ID isn't the id being created");
   const maxTimeout = Number(envValue("SANDBOX_MAX_TIMEOUT_SECONDS"));
   const defaultTimeout = Number(envValue("SANDBOX_DEFAULT_TIMEOUT_SECONDS"));
   if (maxTimeout !== spec.limits.commandTimeoutSeconds || maxTimeout > TIMEOUT_CEILING) refuse("R4 Env", "the maximum timeout");
@@ -513,6 +528,18 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
     return Object.entries(response.json?.NetworkSettings?.Networks ?? {}).some(([key, n]) => n?.NetworkID === networkId || key === networkName);
   }
 
+  // Egress's IPv4 address on one sandbox network, and that network's subnet, exactly as the engine's inspect of that
+  // network gives them: egress must be a member with one IPv4 address, the network must have exactly one IPv4 subnet,
+  // and the address must be inside it. Anything else gives no address at all, never a guess (contract version 2).
+  function egressOnNetwork(inspected, egressId) {
+    const subnets = (inspected?.IPAM?.Config ?? []).map((c) => String(c?.Subnet ?? "")).filter((s) => IPV4_CIDR.test(s));
+    if (subnets.length !== 1) return {};
+    const raw = String(inspected?.Containers?.[egressId]?.IPv4Address ?? "");
+    const address = raw.split("/")[0];
+    if (!IPV4.test(address) || !inSubnet(address, subnets[0])) return {};
+    return { egressAddress: address, networkSubnet: subnets[0] };
+  }
+
   async function connectStack(networkId, networkName) {
     const gateway = await stackMember("gateway");
     const egress = await stackMember("egress");
@@ -550,7 +577,9 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
       if (!network) throw new GuardError("not_found", `no network for ${id}`);
       await inspectOwned("network", network.engineId, id);
       await connectStack(network.engineId, network.name);
-      return {};
+      // After the connect, egress's address on this network, read from the engine for this network only.
+      const egress = await stackMember("egress");
+      return egressOnNetwork(await inspectOwned("network", network.engineId, id), egress);
     },
     async disconnect({ id }) {
       const { network } = await find(id);
@@ -604,7 +633,17 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
       return { removed: Boolean(container || network) };
     },
     async list() {
-      return await listObjects();
+      const all = await listObjects();
+      // Each network's egress address when this install's egress is running; none when it isn't.
+      let egress;
+      try { egress = await stackMember("egress"); } catch { egress = undefined; }
+      if (egress) {
+        for (const n of all.networks) {
+          const inspected = await engineCall({ method: "GET", path: `${API}/networks/${n.engineId}` });
+          if (inspected.status === 200) Object.assign(n, egressOnNetwork(inspected.json, egress));
+        }
+      }
+      return all;
     },
     async removeOrphan({ kind, name }) {
       if (!listed[kind].has(name)) throw new GuardError("not_found", `${name} wasn't in the guard's last list`);
@@ -636,7 +675,7 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
       return { removed: del.status === 204 };
     },
     async state() {
-      return { serving: state.serving, ...(state.reason ? { reason: state.reason.slice(0, 512) } : {}) };
+      return { serving: state.serving, ...(state.serving ? { imageId: state.imageId } : {}), ...(state.reason ? { reason: state.reason.slice(0, 512) } : {}) };
     },
   };
 
