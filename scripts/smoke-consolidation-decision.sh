@@ -55,7 +55,8 @@
 #        the cap and one that isn't JSON (a marker in it) are each refused with
 #        why and none of the file's text, for a consolidation run's --set (C14a), --choose-bands's --set and records
 #        (C14b) and the checker's --heldout (C14c); a record's set sha256 and casesSha256 are the set file's own hashes,
-#        probeSetHashes over its bytes (C14d).
+#        probeSetHashes over its bytes (C14d); --choose-bands in a checkout whose own calibration set can't be read is
+#        refused with why (C14e).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -304,9 +305,12 @@ const line = (bar, label) => bar.find((l) => l.label === label);
 }
 
 // C8. The set checker on the four sets, and its self-test.
+// Every run here, and the probe copy's git below, inherits no GIT_* variable (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE or
+// GIT_COMMON_DIR exported by a hook would point git at another repository).
+const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
 // timeout (ms, 0 for none): a run still going then is killed and closes with code null.
 const runNode = (args, env = {}, cwd = process.cwd(), timeout = 0) => new Promise((resolve) => {
-  const p = spawn("node", args, { cwd, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"], ...(timeout ? { timeout } : {}) });
+  const p = spawn("node", args, { cwd, env: { ...gitEnv, ...env }, stdio: ["ignore", "pipe", "pipe"], ...(timeout ? { timeout } : {}) });
   let out = "";
   p.stdout.on("data", (d) => { out += d; });
   p.stderr.on("data", (d) => { out += d; });
@@ -334,7 +338,7 @@ for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scrip
 }
 fs.symlinkSync(path.resolve("packages"), path.join(copy, "packages"));
 const noGit = { GIT_CEILING_DIRECTORIES: path.dirname(copy) };
-const gitCopy = (...a) => execFileSync("git", ["-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...a], { cwd: copy, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...noGit } }).trim();
+const gitCopy = (...a) => execFileSync("git", ["-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...a], { cwd: copy, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...gitEnv, ...noGit } }).trim();
 gitCopy("init", "-q");
 gitCopy("add", "scripts");
 gitCopy("commit", "-q", "-m", "probe tree");
@@ -689,6 +693,10 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     const r = await runNode(["scripts/check-consolidation-sets.mjs", "--heldout", file, "--definition", "memory_pair"], {}, process.cwd(), WAIT);
     if (!clean(r, pattern, 1, "^can't read the held-out file \\(.*\\); no detail of its content is shown$") || /^held-out /m.test(r.out)) bad.push(`C14c --heldout ${label} is refused with why and nothing it holds: ` + JSON.stringify({ code: r.code, out: r.out.slice(-300).replaceAll(MARK, "<MARK>") }));
   }
+  // C14e. --choose-bands in a checkout whose own calibration set can't be read (C9m's copy has none): refused with why.
+  const noCal = await runNode(["scripts/probe-decision.mjs", "--choose-bands", unparsable, "--set", path.resolve(calFile)], noGit, path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "probe-tree-nogit"), WAIT);
+  if (noCal.code !== 2 || !/^--choose-bands refused: can't read this checkout's calibration set scripts\/calibration-sets\/memory-pair\.json \(ENOENT/m.test(noCal.out) || /^band /m.test(noCal.out))
+    bad.push("C14e --choose-bands refuses with why when this checkout's calibration set can't be read: " + JSON.stringify({ code: noCal.code, out: noCal.out.slice(-300) }));
   // C14d. The header's sha256 and the record's casesSha256 are the set file's own hashes (probeSetHashes over its bytes).
   const pairDir = recordDir("c9-pair");
   const pairNames = filesIn(pairDir);

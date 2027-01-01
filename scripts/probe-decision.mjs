@@ -75,10 +75,10 @@
 // Definition's other questions held at the grid's floor (0.55); the highest over the digests, or 0.95 with none. The set
 // must be this checkout's calibration set for its Definition (an acceptance set is refused), and every record must be
 // of that set (its sha256) and of the live Definition (its hash), given once (the same path, the same bytes, or the same
-// digest and start time twice is refused), with an answer that reads for every question of every case (a record with any case that reads as an error is
-// refused). The set, the calibration set it's checked against and every record are read capped (readCapped: a regular
-// file, a set at most 4 MiB, a record at most 4 MiB), and a refusal names why, never what a file holds. Exit 0, or 2 on
-// a record or set that doesn't fit.
+// digest and start time twice is refused), with an answer that reads for every question of every case (a record with
+// any case that reads as an error is refused). The set, the calibration set it's checked against and every record are
+// read capped (readCapped: a regular file, a set at most 4 MiB, a record at most 4 MiB), and a refusal names why, never
+// what a file holds. Exit 0, or 2 on a record or set that doesn't fit.
 //
 // messages.json: a JSON array of owner message strings (oldest first). items.json: [{"class":"rule","text":"..."}].
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync, writeFileSync } from "node:fs";
@@ -90,10 +90,13 @@ import { describeLeftOut, printable, probeSetHashes } from "./probe-set-hash.mjs
 // more, so a file that grows while it is read is refused, and so is one that gives fewer bytes than its size). A
 // --from-log set the log names is read once, from the real path checked to be in scripts/probe-sets. A refusal names the
 // file and why (its size against the cap, not a regular file, or the system's reason, which repeats the path), never
-// anything the file holds: a file that isn't JSON is "not JSON", without the parser's quote of it. The runner reads no
-// record: it checks only that a record's file isn't there yet.
+// anything the file holds: a file that isn't JSON is "not JSON", without the parser's quote of it. The runner reads a
+// record only for --choose-bands (RECORD_MAX_BYTES); otherwise it checks only that a record's file isn't there yet.
 const MIB = 1024 * 1024;
-/** A set (--set, --cases-hash, and the set a --from-log log names). The learning set is about 17 KB. */
+/**
+ * A set (--set, --cases-hash, the set a --from-log log names, and --choose-bands's set and the calibration set it's
+ * checked against). The learning set is about 17 KB.
+ */
 const SET_MAX_BYTES = 4 * MIB;
 /** A scored run's --log, for --from-log. */
 const LOG_MAX_BYTES = 64 * MIB;
@@ -246,8 +249,8 @@ if (args.includes("--choose-bands")) {
   let calibrationSha = "";
   try {
     calibrationSha = createHash("sha256").update(readCapped(calibrationFile, SET_MAX_BYTES)).digest("hex");
-  } catch {
-    calibrationSha = "";
+  } catch (error) {
+    refuse(`can't read this checkout's calibration set ${CALIBRATION_SETS[definition.name]} (${reasonOf(error)})`);
   }
   if (setSha !== calibrationSha) refuse(`${printable(arg("set"))} isn't this checkout's calibration set for ${definition.name} (${CALIBRATION_SETS[definition.name]}): bands are chosen on the calibration set only`);
   const provisionalBands = consolidationBandsOf(definition);

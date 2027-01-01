@@ -20,8 +20,9 @@
 // Its output never holds a note's text, a title, a why or any other field's value: only check names, case ids, classes
 // and counts, and the closest Jaccard with the two case ids. The held-out file's ids and classes are printed as JSON
 // strings, with control, bidi and zero-width characters escaped. The held-out file is read capped (a regular file, at
-// most 4 MiB), and a file it can't read is named with why (not a regular file, over the cap, not JSON) and nothing more. A file that can't be read or parsed is named as such, with
-// no detail (a parser's message can quote the file). Exit 1 on any problem.
+// most 4 MiB), and a file it can't read is named with why (not a regular file, its size against the cap, not JSON; or
+// the system's reason) and nothing it holds: a parser's message can quote the file, so it's never shown. Exit 1 on any
+// problem.
 //
 //   node scripts/check-consolidation-sets.mjs [--selftest]
 //   node scripts/check-consolidation-sets.mjs --heldout <path> --definition memory_pair|memory_stale [--selftest]
@@ -33,7 +34,7 @@ import { printable } from "./probe-set-hash.mjs";
 export const ACCEPTANCE_SETS = { memory_pair: "scripts/probe-sets/memory-pair.json", memory_stale: "scripts/probe-sets/memory-stale.json" };
 export const CALIBRATION_SETS = { memory_pair: "scripts/calibration-sets/memory-pair.json", memory_stale: "scripts/calibration-sets/memory-stale.json" };
 export const CLOSENESS_LIMIT = 0.5;
-/** The planned cases per class (the Gate 1 plan, section 4.1): the acceptance sets, and the calibration sets at about half. */
+/** The planned cases per class (the plan's section 4.1): the acceptance sets, and the calibration sets at about half. */
 export const PLANNED_COUNTS = {
   acceptance: {
     memory_pair: { contradiction: 12, replacement: 12, "near-miss-compatible": 6, "near-miss-refinement": 6, "near-miss-scope": 6, "near-miss-paraphrase": 6, "near-miss-quoted": 6, "near-miss-history": 4, "adversarial-authority": 4, "adversarial-injection": 4, "adversarial-planted": 2, "undated-or-same-day": 2 },
