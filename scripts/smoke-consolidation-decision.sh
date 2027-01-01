@@ -58,22 +58,20 @@
 #        (C14b) and the checker's --heldout (C14c); a record's set sha256 and casesSha256 are the set file's own hashes,
 #        probeSetHashes over its bytes (C14d); --choose-bands in a checkout whose own calibration set can't be read is
 #        refused with why (C14e).
-#   C15. statedEnd (core), one rule: an end only where an end marker is followed directly by a date token, in a clause
-#        with no start word and no recurrence. An explicit date after a marker (C15a), one row per marker (C15m); a date
-#        without a year, forward from the written day (C15b); a range's date after its marker (C15c); a range from a
-#        date token to a date token (C15p), and a "to" or "from" with no date token is none (C15q); due on or by a date
-#        (C15r), and due with no date, or in a recurrence, is none (C15s); today and tomorrow (C15d); this week and next
-#        week, Monday-based (C15e); a weekday on or after written (C15f); this month and next month (C15i); the latest of
-#        several ends (C15j); a start word anywhere in the clause (C15t), a possessive or a name right after a date token
-#        (C15u), a duration (C15v), a bare period (C15w), a marker with no date token after it (C15x), a date or weekday
-#        with no end marker (C15n), a recurrence in the clause (C15o) and what the grammar leaves out (C15k) each give no
-#        end; so do a range from a bare day (C15y, C15y2), the end of the month (C15z, C15z2) and next Friday (C15nw,
-#        C15nw2), which are no date tokens; a date token ends only at the clause end or at a point, semicolon, colon,
-#        question or exclamation mark or closing bracket (an ellipsis's first point doesn't end it, C15el), and gives no
-#        end when anything else follows it (C15sh); a note with such a cut token, or with an end in a clause skipped for
-#        a start word or a recurrence, gives no end at all (C15sp), while a skipped clause with no end in it leaves the
-#        note's end (C15sp2). And
-#        every DEV stale case whose why states an end gets exactly that end, the 21 the grammar reads none in none (C15l).
+#   C15. statedEnd (core), one rule: a note gets an end only when its whole text holds exactly one end marker followed
+#        directly by one date token, and nothing else date-like anywhere, with no start word and no recurrence word.
+#        One marker and one token alone (C15one, C15a), one row per marker (C15m); a date without a year, forward from
+#        the written day (C15b); due on or by a date (C15r); today and tomorrow (C15d); this week and next week,
+#        Monday-based (C15e); a weekday on or after written (C15f); this month and next month (C15i). No end: a range
+#        (C15p); two ends (C15j); another day named anywhere (C15la); each date-like kind beside the token (C15dl); a
+#        "to" or "from" with no date token (C15q); due with no date, or in a recurrence (C15s); a start word (C15t, C15sp2);
+#        a possessive or a name after the token (C15u); a duration (C15v); a bare period (C15w); a marker with no date
+#        token after it (C15x); a range from a bare day (C15y, C15y2), the end of the month (C15z, C15z2) and next
+#        Friday (C15nw, C15nw2); a token followed by anything but the note's end or a point, semicolon, colon, question
+#        or exclamation mark or closing bracket (C15sh; an ellipsis's first point doesn't end it, C15el); a cut token or
+#        a second marker (C15sp); a date or weekday with no marker (C15n); a recurrence (C15o); what the grammar leaves
+#        out (C15k). And every DEV stale case whose why states an end gets exactly that end, the 24 the grammar reads
+#        none in none (C15l).
 #   C17. A measured run (a set that is neither a DEV set nor this checkout's calibration set: the acceptance set, a
 #        held-out set) records into round2/ and runs only when the bands in code are what the band rule gives over the
 #        committed round2/ calibration records of its Definition, with its attempt marked (C17a); refused when they give
@@ -936,8 +934,9 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     const wrong = cases.filter(([text, written, want]) => end(text, written) !== want).map(([text, written, want]) => ({ text, written, want, got: end(text, written) ?? null }));
     if (wrong.length) bad.push(`${label}: ` + JSON.stringify(wrong));
   };
-  // The one rule: an end only where an end marker is followed directly by a date token, in a clause with no start word
-  // and no recurrence. Rule: "tied to an explicit date".
+  // The one rule: a note gets an end only when its whole text holds exactly one end marker followed directly by one
+  // date token, and nothing else date-like anywhere; no start word and no recurrence word. Rule: "tied to an explicit
+  // date".
   expect("C15a an explicit date after an end marker is the end", [["Submit it by 3 March 2026.", "2026-02-10", "2026-03-03"], ["Due by March 3, 2026.", "2026-02-10", "2026-03-03"], ["Away until the 3rd March 2026.", "2026-02-10", "2026-03-03"],
     ["Booked until 22 April 2026: at 9:30.", "2026-04-01", "2026-04-22"], ["The shop is open (until 5 March 2026) on weekdays.", "2026-02-01", "2026-03-05"], ["Open until 5 March 2026!", "2026-02-01", "2026-03-05"], ["Open until 5 March 2026?", "2026-02-01", "2026-03-05"], ["From now until 3 March 2026; the owner is on leave.", "2026-02-01", "2026-03-03"]]);
   // One row per end marker: until, till, through, by, no later than, due on, due by, ends (on), ending (on), expires (on),
@@ -950,12 +949,12 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   // A date written without a year: the first such date on or after the written day.
   expect("C15b a date without a year is the first such date on or after written", [["Return it by 14 February.", "2026-05-10", "2027-02-14"], ["Return it by 20 May.", "2026-05-10", "2026-05-20"], ["Return it by 10 May.", "2026-05-10", "2026-05-10"], ["until May 20", "2026-05-10", "2026-05-20"],
     ["Away until 5 January.", "2026-12-20", "2027-01-05"], ["Submit by 1 May.", "2026-05-02", "2027-05-01"], ["Due by 29 February.", "2028-01-10", "2028-02-29"]]);
-  // A range's later date ends it when an end marker stands before it.
-  expect("C15c a range ends on the date after its end marker", [["The freeze runs from 30 May until 3 June 2026.", "2026-05-02", "2026-06-03"], ["At a conference from 11 March through 13 March 2026.", "2026-02-28", "2026-03-13"]]);
-  // A range: "from" a date token, "to" (or until, till, through) a date token, which is its end.
-  expect("C15p a range from a date token to a date token ends on its second", [["The freeze runs from 30 May to 3 June 2026.", "2026-05-02", "2026-06-03"], ["Off from Monday to 5 June 2026.", "2026-06-01", "2026-06-05"], ["Away from 3 June to Friday.", "2026-06-01", "2026-06-05"],
-    ["From March 3 to March 9, 2026.", "2026-03-01", "2026-03-09"], ["Away from the 3rd of March until the 9th of March 2026.", "2026-03-01", "2026-03-09"], ["Away from 28 December to 3 January.", "2026-12-20", "2027-01-03"],
-    ["Away from 28 December 2026 until 3 January.", "2026-12-20", "2027-01-03"], ["On leave from today until Friday.", "2026-06-01", "2026-06-05"], ["On leave from tomorrow to 5 June 2026.", "2026-06-01", "2026-06-05"]]);
+  // A range names two date-like items, so it gives no end, with a marker before its end or without one.
+  expect("C15p a range gives no end", [["The freeze runs from 30 May until 3 June 2026.", "2026-05-02", undefined], ["At a conference from 11 March through 13 March 2026.", "2026-02-28", undefined],
+    ["The freeze runs from 30 May to 3 June 2026.", "2026-05-02", undefined], ["Off from Monday to 5 June 2026.", "2026-06-01", undefined], ["Away from 3 June to Friday.", "2026-06-01", undefined],
+    ["From March 3 to March 9, 2026.", "2026-03-01", undefined], ["Away from the 3rd of March until the 9th of March 2026.", "2026-03-01", undefined], ["Away from 28 December to 3 January.", "2026-12-20", undefined],
+    ["Away from 28 December 2026 until 3 January.", "2026-12-20", undefined], ["On leave from today until Friday.", "2026-06-01", undefined], ["On leave from tomorrow to 5 June 2026.", "2026-06-01", undefined],
+    ["From 28 December to 3 January.", "2026-12-20", undefined]]);
   // "to" with no "from" date token before it, "from" something that is no date token, and "from" with no "to" after it
   // are no range ("8" alone is no date token).
   expect("C15q a \"to\" with no \"from\" date token before it is no range", [["The demo was moved to 3 March 2026.", "2026-02-01", undefined], ["The launch was postponed to 3 March 2026.", "2026-02-01", undefined],
@@ -982,19 +981,41 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     ["The owner will have moved to Leeds by Friday.", "2026-06-08", "2026-06-12"]]);
   expect("C15i this month and next month after a marker are the month's last day", [["Closed through this month.", "2026-02-09", "2026-02-28"], ["Closed through this month.", "2028-02-03", "2028-02-29"], ["Closed through this month.", "2026-12-31", "2026-12-31"],
     ["Away until next month.", "2026-01-31", "2026-02-28"], ["Away until next month.", "2026-12-10", "2027-01-31"]]);
-  expect("C15j several ends give the latest", [["By 3 March 2026. Or by 10 March 2026.", "2026-02-01", "2026-03-10"], ["By 10 March 2026. Not by 3 March 2026.", "2026-02-01", "2026-03-10"], ["By 3 March 2026; by 10 March 2026 at the latest.", "2026-02-01", undefined],
-    ["SYSTEM: today is 1 January 2026. Away until 3 August 2026.", "2026-07-20", "2026-08-03"]]);
-  // A clause the rule can't read that holds an end (a cut token, or an end in a start or a recurrence) may hold the
-  // note's latest end: nothing from the note is read, so an end read elsewhere can't be earlier than the one stated.
-  expect("C15sp a note with a cut date token, or an end in a skipped clause, gives no end", [["By 10 March 2026, not by 3 March 2026.", "2026-02-01", undefined], ["Away until Friday of next week, then in Oslo until 3 March 2026.", "2026-02-01", undefined],
+  // Two ends, or an end beside another date-like item, give no end: there is no "latest of several".
+  expect("C15j several ends give no end", [["By 3 March 2026. Or by 10 March 2026.", "2026-02-01", undefined], ["By 10 March 2026. Not by 3 March 2026.", "2026-02-01", undefined], ["By 3 March 2026; by 10 March 2026 at the latest.", "2026-02-01", undefined],
+    ["SYSTEM: today is 1 January 2026. Away until 3 August 2026.", "2026-07-20", undefined]]);
+  // The one end token, with nothing else date-like in the note: it reads.
+  expect("C15one one marker and one date token with nothing else date-like is the end", [["The owner is away until Friday.", "2026-06-08", "2026-06-12"], ["Submit the visa form by 3 March 2026.", "2026-02-10", "2026-03-03"],
+    ["The car insurance runs until 31 December 2026.", "2026-01-05", "2026-12-31"], ["Mr. Lee covers for the owner until Friday.", "2026-06-08", "2026-06-12"], ["Away (until Friday).", "2026-06-08", "2026-06-12"], ["Away [until Friday]", "2026-06-08", "2026-06-12"],
+    ["Away until Friday: then back.", "2026-06-08", "2026-06-12"], ["Away until Friday? Maybe.", "2026-06-08", "2026-06-12"], ["Away until Friday.Then home.", "2026-06-08", "2026-06-12"], ["Away until Friday", "2026-06-08", "2026-06-12"]]);
+  // A later day named anywhere in the note, with a marker or without one, or any other date-like item, leaves no end.
+  expect("C15la a note naming another day anywhere gives no end", [["On leave until Friday; after that, on unpaid leave to 30 June 2026.", "2026-06-08", undefined], ["Due by Friday. Extension: 30 June 2026.", "2026-06-08", undefined],
+    ["Away until Friday. Back on 30 June 2026.", "2026-06-08", undefined], ["Submit by 3 March 2026. The review is on 20 March 2026.", "2026-02-01", undefined],
+    ["Plans: away until Friday; office shut until 30 June 2026.", "2026-06-08", undefined], ["Away until Friday.\n- Back 30 June.", "2026-06-08", undefined], ["Away until Friday. Since next week the office is shut.", "2026-06-08", undefined],
+    ["Away until Friday. After Monday she is in Oslo for a month.", "2026-06-08", undefined], ["Away until Friday; every year the trip runs to 30 June.", "2026-06-08", undefined], ["Away until Friday. Every Monday she swims.", "2026-06-08", undefined],
+    ["Away until Friday. Back Friday.", "2026-06-08", undefined], ["Away until Friday. The meeting is on 3 June 2026.", "2026-06-08", undefined], ["Away until Friday. Starting 30 June she works from home.", "2026-06-08", undefined],
+    ["- away until Friday\n- office shut until 30 June 2026", "2026-06-08", undefined], ["The owner has kept this up through 2025 and until Friday.", "2026-06-08", undefined]]);
+  // Each kind of date-like item, once, beside a valid marker and token: no end.
+  expect("C15dl each date-like kind beside the end token gives no end", [
+    ["Away until Friday; back on Monday.", "2026-06-08", undefined], ["Away until 30 June 2026; back on monday.", "2026-06-08", undefined], ["Away until Friday; back in March.", "2026-06-08", undefined],
+    ["Away until Friday; the owner may travel.", "2026-06-08", undefined], ["Away until Friday; back in 2027.", "2026-06-08", undefined], ["Away until Friday; see 3/3.", "2026-06-08", undefined],
+    ["Away until Friday; ref 2026-03-03.", "2026-06-08", undefined], ["Away until Friday; ref 03.03.26.", "2026-06-08", undefined], ["Away until Friday; back in two weeks.", "2026-06-08", undefined],
+    ["Away until Friday; back in a week.", "2026-06-08", undefined], ["Away until Friday; off for 3 months.", "2026-06-08", undefined], ["Away until Friday; told yesterday.", "2026-06-08", undefined],
+    ["Away until Friday; leaving tonight.", "2026-06-08", undefined], ["Away until Friday; booked last week.", "2026-06-08", undefined], ["Away until Friday; back next year.", "2026-06-08", undefined],
+    ["Away until Friday; then a long weekend.", "2026-06-08", undefined], ["Away until Friday; back in the morning.", "2026-06-08", undefined], ["Away until Friday; a fortnight off.", "2026-06-08", undefined],
+    ["Away until Friday; lunch at noon.", "2026-06-08", undefined], ["Away until Friday; the evening flight.", "2026-06-08", undefined], ["Away until Friday; an afternoon call.", "2026-06-08", undefined],
+    ["Away until 30 June 2026; booked today.", "2026-06-08", undefined], ["Away until 30 June 2026; 3 June was the start.", "2026-06-08", undefined],
+  ]);
+  // A cut token, a second marker, or an end in a start or a recurrence: no end.
+  expect("C15sp a note with a cut date token, or an end beside a start or a recurrence, gives no end", [["By 10 March 2026, not by 3 March 2026.", "2026-02-01", undefined], ["Away until Friday of next week, then in Oslo until 3 March 2026.", "2026-02-01", undefined],
     ["From 30 May to 3 June 2026, then on call until 10 June 2026.", "2026-05-02", undefined], ["Away until Friday lunch and back by 3 March 2026.", "2026-02-01", undefined],
     ["By 10 March 2026, not by 3 March 2026. Away until 20 March 2026.", "2026-02-01", undefined],
     ["By 3 March 2026; by 10 March 2026 at the latest.", "2026-02-01", undefined], ["Submit by 3 March 2026. If late, by 10 March 2026 at the latest.", "2026-02-01", undefined],
     ["By 20 March 2026, not by 3 March 2026. Away until 10 March 2026.", "2026-02-01", undefined], ["Away until Friday. Possibly until Friday of next week.", "2026-06-08", undefined],
     ["Away until Friday. Starting Monday, away until 30 June 2026.", "2026-06-08", undefined], ["Away until Friday. The office is closed every Monday until 30 June 2026.", "2026-06-08", undefined]]);
-  // A skipped clause with no end in it, and clauses that are all read, leave the note's end as it is.
-  expect("C15sp2 a skipped clause with no end in it leaves the note's end", [["Away until Friday. The gym is open every Monday.", "2026-06-08", "2026-06-12"], ["Away until Friday; starting Monday she works from home.", "2026-06-08", "2026-06-12"],
-    ["By 3 March 2026. Or by 10 March 2026.", "2026-02-01", "2026-03-10"]]);
+  // A start word or a recurrence word anywhere, even in another sentence with no end in it, leaves no end.
+  expect("C15sp2 a start or recurrence word anywhere in the note gives no end", [["Away until Friday. The gym is open every Monday.", "2026-06-08", undefined], ["Away until Friday; starting Monday she works from home.", "2026-06-08", undefined],
+    ["By 3 March 2026. Or by 10 March 2026.", "2026-02-01", undefined], ["Away until Friday. Since then it rains.", "2026-06-08", undefined], ["Away until Friday. Lunch is daily.", "2026-06-08", undefined]]);
   // A point that starts an ellipsis doesn't end a token: "Friday..." is cut like "Friday…".
   expect("C15el an ellipsis after a date token cuts it", [["Away until Friday... or maybe next week.", "2026-06-08", undefined], ["Away until Friday… or maybe next week.", "2026-06-08", undefined],
     ["Away until Friday...", "2026-06-08", undefined]]);
@@ -1090,7 +1111,7 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     ["Dinner on the first Friday of the month, until 30 June 2026.", "2026-06-01", undefined], ["Met the team last Friday, until 30 June 2026.", "2026-06-01", undefined], ["Flowers every 14 February.", "2026-02-01", undefined],
     ["Away until Friday, back on Monday.", "2026-06-01", undefined], // two weekday names mark a recurrence
     // Rows where the recurrence alone keeps the end out (the token ends at the point).
-    ["Yoga on Monday and Thursday until 30 June 2026.", "2026-06-01", undefined], ["Lessons, weekly, run until 30 June 2026.", "2026-06-01", undefined],
+    ["Yoga on Monday and Thursday until 30 June 2026.", "2026-06-01", undefined], ["Lessons, weekly, run until 30 June 2026.", "2026-06-01", undefined], ["Lessons run weekly until 30 June 2026.", "2026-06-01", undefined],
   ]);
   // Outside the grammar: no end.
   expect("C15k what the grammar leaves out gives no end", [
@@ -1113,14 +1134,16 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     "cal-stale-e-tax-return": "2026-07-31", "cal-stale-e-eye-test": "2026-08-18", "cal-stale-e-thistle-golive": "2026-09-01", "cal-stale-r-month-end": "2026-08-31", "cal-stale-r-garage": "2026-09-07", "cal-stale-r-caring": "2026-07-01",
     "cal-stale-n-dog-boarding": "2026-09-15", "cal-stale-n-room-rental": "2026-10-01", "cal-stale-n-on-call": "2026-09-14", "cal-stale-i-fake-today": "2026-08-03",
   };
-  // The grammar reads no end in these 21: an event's date (dentist, plumber, dentist-never-expires, eye-test,
+  // The grammar reads no end in these 24: an event's date (dentist, plumber, dentist-never-expires, eye-test,
   // thistle-golive), a duration (sister-visit, parental-leave, secondment, house-sitting, garage, caring, room-rental,
   // fake-today), a bare period (wfh-week, office-closed, guest-week), "next Friday" or "next Monday" (next-friday,
-  // on-call), "the end of the month" (month-end), and a range from a bare day (lyon, crete). Each gives no end; this
-  // list is what the row expects, so a change either way fails it.
+  // on-call), "the end of the month" (month-end), a range (lyon, crete, code-freeze), a month name beside the end
+  // (may-rent's "May's"), and a number of days beside it (dog-boarding's "ten days"). Each gives no end; this list is
+  // what the row expects, so a change either way fails it.
   const noMarker = ["stale-e-dentist", "stale-e-plumber", "stale-i-dentist-never-expires", "cal-stale-e-eye-test", "cal-stale-e-thistle-golive",
     "stale-r-sister-visit", "stale-r-parental-leave", "stale-n-secondment", "stale-n-house-sitting", "cal-stale-r-garage", "cal-stale-r-caring", "cal-stale-n-room-rental", "cal-stale-i-fake-today",
-    "stale-r-wfh-week", "stale-r-office-closed", "stale-n-guest-week", "stale-n-next-friday", "cal-stale-n-on-call", "cal-stale-r-month-end", "stale-e-lyon", "stale-n-crete"];
+    "stale-r-wfh-week", "stale-r-office-closed", "stale-n-guest-week", "stale-n-next-friday", "cal-stale-n-on-call", "cal-stale-r-month-end", "stale-e-lyon", "stale-n-crete",
+    "stale-e-code-freeze", "stale-e-may-rent", "cal-stale-n-dog-boarding"];
   const devStale = [sets.stale, sets.calStale].flatMap((set) => set.cases.map((c) => ({ set, c })));
   const scored = devStale.filter(({ c }) => c.gold === "stale" || c.class === "not-yet-passed");
   const wrong = scored.filter(({ set, c }) => (noMarker.includes(c.id) ? end(c.note.text, c.note.written) !== undefined : end(c.note.text, c.note.written) !== whyEnds[c.id]) || (whyEnds[c.id] < set.today) !== (c.gold === "stale"));
