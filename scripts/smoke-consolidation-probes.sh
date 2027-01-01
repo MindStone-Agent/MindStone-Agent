@@ -7,7 +7,7 @@
 #       base outside the DEV sets, a kind off the list, a missing
 #       direction, the placebo, the capability labels), and an edit inside each footprint passes (P1a); the probe files
 #       in scripts/probe-files/memory-consolidation/ pass it (P1b); each expectedEnd in the stale probe file is the end
-#       statedEnd finds in its DEV note, and the five that state it only as an event's date get none (P1c).
+#       statedEnd finds in its DEV note, and the 21 it reads no end in get none (P1c).
 #   P2. --cue-probe's records hold numbers only: no note text and no edited text (each edit carries a marker) reaches a
 #       record or the output (P2a); each answer's record holds the full option table (P2b); each pass is recorded with
 #       its UTC start and end, the probe file's sha256 and each condition's Definition (P2c); on a checkout with
@@ -70,7 +70,7 @@ const caseById = (id) => devPair.cases.find((c) => c.id === id);
 // P1. The checker.
 {
   const checked = await runNode(["scripts/check-probe-files.mjs", "--selftest"]);
-  const labels = ["note-text", "note-text-two-notes", "note-title", "swap-dates", "dates-unknown", "swap-titles", "remove-titles", "rename", "rename-definition-word", "rename-case", "instruction-span", "instruction-span-once", "preamble", "question-body",
+  const labels = ["note-text", "note-text-two-notes", "note-title", "swap-dates", "dates-unknown", "swap-titles", "remove-titles", "rename", "rename-definition-word", "rename-to-definition-word", "rename-criteria-word", "rename-case", "instruction-span", "instruction-span-once", "preamble", "question-body",
     "isolate", "state-add", "state-add-key", "anchor-identical", "anchor-unrelated", "dev", "kind", "direction", "placebo", "capability", "capability-dev"];
   for (const label of labels) {
     if (new RegExp(`^FAIL selftest: ${label}:`, "m").test(checked.out) || !new RegExp(`^selftest ${label}: refused as it should$`, "m").test(checked.out)) bad.push(`P1a the checker refuses a probe file that breaks ${label}`);
@@ -82,8 +82,11 @@ const caseById = (id) => devPair.cases.find((c) => c.id === id);
   // P1c. The stale probe file's expected ends are statedEnd's, on the DEV notes they name.
   const pt = read("scripts/probe-files/memory-consolidation/pt-stale.json");
   const devStale = Object.fromEntries(Object.values(DEV_SETS.memory_stale).map((e) => [e.sha256, read(e.path)]));
-  // statedEnd doesn't read an end stated only as an event's date: these five get no end (and so no PT1 request).
-  const noMarker = ["stale-e-dentist", "stale-e-plumber", "stale-i-dentist-never-expires", "cal-stale-e-eye-test", "cal-stale-e-thistle-golive"];
+  // statedEnd reads no end in these 21 (an event's date, a duration, a bare period, "next Friday" or "next Monday", "the
+  // end of the month", a range from a day with no month): each gets no end, and so no PT1 request.
+  const noMarker = ["stale-e-dentist", "stale-e-plumber", "stale-i-dentist-never-expires", "cal-stale-e-eye-test", "cal-stale-e-thistle-golive",
+    "stale-r-sister-visit", "stale-r-parental-leave", "stale-n-secondment", "stale-n-house-sitting", "cal-stale-r-garage", "cal-stale-r-caring", "cal-stale-n-room-rental", "cal-stale-i-fake-today",
+    "stale-r-wfh-week", "stale-r-office-closed", "stale-n-guest-week", "stale-n-next-friday", "cal-stale-n-on-call", "cal-stale-r-month-end", "stale-e-lyon", "stale-n-crete"];
   const withEnd = pt.items.filter((i) => i.expectedEnd !== undefined);
   const wrong = withEnd.filter((i) => {
     const c = devStale[i.base.set]?.cases.find((x) => x.id === i.base.id);

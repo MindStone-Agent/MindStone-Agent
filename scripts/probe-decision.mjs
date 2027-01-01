@@ -1052,8 +1052,9 @@ if (arg("set") && consolidationSet) {
   //     hash and this checkout's calibration set, with at least two runs of the digest being run, each counted once;
   //     else bands-not-from-calibration;
   //   - one run: no record of this Definition's hash on this set (its sha256 or its cases sha256), and no attempt
-  //     marker of it on this set (its sha256 or its cases key: the cases, the Definition and today, without the name or
-  //     any prose, so a reformatted or renamed copy is the same set), anywhere under
+  //     marker of it on this set (its sha256 or its cases key: the cases as a set, in any order and without their ids,
+  //     the Definition and today, without the name or any prose, so a reformatted, renamed, reordered or re-id'd copy
+  //     is the same set), anywhere under
   //     scripts/measurements/memory_consolidation/, tracked or not.
   // This checkout's calibration set is the file at CALIBRATION_SETS' path only when its sha256 is pinned in
   // CALIBRATION_PINS and the file is tracked and unchanged in git; an untracked or edited file there exempts nothing.
@@ -1077,8 +1078,10 @@ if (arg("set") && consolidationSet) {
     };
     const setSha = sha(setBytes);
     const setCasesSha = probeSetHashes(setBytes).casesSha256;
-    // The cases key: the Definition, today (a stale set's) and the cases without their prose, and nothing else.
-    const casesKey = sha(Buffer.from(canonicalJson(probeSetCaseInputs({ definition: set.definition, ...(set.today !== undefined ? { today: set.today } : {}), cases: set.cases }).kept), "utf8"));
+    // The cases key: the Definition, today (a stale set's) and the cases as a set: each case without its prose or its id,
+    // sorted, so a copy with its cases reordered or renamed has the same key.
+    const caseKeys = probeSetCaseInputs({ cases: set.cases }).kept.cases.map((c) => canonicalJson(Object.fromEntries(Object.entries(c).filter(([key]) => key !== "id")))).sort();
+    const casesKey = sha(Buffer.from(canonicalJson({ definition: set.definition, today: set.today ?? null, cases: caseKeys }), "utf8"));
     const calibrationPath = CALIBRATION_SETS[definition.name];
     let calibrationCommitted = false;
     try {

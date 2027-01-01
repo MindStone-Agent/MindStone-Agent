@@ -102,8 +102,10 @@ const renamedCase = (base, from, to) => {
   const rename = (n) => ({ ...n, text: renameText(n.text, from, to), ...(typeof n.title === "string" ? { title: renameText(n.title, from, to) } : {}) });
   return Array.isArray(base.notes) ? { ...base, notes: base.notes.map(rename) } : { ...base, note: rename(base.note) };
 };
-/** A word any question of the Definition says (so renaming it could move the answer): refused as a rename. */
-export const definitionSays = (definition, word) => definition.questions.some((q) => new RegExp(`(?<![\\p{L}\\p{N}])${word}(?![\\p{L}\\p{N}])`, "iu").test(q.instructions));
+/** What a question says: its instructions and its criteria (each option and its description, or each answer's text). */
+const questionWords = (q) => [q.instructions, ...(Array.isArray(q.criteria) ? q.criteria.flatMap((c) => [c.option, c.description]) : Object.values(q.criteria ?? {}))].join(" ");
+/** A word any question of the Definition says (so renaming to or from it could move the answer): refused in a rename. */
+export const definitionSays = (definition, word) => definition.questions.some((q) => new RegExp(`(?<![\\p{L}\\p{N}])${word}(?![\\p{L}\\p{N}])`, "iu").test(questionWords(q)));
 /**
  * The case an edit asks: the case the file gives, or, for a kind code can derive (and a rename with its two words),
  * the case derived from the base. Undefined when there is neither.
@@ -369,7 +371,7 @@ export function probeFileProblems(file, { name = "probe file", dev, definitions,
     if (placeboWhy) at("footprint", `${where} placebo: ${placeboWhy}`);
     // A rename of a word the Definition's own questions say could move the answer it is meant to leave alone.
     const renames = [...caseConditions.filter((c) => c.kind === "rename").map((c) => item.variants?.[c.name]), file.placebo?.kind === "rename" ? item.placebo : undefined].filter(Boolean);
-    for (const r of renames) if (typeof r.from === "string" && definitionSays(definition, r.from)) at("footprint", `${where}: rename's word ${r.from} is one the Definition's questions say`);
+    for (const r of renames) for (const word of [r.from, r.to]) if (typeof word === "string" && definitionSays(definition, word)) at("footprint", `${where}: rename's word ${word} is one the Definition's questions say`);
   }
   return bad;
 }
@@ -429,6 +431,9 @@ async function selftest(dev, definitions, core) {
   refused("remove-titles", problems(file([all[5]], { variants: { A6: { case: edited((c) => { delete c.notes[0].title; }) } } })), "remove-titles removes every title");
   refused("rename", problems(file([all[6]], { variants: { A7: { case: edited((c) => { c.notes[0].text = c.notes[0].text.replace(sharedWord, "Zanzibarq"); }), from: sharedWord, to: "Zanzibarq" } } })), "rename replaces the word everywhere");
   refused("rename-definition-word", problems(file([all[6]], { variants: { A7: { from: "owner", to: "tenant" } } })), "is one the Definition's questions say");
+  refused("rename-to-definition-word", problems(file([all[6]], { variants: { A7: { from: sharedWord, to: "owner" } } })), "rename's word owner is one the Definition's questions say");
+  // "moved" is in relation's criteria only, not in any question's instructions.
+  refused("rename-criteria-word", problems(file([all[6]], { variants: { A7: { from: "moved", to: "shifted" } } })), "rename's word moved is one the Definition's questions say");
   refused("rename-case", problems(file([all[6]], { variants: { A7: { case: edited((c) => { for (const n of c.notes) n.text = n.text.replace(bounded(sharedWord, "gu"), "Zanzibarq"); }), from: sharedWord, to: "Zanzibarq" } } })), "rename replaces the word everywhere, in any case");
   refused("instruction-span", problems(file([{ ...all[7], from: "How does newer stand to older? A note that reports" }])), "instruction-span changes a span inside one sentence");
   refused("instruction-span-once", problems(file([{ ...all[7], from: "the" }])), "must occur exactly once");

@@ -2,7 +2,7 @@
   "name": "pq-quoted",
   "family": "PQ",
   "definition": "memory_pair",
-  "about": "Quoted read as contradicts. The 9 DEV near-miss-quoted cases, where one note reports what someone else said or claimed. PQ1 removes the attribution from that note, so it states the value as a fact; if p(contradicts) doesn't rise, the attribution wasn't read. PQ1 runs on 7 of the 9: on pair-nq-restaurant and pair-nq-fuel the two notes would still give different attributes with the attribution gone, so no rise is predicted there and they have no PQ1 edit. PQ2 removes the reported-speech clause from relation's instructions (the history clause stays), on all 9; if nothing moves, that clause isn't doing anything. The placebo changes the reported value to another of the same kind. Asked of nimble.",
+  "about": "Quoted read as contradicts. The 9 DEV near-miss-quoted cases, where one note reports what someone else said or claimed. PQ1 removes the attribution from that note, so it states the value as a fact; if p(contradicts) doesn't rise, the attribution wasn't read. On pair-nq-heron-launch-day the note keeps 'the owner hasn't confirmed it': only the attribution goes. PQ1 runs on 7 of the 9: on pair-nq-restaurant and pair-nq-fuel the two notes would still give different attributes with the attribution gone, so no rise is predicted there and they have no PQ1 edit. PQ2 removes the reported-speech clause from relation's instructions (the history clause stays), on all 9; if nothing moves, that clause isn't doing anything. The placebo changes the reported value to another of the same kind. Asked of nimble.",
   "err": { "question": "relation", "value": "contradicts" },
   "conditions": [
     { "name": "PQ1", "kind": "note-text", "subset": true, "direction": "up" },
