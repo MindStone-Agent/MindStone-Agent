@@ -8,22 +8,25 @@
  * recurring date (a birthday, an anniversary, a weekly meeting); a past event kept as history; ...".
  *
  * It is a closed grammar: an end comes only from an explicit end marker, and everything else gives no end.
- * - An end marker directly before a date or weekday: until, till, through, by, no later than, ends or ending (on),
- *   expires or expiring (on). What may follow it: an explicit date ("3 March 2026", "the 3rd March", "March 3, 2026";
+ * - An end marker directly before a date or weekday: until, till, through, by, no later than, due on, ends or ending
+ *   (on), expires or expiring (on). What may follow it: an explicit date ("3 March 2026", "the 3rd March", "March 3, 2026";
  *   a date without a year is the first such date on or after the written day), a weekday ("Friday": the first Friday on
  *   or after the written day), "next Friday" (the first Friday after the written day's week), "today", "tomorrow", or
  *   "the end of the month".
  * - A duration: "for the next N days, weeks or months", or "for N days, weeks or months" (N in digits or a number word up
  *   to twelve): the written day plus N days, 7N days, or N months (the same day of the month, or the month's last day
  *   when that day doesn't exist).
- * - "tomorrow" and "this week" (the Sunday of the written day's week, weeks starting on Monday), the relative periods
- *   the rules name.
+ * - A range: "from" a date, a weekday or a day of the month, then "to" or "until" a date or weekday, which is the end
+ *   ("from 30 May to 3 June 2026", "from 8 to 15 June 2026"). "to" with no "from" ("moved to 3 March") is no range.
+ * - "tomorrow", "this week" (the Sunday of the written day's week, weeks starting on Monday) and "this month" (its
+ *   last day), the relative periods.
  * Month and weekday names count only capitalized ("march 10 miles" is not a date). When several ends are found, the
  * latest is the end, so an early match can't make a note look passed.
  *
  * What gives no end, so it can only cost a finding, never make one:
  * - a date or weekday with no end marker ("on Friday", "Friday", "on 3 March 2026", "starting Monday", "as of ...",
- *   "since ...", "after ...", "from ...");
+ *   "since ...", "after ...", "from ..." with no "to"), so an end stated only as an event's date ("the appointment is
+ *   on 22 April 2026") is not read;
  * - any sentence that marks a recurrence: every, each, weekly, monthly, daily, yearly, annually, fortnightly, "per week"
  *   and the like, a plural weekday ("on Fridays"), two or more weekday names ("Monday and Thursday"), or a weekday after
  *   first, second, third, fourth or last;
@@ -88,7 +91,12 @@ const weekdayNumber = (name: string) => WEEKDAYS.indexOf(name as (typeof WEEKDAY
 const countOf = (word: string): number | undefined => (/^\d+$/.test(word) ? Number(word) : NUMBER_WORDS[word]);
 
 /** The end markers: each must stand directly before what it ends. */
-const END_MARKER = /\b(?:[Uu]ntil|[Tt]ill|[Tt]hrough|[Bb]y|[Nn]o later than|[Ee]nds?(?: on)?|[Ee]nding(?: on)?|[Ee]xpires?(?: on)?|[Ee]xpiring(?: on)?)\s+/g;
+const END_MARKER = /\b(?:[Uu]ntil|[Tt]ill|[Tt]hrough|[Bb]y|[Nn]o later than|[Dd]ue on|[Ee]nds?(?: on)?|[Ee]nding(?: on)?|[Ee]xpires?(?: on)?|[Ee]xpiring(?: on)?)\s+/g;
+/**
+ * A range: "from" a date, a weekday or a day of the month, then "to" or "until"; its end is the date or weekday after
+ * that ("from 30 May to 3 June 2026", "from 8 to 15 June 2026"). "to" with no "from" before it is no range.
+ */
+const RANGE_START = new RegExp(`\\b[Ff]rom\\s+(?:(?:the\\s+)?\\d{1,2}(?:st|nd|rd|th)?(?:\\s+(?:of\\s+)?(?:${MONTH}))?(?:,?\\s+\\d{4})?|(?:${MONTH})\\s+\\d{1,2}(?:st|nd|rd|th)?(?:,\\s*\\d{4})?|(?:${WEEKDAY}))\\s+(?:to|until)\\s+`, "g");
 /** What a marker can end on, each read from the start of the text after the marker. */
 const TARGETS: Array<[RegExp, (m: RegExpExecArray, written: string) => string | undefined]> = [
   [new RegExp(`^(?:the\\s+)?(\\d{1,2})(?:st|nd|rd|th)?(?:\\s+of)?\\s+(${MONTH})\\b(?:,?\\s+(\\d{4})\\b)?`), (m, written) => (m[3] ? realDay(Number(m[3]), monthNumber(m[2]!), Number(m[1])) : forwardDate(written, monthNumber(m[2]!), Number(m[1])))],
@@ -106,7 +114,10 @@ const DURATION = new RegExp(`\\b[Ff]or\\s+(?:the\\s+next\\s+)?(${COUNT})\\s+(day
 const BARE_PERIODS: Array<[RegExp, (written: string) => string]> = [
   [/\btomorrow\b/g, (written) => addDays(written, 1)],
   [/\bthis week\b/g, (written) => addDays(weekStart(written), 6)],
+  [/\bthis month\b/g, (written) => monthEnd(written)],
 ];
+/** What a range can end on: a date or a weekday (the first four TARGETS), never today, tomorrow or a month's end. */
+const RANGE_TARGETS = TARGETS.slice(0, 4);
 
 /** A sentence that marks a recurrence: no end is read from it. */
 function recurring(sentence: string): boolean {
@@ -131,6 +142,16 @@ export function statedEnds(text: string, written: string): StatedEnd[] {
         if (!m) continue;
         const day = read(m, written);
         if (day) found.push({ day, words: `${marker[0]}${m[0]}` });
+        break;
+      }
+    }
+    for (const range of sentence.matchAll(RANGE_START)) {
+      const after = sentence.slice((range.index ?? 0) + range[0].length);
+      for (const [pattern, read] of RANGE_TARGETS) {
+        const m = pattern.exec(after);
+        if (!m) continue;
+        const day = read(m, written);
+        if (day) found.push({ day, words: `${range[0]}${m[0]}` });
         break;
       }
     }

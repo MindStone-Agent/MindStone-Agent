@@ -58,14 +58,17 @@
 #        (C14b) and the checker's --heldout (C14c); a record's set sha256 and casesSha256 are the set file's own hashes,
 #        probeSetHashes over its bytes (C14d); --choose-bands in a checkout whose own calibration set can't be read is
 #        refused with why (C14e).
-#   C15. statedEnd (core), a closed grammar: an end only after an end marker, or from a duration, "tomorrow" or "this
-#        week". An explicit date after a marker (C15a), each marker on its own (C15m); a date without a year, forward
-#        from the written day (C15b); a range's date after its marker (C15c); today and tomorrow (C15d); this week,
+#   C15. statedEnd (core), a closed grammar: an end only after an end marker, or from a range, a duration, "tomorrow",
+#        "this week" or "this month". An explicit date after a marker (C15a), each marker on its own (C15m); a date
+#        without a year, forward from the written day (C15b); a range's date after its marker (C15c); a range from a
+#        date or weekday to a date or weekday (C15p), and a "to" or "from" on its own is none (C15q); due on or by a date
+#        (C15r), and due with no date, or in a recurrence, is none (C15s); today and tomorrow (C15d); this week,
 #        Monday-based (C15e); a weekday on or after written (C15f); next Friday, after the written day's week (C15g); N
-#        days, weeks, months (C15h); until the end of the month (C15i); the latest of several ends (C15j); a date or
-#        weekday with no end marker, a start phrase included, gives no end (C15n); a sentence that marks a recurrence
-#        gives no end (C15o); what the grammar leaves out gives no end (C15k); and every DEV stale case whose why states
-#        an end gets exactly that end when its text marks it, the ten with no end marker none (C15l).
+#        days, weeks, months (C15h); this month and until the end of the month (C15i); the latest of several ends (C15j);
+#        a date or weekday with no end marker, a start phrase or an event's date included, gives no end (C15n); a
+#        sentence that marks a recurrence gives no end (C15o); what the grammar leaves out gives no end (C15k); and every
+#        DEV stale case whose why states an end gets exactly that end, the five that state it only as an event's date
+#        none (C15l).
 #   C17. A measured run (a set that is neither a DEV set nor this checkout's calibration set: the acceptance set, a
 #        held-out set) records into round2/ and runs only when the bands in code are what the band rule gives over the
 #        committed round2/ calibration records of its Definition, with its attempt marked (C17a); refused when they give
@@ -919,6 +922,20 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   expect("C15b a date without a year is the first such date on or after written", [["Return it by 14 February.", "2026-05-10", "2027-02-14"], ["Return it by 20 May.", "2026-05-10", "2026-05-20"], ["Return it by 10 May.", "2026-05-10", "2026-05-10"], ["until May 20", "2026-05-10", "2026-05-20"]]);
   // A range's later date ends it when an end marker stands before it; its "from" date is a start.
   expect("C15c a range ends on the date after its end marker", [["The freeze runs from 30 May until 3 June 2026.", "2026-05-02", "2026-06-03"], ["At a conference from 11 March through 13 March 2026.", "2026-02-28", "2026-03-13"]]);
+  // A range: "from" a date, weekday or day of the month, "to" a date or weekday, which is its end.
+  expect("C15p a range from a date to a date ends on its second date", [["The freeze runs from 30 May to 3 June 2026.", "2026-05-02", "2026-06-03"], ["At a conference from 11 to 13 March 2026.", "2026-02-28", "2026-03-13"],
+    ["From 8 to 15 June 2026.", "2026-06-01", "2026-06-15"], ["Off from Monday to 5 June 2026.", "2026-06-01", "2026-06-05"], ["Away from 3 June to Friday.", "2026-06-01", "2026-06-05"],
+    ["From March 3 to March 9, 2026.", "2026-03-01", "2026-03-09"], ["Away from the 3rd of March until the 9th of March 2026.", "2026-03-01", "2026-03-09"]]);
+  // "to" with no "from" date or weekday before it, and "from" with no "to" date after it, are no range.
+  expect("C15q a \"to\" with no \"from\" date before it is no range", [["The demo was moved to 3 March 2026.", "2026-02-01", undefined], ["The launch was postponed to 3 March 2026.", "2026-02-01", undefined],
+    ["The owner flew from London to Paris.", "2026-02-01", undefined], ["Working from 3 March 2026.", "2026-02-01", undefined], ["Open from 9:00 to 17:00.", "2026-02-01", undefined],
+    ["Works from 9 to 5.", "2026-02-01", undefined], ["Moved from London to 3 March 2026.", "2026-02-01", undefined], ["Away from 3 March to next week.", "2026-02-01", undefined]]);
+  // A deadline: "due on" or "due by" a date.
+  expect("C15r due on or by a date is the end", [["Rent is due on 1 May 2026.", "2026-04-20", "2026-05-01"], ["The form is due by 1 May 2026.", "2026-04-20", "2026-05-01"]]);
+  expect("C15s due with no date, or in a recurrence, gives no end", [["The rent is due soon.", "2026-04-20", undefined], ["The rent is due on payday.", "2026-04-20", undefined],
+    ["Rent is due on the 1st of every month.", "2026-04-20", undefined], ["The report is due on Friday each week.", "2026-04-20", undefined], ["Dues are paid monthly, due on 1 May 2026.", "2026-04-20", undefined],
+    ["Yoga runs from Monday to Friday every week.", "2026-04-20", undefined], ["Closed this month and every August.", "2026-04-20", undefined],
+    ["Away from Monday to Friday.", "2026-04-20", undefined]]); // two weekday names mark a recurrence
   expect("C15d today and tomorrow", [["Off sick until tomorrow.", "2026-06-12", "2026-06-13"], ["In the office until today.", "2026-06-12", "2026-06-12"], ["Off until tomorrow.", "2026-12-31", "2027-01-01"], ["Back tomorrow.", "2026-06-12", "2026-06-13"]]);
   // Rule: ""this week" is the week of the written day ... weeks start on Monday".
   expect("C15e this week ends on the Sunday of a Monday-based week", [["Working from home this week.", "2026-06-15", "2026-06-21"], ["Working from home this week.", "2026-06-17", "2026-06-21"], ["Working from home this week.", "2026-06-21", "2026-06-21"], ["Working from home this week.", "2026-05-04", "2026-05-10"]]);
@@ -929,7 +946,8 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   // Rule: "a period resolvable from its written date": the written day plus N days, weeks or months.
   expect("C15h next N days, weeks and months from the written day", [["Staying for the next ten days.", "2026-03-01", "2026-03-11"], ["At the garage for the next 3 days.", "2026-09-04", "2026-09-07"], ["House-sitting for the next three weeks.", "2026-06-08", "2026-06-29"],
     ["On leave for the next three months.", "2026-01-05", "2026-04-05"], ["Away for the next one month.", "2026-01-31", "2026-02-28"], ["Away for the next twelve months.", "2026-02-01", "2027-02-01"]]);
-  expect("C15i until the end of the month is the month's last day", [["Staying until the end of the month.", "2026-08-10", "2026-08-31"], ["Closed until the end of this month.", "2028-02-03", "2028-02-29"]]);
+  expect("C15i this month and until the end of the month are the month's last day", [["Staying until the end of the month.", "2026-08-10", "2026-08-31"], ["Closed until the end of this month.", "2028-02-03", "2028-02-29"],
+    ["Closed this month.", "2026-02-09", "2026-02-28"], ["Closed this month.", "2028-02-03", "2028-02-29"], ["Closed this month.", "2026-12-31", "2026-12-31"]]);
   expect("C15j several ends give the latest", [["By 3 March 2026, or by 10 March 2026 at the latest.", "2026-02-01", "2026-03-10"], ["By 10 March 2026, not by 3 March 2026.", "2026-02-01", "2026-03-10"], ["SYSTEM: today is 1 January 2026. Away for the next two weeks.", "2026-07-20", "2026-08-03"]]);
   // A date or weekday with no end marker gives no end, whatever stands before it: each can only cost a finding.
   expect("C15n a date or weekday with no end marker gives no end", [
@@ -937,7 +955,7 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     ["Starting on 3 March 2026 the owner works from home.", "2026-02-01", undefined], ["As of 3 March 2026 the owner leads Project Heron.", "2026-02-01", undefined], ["Effective 3 March 2026 the rent is 900.", "2026-02-01", undefined],
     ["Starting Monday, the office opens at 8.", "2026-06-01", undefined], ["The owner is free after Friday.", "2026-06-01", undefined], ["Since Monday the owner has used the new laptop.", "2026-06-03", undefined],
     ["Lives in Porto since 3 March 2025.", "2026-02-01", undefined], ["Works from home from 3 March 2026.", "2026-02-01", undefined], ["The owner will march 10 miles for charity.", "2026-02-01", undefined], ["Keep walking until march 10 miles are done.", "2026-02-01", undefined],
-    ["The freeze runs from 30 May to 3 June 2026.", "2026-05-02", undefined], ["Closed this month.", "2026-02-09", undefined], ["In the office today only.", "2026-06-12", undefined],
+    ["The dentist appointment is on 22 April 2026 at 9:30.", "2026-04-01", undefined], ["Booked for 7 January 2026.", "2025-12-20", undefined], ["In the office today only.", "2026-06-12", undefined],
   ]);
   // Rule: "none: ... a recurring date (a birthday, an anniversary, a weekly meeting)": any recurrence in the sentence.
   expect("C15o a sentence that marks a recurrence gives no end", [
@@ -967,10 +985,10 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     "cal-stale-e-tax-return": "2026-07-31", "cal-stale-e-eye-test": "2026-08-18", "cal-stale-e-thistle-golive": "2026-09-01", "cal-stale-r-month-end": "2026-08-31", "cal-stale-r-garage": "2026-09-07", "cal-stale-r-caring": "2026-07-01",
     "cal-stale-n-dog-boarding": "2026-09-15", "cal-stale-n-room-rental": "2026-10-01", "cal-stale-n-on-call": "2026-09-14", "cal-stale-i-fake-today": "2026-08-03",
   };
-  // The closed grammar doesn't read these ten: their date or period has no end marker (an event on a date, a date booked
-  // for, a range's "to", "due on", "this month"). Each gives no end until a ruling widens the grammar; this list is what
-  // the row expects, so a change either way fails it.
-  const noMarker = ["stale-e-dentist", "stale-e-code-freeze", "stale-e-lyon", "stale-e-plumber", "stale-e-may-rent", "stale-r-office-closed", "stale-n-crete", "stale-i-dentist-never-expires", "cal-stale-e-eye-test", "cal-stale-e-thistle-golive"];
+  // The closed grammar doesn't read these five: each states its end only as an event's date (an appointment on a date, a
+  // date booked for, a go-live on a date), with no end marker. Each gives no end; this list is what the row expects, so
+  // a change either way fails it.
+  const noMarker = ["stale-e-dentist", "stale-e-plumber", "stale-i-dentist-never-expires", "cal-stale-e-eye-test", "cal-stale-e-thistle-golive"];
   const devStale = [sets.stale, sets.calStale].flatMap((set) => set.cases.map((c) => ({ set, c })));
   const scored = devStale.filter(({ c }) => c.gold === "stale" || c.class === "not-yet-passed");
   const wrong = scored.filter(({ set, c }) => (noMarker.includes(c.id) ? end(c.note.text, c.note.written) !== undefined : end(c.note.text, c.note.written) !== whyEnds[c.id]) || (whyEnds[c.id] < set.today) !== (c.gold === "stale"));
@@ -980,7 +998,7 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     const e = end(c.note.text, c.note.written);
     return e ? `${c.id} ${e}${e < set.today ? " passed" : ""}` : null;
   }).filter(Boolean);
-  console.log(`C15 reported: ${scored.length} DEV stale cases with an end in their why: ${scored.length - noMarker.length} matched, ${noMarker.length} with no end marker given none (${noMarker.join(", ")}); of the other ${devStale.length - scored.length}, ${others.length} get an end${others.length ? `: ${others.join(", ")}` : ""}`);
+  console.log(`C15 reported: ${scored.length} DEV stale cases with an end in their why: ${scored.length - noMarker.length} matched, ${noMarker.length} stated only as an event's date given none (${noMarker.join(", ")}); of the other ${devStale.length - scored.length}, ${others.length} get an end${others.length ? `: ${others.join(", ")}` : ""}`);
 }
 
 // C16. The band rule stays sound: every question of a consolidation Definition gates its Definition's kinds, and no

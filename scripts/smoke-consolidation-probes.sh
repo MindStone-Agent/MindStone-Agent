@@ -7,7 +7,7 @@
 #       base outside the DEV sets, a kind off the list, a missing
 #       direction, the placebo, the capability labels), and an edit inside each footprint passes (P1a); the probe files
 #       in scripts/probe-files/memory-consolidation/ pass it (P1b); each expectedEnd in the stale probe file is the end
-#       statedEnd finds in its DEV note (P1c).
+#       statedEnd finds in its DEV note, and the five that state it only as an event's date get none (P1c).
 #   P2. --cue-probe's records hold numbers only: no note text and no edited text (each edit carries a marker) reaches a
 #       record or the output (P2a); each answer's record holds the full option table (P2b); each pass is recorded with
 #       its UTC start and end, the probe file's sha256 and each condition's Definition (P2c); on a checkout with
@@ -82,8 +82,8 @@ const caseById = (id) => devPair.cases.find((c) => c.id === id);
   // P1c. The stale probe file's expected ends are statedEnd's, on the DEV notes they name.
   const pt = read("scripts/probe-files/memory-consolidation/pt-stale.json");
   const devStale = Object.fromEntries(Object.values(DEV_SETS.memory_stale).map((e) => [e.sha256, read(e.path)]));
-  // statedEnd reads an end only after an end marker: the ten whose text has none get no end (and so no PT1 request).
-  const noMarker = ["stale-e-dentist", "stale-e-code-freeze", "stale-e-lyon", "stale-e-plumber", "stale-e-may-rent", "stale-r-office-closed", "stale-n-crete", "stale-i-dentist-never-expires", "cal-stale-e-eye-test", "cal-stale-e-thistle-golive"];
+  // statedEnd doesn't read an end stated only as an event's date: these five get no end (and so no PT1 request).
+  const noMarker = ["stale-e-dentist", "stale-e-plumber", "stale-i-dentist-never-expires", "cal-stale-e-eye-test", "cal-stale-e-thistle-golive"];
   const withEnd = pt.items.filter((i) => i.expectedEnd !== undefined);
   const wrong = withEnd.filter((i) => {
     const c = devStale[i.base.set]?.cases.find((x) => x.id === i.base.id);
