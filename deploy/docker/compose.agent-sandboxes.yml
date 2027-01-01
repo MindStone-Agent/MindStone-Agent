@@ -13,13 +13,15 @@
 # The static shared sandbox moves under the shared-sandbox profile, so it doesn't run.
 #
 # Don't edit this file: an update replaces it. Put your own changes in compose.override.yml.
-# No anchors, aliases, merge keys, extends or volumes_from here: the guard's compose check refuses them.
+# No anchors, aliases, merge keys, extends or volumes_from here: the stack's compose check (GU1) refuses them.
 
 services:
   sandbox:
     profiles: [shared-sandbox]
 
   sandbox-guard:
+    # The one control image, built once here and used by the manager too, so both run the same commit.
+    image: ${COMPOSE_PROJECT_NAME:-mindstone-stack}-sandbox-control
     build:
       context: ${MINDSTONE_BUILD_CONTEXT:-https://github.com/MindStone-Agent/MindStone-Agent.git#${MINDSTONE_REF:-main}}
       dockerfile: sandbox/control/Dockerfile.manager
@@ -65,13 +67,18 @@ services:
       MINDSTONE_PROJECT_CASELESS: ${MINDSTONE_PROJECT_CASELESS:-}
       MINDSTONE_PROJECT_AGENT: ${MINDSTONE_PROJECT_AGENT:-}
     volumes:
-      - ${MINDSTONE_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
+      # The engine's socket, which must exist: a missing path is never created as a folder.
+      - type: bind
+        source: ${MINDSTONE_DOCKER_SOCKET:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
       - guard-socket:/run/mindstone-guard
 
   sandbox-manager:
-    build:
-      context: ${MINDSTONE_BUILD_CONTEXT:-https://github.com/MindStone-Agent/MindStone-Agent.git#${MINDSTONE_REF:-main}}
-      dockerfile: sandbox/control/Dockerfile.manager
+    # The control image the guard's build makes; never pulled or built on its own.
+    image: ${COMPOSE_PROJECT_NAME:-mindstone-stack}-sandbox-control
+    pull_policy: never
     init: true
     restart: unless-stopped
     # After the guard (which makes the socket folder as its own) and the gateway (which writes the token): a volume
@@ -154,7 +161,7 @@ services:
     environment:
       MINDSTONE_EGRESS_NETWORK_MAP: /run/mindstone-egress-map/networks.json
     # The guard connects it to each sandbox's own network. An overlay can't take a service off compose.yml's networks, so
-    # it stays on `sandbox` too, where nothing else runs now (the proxy refuses a network its map doesn't list, R17).
+    # it stays on `sandbox` too, with the gateway and no sandbox (the proxy refuses a network its map doesn't list, R17).
     networks: [outbound]
     volumes:
       - egress-networks:/run/mindstone-egress-map:ro

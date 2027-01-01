@@ -13,7 +13,8 @@
  * The guard's own details (engine and API versions, limits, seccomp, AppArmor or SELinux, image, runtime) are S5's.
  */
 
-import { readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from "node:fs";
+import { isIP } from "node:net";
 import { join } from "node:path";
 import { createStackFetch, sandboxProjectDoctorResult, systemSurroundings, type MindStoneConfig, type MindStoneDoctorCheck, type StackInterface, type StackSurroundings } from "@mindstone-agent/core";
 import { inboundAddresses } from "./inbound-rule.js";
@@ -97,13 +98,24 @@ export async function agentSandboxDoctor(input: {
     else add("fail", "sandbox.egress", "The egress proxy's file isn't per agent (version 2): agents' sandboxes get no egress", `${allowFile}: ${version === undefined ? "missing or not JSON" : `version ${String(version)}`}`);
   }
   // The manager's network map (S5a mounts it here read-only): which sandbox each of egress's addresses belongs to.
+  // The manager writes this file, and doctor runs in the gateway's process: it is read without following a link, without
+  // blocking (a FIFO), only as a regular file of at most 1 MiB. Counted by the proxy's own rule (an IPv4 address to a
+  // sandbox id), so doctor never reports networks the proxy wouldn't honor.
   const mapFile = env.MINDSTONE_EGRESS_NETWORK_MAP;
   if (mapFile) {
     let entries: number | undefined;
+    let fd: number | undefined;
     try {
-      const parsed = JSON.parse(readFileSync(mapFile, "utf8")) as unknown;
-      entries = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? Object.keys(parsed).length : undefined;
-    } catch { entries = undefined; }
+      fd = openSync(mapFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const info = fstatSync(fd);
+      if (!info.isFile() || info.size > 1_048_576) throw new Error("not a small regular file");
+      const bytes = Buffer.alloc(info.size);
+      readSync(fd, bytes, 0, info.size, 0);
+      const parsed = JSON.parse(bytes.toString("utf8")) as unknown;
+      entries = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? Object.entries(parsed as Record<string, unknown>).filter(([address, id]) => isIP(address) === 4 && typeof id === "string" && /^(ua-[a-z0-9]{1,37}|ca-[0-9a-f]{20})$/.test(id)).length
+        : undefined;
+    } catch { entries = undefined; } finally { if (fd !== undefined) closeSync(fd); }
     if (entries === undefined) add("fail", "sandbox.egress", "The sandbox manager's network map is missing or unreadable: the egress proxy refuses every sandbox", `${mapFile}: the manager writes it when it starts`);
     else add("pass", "sandbox.egress", `The sandbox manager's network map is present (${entries} sandbox network${entries === 1 ? "" : "s"})`, mapFile);
   }

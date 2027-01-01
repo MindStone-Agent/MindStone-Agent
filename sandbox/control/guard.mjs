@@ -526,7 +526,10 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
     const filters = JSON.stringify({ label: [`com.mindstone.stack=${config.installId}`, `com.mindstone.stack.role=${role}`] });
     const response = await engineCall({ method: "GET", path: `${API}/containers/json`, query: { all: "true", filters } });
     if (response.status !== 200) throw engineFail(response, "the stack lookup");
-    const matches = (response.json ?? []).filter((c) => c.Labels?.["com.mindstone.stack"] === config.installId && c.Labels?.["com.mindstone.stack.role"] === role);
+    // Only the compose service's container: a `docker compose run` one-off (the installer's, a killed run left stopped)
+    // carries the same labels, and would make the lookup find two. The engine request's filter is the contract's, so
+    // the one-off label is checked here, on the match.
+    const matches = (response.json ?? []).filter((c) => c.Labels?.["com.mindstone.stack"] === config.installId && c.Labels?.["com.mindstone.stack.role"] === role && c.Labels?.["com.docker.compose.oneoff"] === "False");
     if (matches.length !== 1) throw new GuardError("stack_not_running", `${matches.length} running ${role} containers for this install`);
     known.stack.add(matches[0].Id);
     return matches[0].Id;
