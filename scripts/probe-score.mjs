@@ -450,8 +450,19 @@ export const CONSOLIDATION_FOUND_MIN_SHARE = 0.5;
  */
 export const CONSOLIDATION_BAND_GRID = Object.freeze([0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95]);
 export const CONSOLIDATION_BAND_DEFAULT = 0.95;
-/** The kinds of finding each question gates: a false finding of one of them is what the band rule counts. */
-export const CONSOLIDATION_GATED_KINDS = Object.freeze({ same_subject: ["contradicts", "replaced"], relation: ["contradicts", "replaced"], time_bound: ["stale"], passed: ["stale"] });
+/**
+ * The kinds of finding a question gates (a false finding of one of them is what the band rule counts): every question
+ * of a consolidation Definition gates every kind its Definition can make, memory_pair's contradicts and replaced and
+ * memory_stale's stale. That holds because each reader makes a finding only on certain answers, so a higher band can
+ * only take a finding away; the monotonicity row (consolidationMonotonicityProblems) checks it reader by reader. A
+ * Definition of another name, or a question it doesn't ask, is refused (thrown), never read as gating nothing.
+ */
+export function consolidationGatedKinds(definition, questionId) {
+  const kinds = CONSOLIDATION_KINDS[definition?.name];
+  if (!kinds) throw new Error(`${String(definition?.name)} isn't a memory consolidation Definition`);
+  if (!definition.questions?.some((q) => q.id === questionId)) throw new Error(`${String(questionId)} isn't a question of ${definition.name}`);
+  return kinds;
+}
 
 /** A set note as core's readers take it. */
 export const consolidationNoteOf = (note) => ({
@@ -465,10 +476,11 @@ export const consolidationBandsOf = (definition) => Object.fromEntries(definitio
 
 /**
  * One case's reading: its answers ({ value, probability } per question) made certain or not against `bands`, then
- * read by core (`core.readMemoryPair` after `core.orderMemoryPair`, or `core.readMemoryStale`). `answers` of
+ * read by core (`core.readMemoryPair` after `core.orderMemoryPair`, or `core.readMemoryStale`), or by `read` when it's
+ * given (a variant's reader: read(run, c, set), the run's answers typed and made certain as core's are). `answers` of
  * { error: reason } is an error with that reason (a decision error, or a state over the protocol's limits).
  */
-export function readConsolidationCase(set, c, answers, { definition, bands, core }) {
+export function readConsolidationCase(set, c, answers, { definition, bands, core, read }) {
   if (!answers || typeof answers !== "object") return { outcome: "error", reason: "error:backend_error" };
   if (typeof answers.error === "string") return { outcome: "error", reason: answers.error };
   const typeOf = Object.fromEntries(definition.questions.map((q) => [q.id, q.type]));
@@ -480,6 +492,7 @@ export function readConsolidationCase(set, c, answers, { definition, bands, core
       certain: typeof a?.probability === "number" && a.probability >= bands[id],
     }])),
   };
+  if (read) return read(run, c, set);
   if (set.definition === "memory_pair") {
     const { older, newer } = core.orderMemoryPair(consolidationNoteOf(c.notes[0]), consolidationNoteOf(c.notes[1]));
     return core.readMemoryPair(run, { older: older.written, newer: newer.written });
@@ -582,24 +595,69 @@ export function consolidationRecordAnswers(set, record) {
  * the band rule runs with that question at the band tried and every other question of the Definition held at the grid's
  * floor (0.55, below any band the rule can choose). A finding needs every question certain, and a higher band can only
  * make an answer uncertain, so bands that are each safe with the others at the floor are safe together.
- * Returns { [question id]: { band, candidates } }.
+ * `read`, when given, is a variant's reader (readConsolidationCase). Returns { [question id]: { band, candidates } }.
  */
-export function consolidationBandsFromRecords(set, records, { definition, core }) {
+export function consolidationBandsFromRecords(set, records, { definition, core, read }) {
   const byDigest = new Map();
   for (const record of records) byDigest.set(record.digest, [...(byDigest.get(record.digest) ?? []), record]);
   const floor = Object.fromEntries(definition.questions.map((x) => [x.id, CONSOLIDATION_BAND_GRID[0]]));
   const out = {};
   for (const q of definition.questions) {
-    const gated = CONSOLIDATION_GATED_KINDS[q.id] ?? [];
+    const gated = consolidationGatedKinds(definition, q.id);
     const perDigest = [...byDigest].map(([digest, recs]) => ({
       digest,
       runs: recs.map((record) => {
         const answersById = consolidationRecordAnswers(set, record);
-        return (band) => consolidationOutcomes(set, answersById, { definition, bands: { ...floor, [q.id]: band }, core })
+        return (band) => consolidationOutcomes(set, answersById, { definition, bands: { ...floor, [q.id]: band }, core, read })
           .filter((o) => gated.includes(o.finding) && o.gold !== o.finding).length;
       }),
     }));
     out[q.id] = chooseConsolidationBand(perDigest);
   }
   return out;
+}
+
+/** A seeded generator (mulberry32): the same seed gives the same draws, so a row that uses it is repeatable. */
+export function seededRandom(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * The band rule's soundness, reader by reader: the floor-hold rule says bands safe one at a time are safe together,
+ * which holds only while a higher band can never add a finding. On `trials` draws of random answers (a value from the
+ * question's own domain, a probability from 0.5 to 1) for every case of `set`, at random bands from the grid, raising
+ * any one question's band to each higher grid step must never make a case a finding it wasn't, or change its kind.
+ * Returns the problems (empty when the reader holds), each naming the question, the two bands, the case and the trial.
+ */
+export function consolidationMonotonicityProblems({ set, definition, core, read, trials = 100, seed = 1 }) {
+  const rand = seededRandom(seed);
+  const answerOf = (q) => {
+    const probability = 0.5 + rand() * 0.5;
+    if (q.type === "noul") return { value: rand() < 0.5, probability };
+    if (q.type === "choice") return { value: q.criteria[Math.floor(rand() * q.criteria.length)].option, probability };
+    return { value: Math.floor(rand() * q.criteria.length), probability };
+  };
+  const problems = [];
+  for (let trial = 1; trial <= trials; trial += 1) {
+    const answersById = Object.fromEntries(set.cases.map((c) => [c.id, Object.fromEntries(definition.questions.map((q) => [q.id, answerOf(q)]))]));
+    const bands = Object.fromEntries(definition.questions.map((q) => [q.id, CONSOLIDATION_BAND_GRID[Math.floor(rand() * CONSOLIDATION_BAND_GRID.length)]]));
+    const before = consolidationOutcomes(set, answersById, { definition, bands, core, read });
+    for (const q of definition.questions) {
+      for (const higher of CONSOLIDATION_BAND_GRID.filter((band) => band > bands[q.id])) {
+        const after = consolidationOutcomes(set, answersById, { definition, bands: { ...bands, [q.id]: higher }, core, read });
+        for (const [i, o] of after.entries()) {
+          const was = before[i];
+          if (o.outcome === "finding" && (was.outcome !== "finding" || was.finding !== o.finding)) problems.push(`raising ${q.id} from ${bands[q.id]} to ${higher} made case ${o.id} a ${o.finding} finding (trial ${trial})`);
+        }
+      }
+    }
+  }
+  return problems;
 }
