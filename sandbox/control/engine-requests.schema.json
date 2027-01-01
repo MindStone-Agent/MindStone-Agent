@@ -259,7 +259,11 @@
           "properties": { "name": { "$ref": "#/$defs/sandboxName" } }
         },
         "body": { "$ref": "#/$defs/containerBody" }
-      }
+      },
+      "oneOf": [
+        { "properties": { "query": { "properties": { "name": { "pattern": "-sbx-ua-[a-z0-9]{1,37}$" } } }, "body": { "properties": { "Labels": { "properties": { "com.mindstone.sandbox.id": { "pattern": "^ua-" } } } } } } },
+        { "properties": { "query": { "properties": { "name": { "pattern": "-sbx-ca-[0-9a-f]{20}$" } } }, "body": { "properties": { "Labels": { "properties": { "com.mindstone.sandbox.id": { "pattern": "^ca-" } } } } } } }
+      ]
     },
     "containerBody": {
       "description": "The sandbox container: the shape every sandbox shares, and the rules of its kind. A User agent's (ua-) sandbox runs as 1000:1000 with the five base variables, no mounts and no /scratch: it never gets the project folder or skill files.",
