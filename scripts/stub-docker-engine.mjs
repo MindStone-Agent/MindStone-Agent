@@ -83,7 +83,7 @@ export async function startStubEngine(socketPath, options = {}) {
       if (!c) return [404, { message: "no such container" }];
       // A container connected while it was stopped shows the network by name, without its id, until it runs.
       const own = Object.fromEntries([...networks.values()].filter((n) => n.members.has(c.Id)).map((n) => [n.Name, { NetworkID: c.State === "running" || n.connectedRunning.has(c.Id) ? n.Id : "" }]));
-      return [200, { Id: c.Id, Name: `/${c.name}`, State: { Status: c.State }, Config: { Labels: labelsOf(c.Id, c.Labels) }, NetworkSettings: { Networks: own } }];
+      return [200, { Id: c.Id, Name: `/${c.name}`, State: { Status: c.State }, Config: { Labels: labelsOf(c.Id, c.Labels), Env: c.body?.Env ?? [] }, NetworkSettings: { Networks: own } }];
     }
     if (method === "GET" && p === "/networks") {
       return [200, [...networks.values()].filter((n) => matches(n.Labels, query.filters)).map((n) => ({ Id: n.Id, Name: n.Name, Labels: n.Labels, Containers: {} }))];

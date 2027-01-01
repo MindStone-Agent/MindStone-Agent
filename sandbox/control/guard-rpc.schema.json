@@ -158,7 +158,7 @@
             },
             "networkSubnet": { "description": "Contract version 2 (#396): the network's one IPv4 subnet, given with egressAddress.", "$ref": "#/$defs/ipv4Subnet" },
             "imageId": { "description": "Contract version 2 (#396): the image id the guard pinned at its start, from state. Only ever compared, never pulled.", "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
-            "projectId": { "description": "Contract version 3 (#396): the project folder the host approved (MINDSTONE_PROJECT_ID), from state, when there is one. Only ever compared with a container's project label.", "type": "string", "pattern": "^(native-linux|vm):[0-9]{1,20}:[0-9]{1,20}$" },
+            "projectId": { "description": "Contract version 3 (#396): the project folder the host approved (MINDSTONE_PROJECT_ID), from state, when there is one and the guard serves. Only ever compared with a container's project label. When a serving guard gives none, the only current label is none. It is given whether or not the engine accepts a project folder; a create with project true on an engine that doesn't is still refused project_not_allowed.", "type": "string", "pattern": "^(native-linux|vm):[0-9]{1,20}:[0-9]{1,20}$" },
             "reason": { "type": "string", "maxLength": 512 },
             "containers": {
               "type": "array",
