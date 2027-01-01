@@ -55,7 +55,10 @@ a __proto__ key is lost|scripts/probe-set-hash.mjs|      const kept = Object.cre
 a key path is printed raw|scripts/probe-set-hash.mjs|parts.push(`${printable(path)} (top level)`);{AND}group.paths.push(`${printable(path)} x${count}`);|parts.push(`${path} (top level)`);{AND}group.paths.push(`${path} x${count}`);
 the set path is printed raw|scripts/probe-decision.mjs|  console.log(`set ${printable(casesHashPath)}`);|  console.log(`set ${casesHashPath}`);
 --cases-hash with no path isn't named|scripts/probe-decision.mjs|  if (!casesHashPath) {|  if (false) {
-a path that isn't a regular file is read|scripts/probe-set-hash.mjs|  if (!statSync(path).isFile()) throw new Error("not a regular file");\n|
+a path that isn't a regular file is read|scripts/probe-decision.mjs|    if (!stat.isFile()) throw new Error("not a regular file");\n|
+a FIFO's open waits for a writer|scripts/probe-decision.mjs|fsConstants.O_RDONLY {PIPE} fsConstants.O_NONBLOCK {PIPE}|fsConstants.O_RDONLY {PIPE}
+a file that grows while it is read is taken|scripts/probe-decision.mjs|    if (n > stat.size) throw new Error(`it grew past ${stat.size} bytes while it was read`);\n|
+a file that gives fewer bytes than its size is taken|scripts/probe-decision.mjs|    if (n < stat.size) throw new Error(`it gave ${n} of its ${stat.size} bytes (it shrank while it was read, or it isn't a file on disk)`);\n|
 --cases-hash loads the built core first|scripts/probe-decision.mjs|  const casesHashPath = arg("cases-hash");|  await import("../packages/mindstone-core/dist/index.js");\n  const casesHashPath = arg("cases-hash");
 strings normalized to NFC|scripts/probe-set-hash.mjs|  return JSON.stringify(value);\n}|  return JSON.stringify(typeof value === "string" ? value.normalize("NFC") : value);\n}
 strings trimmed|scripts/probe-set-hash.mjs|  return JSON.stringify(value);\n}|  return JSON.stringify(typeof value === "string" ? value.trim() : value);\n}

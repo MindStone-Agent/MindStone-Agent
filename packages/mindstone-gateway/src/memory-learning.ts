@@ -32,6 +32,10 @@ import {
   MEMORY_DECISION_DEFINITION,
   decisionAnswersRecord,
   firstOllamaProvider,
+  learningDigestStatus,
+  learningSuggestedModel,
+  learningUnsupportedFix,
+  measuredDigestStatusText,
   memoryConversationLabel,
   memoryDecisionFromRun,
   memoryDecisionStateWithinLimits,
@@ -49,6 +53,8 @@ import {
   redactSecrets,
   withUsagePurpose,
   type DecisionModelTarget,
+  type LearnedMemoryKind,
+  type MeasuredDigestStatus,
   type MemoryDecision,
   type MindStoneRuntimePaths,
 } from "@mindstone-agent/core";
@@ -71,6 +77,8 @@ export const LEARNING_WRITER_MAX_TOKENS = 1024;
 export const LEARNING_QUEUE_MAX = 16;
 export const LEARNING_BACKOFF_BASE_MS = 30_000;
 export const LEARNING_BACKOFF_MAX_MS = 30 * 60_000;
+/** The most kinds one turn writes (one writer call each); a kind past it is recorded as `skipped_cap`. */
+export const LEARNING_MAX_KINDS_PER_TURN = 3;
 
 export type BackgroundCall = (input: {
   config: MindStoneConfig | undefined;
@@ -122,6 +130,12 @@ export type LearningDeps = {
    */
   inStore?: <T>(paths: MindStoneRuntimePaths | undefined, work: () => Promise<T>) => Promise<T | undefined>;
   now?: () => number;
+  /**
+   * Reads a decision model's digest status for learning, uncached (the gateway: core's learningDigestStatus, the shared
+   * digest reader against the measured-digest table). Required, so no caller learns without it. The queue reads it
+   * before every decision, sharing a read already in flight for the same server and model.
+   */
+  digestStatus: (target: { baseUrl: string; model: string }) => Promise<MeasuredDigestStatus>;
 };
 
 /**
@@ -166,12 +180,46 @@ export function learningTurnHasOutsideText(entries: TranscriptEntry[], userEntry
   return false;
 }
 
-type Outcome = "kept" | "none" | "invalid" | "uncertain" | "not_owner" | "conversation_only" | "refused" | "failed" | "no_writer" | "writer_failed" | "writer_empty" | "write_failed" | "skipped_backoff" | "skipped_queue" | "skipped_classification" | "skipped_owner_words";
+type Outcome = "kept" | "none" | "invalid" | "uncertain" | "not_owner" | "conversation_only" | "refused" | "failed" | "no_writer" | "writer_failed" | "writer_empty" | "write_failed" | "skipped_backoff" | "skipped_queue" | "skipped_classification" | "skipped_owner_words" | "skipped_unsupported_model";
+/** What happened to one kind a decision kept. */
+type KindOutcome = "kept" | "writer_empty" | "writer_failed" | "write_failed" | "skipped_classification" | "skipped_cap" | "not_run";
+type KindRecord = MemoryDecision & { keep: LearnedMemoryKind; outcome: KindOutcome; learnedId?: string; writer?: Record<string, unknown> };
 
 /** What a decision error says in the record: its kind and message, masked and bounded (never the request's text). */
 export function decisionErrorText(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   return redactSecrets(error instanceof DecisionError ? `${error.kind}: ${message}` : message).slice(0, 300);
+}
+
+/**
+ * The learning status routes' words for a digest status (the Console shows them): `support` measured, unsupported,
+ * not_measured, unreadable, or not_checked (learning hasn't read it yet); the digest's first 12 hex when known; the
+ * measured models; the reason when unreadable; when it was read (`checkedAt`); the model a person can switch to; and,
+ * when learning doesn't run on the model, `fix`: doctor's and the skip event's fix text (learningUnsupportedFix, the one
+ * source of it), which never tells a person to set the model already set.
+ */
+export function learningSupportBody(status: MeasuredDigestStatus | undefined, at?: number, decision?: { providerId: string; model: string }): Record<string, unknown> {
+  const suggested = learningSuggestedModel();
+  const fix = status && status.state !== "measured" && decision ? learningUnsupportedFix(decision, status)?.text : undefined;
+  return {
+    support: status?.state ?? "not_checked",
+    ...(status?.state === "measured" || status?.state === "unsupported" ? { digest: status.digest.slice(0, 12) } : {}),
+    ...(status?.state === "unsupported" ? { measured: status.measured } : {}),
+    ...(status?.state === "unreadable" ? { reason: redactSecrets(status.reason).slice(0, 300) } : {}),
+    ...(status && at !== undefined ? { checkedAt: new Date(at).toISOString() } : {}),
+    ...(suggested ? { suggested } : {}),
+    ...(fix ? { fix } : {}),
+  };
+}
+
+/** Learning's measured-digest check refused the decision model (its digest status says why); nothing was sent. */
+export class LearningUnsupportedModelError extends Error {
+  readonly status: MeasuredDigestStatus;
+  constructor(status: MeasuredDigestStatus) {
+    super(`the decision model's digest status for learning is ${status.state}`);
+    this.name = "LearningUnsupportedModelError";
+    this.status = status;
+  }
 }
 
 export class MemoryLearningQueue {
@@ -184,6 +232,17 @@ export class MemoryLearningQueue {
   readonly #lastAnswered = new Map<string, number>();
   /** The refusal last recorded: a refused model is recorded once, not on every turn. */
   #refusalRecorded: string | undefined;
+  /**
+   * Each decision model's last digest status for learning (measured, unsupported, not measured, unreadable), keyed by its
+   * server and tag, with when it was read: for the learned-memory route and doctor to show. Learning never reuses it: the
+   * digest is read before every decision (a re-pull can change it under the same tag), and no read, a failed one
+   * included, is reused for a decision.
+   */
+  readonly #lastRead = new Map<string, { status: MeasuredDigestStatus; at: number }>();
+  /** A digest read in flight, per server and tag: callers at the same moment share it; none is reused once it is done. */
+  readonly #reading = new Map<string, Promise<MeasuredDigestStatus>>();
+  /** The unsupported status last recorded: recorded once per model, state and digest, not on every turn. */
+  #unsupportedRecorded: string | undefined;
 
   constructor(deps: LearningDeps) {
     this.#deps = deps;
@@ -247,8 +306,16 @@ export class MemoryLearningQueue {
 
   #record(turn: LearningTurn, outcome: Outcome, detail: Record<string, unknown>): void {
     const decision = detail.decision as MemoryDecision | undefined;
-    const base = outcome === "kept" && decision
-      ? `Memory decision: kept a ${decision.keep} (importance ${decision.importance.toFixed(2)}).`
+    const kinds = (list: unknown, which?: KindOutcome) => (Array.isArray(list) ? list : [])
+      .filter((entry) => !which || (entry as KindRecord).outcome === which)
+      .map((entry) => (typeof entry === "string" ? entry : String((entry as KindRecord).keep)));
+    const withArticle = (kind: string) => `${/^[aeiou]/.test(kind) ? "an" : "a"} ${kind.replace("_", " ")}`;
+    const named = (list: string[], joiner = "and") => (list.length <= 1 ? list.join("") : `${list.slice(0, -1).join(", ")} ${joiner} ${list[list.length - 1]}`);
+    const keptKinds = kinds(detail.decisions, "kept");
+    const droppedKinds = kinds(detail.dropped);
+    const notWritten = (Array.isArray(detail.decisions) ? (detail.decisions as KindRecord[]) : []).filter((r) => r.outcome !== "kept").map((r) => `${withArticle(String(r.keep))} (${r.outcome.replace("_", " ")})`);
+    const base = outcome === "kept" && keptKinds.length
+      ? `Memory decision: kept ${named(keptKinds.map(withArticle))} (importance ${decision ? decision.importance.toFixed(2) : "?"}).${droppedKinds.length ? ` Left out as meant only for this conversation: ${named(droppedKinds.map(withArticle))}.` : ""}${notWritten.length ? ` Not written: ${named(notWritten)}.` : ""}`
       : outcome === "skipped_owner_words"
         ? `Memory decision: skipped; ${detail.reason === "file_context_unparsed" ? "an attached file's text couldn't be told apart from what the owner typed" : "the message held no words the owner typed (quoted lines and attached files are left out)"}, so nothing was asked.`
       : outcome === "none"
@@ -258,7 +325,7 @@ export class MemoryLearningQueue {
           : outcome === "uncertain"
           ? "Memory decision: the decision model was unsure, so nothing was kept."
           : outcome === "conversation_only"
-            ? `Memory decision: the owner's instruction is meant only for this conversation, so no ${String(detail.kind ?? "instruction")} was kept (the working note keeps it).`
+            ? `Memory decision: the owner's instruction is meant only for this conversation, so no ${droppedKinds.length ? named(droppedKinds.map((k) => k.replace("_", " ")), "or") : String(detail.kind ?? "instruction")} was kept (the working note keeps it).`
           : outcome === "not_owner"
             ? "Memory decision: only the reply said it, not the owner's message, so nothing was kept."
             : outcome === "refused"
@@ -271,9 +338,14 @@ export class MemoryLearningQueue {
                     ? "Memory decision: skipped; too many turns were waiting."
                     : outcome === "skipped_classification"
                     ? `Memory decision: skipped by data classification (${String(detail.reason ?? "not cleared")}); nothing was sent.`
+                    : outcome === "skipped_unsupported_model"
+                    ? `Memory decision: skipped; learning runs only on a decision model whose digest passed its measurement, and ${String(detail.statusText ?? "this one's hasn't")}, so nothing is asked.${typeof detail.fix === "string" ? ` Fix: ${detail.fix}.` : ""}`
                     : `Memory decision: ${outcome.replace("_", " ")}, so nothing was kept.`;
+    // Which model's failure paused learning: the decision model's own (`failed`), else a writer's.
+    const pauseWho = outcome === "failed" ? "The decision model failed" : (Array.isArray(detail.decisions) && (detail.decisions as KindRecord[]).some((r) => r.outcome === "writer_failed")) ? "A writer failed" : "A model failed";
+    const paused = typeof detail.pausedForMs === "number" ? ` ${pauseWho}, so learning pauses for ${Math.round(detail.pausedForMs / 1000)} s.` : "";
     // Every decision that ran says plainly that its bands are not calibrated.
-    const text = `${base} The decision model is not calibrated.`;
+    const text = `${base}${paused} The decision model is not calibrated.`;
     try {
       this.#deps.appendEvent({
         sessionKey: turn.sessionKey,
@@ -289,15 +361,48 @@ export class MemoryLearningQueue {
     }
   }
 
+  /** The digest status last read for this model, with when (epoch ms), or undefined when none was read: to show only. */
+  lastSupport(target: DecisionModelTarget | undefined): { status: MeasuredDigestStatus; at: number } | undefined {
+    if (!target) return undefined;
+    return this.#lastRead.get(`${target.baseUrl}|${target.model}`);
+  }
+
+  /** The digest status read now (shared with a read already in flight): for the learning status route. */
+  support(target: DecisionModelTarget): Promise<MeasuredDigestStatus> {
+    return this.#supportOf(target);
+  }
+
+  /** The decision model's digest status for learning, read now: before every decision, never from an earlier read. */
+  async #supportOf(target: DecisionModelTarget): Promise<MeasuredDigestStatus> {
+    const key = `${target.baseUrl}|${target.model}`;
+    const inFlight = this.#reading.get(key);
+    if (inFlight) return inFlight;
+    const held: { read?: Promise<MeasuredDigestStatus> } = {};
+    held.read = (async () => {
+      // After this tick, so the read is in the map before it can end, and leaves it as it ends.
+      await null;
+      let status: MeasuredDigestStatus;
+      try {
+        status = await this.#deps.digestStatus({ baseUrl: target.baseUrl, model: target.model });
+      } catch (error) {
+        status = { state: "unreadable", reason: error instanceof Error ? error.message : String(error) };
+      }
+      this.#lastRead.set(key, { status, at: this.#now() });
+      if (this.#reading.get(key) === held.read) this.#reading.delete(key);
+      return status;
+    })();
+    this.#reading.set(key, held.read);
+    return held.read;
+  }
+
   async #learn(turn: LearningTurn, target: DecisionModelTarget, writerModel: string | undefined): Promise<void> {
     const decisionModel = target.name;
     if (this.#now() < this.#pausedUntil) {
       this.#record(turn, "skipped_backoff", { model: decisionModel, pausedUntil: new Date(this.#pausedUntil).toISOString() });
       return;
     }
-    // The owner's own typed words only, for the decision and the writer: quoted lines, an attached file's text and
-    // the gateway's attachment notes are left out (owner-words.ts). Nothing typed left, or a file block that can't be
-    // cut cleanly: nothing is asked.
+    // The owner's own typed words only: quoted lines, an attached file's text and attachment notes are left out
+    // (owner-words.ts). Nothing typed left, or a file block that can't be cut cleanly: nothing is asked.
     const ownerWords = ownerWordsForDecision(turn.userEntry.text ?? "");
     if (!ownerWords.ok) {
       this.#record(turn, "skipped_owner_words", { model: decisionModel, reason: ownerWords.reason });
@@ -322,8 +427,42 @@ export class MemoryLearningQueue {
         definition: MEMORY_DECISION_DEFINITION,
         state,
         timeoutMs: this.#timeout(decisionModel, LEARNING_DECISION_TIMEOUT_MS),
+        // Learning runs only on a decision model whose digest passed its measurement (the measured-digest table): once
+        // the gate has validated the model (a refusal stays a refusal), any other digest, or one that can't be read, is
+        // asked nothing. Fail closed.
+        afterValidation: async () => {
+          const support = await this.#supportOf(target);
+          if (support.state !== "measured") throw new LearningUnsupportedModelError(support);
+        },
       }));
     } catch (error) {
+      if (error instanceof LearningUnsupportedModelError) {
+        // Nothing was sent: recorded once per model, state and digest, never a failure that pauses learning.
+        const support = error.status;
+        const digest = support.state === "unsupported" ? support.digest : undefined;
+        const recorded = `${target.baseUrl}|${target.model}|${support.state}|${digest ?? ""}`;
+        if (this.#unsupportedRecorded !== recorded) {
+          this.#unsupportedRecorded = recorded;
+          const suggested = learningSuggestedModel();
+          // The fix in doctor's words (learningUnsupportedFix): the measured model on this provider with its digest, or,
+          // when this model already names the measured tag, the digest it has and the measured one (no setting to change).
+          const fix = learningUnsupportedFix({ providerId: target.providerId, model: target.model }, support);
+          this.#record(turn, "skipped_unsupported_model", {
+            model: decisionModel,
+            support: support.state,
+            ...(digest ? { digest: digest.slice(0, 12) } : {}),
+            ...(support.state === "unsupported" ? { measured: support.measured } : {}),
+            ...(support.state === "unreadable" ? { reason: redactSecrets(support.reason).slice(0, 300) } : {}),
+            statusText: redactSecrets(measuredDigestStatusText(support, "learning")).slice(0, 400),
+            // The measured tag; the setting's value on this model's provider (a decision model is named provider/model) only
+            // when it isn't the model already set.
+            ...(suggested ? { suggested } : {}),
+            ...(suggested && fix && !fix.sameTag ? { suggestedName: `${target.providerId}/${suggested}` } : {}),
+            ...(fix ? { fix: fix.text } : {}),
+          });
+        }
+        return;
+      }
       this.#lastAnswered.delete(decisionModel);
       // Data classification refused the call (nothing sent): a skip, never a failure that pauses learning.
       if (isClassificationRefusal(error)) {
@@ -354,6 +493,7 @@ export class MemoryLearningQueue {
       return;
     }
     this.#refusalRecorded = undefined;
+    this.#unsupportedRecorded = undefined;
     this.#lastAnswered.set(decisionModel, this.#now());
     const decisionCall = {
       model: run.model,
@@ -370,75 +510,102 @@ export class MemoryLearningQueue {
       this.#failures = 0;
       if (outcome.outcome === "none") this.#record(turn, "none", { ...decisionCall, decision: outcome.decision });
       else if (outcome.outcome === "uncertain") this.#record(turn, "uncertain", { ...decisionCall, uncertain: outcome.uncertain });
-      else if (outcome.outcome === "conversation_only") this.#record(turn, "conversation_only", { ...decisionCall, kind: outcome.kind });
+      // `kind` (the first kind dropped) is kept for one release beside `dropped`, for readers of the old record.
+      else if (outcome.outcome === "conversation_only") this.#record(turn, "conversation_only", { ...decisionCall, dropped: outcome.dropped, kind: outcome.dropped[0] });
       else this.#record(turn, "not_owner", decisionCall);
       return;
     }
-    const decision = outcome.decision;
-    const kind = decision.keep;
+    // One memory per kind kept, each written by its own writer call, at most LEARNING_MAX_KINDS_PER_TURN a turn.
+    const records: KindRecord[] = outcome.decisions.map((decision, i) => ({ ...decision, outcome: i < LEARNING_MAX_KINDS_PER_TURN ? "not_run" : "skipped_cap" }));
+    const dropped = outcome.dropped;
+    // The first kept kind's decision and id, kept for one release beside `decisions`, for readers of the old record.
+    const recordOf = (top: Outcome, extra: Record<string, unknown> = {}) => {
+      // Nothing kept: the record the outcome came from (a writer failure after an empty note is that failure's).
+      const first = records.find((r) => r.outcome === "kept") ?? records.find((r) => r.outcome === top) ?? records[0]!;
+      const { outcome: _o, learnedId, writer: firstWriter, ...decision } = first;
+      this.#record(turn, top, { ...decisionCall, decisions: records, dropped, decision, ...(learnedId ? { learnedId } : {}), ...(firstWriter ? { writer: firstWriter } : {}), ...extra });
+    };
     // The writer: the one set, else the model the turn actually ran on (the executor may have fallen back from
     // the configured one). Never the decision model: it answers typed questions only.
     const writer = writerModel ?? turn.chatModel;
     if (!writer) {
       this.#failures = 0;
-      this.#record(turn, "no_writer", { ...decisionCall, decision });
+      recordOf("no_writer");
       return;
     }
-    const writerStarted = this.#now();
-    let written: Awaited<ReturnType<BackgroundCall>>;
-    try {
-      written = await withUsagePurpose("memory_writer", () => this.#deps.call({
-        config: turn.config,
-        model: writer,
-        system: memoryWriterSystemPrompt(kind),
-        user: memoryWriterPrompt(learningTurn),
-        maxTokens: LEARNING_WRITER_MAX_TOKENS,
-        timeoutMs: this.#timeout(writer, LEARNING_WRITER_TIMEOUT_MS),
-      }));
-    } catch (error) {
-      if (isClassificationRefusal(error)) {
-        this.#record(turn, "skipped_classification", { ...decisionCall, decision, model: writer, reason: error instanceof Error ? error.message : "refused" });
-        return;
+    let pausedForMs: number | undefined;
+    for (const record of records) {
+      if (record.outcome === "skipped_cap") continue;
+      const kind = record.keep;
+      const writerStarted = this.#now();
+      let written: Awaited<ReturnType<BackgroundCall>>;
+      try {
+        written = await withUsagePurpose("memory_writer", () => this.#deps.call({
+          config: turn.config,
+          model: writer,
+          system: memoryWriterSystemPrompt(kind),
+          user: memoryWriterPrompt(learningTurn),
+          maxTokens: LEARNING_WRITER_MAX_TOKENS,
+          timeoutMs: this.#timeout(writer, LEARNING_WRITER_TIMEOUT_MS),
+        }));
+      } catch (error) {
+        if (isClassificationRefusal(error)) {
+          // Refused by data classification: a skip, never a failure; the kinds after it aren't written either.
+          record.outcome = "skipped_classification";
+          record.writer = { model: writer, reason: error instanceof Error ? error.message : "refused" };
+          break;
+        }
+        const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
+        // A failing writer pauses learning like a failing decision model: no call per turn into a model that can't answer.
+        this.#lastAnswered.delete(writer);
+        pausedForMs = this.#failed();
+        console.warn(`[mindstone] the memory writer ${writer} failed (${message}); the kinds left from this turn are not written, and decisions pause for ${Math.round(pausedForMs / 1000)} s`);
+        record.outcome = "writer_failed";
+        record.writer = { model: writer, purpose: "memory_writer", durationMs: this.#now() - writerStarted, error: message };
+        break;
       }
-      const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
-      // A failing writer pauses learning like a failing decision model: no call per turn into a model that can't answer.
-      this.#lastAnswered.delete(writer);
-      const pause = this.#failed();
-      console.warn(`[mindstone] the memory writer ${writer} failed (${message}); nothing was kept from this turn, and decisions pause for ${Math.round(pause / 1000)} s`);
-      this.#record(turn, "writer_failed", { ...decisionCall, decision, writer: { model: writer, purpose: "memory_writer", durationMs: this.#now() - writerStarted, error: message }, pausedForMs: pause });
-      return;
+      this.#failures = 0;
+      this.#lastAnswered.set(writer, this.#now());
+      const writerCall = { model: written.model, purpose: "memory_writer", durationMs: this.#now() - writerStarted, usage: written.usage };
+      record.writer = writerCall;
+      const text = cleanLearnedMemoryText(written.text);
+      if (!text) {
+        record.outcome = "writer_empty";
+        continue;
+      }
+      try {
+        const { outcome: _o, learnedId: _l, writer: _w, ...decision } = record;
+        const learned = writeLearnedMemory({
+          config: turn.config,
+          decision,
+          text,
+          sessionKey: turn.sessionKey,
+          conversationId: memoryConversationLabel(turn.sessionKey),
+          turnIds: [turn.userEntry.id, turn.assistantEntry.id],
+          runId: turn.runId,
+          agentId: turn.agentId,
+          decisionModel: run.model,
+          writerModel: written.model,
+          ...(turn.paths ? { paths: turn.paths } : {}),
+        });
+        record.outcome = "kept";
+        record.learnedId = learned.id;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[mindstone] the learned memory could not be written: ${message}`);
+        record.outcome = "write_failed";
+        record.writer = { ...writerCall, error: message.slice(0, 300) };
+      }
     }
-    this.#failures = 0;
-    this.#lastAnswered.set(writer, this.#now());
-    const writerCall = { model: written.model, purpose: "memory_writer", durationMs: this.#now() - writerStarted, usage: written.usage };
-    const text = cleanLearnedMemoryText(written.text);
-    if (!text) {
-      this.#record(turn, "writer_empty", { ...decisionCall, decision, writer: writerCall });
-      return;
-    }
-    let learned: { id: string; file: string };
-    try {
-      learned = writeLearnedMemory({
-        config: turn.config,
-        decision,
-        text,
-        sessionKey: turn.sessionKey,
-        conversationId: memoryConversationLabel(turn.sessionKey),
-        turnIds: [turn.userEntry.id, turn.assistantEntry.id],
-        runId: turn.runId,
-        agentId: turn.agentId,
-        decisionModel: run.model,
-        writerModel: written.model,
-        ...(turn.paths ? { paths: turn.paths } : {}),
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.warn(`[mindstone] the learned memory could not be written: ${message}`);
-      this.#record(turn, "write_failed", { ...decisionCall, decision, writer: writerCall, error: message.slice(0, 300) });
-      return;
-    }
-    this.#deps.indexWritten(turn.config, turn.paths);
-    this.#record(turn, "kept", { ...decisionCall, decision, writer: writerCall, learnedId: learned.id });
+    if (records.some((r) => r.outcome === "kept")) this.#deps.indexWritten(turn.config, turn.paths);
+    // Nothing kept: a writer failure (it pauses learning) is the turn's outcome whenever one happened, else the first
+    // kind's own outcome. The old record's top-level fields come back for one release: the refusing writer and its
+    // reason, and a failed write's error.
+    const failedWriter = records.find((r) => r.outcome === "writer_failed");
+    const top: Outcome = records.some((r) => r.outcome === "kept") ? "kept" : ((failedWriter ?? records.find((r) => r.outcome !== "not_run" && r.outcome !== "skipped_cap"))?.outcome as Outcome | undefined) ?? "writer_empty";
+    const topRecord = records.find((r) => r.outcome === top);
+    const legacy: Record<string, unknown> = top === "skipped_classification" ? { model: writer, reason: topRecord?.writer?.reason } : top === "write_failed" ? { error: topRecord?.writer?.error } : {};
+    recordOf(top, { ...legacy, ...(pausedForMs === undefined ? {} : { pausedForMs }) });
   }
 }
 
@@ -477,13 +644,15 @@ export async function probeLearningDecisionModel(config: MindStoneConfig | undef
   } catch (error) {
     writer = { ok: false, detail: `the writer couldn't be checked: ${error instanceof Error ? error.message : String(error)}` };
   }
+  // Whether learning runs on this model at all: its digest against the measured-digest table (the shared reader).
+  const support = await learningDigestStatus({ baseUrl: settings.decision.baseUrl, model: settings.decision.model }, { timeoutMs: Math.min(options.timeoutMs, 3_000), ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}) });
   try {
     const probe = await probeDecisionModel({ baseUrl: settings.decision.baseUrl, model: settings.decision.model, timeoutMs: options.timeoutMs, ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}) });
     return probe.ok
-      ? { ok: true, latencyMs: probe.latencyMs, writer, calibrated: false }
-      : { ok: false, refused: probe.refused, error: probe.error, ...(probe.fix ? { fix: probe.fix } : {}), ...(probe.latencyMs !== undefined ? { latencyMs: probe.latencyMs } : {}), writer, calibrated: false };
+      ? { ok: true, latencyMs: probe.latencyMs, writer, calibrated: false, support }
+      : { ok: false, refused: probe.refused, error: probe.error, ...(probe.fix ? { fix: probe.fix } : {}), ...(probe.latencyMs !== undefined ? { latencyMs: probe.latencyMs } : {}), writer, calibrated: false, support };
   } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error), writer, calibrated: false };
+    return { ok: false, error: error instanceof Error ? error.message : String(error), writer, calibrated: false, support };
   }
 }
 
@@ -500,4 +669,6 @@ export type LearningProbe = {
   /** With no decision model set: the tev1 tag the Ollama provider lists, as provider/model. */
   suggestion?: string;
   suggestionNeedsProvider?: boolean;
+  /** The decision model's digest against the measured-digest table: learning runs only when it is measured. */
+  support?: MeasuredDigestStatus;
 };

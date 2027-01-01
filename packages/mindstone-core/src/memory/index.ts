@@ -10,6 +10,7 @@ export * from "./sqlite-memory.js";
 export * from "./search-tool.js";
 export * from "./record-date.js";
 export * from "./learning.js";
+export * from "./learning-support.js";
 export * from "./working-note.js";
 export * from "./agent-saves.js";
 export * from "./recall-check.js";

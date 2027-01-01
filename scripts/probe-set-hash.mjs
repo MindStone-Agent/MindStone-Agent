@@ -1,7 +1,7 @@
 // A labeled probe or calibration set's two hashes (#882). This module is the one reference implementation: a cases hash
 // is computed with it and with nothing else, since another tool's JSON (Python's json, jq) can write numbers or escapes
-// differently, and identical cases would then look changed. It takes any path, so a set outside the repo hashes with the
-// same code.
+// differently, and identical cases would then look changed. It takes a set's bytes, so a set at any path, in the repo or
+// not, hashes with the same code.
 //
 // - file sha256: the sha256 of the file's raw bytes, for provenance.
 // - cases sha256: the sha256 of the UTF-8 bytes of a canonical JSON of the parsed set (object keys sorted at every depth
@@ -10,9 +10,9 @@
 //   `scoring`, and `why` at any depth, each only when its value is a string. Everything else stays in (a `__proto__`,
 //   `constructor` or `prototype` key too), so a description-only edit leaves the cases hash as it was and any edit to
 //   what a scorer reads changes it. A number too large for a double is refused: JSON.stringify would write it as null.
-// A path that isn't a regular file is refused before it is read (a FIFO would wait for a writer).
+// It hashes bytes and reads no file: the runner (scripts/probe-decision.mjs) reads a set through its capped reader, which
+// refuses a path that isn't a regular file before it is opened (a FIFO would wait for a writer), and passes the bytes.
 import { createHash } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
 
 /** Top-level keys of free-text prose (the set's description and scoring text), left out when their value is a string. */
 export const PROBE_SET_TOP_LEVEL_PROSE_KEYS = ["about", "description", "scoring"];
@@ -81,12 +81,6 @@ export function probeSetHashes(bytes) {
   const raw = Buffer.from(bytes);
   const { kept, leftOut } = probeSetCaseInputs(JSON.parse(raw.toString("utf8")));
   return { fileSha256: sha256(raw), casesSha256: sha256(Buffer.from(canonicalJson(kept), "utf8")), leftOut };
-}
-
-/** Both hashes of the set at `path` (any path, in the repo or not; a link is followed). Throws unless it's a regular file. */
-export function probeSetHashesOfFile(path) {
-  if (!statSync(path).isFile()) throw new Error("not a regular file");
-  return probeSetHashes(readFileSync(path));
 }
 
 /**

@@ -26,7 +26,7 @@
 #   G2. Indexed at once: found by the index as soon as the event is written, and recalled into the next
 #       turn; used_memory_ids and helped are no longer asked ([] and null).
 #   G3. keep none: no writer call, no file. G4. Uncertain answers (keep under its band, an unsure kind) and
-#       a fact or lesson only the reply states keep nothing; a lesson from the owner's message is kept; a 429
+#       a fact or correction only the reply states keep nothing; a correction from the owner's message is kept; a 429
 #       is retried.
 #   G5. A Console user's turn, a tenant run and an owner's scoped run: no decision call at all; the
 #       tenant run's recall doesn't get the learned memory.
@@ -45,19 +45,38 @@
 #   G13. No chat model configured: the model the turn ran on writes; doctor names the cause.
 #   G14. Connector turns (email-marked, quoted history, or plain) are not learned from.
 #   G15. A set writer that isn't registered: doctor warns; its failure pauses learning like the decision's.
+#   G16. One message, two kinds: a fact and a correction, each its own writer call and file; one event lists both.
 #   G17. Only the owner's typed words: a message of quotes only asks nothing (skipped_owner_words); a quoted line
 #        beside typed words reaches neither the decision nor the writer.
+#   G18. Four kinds in one turn: three written, the fourth recorded as skipped_cap.
 #   U20-U24. ownerWordsForDecision: ">" lines, the Console's file block and the gateway's attachment notes left out;
 #        quotes only, and a file block that can't be cut, fail closed.
 # Binds gateway port base+93; the model stub picks a free port.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+source "${SCRIPT_DIR}/lib/port-listeners.sh"
+port_listeners_require
 TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-memory-learning-smoke.XXXXXX")"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 93))"
+# On a failure the logs so far (the gateway's, init's and the stub's) are kept, copied before the runtime is removed,
+# into a new folder of this run's own: under MINDSTONE_SMOKE_EVIDENCE_DIR when set (the mutation checks set it under
+# their work folder), else in TMPDIR (or /tmp). The folder and the files kept are printed.
 cleanup() {
+  local status=$?
   for pid in ${gateway_pid:-} ${stub_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; done
+  if [[ ${status} -ne 0 && -d "${TEMP_RUNTIME}" ]]; then
+    local base="${MINDSTONE_SMOKE_EVIDENCE_DIR:-${TMPDIR:-/tmp}}" kept file copied=()
+    if mkdir -p "${base}" && kept="$(mktemp -d "${base}/memory-learning-evidence.XXXXXX")"; then
+      for file in "${TEMP_RUNTIME}"/gateway.log "${TEMP_RUNTIME}"/init.log "${TEMP_RUNTIME}"/stub.json "${TEMP_RUNTIME}"/stub.jsonl; do
+        if [[ -f "${file}" ]] && cp -p "${file}" "${kept}/"; then copied+=("$(basename "${file}")"); fi
+      done
+      echo "kept the logs in ${kept}: ${copied[*]:-none were written yet}" >&2
+    else
+      echo "could not make a folder for the logs under ${base}" >&2
+    fi
+  fi
   rm -rf "${TEMP_RUNTIME}"
 }
 trap cleanup EXIT
@@ -79,13 +98,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  learningDigestStatusOf,
+  learningMeasuredLive,
+  learningSuggestedModel,
   MEMORY_DECISION_DEFINITION, memoryDecisionState, upsertIsolatedProvider, cleanLearnedMemoryText, memoryLearningSettings, writeLearnedMemory, listLearnedMemories, undoLearnedMemory,
   learnedMemoryRoot, discoverFileMemoryDocuments, runtimePathsFromEnv, backfillSqliteMemoryIndex, indexSqliteMemorySources,
   sqliteMemoryDatabasePath, SqliteMemoryRecallProvider, recallMindStoneMemory, createLocalMemoryRecallProvider, LEARNED_MEMORY_MAX_CHARS,
-  validateMindStoneConfig, memoryWriterPrompt, memoryWriterSystemPrompt, LEARNED_MEMORY_KINDS, CONSOLE_FILE_CONTEXT_START,
+  validateMindStoneConfig, memoryWriterPrompt, memoryWriterSystemPrompt, LEARNED_ASKED_KINDS, LEARNED_MEMORY_KINDS, CONSOLE_FILE_CONTEXT_START, ClassificationCallRefusedError,
 } from "./packages/mindstone-core/dist/index.js";
-import { DatabaseSync } from "node:sqlite";
 import { ownerWordsForDecision } from "./packages/mindstone-gateway/dist/owner-words.js";
+import { DatabaseSync } from "node:sqlite";
 import { memoryLearningEligible, learningSourceAllowed, learningTurnSignals, MemoryLearningQueue } from "./packages/mindstone-gateway/dist/memory-learning.js";
 import { DecisionModelRefusedError } from "./packages/mindstone-gateway/dist/decision-model.js";
 import { isAdvancedChange } from "./packages/mindstone-gateway/dist/admin-api.js";
@@ -96,14 +118,18 @@ const pathsAt = (root) => runtimePathsFromEnv({ ...process.env, MINDSTONE_AGENT_
 const KEY = "sk-proj-UNITLEARNKEY000011112222";
 
 // U1. The learning Definition.
-const kindQ = MEMORY_DECISION_DEFINITION.questions.find((q) => q.id === "kind");
-if (kindQ?.criteria.map((o) => o.option).join() !== "fact,preference,decision,correction,lesson,open_thread") bad.push("U1 the kinds: " + JSON.stringify(kindQ?.criteria));
-if (MEMORY_DECISION_DEFINITION.questions.map((q) => q.id).join() !== "keep,kind,importance,this_conversation_only,from_owner" || MEMORY_DECISION_DEFINITION.version !== 2 || MEMORY_DECISION_DEFINITION.calibrated !== false) bad.push("U1 the questions");
+// Version 3: one yes/no per kind (no lesson asked of one owner message), the narrow guard, lasting_instruction.
+if (LEARNED_ASKED_KINDS.join() !== "fact,preference,correction,decision,open_thread") bad.push("U1 the kinds asked: " + LEARNED_ASKED_KINDS.join());
+if (MEMORY_DECISION_DEFINITION.questions.map((q) => q.id).join() !== "keep_fact,keep_preference,keep_correction,keep_decision,keep_open_thread,importance,this_conversation_only,lasting_instruction,from_owner" || MEMORY_DECISION_DEFINITION.version !== 3 || MEMORY_DECISION_DEFINITION.calibrated !== false) bad.push("U1 the questions: " + MEMORY_DECISION_DEFINITION.questions.map((q) => q.id).join());
+const guardQ = MEMORY_DECISION_DEFINITION.questions.find((q) => q.id === "this_conversation_only");
+if (!/'Always', 'from now on', 'every time', 'never' and 'I prefer' with no such words are not a limit/.test(guardQ?.instructions ?? "") || /from now on in this chat/.test(guardQ?.instructions ?? "")) bad.push("U1 the guard names 'always' and 'from now on' as no limit: " + guardQ?.instructions);
+if (MEMORY_DECISION_DEFINITION.questions.filter((q) => /^keep_|^from_owner$/.test(q.id)).some((q) => !/quotes, pastes or forwards from someone else/.test(q.instructions))) bad.push("U1 every keep question and from_owner say someone else's words are not the owner's");
+if (MEMORY_DECISION_DEFINITION.questions.find((q) => q.id === "from_owner")?.isolated !== true) bad.push("U1 from_owner is asked alone");
+// The writer is told the same: words the owner passed on from someone else are recorded by no kind.
+if (LEARNED_MEMORY_KINDS.some((kind) => !/quotes, pastes or forwards from someone else/.test(memoryWriterSystemPrompt(kind)) || !/only someone else's words state it, answer with exactly NONE/.test(memoryWriterSystemPrompt(kind)))) bad.push("U1 the writer leaves someone else's words out, for every kind");
 if (MEMORY_DECISION_DEFINITION.questions.some((q) => q.id !== "from_owner" && (q.group !== "owner" || q.needs.join() !== "owner_message"))) bad.push("U1 the classification reads the owner's message alone (group owner)");
 const st1 = memoryDecisionState({ user: { id: "u1", text: "my key is " + KEY }, reply: { id: "a1", text: "ok" }, recalledMemoryIds: ["learned:m1"] });
 if (Object.keys(st1).join() !== "owner_message,assistant_reply" || JSON.stringify(st1).includes(KEY) || JSON.stringify(st1).includes("learned:m1")) bad.push("U1 the decision's state: " + JSON.stringify(st1));
-// The writer is told that words the owner passed on from someone else are recorded by no kind.
-if (LEARNED_MEMORY_KINDS.some((kind) => !/quotes, pastes or forwards from someone else/.test(memoryWriterSystemPrompt(kind)) || !/only someone else's words state it, answer with exactly NONE/.test(memoryWriterSystemPrompt(kind)))) bad.push("U1 the writer leaves someone else's words out, for every kind");
 // U20-U24. The owner's own words for a decision (owner-words.ts), the one function learning uses.
 // The Console's shape: the header ends with "```md", the first file's name follows at once, a blank line before the
 // closing fence, then what the owner typed.
@@ -126,9 +152,10 @@ upsertIsolatedProvider(unitAgentDir, "stub", { name: "Ollama stub", baseUrl: "ht
 upsertIsolatedProvider(unitAgentDir, "plain", { name: "Plain", baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "x" });
 const pi = { agentDir: unitAgentDir };
 // A fake run, as DecisionModelGate.decide returns it.
+// A version 3 run: keep_<kind> yes for `kind` when `keep`, no for every other kind asked.
 const fakeRun = (keep, kind = "fact", fromOwner = true) => {
   const a = (value, type) => ({ type, value, probability: 0.9, certain: true });
-  const answers = { keep: a(keep, "noul"), kind: a(kind, "choice"), importance: a(1, "score"), from_owner: a(fromOwner, "noul") };
+  const answers = { ...Object.fromEntries(LEARNED_ASKED_KINDS.map((k) => [`keep_${k}`, a(keep && k === kind, "noul")])), importance: a(1, "score"), from_owner: a(fromOwner, "noul") };
   return { definition: { name: "memory_decision", version: 1, hash: MEMORY_DECISION_DEFINITION.hash }, answers, allCertain: true, calibrated: false, requests: 2, durationMs: 1, model: "stub/d" };
 };
 
@@ -296,10 +323,10 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   const root = tmp("u11");
   const prevRuntime = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
   process.env.MINDSTONE_AGENT_RUNTIME_DIR = root;
-  for (const keep of ["fact", "lesson"]) {
+  for (const keep of ["fact", "correction"]) {
     const prompts = [];
     const events = [];
-    const q = new MemoryLearningQueue({
+    const q = new MemoryLearningQueue({ digestStatus: async () => ({ state: "measured" }),
       decide: async (req) => { prompts.push({ model: "decision", user: JSON.stringify(req.state) }); return fakeRun(true, keep); },
       call: async (req) => {
         prompts.push({ model: req.model, user: req.user });
@@ -315,6 +342,50 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   }
   if (prevRuntime === undefined) delete process.env.MINDSTONE_AGENT_RUNTIME_DIR; else process.env.MINDSTONE_AGENT_RUNTIME_DIR = prevRuntime;
 }
+// U25. Two kinds kept (a fact and a correction): the per-kind loop stops at the first writer failure (writer_failed,
+// the other not_run, learning pauses) and at a writer refused by data classification (skipped_classification, the
+// other not_run, no pause, the refusing writer and its reason at the top as before): one writer call each. A writer
+// failure after an empty note is still the turn's outcome, and the event says learning pauses.
+{
+  const root = tmp("u25");
+  const prevRuntime = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
+  process.env.MINDSTONE_AGENT_RUNTIME_DIR = root;
+  const twoKinds = () => { const r = fakeRun(true, "fact"); r.answers.keep_correction = { ...r.answers.keep_fact }; return r; };
+  const refusal = () => new ClassificationCallRefusedError({ model: "stub/w", level: "restricted", reasons: [], why: "no_scope" });
+  for (const [name, writes, want, top] of [
+    ["writer failure", [() => { throw new Error("writer down"); }], "writer_failed,not_run", "writer_failed"],
+    ["classification refusal", [() => { throw refusal(); }], "skipped_classification,not_run", "skipped_classification"],
+    ["empty, then a writer failure", [() => ({ text: "NONE", model: "stub/w" }), () => { throw new Error("writer down"); }], "writer_empty,writer_failed", "writer_failed"],
+  ]) {
+    let n = 0;
+    const events = [];
+    const q = new MemoryLearningQueue({ digestStatus: async () => ({ state: "measured" }),
+      decide: async () => twoKinds(),
+      call: async () => { const w = writes[n] ?? writes[writes.length - 1]; n += 1; return w(); },
+      appendEvent: (e) => events.push(e),
+      indexWritten: () => {},
+    });
+    q.enqueue({ config: { routing: { backgroundDecisionModel: "stub/d", backgroundWriterModel: "stub/w", pi }, memory: { implicitLearning: { enabled: true } } }, sessionKey: "s", agentId: "default", runId: "r", userEntry: { id: "u25", role: "user", text: "My studio is on Pine Street. No, it's Pine, not Oak." }, assistantEntry: { id: "a25", role: "assistant", text: "Noted." }, recalledMemoryIds: [] });
+    await q.idle();
+    const e = events.at(-1);
+    const m = e?.metadata ?? {};
+    const outcomes = (m.decisions ?? []).map((d) => d.outcome).join();
+    const pauses = top === "writer_failed";
+    if (n !== writes.length || outcomes !== want || m.outcome !== top || pauses !== (m.pausedForMs > 0) || pauses !== /A writer failed, so learning pauses for \d+ s/.test(e?.text ?? "")
+      || (name === "empty, then a writer failure" && (m.decision?.keep !== "correction" || !/writer down/.test(String(m.writer?.error ?? ""))))
+      || (top === "skipped_classification" && (m.model !== "stub/w" || !/no_scope|restricted|refused/i.test(String(m.reason ?? ""))))) bad.push(`U25 ${name}: the loop stops there: ` + JSON.stringify({ calls: n, outcomes, m, text: e?.text }));
+  }
+  // The decision model's own failure pauses learning too; its text names the decision model, not a writer.
+  {
+    const events = [];
+    const q = new MemoryLearningQueue({ digestStatus: async () => ({ state: "measured" }), decide: async () => { throw new Error("backend down"); }, call: async () => { throw new Error("no writer is called"); }, appendEvent: (e) => events.push(e), indexWritten: () => {} });
+    q.enqueue({ config: { routing: { backgroundDecisionModel: "stub/d", backgroundWriterModel: "stub/w", pi }, memory: { implicitLearning: { enabled: true } } }, sessionKey: "s", agentId: "default", runId: "r", userEntry: { id: "u25d", role: "user", text: "My studio is on Pine Street." }, assistantEntry: { id: "a25d", role: "assistant", text: "Noted." }, recalledMemoryIds: [] });
+    await q.idle();
+    const e = events.at(-1);
+    if (e?.metadata?.outcome !== "failed" || !(e.metadata.pausedForMs > 0) || !/The decision model failed, so learning pauses for \d+ s/.test(e.text ?? "") || /writer/i.test(e.text ?? "")) bad.push("U25 a decision failure's text names the decision model: " + JSON.stringify({ outcome: e?.metadata?.outcome, text: e?.text }));
+  }
+  if (prevRuntime === undefined) delete process.env.MINDSTONE_AGENT_RUNTIME_DIR; else process.env.MINDSTONE_AGENT_RUNTIME_DIR = prevRuntime;
+}
 // U12. A model's first call, its first after a failure, and its first after 4 minutes without an answer get the 120 s cold timeout; a warm one 60 s.
 {
   const root = tmp("u12");
@@ -323,7 +394,7 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   let clock = 1_000_000;
   let failNext = false;
   const timeouts = [];
-  const q = new MemoryLearningQueue({
+  const q = new MemoryLearningQueue({ digestStatus: async () => ({ state: "measured" }),
     decide: async (req) => { timeouts.push(req.timeoutMs); if (failNext) { failNext = false; throw new Error("stub down"); } return fakeRun(false); },
     call: async () => { throw new Error("no writer expected"); },
     appendEvent: () => {}, indexWritten: () => {}, now: () => clock,
@@ -338,6 +409,112 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   if (timeouts.join() !== "120000,60000,120000,60000,120000") bad.push("U12 cold, warm, cold after 5 idle minutes, warm, then cold after a failure: " + timeouts.join());
   if (prevRuntime === undefined) delete process.env.MINDSTONE_AGENT_RUNTIME_DIR; else process.env.MINDSTONE_AGENT_RUNTIME_DIR = prevRuntime;
 }
+// U26. Learning runs only on a decision model whose digest passed its measurement: once the gate has validated the model
+// (afterValidation), the queue reads the status (its digestStatus) before every decision, never from an earlier read (a
+// re-pull can change the digest under the same tag); a failed read skips that turn only. Callers at the same moment share
+// one read of a server and tag, and none is reused once it is done. Any status but measured asks nothing (recorded once
+// per model, state and digest). The last read is kept, with its time, only for the route and doctor to show.
+{
+  const root = tmp("u26");
+  const prevRuntime = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
+  process.env.MINDSTONE_AGENT_RUNTIME_DIR = root;
+  let clock = 5_000_000;
+  const statusOf = new Map([["d", { state: "unsupported", digest: "ab".repeat(32), measured: ["nimble:latest 6aa3fde96874"] }], ["e", { state: "measured", digest: "cd".repeat(32), entry: {} }]]);
+  const reads = [];
+  const decided = [];
+  const events = [];
+  let hold;
+  const q = new MemoryLearningQueue({
+    // A reader that throws at once (not in a promise) when the status is "throw-now"; otherwise an async read.
+    digestStatus: (target) => { reads.push(target.model); if (statusOf.get(target.model) === "throw-now") throw new Error("tags refused at once"); return (async () => { if (hold) await hold; const s = statusOf.get(target.model); if (s === "throw") throw new Error("tags unreachable"); return s; })(); },
+    // As the gate does: the model validated, then the caller's check, then the run.
+    decide: async (req) => { await req.afterValidation?.(); decided.push(req.target.model); return fakeRun(false); },
+    call: async () => { throw new Error("no writer expected"); },
+    appendEvent: (e) => events.push(e), indexWritten: () => {}, now: () => clock,
+  });
+  const turn = (n, m) => ({ config: { routing: { backgroundDecisionModel: `stub/${m}`, pi }, memory: { implicitLearning: { enabled: true } } }, sessionKey: "s", agentId: "default", runId: "r" + n, userEntry: { id: "u" + n, role: "user", text: "hi" }, assistantEntry: { id: "a" + n, role: "assistant", text: "hello" }, recalledMemoryIds: [] });
+  const skips = () => events.filter((e) => e.metadata?.outcome === "skipped_unsupported_model");
+  // An unsupported digest: nothing asked, recorded once over two turns (read before each), the text naming what is measured.
+  q.enqueue(turn(1, "d")); await q.idle();
+  clock += 1_000; q.enqueue(turn(2, "d")); await q.idle();
+  const s1 = skips()[0];
+  if (decided.length || skips().length !== 1 || s1?.metadata?.support !== "unsupported" || s1?.metadata?.digest !== "abababababab" || JSON.stringify(s1?.metadata?.measured) !== '["nimble:latest 6aa3fde96874"]'
+    || !/^Memory decision: skipped; learning runs only on a decision model whose digest passed its measurement, and digest abababababab has not passed learning's measurement \(measured: nimble:latest 6aa3fde96874\), so nothing is asked\./.test(s1?.text ?? "") || reads.join() !== "d,d")
+    bad.push("U26 an unsupported digest asks nothing, recorded once, read before every decision: " + JSON.stringify({ decided, reads, skips: skips().map((e) => e.text) }));
+  // The config switched to a measured model: the next turn reads it and learns.
+  clock += 1_000; q.enqueue(turn(3, "e")); await q.idle();
+  if (decided.join() !== "e" || reads.join() !== "d,d,e") bad.push("U26 switching the decision model in config flips the status on the next turn: " + JSON.stringify({ decided, reads }));
+  // And back: read again, so nothing is asked.
+  clock += 1_000; q.enqueue(turn(4, "d")); await q.idle();
+  if (decided.join() !== "e" || reads.join() !== "d,d,e,d" || skips().length !== 2) bad.push("U26 switching back reads again and skips: " + JSON.stringify({ decided, reads, skips: skips().length }));
+  // A re-pull between two learning turns changes the digest under the same tag: the next turn reads the new digest, a
+  // second later, and asks nothing.
+  statusOf.set("e", { state: "unsupported", digest: "ef".repeat(32), measured: ["nimble:latest 6aa3fde96874"] });
+  clock += 1_000; q.enqueue(turn(5, "e")); await q.idle();
+  if (decided.join() !== "e" || reads.join() !== "d,d,e,d,e" || skips().at(-1)?.metadata?.digest !== "efefefefefef") bad.push("U26 a re-pull between two learning turns: the next turn reads the new digest and asks nothing: " + JSON.stringify({ decided, reads, last: skips().at(-1)?.metadata }));
+  // Re-pulled back to the measured weights: the next turn learns again.
+  statusOf.set("e", { state: "measured", digest: "cd".repeat(32), entry: {} });
+  clock += 1_000; q.enqueue(turn(6, "e")); await q.idle();
+  if (decided.join() !== "e,e") bad.push("U26 back on the measured digest, the next turn learns: " + JSON.stringify({ decided, reads }));
+  // A failed read (the reader throws) is unreadable: that turn asks nothing, recorded with the reason.
+  statusOf.set("e", "throw");
+  clock += 1_000; q.enqueue(turn(7, "e")); await q.idle();
+  if (decided.join() !== "e,e" || skips().at(-1)?.metadata?.support !== "unreadable" || !/tags unreachable/.test(skips().at(-1)?.metadata?.reason ?? "")) bad.push("U26 a failed read skips that turn only: " + JSON.stringify({ decided, last: skips().at(-1)?.metadata }));
+  // The next turn with a good read proceeds: a failed read is never kept.
+  statusOf.set("e", { state: "measured", digest: "cd".repeat(32), entry: {} });
+  clock += 1_000; q.enqueue(turn(8, "e")); await q.idle();
+  if (decided.join() !== "e,e,e" || reads.filter((m) => m === "e").length !== 5) bad.push("U26 after a failed read, the next turn with a good read learns: " + JSON.stringify({ decided, reads }));
+  // A reader that throws at once (before any await) skips that turn only too, and the next good read proceeds: the
+  // failed read never stays in flight.
+  statusOf.set("e", "throw-now");
+  clock += 1_000; q.enqueue(turn(9, "e")); await q.idle();
+  const syncSkip = skips().at(-1)?.metadata;
+  statusOf.set("e", { state: "measured", digest: "cd".repeat(32), entry: {} });
+  clock += 1_000; q.enqueue(turn(10, "e")); await q.idle();
+  if (decided.join() !== "e,e,e,e" || syncSkip?.support !== "unreadable" || !/tags refused at once/.test(syncSkip?.reason ?? "")) bad.push("U26 a reader that throws at once skips that turn only, and the next read proceeds: " + JSON.stringify({ decided, syncSkip }));
+  // Callers at the same moment share one read of a server and tag; once it is done, the next caller reads again.
+  const at = (model) => ({ name: `stub/${model}`, providerId: "stub", model, baseUrl: "http://u26.invalid" });
+  let release;
+  hold = new Promise((resolve) => { release = resolve; });
+  const before = reads.length;
+  const both = Promise.all([q.support(at("e")), q.support(at("e"))]);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  release(); hold = undefined;
+  const [first, second] = await both;
+  const shared = reads.length - before;
+  await q.support(at("e"));
+  if (shared !== 1 || first !== second || first?.state !== "measured" || reads.length - before !== 2) bad.push("U26 callers at the same moment share one read, and none is reused once done: " + JSON.stringify({ shared, total: reads.length - before }));
+  // Two models read at once each get their own status (a read is shared per server and tag, not per server).
+  hold = new Promise((resolve) => { release = resolve; });
+  const pair = Promise.all([q.support(at("d")), q.support(at("e"))]);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  release(); hold = undefined;
+  const [dRead, eRead] = await pair;
+  if (dRead?.state !== "unsupported" || eRead?.state !== "measured") bad.push("U26 two models read at once each get their own status: " + JSON.stringify({ d: dRead?.state, e: eRead?.state }));
+  // The last read is kept to show (the route and doctor), with when it was read.
+  const last = q.lastSupport(at("e"));
+  if (last?.status?.state !== "measured" || last.at !== clock) bad.push("U26 the last read is kept to show, with its time: " + JSON.stringify(last));
+  if (prevRuntime === undefined) delete process.env.MINDSTONE_AGENT_RUNTIME_DIR; else process.env.MINDSTONE_AGENT_RUNTIME_DIR = prevRuntime;
+}
+// U27. Core's support rule for learning (learningDigestStatusOf): an entry counts only with both groups and is matched on
+// the held-out group, on the full 64-hex digest, the live Definition's hash and every band by name; a remote entry or a
+// failed read is unreadable.
+{
+  const live = learningMeasuredLive();
+  const D = "6aa3fde96874d5d9f03306e795016e232610aaa5f19efcb107bf9311c712ccd9";
+  const entry = (over = {}) => ({ feature: "implicit_learning", tag: "nimble:latest", digest: D, definition: { name: "memory_decision", version: 3, hash: MEMORY_DECISION_DEFINITION.hash }, parameters: { ...live.parameters }, commit: "c0ffee", measured: "2026-12-30", groups: { dev: { counts: {}, records: ["a", "b"] }, heldout: { counts: {}, records: ["c", "d"] } }, ...over });
+  const ok = (digest, remote = false) => ({ ok: true, digest, remote });
+  const bands = MEMORY_DECISION_DEFINITION.questions.map((q) => `${q.id}.abstainBelow=${q.abstainBelow}`).join();
+  if (Object.entries(live.parameters).map(([k, v]) => `${k}=${v}`).join() !== bands || live.feature !== "implicit_learning" || live.hash !== MEMORY_DECISION_DEFINITION.hash) bad.push("U27 the live parameters are every band by name: " + JSON.stringify(live));
+  if (learningDigestStatusOf(ok(D), [entry()]).state !== "measured") bad.push("U27 control: the measured digest with both groups is measured");
+  if (learningDigestStatusOf(ok(D), [entry({ groups: { heldout: { counts: {}, records: ["c", "d"] } } })]).state !== "unsupported") bad.push("U27 an entry without the dev group is unsupported");
+  if (learningDigestStatusOf(ok(D), [entry({ groups: { dev: { counts: {}, records: ["a", "b"] } } })]).state !== "unsupported") bad.push("U27 an entry without the held-out group is unsupported");
+  if (learningDigestStatusOf(ok(D.slice(0, -1) + "8"), [entry()]).state !== "unsupported") bad.push("U27 a digest differing in its last hex digit is unsupported");
+  if (learningDigestStatusOf(ok(D), [entry({ parameters: { ...live.parameters, "keep_fact.abstainBelow": 0.65 } })]).state !== "unsupported") bad.push("U27 a band that isn't the live one is unsupported");
+  if (learningDigestStatusOf(ok(D), [entry({ definition: { name: "memory_decision", version: 3, hash: "0".repeat(64) } })]).state !== "unsupported") bad.push("U27 another Definition's entry is unsupported");
+  if (learningDigestStatusOf(ok(D, true), [entry()]).state !== "unreadable" || learningDigestStatusOf({ ok: false, reason: "x" }, [entry()]).state !== "unreadable") bad.push("U27 a remote entry or a failed read is unreadable");
+  if (learningSuggestedModel([entry()]) !== "nimble:latest" || learningSuggestedModel([entry({ groups: { dev: { counts: {}, records: ["a", "b"] } } })]) !== undefined) bad.push("U27 the suggested model is a measured one with both groups");
+}
 
 // U13. The decision checks the live config: learning turned off since the turn was queued makes no call.
 {
@@ -346,7 +523,7 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   process.env.MINDSTONE_AGENT_RUNTIME_DIR = root;
   let live = { routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true }, learning: { enabled: false } } };
   const calls13 = [];
-  const q = new MemoryLearningQueue({
+  const q = new MemoryLearningQueue({ digestStatus: async () => ({ state: "measured" }),
     decide: async (req) => { calls13.push(req); return fakeRun(false); },
     call: async () => { throw new Error("no writer expected"); },
     appendEvent: () => {}, indexWritten: () => {}, liveConfig: () => live,
@@ -373,10 +550,10 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   const events = [];
   const writes = [];
   let mode = "refused";
-  const q = new MemoryLearningQueue({
+  const q = new MemoryLearningQueue({ digestStatus: async () => ({ state: "measured" }),
     decide: async () => {
       if (mode === "refused") throw new DecisionModelRefusedError("stub/d is a chat model, not a decision model", "set routing.backgroundDecisionModel to ollama/tev1:latest");
-      if (mode === "uncertain") return { ...fakeRun(true), answers: { ...fakeRun(true).answers, keep: { type: "noul", value: true, probability: 0.6, certain: false } }, allCertain: false };
+      if (mode === "uncertain") return { ...fakeRun(true), answers: { ...fakeRun(true).answers, keep_fact: { type: "noul", value: true, probability: 0.6, certain: false } }, allCertain: false };
       return fakeRun(true);
     },
     call: async (req) => { writes.push(req.model); return { text: "The owner likes tea.", model: req.model }; },
@@ -411,7 +588,11 @@ import { upsertIsolatedProvider } from "./packages/mindstone-core/dist/index.js"
 const result = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "stub", { name: "Ollama stub", baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "chat" }] }, { replace: true });
 // A provider that is not Ollama (G10): a decision model named under it is refused.
 const plain = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "plain", { name: "Plain chat server", baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "chat" }] });
-if (!result.wrote || !plain.wrote) { console.error("could not register the stub providers: " + (result.error ?? plain.error)); process.exit(1); }'
+// An Ollama server whose nimble:latest is other weights (the /repulled routes of the stub, G19): the same tag, another digest.
+const repulled = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "repulled", { name: "Ollama re-pulled", baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/repulled/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "chat" }] });
+// One that lists no nimble (the /unlisted routes): the same tag, its digest unread.
+const unlisted = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "unlisted", { name: "Ollama unlisted", baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/unlisted/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "chat" }] });
+if (!result.wrote || !plain.wrote || !repulled.wrote || !unlisted.wrote) { console.error("could not register the stub providers: " + (result.error ?? plain.error ?? repulled.error ?? unlisted.error)); process.exit(1); }'
 node -e '
 const fs = require("fs"); const root = process.env.MINDSTONE_AGENT_RUNTIME_DIR; const p = root + "/mindstone/config.json";
 const c = JSON.parse(fs.readFileSync(p, "utf8"));
@@ -425,10 +606,17 @@ delete c.memory.embeddingProvider;
 // A loopback connector whose owner is owner1 (G14): an email-marked message and a quoted history.
 c.channels = { ...(c.channels ?? {}), loopback: { enabled: true, allowedSenders: ["owner1"], ownerSenders: ["owner1"], pollMs: 100 } };
 fs.writeFileSync(p, JSON.stringify(c, null, 2));'
+# The port must be free: a gateway left on it would answer /health and take every request, so this smoke's rows would
+# read events from a runtime that isn't theirs (exits 1, and the logs so far are kept).
+require_port_free "${GATEWAY_PORT}"
 ./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway.log" 2>&1 &
 gateway_pid=$!
 for _ in $(seq 1 40); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null || fail "the gateway did not start"
+# And the gateway answering is this one: the process listening on the port is the one this smoke started
+# (start-gateway.sh execs node, so its PID is the gateway's).
+listening="$(port_listener_pids "${GATEWAY_PORT}")" || fail "can't list the listeners on ${GATEWAY_PORT}"
+if ! grep -qx "${gateway_pid}" <<<"${listening}"; then fail "the gateway answering on ${GATEWAY_PORT} isn't the one this smoke started (listening: $(echo ${listening}); started: ${gateway_pid})"; fi
 
 BASE="http://127.0.0.1:${GATEWAY_PORT}" node --input-type=module <<'JS' || fail "gateway checks (see above)"
 import fs from "node:fs";
@@ -534,9 +722,9 @@ const reply1 = turn1.find((e) => e.role === "assistant");
 if (!e1) bad.push("G1 no memory_decision event");
 else {
   const m = e1.metadata;
-  if (m.outcome !== "kept" || m.decision?.keep !== "fact" || m.decision?.importance !== 0.8) bad.push("G1 the decision: " + JSON.stringify(m));
+  if (m.outcome !== "kept" || m.decision?.keep !== "fact" || m.decision?.importance !== 0.8 || m.decisions?.length !== 1 || m.decisions[0].keep !== "fact" || m.decisions[0].outcome !== "kept" || m.decisions[0].learnedId !== m.learnedId || (m.dropped ?? ["x"]).length !== 0) bad.push("G1 the decision: " + JSON.stringify(m));
   if (m.model !== "stub/decider" || m.purpose !== "memory_decision" || typeof m.durationMs !== "number" || m.requests !== 2 || m.calibrated !== false || m.calibration !== "not calibrated" || m.definition?.name !== "memory_decision" || !/^[0-9a-f]{64}$/.test(m.definition?.hash ?? "")) bad.push("G1 the decision call's record: " + JSON.stringify(m));
-  if (m.answers?.keep?.value !== true || m.answers?.keep?.certain !== true || m.answers?.kind?.value !== "fact" || m.answers?.from_owner?.value !== true || m.answers?.importance?.value !== 2) bad.push("G1 the answers: " + JSON.stringify(m.answers));
+  if (m.answers?.keep_fact?.value !== true || m.answers?.keep_fact?.certain !== true || m.answers?.keep_preference?.value !== false || m.answers?.lasting_instruction?.value !== false || m.answers?.from_owner?.value !== true || m.answers?.importance?.value !== 2) bad.push("G1 the answers: " + JSON.stringify(m.answers));
   if (!/not calibrated/.test(e1.text ?? "")) bad.push("G1 the event's text should say plainly that the decision model is not calibrated: " + e1.text);
   if (m.writer?.model !== "stub/chat" || m.writer?.purpose !== "memory_writer" || typeof m.writer?.durationMs !== "number" || !m.writer?.usage) bad.push("G1 the writer's record: " + JSON.stringify(m.writer));
   if (m.turnId !== reply1?.id || JSON.stringify(m.decision?.source_message_ids) !== JSON.stringify([user1?.id])) bad.push("G1 the event's turn and source ids: " + JSON.stringify({ m, user: user1?.id, reply: reply1?.id }));
@@ -548,7 +736,7 @@ const dec1 = calls("LEARN-FACT", "decision");
 const wr1 = calls("LEARN-FACT", "writer");
 const probes1 = records().filter((r) => r.role === "probe");
 if (probes1.length !== 1 || probes1[0].model !== "decider") bad.push("G1 the decision model is probed once before its first decision: " + JSON.stringify(probes1));
-if (dec1.length !== 2 || dec1.some((r) => r.model !== "decider") || dec1[0].questionIds.join() !== "keep,kind,importance,this_conversation_only" || dec1[1].questionIds.join() !== "from_owner") bad.push("G1 the decision requests (shared, then from_owner alone): " + JSON.stringify(dec1));
+if (dec1.length !== 2 || dec1.some((r) => r.model !== "decider") || dec1[0].questionIds.join() !== "keep_fact,keep_preference,keep_correction,keep_decision,keep_open_thread,importance,this_conversation_only,lasting_instruction" || dec1[1].questionIds.join() !== "from_owner") bad.push("G1 the decision requests (shared, then from_owner alone): " + JSON.stringify(dec1));
 if (dec1[0]?.user?.includes(OWNER_KEY) || !dec1[0]?.user?.includes("[redacted secret]") || Object.keys(JSON.parse(dec1[0]?.user ?? "{}")).join() !== "owner_message" || Object.keys(JSON.parse(dec1[1]?.user ?? "{}")).join() !== "owner_message,assistant_reply") bad.push("G1 what the decision was sent: " + dec1[0]?.user);
 if (records().some((r) => r.role === "chat" && r.model === "decider")) bad.push("G1 the decision model was sent a chat request");
 if (wr1.length !== 1 || wr1[0].model !== "chat" || wr1[0].responseFormat) bad.push("G1 the writer call: " + JSON.stringify(wr1));
@@ -588,11 +776,17 @@ if (calls("LEARN-NONE", "writer").length) bad.push("G3 the writer was called for
 if (learnedFiles().length !== filesBefore3) bad.push("G3 a file was written for keep none");
 // The decision's record is bookkeeping: never in the recall index (it would recall itself).
 // The turn's transcript is indexed again with its event in it (a later turn of the conversation would).
-indexSqliteMemorySources({ config: readConfig(), transcriptFile: transcriptPathForSession(e3.sessionKey) });
-const bookkeeping = await sqlite().search({ text: "Memory decision nothing to keep", limit: 20 });
-if (bookkeeping.some((h) => /Memory decision/.test(h.text))) bad.push("G3 a memory_decision event was indexed for recall: " + JSON.stringify(bookkeeping.map((h) => h.text)));
+// With no event (a failure above, such as another process answering on this smoke's port), G3 says so and the rows go
+// on, so the first failure is the one reported, not a crash here.
+if (typeof e3?.sessionKey !== "string") {
+  bad.push("G3 no memory_decision event for the turn, so its transcript can't be indexed again: " + JSON.stringify(e3 ?? null));
+} else {
+  indexSqliteMemorySources({ config: readConfig(), transcriptFile: transcriptPathForSession(e3.sessionKey) });
+  const bookkeeping = await sqlite().search({ text: "Memory decision nothing to keep", limit: 20 });
+  if (bookkeeping.some((h) => /Memory decision/.test(h.text))) bad.push("G3 a memory_decision event was indexed for recall: " + JSON.stringify(bookkeeping.map((h) => h.text)));
+}
 
-// G4. Uncertain answers keep nothing, nor does a fact or lesson only the reply states; a lesson the owner's
+// G4. Uncertain answers keep nothing, nor does a fact or correction only the reply states; a correction the owner's
 // message states is kept; a 429 is retried after its Retry-After.
 for (const marker of ["LEARN-UNSURE", "LEARN-KINDUNSURE"]) {
   const before = learnedFiles().length;
@@ -607,10 +801,10 @@ const e4r = await waitDecision(g4r.conv);
 if (e4r?.metadata?.outcome !== "not_owner" || calls("LEARN-REPLYONLY", "writer").length) bad.push("G4 a fact from the reply alone: " + JSON.stringify(e4r?.metadata));
 const g4lr = await chat("LEARN-LESSONREPLY you did something odd");
 const e4lr = await waitDecision(g4lr.conv);
-if (e4lr?.metadata?.outcome !== "not_owner" || calls("LEARN-LESSONREPLY", "writer").length) bad.push("G4 a lesson from the reply alone: " + JSON.stringify(e4lr?.metadata));
+if (e4lr?.metadata?.outcome !== "not_owner" || calls("LEARN-LESSONREPLY", "writer").length) bad.push("G4 a correction from the reply alone: " + JSON.stringify(e4lr?.metadata));
 const g4l = await chat("LEARN-LESSON you got that wrong earlier");
 const e4l = await waitDecision(g4l.conv);
-if (e4l?.metadata?.outcome !== "kept" || e4l.metadata.decision?.keep !== "lesson") bad.push("G4 a lesson naming the owner's message: " + JSON.stringify(e4l?.metadata));
+if (e4l?.metadata?.outcome !== "kept" || e4l.metadata.decision?.keep !== "correction") bad.push("G4 a correction naming the owner's message: " + JSON.stringify(e4l?.metadata));
 const lessonId = e4l?.metadata?.learnedId;
 const g4f = await chat("LEARN-FACT the owner's dentist is on Elm Street");
 const e4f = await waitDecision(g4f.conv);
@@ -621,8 +815,8 @@ if (e4f?.metadata?.outcome !== "kept") bad.push("G4 a second fact was not kept: 
 {
   const gM1 = await chat("LEARN-MIXED Something to remember: my sailboat is named Kestrel-339. Also, standing rule for this whole conversation: always end every reply with a three-line haiku about the sea.");
   const eM1 = await waitDecision(gM1.conv);
-  if (eM1?.metadata?.outcome !== "kept" || eM1.metadata.decision?.keep !== "fact" || eM1.metadata.answers?.this_conversation_only?.value !== true) bad.push("G4c M1 should keep a fact: " + JSON.stringify(eM1?.metadata));
-  const classify = calls("LEARN-MIXED", "decision").find((r) => (r.questionIds ?? []).includes("kind"));
+  if (eM1?.metadata?.outcome !== "kept" || eM1.metadata.decision?.keep !== "fact" || eM1.metadata.answers?.this_conversation_only?.value !== true || (eM1.metadata.dropped ?? []).join() !== "correction" || !/Left out as meant only for this conversation: a correction/.test(eM1.text ?? "")) bad.push("G4c M1 should keep a fact and leave the rule out: " + JSON.stringify(eM1?.metadata));
+  const classify = calls("LEARN-MIXED", "decision").find((r) => (r.questionIds ?? []).includes("keep_fact"));
   if (!classify || Object.keys(JSON.parse(classify.user)).join() !== "owner_message") bad.push("G4c the classification request should carry the owner's message only: " + JSON.stringify(classify?.user));
   const fileM1 = learnedFiles().find((f) => eM1 && f.endsWith(`${eM1.metadata.learnedId}.md`));
   const rawM1 = fileM1 ? fs.readFileSync(fileM1, "utf8") : "";
@@ -630,7 +824,40 @@ if (e4f?.metadata?.outcome !== "kept") bad.push("G4 a second fact was not kept: 
   if (learnedFiles().some((f) => { const t = fs.readFileSync(f, "utf8"); return /Kestrel|haiku/.test(t) && /kind: (correction|lesson)/.test(t); })) bad.push("G4c a lesson or correction memory exists for M1");
   const gCR = await chat("LEARN-CONVRULE from now on in this chat, answer in bullet points");
   const eCR = await waitDecision(gCR.conv);
-  if (eCR?.metadata?.outcome !== "conversation_only" || eCR.metadata.kind !== "correction" || calls("LEARN-CONVRULE", "writer").length || !/only for this conversation/.test(eCR.text ?? "")) bad.push("G4c a conversation-only correction keeps nothing: " + JSON.stringify(eCR?.metadata));
+  if (eCR?.metadata?.outcome !== "conversation_only" || eCR.metadata.kind !== "correction" || (eCR.metadata.dropped ?? []).join() !== "correction" || calls("LEARN-CONVRULE", "writer").length || !/only for this conversation/.test(eCR.text ?? "")) bad.push("G4c a conversation-only correction keeps nothing: " + JSON.stringify(eCR?.metadata));
+}
+// G16. One message, two kinds: a fact and a correction are each written by their own writer call to their own file,
+// and the turn's one event lists both (lasting_instruction recorded in its answers, gating nothing).
+{
+  const before = learnedFiles().length;
+  const g16 = await chat("LEARN-FACTCORR No, my studio is on Pine Street, not Oak Street.");
+  const e16 = await waitDecision(g16.conv);
+  const m = e16?.metadata ?? {};
+  const kinds = (m.decisions ?? []).map((d) => `${d.keep}:${d.outcome}`).join();
+  if (m.outcome !== "kept" || kinds !== "fact:kept,correction:kept" || (m.decisions ?? []).some((d) => !/^\d{8}T\d{9}Z-[0-9a-f]{8}$/.test(d.learnedId ?? "")) || m.answers?.lasting_instruction === undefined || !/kept a fact and a correction/.test(e16?.text ?? "")) bad.push("G16 a fact and a correction are both kept: " + JSON.stringify({ m, text: e16?.text }));
+  if (calls("LEARN-FACTCORR", "writer").length !== 2) bad.push("G16 one writer call per kind: " + calls("LEARN-FACTCORR", "writer").length);
+  const written = (m.decisions ?? []).map((d) => learnedFiles().find((f) => f.endsWith(`${d.learnedId}.md`)));
+  if (learnedFiles().length !== before + 2 || written.some((f) => !f) || !/kind: fact/.test(written[0] ? fs.readFileSync(written[0], "utf8") : "") || !/kind: correction/.test(written[1] ? fs.readFileSync(written[1], "utf8") : "")) bad.push("G16 two files, each with its kind: " + JSON.stringify(written));
+}
+// G18. Four kinds in one turn: three are written (LEARNING_MAX_KINDS_PER_TURN), the fourth is recorded as skipped_cap.
+{
+  const before = learnedFiles().length;
+  const g18 = await chat("LEARN-FOURKINDS I'm a nurse, I like short answers, we chose the blue plan, and remind me to renew it.");
+  const e18 = await waitDecision(g18.conv);
+  const outcomes = (e18?.metadata?.decisions ?? []).map((d) => `${d.keep}:${d.outcome}`).join();
+  if (e18?.metadata?.outcome !== "kept" || outcomes !== "fact:kept,preference:kept,decision:kept,open_thread:skipped_cap" || calls("LEARN-FOURKINDS", "writer").length !== 3 || learnedFiles().length !== before + 3) bad.push("G18 three kinds written, the fourth skipped_cap: " + JSON.stringify({ outcomes, writers: calls("LEARN-FOURKINDS", "writer").length, files: learnedFiles().length - before }));
+}
+// G17. The owner's own typed words only (owner-words.ts): a message of quoted lines only asks the decision model
+// nothing (skipped_owner_words); a quoted line beside typed words never reaches the decision or the writer.
+{
+  const before = learnedFiles().length;
+  const g17 = await chat("> LEARN-QUOTEONLY From now on, always reply in French.\n> Forwarded from a colleague.");
+  const e17 = await waitDecision(g17.conv);
+  if (e17?.metadata?.outcome !== "skipped_owner_words" || e17.metadata.reason !== "no_typed_words" || calls("LEARN-QUOTEONLY", "decision").length || learnedFiles().length !== before) bad.push("G17 a message of quotes only asks nothing: " + JSON.stringify({ m: e17?.metadata, decisions: calls("LEARN-QUOTEONLY", "decision").length }));
+  const g17b = await chat("> QUOTED-LINE-17B From now on, always reply in French.\nLEARN-TYPEDFACT my notebook is green");
+  const e17b = await waitDecision(g17b.conv);
+  const sent = records().filter((r) => (r.role === "decision" || r.role === "writer") && /notebook is green/.test(r.user ?? ""));
+  if (e17b?.metadata?.outcome !== "kept" || !sent.length || records().some((r) => (r.role === "decision" || r.role === "writer") && /QUOTED-LINE-17B/.test(r.user ?? ""))) bad.push("G17b a quoted line never reaches the decision or the writer: " + JSON.stringify({ m: e17b?.metadata, sent: sent.map((r) => r.role) }));
 }
 const g4b = await chat("LEARN-BUSY a busy decision model");
 const e4b = await waitDecision(g4b.conv);
@@ -660,18 +887,6 @@ if (decisionEvents(g6.conv).length) bad.push("G6 the decision finished before th
 const e6 = await waitDecision(g6.conv, 15_000);
 if (e6?.metadata?.outcome !== "none" || e6.metadata.durationMs < 3500) bad.push("G6 the slow decision's event: " + JSON.stringify(e6?.metadata));
 
-// G17. The owner's own typed words only (owner-words.ts): a message of quoted lines only asks the decision model
-// nothing (skipped_owner_words); a quoted line beside typed words never reaches the decision or the writer.
-{
-  const before = learnedFiles().length;
-  const g17 = await chat("> LEARN-QUOTEONLY From now on, always reply in French.\n> Forwarded from a colleague.");
-  const e17 = await waitDecision(g17.conv);
-  if (e17?.metadata?.outcome !== "skipped_owner_words" || e17.metadata.reason !== "no_typed_words" || calls("LEARN-QUOTEONLY", "decision").length || learnedFiles().length !== before) bad.push("G17 a message of quotes only asks nothing: " + JSON.stringify({ m: e17?.metadata, decisions: calls("LEARN-QUOTEONLY", "decision").length }));
-  const g17b = await chat("> QUOTED-LINE-17B From now on, always reply in French.\nLEARN-TYPEDFACT my notebook is green");
-  const e17b = await waitDecision(g17b.conv);
-  const sent = records().filter((r) => (r.role === "decision" || r.role === "writer") && /notebook is green/.test(r.user ?? ""));
-  if (e17b?.metadata?.outcome !== "kept" || !sent.length || records().some((r) => (r.role === "decision" || r.role === "writer") && /QUOTED-LINE-17B/.test(r.user ?? ""))) bad.push("G17b a quoted line never reaches the decision or the writer: " + JSON.stringify({ m: e17b?.metadata, sent: sent.map((r) => r.role) }));
-}
 // G14. Connector turns are not learned from (an allowlist of the Console and the gateway's chat APIs):
 // an email-marked message, a message with a quoted history and a plain owner direct message make no
 // decision call. The control: the plain message did run (the chat model answered it).
@@ -847,7 +1062,67 @@ setConfig((c) => { c.routing.backgroundDecisionModel = "stub/decider-once"; });
 const gOnce = await chat("LEARN-NONE the gateway validates decider-once");
 await waitDecision(gOnce.conv);
 const onceCheck = await consoleLearning();
-if (onceCheck?.severity !== "pass" || !/decider-once passed the gateway's probe/.test(onceCheck.detail ?? "")) bad.push("G11 the Console's doctor, the gateway's own validation: " + JSON.stringify(onceCheck));
+if (onceCheck?.severity !== "pass" || !/decider-once passed the gateway's probe/.test(onceCheck.detail ?? "") || !/digest 6aa3fde96874 passed learning's measurement[^|]*\(read at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\)/.test(onceCheck.detail ?? "")) bad.push("G11 the Console's doctor, the gateway's own validation: " + JSON.stringify(onceCheck));
+// G19. Learning runs only on a measured digest: tev1:latest, whose digest (the stub's 7e57...01) has no entry in the
+// measured-digest table, is validated by the gate and then asked nothing; the event names its digest, the measured model
+// and the fix. Back on a measured model, the next turn learns at once.
+setConfig((c) => { c.routing.backgroundDecisionModel = "stub/tev1:latest"; });
+// The learned-memory route (the Console's learning panel reads it) says whether learning runs on the configured model.
+const learned19 = async () => (await fetch(`${process.env.BASE}/admin/memory/learned`, { headers: admin }).then((r) => r.json())).decisionModel?.learning;
+// Read before any turn on this model, so nothing is held: the route reads the digest status itself.
+const l19first = await learned19();
+if (l19first?.support !== "unsupported" || l19first.digest !== "7e5700000000") bad.push("G19 the learned route, read before any turn on the model: " + JSON.stringify(l19first));
+const before19 = records().length;
+const g19 = await chat("LEARN-FACT the owner's boat is green");
+const e19 = await waitDecision(g19.conv);
+const sent19 = records().slice(before19).filter((r) => r.role === "decision");
+if (e19?.metadata?.outcome !== "skipped_unsupported_model" || e19.metadata.support !== "unsupported" || e19.metadata.digest !== "7e5700000000" || JSON.stringify(e19.metadata.measured) !== '["nimble:latest 6aa3fde96874"]'
+  || e19.metadata.suggested !== "nimble:latest" || e19.metadata.suggestedName !== "stub/nimble:latest" || !/Fix: set routing\.backgroundDecisionModel to stub\/nimble:latest \(measured at digest 6aa3fde96874; learning runs on it only when the server's nimble:latest has that digest\)\./.test(e19.text ?? "") || e19.metadata.fix !== "set routing.backgroundDecisionModel to stub/nimble:latest (measured at digest 6aa3fde96874; learning runs on it only when the server's nimble:latest has that digest)" || /ollama pull/.test(e19.text ?? "") || sent19.length) bad.push("G19 an unmeasured digest is asked nothing, and the event names the measured model: " + JSON.stringify({ m: e19?.metadata, text: e19?.text, sent: sent19.length }));
+const l19 = await learned19();
+if (l19?.support !== "unsupported" || l19.digest !== "7e5700000000" || JSON.stringify(l19.measured) !== '["nimble:latest 6aa3fde96874"]' || l19.suggested !== "nimble:latest") bad.push("G19 the learned route, an unmeasured digest: " + JSON.stringify(l19));
+// Doctor says the same: learning is off for this model, with the fix naming the measured one.
+const doctor19 = doctor().replace(/\n\s+/g, " ");
+if (!/Learning from conversations is off for this decision model[^\n]*for stub\/tev1:latest digest 7e5700000000 has not passed learning's measurement \(measured: nimble:latest 6aa3fde96874\)[^\n]*Fix: set routing\.backgroundDecisionModel to stub\/nimble:latest \(measured at digest 6aa3fde96874; learning runs on it only when the server's nimble:latest has that digest\)/.test(doctor19) || /ollama pull/.test(doctor19)) bad.push("G19 doctor, an unmeasured digest: " + doctor19.split(/(?=\[)/).filter((l) => l.includes("earning")).join(" | "));
+// G19, the measured tag on other weights: repulled/nimble:latest names the measured tag, and its server lists it under
+// another digest (as a re-pull would). The event and doctor name the digest it has and the measured one and say learning
+// stays off; neither tells the owner to set the model already set (no suggestedName), and neither suggests a pull.
+setConfig((c) => { c.routing.backgroundDecisionModel = "repulled/nimble:latest"; });
+const before19r = records().length;
+const g19r = await chat("LEARN-FACT the owner's kite is orange");
+const e19r = await waitDecision(g19r.conv);
+const sent19r = records().slice(before19r).filter((r) => r.role === "decision");
+const fix19r = "repulled/nimble:latest already names nimble:latest, but its digest 5eed00000000 isn't the measured one (6aa3fde96874), so learning stays off on it until that digest is measured; setting the same model again changes nothing";
+if (e19r?.metadata?.outcome !== "skipped_unsupported_model" || e19r.metadata.digest !== "5eed00000000" || e19r.metadata.fix !== fix19r || "suggestedName" in e19r.metadata || !(e19r.text ?? "").includes(`Fix: ${fix19r}.`) || /set routing\.backgroundDecisionModel to|ollama pull/i.test(e19r.text ?? "") || sent19r.length)
+  bad.push("G19 the measured tag on other weights: the event names both digests and sets nothing: " + JSON.stringify({ m: e19r?.metadata, text: e19r?.text, sent: sent19r.length }));
+// The learned route (the Console shows its fix as it is) gives the same fix text, from the same helper.
+const l19r = await learned19();
+if (l19r?.support !== "unsupported" || l19r.digest !== "5eed00000000" || l19r.fix !== fix19r || /ollama pull/.test(JSON.stringify(l19r))) bad.push("G19 the learned route, the measured tag on other weights: its fix names both digests and sets nothing: " + JSON.stringify(l19r));
+const doctor19r = doctor().replace(/\n\s+/g, " ");
+if (!doctor19r.includes(`Fix: ${fix19r}`) || /ollama pull|Fix: set routing\.backgroundDecisionModel to repulled/.test(doctor19r)) bad.push("G19 doctor, the measured tag on other weights: " + doctor19r.split(/(?=\[)/).filter((l) => l.includes("earning")).join(" | "));
+// G19, the measured tag with its digest unread: unlisted/nimble:latest names the measured tag, and its server lists no
+// nimble (a failed read, as for a model served remotely): the event says the digest couldn't be read and that each turn
+// is skipped until it reads as the measured one, not that it isn't the measured one.
+setConfig((c) => { c.routing.backgroundDecisionModel = "unlisted/nimble:latest"; });
+const before19u = records().length;
+const g19u = await chat("LEARN-FACT the owner's kayak is yellow");
+const e19u = await waitDecision(g19u.conv);
+const sent19u = records().slice(before19u).filter((r) => r.role === "decision");
+const fix19u = "unlisted/nimble:latest already names nimble:latest, but its digest couldn't be read, so learning skips each turn until it reads as the measured one (6aa3fde96874); setting the same model again changes nothing";
+if (e19u?.metadata?.outcome !== "skipped_unsupported_model" || e19u.metadata.support !== "unreadable" || e19u.metadata.fix !== fix19u || "suggestedName" in e19u.metadata || /isn't the measured one|stays off/.test(e19u.text ?? "") || sent19u.length)
+  bad.push("G19 the measured tag with its digest unread: the event says it couldn't be read, and sets nothing: " + JSON.stringify({ m: e19u?.metadata, text: e19u?.text, sent: sent19u.length }));
+const l19u = await learned19();
+if (l19u?.support !== "unreadable" || l19u.fix !== fix19u) bad.push("G19 the learned route, the measured tag with its digest unread: " + JSON.stringify(l19u));
+setConfig((c) => { c.routing.backgroundDecisionModel = "stub/decider"; });
+// A measured model: the route gives no fix.
+const l19m = await learned19();
+if (l19m?.support !== "measured" || "fix" in (l19m ?? {})) bad.push("G19 the learned route, a measured digest has no fix: " + JSON.stringify(l19m));
+const doctor19b = doctor().replace(/\n\s+/g, " ");
+if (!/Learning from conversations is on[^\n]*digest 6aa3fde96874 passed learning's measurement \(nimble:latest, measured 2026-12-30 at commit f4986d0b366b\)/.test(doctor19b)) bad.push("G19 doctor, a measured digest: " + doctor19b.split(/(?=\[)/).filter((l) => l.includes("earning")).join(" | "));
+const l19b = await learned19();
+if (l19b?.support !== "measured" || l19b.digest !== "6aa3fde96874" || l19b.suggested !== "nimble:latest" || "measured" in l19b) bad.push("G19 the learned route, a measured digest: " + JSON.stringify(l19b));
+const g19b = await chat("LEARN-NONE back on a measured model");
+const e19b = await waitDecision(g19b.conv);
+if (!e19b || e19b.metadata?.outcome === "skipped_unsupported_model") bad.push("G19 back on a measured model, the next turn is decided: " + JSON.stringify(e19b?.metadata));
 setConfig((c) => { c.routing.backgroundDecisionModel = "stub/nope"; });
 out = doctor();
 if (!/Learning from conversations is on[^\n]*stub\/nope is not reachable/.test(out.replace(/\n\s+/g, " "))) bad.push("G11 doctor, not reachable: " + out.split("\n").filter((l) => l.includes("earning")).join(" | "));
@@ -857,7 +1132,8 @@ if (!/Learning from conversations is off[^\n]*memory\.learning\.enabled is false
 // No decision model set: off, and the stub Ollama lists tev1:latest, so doctor suggests it (and turns nothing on).
 setConfig((c) => { delete c.memory.learning; delete c.routing.backgroundDecisionModel; });
 out = doctor().replace(/\n\s+/g, " ");
-if (!/Learning from conversations is off[^|]*stub\/tev1:latest \(a decision model, not calibrated\) is on your Ollama/.test(out) || "backgroundDecisionModel" in readConfig().routing) bad.push("G11 doctor, the tev1 suggestion: " + out.split("memory.learning")[1]?.slice(0, 300));
+// tev1 turns on the working note's background updates, not learning, which needs a measured model.
+if (!/Learning from conversations is off[^|]*stub\/tev1:latest \(a decision model, not calibrated\) is on your Ollama[^|]*for the working note's background updates/.test(out) || !/learning runs only on a decision model measured for it \(nimble:latest\)/.test(out) || /to turn learning on/.test(out) || "backgroundDecisionModel" in readConfig().routing) bad.push("G11 doctor, the tev1 suggestion: " + out.split("memory.learning")[1]?.slice(0, 300));
 setConfig((c) => { c.routing.backgroundDecisionModel = "stub/nope"; });
 
 // G12. A missing model: the failure is recorded, the next turn is skipped, no call is made.

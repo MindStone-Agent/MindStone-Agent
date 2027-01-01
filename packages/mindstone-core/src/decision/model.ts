@@ -251,6 +251,36 @@ export async function ollamaModelDigest(options: { baseUrl: string; model: strin
   }
 }
 
+/** The Ollama server's version as it gives it, or why it can't be read; with the server root it was read from. */
+export type OllamaVersionReading = { ok: true; version: string; serverRoot: string } | { ok: false; reason: string; serverRoot: string };
+
+/** The longest version string read: anything longer reads as no version. */
+const OLLAMA_VERSION_MAX_CHARS = 64;
+
+/**
+ * The Ollama server's version, for a recorded run to name (#317): `GET /api/version` at the decisions' own server root
+ * (ollamaServerRoot), by the same rules as ollamaModelDigest (getJson): a 2xx answer only, no redirect followed, the body
+ * bounded, and the version read as data, a non-empty string of at most OLLAMA_VERSION_MAX_CHARS printable characters.
+ * Not ok, with the reason, otherwise. The server root it read from is returned either way, so a caller names it without
+ * building a server URL of its own.
+ */
+export async function ollamaServerVersion(options: { baseUrl: string; timeoutMs?: number; fetchImpl?: typeof fetch }): Promise<OllamaVersionReading> {
+  const serverRoot = ollamaServerRoot(options.baseUrl);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 3_000);
+  try {
+    const answer = await getJson(options.fetchImpl ?? fetch, `${serverRoot}/api/version`, { method: "GET" }, controller.signal);
+    if (answer.status < 200 || answer.status > 299) return { ok: false, reason: `/api/version answered HTTP ${answer.status}`, serverRoot };
+    const version = (answer.body as { version?: unknown } | undefined)?.version;
+    if (typeof version !== "string" || version.length === 0 || version.length > OLLAMA_VERSION_MAX_CHARS || !/^[\x21-\x7e]+$/.test(version)) return { ok: false, reason: "/api/version gave no version", serverRoot };
+    return { ok: true, version, serverRoot };
+  } catch (error) {
+    return { ok: false, reason: `/api/version could not be read (${error instanceof Error ? error.message : String(error)})`, serverRoot };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** The tev1 tag a listing holds (tev1:latest first), or undefined. Never a cloud tag. */
 export function suggestedDecisionTag(tags: readonly string[]): string | undefined {
   const tev1 = tags.filter((tag) => /^tev1(?::|$)/i.test(tag) && !isCloudDecisionModelName(tag));
