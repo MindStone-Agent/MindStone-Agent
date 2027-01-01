@@ -662,8 +662,11 @@ installed skill.
   owner turn in sandbox mode sees every enabled installed skill's files in
   `/skills`, whatever the active persona's skill list says. That is acceptable
   only because the sandbox is the owner's alone (see [SANDBOX.md](SANDBOX.md)).
-  Per-agent sandboxes, where an agent sees only the skills it may use and a
-  User's private skill never reaches another agent, come with #396.
+  With #396's per-agent sandboxes, each configured agent's sandbox mounts
+  `/skills` as the shared one does, and a User's agent's sandbox mounts none.
+  Per-agent skill views, where an agent sees only the skills it may use and a
+  User's private skill never reaches another agent, are a follow-up after #396
+  (#403).
 - Packs can't carry files.
 ## Draft → install approval path
 
