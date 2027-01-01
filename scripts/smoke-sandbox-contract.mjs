@@ -364,10 +364,12 @@ const C5 = [
   ["R4 Healthcheck", shape((b) => { b.Healthcheck = { Test: ["CMD", "sh"] }; })],
   ["R4 another hostname", shape((b) => { b.Hostname = "gateway"; })],
   // The second endpoint is well formed on its own (a sandbox name and its alias), so only the one-network rule refuses it.
-  ["R4 a second network", shape((b) => { b.NetworkingConfig.EndpointsConfig[net(UA)] = { Aliases: [`sbx-${UA}`] }; })],
+  // Rows on the endpoints use names of the body's own kind (configured), so the kind rule doesn't refuse them first.
+  ["R4 a second network", shape((b) => { b.NetworkingConfig.EndpointsConfig[net(PA)] = { Aliases: [`sbx-${PA}`] }; })],
+  ["R4 an endpoint on a network that isn't named as a sandbox network", shape((b) => { b.NetworkingConfig.EndpointsConfig = { [`App-sbx-${CA}`]: { Aliases: [`sbx-${CA}`] } }; })],
   ["R4 an endpoint on another network", shape((b) => { b.NetworkingConfig.EndpointsConfig = { mindstone_app: { Aliases: [`sbx-${CA}`] } }; })],
   ["R4 no endpoint", shape((b) => { b.NetworkingConfig.EndpointsConfig = {}; })],
-  ["R4 a second alias", shape((b) => { b.NetworkingConfig.EndpointsConfig[net(CA)].Aliases.push(`sbx-${UA}`); })],
+  ["R4 a second alias", shape((b) => { b.NetworkingConfig.EndpointsConfig[net(CA)].Aliases.push(`sbx-${PA}`); })],
   ["R4 no alias", shape((b) => { b.NetworkingConfig.EndpointsConfig[net(CA)].Aliases = []; })],
   ["R4 the egress alias taken by a sandbox", shape((b) => { b.NetworkingConfig.EndpointsConfig[net(CA)].Aliases = ["egress"]; })],
   ["R4 an endpoint with IPAMConfig", shape((b) => { b.NetworkingConfig.EndpointsConfig[net(CA)].IPAMConfig = { IPv4Address: "10.0.0.9" }; })],
