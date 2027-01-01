@@ -335,11 +335,11 @@ if (args.includes("--select-variant")) {
   const seen = new Set();
   const records = [];
   for (const file of files) {
-    let bytes;
+    let recordBytes;
     let record;
     try {
-      bytes = readCapped(file, RECORD_MAX_BYTES);
-      record = jsonOf(bytes);
+      recordBytes = readCapped(file, RECORD_MAX_BYTES);
+      record = jsonOf(recordBytes);
     } catch (error) {
       refuse(`can't read the record ${printable(file)} (${whyOf(error)})`);
     }
@@ -349,10 +349,11 @@ if (args.includes("--select-variant")) {
     } catch {
       where = file;
     }
-    const keys = [where, createHash("sha256").update(bytes).digest("hex"), `${record?.digest}|${record?.startedAt}`];
+    const keys = [where, createHash("sha256").update(recordBytes).digest("hex"), `${record?.digest}|${record?.startedAt}`];
     if (keys.some((k) => seen.has(k))) refuse(`${printable(file)} is a run already given; each run counts once`);
     for (const k of keys) seen.add(k);
-    if (record?.kind !== "memory-decision-answers") refuse(`${printable(file)} isn't a decision answers record`);
+    const kindOk = record?.kind === "memory-decision-answers";
+    if (!kindOk) refuse(`${printable(file)} isn't a decision answers record`);
     if (typeof record.digest !== "string" || !/^[0-9a-f]{64}$/.test(record.digest) || typeof record.startedAt !== "string") refuse(`${printable(file)} has no full digest or start`);
     if (!hashes.has(record.definition?.hash)) refuse(`${printable(file)} is of Definition ${String(record.definition?.hash).slice(0, 12)}, which isn't a registered variant's`);
     records.push(record);
@@ -513,8 +514,9 @@ if (args.includes("--cue-probe") || args.includes("--cue-verdict")) {
     }
     const asked = caseOf(item, condition);
     if (file.definition === "memory_pair") {
-      const ordered = orderMemoryPair(consolidationNoteOf(asked.notes[0]), consolidationNoteOf(asked.notes[1]));
-      return memoryPairState(ordered.older, ordered.newer);
+      // Ordered by code, the older-dated first, and masked and bounded by core, as the measured run asks a pair.
+      const { older, newer } = orderMemoryPair(consolidationNoteOf(asked.notes[0]), consolidationNoteOf(asked.notes[1]));
+      return memoryPairState(older, newer);
     }
     const today = dev.get(item.base.set).set.today;
     const state = memoryStaleState(consolidationNoteOf(asked.note), today);
