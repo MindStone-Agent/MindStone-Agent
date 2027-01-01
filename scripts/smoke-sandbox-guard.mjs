@@ -500,6 +500,18 @@ try {
     got = await startPa();
     pa.body.Env = realEnv;
     check("GU14", "start refuses a project container whose bind was made from another host folder", got.answer.error === "project_not_allowed" && got.acts.length === 0, JSON.stringify(got));
+    const realMounts = pa.body.HostConfig.Mounts;
+    pa.body.HostConfig.Mounts = realMounts.map((m) => (m.Target === "/workspace/project/.git" ? { ...m, Source: "/home/dev/old-game/.git" } : m));
+    got = await startPa();
+    pa.body.HostConfig.Mounts = realMounts;
+    check("GU14", "start refuses a project container whose mounts aren't the ones the approval gives now", got.answer.error === "project_not_allowed" && got.acts.length === 0, JSON.stringify(got));
+    // The same folder approved for another agent: a guard started with MINDSTONE_PROJECT_AGENT=reviewer, same engine.
+    const { config: movedConfig } = loadGuardConfig({ ...baseEnv(env.config.engineSocket), ...PROJECT_ENV, MINDSTONE_PROJECT_AGENT: "reviewer" });
+    const moved = createGuard({ config: movedConfig, log: () => {} });
+    await moved.start();
+    const fromMoved = env.stub.requests.length;
+    const movedAnswer = await moved.handle({ call: "start", id: PA });
+    check("GU14", "start refuses the project container of an agent the approval has moved away from", movedAnswer.error === "project_not_allowed" && mutating(env.stub, fromMoved).length === 0, JSON.stringify(movedAnswer));
     await env.close();
     const withdrawn = await setup();
     withdrawn.stub.addContainer(name(PA), labels(PA, PA_LIMITS, PROJECT_ENV.MINDSTONE_PROJECT_ID), "exited");
