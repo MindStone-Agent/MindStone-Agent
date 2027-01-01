@@ -10,7 +10,8 @@
  *   manager's own 3-minute mark is its lease) and asked for its folder. Doctor's client only ensures: it never sends a
  *   retain, whose generation would be above the gateway's and make the gateway's retains stale.
  * - `gateway.inbound` (DR4): which addresses the gateway serves (R28).
- * The guard's own details (engine and API versions, limits, seccomp, AppArmor or SELinux, image, runtime) are S5's.
+ * The guard's own details (engine and API versions, limits, seccomp, AppArmor or SELinux, image, runtime) are S5's: the
+ * installer records its engine verdict, which the core doctor shows as recorded at install (`sandbox.engine`).
  */
 
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from "node:fs";
@@ -124,6 +125,9 @@ export async function agentSandboxDoctor(input: {
   const projectDir = (env.MINDSTONE_PROJECT_DIR || "").trim();
   const projectAgent = (env.MINDSTONE_PROJECT_AGENT || "").trim();
   if (projectDir && !projectAgent) add("warn", "sandbox.project", `A project folder is set (${projectDir}) but no agent is named for it: no agent works in it`, "the installer sets MINDSTONE_PROJECT_AGENT with the folder");
+  // 2.24 A1: the guard and the manager approved the name as the installer wrote it, and the gateway names the default
+  // agent's alias "default", so no sandbox it asks for can have the folder; it asks for none (projectSandboxId).
+  else if (projectDir && projectAgent && input.config && sandboxAgentName(input.config, projectAgent) !== projectAgent) add("warn", "sandbox.project", "The project agent is now the default agent's alias: re-run the installer with --project-agent default", `MINDSTONE_PROJECT_AGENT is ${projectAgent}, which routing.defaultAgentId names now; until the installer runs again, no agent works in the project folder (${projectDir})`);
   else if (projectAgent && input.config && !configuredAgentIds(input.config).includes(sandboxAgentName(input.config, projectAgent))) add("warn", "sandbox.project", `MINDSTONE_PROJECT_AGENT names ${projectAgent}, which isn't a configured agent: no agent works in the project folder`, projectDir || undefined);
   else if (projectDir && projectAgent) {
     const id = projectSandboxId(env, input.config) as string;

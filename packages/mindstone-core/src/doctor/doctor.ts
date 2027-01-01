@@ -1043,7 +1043,29 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   // The project folder (#613), on a stack (the sandbox's token file is set): what the installer set
   // (MINDSTONE_PROJECT_DIR) against what the sandbox has mounted.
   const perAgentSandboxes = options.agentSandbox?.installed === true;
-  if (options.agentSandbox?.installed === false) check(checks, "info", "sandbox.agents", `Per-agent sandboxes: ${options.agentSandbox.reason}`, "the owner's turns use the stack's shared sandbox, when the install has one");
+  // Not installed (UP2): what would install them, and that Users' agents need them for sandboxed tools.
+  if (options.agentSandbox?.installed === false) check(checks, "info", "sandbox.agents", `Per-agent sandboxes: ${options.agentSandbox.reason}`, "per-agent sandboxes give each agent's shell tools a sandbox of its own, which Users' agents need for sandboxed tools: run the installer with --agent-sandboxes. Until then the owner's turns use the stack's shared sandbox, when the install has one");
+  // The installer set them up (its MINDSTONE_AGENT_SANDBOXES=1 reaches the gateway through compose.yml), but the gateway
+  // has no manager address: the stack was started without compose.agent-sandboxes.yml (#396, plan v2.2 2.24 C3).
+  if ((env.MINDSTONE_AGENT_SANDBOXES ?? "").trim() === "1" && !(env.MINDSTONE_SANDBOX_MANAGER_URL ?? "").trim()) {
+    check(checks, "fail", "sandbox.manager", "Per-agent sandboxes are installed (MINDSTONE_AGENT_SANDBOXES=1), but the gateway has no sandbox manager address: the stack was started without compose.agent-sandboxes.yml, so no agent's sandbox can start", "Start the stack in its install folder with docker compose up -d, which reads its files from COMPOSE_FILE in .env (unset a COMPOSE_FILE exported in your shell first), or re-run the installer (install-stack.sh), which starts it with every file");
+  }
+  // The engine verdict the installer recorded on its last run, in either mode (#396, 2.24 C5): its class, versions,
+  // limits, seccomp and LSM, as recorded at install (the guard's own view is the manager's to report).
+  const engineVerdict = (env.MINDSTONE_ENGINE_VERDICT ?? "").trim();
+  if (engineVerdict) {
+    const recordedAt = (env.MINDSTONE_ENGINE_RECORDED_AT ?? "").trim() || "an unrecorded time";
+    const shown = engineVerdict === "accepted" ? "accepted" : `refused (${engineVerdict.replace(/^refused:/, "")})`;
+    const detail = [
+      `class ${(env.MINDSTONE_ENGINE_CLASS ?? "").trim() || "unknown"}`,
+      `Docker ${(env.MINDSTONE_ENGINE_VERSION ?? "").trim() || "unknown"}`,
+      `API ${(env.MINDSTONE_ENGINE_API ?? "").trim() || "unknown"}`,
+      `limits ${(env.MINDSTONE_ENGINE_LIMITS ?? "").trim() || "unknown"}`,
+      `seccomp ${(env.MINDSTONE_ENGINE_SECCOMP ?? "").trim() || "unknown"}`,
+      `LSM ${(env.MINDSTONE_ENGINE_LSM ?? "").trim() || "unknown"}`,
+    ].join("; ");
+    check(checks, "info", "sandbox.engine", `The engine for per-agent sandboxes: ${shown}, as recorded at install, ${recordedAt}`, detail);
+  }
   if (options.agentSandbox?.installed === true) checks.push(...options.agentSandbox.checks);
   if (env.MINDSTONE_SANDBOX_TOKEN_FILE && !perAgentSandboxes) {
     const projectDir = (env.MINDSTONE_PROJECT_DIR || "").trim();

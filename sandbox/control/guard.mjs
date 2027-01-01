@@ -251,7 +251,7 @@ export function assertSpec(config, id, spec) {
   if (!/^[0-9a-f]{64}$/.test(spec.tokenSha256)) throw new GuardError("invalid_call", "the token hash isn't 64 lower-case hex");
   if (!/^[A-Za-z0-9_-]{43}$/.test(spec.egressCredential)) throw new GuardError("invalid_call", "the egress credential isn't 43 base64url characters");
   if (spec.project === true && (config.projectDir === "" || id !== config.projectAgentSandboxId)) {
-    throw new GuardError("project_not_allowed", "the project folder is mounted only for the agent the host approved");
+    throw new GuardError("project_not_allowed", "the project folder is mounted only for the agent the host approved (MINDSTONE_PROJECT_AGENT); if that agent is the default agent by another name, re-run the installer with --project-agent default");
   }
   const tmpfsMb = limits.workspaceMb + TMP_MB + SHM_MB + (spec.project === true ? config.scratchMb : 0);
   if (tmpfsMb + EXEC_SERVER_MB > limits.memoryMb) {

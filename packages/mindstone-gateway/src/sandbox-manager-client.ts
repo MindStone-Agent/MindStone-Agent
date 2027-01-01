@@ -112,6 +112,11 @@ export function sandboxCeiling(env: NodeJS.ProcessEnv): number {
 /** The project agent's sandbox id (v1.2 2.4.5, R29): named in the environment, with a project folder; none otherwise. */
 export function projectSandboxId(env: NodeJS.ProcessEnv, config: MindStoneConfig | undefined): string | undefined {
   const name = (env.MINDSTONE_PROJECT_AGENT ?? "").trim();
+  // A name that is now the default agent's alias (plan v2.2 2.24 A1): the guard and the manager approved the raw name, and
+  // the gateway names the alias's sandbox "default", so no sandbox it asks for could have the folder. None is asked for
+  // with the project (fail closed: the folder is mounted nowhere), and doctor's DR3 says to re-run the installer with
+  // --project-agent default, which writes the name the gateway uses.
+  if (name && sandboxAgentName(config, name) !== name) return undefined;
   return name && (env.MINDSTONE_PROJECT_DIR ?? "").trim() ? configuredAgentSandboxId(sandboxAgentName(config, name)) : undefined;
 }
 

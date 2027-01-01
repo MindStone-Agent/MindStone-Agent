@@ -79,6 +79,10 @@ PROJECT="${PROJECT:-mindstone-stack}"
 [[ "${PROJECT}" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "not a compose project name: ${PROJECT}"
 GATEWAY_PORT="$(envval MINDSTONE_GATEWAY_PORT)"; GATEWAY_PORT="${GATEWAY_PORT:-19789}"
 CONSOLE_PORT="$(envval CONSOLE_PORT)"; CONSOLE_PORT="${CONSOLE_PORT:-3080}"
+# compose.yml alone, whatever COMPOSE_FILE in .env lists: this updater only copies from, runs in and reads the image of
+# the running gateway and mongodb containers, which Compose finds by the project's and the service's labels. With
+# per-agent sandboxes (#396) the stack's other files (compose.agent-sandboxes.yml among them) are the installer's, which
+# this updater runs (step 7), G11's compose check included.
 dc() { docker compose -p "${PROJECT}" --project-directory "${DIR}" -f "${DIR}/compose.yml" "$@"; }
 
 # --- JSON helpers (python3, no shell interpolation into JSON).
@@ -434,8 +438,9 @@ mkdir -p "${BK}/files"
 # A backup that couldn't be finished is taken out again, leaving only the run's log (#453): it must never
 # count as one of the kept backups and push a complete one out.
 drop_partial_backup() { rm -rf -- "${BK}/files" "${BK}/mongodb.archive.gz"; rm -f -- "${BK}"/*.tgz; }
-# The project folder's files (#613) too: a rollback re-runs the installer, which writes them again from .env.
-for f in .env gateway.env console.env search.env compose.yml compose.override.yml compose.project.yml compose.project-caseless.yml librechat.yaml updater/updater.conf; do
+# The project folder's files (#613) and per-agent sandboxes' overlay (#396) too: a rollback re-runs the installer, which
+# writes them again from .env.
+for f in .env gateway.env console.env search.env compose.yml compose.override.yml compose.project.yml compose.project-caseless.yml compose.agent-sandboxes.yml librechat.yaml updater/updater.conf; do
   [[ -f "${DIR}/${f}" ]] && cp -p "${DIR}/${f}" "${BK}/files/$(printf '%s' "${f}" | tr '/' '_')"
 done
 chmod -R go-rwx "${BK}/files"

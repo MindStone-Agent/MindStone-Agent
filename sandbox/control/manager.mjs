@@ -176,7 +176,7 @@ export function checkRequest(config, body) {
   if (problem) throw new ManagerError(422, "limits_inconsistent", problem);
   // R10, R29: the project folder only for the agent the host approved, and only when it did.
   if (spec.project && (config.projectAgentSandboxId === "" || id !== config.projectAgentSandboxId)) {
-    throw new ManagerError(422, "project_not_allowed", "the project folder is mounted only for the agent the host approved");
+    throw new ManagerError(422, "project_not_allowed", "the project folder is mounted only for the agent the host approved (MINDSTONE_PROJECT_AGENT); if that agent is the default agent by another name, re-run the installer with --project-agent default");
   }
   return { action, id, spec, maxRunning: body.maxRunning, generation: body.generation };
 }

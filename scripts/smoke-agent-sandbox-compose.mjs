@@ -17,8 +17,14 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, posix } from "node:path";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+// The rules the installer's G11 check runs (S5b), imported so there is one copy: G1, G7's socket rule, G9 and their
+// helpers.
+import {
+  GUARD, MANAGER, SOCKET_TARGET, checkDockerSocket, checkG1, checkG9, guardSocketMounts, guardVolumeName, holders, isGuardSocket,
+  mounts, names, normPath, reachesEngine, same, services, show, sorted,
+} from "./agent-sandbox-compose-rules.mjs";
 
 const ROOT = process.cwd();
 const DEPLOY = join(ROOT, "deploy/docker");
@@ -28,8 +34,6 @@ const PROJECT_OVERLAYS = ["compose.project.yml", "compose.project-caseless.yml"]
 const WORK = mkdtempSync(join(tmpdir(), "mindstone-agent-sandbox-compose."));
 process.on("exit", () => rmSync(WORK, { recursive: true, force: true }));
 
-const GUARD = "sandbox-guard";
-const MANAGER = "sandbox-manager";
 const NEEDS = "run install-stack.sh --agent-sandboxes";
 // Every ${...:?} the overlay reads, as the installer writes them to .env. The build contexts are this tree, so nothing
 // is fetched.
@@ -89,38 +93,8 @@ function row(id, text, problems) {
   }
 }
 
-const show = (v) => JSON.stringify(v);
-const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-const sorted = (a) => [...a].sort();
-const names = (x) => (x == null ? [] : Array.isArray(x) ? x.map(String) : Object.keys(x));
-const services = (c) => Object.entries(c.services ?? {});
-const mounts = (s) => s?.volumes ?? [];
-const guardVolumeName = (c) => `${c.name}_guard-socket`;
-// A mount reaches the guard's socket folder when it names the guard-socket volume, or any volume that resolves to the
-// same engine volume (its name: is <project>_guard-socket).
-const isGuardSocket = (c, m) => m?.type === "volume" && typeof m.source === "string" && (m.source === "guard-socket" || c.volumes?.[m.source]?.name === guardVolumeName(c));
-// S2-2: what reaches the engine is decided by containment, not by path text (smoke-sandbox.sh's socket rows use the
-// same rule). A host path reaches the engine when it equals, contains or is inside one of the engine's paths: its
-// sockets, its data and state folders, containerd's (whose socket is as much root on the host), and the guard's own socket source (MINDSTONE_DOCKER_SOCKET, when the installer
-// names another). `/` contains all of them, and a rootless engine's data (~/.local/share/docker) counts wherever it is.
-// A mount's host paths are a bind's source and, for a volume, its device when the volume is a local bind
-// (driver_opts o=bind). So /var/run, /run, / and a volume bound to /run are caught, not only a path spelling docker.sock.
-const ENGINE_PATHS = ["/var/run/docker.sock", "/run/docker.sock", "/var/lib/docker", "/run/docker", "/var/run/docker", "/run/containerd", "/var/run/containerd", "/var/lib/containerd"];
-const SOCKET_TARGET = "/var/run/docker.sock";
-const normPath = (p) => posix.normalize(String(p)).replace(/(.)\/+$/, "$1");
-const within = (outer, inner) => outer === "/" || inner === outer || inner.startsWith(`${outer}/`);
-const guardSocketSource = (c) => mounts(c.services?.[GUARD]).find((m) => m.type === "bind" && m.target === SOCKET_TARGET)?.source;
-const enginePaths = (c) => [...ENGINE_PATHS, guardSocketSource(c)].filter((p) => typeof p === "string" && p.startsWith("/")).map(normPath);
-const reachesEnginePath = (c, p) => {
-  if (typeof p !== "string" || !p.startsWith("/")) return false;
-  const h = normPath(p);
-  return h === "/" || /(^|\/)\.local\/share\/docker(\/|$)/.test(h) || enginePaths(c).some((e) => within(h, e) || within(e, h));
-};
-const bindDevice = (v) => (String(v?.driver_opts?.o ?? "").split(",").some((o) => ["bind", "rbind"].includes(o.trim())) ? v.driver_opts.device : undefined);
-const hostPaths = (c, m) => (m?.type === "bind" ? [m.source] : m?.type === "volume" ? [bindDevice(c.volumes?.[m.source])] : []).filter((p) => typeof p === "string");
-const reachesEngine = (c, m) => hostPaths(c, m).some((p) => reachesEnginePath(c, p));
-const holders = (c, test) => sorted(services(c).filter(([, s]) => mounts(s).some(test)).map(([n]) => n));
-const guardSocketMounts = (c, name) => mounts(c.services?.[name]).filter((m) => isGuardSocket(c, m));
+// What reaches the engine (S2-2's containment rule), G1 and G9 are scripts/agent-sandbox-compose-rules.mjs's, imported
+// above; the rows below only call them.
 const noNewPrivileges = (s) => (s?.security_opt ?? []).some((o) => /^no-new-privileges(?:[:=]true)?$/.test(o));
 const hardened = (s) => [
   s.read_only !== true && "the root is writable",
@@ -130,12 +104,6 @@ const hardened = (s) => [
   !noNewPrivileges(s) && `security_opt ${show(s.security_opt)}`,
 ];
 
-// G1: the set of services that mount the volume is exactly the guard and the manager, over every service.
-function checkG1(c) {
-  const h = holders(c, (m) => isGuardSocket(c, m));
-  return same(h, [GUARD, MANAGER]) ? [] : [`mounted by ${show(h)}`];
-}
-
 // G7, as [text, problems] rows, so the override run can check the same.
 function checkG7(c) {
   const g = c.services?.[GUARD];
@@ -143,7 +111,6 @@ function checkG7(c) {
   const env = g.environment ?? {};
   const target = guardSocketMounts(c, GUARD)[0]?.target;
   const sock = env.MINDSTONE_GUARD_SOCKET;
-  const dockerHolders = holders(c, (m) => reachesEngine(c, m));
   return [
     ["the guard's user is exactly 65534:65534", g.user === "65534:65534" ? [] : [`user ${show(g.user)}`]],
     ["the guard's groups are exactly the docker socket's gid and the guard socket's gid",
@@ -156,41 +123,8 @@ function checkG7(c) {
         ? [] : [`mount ${show(target)}, MINDSTONE_GUARD_SOCKET ${show(sock)}`]],
     ["the guard's environment has no NODE_OPTIONS or NODE_UNIQUE_ID, and it reads no env file",
       [...["NODE_OPTIONS", "NODE_UNIQUE_ID"].filter((k) => k in env).map((k) => `${k} is set`), g.env_file?.length && `env_file ${show(g.env_file)}`]],
-    ["the Docker socket is mounted only in sandbox-guard", same(dockerHolders, [GUARD]) ? [] : [`mounted by ${show(dockerHolders)}`]],
+    ["the Docker socket is mounted only in sandbox-guard", checkDockerSocket(c)],
   ];
-}
-
-// G9: nothing reaches the guard's or the manager's namespaces, the host's, or the engine another way. The one mount
-// that may reach the engine is the guard's own socket bind (G7 pins it: the only holder, exactly that bind); every other
-// mount of every service, and every volume, is checked by containment (S2-2).
-function checkG9(c) {
-  const bad = [];
-  const at = guardVolumeName(c);
-  for (const [name, s] of services(c)) {
-    if (s.volumes_from?.length) bad.push(`${name} has volumes_from ${show(s.volumes_from)}`);
-    for (const key of ["pid", "ipc", "network_mode"]) {
-      const v = String(s[key] ?? "");
-      if (/^(service|container):/.test(v)) bad.push(`${name} has ${key}: ${v}`);
-    }
-    for (const key of ["pid", "ipc", "network_mode", "uts", "userns_mode", "cgroup"]) if (s[key] === "host") bad.push(`${name} has ${key}: host`);
-    if (s.privileged) bad.push(`${name} is privileged`);
-    if (s.devices?.length) bad.push(`${name} has devices ${show(s.devices)}`);
-    if (s.cap_add?.length) bad.push(`${name} has cap_add ${show(s.cap_add)}`);
-    for (const m of mounts(s)) {
-      if (name === GUARD && m.type === "bind" && m.target === SOCKET_TARGET) continue;
-      for (const p of hostPaths(c, m)) {
-        if (reachesEnginePath(c, p)) bad.push(m.type === "bind" ? `${name} binds ${p}` : `${name} mounts volume ${m.source}, a bind of ${p}`);
-      }
-    }
-  }
-  for (const [key, v] of Object.entries(c.volumes ?? {})) {
-    if (key !== "guard-socket" && v?.name === at) bad.push(`volume ${key} is named ${at}`);
-    const device = bindDevice(v);
-    if (typeof device === "string" && reachesEnginePath(c, device)) bad.push(`volume ${key} binds ${device}`);
-  }
-  const own = c.volumes?.["guard-socket"];
-  if (!own || own.name !== at || own.external) bad.push(`guard-socket itself is ${show(own)}, not the stack's own ${at}`);
-  return bad;
 }
 
 // The folders a Dockerfile's RUN lines make with `install -d` (owner, group, mode) or `mkdir` (existence only).
