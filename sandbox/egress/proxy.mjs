@@ -241,6 +241,7 @@ export function parseNetworkMap(parsed) {
 // new inode, so a same-size file written within the same mtime tick is still read.
 function makeFileReader(file, parse, empty, describe) {
   let cached = { mtimeMs: -1, size: -1, ino: -1, value: empty() };
+  let lastFailure = "";
   return () => {
     let stats;
     try { stats = statSync(file); } catch {
@@ -248,13 +249,19 @@ function makeFileReader(file, parse, empty, describe) {
       return cached.value;
     }
     if (stats.mtimeMs === cached.mtimeMs && stats.size === cached.size && stats.ino === cached.ino) return cached.value;
-    let value = empty();
+    let value;
     try {
       value = parse(JSON.parse(readFileSync(file, "utf8")));
-      log(describe.read(value));
     } catch (error) {
-      log(describe.unreadable(error));
+      // Refused meanwhile, and read again on the next call: a read that failed once (no descriptor left, a file
+      // half there) isn't remembered as the file's content.
+      if (error.message !== lastFailure) log(describe.unreadable(error));
+      lastFailure = error.message;
+      cached = { mtimeMs: -1, size: -1, ino: -1, value: empty() };
+      return cached.value;
     }
+    lastFailure = "";
+    log(describe.read(value));
     cached = { mtimeMs: stats.mtimeMs, size: stats.size, ino: stats.ino, value };
     return value;
   };
@@ -272,7 +279,7 @@ function makeAllowListReader(file) {
 
 function makeNetworkMapReader(file) {
   return makeFileReader(file, parseNetworkMap, () => new Map(), {
-    missing: () => ({ event: "network_map", networks: 0, note: "no network map: in per-agent mode every connection is refused" }),
+    missing: () => ({ event: "network_map", networks: 0, note: "no network map (shared mode, or none written yet): in per-agent mode every connection is refused" }),
     read: (value) => ({ event: "network_map", networks: value.size }),
     unreadable: (error) => ({ event: "network_map", networks: 0, note: `the network map could not be read (${error.message}): in per-agent mode every connection is refused` }),
   });
@@ -303,12 +310,18 @@ const sha256 = (value) => createHash("sha256").update(value).digest();
  * the credential must be that sandbox's, with its id as the user. Returns { id, list, credentialSha256 } or
  * { status, refused }. Shared mode (a version 1 file) returns { list } for every connection.
  */
-export function identify(allow, networkMap, localAddress, authorization) {
-  if (allow.version !== 2) return { list: allow.list };
+export function identify(allow, readNetworkMap, localAddress, authorization) {
   const arrival = arrivalAddress(localAddress);
-  const id = arrival === undefined ? undefined : networkMap.get(arrival);
-  const entry = id === undefined ? undefined : allow.sandboxes.get(id);
-  if (!entry) return { status: 403, refused: "this connection didn't arrive on a sandbox's network the proxy knows" };
+  if (allow.version !== 2) {
+    // A version 1 file (shared mode) never serves a sandbox's own network: the install list never reaches a sandbox
+    // per agent, even if the gateway went back to writing version 1.
+    if (arrival !== undefined && readNetworkMap().has(arrival)) return { status: 403, refused: "this is a sandbox's own network, and the allow-list file isn't per-agent: nothing is answered from the install list" };
+    return { list: allow.list };
+  }
+  const id = arrival === undefined ? undefined : readNetworkMap().get(arrival);
+  if (id === undefined) return { status: 403, refused: "this connection didn't arrive on a sandbox's network the proxy knows" };
+  const entry = allow.sandboxes.get(id);
+  if (!entry) return { status: 403, refused: "this sandbox has no allow-list entry yet" };
   const credentials = basicCredentials(authorization);
   const matches = credentials !== undefined && credentials.user === id && credentials.password.length > 0
     && timingSafeEqual(sha256(credentials.password), Buffer.from(entry.credentialSha256, "hex"));
@@ -403,7 +416,7 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, networkMa
     if (req.url?.startsWith("/")) {
       if (req.url === "/healthz" && req.method === "GET") {
         const allow = readAllowList();
-        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(allow.version === 2 ? { ok: true, version: 2, sandboxes: allow.sandboxes.size } : { ok: true, entries: allow.list.exact.size + allow.list.suffixes.size }));
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(allow.version === 2 ? { ok: true, version: 2 } : { ok: true, entries: allow.list.exact.size + allow.list.suffixes.size }));
       } else res.writeHead(404).end();
       return;
     }
@@ -415,7 +428,7 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, networkMa
       return;
     }
     const allow = readAllowList();
-    const who = identify(allow, readNetworkMap(), req.socket.localAddress, req.headers["proxy-authorization"]);
+    const who = identify(allow, readNetworkMap, req.socket.localAddress, req.headers["proxy-authorization"]);
     if (who.refused) {
       log({ kind: "http", sandbox: who.id, decision: "refused", reason: who.refused });
       res.writeHead(who.status, { "content-type": "text/plain", ...(who.status === 407 ? { "proxy-authenticate": 'Basic realm="mindstone-egress"' } : {}) }).end(`Refused by the sandbox's egress proxy: ${who.refused}\n`);
@@ -472,9 +485,11 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, networkMa
   server.on("connect", async (req, client, head) => {
     const started = Date.now();
     const allow = readAllowList();
-    const who = identify(allow, readNetworkMap(), client.localAddress, req.headers["proxy-authorization"]);
+    const who = identify(allow, readNetworkMap, client.localAddress, req.headers["proxy-authorization"]);
     const refuse = (status, reason, fields = {}) => {
       log({ kind: "connect", sandbox: who.id, decision: "refused", reason, ...fields });
+      // Closed from here within seconds, whatever the client does with its side: a refused socket holds nothing.
+      client.setTimeout(5_000, () => client.destroy());
       const challenge = status.startsWith("407") ? 'proxy-authenticate: Basic realm="mindstone-egress"\r\n' : "";
       client.end(`HTTP/1.1 ${status}\r\ncontent-type: text/plain\r\n${challenge}connection: close\r\n\r\nRefused by the sandbox's egress proxy: ${reason}\n`);
     };

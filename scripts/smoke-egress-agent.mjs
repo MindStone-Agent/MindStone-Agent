@@ -9,7 +9,7 @@
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { connect } from "node:net";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -166,11 +166,53 @@ try {
   // --- EG10: the neutral refusal; shared mode keeps version 1 and today's text. ---
   r = await tunnel(NET_A, P4, "crates.io", basic(A, CRED_A));
   check("EG10", "a domain off the sandbox's list gets the neutral refusal, naming the proposal block", r.status === 403 && r.head.includes("crates.io is not on this sandbox's allow-list. Ask for it with a mindstone-network-proposal block naming crates.io") && !/owner can approve/i.test(r.head), r.head);
-  r = await tunnel(NET_A, PV1, "pypi.org");
+  r = await tunnel(NET_UNKNOWN, PV1, "pypi.org");
   check("EG10", "shared mode (a version 1 file): a domain on the list opens with no credential", r.status === 200, r.head);
   r.socket?.destroy();
-  r = await tunnel(NET_A, PV1, "crates.io");
+  r = await tunnel(NET_UNKNOWN, PV1, "crates.io");
   check("EG10", "shared mode keeps today's refusal text", r.status === 403 && /The owner can approve it/.test(r.head), r.head);
+  r = await tunnel(NET_A, PV1, "pypi.org");
+  check("EG4", "a version 1 file never serves a network mapped to a sandbox: the install list doesn't reach it (403)", r.status === 403 && /isn't per-agent/.test(r.head), r.head);
+
+  // --- A file that fails to read isn't remembered: fixed, it's read again (same size, time and inode). ---
+  chmodSync(MAP, 0o000);
+  r = await tunnel(NET_A, P4, "pypi.org", basic(A, CRED_A));
+  const whileUnreadable = r.status;
+  r.socket?.destroy();
+  chmodSync(MAP, 0o644);
+  r = await tunnel(NET_A, P4, "pypi.org", basic(A, CRED_A));
+  check("EG4", "a network map that can't be read refuses (403), and once readable again is read again", whileUnreadable === 403 && r.status === 200, `${whileUnreadable} then ${r.status}`);
+  r.socket?.destroy();
+
+  // --- A refused tunnel is closed by the proxy even when the client never closes its side. ---
+  const held403 = await new Promise((resolveHeld) => {
+    const socket = connect({ host: NET_UNKNOWN, port: P4 });
+    const started = Date.now();
+    socket.on("connect", () => socket.write("CONNECT pypi.org:443 HTTP/1.1\r\nhost: pypi.org:443\r\n\r\n"));
+    socket.on("data", () => {});
+    socket.on("end", () => {});
+    socket.on("error", () => {});
+    socket.on("close", () => resolveHeld(Date.now() - started));
+    setTimeout(() => { socket.destroy(); resolveHeld(-1); }, 9000);
+  });
+  check("EG4", "a refused tunnel whose client never closes its side is closed by the proxy within seconds", held403 > 0 && held403 < 8000, `${held403} ms`);
+
+  // --- Each request on a kept-alive connection is identified again. ---
+  const twice = await new Promise((resolveTwice) => {
+    const socket = connect({ host: NET_A, port: P4 });
+    let data = "";
+    socket.on("data", (chunk) => { data += chunk.toString("latin1"); });
+    socket.on("close", () => resolveTwice(data));
+    socket.on("error", () => resolveTwice(data));
+    socket.on("connect", () => socket.write(`GET http://pypi.org/a HTTP/1.1\r\nhost: pypi.org\r\nproxy-authorization: ${basic(A, CRED_A)}\r\n\r\nGET http://pypi.org/b HTTP/1.1\r\nhost: pypi.org\r\nconnection: close\r\n\r\n`));
+    setTimeout(() => { socket.destroy(); }, 5000);
+  });
+  const statuses = [...twice.matchAll(/HTTP\/1\.1 (\d{3})/g)].map((m) => m[1]);
+  check("EG5", "on one kept-alive connection, a second request without the credential is refused 407", statuses.join() === "200,407", statuses.join());
+
+  // --- The health check gives no count of sandboxes. ---
+  const health = await fetch(`http://127.0.0.1:${P4}/healthz`).then((x) => x.json());
+  check("EG10", "per-agent mode's health answer names no count of sandboxes", health.ok === true && health.version === 2 && !("sandboxes" in health), JSON.stringify(health));
 
   // --- EG11: the same sandbox from ::ffff:127.0.0.1 and from 127.0.0.1 (covered above on both listeners). ---
   const a6 = await tunnel(NET_A, P6, "pypi.org", basic(A, CRED_A));
@@ -205,6 +247,10 @@ try {
   check("EG10", "B's tunnel survived all three", !openB.socket.destroyed, "closed");
   openB.socket.destroy();
   replace(ALLOW, allowV2());
+  const shared = await tunnel(NET_UNKNOWN, PV1, "pypi.org");
+  replace(ALLOW_V1, allowV2());
+  check("EG10", "a shared-mode tunnel is closed when the file turns per-agent", shared.status === 200 && await closed(shared.socket), "still open");
+  replace(ALLOW_V1, { allow: ["pypi.org"] });
 
   // --- The proxy's log: every decision is there, and no credential ever is. ---
   const secrets = [CRED_A, CRED_B, basic(A, CRED_A).slice(6), basic(B, CRED_B).slice(6)];
@@ -215,44 +261,48 @@ try {
     const core = await import(process.env.CORE_MODULE);
     const data = join(WORK, "data");
     mkdirSync(join(data, "admin"), { recursive: true });
-    check("EG1", "the store reads no file as empty lists", JSON.stringify(core.readSandboxEgress(data)) === JSON.stringify({ version: 1, agents: {}, owners: {} }));
+    check("ST", "the store reads no file as empty lists", JSON.stringify(core.readSandboxEgress(data)) === JSON.stringify({ version: 1, agents: {}, owners: {} }));
     const written = core.writeSandboxEgress(data, { version: 1, agents: { [A]: ["PyPI.org", "not a domain", "pypi.org"], [B]: ["crates.io"], "default": ["x.org"] }, owners: { "user:alice": ["registry.npmjs.org"] } });
     const back = core.readSandboxEgress(data);
-    check("EG1", "the store writes whole and reads back normalised: ids only, domain names only, no repeats", JSON.stringify(back) === JSON.stringify(written) && JSON.stringify(back.agents) === JSON.stringify({ [A]: ["pypi.org"], [B]: ["crates.io"] }), JSON.stringify(back));
-    check("EG1", "the store's file is mode 0600", (statSync(core.sandboxEgressPath(data)).mode & 0o777) === 0o600, (statSync(core.sandboxEgressPath(data)).mode & 0o777).toString(8));
+    check("ST", "the store writes whole and reads back normalised: ids only, domain names only, no repeats", JSON.stringify(back) === JSON.stringify(written) && JSON.stringify(back.agents) === JSON.stringify({ [A]: ["pypi.org"], [B]: ["crates.io"] }), JSON.stringify(back));
+    check("ST", "the store's file is mode 0600", (statSync(core.sandboxEgressPath(data)).mode & 0o777) === 0o600, (statSync(core.sandboxEgressPath(data)).mode & 0o777).toString(8));
     const config = { sandbox: { egress: { allow: ["github.com"] } } };
     const caList = core.effectiveSandboxEgress({ config, lists: back, sandboxId: B });
-    check("EG2", "a configured agent's list is the install list plus its own", JSON.stringify(caList) === JSON.stringify(["github.com", "crates.io"]), JSON.stringify(caList));
+    check("ST", "a configured agent's list is the install list plus its own", JSON.stringify(caList) === JSON.stringify(["github.com", "crates.io"]), JSON.stringify(caList));
     const uaList = core.effectiveSandboxEgress({ config, lists: back, sandboxId: A, ownerKey: "user:alice" });
-    check("EG2", "a User agent's list is its owner's plus its own, and never the install list (PQ20)", JSON.stringify(uaList) === JSON.stringify(["registry.npmjs.org", "pypi.org"]) && !uaList.includes("github.com"), JSON.stringify(uaList));
-    check("EG2", "a User agent with no owner list gets only its own", JSON.stringify(core.effectiveSandboxEgress({ config, lists: back, sandboxId: A })) === JSON.stringify(["pypi.org"]));
-    check("EG2", "an id that isn't a sandbox id gets nothing", core.effectiveSandboxEgress({ config, lists: back, sandboxId: "default" }).length === 0);
+    check("ST", "a User agent's list is its owner's plus its own, and never the install list (PQ20)", JSON.stringify(uaList) === JSON.stringify(["registry.npmjs.org", "pypi.org"]) && !uaList.includes("github.com"), JSON.stringify(uaList));
+    check("ST", "a User agent with no owner list gets only its own", JSON.stringify(core.effectiveSandboxEgress({ config, lists: back, sandboxId: A })) === JSON.stringify(["pypi.org"]));
+    check("ST", "an id that isn't a sandbox id gets nothing", core.effectiveSandboxEgress({ config, lists: back, sandboxId: "default" }).length === 0);
     const linkData = join(WORK, "linked");
     mkdirSync(join(linkData, "admin"), { recursive: true });
     symlinkSync(core.sandboxEgressPath(data), core.sandboxEgressPath(linkData));
     let code = "";
     try { core.readSandboxEgress(linkData); } catch (error) { code = error.code; }
-    check("EG1", "the store refuses a file that is a link (unsafe), never following it", code === "unsafe", code);
+    check("ST", "the store refuses a file that is a link (unsafe), never following it", code === "unsafe", code);
     writeFileSync(core.sandboxEgressPath(data), "{not json");
     code = "";
     try { core.readSandboxEgress(data); } catch (error) { code = error.code; }
-    check("EG1", "the store refuses a file that isn't JSON (unreadable)", code === "unreadable", code);
+    check("ST", "the store refuses a file that isn't JSON (unreadable)", code === "unreadable", code);
     writeFileSync(core.sandboxEgressPath(data), JSON.stringify({ version: 2, agents: {} }));
     code = "";
     try { core.readSandboxEgress(data); } catch (error) { code = error.code; }
-    check("EG1", "the store refuses a version it doesn't read (unreadable)", code === "unreadable", code);
-  } else fail("EG1", "the core build's store is present (CORE_MODULE)", "not set");
+    check("ST", "the store refuses a version it doesn't read (unreadable)", code === "unreadable", code);
+    const before = readFileSync(core.sandboxEgressPath(data), "utf8");
+    code = "";
+    try { core.writeSandboxEgress(data, { version: 1, agents: {}, owners: {} }); } catch (error) { code = error.code; }
+    check("ST", "the store never replaces a file it can't read: the write is refused, the file unchanged", code === "unreadable" && readFileSync(core.sandboxEgressPath(data), "utf8") === before, code);
+  } else fail("ST", "the core build's store is present (CORE_MODULE)", "not set");
 
   // --- The gateway's sync, version 2, read by the proxy. ---
   if (process.env.SYNC_MODULE) {
     const { startEgressAllowSync, egressAllowFileBodyV2 } = await import(process.env.SYNC_MODULE);
     const body = JSON.parse(egressAllowFileBodyV2([
-      { id: B, credentialSha256: hex(CRED_B), allow: ["registry.npmjs.org"] },
       { id: A, credentialSha256: hex(CRED_A), allow: ["pypi.org"] },
+      { id: B, credentialSha256: hex(CRED_B), allow: ["registry.npmjs.org"] },
       { id: "default", credentialSha256: hex("x"), allow: ["x.org"] },
       { id: C, credentialSha256: "not-hex", allow: ["x.org"] },
     ]));
-    check("EG10", "the sync's version 2 body has each sandbox by id, in order, and leaves out entries of another form", body.version === 2 && JSON.stringify(Object.keys(body.sandboxes)) === JSON.stringify([B, A].sort()) && Object.keys(body.sandboxes).length === 2 && !("allow" in body), JSON.stringify(body));
+    check("SY", "the sync's version 2 body has each sandbox by id, in order, and leaves out entries of another form", body.version === 2 && JSON.stringify(Object.keys(body.sandboxes)) === JSON.stringify([B, A].sort()) && Object.keys(body.sandboxes).length === 2 && !("allow" in body), JSON.stringify(body));
     const syncFile = join(WORK, "synced-allow.json");
     const sync = startEgressAllowSync({ file: syncFile, load: () => ({ config: { sandbox: { egress: { allow: ["github.com"] } } } }), intervalMs: 60_000, log: () => {}, perAgent: () => [{ id: A, credentialSha256: hex(CRED_A), allow: ["pypi.org"] }] });
     sync.stop();
@@ -260,13 +310,13 @@ try {
     proxies.push(synced);
     r = await tunnel(NET_A, BASE + 95, "pypi.org", basic(A, CRED_A));
     const refused = await tunnel(NET_A, BASE + 95, "github.com", basic(A, CRED_A));
-    check("EG10", "the proxy reads the sync's version 2 file: A's list opens, and the install list doesn't reach A", r.status === 200 && refused.status === 403, `${r.status} ${refused.status}`);
+    check("SY", "the proxy reads the sync's version 2 file: A's list opens, and the install list doesn't reach A", r.status === 200 && refused.status === 403, `${r.status} ${refused.status}`);
     r.socket?.destroy();
     const v1File = join(WORK, "synced-v1.json");
     const v1 = startEgressAllowSync({ file: v1File, load: () => ({ config: { sandbox: { egress: { allow: ["github.com"] } } } }), intervalMs: 60_000, log: () => {} });
     v1.stop();
-    check("EG10", "without per-agent mode the sync still writes version 1", readFileSync(v1File, "utf8") === `${JSON.stringify({ allow: ["github.com"] })}\n`, readFileSync(v1File, "utf8"));
-  } else fail("EG10", "the gateway build's sync is present (SYNC_MODULE)", "not set");
+    check("SY", "without per-agent mode the sync still writes version 1", readFileSync(v1File, "utf8") === `${JSON.stringify({ allow: ["github.com"] })}\n`, readFileSync(v1File, "utf8"));
+  } else fail("SY", "the gateway build's sync is present (SYNC_MODULE)", "not set");
 } catch (error) {
   fail("EG", "the smoke stopped on an error", error.stack);
 } finally {

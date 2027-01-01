@@ -35,7 +35,7 @@ fi
 # number of {AND} parts)
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
-R17 the list chosen by the credential's user, not the network|FAIL EG6 (0.0.0.0) A's credential on B's network is refused 407, and A's list isn't used|sandbox/egress/proxy.mjs|  const id = arrival === undefined ? undefined : networkMap.get(arrival);|  const id = basicCredentials(authorization)?.user;
+R17 the list chosen by the credential's user, not the network|FAIL EG6 (0.0.0.0) A's credential on B's network is refused 407, and A's list isn't used|sandbox/egress/proxy.mjs|  const id = arrival === undefined ? undefined : readNetworkMap().get(arrival);|  const id = basicCredentials(authorization)?.user;
 R17 the credential check skipped|FAIL EG5 (::) a missing credential is refused 407, with a Basic challenge|sandbox/egress/proxy.mjs|  if (!matches) return { status: 407,|  if (false) return { status: 407,
 R17 the user not checked against the network's sandbox|FAIL EG7 (::) a user that isn't the network's sandbox is refused 407, even with that network's credential|sandbox/egress/proxy.mjs| && credentials.user === id && | && 
 S3 the id alone opens the list|FAIL S3 (::) the id alone (A's id, no password) never opens A's list: 407|sandbox/egress/proxy.mjs|credentials.password.length > 0\n    && timingSafeEqual(sha256(credentials.password), Buffer.from(entry.credentialSha256, "hex"));|true;
@@ -50,6 +50,9 @@ revocation ignores a new credential|FAIL EG10 A made again with another credenti
 revocation ignores the sandbox's own list|FAIL EG10 a domain taken off A's list closes A's open tunnel to it|sandbox/egress/proxy.mjs|hostAllowed(entry.host, sandbox.list);|true;
 no Basic challenge on a tunnel|FAIL EG5 (::) a missing credential is refused 407, with a Basic challenge|sandbox/egress/proxy.mjs|const challenge = status.startsWith("407") ? |const challenge = false ? 
 the credential forwarded upstream|FAIL EG5 the forwarded request carries no Proxy-Authorization|sandbox/egress/proxy.mjs|["proxy-connection", "proxy-authorization", "connection",|["proxy-connection", "connection",
+a failed read is remembered|FAIL EG4 a network map that can't be read refuses (403), and once readable again is read again|sandbox/egress/proxy.mjs|      cached = { mtimeMs: -1, size: -1, ino: -1, value: empty() };\n      return cached.value;|      cached = { mtimeMs: stats.mtimeMs, size: stats.size, ino: stats.ino, value: empty() };\n      return cached.value;
+a version 1 file serves a mapped network|FAIL EG4 a version 1 file never serves a network mapped to a sandbox: the install list doesn't reach it (403)|sandbox/egress/proxy.mjs|    if (arrival !== undefined && readNetworkMap().has(arrival)) return|    if (false) return
+a refused tunnel stays open|FAIL EG4 a refused tunnel whose client never closes its side is closed by the proxy within seconds|sandbox/egress/proxy.mjs|      client.setTimeout(5_000, () => client.destroy());\n|
 EOT
 
 killed=0

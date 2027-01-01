@@ -90,8 +90,9 @@ export function readSandboxEgress(dataDir: string): SandboxEgressLists {
   let fd: number;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch {
-    throw new SandboxEgressStoreError("unsafe");
+  } catch (error) {
+    // A link put in its place after the lstat is ELOOP; anything else (no permission, no descriptor) is a read failure.
+    throw new SandboxEgressStoreError((error as NodeJS.ErrnoException).code === "ELOOP" ? "unsafe" : "unreadable");
   }
   let text: string;
   try {
@@ -120,8 +121,12 @@ export function readSandboxEgress(dataDir: string): SandboxEgressLists {
   return normalSandboxEgress(parsed);
 }
 
-/** Writes the lists whole (normalised), mode 0600. The caller holds the admin write lock. */
+/**
+ * Writes the lists whole (normalised), mode 0600. The caller holds the admin write lock. A file already there that this
+ * build can't read (a link, not a regular file, not JSON, another version) is refused, never replaced.
+ */
 export function writeSandboxEgress(dataDir: string, lists: SandboxEgressLists): SandboxEgressLists {
+  readSandboxEgress(dataDir);
   const normal = normalSandboxEgress(lists);
   writeFileAtomicSync(sandboxEgressPath(dataDir), `${JSON.stringify(normal, null, 2)}\n`, 0o600);
   return normal;

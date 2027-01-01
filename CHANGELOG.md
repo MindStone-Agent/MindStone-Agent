@@ -7,16 +7,16 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ## [Unreleased]
 
 ### Added
-- **The egress proxy per agent (#396; used once per-agent mode is installed).** In per-agent mode the gateway's allow-list file is version 2, one entry per sandbox with its credential's hash and its own list, and the sandbox manager's network map names the sandbox on each network.
+- **The egress proxy per agent (#396; nothing writes the version 2 file yet: the gateway's per-agent client supplies it in a later part).** In per-agent mode the gateway's allow-list file is version 2, one entry per sandbox with its credential's hash and its own list, and the sandbox manager's network map names the sandbox on each network.
   - **Which list.** The proxy picks a connection's sandbox by the network it arrives on (its address, an IPv4-mapped form made plain), then requires `Proxy-Authorization` with that sandbox's id as the user and its credential, then judges the target against that sandbox's list only.
   - **Refusals.** An address no sandbox has is refused (403). A missing or wrong credential, or a user that isn't the network's sandbox, is refused 407. The id alone never opens a list, and no connection is answered from another sandbox's list or the install list.
   - **Fair share.** Each sandbox gets at most 64 of the 256 open connections.
   - **Wording.** A domain off the list gets a neutral refusal naming the proposal block, since who approves depends on the agent.
   - **Revocation** closes a sandbox's open connections when a domain leaves its list, or its network or credential changes.
-  - **Shared mode** keeps version 1 and today's refusal text.
+  - **Shared mode** keeps version 1 and today's refusal text. A version 1 file never serves a network the sandbox manager has mapped to a sandbox (403), so the install list can't reach a sandbox per agent. A file that fails to read is read again on the next connection, not remembered, and a refused tunnel is closed within seconds whatever the client does.
   - **The lists.** `<dataDir>/admin/sandbox-egress.json` holds the per-agent and per-owner lists (core's sandbox egress store, read without following a link, written whole, mode 0600). A configured agent's list is the install list plus its own; a User agent's is its owner's plus its own, never the install list.
 
-  `npm run smoke:egress-agent` (EG1 to EG11) and `npm run smoke:egress-agent-mutation` check it.
+  `npm run smoke:egress-agent` (EG1 to EG11, and rows for the store and the sync) checks it, and `npm run smoke:egress-agent-mutation` breaks the proxy's rules one at a time.
 - **The sandbox manager, and the exec server's per-agent mode (#396; not started by anything yet).** `sandbox/control/manager.mjs` takes the gateway's sandbox requests on one route (`POST /v1/sandbox`, with its own token) and asks the engine guard for containers and networks. It holds no engine socket, and its image (`sandbox/control/Dockerfile.manager`) runs node on it directly, as a non-root user, with nothing else running in the container.
   - **What it refuses before it asks the guard anything:** every other path, method or token; an unknown key, or a body over 8 KB (64 KB for `retain`); an id that isn't a User agent's `ua-` id or a configured agent's `ca-` id; limits above the host's ceilings or past the memory rule; and the project folder for any agent but the one the host approved, or when the host approved none.
   - **One sandbox per id, kept current:** a running sandbox is kept only while its token hash, image, limits and project folder (contract version 3's label, against the host's approval) are the same. Otherwise it is removed and created again, and a stopped one is never restarted. Every action on one id runs in order. A failed create removes what that request made, and only when every object left for that id is one whose engine id the request got back.
