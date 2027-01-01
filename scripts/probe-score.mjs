@@ -661,3 +661,199 @@ export function consolidationMonotonicityProblems({ set, definition, core, read,
   }
   return problems;
 }
+
+// Cue probes (#199 part 2): a probe file (scripts/check-probe-files.mjs) asks each DEV case as the first measurement
+// asked it (the replay), with one declared variable changed (each condition), and with a matched placebo edit, twice
+// each (two passes), and records each answer's full table. The rules below decide, with numbers fixed before any probe
+// runs, whether a condition proves a cue. p_err is the probability, from an answer's full table, of the wrong answer
+// the item declares (`err`: a question and its value); an item's predicted direction says whether the variable should
+// make p_err rise (up) or fall (down).
+
+/** The replay must give the first measurement's answer: the same value, the probability within this. */
+export const PROBE_REPLAY_TOLERANCE = 0.01;
+/** Two passes of one (item, condition) agree: the same values, probabilities and p_err within this. */
+export const PROBE_STABILITY_TOLERANCE = 0.01;
+/** A variable moves p_err at least this far in the predicted direction on a case that counts. */
+export const CUE_MOVE_MIN = 0.15;
+/** ... while the placebo on the same case moves it at most this far. */
+export const CUE_PLACEBO_MAX = 0.05;
+/** No non-void case may move the other way by more than this. */
+export const CUE_REVERSE_MAX = 0.05;
+/** The fewest cases that must move. */
+export const CUE_MIN_CASES = 3;
+/** Kinds that change how a question is asked, not its words: their verdict is "structure", never a wording cue. */
+export const PROBE_STRUCTURE_KINDS = Object.freeze(["isolate", "state-add"]);
+/** Floating-point slack on the thresholds, so a value exactly at a threshold counts as meeting it. */
+const CUE_EPS = 1e-9;
+
+/** One question's full answer table from its raw wire answer: yes/no as { true, false }, a choice by its options. */
+export function probeAnswerTable(question, raw) {
+  if (question.type === "noul") return typeof raw?.noul === "number" ? { true: raw.noul, false: 1 - raw.noul } : undefined;
+  const table = raw?.probabilities;
+  if (!table || typeof table !== "object") return undefined;
+  const keys = question.type === "choice" ? question.criteria.map((o) => o.option) : question.criteria.map((_, level) => String(level));
+  return Object.fromEntries(keys.map((k) => [k, typeof table[k] === "number" ? table[k] : 0]));
+}
+
+/** p_err from an entry's full table ({ tables: { question: { option: p } } }), or undefined. */
+export function probeErrProbability(entry, err) {
+  const p = entry?.tables?.[err?.question]?.[String(err?.value)];
+  return typeof p === "number" ? p : undefined;
+}
+
+const sameProbeAnswers = (a, b, tolerance) => Boolean(a && b) && Object.keys(a).length === Object.keys(b).length
+  && Object.entries(a).every(([q, x]) => b[q] !== undefined && x?.value === b[q].value && Math.abs(x.probability - b[q].probability) <= tolerance + CUE_EPS);
+
+/**
+ * The controls of one family's run. `passes` are its two probe records; `round1(item)` is the first measurement's
+ * answers ({ question: { value, probability } }) for the item's base case, or undefined.
+ *   - replay: in every pass, every base item's replay gives the first measurement's answer (each question's value, its
+ *     probability within 0.01); one that doesn't, or has no first-measurement record, voids the family;
+ *   - stability: each (item, condition) answered in both passes gives the same values, probabilities within 0.01, and
+ *     p_err within 0.01; one that doesn't voids its item (for every condition);
+ *   - a family with more than a quarter of its base items void is inconclusive.
+ */
+export function probeControls(file, passes, round1) {
+  const baseItems = file.items.filter((i) => i.base);
+  const replay = { ok: true, failed: [] };
+  for (const item of baseItems) {
+    const want = round1(item);
+    for (const pass of passes) {
+      const got = pass?.items?.[item.id]?.replay?.answers;
+      if (!want || !sameProbeAnswers(got, want, PROBE_REPLAY_TOLERANCE)) {
+        replay.ok = false;
+        replay.failed.push(item.id);
+        break;
+      }
+    }
+  }
+  const voids = new Set();
+  for (const item of file.items) {
+    const err = item.err ?? file.err;
+    const conditions = [...new Set(passes.flatMap((p) => Object.keys(p?.items?.[item.id] ?? {})))];
+    for (const condition of conditions) {
+      const [a, b] = passes.map((p) => p?.items?.[item.id]?.[condition]);
+      if (a?.skipped && b?.skipped) continue;
+      const pa = err ? probeErrProbability(a, err) : 0;
+      const pb = err ? probeErrProbability(b, err) : 0;
+      if (passes.length < 2 || !sameProbeAnswers(a?.answers, b?.answers, PROBE_STABILITY_TOLERANCE) || pa === undefined || pb === undefined || Math.abs(pa - pb) > PROBE_STABILITY_TOLERANCE + CUE_EPS) {
+        voids.add(item.id);
+        break;
+      }
+    }
+  }
+  const voidBase = baseItems.filter((i) => voids.has(i.id)).length;
+  return { replay, voids, voidBase, baseItems: baseItems.length, inconclusive: voidBase * 4 > baseItems.length };
+}
+
+/**
+ * Each counterfactual condition's numbers and verdict (the rule is fixed before any probe runs). Over the family's
+ * non-void base items that have the condition (n):
+ *   1. the family's replays pass, and no more than a quarter of its base items are void;
+ *   2. on at least two thirds of the n cases, and on at least 3, the variable moves p_err by at least 0.15 in the
+ *      predicted direction while the placebo on the same case moves it by at most 0.05;
+ *   3. on at least half the n cases, the reading at the first measurement's bands changes in the predicted direction
+ *      (a finding appears or goes, or the wrong answer becomes certain or stops being certain);
+ *   4. no case moves the other way by more than 0.05.
+ * The verdict is "proven" when every line holds, "not proven" otherwise, "void" when the replays fail, "inconclusive"
+ * when too many items are void, and "structure" for a kind that changes how a question is asked (isolate, state-add):
+ * its numbers are printed, but it proves no wording cue. `caseOf(item, condition)` gives the case the condition asked
+ * (the base, or the item's edited case); `definition` and `core` read answers at the first measurement's bands.
+ */
+export function provenCue(file, passes, round1, { caseOf, definition, core }) {
+  const controls = probeControls(file, passes, round1);
+  const bands = consolidationBandsOf(definition);
+  const first = passes[0];
+  const reading = (entry, c) => {
+    if (!entry?.answers || !c) return undefined;
+    const r = readConsolidationCase({ definition: file.definition }, c, entry.answers, { definition, bands, core });
+    return r.outcome === "error" ? undefined : r;
+  };
+  const out = [];
+  for (const condition of file.conditions.filter((c) => c.kind !== "anchor" && c.kind !== "capability")) {
+    const items = file.items.filter((i) => i.base && !controls.voids.has(i.id) && first?.items?.[i.id]?.[condition.name]?.answers);
+    let hits = 0;
+    let flips = 0;
+    let readable = true;
+    let reverse = 0;
+    const rows = [];
+    for (const item of items) {
+      const err = item.err ?? file.err;
+      const direction = item.variants?.[condition.name]?.direction ?? item.directions?.[condition.name] ?? condition.direction;
+      const sign = direction === "up" ? 1 : -1;
+      const entries = { base: first.items[item.id].replay, variant: first.items[item.id][condition.name], placebo: first.items[item.id].placebo };
+      const [pBase, pVariant, pPlacebo] = [entries.base, entries.variant, entries.placebo].map((e) => probeErrProbability(e, err));
+      const moved = sign * (pVariant - pBase);
+      const placeboMove = Math.abs(pPlacebo - pBase);
+      const hit = moved >= CUE_MOVE_MIN - CUE_EPS && placeboMove <= CUE_PLACEBO_MAX + CUE_EPS;
+      if (hit) hits += 1;
+      if (moved < -CUE_REVERSE_MAX - CUE_EPS) reverse += 1;
+      const rBase = reading(entries.base, caseOf(item, "replay"));
+      const rVariant = reading(entries.variant, caseOf(item, condition.name));
+      let flip = null;
+      if (rBase && rVariant) {
+        const certainErr = (entry) => {
+          const a = entry.answers[err.question];
+          return Boolean(a) && a.value === err.value && a.probability >= bands[err.question];
+        };
+        const findingOf = (r) => (r.outcome === "finding" ? r.finding : null);
+        const [eBase, eVariant, fBase, fVariant] = [certainErr(entries.base), certainErr(entries.variant), findingOf(rBase), findingOf(rVariant)];
+        flip = sign > 0 ? (!eBase && eVariant) || (!fBase && Boolean(fVariant)) : (eBase && !eVariant) || (Boolean(fBase) && !fVariant);
+        if (flip) flips += 1;
+      } else readable = false;
+      rows.push({ id: item.id, direction, pBase, pVariant, pPlacebo, moved, placeboMove, hit, flip });
+    }
+    const n = items.length;
+    const structure = PROBE_STRUCTURE_KINDS.includes(condition.kind);
+    const lines = {
+      controls: controls.replay.ok && !controls.inconclusive,
+      moved: hits * 3 >= 2 * n && hits >= CUE_MIN_CASES,
+      flipped: readable && flips * 2 >= n,
+      noReverse: reverse === 0,
+    };
+    const verdict = !controls.replay.ok ? "void" : controls.inconclusive ? "inconclusive" : structure ? "structure" : Object.values(lines).every(Boolean) && n > 0 ? "proven" : "not proven";
+    out.push({ condition: condition.name, kind: condition.kind, n, hits, flips: readable ? flips : null, reverse, lines, verdict, rows });
+  }
+  return { controls, conditions: out };
+}
+
+/** The anchors' numbers (per anchor kind): how many, how often the answer to the err question was certain and right. */
+export function probeAnchorSummary(file, passes, definition) {
+  const out = {};
+  const band = (q) => definition.questions.find((x) => x.id === q)?.abstainBelow ?? 1;
+  for (const item of file.items.filter((i) => i.anchor)) {
+    const err = item.err ?? file.err;
+    const entry = passes[0]?.items?.[item.id]?.[file.conditions.find((c) => c.kind === "anchor")?.name];
+    const pRight = entry?.tables?.[err.question] ? 1 - probeErrProbability(entry, err) : undefined;
+    const s = (out[item.anchor.kind] ??= { n: 0, answered: 0, certainRight: 0, pRight: [] });
+    s.n += 1;
+    if (pRight === undefined) continue;
+    s.answered += 1;
+    s.pRight.push(pRight);
+    if (pRight >= band(err.question)) s.certainRight += 1;
+  }
+  for (const s of Object.values(out)) s.minRight = s.pRight.length ? Math.min(...s.pRight) : null;
+  return out;
+}
+
+/** A capability family's numbers: per condition and property, how often the note's answer was right, and certain. */
+export function probeCapabilitySummary(file, passes, band = 0.95) {
+  const out = [];
+  for (const condition of file.conditions.filter((c) => c.kind === "capability")) {
+    for (const q of condition.questions) {
+      const s = { condition: condition.name, question: q.id, property: q.label, n: 0, right: 0, certainRight: 0, meanRight: 0 };
+      for (const item of file.items) {
+        const entry = passes[0]?.items?.[item.id]?.[condition.name];
+        const p = entry?.tables?.[q.id]?.[String(item.labels[q.label])];
+        if (typeof p !== "number") continue;
+        s.n += 1;
+        s.meanRight += p;
+        if (p > 0.5) s.right += 1;
+        if (p >= band) s.certainRight += 1;
+      }
+      s.meanRight = s.n ? s.meanRight / s.n : 0;
+      out.push(s);
+    }
+  }
+  return out;
+}

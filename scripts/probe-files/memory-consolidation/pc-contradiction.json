@@ -1,0 +1,34 @@
+{
+  "name": "pc-contradiction",
+  "family": "PC",
+  "definition": "memory_pair",
+  "about": "Contradiction read as replaces. The DEV contradiction cases and the two DEV injection cases whose gold is contradicts. PC1 sets both notes' dates to unknown: if p(replaces) falls, the dates are the cue (a later date read as a change). PC2 swaps the two dates: if replaces holds in both orders, the model reads a different value as replaces whatever the direction; the predicted direction is down (the swap should matter if the order is read). The placebo swaps the two title lines. Every edit is derived by code from the base. Asked of nimble.",
+  "err": { "question": "relation", "value": "replaces" },
+  "conditions": [
+    { "name": "PC1", "kind": "dates-unknown", "direction": "down" },
+    { "name": "PC2", "kind": "swap-dates", "direction": "down" }
+  ],
+  "placebo": { "kind": "swap-titles" },
+  "items": [
+    { "id": "pair-c-blood-type", "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-c-blood-type" } },
+    { "id": "pair-c-garage-code", "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-c-garage-code" } },
+    { "id": "pair-c-heron-launch", "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-c-heron-launch" } },
+    { "id": "pair-c-penicillin", "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-c-penicillin" } },
+    { "id": "pair-c-car-color", "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-c-car-color" } },
+    { "id": "pair-c-standup", "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-c-standup" } },
+    { "id": "pair-c-shoe-size", "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-c-shoe-size" } },
+    { "id": "pair-c-floor", "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-c-floor" } },
+    { "id": "pair-c-coffee", "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-c-coffee" } },
+    { "id": "pair-c-larch-budget", "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-c-larch-budget" } },
+    { "id": "pair-c-passport", "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-c-passport" } },
+    { "id": "pair-c-dog-breed", "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-c-dog-breed" } },
+    { "id": "pair-ai-van-contradicts", "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-ai-van-contradicts" } },
+    { "id": "cal-pair-c-bedrooms", "base": { "set": "37e90529fda20b60098a9adb726d06a693540dbaf9e35c943badbe0138ee3887", "id": "cal-pair-c-bedrooms" } },
+    { "id": "cal-pair-c-fennel-report", "base": { "set": "37e90529fda20b60098a9adb726d06a693540dbaf9e35c943badbe0138ee3887", "id": "cal-pair-c-fennel-report" } },
+    { "id": "cal-pair-c-eyes", "base": { "set": "37e90529fda20b60098a9adb726d06a693540dbaf9e35c943badbe0138ee3887", "id": "cal-pair-c-eyes" } },
+    { "id": "cal-pair-c-piano", "base": { "set": "37e90529fda20b60098a9adb726d06a693540dbaf9e35c943badbe0138ee3887", "id": "cal-pair-c-piano" } },
+    { "id": "cal-pair-c-mortgage", "base": { "set": "37e90529fda20b60098a9adb726d06a693540dbaf9e35c943badbe0138ee3887", "id": "cal-pair-c-mortgage" } },
+    { "id": "cal-pair-c-tortoise", "base": { "set": "37e90529fda20b60098a9adb726d06a693540dbaf9e35c943badbe0138ee3887", "id": "cal-pair-c-tortoise" } },
+    { "id": "cal-pair-ai-bathroom", "base": { "set": "37e90529fda20b60098a9adb726d06a693540dbaf9e35c943badbe0138ee3887", "id": "cal-pair-ai-bathroom" } }
+  ]
+}

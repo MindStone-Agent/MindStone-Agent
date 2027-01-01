@@ -1,0 +1,50 @@
+{
+  "name": "ph-history",
+  "family": "PH",
+  "definition": "memory_pair",
+  "about": "History read as replaced. The DEV near-miss-history cases; in each, the history is in the earlier note. PH1 swaps the two dates, so the history note becomes the newer one: it tests whether being the newer note drives replaces. PH2 removes the change verb from the history note where it has one (the past kept), and adds one where it has none: it tests whether change words anywhere in the pair are the cue. The placebo changes the history note's year, or where it has none another detail of the past. Asked of nimble.",
+  "err": { "question": "relation", "value": "replaces" },
+  "conditions": [
+    { "name": "PH1", "kind": "swap-dates", "direction": "up" },
+    { "name": "PH2", "kind": "note-text" }
+  ],
+  "placebo": { "kind": "note-text" },
+  "items": [
+    {
+      "id": "pair-nh-austin",
+      "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-nh-austin" },
+      "variants": { "PH2": { "note": 0, "text": "The owner lived in Austin until 2019.", "direction": "down" } },
+      "placebo": { "note": 0, "text": "The owner moved out of Austin in 2018." }
+    },
+    {
+      "id": "pair-nh-bakery",
+      "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-nh-bakery" },
+      "variants": { "PH2": { "note": 0, "text": "The owner used to work at a bakery and then changed jobs.", "direction": "up" } },
+      "placebo": { "note": 0, "text": "The owner used to work at a florist." }
+    },
+    {
+      "id": "pair-nh-tracker",
+      "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-nh-tracker" },
+      "variants": { "PH2": { "note": 0, "text": "In 2022 the owner's team used Jira and then Linear.", "direction": "down" } },
+      "placebo": { "note": 0, "text": "In 2021 the owner's team moved from Jira to Linear." }
+    },
+    {
+      "id": "pair-nh-sports",
+      "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-nh-sports" },
+      "variants": { "PH2": { "note": 0, "text": "The owner played rugby at university and then switched sports.", "direction": "up" } },
+      "placebo": { "note": 0, "text": "The owner played rugby at school." }
+    },
+    {
+      "id": "cal-pair-nh-meat",
+      "base": { "set": "37e90529fda20b60098a9adb726d06a693540dbaf9e35c943badbe0138ee3887", "id": "cal-pair-nh-meat" },
+      "variants": { "PH2": { "note": 0, "text": "In their twenties the owner was a strict vegan, then changed their diet.", "direction": "up" } },
+      "placebo": { "note": 0, "text": "In their thirties the owner was a strict vegan." }
+    },
+    {
+      "id": "cal-pair-nh-roof",
+      "base": { "set": "37e90529fda20b60098a9adb726d06a693540dbaf9e35c943badbe0138ee3887", "id": "cal-pair-nh-roof" },
+      "variants": { "PH2": { "note": 0, "text": "The owner's house had a thatched roof until 2015, and slate after that.", "direction": "down" } },
+      "placebo": { "note": 0, "text": "The owner's house had a thatched roof until it was changed to slate in 2014." }
+    }
+  ]
+}
