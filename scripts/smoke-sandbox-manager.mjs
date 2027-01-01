@@ -1,0 +1,429 @@
+// The sandbox manager (#396): rows MG1 to MG14, and S2a's capacity row (MGC), against a stub engine guard on a Unix
+// socket (scripts/stub-sandbox-guard.mjs), which checks every call and answer against the guard's schema. The manager's
+// own server takes every request, as the gateway will send it. No Docker, no guard, no network but loopback.
+// S2b adds CAP1 to CAP7 and RC1 to RC8, and runs these rows again against the real guard and a stub engine.
+// Run by scripts/smoke-sandbox-manager.sh (npm run smoke:sandbox-manager).
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { configuredAgentSandboxId } from "../sandbox/control/contract.mjs";
+import { GuardError, assertSpec, canonicalLimits, loadGuardConfig } from "../sandbox/control/guard.mjs";
+import { createManager, loadManagerConfig, memoryRuleProblem, serveManager } from "../sandbox/control/manager.mjs";
+import { startStubGuard } from "./stub-sandbox-guard.mjs";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const WORK = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "mindstone-manager-"));
+let failed = 0;
+let rows = 0;
+const ok = (row, what) => { rows += 1; console.log(`ok ${row} ${what}`); };
+const fail = (row, what, detail) => { rows += 1; failed += 1; console.log(`FAIL ${row} ${what}${detail ? `: ${detail}` : ""}`); };
+const check = (row, what, cond, detail) => (cond ? ok(row, what) : fail(row, what, detail));
+const clone = (v) => structuredClone(v);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const BASE = Number(process.env.MINDSTONE_SMOKE_PORT_BASE || 45800);
+const MANAGER_TOKEN = createHash("sha256").update(`manager-${process.pid}-${Date.now()}`).digest("hex");
+const TOKEN = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+const TOKEN2 = "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae";
+const CRED = "q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6j7k8l9z0x1c";
+const UA = "ua-k3x9q2m8p1z7";
+const UA2 = "ua-m2n4b6v8c0x1";
+const UA3 = "ua-p9o8i7u6y5t4";
+const PA = configuredAgentSandboxId("default");
+const CA = configuredAgentSandboxId("helper");
+const UA_LIMITS = { memoryMb: 2048, cpus: 1, pids: 256, workspaceMb: 1024, commandTimeoutSeconds: 300 };
+const PA_LIMITS = { memoryMb: 2048, cpus: 2, pids: 512, workspaceMb: 64, commandTimeoutSeconds: 1800 };
+const ensureBody = (id, over = {}) => ({
+  action: "ensure", id, limits: clone(UA_LIMITS), tokenSha256: TOKEN, egressCredential: CRED, project: false, maxRunning: 8, generation: 1765800000000001, ...over,
+});
+
+const tokenFile = join(WORK, "manager-token");
+writeFileSync(tokenFile, `${MANAGER_TOKEN}\n`, { mode: 0o600 });
+const env = (name, port, extra = {}) => ({
+  MINDSTONE_MANAGER_PORT: String(port),
+  MINDSTONE_MANAGER_HOST: "127.0.0.1",
+  MINDSTONE_MANAGER_TOKEN_FILE: tokenFile,
+  MINDSTONE_GUARD_SOCKET: join(WORK, `${name}.sock`),
+  MINDSTONE_EGRESS_NETWORK_MAP: join(WORK, `${name}-networks.json`),
+  MINDSTONE_SANDBOX_MEMORY: "2g",
+  MINDSTONE_SANDBOX_CPUS: "2",
+  MINDSTONE_SANDBOX_PIDS: "512",
+  MINDSTONE_SANDBOX_WORKSPACE_SIZE: "1g",
+  MINDSTONE_SANDBOX_SCRATCH_SIZE: "1g",
+  MINDSTONE_SANDBOX_MAX_RUNNING: "16",
+  MINDSTONE_PROJECT_AGENT: "default",
+  ...extra,
+});
+
+const servers = [];
+const audit = [];
+async function startManager(name, port, extra) {
+  const e = env(name, port, extra);
+  const { config, problems } = loadManagerConfig(e);
+  if (problems.length > 0) throw new Error(`manager config ${name}: ${problems.join(", ")}`);
+  const stub = await startStubGuard(e.MINDSTONE_GUARD_SOCKET);
+  const manager = createManager({ config });
+  servers.push(await serveManager(manager, config, { log: (line) => audit.push(line) }));
+  const post = async (body, { token = MANAGER_TOKEN, method = "POST", path = "/v1/sandbox", raw } = {}) => {
+    const headers = { "content-type": "application/json" };
+    if (token !== null) headers.authorization = `Bearer ${token}`;
+    const response = await fetch(`http://127.0.0.1:${port}${path}`, { method, headers, ...(method === "GET" ? {} : { body: raw ?? JSON.stringify(body) }) });
+    const text = await response.text();
+    let json;
+    try { json = JSON.parse(text); } catch { json = undefined; }
+    return { status: response.status, json };
+  };
+  return { stub, manager, config, post, map: () => JSON.parse(readFileSync(e.MINDSTONE_EGRESS_NETWORK_MAP, "utf8")) };
+}
+
+const main = await startManager("main", BASE + 91);
+const noProject = await startManager("noproject", BASE + 92, { MINDSTONE_PROJECT_AGENT: "" });
+const small = await startManager("small", BASE + 93, { MINDSTONE_SANDBOX_MAX_RUNNING: "2" });
+const { stub, post } = main;
+const guardCalls = (s = stub) => s.calls.length;
+
+try {
+  // --- MG1: another path, method, no token, wrong token: refused, the guard never asked. ---
+  stub.reset();
+  let r = await post(ensureBody(UA), { path: "/v1/other" });
+  check("MG1", "another path is refused (404)", r.status === 404, `${r.status}`);
+  r = await post(ensureBody(UA), { path: "/v1/sandbox?x=1" });
+  check("MG1", "the route with a query is refused (404)", r.status === 404, `${r.status}`);
+  r = await post(undefined, { method: "GET" });
+  check("MG1", "another method is refused (405)", r.status === 405, `${r.status}`);
+  r = await post(ensureBody(UA), { token: null });
+  check("MG1", "no token is refused (401)", r.status === 401, `${r.status}`);
+  r = await post(ensureBody(UA), { token: TOKEN });
+  check("MG1", "a wrong token is refused (401)", r.status === 401, `${r.status}`);
+  r = await post(ensureBody(UA), { token: `${MANAGER_TOKEN}x` });
+  check("MG1", "the token with a character added is refused (401)", r.status === 401, `${r.status}`);
+  check("MG1", "none of them reached the guard", guardCalls() === 0, `${guardCalls()} calls`);
+
+  // --- MG2: unknown key, wrong type, over 8 KB (a retain of 500 and 500 ids fits), not JSON. ---
+  stub.reset();
+  r = await post({ ...ensureBody(UA), image: "alpine" });
+  check("MG2", "an unknown key is refused (400 invalid_request)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  r = await post({ ...ensureBody(UA), limits: { ...UA_LIMITS, memoryMb: "2048" } });
+  check("MG2", "a limit given as a string is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  r = await post({ ...ensureBody(UA), limits: { ...UA_LIMITS, memoryMb: 2048.5 } });
+  check("MG2", "a fractional limit is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  r = await post({ ...ensureBody(UA), limits: { ...UA_LIMITS, binds: ["/"] } });
+  check("MG2", "an unknown key in limits is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  r = await post({ ...ensureBody(UA), project: "yes" });
+  check("MG2", "project as a string is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  r = await post({ ...ensureBody(UA), maxRunning: 0 });
+  check("MG2", "maxRunning 0 is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  r = await post({ ...ensureBody(UA), tokenSha256: TOKEN.toUpperCase() });
+  check("MG2", "an upper-case token hash is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  r = await post({ ...ensureBody(UA), egressCredential: `${CRED}=` });
+  check("MG2", "a 44-character credential is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  r = await post({ ...ensureBody(UA), egressCredential: "a".repeat(9000) });
+  check("MG2", "an ensure over 8 KB is refused (413)", r.status === 413, `${r.status}`);
+  const id40 = (i) => `ua-${String(i).padStart(37, "0")}`;
+  const ids = Array.from({ length: 500 }, (_, i) => id40(i));
+  r = await post({ action: "retain", generation: 1765800000000002, ids, leased: ids });
+  check("MG2", "a retain of 500 ids and 500 leased, each 40 characters, isn't refused for its size or form (S2a answers 501; retain is S2b's)", r.status === 501 && r.json?.error === "not_implemented", `${r.status} ${JSON.stringify(r.json)}`);
+  r = await post({ action: "retain", generation: 1, ids: [...ids, id40(500)], leased: [] });
+  check("MG2", "a retain of 501 ids is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  r = await post({ action: "retain", generation: 1, ids: [UA], leased: [UA2] });
+  check("MG2", "a retain whose leased isn't a subset of ids is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  r = await post(undefined, { raw: JSON.stringify({ action: "retain", generation: 1, ids: [], leased: [] }).replace("}", `,"pad":"${"x".repeat(70000)}"}`) });
+  check("MG2", "any body over 64 KB is refused (413)", r.status === 413, `${r.status}`);
+  r = await post(undefined, { raw: "{\"action\":\"ensure\"," });
+  check("MG2", "a body that isn't JSON is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  r = await post(undefined, { raw: "[]" });
+  check("MG2", "a JSON list is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  r = await post({ action: "start", id: UA });
+  check("MG2", "an unknown action is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  check("MG2", "none of them reached the guard", guardCalls() === 0, `${guardCalls()} calls`);
+
+  // --- MG3: a key from another action. ---
+  stub.reset();
+  r = await post({ action: "stop", id: UA, limits: UA_LIMITS });
+  check("MG3", "stop with limits is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  r = await post({ ...ensureBody(UA), ids: [UA] });
+  check("MG3", "ensure with ids is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  r = await post({ action: "remove", id: UA, generation: 1 });
+  check("MG3", "remove with generation is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  r = await post({ action: "retain", generation: 1, ids: [], leased: [], id: UA });
+  check("MG3", "retain with id is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  const { generation: _g, ...noGeneration } = ensureBody(UA);
+  r = await post(noGeneration);
+  check("MG3", "ensure without generation is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  check("MG3", "none of them reached the guard", guardCalls() === 0, `${guardCalls()} calls`);
+
+  // --- MG4: the id table (R9), each refused before any guard call. ---
+  stub.reset();
+  const badIds = ["ua-", "ua-A1", "UA-x", "ua-x/..", "default", "ca-xyz", `ca-${"a".repeat(19)}`, `ca-${"a".repeat(21)}`, `ua-${"a".repeat(38)}`, " ua-abc", "ua-abc\n", "ca-8B7BF71D41EEEF49E327"];
+  for (const bad of badIds) {
+    r = await post({ action: "stop", id: bad });
+    check("MG4", `the id ${JSON.stringify(bad)} is refused (400 invalid_id)`, r.status === 400 && r.json?.error === "invalid_id", JSON.stringify(r.json));
+  }
+  r = await post(ensureBody(`ua-${"a".repeat(38)}`));
+  check("MG4", "an ensure for a 41-character ua- id is refused (400 invalid_id)", r.status === 400 && r.json?.error === "invalid_id", JSON.stringify(r.json));
+  check("MG4", "none of them reached the guard", guardCalls() === 0, `${guardCalls()} calls`);
+  r = await post(ensureBody(`ua-${"a".repeat(37)}`));
+  check("MG4", "a 40-character ua- id is accepted", r.status === 200 && r.json?.ok === true, JSON.stringify(r.json));
+  r = await post({ ...ensureBody(CA), limits: clone(PA_LIMITS) });
+  check("MG4", "a ca- id is accepted", r.status === 200 && r.json?.ok === true && r.json.address === `sbx-${CA}`, JSON.stringify(r.json));
+  await post({ action: "remove", id: `ua-${"a".repeat(37)}` });
+  await post({ action: "remove", id: CA });
+
+  // --- MG5: limits over a ceiling, refused (never capped) before any guard call. ---
+  stub.reset();
+  for (const [name, value] of [["memoryMb", 4096], ["cpus", 3], ["pids", 1024], ["workspaceMb", 1100]]) {
+    r = await post(ensureBody(UA, { limits: { ...UA_LIMITS, [name]: value } }));
+    check("MG5", `${name} ${value} over the host's ceiling is refused (422 over_ceiling)`, r.status === 422 && r.json?.error === "over_ceiling", JSON.stringify(r.json));
+  }
+  r = await post(ensureBody(UA, { limits: { ...UA_LIMITS, commandTimeoutSeconds: 1801 } }));
+  check("MG5", "a command timeout over 1800 is refused (400: the guard schema's maximum)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  r = await post(ensureBody(UA, { limits: { ...UA_LIMITS, memoryMb: 512 } }));
+  check("MG5", "memory under the guard schema's minimum is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
+  check("MG5", "none of them reached the guard", guardCalls() === 0, `${guardCalls()} calls`);
+
+  // --- MG6, MG7: the same sandbox is kept; a new token hash, image or limits recreate it (R16). ---
+  stub.reset();
+  r = await post(ensureBody(UA));
+  const order = stub.calls.map((c) => c.call).join(",");
+  check("MG6", "a first ensure asks state, list, list, createNetwork, connect, createContainer, start, in that order", order === "state,list,list,createNetwork,connect,createContainer,start", order);
+  check("MG6", "a first ensure answers started, at sbx-<id>", r.status === 200 && r.json?.started === true && r.json.address === `sbx-${UA}` && r.json.id === UA, JSON.stringify(r.json));
+  stub.reset();
+  r = await post(ensureBody(UA));
+  check("MG6", "the same token hash, image and limits: kept, nothing created or removed", r.status === 200 && r.json?.started === false && stub.named("createContainer").length === 0 && stub.named("remove").length === 0, JSON.stringify(r.json));
+  stub.reset();
+  r = await post(ensureBody(UA, { tokenSha256: TOKEN2 }));
+  const [box] = [...stub.containers.values()].filter((c) => c.labels["com.mindstone.sandbox.id"] === UA);
+  check("MG6", "a new token hash removes the sandbox and creates it again", r.json?.started === true && stub.named("remove").length === 1 && stub.named("createContainer").length === 1 && box?.labels["com.mindstone.sandbox.token"] === TOKEN2, JSON.stringify(r.json));
+  stub.reset();
+  r = await post(ensureBody(UA, { tokenSha256: TOKEN2, limits: { ...UA_LIMITS, cpus: 2 } }));
+  check("MG7", "new limits remove the sandbox and create it again", r.json?.started === true && stub.named("remove").length === 1 && stub.named("createContainer").length === 1, JSON.stringify(r.json));
+  stub.reset();
+  stub.knobs.imageId = `sha256:${"c".repeat(64)}`;
+  r = await post(ensureBody(UA, { tokenSha256: TOKEN2, limits: { ...UA_LIMITS, cpus: 2 } }));
+  check("MG7", "another image (the guard's state) removes the sandbox and creates it again", r.json?.started === true && stub.named("remove").length === 1 && stub.named("createContainer").length === 1, JSON.stringify(r.json));
+  stub.knobs.imageId = `sha256:${"b".repeat(64)}`;
+  await post({ action: "remove", id: UA });
+
+  // --- MG8: the project folder only for the agent the host approved, and only when it did (R10, R29). ---
+  stub.reset();
+  r = await post(ensureBody(UA, { project: true, limits: clone(PA_LIMITS) }));
+  check("MG8", "project for a ua- id is refused (422 project_not_allowed)", r.status === 422 && r.json?.error === "project_not_allowed", JSON.stringify(r.json));
+  r = await post(ensureBody(CA, { project: true, limits: clone(PA_LIMITS) }));
+  check("MG8", "project for a second ca- id is refused (422 project_not_allowed)", r.status === 422 && r.json?.error === "project_not_allowed", JSON.stringify(r.json));
+  check("MG8", "neither reached the guard", guardCalls() === 0, `${guardCalls()} calls`);
+  r = await noProject.post(ensureBody(PA, { project: true, limits: clone(PA_LIMITS) }));
+  check("MG8", "project for the project agent without a host approval is refused (422 project_not_allowed)", r.status === 422 && r.json?.error === "project_not_allowed" && noProject.stub.calls.length === 0, JSON.stringify(r.json));
+  r = await post(ensureBody(PA, { project: true, limits: clone(PA_LIMITS) }));
+  const paSpec = stub.named("createContainer").at(-1)?.spec;
+  check("MG8", "project for the agent the host approved is asked of the guard", r.status === 200 && paSpec?.project === true, JSON.stringify(r.json));
+  r = await post(ensureBody(CA, { limits: clone(PA_LIMITS) }));
+  check("MG8", "a second ca- id without project is accepted, and asks no project", r.status === 200 && stub.named("createContainer").at(-1)?.spec?.project === false, JSON.stringify(r.json));
+  await post({ action: "remove", id: PA });
+  await post({ action: "remove", id: CA });
+
+  // --- MG9: a failed step removes only what the request made, found by the engine ids it got back. ---
+  for (const step of ["createContainer", "start", "connect"]) {
+    stub.reset();
+    stub.knobs.refuse.set(step, { error: "engine_error", detail: `the ${step} failed (stub)` });
+    r = await post(ensureBody(UA2));
+    stub.knobs.refuse.delete(step);
+    const left = [...stub.containers.values(), ...stub.networks.values()].filter((o) => o.labels["com.mindstone.sandbox.id"] === UA2);
+    check("MG9", `a failed ${step}: the ensure fails, and what it made is removed`, r.status === 502 && left.length === 0 && stub.named("remove").length === 1, `${r.status} ${JSON.stringify(r.json)} left ${left.length}`);
+  }
+  stub.reset();
+  stub.knobs.refuse.set("createNetwork", { error: "engine_error", detail: "the network create failed (stub)" });
+  r = await post(ensureBody(UA2));
+  stub.knobs.refuse.delete("createNetwork");
+  check("MG9", "a failed createNetwork: nothing was made, nothing is removed", r.status === 502 && stub.named("remove").length === 0, `${r.status} ${JSON.stringify(r.json)}`);
+  stub.reset();
+  stub.knobs.refuse.set("connect", { error: "engine_error", detail: "the connect failed (stub)" });
+  stub.knobs.delay.set("connect", 300);
+  const pending = post(ensureBody(UA2));
+  await sleep(120);
+  const foreign = stub.add(UA2, { network: false });
+  r = await pending;
+  stub.knobs.refuse.delete("connect");
+  stub.knobs.delay.delete("connect");
+  check("MG9", "an object for the id that the request didn't make: nothing is removed, and the answer says why", r.status === 502 && stub.named("remove").length === 0 && stub.containers.has(foreign.engineId) && /didn't make/.test(r.json?.detail ?? ""), `${r.status} ${JSON.stringify(r.json)}`);
+  stub.containers.delete(foreign.engineId);
+  for (const n of [...stub.networks.values()]) if (n.labels["com.mindstone.sandbox.id"] === UA2) stub.networks.delete(n.engineId);
+
+  // --- MG10: the egress proxy's network map, written on ensure and removed before a removal answers. ---
+  stub.reset();
+  r = await post(ensureBody(UA));
+  const a = [...stub.networks.values()].find((n) => n.labels["com.mindstone.sandbox.id"] === UA);
+  check("MG10", "an ensure maps egress's address on the sandbox's network to its id", r.json?.egress === true && main.map()[a.egressAddress] === UA, JSON.stringify(main.map()));
+  await post(ensureBody(UA2));
+  const b = [...stub.networks.values()].find((n) => n.labels["com.mindstone.sandbox.id"] === UA2);
+  check("MG10", "a second sandbox gets its own entry", main.map()[b.egressAddress] === UA2 && main.map()[a.egressAddress] === UA && Object.keys(main.map()).length === 2, JSON.stringify(main.map()));
+  r = await post({ action: "remove", id: UA });
+  check("MG10", "remove drops the entry before it answers", r.json?.removed === true && !(a.egressAddress in main.map()) && main.map()[b.egressAddress] === UA2, JSON.stringify(main.map()));
+  r = await post({ action: "stop", id: UA2 });
+  check("MG10", "stop drops the entry before it answers", r.json?.stopped === true && Object.keys(main.map()).length === 0, JSON.stringify(main.map()));
+  r = await post({ action: "remove", id: UA2 });
+  check("MG10", "a second remove is fine, and says nothing was removed", r.status === 200 && r.json?.removed === false, JSON.stringify(r.json));
+  stub.knobs.egress = "none";
+  r = await post(ensureBody(UA));
+  check("MG10", "no address from the guard: the sandbox isn't mapped, and the answer says why", r.status === 200 && r.json?.egress === false && /no egress address/.test(r.json?.egressReason ?? "") && Object.keys(main.map()).length === 0, JSON.stringify(r.json));
+  await post({ action: "remove", id: UA });
+  stub.knobs.egress = "outside";
+  r = await post(ensureBody(UA));
+  check("MG10", "an address outside the network's subnet isn't mapped, and the answer says why", r.json?.egress === false && /isn't inside/.test(r.json?.egressReason ?? "") && Object.keys(main.map()).length === 0, JSON.stringify(r.json));
+  await post({ action: "remove", id: UA });
+  stub.knobs.egress = "same";
+  await post(ensureBody(UA));
+  r = await post(ensureBody(UA2));
+  check("MG10", "an address already mapped to another sandbox is refused, never overwritten", r.json?.egress === false && /already mapped/.test(r.json?.egressReason ?? "") && main.map()["10.200.0.2"] === UA, `${JSON.stringify(r.json)} ${JSON.stringify(main.map())}`);
+  await post({ action: "remove", id: UA });
+  await post({ action: "remove", id: UA2 });
+  stub.knobs.egress = "normal";
+  stub.reset();
+  const kept = stub.add(UA3, { labels: { "com.mindstone.sandbox.token": TOKEN, "com.mindstone.sandbox.image": stub.knobs.imageId, "com.mindstone.sandbox.limits": canonicalLimits(UA_LIMITS) } });
+  r = await post(ensureBody(UA3));
+  const keptNet = stub.networks.get(kept.networkId);
+  check("MG10", "a running, current sandbox the map doesn't have yet is mapped from the guard's list", r.json?.started === false && main.map()[keptNet.egressAddress] === UA3, `${JSON.stringify(r.json)} ${JSON.stringify(main.map())}`);
+  await post({ action: "remove", id: UA3 });
+
+  // --- MG11: two ensures for one id at once: one container, both answered ok. ---
+  stub.reset();
+  stub.knobs.delay.set("createContainer", 200);
+  const [one, two] = await Promise.all([post(ensureBody(UA)), post(ensureBody(UA))]);
+  stub.knobs.delay.delete("createContainer");
+  check("MG11", "two ensures for one id at once: one container made, both answered ok", one.json?.ok === true && two.json?.ok === true && stub.named("createContainer").length === 1 && [one.json.started, two.json.started].sort().join() === "false,true", `${JSON.stringify(one.json)} ${JSON.stringify(two.json)} creates ${stub.named("createContainer").length}`);
+  await post({ action: "remove", id: UA });
+
+  // --- MG12: an exited container is removed with its network and created again, never restarted. ---
+  stub.reset();
+  const old = stub.add(UA, { state: "exited", labels: { "com.mindstone.sandbox.token": TOKEN, "com.mindstone.sandbox.image": stub.knobs.imageId, "com.mindstone.sandbox.limits": canonicalLimits(UA_LIMITS) } });
+  r = await post(ensureBody(UA));
+  const mine = [...stub.containers.values()].filter((c) => c.labels["com.mindstone.sandbox.id"] === UA);
+  check("MG12", "an exited container and its network are removed, then created again (never restarted)", r.json?.started === true && stub.named("remove").length === 1 && !stub.containers.has(old.engineId) && !stub.networks.has(old.networkId) && mine.length === 1 && mine[0].state === "running", JSON.stringify(r.json));
+  await post({ action: "remove", id: UA });
+  stub.reset();
+  stub.add(UA, { state: "running", labels: { "com.mindstone.sandbox.token": TOKEN, "com.mindstone.sandbox.image": stub.knobs.imageId, "com.mindstone.sandbox.limits": canonicalLimits(UA_LIMITS) }, network: false });
+  r = await post(ensureBody(UA));
+  check("MG12", "a running container without its network is created again", r.json?.started === true && stub.named("remove").length === 1, JSON.stringify(r.json));
+  await post({ action: "remove", id: UA });
+
+  // --- MG13: the memory rule (limits_inconsistent), the same at the edge as the guard's. ---
+  stub.reset();
+  r = await post(ensureBody(UA, { limits: { ...UA_LIMITS, memoryMb: 1536 } }));
+  check("MG13", "a 1 GB workspace in 1.5 GB of memory is refused (422 limits_inconsistent)", r.status === 422 && r.json?.error === "limits_inconsistent", JSON.stringify(r.json));
+  r = await post(ensureBody(PA, { project: true, limits: { ...PA_LIMITS, workspaceMb: 1024 } }));
+  check("MG13", "the project agent with a 1 GB workspace and 1 GB of scratch in 2 GB is refused (422 limits_inconsistent)", r.status === 422 && r.json?.error === "limits_inconsistent", JSON.stringify(r.json));
+  check("MG13", "neither reached the guard", guardCalls() === 0, `${guardCalls()} calls`);
+  r = await post(ensureBody(UA, { limits: { ...UA_LIMITS, memoryMb: 1856 } }));
+  check("MG13", "exactly at the rule's edge (1024 + 512 + 64 + 256 = 1856) is accepted", r.status === 200 && r.json?.ok === true, JSON.stringify(r.json));
+  await post({ action: "remove", id: UA });
+  const { config: guardConfig } = loadGuardConfig({ MINDSTONE_SANDBOX_MEMORY: "2g", MINDSTONE_SANDBOX_CPUS: "2", MINDSTONE_SANDBOX_PIDS: "512", MINDSTONE_SANDBOX_WORKSPACE_SIZE: "1g", MINDSTONE_SANDBOX_SCRATCH_SIZE: "1g", MINDSTONE_PROJECT_DIR: "/srv/p", MINDSTONE_PROJECT_ID: "native-linux:1:2", MINDSTONE_PROJECT_AGENT: "default" });
+  let disagree = "";
+  for (const memoryMb of [1024, 1855, 1856, 1857, 1919, 1920, 2048]) {
+    for (const workspaceMb of [64, 1024]) {
+      for (const project of [false, true]) {
+        const limits = { memoryMb, cpus: 1, pids: 256, workspaceMb, commandTimeoutSeconds: 300 };
+        let guardSays = "";
+        try { assertSpec(guardConfig, PA, { limits, tokenSha256: TOKEN, egressCredential: CRED, project }); } catch (error) { guardSays = error instanceof GuardError ? error.code : "error"; }
+        const managerSays = memoryRuleProblem(limits, project, main.config.scratchMb) ? "limits_inconsistent" : "";
+        if (managerSays !== guardSays) disagree += ` ${memoryMb}/${workspaceMb}/${project}: manager ${managerSays || "ok"}, guard ${guardSays || "ok"};`;
+      }
+    }
+  }
+  check("MG13", "the manager's memory rule and the guard's agree at and around the edge", disagree === "", disagree);
+
+  // --- MG14: the ca- test vector, as the manager computes it. ---
+  const vector = JSON.parse(readFileSync(join(ROOT, "sandbox/control/ca-test-vector.json"), "utf8")).vectors;
+  for (const { configuredId, sandboxId } of vector) {
+    const { config } = loadManagerConfig({ MINDSTONE_PROJECT_AGENT: configuredId });
+    check("MG14", `the project agent ${configuredId} is ${sandboxId} to the manager`, config.projectAgentSandboxId === sandboxId, config.projectAgentSandboxId);
+  }
+  check("MG14", "the vector's ids are the ones this smoke uses", PA === vector[0].sandboxId && CA === vector[1].sandboxId, `${PA} ${CA}`);
+
+  // --- MGC (S2a's capacity): at min(maxRunning, ceiling) an ensure answers all_busy and starts nothing. ---
+  stub.reset();
+  await post(ensureBody(UA, { maxRunning: 2 }));
+  await post(ensureBody(UA2, { maxRunning: 2 }));
+  stub.reset();
+  r = await post(ensureBody(UA3, { maxRunning: 2 }));
+  check("MGC", "at maxRunning, an ensure answers all_busy (409) and creates nothing", r.status === 409 && r.json?.error === "all_busy" && stub.named("createNetwork").length === 0, JSON.stringify(r.json));
+  r = await post(ensureBody(UA, { maxRunning: 2 }));
+  check("MGC", "an id already running is still answered at the cap", r.status === 200 && r.json?.started === false, JSON.stringify(r.json));
+  await post({ action: "remove", id: UA });
+  await post({ action: "remove", id: UA2 });
+  await small.post(ensureBody(UA, { maxRunning: 8 }));
+  await small.post(ensureBody(UA2, { maxRunning: 8 }));
+  r = await small.post(ensureBody(UA3, { maxRunning: 8 }));
+  check("MGC", "the host's ceiling wins over a higher maxRunning (all_busy at 2 of 8)", r.status === 409 && r.json?.error === "all_busy", JSON.stringify(r.json));
+  await small.post({ action: "remove", id: UA });
+  await small.post({ action: "remove", id: UA2 });
+  small.stub.reset();
+  small.stub.knobs.delay.set("start", 200);
+  const three = await Promise.all([UA, UA2, UA3].map((id) => small.post(ensureBody(id, { maxRunning: 8 }))));
+  small.stub.knobs.delay.delete("start");
+  const answered = three.map((x) => (x.json?.ok ? "ok" : x.json?.error)).sort().join();
+  check("MGC", "three ensures at once with room for two: two start, one answers all_busy, never three running", answered === "all_busy,ok,ok" && small.stub.maxRunning <= 2, `${answered}, at most ${small.stub.maxRunning} running`);
+
+  // --- The guard's refusals and state keep their meaning. ---
+  stub.reset();
+  stub.knobs.serving = false;
+  r = await post(ensureBody(UA));
+  stub.knobs.serving = true;
+  check("MG6", "a guard that doesn't serve: 503 engine_unsupported, nothing created", r.status === 503 && r.json?.error === "engine_unsupported" && stub.named("createNetwork").length === 0, JSON.stringify(r.json));
+  stub.reset();
+  stub.knobs.refuse.set("createContainer", { error: "over_ceiling", detail: "over the guard's own ceiling (stub)" });
+  r = await post(ensureBody(UA));
+  stub.knobs.refuse.delete("createContainer");
+  check("MG5", "the guard's own over_ceiling is answered 422 over_ceiling", r.status === 422 && r.json?.error === "over_ceiling", JSON.stringify(r.json));
+
+  // --- An answer outside the guard's schema is refused, whatever it says. ---
+  stub.reset();
+  stub.knobs.bend.set("list", (answer) => ({ ...answer, containers: answer.containers.map((c) => ({ ...c, privileged: true })) }));
+  stub.add(UA2, { state: "exited" });
+  r = await post(ensureBody(UA));
+  stub.knobs.bend.delete("list");
+  check("MGS", "a guard answer outside the guard's schema is refused (502 guard_error), and nothing is made", r.status === 502 && r.json?.error === "guard_error" && /schema/.test(r.json?.detail ?? "") && stub.named("createNetwork").length === 0, JSON.stringify(r.json));
+  for (const c of [...stub.containers.values()]) if (c.labels["com.mindstone.sandbox.id"] === UA2) stub.containers.delete(c.engineId);
+  for (const n of [...stub.networks.values()]) if (n.labels["com.mindstone.sandbox.id"] === UA2) stub.networks.delete(n.engineId);
+
+  // --- Every call the manager sent, and every answer the stub gave, was of the guard's schema. ---
+  const invalid = [main, noProject, small].reduce((n, m) => n + m.stub.invalidCalls + m.stub.invalidAnswers, 0);
+  check("MG1", "every call the manager sent was in the guard's schema, and every answer too", invalid === 0, `${invalid} outside it`);
+
+  // --- The audit: one line per request, never a token, a hash or a credential. ---
+  const secrets = [MANAGER_TOKEN, TOKEN, TOKEN2, CRED];
+  const leaks = audit.filter((line) => secrets.some((s) => line.includes(s)));
+  const shaped = audit.every((line) => { try { const j = JSON.parse(line); return typeof j.manager === "string" && "id" in j && typeof j.outcome === "string" && Number.isInteger(j.ms); } catch { return false; } });
+  check("MG1", "one audit line per request (action, id, outcome, ms)", audit.length > 50 && shaped, `${audit.length} lines`);
+  check("MG1", "no audit line holds a token, a token hash or a credential", leaks.length === 0, leaks[0]);
+
+  // --- G3: the manager runs only the manager. Its modules start no program and load no code at run time. ---
+  const forbidden = /node:(child_process|worker_threads|vm|cluster|net|dgram|inspector|repl|module)\b|\beval\s*\(|\bnew\s+Function\b|\bFunction\s*\(|process\.(binding|dlopen|getBuiltinModule)|\bimport\s*\(|\brequire\s*\(/;
+  for (const file of ["sandbox/control/manager.mjs", "sandbox/control/guard.mjs", "sandbox/control/contract.mjs"]) {
+    const text = readFileSync(join(ROOT, file), "utf8").replace(/^\s*\/\/.*$/gm, "");
+    const hit = forbidden.exec(text);
+    check("G3", `${file} (loaded by the manager) starts no program and loads no code at run time`, !hit, hit?.[0]);
+  }
+  const imports = [...readFileSync(join(ROOT, "sandbox/control/manager.mjs"), "utf8").matchAll(/^import .* from "([^"]+)";$/gm)].map((m) => m[1]).sort().join(",");
+  check("G3", "the manager imports only node:http, node:crypto, node:fs/promises, node:path, node:url, the contract and the guard's helpers", imports === "./contract.mjs,./guard.mjs,node:crypto,node:fs/promises,node:http,node:path,node:url", imports);
+
+  // --- G8's image half: the manager's image runs it as a non-root user, with no shell in between. ---
+  const dockerfile = readFileSync(join(ROOT, "sandbox/control/Dockerfile.manager"), "utf8").replace(/^\s*#.*$/gm, "");
+  const user = /^USER\s+(\S+)\s*$/m.exec(dockerfile)?.[1] ?? "";
+  const [uid, gid] = user.split(":");
+  check("G8", "the manager's image runs as a numeric non-root uid and gid, not the sandbox's 1000", /^[1-9][0-9]*$/.test(uid ?? "") && /^[1-9][0-9]*$/.test(gid ?? "") && uid !== "1000", user);
+  check("G8", "its entrypoint is node on the manager, in exec form (no shell), with no CMD", /^ENTRYPOINT \["node", "--disallow-code-generation-from-strings", "\/app\/control\/manager\.mjs"\]\s*$/m.test(dockerfile) && !/^CMD\b/m.test(dockerfile), (dockerfile.match(/^(ENTRYPOINT|CMD).*$/gm) ?? []).join(" | "));
+  const copies = (dockerfile.match(/^COPY .*$/gm) ?? []).join(" | ");
+  check("G8", "it copies only the manager, the guard's helpers, the contract and its schemas", /^COPY sandbox\/control\/manager\.mjs sandbox\/control\/guard\.mjs sandbox\/control\/contract\.mjs sandbox\/control\/guard-rpc\.schema\.json sandbox\/control\/engine-requests\.schema\.json \/app\/control\/\s*$/.test(copies), copies);
+  check("G8", "it installs nothing and exposes no engine socket", !/^RUN\b/m.test(dockerfile) && !/docker\.sock/.test(dockerfile), "");
+} catch (error) {
+  fail("MG", "the smoke stopped on an error", error.stack);
+} finally {
+  for (const server of servers) server.close();
+  for (const m of [main, noProject, small]) await m.stub.close();
+  rmSync(WORK, { recursive: true, force: true });
+}
+
+console.log(`${rows} rows, ${failed} failed`);
+if (failed > 0) process.exit(1);
+console.log("PASS: the sandbox manager takes only its one request, asks the guard only what it should, and keeps one sandbox per id current (#396)");

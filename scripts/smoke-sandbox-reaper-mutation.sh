@@ -217,7 +217,7 @@ W1_NAME="W1 the bound is back to the finishing command's start"
 total=$((total + 1))
 fresh_copy
 w1_ok=1
-edit "${SERVER_DIR}/server.mjs" '    child = spawn("/bin/bash", ["-c", body.command], { cwd, env: COMMAND_ENV, detached: true, stdio: ["ignore", "pipe", "pipe"] });\n' '    child = spawn("/bin/bash", ["-c", body.command], { cwd, env: COMMAND_ENV, detached: true, stdio: ["ignore", "pipe", "pipe"] });\n    child.startTicks = parseStat(readFileSync(`/proc/${child.pid}/stat`, "utf8"))?.start;\n' || w1_ok=0
+edit "${SERVER_DIR}/server.mjs" '    child = spawn("/bin/bash", argv, { cwd, env: COMMAND_ENV, detached: true, stdio: ["ignore", "pipe", "pipe"] });\n' '    child = spawn("/bin/bash", argv, { cwd, env: COMMAND_ENV, detached: true, stdio: ["ignore", "pipe", "pipe"] });\n    child.startTicks = parseStat(readFileSync(`/proc/${child.pid}/stat`, "utf8"))?.start;\n' || w1_ok=0
 edit "${SERVER_DIR}/server.mjs" 'async function reapStrays() {' 'async function reapStrays(commandStart) {' || w1_ok=0
 edit "${SERVER_DIR}/server.mjs" '    serverStart: SERVER_START,' '    serverStart: commandStart,' || w1_ok=0
 edit "${SERVER_DIR}/server.mjs" '    reapStrays().catch(' '    reapStrays(child.startTicks).catch(' || w1_ok=0

@@ -45,8 +45,8 @@ const FORBIDDEN_HOST = [
 ];
 
 const OCTET = "(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])";
-const IPV4 = new RegExp(`^${OCTET}(\\.${OCTET}){3}$`);
-const IPV4_CIDR = new RegExp(`^${OCTET}(\\.${OCTET}){3}/(3[0-2]|[12]?[0-9])$`);
+export const IPV4 = new RegExp(`^${OCTET}(\\.${OCTET}){3}$`);
+export const IPV4_CIDR = new RegExp(`^${OCTET}(\\.${OCTET}){3}/(3[0-2]|[12]?[0-9])$`);
 const ipv4Number = (address) => address.split(".").reduce((n, octet) => n * 256 + Number(octet), 0);
 /** Whether an IPv4 address is inside an IPv4 CIDR subnet. */
 export function inSubnet(address, cidr) {
@@ -129,7 +129,8 @@ export function loadGuardConfig(env = process.env) {
 
 export const sandboxName = (config, id) => `${config.project}-sbx-${id}`;
 const isUserAgent = (id) => id.startsWith("ua-");
-const canonicalLimits = (limits) => JSON.stringify({
+// The limits label's value; the sandbox manager compares it to decide whether a running container is current.
+export const canonicalLimits = (limits) => JSON.stringify({
   memoryMb: limits.memoryMb, cpus: limits.cpus, pids: limits.pids, workspaceMb: limits.workspaceMb, commandTimeoutSeconds: limits.commandTimeoutSeconds,
 });
 

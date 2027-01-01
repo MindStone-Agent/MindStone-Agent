@@ -1,0 +1,13 @@
+# MindStone sandbox manager (#396): takes the gateway's sandbox requests and asks the engine guard for containers and
+# networks over the guard's Unix socket. It holds no engine socket and runs no program: node on the manager is the
+# only process in its container (plan v2.2, G3), started directly, with no shell in between.
+# G8, the image half: a non-root uid and gid of its own, not the sandbox's 1000, and not the guard's (S5 gives the
+# guard another). The compose half (group_add with the guard socket's group, cap_drop ALL, no-new-privileges, a
+# read-only root, no engine socket) is S5's overlay.
+# Pinned by digest: node 24.21.0 on Debian bookworm, slim (the sandbox's and egress's base too).
+FROM node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20
+WORKDIR /app/control
+COPY sandbox/control/manager.mjs sandbox/control/guard.mjs sandbox/control/contract.mjs sandbox/control/guard-rpc.schema.json sandbox/control/engine-requests.schema.json /app/control/
+USER 10402:10402
+EXPOSE 8091
+ENTRYPOINT ["node", "--disallow-code-generation-from-strings", "/app/control/manager.mjs"]

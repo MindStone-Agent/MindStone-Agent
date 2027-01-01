@@ -27,6 +27,15 @@
 // the sandbox doesn't have fails closed. Reads are not confined. The boundary for commands is the mount
 // layout (read-only root, the project the only host-visible writable path, .git read-only); this check makes
 // the file tools refuse clearly. A command can race a tool call, but gains nothing bash couldn't already do.
+//
+// Per-agent mode (#396): SANDBOX_TOKEN_SHA256 set, as the engine guard sets it for one agent's own sandbox. The token is
+// checked by its hash and the token file is never read; commands reach the egress proxy as this sandbox
+// (MINDSTONE_SANDBOX_ID) with its credential, and NO_PROXY no longer names the gateway; each command's shell raises its
+// own OOM score to 1000 before it runs the command, so the kernel kills the command, not the server. With a project
+// folder, SANDBOX_PROJECT_EXPECT is the folder's identity as the host approved it (<engine class>:<device>:<inode>): on
+// a native Linux engine every request but GET /health and /v1/project is refused ENOPROJECT while the mounted folder's
+// device and inode differ (reads too, whatever path they name). On a VM-backed engine the numbers differ by design, and
+// the host's own check (#618) is the one that runs.
 import { spawn } from "node:child_process";
 import { sealedGit } from "./git-sealed.mjs";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -40,6 +49,12 @@ import { parseStat, reapingMode, reapLeftovers } from "./reap.mjs";
 
 const PORT = Number(process.env.SANDBOX_PORT ?? 8080);
 const TOKEN_FILE = process.env.SANDBOX_TOKEN_FILE ?? "/run/mindstone-sandbox/token";
+// Per-agent mode (#396): only the engine guard's template sets these; a command can't change the server's environment.
+const TOKEN_SHA256 = process.env.SANDBOX_TOKEN_SHA256 ?? "";
+const PER_AGENT = TOKEN_SHA256 !== "";
+const SANDBOX_ID = process.env.MINDSTONE_SANDBOX_ID ?? "";
+const EGRESS_CREDENTIAL = process.env.MINDSTONE_SANDBOX_EGRESS_CREDENTIAL ?? "";
+const PROJECT_EXPECT = process.env.SANDBOX_PROJECT_EXPECT ?? "";
 const WORKSPACE = process.env.SANDBOX_WORKSPACE ?? "/workspace";
 // Project mode (#613). Only compose and the image set the server's environment; a command can't change it.
 // The defaults are the container's paths; a test runs the server against folders of its own.
@@ -71,6 +86,10 @@ const EXIT_GRACE_MS = 200;
 // it: curl, git, pip and npm read these. It is the only way out (the sandbox's network is internal),
 // and it lets through only the names on sandbox.egress.allow.
 const EGRESS_PROXY = /^http:\/\/[a-z0-9.-]+:\d{1,5}$/.test(process.env.MINDSTONE_SANDBOX_EGRESS_PROXY ?? "") ? process.env.MINDSTONE_SANDBOX_EGRESS_PROXY : undefined;
+// Per-agent mode: the proxy is told which sandbox is asking, and checks the credential against the network the
+// connection arrives on (#396, S3). Nothing in a sandbox needs the gateway, whose port is closed to sandboxes.
+const PROXY_URL = EGRESS_PROXY && PER_AGENT ? EGRESS_PROXY.replace("http://", `http://${SANDBOX_ID}:${EGRESS_CREDENTIAL}@`) : EGRESS_PROXY;
+const NO_PROXY = PER_AGENT ? "localhost,127.0.0.1" : "gateway,localhost,127.0.0.1";
 // Installs (#309) go under the workspace: pip's user site (~/.local; pip falls back to it, as the
 // system site is read-only, and Debian's "externally managed" refusal is lifted for that reason) and
 // npm's global prefix. Their bin folders come first on PATH so an installed program runs by name.
@@ -85,15 +104,22 @@ const COMMAND_ENV = {
   TERM: "dumb",
   TMPDIR: PROJECT_DIR ? TMP_DIR : "/tmp",
   ...(PROJECT_DIR ? { GIT_OPTIONAL_LOCKS: "0" } : {}),
-  ...(EGRESS_PROXY ? {
-    HTTP_PROXY: EGRESS_PROXY, HTTPS_PROXY: EGRESS_PROXY, http_proxy: EGRESS_PROXY, https_proxy: EGRESS_PROXY,
-    NO_PROXY: "gateway,localhost,127.0.0.1", no_proxy: "gateway,localhost,127.0.0.1",
+  ...(PROXY_URL ? {
+    HTTP_PROXY: PROXY_URL, HTTPS_PROXY: PROXY_URL, http_proxy: PROXY_URL, https_proxy: PROXY_URL,
+    NO_PROXY, no_proxy: NO_PROXY,
   } : {}),
 };
 
 const sha = (value) => createHash("sha256").update(value).digest();
 
 async function authorized(req) {
+  // Per-agent mode: the token's hash, from the server's environment. The shared token file is never read.
+  if (PER_AGENT) {
+    const header = String(req.headers.authorization ?? "");
+    const given = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+    if (given.length < 32) return false;
+    return timingSafeEqual(sha(given), Buffer.from(TOKEN_SHA256, "hex"));
+  }
   let token;
   try {
     token = (await readFile(TOKEN_FILE, "utf8")).trim();
@@ -871,6 +897,26 @@ async function resolveForWrite(path) {
 
 const inside = (path, root) => path === root || path.startsWith(`${root}/`);
 
+// Per-agent mode, with a project folder on a native Linux engine: "" while the mounted folder is the one the host
+// approved (same device and inode, read through any link), else why not. On a VM-backed engine (vm:) the numbers
+// differ by design: the host's check is the one that runs.
+async function identityProblem() {
+  if (!PER_AGENT || !PROJECT_DIR) return "";
+  const [engine, device, inode] = PROJECT_EXPECT.split(":");
+  if (engine !== "native-linux") return "";
+  let info;
+  try {
+    info = await stat(PROJECT_DIR, { bigint: true });
+  } catch (error) {
+    return `${PROJECT_DIR} can't be read (${error?.code ?? "error"})`;
+  }
+  if (String(info.dev) === device && String(info.ino) === inode) return "";
+  return `${PROJECT_DIR} is device ${info.dev}, inode ${info.ino}; the host approved device ${device}, inode ${inode}`;
+}
+
+// Per-agent mode: each command's shell, before the command. A failed write (no /proc) leaves the score as it was.
+const OOM_FIRST = 'echo 1000 >/proc/self/oom_score_adj 2>/dev/null; exec /bin/bash -c "$1"';
+
 /**
  * The confinement (#613), for a write, a mkdir, an access check for writing, and a command's working folder.
  * PATH is what absolutePath() returned, the same string the operation then uses. Throws a refusal.
@@ -1135,7 +1181,10 @@ async function exec(req, res, body) {
 
   let child;
   try {
-    child = spawn("/bin/bash", ["-c", body.command], { cwd, env: COMMAND_ENV, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    // Per-agent mode: the shell raises its own OOM score (no privilege needed to raise it), then becomes the command's
+    // shell, so the command and everything it starts are what the kernel kills first, not the server.
+    const argv = PER_AGENT ? ["-c", OOM_FIRST, "bash", body.command] : ["-c", body.command];
+    child = spawn("/bin/bash", argv, { cwd, env: COMMAND_ENV, detached: true, stdio: ["ignore", "pipe", "pipe"] });
   } catch (error) {
     clearInterval(heartbeat);
     line({ error: `could not start the command: ${error.message}` });
@@ -1193,6 +1242,11 @@ async function handle(req, res) {
   const url = new URL(req.url ?? "/", "http://sandbox");
   if (req.method === "GET" && url.pathname === "/health") return json(res, 200, { ok: true });
   if (!(await authorized(req))) return json(res, 401, { error: "unauthorized" });
+  // Per-agent mode: the folder's identity, before any request but /v1/project is routed (which reports the problem).
+  if (url.pathname !== "/v1/project") {
+    const changed = await identityProblem();
+    if (changed) { req.resume(); return json(res, 503, { error: `sandbox: the project folder changed since it was approved (${changed})`, code: "ENOPROJECT" }); }
+  }
   if (req.method !== "POST") return json(res, 405, { error: "method not allowed" });
   const body = await readBody(req);
   switch (url.pathname) {
@@ -1270,6 +1324,8 @@ async function handle(req, res) {
       // What doctor reads (#613): container paths only, never the host's, and the folder's device and inode, which
       // doctor compares with the ones the installer recorded.
       const { roots: _roots, ...state } = await projectState();
+      const changed = await identityProblem();
+      if (changed && !state.problem) state.problem = `the project folder changed since it was approved (${changed})`;
       let identity = {};
       if (PROJECT_DIR) {
         try {
@@ -1295,6 +1351,18 @@ if (typeof process.getuid === "function" && (process.getuid() === 0 || process.g
 if (process.env.SANDBOX_PROJECT_DIR !== undefined && process.env.SANDBOX_PROJECT_DIR !== "" && !isAbsolute(process.env.SANDBOX_PROJECT_DIR)) {
   console.error("[mindstone-sandbox] refusing to start: SANDBOX_PROJECT_DIR must be an absolute path");
   process.exit(1);
+}
+if (PER_AGENT) {
+  const problems = [];
+  if (!/^[0-9a-f]{64}$/.test(TOKEN_SHA256)) problems.push("SANDBOX_TOKEN_SHA256 isn't 64 lower-case hex");
+  if (!/^(ua-[a-z0-9]{1,37}|ca-[0-9a-f]{20})$/.test(SANDBOX_ID)) problems.push("MINDSTONE_SANDBOX_ID isn't a sandbox id");
+  if (!/^[A-Za-z0-9_-]{43}$/.test(EGRESS_CREDENTIAL)) problems.push("MINDSTONE_SANDBOX_EGRESS_CREDENTIAL isn't 43 base64url characters");
+  if (PROJECT_DIR && !/^(native-linux|vm):[0-9]{1,20}:[0-9]{1,20}$/.test(PROJECT_EXPECT)) problems.push("SANDBOX_PROJECT_EXPECT isn't <native-linux|vm>:<device>:<inode>");
+  if (problems.length > 0) {
+    console.error(`[mindstone-sandbox] refusing to start in per-agent mode: ${problems.join("; ")}`);
+    process.exit(1);
+  }
+  console.log(`[mindstone-sandbox] per-agent mode: ${SANDBOX_ID}, the token checked by its hash`);
 }
 if (PROJECT_DIR) {
   projectState().then((state) => {

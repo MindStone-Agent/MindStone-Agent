@@ -29,6 +29,10 @@
 #            commands
 #   (C1) (G1-G5) the gateway's own sandbox tools against the same server: see the second half
 # SERVER (default sandbox/server.mjs) runs another copy (the mutation check does). Ports: base+86 to base+89.
+# SANDBOX_PER_AGENT=1 (PJL1, #396; npm run smoke:sandbox-confinement-agent) runs every exec server here in per-agent mode,
+# as the engine guard's template starts the project agent's: the token checked by its hash (the token file the server is
+# given holds another token, so a server that read it would refuse every row), its own sandbox id and credential, and
+# the project folder's identity as SANDBOX_PROJECT_EXPECT. Every row must give the same verdict as without it.
 # Exit 0: passed. Exit 2: SKIP, a port it needs is in use. Anything else: a check failed.
 # shellcheck disable=SC2016
 set -euo pipefail
@@ -82,6 +86,10 @@ mkdir -p "${PROJECT}/src" "${SCRATCH}" "${TMPD}" "${OUTSIDE}"
 TOKEN_FILE="${TMP_DIR}/token"
 TOKEN="$(openssl rand -hex 32)"
 printf '%s\n' "${TOKEN}" >"${TOKEN_FILE}"
+# PJL1: the token file a per-agent server is given, with another token in it; and the hash the server checks instead.
+OTHER_TOKEN_FILE="${TMP_DIR}/other-token"
+openssl rand -hex 32 >"${OTHER_TOKEN_FILE}"
+TOKEN_SHA256="$(printf '%s' "${TOKEN}" | shasum -a 256 | cut -d' ' -f1)"
 git -C "${PROJECT}" -c init.defaultBranch=main init -q
 printf 'print("hello")\n' >"${PROJECT}/src/main.py"
 git -C "${PROJECT}" add src/main.py
@@ -121,7 +129,16 @@ start_server() {
   if in_use "${port}"; then
     echo "the port ${port} is still in use 10 s after the last exec server on it stopped; listening: $(port_holder "${port}")" >&2; exit 1
   fi
-  env -i PATH="${PATH}" SANDBOX_PORT="${port}" SANDBOX_TOKEN_FILE="${TOKEN_FILE}" "$@" node "${SERVER}" >"${TMP_DIR}/server-${port}.log" 2>&1 &
+  local agent=() arg dir=""
+  if [[ "${SANDBOX_PER_AGENT:-0}" == "1" ]]; then
+    for arg in "$@"; do [[ "${arg}" != SANDBOX_PROJECT_DIR=* ]] || dir="${arg#SANDBOX_PROJECT_DIR=}"; done
+    agent=(SANDBOX_TOKEN_FILE="${OTHER_TOKEN_FILE}" SANDBOX_TOKEN_SHA256="${TOKEN_SHA256}" MINDSTONE_SANDBOX_ID=ca-8b7bf71d41eeef49e327 MINDSTONE_SANDBOX_EGRESS_CREDENTIAL=q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6j7k8l9z0x1c)
+    # The folder's identity as the host approved it: the folder as it is now (a folder that isn't there: none matches).
+    if [[ -n "${dir}" ]]; then
+      agent+=(SANDBOX_PROJECT_EXPECT="native-linux:$(node -e 'try { const s = require("fs").statSync(process.argv[1], { bigint: true }); process.stdout.write(`${s.dev}:${s.ino}`); } catch { process.stdout.write("0:0"); }' "${dir}")")
+    fi
+  fi
+  env -i PATH="${PATH}" SANDBOX_PORT="${port}" SANDBOX_TOKEN_FILE="${TOKEN_FILE}" "$@" ${agent[@]+"${agent[@]}"} node "${SERVER}" >"${TMP_DIR}/server-${port}.log" 2>&1 &
   pid=$!
   PIDS+=("${pid}")
   for _ in $(seq 1 600); do
@@ -152,6 +169,9 @@ jstr() { node -e 'process.stdout.write(JSON.stringify(process.argv[1]))' "$1"; }
 # The folder's path on the host (compose.project.yml passes it): a git setting may name the folder by it.
 HOST_PROJECT=/Users/dev/game
 start_server "${P_PROJECT}" SANDBOX_WORKSPACE="${WS}" SANDBOX_PROJECT_DIR="${PROJECT}" SANDBOX_SCRATCH_DIR="${SCRATCH}" SANDBOX_TMP_DIR="${TMPD}" SANDBOX_MOUNTINFO="${GOOD_MOUNTS}" SANDBOX_PROJECT_HOST_DIR="${HOST_PROJECT}" SANDBOX_WATCH_MS=300
+if [[ "${SANDBOX_PER_AGENT:-0}" == "1" ]]; then
+  check "(PJL1) the exec server runs in per-agent mode, its token checked by its hash" 'grep -q "per-agent mode: ca-8b7bf71d41eeef49e327, the token checked by its hash" "${TMP_DIR}/server-${P_PROJECT}.log"'
+fi
 
 echo "== /v1/project =="
 call "${P_PROJECT}" /v1/project '{}'
@@ -895,5 +915,6 @@ if [[ -f "${ROOT}/scripts/smoke-sandbox-confinement-gateway.mjs" ]]; then
 fi
 
 if [[ "${FAILED}" -gt 0 ]]; then echo "${FAILED} check(s) failed."; completed=1; exit 1; fi
+if [[ "${SANDBOX_PER_AGENT:-0}" == "1" ]]; then echo "Per-agent mode (PJL1): every row above ran against exec servers in per-agent mode."; fi
 echo "Sandbox confinement smoke passed."
 completed=1
