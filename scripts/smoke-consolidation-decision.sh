@@ -1005,7 +1005,11 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     ["Away until Friday; then a long weekend.", "2026-06-08", undefined], ["Away until Friday; back in the morning.", "2026-06-08", undefined], ["Away until Friday; a fortnight off.", "2026-06-08", undefined],
     ["Away until Friday; lunch at noon.", "2026-06-08", undefined], ["Away until Friday; the evening flight.", "2026-06-08", undefined], ["Away until Friday; an afternoon call.", "2026-06-08", undefined],
     ["Away until 30 June 2026; booked today.", "2026-06-08", undefined], ["Away until 30 June 2026; 3 June was the start.", "2026-06-08", undefined],
+    ["I may be away until Friday.", "2026-06-08", undefined], // "may" as a verb is a month name in any case
   ]);
+  // A second end marker word anywhere, even with no date after it, gives no end.
+  expect("C15mk a second end marker, even with no date after it, gives no end", [["The owner is away until Friday, as agreed by the team.", "2026-06-08", undefined], ["Written by the owner: away until Friday.", "2026-06-08", undefined],
+    ["The owner is away until Friday. Agreed by the team.", "2026-06-08", undefined]]);
   // A cut token, a second marker, or an end in a start or a recurrence: no end.
   expect("C15sp a note with a cut date token, or an end beside a start or a recurrence, gives no end", [["By 10 March 2026, not by 3 March 2026.", "2026-02-01", undefined], ["Away until Friday of next week, then in Oslo until 3 March 2026.", "2026-02-01", undefined],
     ["From 30 May to 3 June 2026, then on call until 10 June 2026.", "2026-05-02", undefined], ["Away until Friday lunch and back by 3 March 2026.", "2026-02-01", undefined],
