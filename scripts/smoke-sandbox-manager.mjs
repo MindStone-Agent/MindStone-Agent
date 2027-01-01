@@ -805,9 +805,13 @@ try {
   const copies = (dockerfile.match(/^COPY .*$/gm) ?? []).join(" | ");
   check("G8", "it copies only the manager, the guard's helpers, the contract and its schemas", /^COPY sandbox\/control\/manager\.mjs sandbox\/control\/guard\.mjs sandbox\/control\/contract\.mjs sandbox\/control\/guard-rpc\.schema\.json sandbox\/control\/engine-requests\.schema\.json \/app\/control\/\s*$/.test(copies), copies);
   // Its one RUN only makes the stack's volume roots (S5a): every command in it is `install -d`, so nothing is installed.
-  const runs = dockerfile.replace(/\\\n/g, " ").match(/^RUN .*$/gm) ?? [];
-  const onlyFolders = runs.every((line) => line.replace(/^RUN\s+/, "").split("&&").every((command) => /^\s*install -d( -[ogm] \S+)* \/run\/mindstone-[a-z-]+\s*$/.test(command)));
-  check("G8", "it installs nothing and exposes no engine socket (its only RUN makes the stack's volume roots with install -d)", runs.length <= 1 && onlyFolders && !/docker\.sock/.test(dockerfile), runs.join(" | "));
+  // Docker reads instructions in any case and after leading space, so the RUN and ADD matches are case-insensitive and
+  // allow leading space (a `run apt-get` is a RUN); ADD (a URL or an archive it unpacks) is not allowed at all.
+  const joined = dockerfile.replace(/\\[ \t]*\r?\n/g, " ");
+  const runs = joined.match(/^[ \t]*RUN\b.*$/gim) ?? [];
+  const adds = joined.match(/^[ \t]*ADD\b.*$/gim) ?? [];
+  const onlyFolders = runs.every((line) => line.replace(/^[ \t]*RUN\s+/i, "").split("&&").every((command) => /^\s*install -d( -[ogm] \S+)* \/run\/mindstone-[a-z-]+\s*$/.test(command)));
+  check("G8", "it installs nothing and exposes no engine socket (its only RUN makes the stack's volume roots with install -d; no ADD)", runs.length <= 1 && onlyFolders && adds.length === 0 && !/docker\.sock/.test(dockerfile), [...runs, ...adds].join(" | "));
 } catch (error) {
   fail("MG", "the smoke stopped on an error", error.stack);
 } finally {

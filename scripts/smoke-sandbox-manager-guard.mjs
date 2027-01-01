@@ -51,8 +51,8 @@ async function stack({ guardEnv = {}, managerEnv = {}, port }) {
   const engineSocket = join(WORK, `engine${(sockets += 1)}.sock`);
   const engine = await startStubEngine(engineSocket, {});
   engines.push(engine);
-  engine.addContainer("mindstone-gateway-1", { "com.mindstone.stack": INSTALL, "com.mindstone.stack.role": "gateway" });
-  engine.addContainer("mindstone-egress-1", { "com.mindstone.stack": INSTALL, "com.mindstone.stack.role": "egress" });
+  engine.addContainer("mindstone-gateway-1", { "com.mindstone.stack": INSTALL, "com.mindstone.stack.role": "gateway", "com.docker.compose.oneoff": "False" });
+  engine.addContainer("mindstone-egress-1", { "com.mindstone.stack": INSTALL, "com.mindstone.stack.role": "egress", "com.docker.compose.oneoff": "False" });
   const { config: guardConfig, problems } = loadGuardConfig({
     MINDSTONE_INSTALL_ID: INSTALL, MINDSTONE_COMPOSE_PROJECT: "mindstone", MINDSTONE_SANDBOX_IMAGE: "mindstone-agent-sandbox:latest",
     MINDSTONE_DOCKER_SOCKET_PATH: engineSocket, MINDSTONE_SANDBOX_MEMORY: "2g", MINDSTONE_SANDBOX_CPUS: "2", MINDSTONE_SANDBOX_PIDS: "512",

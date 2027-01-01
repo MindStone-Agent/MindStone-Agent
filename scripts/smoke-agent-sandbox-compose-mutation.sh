@@ -41,6 +41,23 @@ sandbox-control not internal|FAIL NET sandbox-control is internal|deploy/docker/
 no depends_on|FAIL ORDER the manager starts after sandbox-guard and gateway|deploy/docker/compose.agent-sandboxes.yml|    depends_on:\n      sandbox-guard:\n        condition: service_started\n      gateway:\n        condition: service_started\n|
 the guard-socket folder 0755|FAIL IMG the control image makes /run/mindstone-guard as 65534 with mode 0711|sandbox/control/Dockerfile.manager|-m 0711 /run/mindstone-guard|-m 0755 /run/mindstone-guard
 the entrypoint's token 0644|FAIL ENTRY the entrypoint writes the manager's token 0640 in a 0750 folder, group the gateway's gid|scripts/docker-gateway-entrypoint.sh|[managerTokenFile, 0o640]]{AND}0o640);\n      console.log("[docker-gateway-entrypoint] generated the sandbox manager's token.");|[managerTokenFile, 0o644]]{AND}0o644);\n      console.log("[docker-gateway-entrypoint] generated the sandbox manager's token.");
+the guard's guard-socket mount read-only|FAIL G4 the guard's guard-socket mount is read-write at /run/mindstone-guard and copies the image's folder|deploy/docker/compose.agent-sandboxes.yml|      - guard-socket:/run/mindstone-guard\n|      - guard-socket:/run/mindstone-guard:ro\n
+the guard's root writable|FAIL G7 the guard's root is read-only, with no capabilities and no new privileges|deploy/docker/compose.agent-sandboxes.yml|    network_mode: none\n    read_only: true\n|    network_mode: none\n
+NODE_OPTIONS in the guard's environment|FAIL G7 the guard's environment has no NODE_OPTIONS or NODE_UNIQUE_ID, and it reads no env file|deploy/docker/compose.agent-sandboxes.yml|      MINDSTONE_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME:-mindstone-stack}\n|      MINDSTONE_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME:-mindstone-stack}\n      NODE_OPTIONS: --require=/tmp/preload.js\n
+the guard mounts egress-networks|FAIL G7 the guard's mounts are exactly bind:/var/run/docker.sock and volume:/run/mindstone-guard|deploy/docker/compose.agent-sandboxes.yml|      - guard-socket:/run/mindstone-guard\n|      - guard-socket:/run/mindstone-guard\n      - egress-networks:/app/control:ro\n
+the gateway binds /var/run|FAIL G7 the Docker socket is mounted only in sandbox-guard|deploy/docker/compose.agent-sandboxes.yml|      - manager-token:/run/mindstone-manager\n|      - manager-token:/run/mindstone-manager\n      - /var/run:/host-run:ro\n
+the guard's memory raised|FAIL G7 the guard's limits are exactly pids 64, memory 128m and 0.5 CPUs|deploy/docker/compose.agent-sandboxes.yml|    mem_limit: 128m\n|    mem_limit: 512m\n
+the manager as root|FAIL G8 the manager's user is exactly 10402:10402|deploy/docker/compose.agent-sandboxes.yml|    user: "10402:10402"|    user: "0:0"
+the manager's root writable|FAIL G8 the manager's root is read-only, with no capabilities and no new privileges|deploy/docker/compose.agent-sandboxes.yml|      - "1000"\n    read_only: true\n|      - "1000"\n
+an extra mount on the manager|FAIL G8 the manager's mounts are exactly the guard-socket, manager-token and egress-networks volumes|deploy/docker/compose.agent-sandboxes.yml|      - egress-networks:/run/mindstone-egress-map\n|      - egress-networks:/run/mindstone-egress-map\n      - skill-files:/skills:ro\n
+the manager's token mount read-write|FAIL G8 the manager mounts manager-token read-only|deploy/docker/compose.agent-sandboxes.yml|        source: manager-token\n        target: /run/mindstone-manager\n        read_only: true\n|        source: manager-token\n        target: /run/mindstone-manager\n
+the manager without a pids limit|FAIL G8 the manager's limits are exactly pids 64, memory 256m and 0.5 CPUs|deploy/docker/compose.agent-sandboxes.yml|    pids_limit: 64\n    mem_limit: 256m\n|    mem_limit: 256m\n
+a command on the manager|FAIL G8 the manager runs the control image's entrypoint, node --disallow-code-generation-from-strings /app/control/manager.mjs, with no compose entrypoint or command|deploy/docker/compose.agent-sandboxes.yml|    pull_policy: never\n|    pull_policy: never\n    command: ["--inspect=0.0.0.0:9229"]\n
+NODE_OPTIONS in the manager's environment|FAIL G8 the manager's environment has no NODE_OPTIONS or NODE_UNIQUE_ID, and it reads no env file|deploy/docker/compose.agent-sandboxes.yml|      MINDSTONE_MANAGER_HOST: 0.0.0.0\n|      MINDSTONE_MANAGER_HOST: 0.0.0.0\n      NODE_OPTIONS: --inspect\n
+egress on sandbox-control|FAIL NET only the gateway and the manager are on sandbox-control|deploy/docker/compose.agent-sandboxes.yml|    networks: [outbound]\n|    networks: [outbound, sandbox-control]\n
+a wrong manager URL|FAIL GWENV the gateway's MINDSTONE_SANDBOX_MANAGER_URL and MINDSTONE_SANDBOX_MANAGER_TOKEN_FILE reach the manager and its token|deploy/docker/compose.agent-sandboxes.yml|      MINDSTONE_SANDBOX_MANAGER_URL: http://sandbox-manager:8091|      MINDSTONE_SANDBOX_MANAGER_URL: http://sandbox-manager:8092
+a default for a required variable|FAIL REQ config without MINDSTONE_SANDBOX_IMAGE fails with "run install-stack.sh --agent-sandboxes"|deploy/docker/compose.agent-sandboxes.yml|      MINDSTONE_SANDBOX_IMAGE: ${MINDSTONE_SANDBOX_IMAGE:?run install-stack.sh --agent-sandboxes}|      MINDSTONE_SANDBOX_IMAGE: ${MINDSTONE_SANDBOX_IMAGE:-mindstone-stack-sandbox:latest}
+the guard's install id under another name|FAIL LOAD the guard's and the manager's own config loaders read the resolved environments with no problems|deploy/docker/compose.agent-sandboxes.yml|      MINDSTONE_INSTALL_ID: ${MINDSTONE_INSTALL_ID:?run install-stack.sh --agent-sandboxes}|      MINDSTONE_STACK_INSTALL_ID: ${MINDSTONE_INSTALL_ID:?run install-stack.sh --agent-sandboxes}
 EOT
 
 # apply FILE FIND REPLACE: every edit of the mutant, in order; exit 3 when a text to find isn't there exactly once.
@@ -106,7 +123,9 @@ copy_tree() {
   mkdir -p "${WORK}/tree/scripts" "${WORK}/tree/deploy/docker" "${WORK}/tree/sandbox/control" "${WORK}/tree/sandbox/egress"
   cp deploy/docker/*.yml "${WORK}/tree/deploy/docker/"
   cp Dockerfile "${WORK}/tree/Dockerfile"
-  cp sandbox/control/Dockerfile.manager "${WORK}/tree/sandbox/control/"
+  # The control image's Dockerfile, and the guard's and the manager's code for LOAD (it imports their config loaders,
+  # which read the contract's schemas).
+  cp sandbox/control/Dockerfile.manager sandbox/control/*.mjs sandbox/control/*.json "${WORK}/tree/sandbox/control/"
   cp sandbox/egress/Dockerfile "${WORK}/tree/sandbox/egress/"
   cp scripts/docker-gateway-entrypoint.sh scripts/smoke-agent-sandbox-compose.sh scripts/smoke-agent-sandbox-compose.mjs "${WORK}/tree/scripts/"
 }

@@ -134,9 +134,20 @@ for (const [name, svc] of Object.entries(c.services)) {
   if ((svc.volumes ?? []).some((v) => v.source === "skill-files")) bad.push(`${name} mounts the skill-files volume`);
 }
 if (!Object.keys(c.services.gateway?.networks ?? {}).includes("sandbox")) bad.push("the gateway is not on the sandbox network");
+// What reaches the engine, by containment, not path text (the same rule as smoke-agent-sandbox-compose.mjs, S2-2): a
+// host path reaches it when it equals, contains or is inside one of the engine's paths (and `/` contains them all), so
+// /var/run, /run and a volume bound to /run count, not only a path that spells docker.sock. A mount's host paths: a
+// bind's source, and a volume's device when the volume is a local bind (driver_opts o=bind).
+const ENGINE = ["/var/run/docker.sock", "/run/docker.sock", "/var/lib/docker", "/run/docker", "/var/run/docker"];
+const norm = (p) => require("path").posix.normalize(String(p)).replace(/(.)\/+$/, "$1");
+const within = (outer, inner) => outer === "/" || inner === outer || inner.startsWith(`${outer}/`);
+const reaches = (p, extra = []) => typeof p === "string" && p.startsWith("/") && (norm(p) === "/" || /(^|\/)\.local\/share\/docker(\/|$)/.test(norm(p)) || [...ENGINE, ...extra].map(norm).some((e) => within(norm(p), e) || within(e, norm(p))));
+const bindDevice = (v) => (String(v?.driver_opts?.o ?? "").split(",").some((o) => ["bind", "rbind"].includes(o.trim())) ? v.driver_opts.device : undefined);
+const hostPaths = (cfg, v) => (v?.type === "bind" ? [v.source] : v?.type === "volume" ? [bindDevice(cfg.volumes?.[v.source])] : []).filter((p) => typeof p === "string");
 for (const [name, svc] of Object.entries(c.services)) {
-  for (const v of svc.volumes ?? []) if (String(v.source ?? "").includes("docker.sock") || String(v.target ?? "").includes("docker.sock")) bad.push(`${name} mounts the Docker socket in compose.yml (the shared-sandbox stack)`);
+  for (const v of svc.volumes ?? []) if (hostPaths(c, v).some((p) => reaches(p))) bad.push(`${name} mounts the Docker socket in compose.yml (the shared-sandbox stack): ${v.source}:${v.target}`);
 }
+for (const [key, v] of Object.entries(c.volumes ?? {})) if (reaches(bindDevice(v))) bad.push(`volume ${key} binds ${v.driver_opts.device}, which reaches the engine`);
 const dockerfile = fs.readFileSync(process.argv[3], "utf8");
 if (!/^FROM \S+@sha256:[0-9a-f]{64}\s*$/m.test(dockerfile)) bad.push("sandbox/Dockerfile's base image is not pinned by digest");
 if (!/^USER 1000:1000$/m.test(dockerfile)) bad.push("sandbox/Dockerfile does not end as uid 1000");
@@ -146,8 +157,9 @@ NODE
 
 # Per-agent mode (#396): compose.agent-sandboxes.yml adds the engine guard, the one service that mounts the Docker
 # socket, on purpose. The row above stays for compose.yml alone; with the overlay (every profile on, so every service
-# is checked), sandbox-guard mounts it and nothing else does: the same text test, and the list must be exactly the guard,
-# so a second holder or a guard without it fails. scripts/smoke-agent-sandbox-compose.sh checks the rest (G1 to G13).
+# is checked), sandbox-guard mounts it and nothing else does: the same containment test (the guard's own socket source
+# counts as the engine's too), and the list must be exactly the guard, so a second holder or a guard without it fails.
+# scripts/smoke-agent-sandbox-compose.sh checks the rest (G1 to G13).
 cp deploy/docker/compose.agent-sandboxes.yml "${COMPOSE_DIR}/compose.agent-sandboxes.yml"
 AGENT_ENV=(MINDSTONE_BUILD_CONTEXT="${PROJECT_ROOT}" CONSOLE_BUILD_CONTEXT="${PROJECT_ROOT}" MINDSTONE_INSTALL_ID=0123456789abcdef0123456789abcdef
   MINDSTONE_SANDBOX_IMAGE=mindstone-smoke-sandbox:fixture MINDSTONE_DOCKER_SOCKET_GID=991 MINDSTONE_GUARD_SOCKET_GID=10403)
@@ -155,7 +167,19 @@ AGENT_PROFILES="$(cd "${COMPOSE_DIR}" && env "${AGENT_ENV[@]}" "${COMPOSE[@]}" -
 (cd "${COMPOSE_DIR}" && env "${AGENT_ENV[@]}" COMPOSE_PROFILES="${AGENT_PROFILES}" "${COMPOSE[@]}" -p "${PROJECT}" -f compose.yml -f compose.agent-sandboxes.yml config --format json) >"${TEMP_RUNTIME}/compose-agent-sandboxes.json" || fail "docker compose config with compose.agent-sandboxes.yml"
 node - "${TEMP_RUNTIME}/compose-agent-sandboxes.json" <<'NODE' || fail "the Docker socket with compose.agent-sandboxes.yml"
 const c = JSON.parse(require("fs").readFileSync(process.argv[2], "utf8"));
-const holders = Object.entries(c.services).filter(([, svc]) => (svc.volumes ?? []).some((v) => String(v.source ?? "").includes("docker.sock") || String(v.target ?? "").includes("docker.sock"))).map(([name]) => name).sort();
+// What reaches the engine, by containment, not path text (the same rule as smoke-agent-sandbox-compose.mjs, S2-2): a
+// host path reaches it when it equals, contains or is inside one of the engine's paths (and `/` contains them all), so
+// /var/run, /run and a volume bound to /run count, not only a path that spells docker.sock. A mount's host paths: a
+// bind's source, and a volume's device when the volume is a local bind (driver_opts o=bind).
+const ENGINE = ["/var/run/docker.sock", "/run/docker.sock", "/var/lib/docker", "/run/docker", "/var/run/docker"];
+const norm = (p) => require("path").posix.normalize(String(p)).replace(/(.)\/+$/, "$1");
+const within = (outer, inner) => outer === "/" || inner === outer || inner.startsWith(`${outer}/`);
+const reaches = (p, extra = []) => typeof p === "string" && p.startsWith("/") && (norm(p) === "/" || /(^|\/)\.local\/share\/docker(\/|$)/.test(norm(p)) || [...ENGINE, ...extra].map(norm).some((e) => within(norm(p), e) || within(e, norm(p))));
+const bindDevice = (v) => (String(v?.driver_opts?.o ?? "").split(",").some((o) => ["bind", "rbind"].includes(o.trim())) ? v.driver_opts.device : undefined);
+const hostPaths = (cfg, v) => (v?.type === "bind" ? [v.source] : v?.type === "volume" ? [bindDevice(cfg.volumes?.[v.source])] : []).filter((p) => typeof p === "string");
+const guardSource = (c.services["sandbox-guard"]?.volumes ?? []).find((v) => v.type === "bind" && v.target === "/var/run/docker.sock")?.source;
+const extra = typeof guardSource === "string" ? [guardSource] : [];
+const holders = Object.entries(c.services).filter(([, svc]) => (svc.volumes ?? []).some((v) => hostPaths(c, v).some((p) => reaches(p, extra)))).map(([name]) => name).sort();
 if (JSON.stringify(holders) !== '["sandbox-guard"]') { console.error("the services that mount the Docker socket with compose.agent-sandboxes.yml: " + JSON.stringify(holders)); process.exit(1); }
 console.log("ok: compose.yml with compose.agent-sandboxes.yml (per-agent mode): only sandbox-guard mounts the Docker socket");
 NODE
@@ -183,7 +207,14 @@ if (!(h.PidsLimit > 0) || !(h.Memory > 0) || !(h.NanoCpus > 0)) bad.push("limits
 if (i.Config.User !== "1000:1000") bad.push("user " + i.Config.User);
 const nets = Object.keys(i.NetworkSettings.Networks);
 if (JSON.stringify(nets) !== JSON.stringify([`${process.argv[3]}_sandbox`])) bad.push("networks " + JSON.stringify(nets));
-if ((i.Mounts ?? []).some((m) => String(m.Source).includes("docker.sock"))) bad.push("the shared sandbox mounts the Docker socket");
+// By containment (as the compose rows above), over binds: a volume's Source is the engine's own folder for it
+// (/var/lib/docker/volumes/...) whatever the volume holds; a volume bound to a host path is the compose rows' to catch.
+const ENGINE = ["/var/run/docker.sock", "/run/docker.sock", "/var/lib/docker", "/run/docker", "/var/run/docker"];
+const norm = (p) => require("path").posix.normalize(String(p)).replace(/(.)\/+$/, "$1");
+const within = (outer, inner) => outer === "/" || inner === outer || inner.startsWith(`${outer}/`);
+const reaches = (p) => typeof p === "string" && p.startsWith("/") && ENGINE.map(norm).some((e) => within(norm(p), e) || within(e, norm(p)));
+const reaching = (i.Mounts ?? []).filter((m) => m.Type === "bind" && reaches(m.Source));
+if (reaching.length) bad.push("the shared sandbox mounts the Docker socket: " + JSON.stringify(reaching.map((m) => m.Source)));
 const skillsMount = (i.Mounts ?? []).filter((m) => m.Destination === "/skills");
 if (skillsMount.length !== 1 || skillsMount[0].RW !== false) bad.push("/skills is not mounted read-only: " + JSON.stringify(skillsMount));
 if (bad.length) { console.error(bad.join("\n")); process.exit(1); }

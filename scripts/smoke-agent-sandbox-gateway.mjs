@@ -61,7 +61,9 @@
 //   DR2   a state file whose last ensure was refused engine_unsupported fails sandbox.agents.
 //   DR1   400 with the right token and an empty body: pass; 401: fail; nothing listening: fail; the manager's address
 //         with a token file that can't be read: installed, sandbox.manager fails, gateway.inbound checked.
-//   EG    (doctor) sandbox.egress passes on a version 2 egress file and fails on a version 1 file.
+//   EG    (doctor) sandbox.egress passes on a version 2 egress file and fails on a version 1 file; the manager's network
+//         map passes present and fails missing, not a map, a FIFO (within 5 s), a link, or over 1 MiB; its count is the
+//         proxy's (an IPv4 key to a sandbox id).
 //   CR    the credential and the token differ, are 0600 in folders of 0700; neither is in a log line, an audit event,
 //         the state file (0600), or a body the manager got, except the token's hash and the credential as egressCredential.
 //   RUN   every request the clients sent passed the manager's own checks (RF's one stale retain aside); every exec
@@ -70,15 +72,16 @@
 //         still answer 200, the DELETE still audits agent_removed, and each failure is logged.
 // A leg that prints SKIP is counted, and the PASS line says how many were skipped.
 // Ports: MINDSTONE_SMOKE_PORT_BASE + 101 to + 114 (the .sh checks them free first).
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const BASE_ENV = { ...process.env };
@@ -1249,6 +1252,67 @@ try {
     const notObject = await mapCheck({ MINDSTONE_EGRESS_NETWORK_MAP: mapFile });
     rmSync(mapFile, { force: true });
     check("EG", "doctor's sandbox.egress passes with the manager's network map present, and fails when it is missing or isn't a map", present?.severity === "pass" && present.title.includes("2 sandbox networks") && missing?.severity === "fail" && notObject?.severity === "fail", JSON.stringify({ present, missing, notObject }));
+
+    // S2-3: the manager writes the map and doctor reads it in the gateway's process, so the read follows no link, never
+    // blocks, and takes only a regular file of at most 1 MiB. Each row below has the same good map reachable beside it
+    // (a control that passes), so only the rule named fails it.
+    const GOOD = `${JSON.stringify({ "10.210.0.3": CA_DEFAULT, "10.210.1.3": CA_HELPER })}\n`;
+    writeFileSync(mapFile, GOOD);
+    const control = await mapCheck({ MINDSTONE_EGRESS_NETWORK_MAP: mapFile });
+
+    // A FIFO with no writer: opened without O_NONBLOCK, the open blocks this whole process (doctor's read is synchronous),
+    // so no timer here could fire. A worker thread is the watchdog: 8 s in, it opens the FIFO for writing without
+    // blocking (that succeeds only while a reader waits in open), which lets a blocked open return. A doctor that took
+    // the watchdog's 8 s fails the 5 s bound; a non-blocking one returns at once and the worker is stopped before then.
+    const fifo = join(WORK, "networks.fifo");
+    const made = spawnSync("mkfifo", [fifo]);
+    if (made.status !== 0) check("EG", "doctor's sandbox.egress fails on a FIFO at the map path, and returns within 5 seconds", false, `control: mkfifo failed: ${String(made.stderr ?? made.error)}`);
+    else {
+      const watchdog = new Worker(`
+        const { openSync, closeSync, constants } = require("node:fs");
+        const { workerData } = require("node:worker_threads");
+        setTimeout(() => { try { closeSync(openSync(workerData.fifo, constants.O_WRONLY | constants.O_NONBLOCK)); } catch {} }, 8000);
+      `, { eval: true, workerData: { fifo } });
+      watchdog.on("error", () => {});
+      await new Promise((resolve) => watchdog.once("online", resolve));
+      const started = performance.now();
+      const onFifo = await mapCheck({ MINDSTONE_EGRESS_NETWORK_MAP: fifo });
+      const ms = Math.round(performance.now() - started);
+      await watchdog.terminate();
+      rmSync(fifo, { force: true });
+      check("EG", "doctor's sandbox.egress fails on a FIFO at the map path, and returns within 5 seconds", control?.severity === "pass" && onFifo?.severity === "fail" && ms < 5000, JSON.stringify({ control, onFifo, ms }));
+    }
+
+    // A link to the good map: read through the link it would pass (the control reads the same file).
+    const link = join(WORK, "networks-link.json");
+    symlinkSync(mapFile, link);
+    const viaLink = await mapCheck({ MINDSTONE_EGRESS_NETWORK_MAP: link });
+    rmSync(link, { force: true });
+    check("EG", "doctor's sandbox.egress fails on a symlink to a real map file (the read follows no link)", control?.severity === "pass" && viaLink?.severity === "fail", JSON.stringify({ control, viaLink }));
+
+    // The good map padded with JSON whitespace past 1 MiB: still valid JSON with the same two entries, so only the size
+    // refuses it.
+    const big = join(WORK, "networks-big.json");
+    writeFileSync(big, `${GOOD.trimEnd()}${" ".repeat(1_048_576)}\n`);
+    const bigSize = statSync(big).size;
+    const overLimit = await mapCheck({ MINDSTONE_EGRESS_NETWORK_MAP: big });
+    rmSync(big, { force: true });
+    check("EG", "doctor's sandbox.egress fails on a map file over 1 MiB", control?.severity === "pass" && bigSize > 1_048_576 && overLimit?.severity === "fail", JSON.stringify({ control, bigSize, overLimit }));
+
+    // The proxy's rule (sandbox/egress/proxy.mjs): an entry counts only with an IPv4 key and a ua- (1 to 37 characters
+    // after the prefix) or ca- (20 hex) value. Two of these seven do; counting every key gives 7.
+    writeFileSync(mapFile, `${JSON.stringify({
+      "10.210.0.3": CA_DEFAULT,
+      "10.210.4.3": "ua-k3x9q2m8p1z7",
+      "fd00:10::3": CA_HELPER,
+      "sbx-host": CA_HELPER,
+      "10.210.5.3": "not-a-sandbox",
+      "10.210.6.3": 7,
+      "10.210.7.3": `ua-${"a".repeat(38)}`,
+    })}\n`);
+    const counted = await mapCheck({ MINDSTONE_EGRESS_NETWORK_MAP: mapFile });
+    rmSync(mapFile, { force: true });
+    check("EG", "doctor counts the network map by the proxy's rule (a non-IPv4 key or a value that isn't a sandbox id isn't counted)", counted?.severity === "pass" && counted.title.includes("(2 sandbox networks)"), JSON.stringify(counted));
   });
 
   // ---------------------------------------------------------------------------------------------------------------

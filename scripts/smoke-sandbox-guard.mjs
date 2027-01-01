@@ -69,9 +69,11 @@ async function setup({ env = {}, stub: stubOptions = {}, stack = true, now } = {
   const engineSocket = sock("engine");
   const stub = await startStubEngine(engineSocket, stubOptions);
   const ids = {};
+  // The stack's gateway and egress as compose makes them: a service container carries com.docker.compose.oneoff=False
+  // (a `docker compose run` one-off carries True), and the guard's R5 lookup takes only the service's.
   if (stack) {
-    ids.gateway = stub.addContainer("mindstone-gateway-1", { "com.mindstone.stack": INSTALL, "com.mindstone.stack.role": "gateway" });
-    ids.egress = stub.addContainer("mindstone-egress-1", { "com.mindstone.stack": INSTALL, "com.mindstone.stack.role": "egress" });
+    ids.gateway = stub.addContainer("mindstone-gateway-1", { "com.mindstone.stack": INSTALL, "com.mindstone.stack.role": "gateway", "com.docker.compose.oneoff": "False" });
+    ids.egress = stub.addContainer("mindstone-egress-1", { "com.mindstone.stack": INSTALL, "com.mindstone.stack.role": "egress", "com.docker.compose.oneoff": "False" });
   }
   const { config, problems } = loadGuardConfig({ ...baseEnv(engineSocket), ...env });
   const lines = [];
@@ -278,22 +280,62 @@ try {
     const gatewayBody = env.stub.requests.find((r) => r.path.endsWith("/connect") && r.body.Container === env.ids.gateway)?.body;
     check("GU11", "egress gets the alias egress and the gateway none", same(egressBody, { Container: env.ids.egress, EndpointConfig: { Aliases: ["egress"] } }) && same(gatewayBody, { Container: env.ids.gateway }));
     await env.call({ call: "disconnect", id: UA });
-    const second = env.stub.addContainer("mindstone-gateway-2", { "com.mindstone.stack": INSTALL, "com.mindstone.stack.role": "gateway" });
+    const second = env.stub.addContainer("mindstone-gateway-2", { "com.mindstone.stack": INSTALL, "com.mindstone.stack.role": "gateway", "com.docker.compose.oneoff": "False" });
     const two = await env.call({ call: "connect", id: UA });
     check("GU11", "two gateways: stack_not_running, nothing connected", two.answer.error === "stack_not_running" && members().length === 0, JSON.stringify(two.answer));
     env.stub.containers.delete(second);
     env.stub.containers.delete(env.ids.gateway);
     const none = await env.call({ call: "connect", id: UA });
     check("GU11", "no gateway: stack_not_running, nothing connected", none.answer.error === "stack_not_running" && members().length === 0, JSON.stringify(none.answer));
-    const fresh = env.stub.addContainer("mindstone-gateway-1", { "com.mindstone.stack": INSTALL, "com.mindstone.stack.role": "gateway" });
+    const fresh = env.stub.addContainer("mindstone-gateway-1", { "com.mindstone.stack": INSTALL, "com.mindstone.stack.role": "gateway", "com.docker.compose.oneoff": "False" });
     const later = await env.call({ call: "connect", id: UA });
     await env.call({ call: "state" });
     check("GU11", "no gateway or egress id outlives the call that found it", env.guard.known.stack.size === 0, [...env.guard.known.stack].join(","));
     check("GU11", "a recreated gateway is connected by its new id", later.answer.ok === true && members().includes(fresh) && !members().includes(env.ids.gateway), JSON.stringify(later.answer));
-    env.stub.addContainer("other-gateway", { "com.mindstone.stack": OTHER_INSTALL, "com.mindstone.stack.role": "gateway" });
+    env.stub.addContainer("other-gateway", { "com.mindstone.stack": OTHER_INSTALL, "com.mindstone.stack.role": "gateway", "com.docker.compose.oneoff": "False" });
     await env.call({ call: "disconnect", id: UA });
     const mixed = await env.call({ call: "connect", id: UA });
     check("GU11", "another install's gateway is never connected", mixed.answer.ok === true && members().length === 2, JSON.stringify(members()));
+    await env.close();
+  }
+
+  // --- GU11, one-offs: `docker compose run gateway ...` (the installer's, or one a killed run left stopped) makes a
+  // container with the service's own labels, R5's included, and com.docker.compose.oneoff=True. Only the service's
+  // container (oneoff=False) is this install's gateway. Each row reaches its state: the engine lists the one-off (the
+  // lookup asks with all=true, so a stopped one is listed too) beside the service gateway, or alone. Only the one-off
+  // rule makes them pass: without it (a) and (b) find two gateways and refuse stack_not_running, and (c) finds exactly
+  // one, the one-off, and connects it.
+  {
+    const env = await setup();
+    await env.call({ call: "createNetwork", id: UA });
+    const netId = [...env.stub.networks.values()].find((n) => n.Name === name(UA)).Id;
+    const members = () => [...env.stub.networks.get(netId).members].sort();
+    const ONEOFF = { "com.mindstone.stack": INSTALL, "com.mindstone.stack.role": "gateway", "com.docker.compose.oneoff": "True" };
+    const listedGateways = () => env.stub.requests.filter((r) => r.method === "GET" && r.path.endsWith("/containers/json") && String(r.query.filters ?? "").includes("role=gateway")).length;
+    const running = env.stub.addContainer("mindstone-gateway-run-1a2b3c4d5e6f", ONEOFF);
+    const beforeA = listedGateways();
+    const a = await env.call({ call: "connect", id: UA });
+    check("GU11", "a running one-off gateway beside the service one: connect attaches exactly the service gateway and egress",
+      a.answer.ok === true && same(members(), [env.ids.gateway, env.ids.egress].sort()) && !members().includes(running) && listedGateways() > beforeA,
+      `${JSON.stringify(a.answer)} members ${JSON.stringify(members())}`);
+    await env.call({ call: "disconnect", id: UA });
+    env.stub.containers.delete(running);
+    const stopped = env.stub.addContainer("mindstone-gateway-run-6f5e4d3c2b1a", ONEOFF, "exited");
+    const b = await env.call({ call: "connect", id: UA });
+    check("GU11", "a stopped one-off gateway left beside the service one: connect attaches exactly the service gateway and egress",
+      b.answer.ok === true && same(members(), [env.ids.gateway, env.ids.egress].sort()) && !members().includes(stopped),
+      `${JSON.stringify(b.answer)} members ${JSON.stringify(members())}`);
+    await env.call({ call: "disconnect", id: UA });
+    const detached = members().length === 0;
+    // (c), the control: exactly one one-off and no service gateway. The stopped one goes, so the count without the rule
+    // is one (a pass), not two (a refusal this row would read as its own).
+    env.stub.containers.delete(stopped);
+    env.stub.containers.delete(env.ids.gateway);
+    const only = env.stub.addContainer("mindstone-gateway-run-0a1b2c3d4e5f", ONEOFF);
+    const c = await env.call({ call: "connect", id: UA });
+    check("GU11", "only a one-off gateway (no service container): stack_not_running, nothing connected",
+      detached && c.answer.ok === false && c.answer.error === "stack_not_running" && members().length === 0 && env.stub.containers.has(only),
+      `${JSON.stringify(c.answer)} members ${JSON.stringify(members())} (detached before: ${detached})`);
     await env.close();
   }
 
