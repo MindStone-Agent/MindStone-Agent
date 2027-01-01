@@ -1,7 +1,10 @@
 // A stub container engine on a Unix socket (#396): the parts of Docker Engine API 1.47 the engine guard uses, with
-// containers, networks and volumes kept in memory. It records every request (method, path, query, body) and every
-// byte it receives, so a test can show a refused call reached it with zero bytes. Knobs let a test make it answer as
-// an old engine, one without limits or seccomp, one that warns on create, or one that lies on inspect.
+// containers, networks and volumes kept in memory. It records every request (method, path, query, body) and counts
+// every byte that reaches its socket, so a test can show a refused call reached it with zero bytes. Knobs let a test
+// make it answer as an old engine, one without limits or seccomp, one that warns on create, one that lies on inspect,
+// or one that ignores label filters. Where it matters to the guard it answers as Docker does: a network's inspect lists
+// only running members, a container's inspect lists its own networks, a second connect is refused (403) and a
+// disconnect of a non-member fails (500).
 // Used by scripts/smoke-sandbox-guard.mjs. Not a Docker: it checks nothing the guard should check itself.
 import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
@@ -14,7 +17,7 @@ export async function startStubEngine(socketPath, options = {}) {
     versionStatus: 200,
     version: "27.3.1",
     info: {
-      MemoryLimit: true, PidsLimit: true, CpuCfsQuota: true, SwapLimit: true,
+      OSType: "linux", MemoryLimit: true, PidsLimit: true, CpuCfsQuota: true, SwapLimit: true,
       SecurityOptions: ["name=seccomp,profile=builtin", "name=apparmor"],
     },
     image: "mindstone-agent-sandbox:latest",
@@ -22,16 +25,19 @@ export async function startStubEngine(socketPath, options = {}) {
     createWarnings: [],
     // engine id -> labels answered by inspect instead of the real ones (an engine that lies, or a swapped object)
     inspectLabels: new Map(),
+    // list every object whatever the filter says (an engine that ignores filters, or a bug)
+    ignoreFilters: false,
     ...options,
   };
   const requests = [];
   let bytes = 0;
+  let raw = 0;
   const containers = new Map(); // id -> { Id, name, State, Labels, body }
   const networks = new Map(); // id -> { Id, Name, Labels, members: Set, body }
   const volumes = new Map(); // name -> { Name, Labels }
 
   const matches = (labels, filters) => {
-    if (!filters) return true;
+    if (!filters || knobs.ignoreFilters) return true;
     let parsed;
     try { parsed = JSON.parse(filters); } catch { return false; }
     return (parsed.label ?? []).every((pair) => {
@@ -54,14 +60,18 @@ export async function startStubEngine(socketPath, options = {}) {
     }
     if (method === "GET" && (m = /^\/containers\/([0-9a-f]{64})\/json$/.exec(p))) {
       const c = containers.get(m[1]);
-      return c ? [200, { Id: c.Id, Name: `/${c.name}`, State: { Status: c.State }, Config: { Labels: labelsOf(c.Id, c.Labels) } }] : [404, { message: "no such container" }];
+      if (!c) return [404, { message: "no such container" }];
+      const own = Object.fromEntries([...networks.values()].filter((n) => n.members.has(c.Id)).map((n) => [n.Name, { NetworkID: n.Id }]));
+      return [200, { Id: c.Id, Name: `/${c.name}`, State: { Status: c.State }, Config: { Labels: labelsOf(c.Id, c.Labels) }, NetworkSettings: { Networks: own } }];
     }
     if (method === "GET" && p === "/networks") {
       return [200, [...networks.values()].filter((n) => matches(n.Labels, query.filters)).map((n) => ({ Id: n.Id, Name: n.Name, Labels: n.Labels, Containers: {} }))];
     }
     if (method === "GET" && (m = /^\/networks\/([0-9a-f]{64})$/.exec(p))) {
       const n = networks.get(m[1]);
-      return n ? [200, { Id: n.Id, Name: n.Name, Labels: labelsOf(n.Id, n.Labels), Containers: Object.fromEntries([...n.members].map((id) => [id, {}])) }] : [404, { message: "no such network" }];
+      if (!n) return [404, { message: "no such network" }];
+      const running = [...n.members].filter((id) => containers.get(id)?.State === "running");
+      return [200, { Id: n.Id, Name: n.Name, Labels: labelsOf(n.Id, n.Labels), Containers: Object.fromEntries(running.map((id) => [id, {}])) }];
     }
     if (method === "GET" && p === "/volumes") return [200, { Volumes: [...volumes.values()].filter((v) => matches(v.Labels, query.filters)) }];
     if (method === "GET" && (m = /^\/volumes\/([^/]+)$/.exec(p))) {
@@ -78,7 +88,13 @@ export async function startStubEngine(socketPath, options = {}) {
       const n = networks.get(m[1]);
       if (!n) return [404, { message: "no such network" }];
       if (!containers.has(body.Container)) return [404, { message: "no such container" }];
-      if (m[2] === "connect") n.members.add(body.Container); else n.members.delete(body.Container);
+      if (m[2] === "connect") {
+        if (n.members.has(body.Container)) return [403, { message: "endpoint with name already exists in network" }];
+        n.members.add(body.Container);
+      } else {
+        if (!n.members.has(body.Container)) return [500, { message: "container is not connected to network" }];
+        n.members.delete(body.Container);
+      }
       return [200, {}];
     }
     if (method === "POST" && p === "/containers/create") {
@@ -125,14 +141,17 @@ export async function startStubEngine(socketPath, options = {}) {
       res.end(answer === undefined ? undefined : JSON.stringify(answer));
     });
   });
-  server.on("connection", (socket) => socket.on("data", () => {}));
+  server.on("connection", (socket) => socket.on("data", (chunk) => { raw += chunk.length; }));
   if (existsSync(socketPath)) unlinkSync(socketPath);
   await new Promise((resolve) => server.listen(socketPath, resolve));
 
   return {
     knobs,
     requests,
+    /** Body bytes received. */
     get bytes() { return bytes; },
+    /** Every byte that reached the socket, headers included. */
+    get raw() { return raw; },
     containers,
     networks,
     volumes,

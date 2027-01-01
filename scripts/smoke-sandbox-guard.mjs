@@ -2,13 +2,13 @@
 // The guard's own server takes every call, as the sandbox manager will send it. No Docker, no network.
 // Run by scripts/smoke-sandbox-guard.sh (npm run smoke:sandbox-guard).
 import { request } from "node:http";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configuredAgentSandboxId } from "../sandbox/control/contract.mjs";
 import {
-  API, assertNetworkBody, assertSandboxBody, assertSandboxInvariants, buildContainerBody, buildNetworkBody, createEngineCall,
+  API, assertNetworkBody, assertSandboxBody, assertSandboxInvariants, assertSpec, buildContainerBody, buildNetworkBody, createEngineCall,
   createGuard, loadGuardConfig, serveGuard,
 } from "../sandbox/control/guard.mjs";
 import { startStubEngine } from "./stub-docker-engine.mjs";
@@ -83,7 +83,7 @@ async function setup({ env = {}, stub: stubOptions = {}, stack = true } = {}) {
     req.end(bytes);
   });
   const close = async () => { await new Promise((r) => server.close(r)); await stub.close(); };
-  return { stub, guard, config, call, close, ids, lines };
+  return { stub, guard, config, call, close, ids, lines, guardSocket };
 }
 const mutating = (stub, from = 0) => stub.requests.slice(from).filter((r) => r.method !== "GET").map((r) => `${r.method} ${r.path.replace(/[0-9a-f]{64}/g, "<id>")}`);
 async function makeSandbox(env, id, s) {
@@ -130,7 +130,8 @@ try {
   // --- GU1: a refused call reaches the engine with zero bytes. ---
   {
     const env = await setup();
-    const before = env.stub.bytes;
+    const before = env.stub.raw;
+    const beforeRequests = env.stub.requests.length;
     const refusedCalls = [
       ["an unknown call", { call: "exec", id: UA }],
       ["a call with an extra key", { call: "start", id: UA, image: "alpine" }],
@@ -147,7 +148,9 @@ try {
       const { status, answer } = await env.call({ call: "state" }, opts);
       check("GU1", `${what} is refused (${want})`, status === want && answer.ok === false, `${status} ${JSON.stringify(answer)}`);
     }
-    check("GU1", "every refused call reached the engine with zero bytes", env.stub.bytes === before, `${env.stub.bytes - before} bytes`);
+    check("GU1", "every refused call reached the engine with zero bytes and no request", env.stub.raw === before && env.stub.requests.length === beforeRequests, `${env.stub.raw - before} bytes, ${env.stub.requests.length - beforeRequests} requests`);
+    const mode = statSync(env.guardSocket).mode & 0o777;
+    check("GU1", "the guard's socket lets the manager's user connect (the volume limits who can)", (mode & 0o666) === 0o666, mode.toString(8));
     check("GU1", "the audit line names the call, never a token or credential", env.lines.length > 0 && env.lines.every((l) => !l.includes(TOKEN) && !l.includes(CRED)), env.lines.at(-1));
     await env.close();
   }
@@ -262,11 +265,22 @@ try {
       ["memory above the ceiling", { ...spec(UA_LIMITS), limits: { ...UA_LIMITS, memoryMb: 4096 } }, "over_ceiling"],
       ["pids above the ceiling", { ...spec(UA_LIMITS), limits: { ...UA_LIMITS, pids: 4096 } }, "over_ceiling"],
       ["a workspace that breaks the memory rule", { ...spec(UA_LIMITS), limits: { ...UA_LIMITS, memoryMb: 1536, workspaceMb: 1024 } }, "limits_inconsistent"],
-      ["a 65-character token hash", { ...spec(UA_LIMITS), tokenSha256: `${TOKEN}0` }, "invalid_call"],
     ]) {
       const before = env.stub.requests.length;
       const { answer } = await env.call({ call: "createContainer", id: UA, spec: s });
       check("GU17", `${what} is refused by the guard (${code})`, answer.error === code && mutating(env.stub, before).length === 0, JSON.stringify(answer));
+    }
+    // The guard's own spec check, called directly: the call schema refuses these too, so only a direct call shows
+    // that the guard checks them itself.
+    for (const [what, s, pattern] of [
+      ["a 65-character token hash", { ...spec(UA_LIMITS), tokenSha256: `${TOKEN}0` }, /token hash/],
+      ["an upper-case token hash", { ...spec(UA_LIMITS), tokenSha256: TOKEN.toUpperCase() }, /token hash/],
+      ["a 42-character credential", { ...spec(UA_LIMITS), egressCredential: CRED.slice(1) }, /credential/],
+      ["a credential with padding", { ...spec(UA_LIMITS), egressCredential: `${CRED.slice(1)}=` }, /credential/],
+      ["a fractional CPU limit", { ...spec(UA_LIMITS), limits: { ...UA_LIMITS, cpus: 1.5 } }, /cpus/],
+    ]) {
+      try { assertSpec(env.config, UA, s); fail("GU17", `${what} is refused by the guard's own spec check`, "accepted"); }
+      catch (error) { check("GU17", `${what} is refused by the guard's own spec check`, pattern.test(error.message), error.message); }
     }
     await env.close();
   }
@@ -298,19 +312,82 @@ try {
     await makeSandbox(env, CA, spec(CA_LIMITS));
     const cid = [...env.stub.containers.values()].find((c) => c.name === name(CA)).Id;
     const nid = [...env.stub.networks.values()].find((n) => n.Name === name(CA)).Id;
-    env.stub.knobs.inspectLabels.set(cid, { "com.mindstone.install": OTHER_INSTALL, "com.mindstone.sandbox.id": CA });
-    env.stub.knobs.inspectLabels.set(nid, { "com.mindstone.install": OTHER_INSTALL, "com.mindstone.sandbox.id": CA });
+    env.stub.knobs.inspectLabels.set(cid, { "com.mindstone.sandbox": "1", "com.mindstone.install": OTHER_INSTALL, "com.mindstone.sandbox.id": CA });
+    env.stub.knobs.inspectLabels.set(nid, { "com.mindstone.sandbox": "1", "com.mindstone.install": OTHER_INSTALL, "com.mindstone.sandbox.id": CA });
     env.stub.containers.get(cid).State = "exited";
     for (const act of ["start", "connect", "disconnect", "remove"]) {
       const from = env.stub.requests.length;
       const { answer } = await env.call({ call: act, id: CA });
       check("GU14", `${act} checks the labels by inspect first`, answer.error === "not_this_install" && mutating(env.stub, from).length === 0, `${JSON.stringify(answer)} ${mutating(env.stub, from).join(",")}`);
     }
-    env.stub.knobs.inspectLabels.set(cid, { "com.mindstone.install": INSTALL, "com.mindstone.sandbox.id": "ua-someone-else" });
+    env.stub.knobs.inspectLabels.set(cid, { "com.mindstone.sandbox": "1", "com.mindstone.install": INSTALL, "com.mindstone.sandbox.id": "ua-someone-else" });
     const from = env.stub.requests.length;
     const swapped = (await env.call({ call: "start", id: CA })).answer;
     check("GU14", "start refuses a container labeled for another sandbox id", swapped.error === "not_this_install" && mutating(env.stub, from).length === 0, JSON.stringify(swapped));
     await env.close();
+  }
+
+  // --- GU14 with an engine that ignores the label filter: the guard's own checks, not the engine's filter. ---
+  {
+    const env = await setup({ stub: { ignoreFilters: true } });
+    const other = { "com.mindstone.sandbox": "1", "com.mindstone.install": OTHER_INSTALL, "com.mindstone.sandbox.id": "ua-x" };
+    env.stub.addContainer("other-sbx-ua-x", other, "exited");
+    env.stub.addNetwork("other-sbx-ua-x", other);
+    env.stub.addVolume("other-volume", { "com.mindstone.install": OTHER_INSTALL });
+    const list = (await env.call({ call: "list" })).answer;
+    check("GU14", "an engine that ignores the label filter: list still shows only this install's", list.ok === true && list.containers.length === 0 && list.networks.length === 0 && list.volumes.length === 0, JSON.stringify(list).slice(0, 200));
+    const mine = { "com.mindstone.sandbox": "1", "com.mindstone.install": INSTALL, "com.mindstone.sandbox.id": "ua-orphan" };
+    const oc = env.stub.addContainer("mindstone-sbx-ua-orphan", mine, "exited");
+    const on = env.stub.addNetwork("mindstone-sbx-ua-orphan", mine);
+    env.stub.addVolume("mindstone-orphan-vol", { "com.mindstone.install": INSTALL });
+    await env.call({ call: "list" });
+    for (const k of [oc, on, "volume:mindstone-orphan-vol"]) env.stub.knobs.inspectLabels.set(k, { "com.mindstone.sandbox": "1", "com.mindstone.install": OTHER_INSTALL });
+    for (const [kind, nm] of [["container", "mindstone-sbx-ua-orphan"], ["network", "mindstone-sbx-ua-orphan"], ["volume", "mindstone-orphan-vol"]]) {
+      const from = env.stub.requests.length;
+      const { answer } = await env.call({ call: "removeOrphan", kind, name: nm });
+      check("GU14", `removeOrphan of a ${kind} checks its labels by inspect first`, answer.error === "not_this_install" && mutating(env.stub, from).length === 0, JSON.stringify(answer));
+    }
+    await env.close();
+  }
+
+  // --- The gateway stopped, a second connect, the network ceiling and the engine's class for the project folder. ---
+  {
+    const env = await setup({ env: { MINDSTONE_SANDBOX_MAX_RUNNING: "2" } });
+    await makeSandbox(env, UA, spec(UA_LIMITS));
+    const again = (await env.call({ call: "connect", id: UA })).answer;
+    check("GU11", "a second connect leaves the gateway and egress attached (the engine refuses a second attach)", again.ok === true, JSON.stringify(again));
+    env.stub.containers.get(env.ids.gateway).State = "exited";
+    const from = env.stub.requests.length;
+    const removed = (await env.call({ call: "remove", id: UA })).answer;
+    check("GU16", "remove disconnects a stopped gateway too, then deletes the network", removed.ok === true && mutating(env.stub, from).filter((c) => c.endsWith("/disconnect")).length === 2 && [...env.stub.networks.values()].every((n) => n.Name !== name(UA)), `${JSON.stringify(removed)} ${mutating(env.stub, from).join(", ")}`);
+    env.stub.containers.get(env.ids.gateway).State = "running";
+    await env.call({ call: "createNetwork", id: UA });
+    await env.call({ call: "createNetwork", id: CA });
+    const before = env.stub.requests.length;
+    const third = (await env.call({ call: "createNetwork", id: "ua-third" })).answer;
+    check("GU17", "the guard refuses a network past the host's ceiling on its own count", third.error === "over_ceiling" && mutating(env.stub, before).length === 0, JSON.stringify(third));
+    await env.close();
+  }
+  for (const [what, info] of [
+    ["a rootless engine", { OSType: "linux", MemoryLimit: true, PidsLimit: true, CpuCfsQuota: true, SwapLimit: true, SecurityOptions: ["name=seccomp,profile=builtin", "name=rootless"] }],
+    ["an engine with user namespaces remapped", { OSType: "linux", MemoryLimit: true, PidsLimit: true, CpuCfsQuota: true, SwapLimit: true, SecurityOptions: ["name=seccomp,profile=builtin", "name=userns"] }],
+    ["an engine of Windows containers", { OSType: "windows", MemoryLimit: true, PidsLimit: true, CpuCfsQuota: true, SwapLimit: true, SecurityOptions: ["name=seccomp,profile=builtin"] }],
+  ]) {
+    const env = await setup({ env: PROJECT_ENV, stub: { info } });
+    await env.call({ call: "createNetwork", id: PA });
+    const before = env.stub.requests.length;
+    const project = (await env.call({ call: "createContainer", id: PA, spec: spec(PA_LIMITS, true) })).answer;
+    check("GU9", `${what}: the project folder is refused`, project.error === "project_not_allowed" && mutating(env.stub, before).length === 0, JSON.stringify(project));
+    await env.call({ call: "createNetwork", id: CA });
+    const plain = (await env.call({ call: "createContainer", id: CA, spec: spec(CA_LIMITS) })).answer;
+    check("GU9", `${what}: a sandbox without the project folder is still made`, plain.ok === true, JSON.stringify(plain));
+    await env.close();
+  }
+  {
+    const { problems } = loadGuardConfig({ ...baseEnv("/dev/null"), ...PROJECT_ENV, MINDSTONE_SANDBOX_RUNTIME: "runsc" });
+    check("GU17", "gVisor with a project folder is refused at start (not measured)", problems.some((p) => p.startsWith("MINDSTONE_SANDBOX_RUNTIME")), problems.join(", "));
+    const { problems: none } = loadGuardConfig({ ...baseEnv("/dev/null"), MINDSTONE_SANDBOX_RUNTIME: "runsc" });
+    check("GU17", "gVisor without a project folder is accepted", none.length === 0, none.join(", "));
   }
 
   // --- GU15: assertSandboxBody refuses one change per key, and a template that breaks an invariant. ---
@@ -359,13 +436,55 @@ try {
       ["a writable skill-files mount", (b) => { b.HostConfig.Mounts[0].ReadOnly = false; }],
       ["an executable /tmp", (b) => { b.HostConfig.Tmpfs["/tmp"] = "rw,exec,nosuid,nodev,size=512m,mode=1777"; }],
       ["Entrypoint", (b) => { b.Entrypoint = ["sh"]; }],
+      ["Cmd", (b) => { b.Cmd = ["sleep", "infinity"]; }],
+      ["top-level Volumes", (b) => { b.Volumes = { "/data": {} }; }],
       ["an extra label", (b) => { b.Labels["com.docker.compose.project"] = "mindstone"; }],
+      ["another sandbox's network in NetworkingConfig", (b) => { b.NetworkingConfig = { EndpointsConfig: { [name(PA)]: { Aliases: [`sbx-${PA}`] } } }; }],
+      ["another sandbox's alias", (b) => { b.NetworkingConfig.EndpointsConfig[name(CA)].Aliases = [`sbx-${PA}`]; }],
+      ["CapDrop emptied", (b) => { b.HostConfig.CapDrop = []; }],
+      ["a writable root", (b) => { b.HostConfig.ReadonlyRootfs = false; }],
+      ["CgroupnsMode host", (b) => { b.HostConfig.CgroupnsMode = "host"; }],
+      ["no init", (b) => { b.HostConfig.Init = false; }],
+      ["a restart policy", (b) => { b.HostConfig.RestartPolicy = { Name: "always" }; }],
+      ["IpcMode host", (b) => { b.HostConfig.IpcMode = "host"; }],
+      ["UsernsMode host", (b) => { b.HostConfig.UsernsMode = "host"; }],
+      ["UTSMode host", (b) => { b.HostConfig.UTSMode = "host"; }],
+      ["a device", (b) => { b.HostConfig.Devices = [{ PathOnHost: "/dev/kmsg", PathInContainer: "/dev/kmsg", CgroupPermissions: "r" }]; }],
+      ["Sysctls", (b) => { b.HostConfig.Sysctls = { "net.ipv4.ip_forward": "1" }; }],
+      ["VolumeDriver", (b) => { b.HostConfig.VolumeDriver = "local"; }],
+      ["ReadonlyPaths empty", (b) => { b.HostConfig.ReadonlyPaths = []; }],
+      ["ExtraHosts", (b) => { b.HostConfig.ExtraHosts = ["host.docker.internal:host-gateway"]; }],
+      ["OomScoreAdj", (b) => { b.HostConfig.OomScoreAdj = -1000; }],
+      ["memory other than the spec's", (b) => { b.HostConfig.Memory += 1048576; b.HostConfig.MemorySwap = b.HostConfig.Memory; }],
+      ["CPUs other than the spec's", (b) => { b.HostConfig.NanoCpus = 1000000000; }],
+      ["pids other than the spec's", (b) => { b.HostConfig.PidsLimit = 4096; }],
+      ["another token hash", (b) => { b.Env[0] = `SANDBOX_TOKEN_SHA256=${"0".repeat(64)}`; }],
+      ["another credential", (b) => { b.Env[4] = `MINDSTONE_SANDBOX_EGRESS_CREDENTIAL=${"B".repeat(43)}`; }],
+      ["another egress proxy", (b) => { b.Env[3] = "MINDSTONE_SANDBOX_EGRESS_PROXY=http://attacker:3128"; }],
+      ["a variable named twice", (b) => { b.Env[3] = b.Env[0]; }],
     ];
+    // Each must be refused by an R4 rule by name: a TypeError, or any other throw, is not a refusal.
+    const refusedByR4 = (error) => error?.code === "invalid_call" && /^R4(b)? /.test(error.message);
     for (const [what, change] of broken) {
       const body = clone(template);
       change(body);
       try { assertSandboxBody(body, body, ctxFor(CA, s)); fail("GU15", `a template with ${what} is refused by the invariants`, "accepted"); }
-      catch (error) { ok("GU15", `a template with ${what} is refused by the invariants`); }
+      catch (error) { check("GU15", `a template with ${what} is refused by the invariants`, refusedByR4(error), error.message); }
+    }
+    const paSpec = spec(PA_LIMITS, true);
+    const paTemplate = buildContainerBody(config, PA, paSpec, IMAGE_ID);
+    for (const [what, change] of [
+      ["another host folder in SANDBOX_PROJECT_HOST_DIR", (b) => { b.Env[7] = "SANDBOX_PROJECT_HOST_DIR=/home/dev/other"; }],
+      ["another folder identity in SANDBOX_PROJECT_EXPECT", (b) => { b.Env[8] = "SANDBOX_PROJECT_EXPECT=native-linux:1:1"; }],
+      ["a writable .git", (b) => { b.HostConfig.Mounts[2].ReadOnly = false; }],
+      ["a .git bind left out", (b) => { b.HostConfig.Mounts.splice(2, 1); }],
+      ["another folder bound", (b) => { b.HostConfig.Mounts[1].Source = "/"; }],
+      ["another user", (b) => { b.User = "1000:1000"; }],
+    ]) {
+      const body = clone(paTemplate);
+      change(body);
+      try { assertSandboxBody(body, body, ctxFor(PA, paSpec)); fail("GU15", `the project agent's template with ${what} is refused by the invariants`, "accepted"); }
+      catch (error) { check("GU15", `the project agent's template with ${what} is refused by the invariants`, refusedByR4(error), error.message); }
     }
     const uaSpec = spec(UA_LIMITS);
     const uaTemplate = buildContainerBody(config, UA, uaSpec, IMAGE_ID);
@@ -373,7 +492,7 @@ try {
       const body = clone(uaTemplate);
       change(body);
       try { assertSandboxInvariants(body, { config, id: UA, spec: uaSpec, imageId: IMAGE_ID }); fail("GU15", `a User agent's body with ${what} is refused by the invariants`, "accepted"); }
-      catch { ok("GU15", `a User agent's body with ${what} is refused by the invariants`); }
+      catch (error) { check("GU15", `a User agent's body with ${what} is refused by the invariants`, refusedByR4(error), error.message); }
     }
   }
 
@@ -391,7 +510,7 @@ try {
     check("GU18", `every one of ${Object.keys(KEYS).length} network key changes is refused`, threw === Object.keys(KEYS).length);
     const internalOff = { ...clone(template), Internal: false };
     try { assertNetworkBody(internalOff, internalOff, config, UA); fail("GU18", "a template with Internal false is refused by the invariants", "accepted"); }
-    catch { ok("GU18", "a template with Internal false is refused by the invariants"); }
+    catch (error) { check("GU18", "a template with Internal false is refused by the invariants", error?.code === "invalid_call" && /^R4b Internal/.test(error.message), error.message); }
   }
 
   // --- GU16 (orphans), and GU19: the one sink. ---
@@ -411,7 +530,7 @@ try {
     const engineSocket = sock("engine");
     const stub = await startStubEngine(engineSocket);
     const { config } = loadGuardConfig(baseEnv(engineSocket));
-    const known = new Set();
+    const known = { sandbox: new Set(), stack: new Set(), volume: new Set() };
     const engineCall = createEngineCall({ config, socketPath: engineSocket, known });
     const EID = "e".repeat(64);
     const filter = JSON.stringify({ label: [`com.mindstone.install=${INSTALL}`] });
@@ -427,8 +546,16 @@ try {
       try { await engineCall(req); ok("GU19", `${what} is sent`); }
       catch (error) { fail("GU19", `${what} is sent`, error.message); }
     }
-    known.add(EID);
+    known.sandbox.add(EID);
+    const STACK = "d".repeat(64);
+    known.stack.add(STACK);
+    try { await engineCall({ method: "GET", path: `${API}/containers/${STACK}/json` }); ok("GU19", "the gateway's container is inspected"); }
+    catch (error) { fail("GU19", "the gateway's container is inspected", error.message); }
     const refused = [
+      ["a connect of a sandbox container", { method: "POST", path: `${API}/networks/${EID}/connect`, body: { Container: EID } }],
+      ["a delete of the gateway's container", { method: "DELETE", path: `${API}/containers/${STACK}`, query: { force: "true" } }],
+      ["a stop of the gateway's container", { method: "POST", path: `${API}/containers/${STACK}/stop`, query: { t: "5" } }],
+      ["a network act on the gateway's id", { method: "DELETE", path: `${API}/networks/${STACK}` }],
       ["exec", { method: "POST", path: `${API}/containers/${EID}/exec`, body: { Cmd: ["sh"] } }],
       ["attach", { method: "POST", path: `${API}/containers/${EID}/attach` }],
       ["archive", { method: "GET", path: `${API}/containers/${EID}/archive`, query: { path: "/" } }],
@@ -453,10 +580,17 @@ try {
       try { await engineCall(req, req.path.endsWith("/networks/create") ? { ...buildNetworkBody(config, UA), Name: name(CA) } : undefined); fail("GU19", `${what} is refused with zero bytes written`, "sent"); }
       catch { check("GU19", `${what} is refused with zero bytes written`, stub.bytes === before && stub.requests.length === count); }
     }
+    // The guard's imports are exactly these, it names httpRequest exactly twice (its import and the one call in the
+    // sink), and it has no other way to open a connection: no dynamic import, require, fetch, namespace import or binding.
     const source = readFileSync(join(ROOT, "sandbox/control/guard.mjs"), "utf8");
-    const socketUses = (source.match(/socketPath/g) ?? []).length;
-    const requestUses = (source.match(/httpRequest\(/g) ?? []).length;
-    check("GU19", "the engine socket is opened in one place only", requestUses === 1 && !/\bnet\.connect|createConnection|from "node:net"/.test(source), `${requestUses} requests, ${socketUses} socketPath mentions`);
+    const specifiers = [...source.matchAll(/\bfrom\s+["']([^"']+)["']/g)].map((m) => m[1]).sort();
+    const httpNames = /import\s*\{([^}]*)\}\s*from\s*["']node:http["']/.exec(source)?.[1].replace(/\s+/g, " ").trim();
+    check("GU19", "the engine socket is opened in one place only",
+      same(specifiers, ["./contract.mjs", "node:fs", "node:http", "node:url"])
+      && httpNames === "request as httpRequest, createServer"
+      && (source.match(/\bhttpRequest\b/g) ?? []).length === 2
+      && !/\bimport\s*\(|\brequire\s*\(|\bfetch\s*\(|process\.binding|import\s*\*/.test(source),
+      `${specifiers.join(",")} / ${httpNames}`);
     await stub.close();
   }
 

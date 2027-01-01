@@ -84,6 +84,8 @@ export function loadGuardConfig(env = process.env) {
       commandTimeoutSeconds: TIMEOUT_CEILING,
     },
     scratchMb: sizeMb(env.MINDSTONE_SANDBOX_SCRATCH_SIZE ?? "1g"),
+    // R12: the guard's own count of sandbox networks never passes the host's ceiling, whatever the manager asks.
+    maxRunning: Number(env.MINDSTONE_SANDBOX_MAX_RUNNING ?? "16"),
     runtime: env.MINDSTONE_SANDBOX_RUNTIME || "",
     bridgeInhibitIpv4: env.MINDSTONE_SANDBOX_BRIDGE_INHIBIT_IPV4 === "1",
     projectDir: env.MINDSTONE_PROJECT_DIR || "",
@@ -95,6 +97,7 @@ export function loadGuardConfig(env = process.env) {
   };
   for (const [name, value] of Object.entries(config.ceilings)) if (!Number.isInteger(value) || value < 1) problems.push(`ceiling ${name}`);
   if (!Number.isInteger(config.scratchMb) || config.scratchMb < 1) problems.push("MINDSTONE_SANDBOX_SCRATCH_SIZE");
+  if (!Number.isInteger(config.maxRunning) || config.maxRunning < 1) problems.push("MINDSTONE_SANDBOX_MAX_RUNNING");
   if (config.runtime !== "" && config.runtime !== "runsc") problems.push("MINDSTONE_SANDBOX_RUNTIME");
   if (config.projectDir !== "") {
     if (!/^\/[^\u0000\n\r]{0,4094}$/.test(config.projectDir) || config.projectDir.endsWith("/")) problems.push("MINDSTONE_PROJECT_DIR");
@@ -322,6 +325,9 @@ export function assertNetworkBody(body, template, config, id) {
  * The only function that writes to the engine's socket. request: { method, path, query?, body? }. It refuses, before
  * a byte is written, anything the frozen schema doesn't allow, then the runtime rules: this install's id in every
  * filter, the pinned image, engine ids the guard itself created or listed, and a body equal to `expectBody`.
+ * known: { sandbox, stack, volume }. A sandbox's container or network is acted on only by a sandbox id; this install's
+ * gateway and egress (stack, found for this call) are only inspected and only ever the Container of a connect or
+ * disconnect; a volume only by a name the guard listed.
  */
 export function createEngineCall({ config, socketPath, known, onWrite }) {
   return async function engineCall(request, expectBody) {
@@ -333,11 +339,14 @@ export function createEngineCall({ config, socketPath, known, onWrite }) {
     if (filters !== undefined && !filters.includes(`=${config.installId}"`)) throw new GuardError("invalid_call", "R4c: a filter for another install");
     const image = /^\/v1\.47\/images\/(.+)\/json$/.exec(checked.path);
     if (image && image[1] !== config.image) throw new GuardError("invalid_call", "R4c: not the sandbox image");
-    const engineId = /^\/v1\.47\/(containers|networks)\/([0-9a-f]{64})(\/|$)/.exec(checked.path);
-    if (engineId && !known.has(engineId[2])) throw new GuardError("invalid_call", "R4c: an engine id the guard didn't create or list");
+    const engineId = /^\/v1\.47\/(containers|networks)\/([0-9a-f]{64})(\/json)?/.exec(checked.path);
+    const inspectsContainer = engineId && engineId[1] === "containers" && engineId[3] === "/json" && checked.method === "GET";
+    if (engineId && !(known.sandbox.has(engineId[2]) || (inspectsContainer && known.stack.has(engineId[2])))) {
+      throw new GuardError("invalid_call", "R4c: an engine id the guard didn't create or list as a sandbox's");
+    }
     const volume = /^\/v1\.47\/volumes\/([^/]+)$/.exec(checked.path);
-    if (volume && !known.has(`volume:${volume[1]}`)) throw new GuardError("invalid_call", "R4c: a volume the guard didn't list");
-    if (checked.body?.Container !== undefined && !known.has(checked.body.Container)) throw new GuardError("invalid_call", "R4c: a container the guard didn't find");
+    if (volume && !known.volume.has(volume[1])) throw new GuardError("invalid_call", "R4c: a volume the guard didn't list");
+    if (checked.body?.Container !== undefined && !known.stack.has(checked.body.Container)) throw new GuardError("invalid_call", "R4c: a connect or disconnect of anything but this install's gateway or egress");
     if (checked.body !== undefined && checked.body.Container === undefined && !deepEqual(checked.body, expectBody)) {
       throw new GuardError("invalid_call", "R4c: the body isn't the one its check passed");
     }
@@ -391,14 +400,16 @@ export function engineProblem(version, info) {
 }
 
 export function createGuard({ config, engineSocket = config.engineSocket, log = (line) => process.stdout.write(`${line}\n`), onWrite } = {}) {
-  const known = new Set();
+  const known = { sandbox: new Set(), stack: new Set(), volume: new Set() };
   const listed = { container: new Set(), network: new Set(), volume: new Set() };
   const engineCall = createEngineCall({ config, socketPath: engineSocket, known, onWrite });
-  const state = { serving: false, reason: "the guard hasn't checked the engine yet", imageId: "" };
+  const state = { serving: false, reason: "the guard hasn't checked the engine yet", imageId: "", projectEngineOk: false };
   let queue = Promise.resolve();
 
   const engineFail = (response, what) => new GuardError("engine_error", `${what} answered ${response.status}`);
   const labelsOk = (labels, id) => labels?.["com.mindstone.install"] === config.installId && (id === undefined || labels?.["com.mindstone.sandbox.id"] === id);
+  // A sandbox container or network carries com.mindstone.sandbox=1 too: another object of this install isn't one.
+  const sandboxLabelsOk = (labels, id) => labelsOk(labels, id) && labels?.["com.mindstone.sandbox"] === "1";
 
   async function start() {
     const version = await engineCall({ method: "GET", path: `${API}/version` });
@@ -408,6 +419,10 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
     if (info.status !== 200) { state.reason = `the engine's info answered ${info.status}`; return; }
     const problem = engineProblem(version.json, info.json);
     if (problem) { state.reason = problem; return; }
+    // The project folder is mounted only on an engine #618 accepts one on: Linux containers, not rootless, no user
+    // namespace remapping (design 8.3; docs/operations/SANDBOX.md, Project folder).
+    const options = (info.json?.SecurityOptions ?? []).map(String);
+    state.projectEngineOk = info.json?.OSType === "linux" && !options.some((o) => o.split(",").some((p) => p === "name=rootless" || p === "name=userns"));
     const image = await engineCall({ method: "GET", path: `${API}/images/${config.image}/json` });
     if (image.status !== 200 || !/^sha256:[0-9a-f]{64}$/.test(image.json?.Id ?? "")) { state.reason = `the sandbox image ${config.image} isn't built`; return; }
     state.imageId = image.json.Id;
@@ -436,20 +451,20 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
     if (containers.status !== 200 || networks.status !== 200 || volumes.status !== 200) throw new GuardError("engine_error", "the engine's lists failed");
     const out = { containers: [], networks: [], volumes: [] };
     for (const c of containers.json ?? []) {
-      if (!labelsOk(c.Labels)) continue;
-      known.add(c.Id);
+      if (!sandboxLabelsOk(c.Labels)) continue;
+      known.sandbox.add(c.Id);
       out.containers.push({ engineId: c.Id, name: String(c.Names?.[0] ?? "").replace(/^\//, ""), state: c.State, labels: c.Labels ?? {} });
     }
     for (const n of networks.json ?? []) {
-      if (!labelsOk(n.Labels)) continue;
-      known.add(n.Id);
+      if (!sandboxLabelsOk(n.Labels)) continue;
+      known.sandbox.add(n.Id);
       const inspected = await engineCall({ method: "GET", path: `${API}/networks/${n.Id}` });
       const members = Object.keys(inspected.json?.Containers ?? {}).filter((m) => /^[0-9a-f]{64}$/.test(m));
       out.networks.push({ engineId: n.Id, name: n.Name, labels: n.Labels ?? {}, members });
     }
     for (const v of volumes.json?.Volumes ?? []) {
       if (!labelsOk(v.Labels)) continue;
-      known.add(`volume:${v.Name}`);
+      known.volume.add(v.Name);
       out.volumes.push({ name: v.Name, labels: v.Labels ?? {} });
     }
     listed.container = new Set(out.containers.map((c) => c.name));
@@ -464,7 +479,7 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
     if (response.status === 404) return undefined;
     if (response.status !== 200) throw engineFail(response, `the ${kind} inspect`);
     const labels = kind === "container" ? response.json?.Config?.Labels : response.json?.Labels;
-    if (!labelsOk(labels, id)) throw new GuardError("not_this_install", `the ${kind} isn't this install's sandbox ${id ?? ""}`.trim());
+    if (!sandboxLabelsOk(labels, id)) throw new GuardError("not_this_install", `the ${kind} isn't this install's sandbox ${id ?? ""}`.trim());
     return response.json;
   }
 
@@ -482,24 +497,34 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
     if (response.status !== 200) throw engineFail(response, "the stack lookup");
     const matches = (response.json ?? []).filter((c) => c.Labels?.["com.mindstone.stack"] === config.installId && c.Labels?.["com.mindstone.stack.role"] === role);
     if (matches.length !== 1) throw new GuardError("stack_not_running", `${matches.length} running ${role} containers for this install`);
-    known.add(matches[0].Id);
+    known.stack.add(matches[0].Id);
     return matches[0].Id;
+  }
+
+  // Whether a stack container is attached to a network, from its own inspect: a network's inspect lists running
+  // endpoints only, so a stopped gateway would read as detached and keep a network that's then deleted under it.
+  async function attached(container, networkId, role) {
+    const response = await engineCall({ method: "GET", path: `${API}/containers/${container}/json` });
+    if (response.status !== 200) throw engineFail(response, `the ${role} inspect`);
+    return Object.values(response.json?.NetworkSettings?.Networks ?? {}).some((n) => n?.NetworkID === networkId);
   }
 
   async function connectStack(networkId) {
     const gateway = await stackMember("gateway");
     const egress = await stackMember("egress");
-    for (const [container, endpoint] of [[gateway, undefined], [egress, { Aliases: ["egress"] }]]) {
+    for (const [container, endpoint, role] of [[gateway, undefined, "gateway"], [egress, { Aliases: ["egress"] }, "egress"]]) {
+      // The engine refuses to connect a container twice; one already attached is left as it is.
+      if (await attached(container, networkId, role)) continue;
       const body = { Container: container, ...(endpoint ? { EndpointConfig: endpoint } : {}) };
       const response = await engineCall({ method: "POST", path: `${API}/networks/${networkId}/connect`, body });
       if (response.status !== 200) throw engineFail(response, "the connect");
     }
   }
 
-  async function disconnectStack(networkId, members) {
+  async function disconnectStack(networkId) {
     for (const role of ["gateway", "egress"]) {
       const container = await stackMember(role);
-      if (members !== undefined && !members.includes(container)) continue;
+      if (!(await attached(container, networkId, role))) continue;
       const response = await engineCall({ method: "POST", path: `${API}/networks/${networkId}/disconnect`, body: { Container: container, Force: true } });
       if (response.status !== 200 && response.status !== 404) throw engineFail(response, "the disconnect");
     }
@@ -507,11 +532,13 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
 
   const calls = {
     async createNetwork({ id }) {
+      const all = await listObjects();
+      if (all.networks.length >= config.maxRunning) throw new GuardError("over_ceiling", `${all.networks.length} sandbox networks, and the host's ceiling is ${config.maxRunning}`);
       const body = buildNetworkBody(config, id);
       assertNetworkBody(body, buildNetworkBody(config, id), config, id);
       const response = await engineCall({ method: "POST", path: `${API}/networks/create`, body }, body);
       if (response.status !== 201 && response.status !== 200) throw engineFail(response, "the network create");
-      known.add(response.json.Id);
+      known.sandbox.add(response.json.Id);
       return { networkId: response.json.Id };
     },
     async connect({ id }) {
@@ -524,21 +551,23 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
     async disconnect({ id }) {
       const { network } = await find(id);
       if (!network) throw new GuardError("not_found", `no network for ${id}`);
-      const inspected = await inspectOwned("network", network.engineId, id);
-      await disconnectStack(network.engineId, Object.keys(inspected?.Containers ?? {}));
+      await inspectOwned("network", network.engineId, id);
+      await disconnectStack(network.engineId);
       return {};
     },
     async createContainer({ id, spec }) {
       assertSpec(config, id, spec);
+      if (spec.project === true && !state.projectEngineOk) throw new GuardError("project_not_allowed", "this engine isn't one a project folder is accepted on");
       const body = buildContainerBody(config, id, spec, state.imageId);
       assertSandboxBody(body, buildContainerBody(config, id, spec, state.imageId), { config, id, spec, imageId: state.imageId });
       const response = await engineCall({ method: "POST", path: `${API}/containers/create`, query: { name: sandboxName(config, id) }, body }, body);
       if (response.status !== 201 && response.status !== 200) throw engineFail(response, "the container create");
-      known.add(response.json.Id);
+      known.sandbox.add(response.json.Id);
       // R6: a warning means a limit the engine dropped; the container is removed. An engine may send null for none.
       const warnings = response.json.Warnings ?? [];
       if (!Array.isArray(warnings) || warnings.length > 0) {
-        await engineCall({ method: "DELETE", path: `${API}/containers/${response.json.Id}`, query: { force: "true" } });
+        const del = await engineCall({ method: "DELETE", path: `${API}/containers/${response.json.Id}`, query: { force: "true" } });
+        if (![204, 404].includes(del.status)) throw engineFail(del, "removing the container the engine warned about");
         throw new GuardError("limits_not_enforced", `the engine warned: ${String(warnings).slice(0, 200)}`);
       }
       return { containerId: response.json.Id };
@@ -559,7 +588,7 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
       }
       let inspected;
       if (network) inspected = await inspectOwned("network", network.engineId, id);
-      if (network && inspected) await disconnectStack(network.engineId, Object.keys(inspected.Containers ?? {}));
+      if (network && inspected) await disconnectStack(network.engineId);
       if (container) {
         const del = await engineCall({ method: "DELETE", path: `${API}/containers/${container.engineId}`, query: { force: "true" } });
         if (![204, 404].includes(del.status)) throw engineFail(del, "the container delete");
@@ -589,7 +618,7 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
         if (!network) return { removed: false };
         const inspected = await inspectOwned("network", network.engineId);
         if (!inspected) return { removed: false };
-        await disconnectStack(network.engineId, Object.keys(inspected.Containers ?? {}));
+        await disconnectStack(network.engineId);
         const del = await engineCall({ method: "DELETE", path: `${API}/networks/${network.engineId}` });
         if (![204, 404].includes(del.status)) throw engineFail(del, "the network delete");
         return { removed: del.status === 204 };
@@ -610,6 +639,8 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
   /** One call, as the manager sends it (already parsed). Never throws: every outcome is an answer. */
   async function handle(call) {
     const run = async () => {
+      // The gateway and egress are found anew for every call (R5): no stack id outlives the call that found it.
+      known.stack.clear();
       const valid = validateGuardCall(call);
       if (!valid.valid) return { ok: false, error: "invalid_call", detail: "the call isn't in the guard's schema" };
       if (call.call !== "state" && !state.serving) return { ok: false, error: "engine_unsupported", detail: state.reason.slice(0, 512) };
@@ -643,7 +674,13 @@ export function serveGuard(guard, socketPath) {
     req.on("data", (chunk) => {
       size += chunk.length;
       if (over) return;
-      if (size > GUARD_CALL_MAX_BYTES) { over = true; chunks.length = 0; send(413, { ok: false, error: "invalid_call", detail: "too large" }); return; }
+      if (size > GUARD_CALL_MAX_BYTES) {
+        over = true;
+        chunks.length = 0;
+        res.on("finish", () => req.destroy());
+        send(413, { ok: false, error: "invalid_call", detail: "too large" });
+        return;
+      }
       chunks.push(chunk);
     });
     req.on("end", async () => {
@@ -655,7 +692,9 @@ export function serveGuard(guard, socketPath) {
     });
   });
   if (existsSync(socketPath)) unlinkSync(socketPath);
-  return new Promise((resolve) => server.listen(socketPath, () => resolve(server)));
+  // The manager runs as another user. The socket's own mode lets it connect; what limits who can is the guard-socket
+  // volume, mounted into the guard and the manager only (design 8.3).
+  return new Promise((resolve) => server.listen({ path: socketPath, readableAll: true, writableAll: true }, () => resolve(server)));
 }
 
 // `node guard.mjs --probe`: print the engine socket's owner and group, for the installer (the guard's user).
