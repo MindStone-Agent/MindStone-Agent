@@ -161,7 +161,8 @@ const recordText = recordNames.map((n) => fs.readFileSync(path.join(tree, "recor
 }
 
 // P6. --cue-verdict from the two pass records; a record of another probe file is refused.
-{
+if (records.length !== 2) bad.push("P6 --cue-verdict prints each condition's verdict: --cue-probe recorded " + records.length + " pass(es)");
+else {
   const files = recordNames.map((n) => path.join("records", n));
   const verdict = await runNode(["scripts/probe-decision.mjs", "--cue-verdict", "fixture-probe.json", "--records", files.join(",")], noGit, tree);
   const other = path.join(tree, "records-other.json");
