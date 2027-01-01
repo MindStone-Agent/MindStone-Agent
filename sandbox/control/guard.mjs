@@ -615,7 +615,15 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
     async start({ id }) {
       const { container } = await find(id);
       if (!container) throw new GuardError("not_found", `no container for ${id}`);
-      await inspectOwned("container", container.engineId, id);
+      const inspected = await inspectOwned("container", container.engineId, id);
+      if (!inspected) throw new GuardError("not_found", `no container for ${id}`);
+      // Contract version 3: a container starts only with the project folder the host approves now (its label, and the
+      // host folder its bind was made from, which the engine binds again by path), or with none. A stopped container
+      // made for an approval since changed or withdrawn is never started.
+      const label = inspected.Config?.Labels?.[PROJECT_LABEL];
+      const hostDir = (inspected.Config?.Env ?? []).map(String).find((line) => line.startsWith("SANDBOX_PROJECT_HOST_DIR="))?.slice("SANDBOX_PROJECT_HOST_DIR=".length);
+      const approved = label === "none" ? hostDir === undefined : config.projectDir !== "" && label === config.projectId && hostDir === config.projectDir;
+      if (!approved) throw new GuardError("project_not_allowed", "the container was made for a project folder the host doesn't approve now");
       const response = await engineCall({ method: "POST", path: `${API}/containers/${container.engineId}/start` });
       if (response.status !== 204 && response.status !== 304) throw engineFail(response, "the start");
       return {};

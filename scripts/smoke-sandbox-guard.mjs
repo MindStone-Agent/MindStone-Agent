@@ -470,6 +470,43 @@ try {
     const state = (await env.call({ call: "state" })).answer;
     check("GU21", "state gives the approved project folder's identity (MINDSTONE_PROJECT_ID), never its path", state.projectId === PROJECT_ENV.MINDSTONE_PROJECT_ID && !JSON.stringify(state).includes(PROJECT_ENV.MINDSTONE_PROJECT_DIR), JSON.stringify(state));
     await env.close();
+    // MINDSTONE_PROJECT_ID without a folder (compose passes it empty or stale): no approval, so no identity.
+    const unapproved = await setup({ env: { MINDSTONE_PROJECT_ID: PROJECT_ENV.MINDSTONE_PROJECT_ID } });
+    const bare = (await unapproved.call({ call: "state" })).answer;
+    check("GU21", "state gives no project identity when the host approved no folder, even with MINDSTONE_PROJECT_ID set", bare.ok === true && bare.serving === true && !("projectId" in bare), JSON.stringify(bare));
+    await unapproved.close();
+    const idle = await setup({ env: PROJECT_ENV, stub: { versionStatus: 400 } });
+    const down = (await idle.call({ call: "state" })).answer;
+    check("GU21", "state gives no project identity while the guard doesn't serve", down.ok === true && down.serving === false && !("projectId" in down), JSON.stringify(down));
+    await idle.close();
+  }
+
+  // --- Contract version 3: start checks the project label and the bind's host folder against the approval now. ---
+  {
+    const env = await setup({ env: PROJECT_ENV });
+    await makeSandbox(env, PA, spec(PA_LIMITS, true));
+    const pa = [...env.stub.containers.values()].find((c) => c.name === name(PA));
+    const startPa = async () => { const from = env.stub.requests.length; const { answer } = await env.call({ call: "start", id: PA }); return { answer, acts: mutating(env.stub, from) }; };
+    pa.State = "exited";
+    let got = await startPa();
+    check("GU14", "start starts the project agent's stopped container made for the approval the host gives now", got.answer.ok === true && got.acts.some((a) => a.endsWith("/start")), JSON.stringify(got));
+    pa.State = "exited";
+    env.stub.knobs.inspectLabels.set(pa.Id, { ...pa.Labels, "com.mindstone.sandbox.project": "native-linux:1:1" });
+    got = await startPa();
+    env.stub.knobs.inspectLabels.delete(pa.Id);
+    check("GU14", "start refuses a container made for another approval", got.answer.error === "project_not_allowed" && got.acts.length === 0, JSON.stringify(got));
+    const realEnv = pa.body.Env;
+    pa.body.Env = realEnv.map((line) => (line.startsWith("SANDBOX_PROJECT_HOST_DIR=") ? "SANDBOX_PROJECT_HOST_DIR=/home/dev/old-game" : line));
+    got = await startPa();
+    pa.body.Env = realEnv;
+    check("GU14", "start refuses a project container whose bind was made from another host folder", got.answer.error === "project_not_allowed" && got.acts.length === 0, JSON.stringify(got));
+    await env.close();
+    const withdrawn = await setup();
+    withdrawn.stub.addContainer(name(PA), labels(PA, PA_LIMITS, PROJECT_ENV.MINDSTONE_PROJECT_ID), "exited");
+    const from = withdrawn.stub.requests.length;
+    const refused = (await withdrawn.call({ call: "start", id: PA })).answer;
+    check("GU14", "with the approval withdrawn, start refuses a container made for it", refused.error === "project_not_allowed" && mutating(withdrawn.stub, from).length === 0, JSON.stringify(refused));
+    await withdrawn.close();
   }
 
   // --- Contract version 2: egress's address and subnet, read from the engine for that network only; the image id. ---
@@ -477,7 +514,6 @@ try {
     const env = await setup();
     const state = (await env.call({ call: "state" })).answer;
     check("GU21", "state gives the image id the guard pinned", state.imageId === IMAGE_ID, JSON.stringify(state));
-    check("GU21", "state gives no project identity when the host approved no folder", !("projectId" in state), JSON.stringify(state));
     await env.call({ call: "createNetwork", id: UA });
     const connected = (await env.call({ call: "connect", id: UA })).answer;
     const net = [...env.stub.networks.values()].find((n) => n.Name === name(UA));
@@ -527,6 +563,7 @@ try {
     check("GU15", `every one of ${changes.length} key changes is refused`, threw === changes.length, `${threw}/${changes.length}`);
     // A template that itself breaks an invariant: (a) passes, since body and template agree, so only (b) can refuse it.
     const broken = [
+      ["the approval's project label on a configured agent that isn't the project agent", (b) => { b.Labels["com.mindstone.sandbox.project"] = "native-linux:2049:131074"; }],
       ["Env gains NODE_OPTIONS", (b) => { b.Env.push("NODE_OPTIONS=--require=/workspace/x.js"); }],
       ["User root", (b) => { b.User = "root"; }],
       ["User 0:0", (b) => { b.User = "0:0"; }],
