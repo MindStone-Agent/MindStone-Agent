@@ -305,7 +305,8 @@ try {
     try { core.writeSandboxEgress(data, { version: 1, agents: {}, owners: {} }); } catch (error) { code = error.code; }
     check("ST", "the store never replaces a file it can't read: the write is refused, the file unchanged", code === "unreadable" && readFileSync(core.sandboxEgressPath(data), "utf8") === before, code);
     const fresh = join(WORK, "fresh");
-    const huge = Array.from({ length: 30000 }, (_, i) => `d${i}.example.org`);
+    // About 2.5 MB written, over the 1 MiB the reader takes.
+    const huge = Array.from({ length: 50000 }, (_, i) => `mirror-${i}.packages.some-long-registry-name.org`);
     code = "";
     try { core.writeSandboxEgress(fresh, { version: 1, agents: { [A]: huge }, owners: {} }); } catch (error) { code = error.code; }
     check("ST", "the store refuses a write larger than its reader takes (too_large), and writes nothing", code === "too_large" && JSON.stringify(core.readSandboxEgress(fresh)) === JSON.stringify({ version: 1, agents: {}, owners: {} }), code);
