@@ -33,7 +33,7 @@ Every turn is also told to:
 A question, an explanation or advice is answered as before: the build lines are for a request to make something.
 
 **What the user gets:**
-- **With `share_file`:** a download link in the chat. A page downloads as a `.html` file that opens in the person's browser from their own disk. The Console never shows it inline ([FILES.md](FILES.md)). Only Console Admins can download files for now.
+- **With `share_file`:** a download link in the chat. A page downloads as a `.html` file that the person opens in their browser from their own disk. The Console saves it rather than showing it: [FILES.md](FILES.md) says how. Only Console Admins can download files for now.
 - **Without it:** the page is in the reply as code, which the Console shows as a code block, not as a live page.
 
 ## Which turns don't get it

@@ -13,8 +13,9 @@
 #   - a hostile name and type: kept as a plain .bin served as application/octet-stream
 #   - a .json file (#426): keeps its name and downloads as application/json, an attachment with nosniff;
 #     json elsewhere in a name (a.json.exe, x.jsonp) still gets .bin
-#   - a .html page (#902): keeps its name and downloads as text/html, only as an attachment with nosniff, the
-#     sandbox CSP and no-store; html elsewhere in a name, and .htm, .xhtml, .shtml, .svg, .xml, .mhtml, get .bin
+#   - a .html page the agent made in the sandbox (#902): keeps its name and downloads as text/html, only as an
+#     attachment with nosniff, the sandbox CSP and no-store; an MCP server's .html, html elsewhere in a name, and
+#     .htm, .xhtml, .shtml, .svg, .xml, .mhtml, get .bin
 # Binds gateway port base+56 and a stub MCP server on base+57. Synthetic data only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -90,12 +91,22 @@ eq(sanitizeFileName("x.jsonp"), "x.jsonp.bin", "an extension that only starts wi
 eq(sanitizeFileName("payload.js"), "payload.js.bin", "a script still gets .bin (#426)");
 // #902: a page the agent built keeps its .html name and is served as text/html, as an attachment like the rest;
 // html anywhere else in a name, and the other page types, widen nothing.
-eq(sanitizeFileName("planner.html"), "planner.html", "a .html name is kept (#902)");
-eq(sanitizeFileName("file:///workspace/Planner.HTML"), "Planner.html", "a .html path, upper-case extension (#902)");
+eq(sanitizeFileName("planner.html", { allowHtml: true }), "planner.html", "a .html name is kept (#902)");
+eq(sanitizeFileName("file:///workspace/Planner.HTML", { allowHtml: true }), "Planner.html", "a .html path, upper-case extension (#902)");
+eq(sanitizeFileName("planner.html"), "planner.html.bin", "without allowHtml a .html name gets .bin (#902)");
+// Only a file the agent made in the sandbox keeps .html: an outside server's page (an MCP embedded resource) is a
+// plain .bin served as octet-stream, as before #902.
+{
+  const mcpDir = mkdtempSync(join(tmpdir(), "files-html-mcp-"));
+  const fromServer = storeFileBytes({ dataDir: mcpDir, name: "x.html", bytes: Buffer.from("<p>x</p>"), source: { kind: "mcp", server: "s", tool: "t", declaredType: "text/html" }, ttlHours: 1, maxBytes: 1024 });
+  eq(`${fromServer.name} ${fromServer.type}`, "x.html.bin application/octet-stream", "an MCP server's .html still gets .bin (#902)");
+  const fromSandbox = storeFileBytes({ dataDir: mcpDir, name: "/workspace/x.html", bytes: Buffer.from("<p>x</p>"), source: { kind: "sandbox", path: "/workspace/x.html" }, ttlHours: 1, maxBytes: 1024 });
+  eq(`${fromSandbox.name} ${fromSandbox.type}`, "x.html text/html", "a sandbox .html keeps its name and text/html (#902)");
+}
 eq(servedType("planner.html"), "text/html", "html type (#902)");
 eq(contentDisposition("planner.html"), "attachment; filename=\"planner.html\"; filename*=UTF-8''planner.html", "a .html file is an attachment (#902)");
-eq(sanitizeFileName("planner.html.exe"), "planner.html.exe.bin", "html before another extension still gets .bin (#902)");
-for (const other of ["a.htm", "a.xhtml", "a.shtml", "a.svg", "a.xml", "a.mhtml"]) eq(sanitizeFileName(other), other + ".bin", "another page type still gets .bin (#902): " + other);
+eq(sanitizeFileName("planner.html.exe", { allowHtml: true }), "planner.html.exe.bin", "html before another extension still gets .bin (#902)");
+for (const other of ["a.htm", "a.xhtml", "a.shtml", "a.svg", "a.xml", "a.mhtml"]) eq(sanitizeFileName(other, { allowHtml: true }), other + ".bin", "another page type still gets .bin (#902): " + other);
 const dir = mkdtempSync(join(tmpdir(), "files-store-"));
 const src = { kind: "mcp", server: "s", tool: "t" };
 const short = storeFileBytes({ dataDir: dir, name: "a.txt", bytes: Buffer.from("hello"), source: src, ttlHours: 1 / 3600, maxBytes: 100 });
