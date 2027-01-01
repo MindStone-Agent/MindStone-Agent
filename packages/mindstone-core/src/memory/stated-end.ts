@@ -1,38 +1,42 @@
 /**
- * The day a memory note's stated date or period ends, found by code (#199 part 2): a closed grammar that resolves the
- * date expressions the stale labeling rules define, against the day the note was written. Measurement only: nothing
- * in the product calls it yet. A decision model is never asked to do this date arithmetic.
+ * The day a memory note's stated date or period ends, found by code (#199 part 2), for a Definition where code, not the
+ * decision model, does this date arithmetic. Measurement only: nothing in the product calls it yet.
  *
  * The labeling rules it follows: "stale: the note's truth is tied to an explicit date, or to a period resolvable from
  * its written date ("this week" is the week of the written day, "Friday" the first Friday on or after it; weeks start
  * on Monday, and "next Friday" is the first Friday after the written day's week), that ends before today. none: ... a
  * recurring date (a birthday, an anniversary, a weekly meeting); a past event kept as history; ...".
  *
- * What resolves to an end day:
- * - an explicit date, "3 March 2026" or "March 3, 2026"; a date without a year is the first such date on or after the
- *   written day (a range, "from 30 May to 3 June 2026", ends on its later date);
- * - "today" (the written day) and "tomorrow" (the day after);
- * - "this week": the Sunday of the written day's week, weeks starting on Monday;
- * - "this month" and "the end of the month": the last day of the written day's month;
- * - a weekday, "Friday": the first Friday on or after the written day; "next Friday": the first Friday after the
- *   written day's week;
- * - "next N days", "next N weeks", "next N months" (N in digits or a number word up to twelve): the written day plus N
- *   days, 7N days, or N months (the same day of the month, or the month's last day when that day doesn't exist).
- * When several ends are found, the latest is the end, so an early match can't make a note look passed.
+ * It is a closed grammar: an end comes only from an explicit end marker, and everything else gives no end.
+ * - An end marker directly before a date or weekday: until, till, through, by, no later than, ends or ending (on),
+ *   expires or expiring (on). What may follow it: an explicit date ("3 March 2026", "the 3rd March", "March 3, 2026";
+ *   a date without a year is the first such date on or after the written day), a weekday ("Friday": the first Friday on
+ *   or after the written day), "next Friday" (the first Friday after the written day's week), "today", "tomorrow", or
+ *   "the end of the month".
+ * - A duration: "for the next N days, weeks or months", or "for N days, weeks or months" (N in digits or a number word up
+ *   to twelve): the written day plus N days, 7N days, or N months (the same day of the month, or the month's last day
+ *   when that day doesn't exist).
+ * - "tomorrow" and "this week" (the Sunday of the written day's week, weeks starting on Monday), the relative periods
+ *   the rules name.
+ * Month and weekday names count only capitalized ("march 10 miles" is not a date). When several ends are found, the
+ * latest is the end, so an early match can't make a note look passed.
  *
- * What gives no end (each can only cost a finding, never make one): anything outside the grammar (a numeric date such
- * as 3/4, a month or a year alone, a clock time, "next week", "the coming ten days"); a date or weekday after "every" or
- * "each"; a weekday after "first", "second", "third", "fourth" or "last", or before "of every" or "of each"; a date
- * after "since", "from", "after" or "starting" (a start, not an end).
+ * What gives no end, so it can only cost a finding, never make one:
+ * - a date or weekday with no end marker ("on Friday", "Friday", "on 3 March 2026", "starting Monday", "as of ...",
+ *   "since ...", "after ...", "from ...");
+ * - any sentence that marks a recurrence: every, each, weekly, monthly, daily, yearly, annually, fortnightly, "per week"
+ *   and the like, a plural weekday ("on Fridays"), two or more weekday names ("Monday and Thursday"), or a weekday after
+ *   first, second, third, fourth or last;
+ * - anything outside the grammar (a numeric date such as 3/4, a month or a year alone, a clock time, "next week").
  */
 import { isConsolidationDay } from "./consolidation-decision.js";
 
 /** An end found in a note: the day (YYYY-MM-DD) and the words it was read from. */
 export type StatedEnd = { day: string; words: string };
 
-const MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"] as const;
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"] as const;
 /** Monday first: a weekday's place is its offset from the start of the week. */
-const WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"] as const;
+const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
 const NUMBER_WORDS: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12 };
 
 const MONTH = MONTHS.join("|");
@@ -79,61 +83,66 @@ function forwardDate(written: string, month: number, date: number): string | und
   return same;
 }
 
-/** The word just before `index` (lowercase), or "". */
-const wordBefore = (text: string, index: number) => /([a-z]+)[^a-z0-9]*$/i.exec(text.slice(0, index))?.[1]?.toLowerCase() ?? "";
+const monthNumber = (name: string) => MONTHS.indexOf(name as (typeof MONTHS)[number]) + 1;
+const weekdayNumber = (name: string) => WEEKDAYS.indexOf(name as (typeof WEEKDAYS)[number]);
+const countOf = (word: string): number | undefined => (/^\d+$/.test(word) ? Number(word) : NUMBER_WORDS[word]);
 
-/** A date or weekday after these words recurs: "a recurring date" is none. */
-const RECURRING_BEFORE = new Set(["every", "each"]);
-/** A weekday after these words is one of many ("the first Friday of every month") or a past one ("last Friday"). */
-const ORDINAL_BEFORE = new Set(["first", "second", "third", "fourth", "last"]);
-/** A date after these words starts something: the rules tie staleness to a period that ends. */
-const START_BEFORE = new Set(["since", "from", "after", "starting"]);
+/** The end markers: each must stand directly before what it ends. */
+const END_MARKER = /\b(?:[Uu]ntil|[Tt]ill|[Tt]hrough|[Bb]y|[Nn]o later than|[Ee]nds?(?: on)?|[Ee]nding(?: on)?|[Ee]xpires?(?: on)?|[Ee]xpiring(?: on)?)\s+/g;
+/** What a marker can end on, each read from the start of the text after the marker. */
+const TARGETS: Array<[RegExp, (m: RegExpExecArray, written: string) => string | undefined]> = [
+  [new RegExp(`^(?:the\\s+)?(\\d{1,2})(?:st|nd|rd|th)?(?:\\s+of)?\\s+(${MONTH})\\b(?:,?\\s+(\\d{4})\\b)?`), (m, written) => (m[3] ? realDay(Number(m[3]), monthNumber(m[2]!), Number(m[1])) : forwardDate(written, monthNumber(m[2]!), Number(m[1])))],
+  [new RegExp(`^(${MONTH})\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?:,\\s*(\\d{4})\\b)?`), (m, written) => (m[3] ? realDay(Number(m[3]), monthNumber(m[1]!), Number(m[2])) : forwardDate(written, monthNumber(m[1]!), Number(m[2])))],
+  [new RegExp(`^next\\s+(${WEEKDAY})\\b`), (m, written) => addDays(weekStart(written), 7 + weekdayNumber(m[1]!))],
+  [new RegExp(`^(${WEEKDAY})\\b`), (m, written) => {
+    const target = weekdayNumber(m[1]!);
+    return addDays(written, (target - weekdayOf(written) + 7) % 7);
+  }],
+  [/^tomorrow\b/, (_m, written) => addDays(written, 1)],
+  [/^today\b/, (_m, written) => written],
+  [/^the\s+end\s+of\s+(?:the|this)\s+month\b/, (_m, written) => monthEnd(written)],
+];
+const DURATION = new RegExp(`\\b[Ff]or\\s+(?:the\\s+next\\s+)?(${COUNT})\\s+(day|week|month)s?\\b`, "g");
+const BARE_PERIODS: Array<[RegExp, (written: string) => string]> = [
+  [/\btomorrow\b/g, (written) => addDays(written, 1)],
+  [/\bthis week\b/g, (written) => addDays(weekStart(written), 6)],
+];
 
-const countOf = (word: string): number | undefined => (/^\d+$/.test(word) ? Number(word) : NUMBER_WORDS[word.toLowerCase()]);
+/** A sentence that marks a recurrence: no end is read from it. */
+function recurring(sentence: string): boolean {
+  if (/\b(?:[Ee]very|[Ee]ach|[Ww]eekly|[Mm]onthly|[Dd]aily|[Yy]early|[Aa]nnually|[Ff]ortnightly|per\s+(?:day|week|month|year))\b/.test(sentence)) return true;
+  if (new RegExp(`\\b(?:${WEEKDAY})s\\b`).test(sentence)) return true;
+  if (new RegExp(`\\b(?:first|second|third|fourth|last)\\s+(?:${WEEKDAY})\\b`, "i").test(sentence)) return true;
+  const names = new Set(sentence.match(new RegExp(`\\b(?:${WEEKDAY})\\b`, "g")) ?? []);
+  return names.size >= 2;
+}
 
 /** Every end the grammar finds in `text` against `written`, in the order found. */
 export function statedEnds(text: string, written: string): StatedEnd[] {
   if (typeof text !== "string" || !isConsolidationDay(written)) return [];
   const found: StatedEnd[] = [];
-  const each = (pattern: RegExp, read: (m: RegExpExecArray) => string | undefined) => {
-    for (const m of text.matchAll(pattern)) {
-      const day = read(m as RegExpExecArray);
+  // One sentence at a time (a point followed by a space or the end: "2.5" and "9:30" stay whole).
+  for (const sentence of text.split(/(?<=[.;!?])\s+/)) {
+    if (recurring(sentence)) continue;
+    for (const marker of sentence.matchAll(END_MARKER)) {
+      const after = sentence.slice((marker.index ?? 0) + marker[0].length);
+      for (const [pattern, read] of TARGETS) {
+        const m = pattern.exec(after);
+        if (!m) continue;
+        const day = read(m, written);
+        if (day) found.push({ day, words: `${marker[0]}${m[0]}` });
+        break;
+      }
+    }
+    for (const m of sentence.matchAll(DURATION)) {
+      const n = countOf(m[1]!);
+      if (n === undefined || !Number.isInteger(n) || n < 1) continue;
+      const unit = m[2]!;
+      const day = unit === "day" ? addDays(written, n) : unit === "week" ? addDays(written, 7 * n) : addMonths(written, n);
       if (day) found.push({ day, words: m[0] });
     }
-  };
-  const dateGuarded = (m: RegExpExecArray) => {
-    const before = wordBefore(text, m.index);
-    return RECURRING_BEFORE.has(before) || START_BEFORE.has(before);
-  };
-  const dated = (m: RegExpExecArray, month: number, date: number, year: string | undefined) => {
-    if (dateGuarded(m)) return undefined;
-    return year ? realDay(Number(year), month, date) : forwardDate(written, month, date);
-  };
-  // "3 March 2026", "3rd March", "3 March, 2026".
-  each(new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(${MONTH})\\b(?:,?\\s+(\\d{4})\\b)?`, "gi"), (m) => dated(m, MONTHS.indexOf(m[2]!.toLowerCase() as (typeof MONTHS)[number]) + 1, Number(m[1]), m[3]));
-  // "March 3, 2026", "March 3".
-  each(new RegExp(`\\b(${MONTH})\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?:,\\s*(\\d{4})\\b)?`, "gi"), (m) => dated(m, MONTHS.indexOf(m[1]!.toLowerCase() as (typeof MONTHS)[number]) + 1, Number(m[2]), m[3]));
-  each(/\btoday\b/gi, () => written);
-  each(/\btomorrow\b/gi, () => addDays(written, 1));
-  each(/\bthis week\b/gi, () => addDays(weekStart(written), 6));
-  each(/\b(?:this month|the end of (?:the|this) month)\b/gi, () => monthEnd(written));
-  // "next Friday": the first Friday after the written day's week.
-  each(new RegExp(`\\bnext\\s+(${WEEKDAY})\\b`, "gi"), (m) => addDays(weekStart(written), 7 + WEEKDAYS.indexOf(m[1]!.toLowerCase() as (typeof WEEKDAYS)[number])));
-  // "Friday": the first Friday on or after the written day.
-  each(new RegExp(`\\b(${WEEKDAY})\\b`, "gi"), (m) => {
-    const before = wordBefore(text, m.index);
-    if (before === "next" || RECURRING_BEFORE.has(before) || ORDINAL_BEFORE.has(before)) return undefined;
-    if (/^\s+of\s+(?:every|each)\b/i.test(text.slice(m.index + m[0].length))) return undefined;
-    const target = WEEKDAYS.indexOf(m[1]!.toLowerCase() as (typeof WEEKDAYS)[number]);
-    return addDays(written, (target - weekdayOf(written) + 7) % 7);
-  });
-  // "next ten days", "next 3 weeks", "next two months".
-  each(new RegExp(`\\bnext\\s+(${COUNT})\\s+(day|week|month)s?\\b`, "gi"), (m) => {
-    const n = countOf(m[1]!);
-    if (n === undefined || !Number.isInteger(n) || n < 1) return undefined;
-    const unit = m[2]!.toLowerCase();
-    return unit === "day" ? addDays(written, n) : unit === "week" ? addDays(written, 7 * n) : addMonths(written, n);
-  });
+    for (const [pattern, read] of BARE_PERIODS) for (const m of sentence.matchAll(pattern)) found.push({ day: read(written), words: m[0] });
+  }
   return found;
 }
 
