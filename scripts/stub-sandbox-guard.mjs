@@ -42,6 +42,8 @@ export async function startStubGuard(socketPath, options = {}) {
   let subnets = 0;
   const containers = new Map(); // engineId -> { engineId, name, state, labels }
   const networks = new Map(); // engineId -> { engineId, name, labels, members, egressAddress?, networkSubnet? }
+  // As the guard does (contract version 3): start starts only a container this stub just created and hasn't started.
+  const unstarted = new Set();
 
   const labelsFor = (id) => ({ "com.mindstone.sandbox": "1", "com.mindstone.install": knobs.installId, "com.mindstone.sandbox.id": id });
   const nameFor = (id) => `${knobs.project}-sbx-${id}`;
@@ -84,11 +86,13 @@ export async function startStubGuard(socketPath, options = {}) {
         labels: { ...labelsFor(id), "com.mindstone.sandbox.token": spec.tokenSha256, "com.mindstone.sandbox.image": knobs.imageId, "com.mindstone.sandbox.limits": canonicalLimits(spec.limits), "com.mindstone.sandbox.project": spec.project ? knobs.projectId : "none" },
         spec,
       });
+      unstarted.add(engineId);
       return { ok: true, containerId: engineId };
     },
     start({ id }) {
       const [container] = byId(containers, id);
       if (!container) return { ok: false, error: "not_found", detail: `no container for ${id}` };
+      if (!unstarted.delete(container.engineId)) return { ok: false, error: "start_not_allowed", detail: "start starts only a container just created" };
       container.state = "running";
       maxRunning = Math.max(maxRunning, running());
       return { ok: true };
