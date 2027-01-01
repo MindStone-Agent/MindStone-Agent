@@ -59,13 +59,15 @@ const env = (name, port, extra = {}) => ({
 
 const servers = [];
 const audit = [];
+// The manager's own decisions (evict, idle, retain, image, orphan): one line each, checked for secrets too.
+const decisions = [];
 async function startManager(name, port, extra, options = {}, prepare = () => {}) {
   const e = env(name, port, extra);
   const { config, problems } = loadManagerConfig(e);
   if (problems.length > 0) throw new Error(`manager config ${name}: ${problems.join(", ")}`);
   const stub = await startStubGuard(e.MINDSTONE_GUARD_SOCKET);
   prepare(stub);
-  const manager = createManager({ config, log: (line) => audit.push(line), ...options });
+  const manager = createManager({ config, log: (line) => decisions.push(line), ...options });
   await manager.start();
   servers.push(await serveManager(manager, config, { log: (line) => audit.push(line) }));
   const post = async (body, { token = MANAGER_TOKEN, method = "POST", path = "/v1/sandbox", raw } = {}) => {
@@ -153,6 +155,8 @@ try {
   const IDLE = { configured: 0, users: 30 };
   r = await post({ action: "retain", generation: 1765800000000002, ids, leased: ids, idle: IDLE });
   check("MG2", "a retain of 500 ids and 500 leased, each 40 characters, is accepted", r.status === 200 && r.json?.ok === true && Array.isArray(r.json.removed), `${r.status} ${JSON.stringify(r.json)}`);
+  // An accepted retain asks the guard for its list; the refusals below must ask nothing.
+  stub.reset();
   r = await post({ action: "retain", generation: 1765800000000003, ids: [...ids, id40(500)], leased: [], idle: IDLE });
   check("MG2", "a retain of 501 ids is refused (400)", r.status === 400 && r.json?.error === "invalid_request", JSON.stringify(r.json));
   r = await post({ action: "retain", generation: 1765800000000003, ids: [UA], leased: [], idle: { configured: 0 } });
@@ -271,6 +275,7 @@ try {
   r = await post(ensureBody(CA, { project: true, limits: clone(PA_LIMITS) }));
   check("MG8", "project for a second ca- id is refused (422 project_not_allowed)", r.status === 422 && r.json?.error === "project_not_allowed", JSON.stringify(r.json));
   check("MG8", "neither reached the guard", guardCalls() === 0, `${guardCalls()} calls`);
+  noProject.stub.reset();
   r = await noProject.post(ensureBody(PA, { project: true, limits: clone(PA_LIMITS) }));
   check("MG8", "project for the project agent without a host approval is refused (422 project_not_allowed)", r.status === 422 && r.json?.error === "project_not_allowed" && noProject.stub.calls.length === 0, JSON.stringify(r.json));
   r = await post(ensureBody(PA, { project: true, limits: clone(PA_LIMITS) }));
@@ -664,10 +669,11 @@ try {
 
   // --- The audit: one line per request, never a token, a hash or a credential. ---
   const secrets = [MANAGER_TOKEN, TOKEN, TOKEN2, CRED];
-  const leaks = audit.filter((line) => secrets.some((s) => line.includes(s)));
+  const leaks = [...audit, ...decisions].filter((line) => secrets.some((s) => line.includes(s)));
   const shaped = audit.every((line) => { try { const j = JSON.parse(line); return typeof j.manager === "string" && "id" in j && typeof j.outcome === "string" && Number.isInteger(j.ms); } catch { return false; } });
   check("MG1", "one audit line per request (action, id, outcome, ms)", audit.length > 50 && shaped, `${audit.length} lines`);
   check("MG1", "no audit line holds a token, a token hash or a credential", leaks.length === 0, leaks[0]);
+  check("MG1", "the manager logs each removal it decides, with its reason (and no secret)", decisions.some((l) => l.includes('"manager":"evicted"')) && decisions.some((l) => l.includes('"manager":"idle"')) && decisions.some((l) => l.includes('"manager":"retain"')), `${decisions.length} lines`);
 
   // --- G3: the manager runs only the manager. Its modules start no program and load no code at run time. ---
   const forbidden = /["'](node:)?(child_process|worker_threads|vm|cluster|net|dgram|inspector|repl|module)["']|\beval\s*\(|\bnew\s+Function\b|\bFunction\s*\(|process\.(binding|dlopen|getBuiltinModule)|\bimport\s*\(|\brequire\s*\(/;

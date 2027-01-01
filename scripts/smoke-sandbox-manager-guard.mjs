@@ -78,7 +78,7 @@ async function stack({ guardEnv = {}, managerEnv = {}, port }) {
     return { status: response.status, json: await response.json().catch(() => undefined) };
   };
   const byName = (id) => [...engine.containers.values()].find((c) => c.name === `mindstone-sbx-${id}`);
-  const runningIds = () => [...engine.containers.values()].filter((c) => c.State === "running" && c.name.includes("-sbx-")).map((c) => c.name.replace("mindstone-sbx-", "")).sort();
+  const runningIds = () => [...engine.containers.values()].filter((c) => c.State === "running" && c.name.startsWith("mindstone-sbx-")).map((c) => c.name.replace("mindstone-sbx-", "")).sort();
   const map = () => JSON.parse(readFileSync(mapFile, "utf8"));
   return { engine, guard, manager, post, clock, byName, runningIds, map };
 }
