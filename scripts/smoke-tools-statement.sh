@@ -9,8 +9,8 @@
 #   - with no tools, the agent is told to bring up a limit only when a request needs it
 #   - the statement is built from the session's real tool list
 #   - each known tool of the turn, and only those, gets a short when-to-use line (#342)
-#   - a Console turn is told to build the working thing when asked for something to use (#902): with write, one
-#     self-contained file it checks (shared with share_file when the turn has it); without, one page in the reply.
+#   - a Console turn is told to build the working thing when asked for something to use (#902): with write and
+#     share_file, one self-contained file it checks and shares; anything else, one page in the reply.
 #     No other surface gets those lines (a connector such as Teams or email, the webchat page's REST turn, a request
 #     with no Console headers, the CLI): their statement is exactly what it was before
 # A stub OpenAI-compatible provider on base+50 records what the model is sent; the gateway is on base+49.
@@ -91,15 +91,20 @@ for (const [who, text] of Object.entries(buildTurns)) {
   if (count(text, "Check counts, arithmetic and rules before you state them.") !== 1) bad.push("B7 every turn checks counts and rules before stating them: " + who);
   if (text.includes("When to use them.") && text.indexOf(TRIGGER) < text.indexOf("When to use them.")) bad.push("B1 the build lines come after the when-to-use lines: " + who);
 }
-for (const who of ["the sandbox's tools", "write on the server, no share_file"]) {
-  const text = buildTurns[who];
-  if (count(text, FILE) !== 1 || text.includes(INLINE)) bad.push("B2 a turn with write builds one self-contained file, not a page in the reply: " + who + ": " + text);
+{
+  const text = buildTurns["the sandbox's tools"];
+  if (count(text, FILE) !== 1 || text.includes(INLINE)) bad.push("B2 a turn with write builds one self-contained file, not a page in the reply: the sandbox's tools: " + text);
+  if (!text.includes(FILE + " Then give it to the user with share_file.")) bad.push("B2 with share_file, the file is shared with it: " + text);
 }
-if (!buildTurns["the sandbox's tools"].includes(FILE + " Then give it to the user with share_file.") || buildTurns["the sandbox's tools"].includes("Then tell the user where you saved it.")) bad.push("B2 with share_file, the file is shared with it: " + buildTurns["the sandbox's tools"]);
-if (!buildTurns["write on the server, no share_file"].includes(FILE + " Then tell the user where you saved it.") || buildTurns["write on the server, no share_file"].includes("Then give it to the user with share_file.")) bad.push("B3 without share_file, the user is told where the file is, and share_file isn't named: " + buildTurns["write on the server, no share_file"]);
+// Write without share_file (tools on the server, or a User agent's write before it can share): a file would be out of
+// the user's reach, so the page goes in the reply (Hearth's ruling on #904).
+{
+  const text = buildTurns["write on the server, no share_file"];
+  if (count(text, TRIGGER + " " + INLINE) !== 1 || text.includes(FILE) || /Then give it to the user with share_file|where you saved it/.test(text)) bad.push("B3 write without share_file gives the page in the reply, not a file the user can't reach: " + text);
+}
 for (const who of ["an owner with no tools", "a turn with no tools that isn't the owner's", "a User agent's turn (memory and todo, no file tools)", "a turn with share_file but no write"]) {
   const text = buildTurns[who];
-  if (count(text, TRIGGER + " " + INLINE) !== 1 || text.includes(FILE) || /Then give it to the user with share_file|Then tell the user where you saved it/.test(text)) bad.push("B4 a turn without write gives one self-contained page in the reply: " + who + ": " + text);
+  if (count(text, TRIGGER + " " + INLINE) !== 1 || text.includes(FILE) || /Then give it to the user with share_file|where you saved it/.test(text)) bad.push("B4 a turn without write gives one self-contained page in the reply: " + who + ": " + text);
 }
 // The wording names no test case (Hearth's ruling on #902): its examples are kinds of things, not the litmus's task.
 const buildText = Object.values(buildTurns).join("\n").split("\n").filter((line) => line.includes("create something they'll use") || line.startsWith("Leave details")).join("\n");
@@ -302,13 +307,13 @@ if (!r.tools.some((name) => name.startsWith("mindstone_memory"))) bad.push("cont
 ' || fail "what an owner's turn with the adapter tells the model"
 set_pi additionalExtensionPaths '[]'
 
-# #902: an owner whose turn can write (tools on the server, so no share_file) is told to build one file and say
-# where it is, not to put the page in the reply.
+# #902: an owner whose turn can write but not share (tools on the server, so no share_file) is told to put the page
+# in the reply: a file there would be out of the user's reach.
 set_pi gatewayBuiltinTools '["read","write"]'
 [[ "$(turn admin smoke-admin conv-tools-write 'WRITE-TURN-MARK what can you do?')" == "200" ]] || { cat "${TEMP_RUNTIME}/reply.json"; fail "an admin's turn with write was not answered"; }
 sent WRITE-TURN-MARK "${OWNER_CHECKS}"'
 if (!r.tools.includes("write") || r.tools.includes("share_file")) bad.push("control: the turn was not given write without share_file: " + r.tools.join(","));
-if (!r.system.includes("Write it as one self-contained file:") || !r.system.includes("Then tell the user where you saved it.") || r.system.includes("in a single ```html block in your reply") || r.system.includes("Then give it to the user with share_file.")) bad.push("B3 live: an owner with write and no share_file is not told to build one file and say where it is (#902)");
+if (r.system.includes("Write it as one self-contained file:") || !r.system.includes("in a single ```html block in your reply") || r.system.includes("Then give it to the user with share_file.")) bad.push("B3 live: an owner with write and no share_file is not told to put the page in the reply (#902)");
 ' || fail "what an owner's turn with write tells the model"
 
 # #902: only a Console turn gets the build lines. The same owner, with the same tools (read and write), through three
