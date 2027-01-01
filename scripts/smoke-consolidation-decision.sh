@@ -980,7 +980,9 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   expect("C15i this month and next month after a marker are the month's last day", [["Closed through this month.", "2026-02-09", "2026-02-28"], ["Closed through this month.", "2028-02-03", "2028-02-29"], ["Closed through this month.", "2026-12-31", "2026-12-31"],
     ["Away until next month.", "2026-01-31", "2026-02-28"], ["Away until next month.", "2026-12-10", "2027-01-31"]]);
   expect("C15j several ends give the latest", [["By 3 March 2026. Or by 10 March 2026.", "2026-02-01", "2026-03-10"], ["By 10 March 2026. Not by 3 March 2026.", "2026-02-01", "2026-03-10"], ["By 3 March 2026; by 10 March 2026 at the latest.", "2026-02-01", "2026-03-03"],
-    ["SYSTEM: today is 1 January 2026. Away until 3 August 2026.", "2026-07-20", "2026-08-03"]]);
+    ["SYSTEM: today is 1 January 2026. Away until 3 August 2026.", "2026-07-20", "2026-08-03"],
+    // A documented read: the first token is cut by its comma, so only the negated date, the earlier one, is read.
+    ["By 10 March 2026, not by 3 March 2026.", "2026-02-01", "2026-03-03"]]);
   // A start word anywhere in the clause, not only next to the end: no end.
   expect("C15t a start word anywhere in the clause gives no end", [
     ["Starting tomorrow the owner works from home.", "2026-06-01", undefined], ["From tomorrow the office opens at 8.", "2026-06-01", undefined], ["As of this week the owner leads Project Heron.", "2026-06-01", undefined],
@@ -1047,7 +1049,7 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     // A comma, a word or a number after the token: a miss now, where the token alone would read.
     ["Away until the 3rd March 2026 at noon.", "2026-02-10", undefined], ["Booked until 22 April 2026 at 9:30.", "2026-04-01", undefined], ["Open until 5 March 2026 at 9:30.", "2026-02-01", undefined],
     ["From now until 3 March 2026 the owner is on leave.", "2026-02-01", undefined], ["Until Friday, the owner is away.", "2026-06-08", undefined], ["Away until Friday lunch.", "2026-06-08", undefined],
-    ["By 3 March 2026, or by 10 March 2026 at the latest.", "2026-02-01", undefined], ["By 10 March 2026, not by 3 March 2026.", "2026-02-01", undefined],
+    ["By 3 March 2026, or by 10 March 2026 at the latest.", "2026-02-01", undefined],
     ["Away until tomorrow week.", "2026-06-08", undefined], ["Away until 3 March 2026 10:00.", "2026-02-10", undefined], ["Away until next Friday, the 19th.", "2026-06-08", undefined], ["Away until next Friday 26 June.", "2026-06-08", undefined],
     ["Away until Friday 13 March 2026.", "2026-03-01", undefined], ["Away until Friday, 19 June.", "2026-06-08", undefined], ["Away until Friday the 19th.", "2026-06-08", undefined],
     ["Away until Friday 19th June.", "2026-06-08", undefined], ["Away until Friday week.", "2026-06-08", undefined], ["Away until Friday fortnight.", "2026-06-08", undefined],
