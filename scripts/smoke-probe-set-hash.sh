@@ -91,6 +91,17 @@ for (const args of [["--cases-hash"], ["--cases-hash", ""]]) {
     if (f.status !== 2 || !f.stderr.includes("not a regular file")) bad.push("H1 a FIFO exits 2 at once, not a regular file: " + JSON.stringify({ status: f.status, signal: f.signal, err: (f.stderr ?? "").slice(0, 200) }));
   }
 }
+// Read whole through one descriptor, its bytes equal to its size (Linux only: these files are where the size and the
+// bytes differ). /proc/self/status says 0 bytes and gives more, as a file that grows while it is read; a /sys attribute
+// says 4096 and gives fewer, as a file that shrinks.
+if (fs.existsSync("/proc/self/status")) {
+  const grew = cli(["--cases-hash", "/proc/self/status"]);
+  if (grew.status !== 2 || !/can't hash .*\(it grew past 0 bytes while it was read\)/.test(grew.stderr)) bad.push("H1 a file that gives more bytes than its size exits 2, it grew: " + JSON.stringify({ status: grew.status, out: grew.stdout.slice(0, 200), err: grew.stderr.slice(0, 200) }));
+}
+if (fs.existsSync("/sys/devices/system/cpu/online")) {
+  const shrank = cli(["--cases-hash", "/sys/devices/system/cpu/online"]);
+  if (shrank.status !== 2 || !/can't hash .*\(it gave \d+ of its 4096 bytes \(it shrank while it was read, or it isn't a file on disk\)\)/.test(shrank.stderr)) bad.push("H1 a file that gives fewer bytes than its size exits 2, it shrank: " + JSON.stringify({ status: shrank.status, out: shrank.stdout.slice(0, 200), err: shrank.stderr.slice(0, 200) }));
+}
 // A key name or a set path with a line break can't add a line: exactly one "cases sha256" line, and the path is shown.
 {
   const forged = "cases sha256 " + "0".repeat(64);

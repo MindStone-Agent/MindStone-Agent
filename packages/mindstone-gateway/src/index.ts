@@ -2375,7 +2375,7 @@ function decisionModelStatus(config: MindStoneConfig | undefined): Record<string
     calibration: DECISION_NOT_CALIBRATED,
     ...(refused ? { refused: { reason: refused.reason, ...(refused.fix ? { fix: refused.fix } : {}) } } : {}),
     // Whether learning runs on this model: its digest's status against the measured-digest table, as last read, and when.
-    ...(settings.on && settings.decision ? { learning: learningSupportBody(memoryLearning.lastSupport(settings.decision)?.status, memoryLearning.lastSupport(settings.decision)?.at) } : {}),
+    ...(settings.on && settings.decision ? { learning: learningSupportBody(memoryLearning.lastSupport(settings.decision)?.status, memoryLearning.lastSupport(settings.decision)?.at, settings.decision) } : {}),
   };
 }
 

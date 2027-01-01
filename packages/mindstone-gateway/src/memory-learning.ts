@@ -34,6 +34,7 @@ import {
   firstOllamaProvider,
   learningDigestStatus,
   learningSuggestedModel,
+  learningUnsupportedFix,
   measuredDigestStatusText,
   memoryConversationLabel,
   memoryDecisionFromRun,
@@ -131,7 +132,8 @@ export type LearningDeps = {
   now?: () => number;
   /**
    * Reads a decision model's digest status for learning, uncached (the gateway: core's learningDigestStatus, the shared
-   * digest reader against the measured-digest table). Required, so no caller learns without it; the queue caches it.
+   * digest reader against the measured-digest table). Required, so no caller learns without it. The queue reads it
+   * before every decision, sharing a read already in flight for the same server and model.
    */
   digestStatus: (target: { baseUrl: string; model: string }) => Promise<MeasuredDigestStatus>;
 };
@@ -192,10 +194,13 @@ export function decisionErrorText(error: unknown): string {
 /**
  * The learning status routes' words for a digest status (the Console shows them): `support` measured, unsupported,
  * not_measured, unreadable, or not_checked (learning hasn't read it yet); the digest's first 12 hex when known; the
- * measured models; the reason when unreadable; when it was read (`checkedAt`); and the model a person can switch to.
+ * measured models; the reason when unreadable; when it was read (`checkedAt`); the model a person can switch to; and,
+ * when learning doesn't run on the model, `fix`: doctor's and the skip event's fix text (learningUnsupportedFix, the one
+ * source of it), which never tells a person to set the model already set.
  */
-export function learningSupportBody(status: MeasuredDigestStatus | undefined, at?: number): Record<string, unknown> {
+export function learningSupportBody(status: MeasuredDigestStatus | undefined, at?: number, decision?: { providerId: string; model: string }): Record<string, unknown> {
   const suggested = learningSuggestedModel();
+  const fix = status && status.state !== "measured" && decision ? learningUnsupportedFix(decision, status)?.text : undefined;
   return {
     support: status?.state ?? "not_checked",
     ...(status?.state === "measured" || status?.state === "unsupported" ? { digest: status.digest.slice(0, 12) } : {}),
@@ -203,6 +208,7 @@ export function learningSupportBody(status: MeasuredDigestStatus | undefined, at
     ...(status?.state === "unreadable" ? { reason: redactSecrets(status.reason).slice(0, 300) } : {}),
     ...(status && at !== undefined ? { checkedAt: new Date(at).toISOString() } : {}),
     ...(suggested ? { suggested } : {}),
+    ...(fix ? { fix } : {}),
   };
 }
 
@@ -333,7 +339,7 @@ export class MemoryLearningQueue {
                     : outcome === "skipped_classification"
                     ? `Memory decision: skipped by data classification (${String(detail.reason ?? "not cleared")}); nothing was sent.`
                     : outcome === "skipped_unsupported_model"
-                    ? `Memory decision: skipped; learning runs only on a decision model whose digest passed its measurement, and ${String(detail.statusText ?? "this one's hasn't")}, so nothing is asked.${typeof detail.suggestedName === "string" ? ` Set routing.backgroundDecisionModel to ${detail.suggestedName} (measured) to learn from conversations.` : ""}`
+                    ? `Memory decision: skipped; learning runs only on a decision model whose digest passed its measurement, and ${String(detail.statusText ?? "this one's hasn't")}, so nothing is asked.${typeof detail.fix === "string" ? ` Fix: ${detail.fix}.` : ""}`
                     : `Memory decision: ${outcome.replace("_", " ")}, so nothing was kept.`;
     // Which model's failure paused learning: the decision model's own (`failed`), else a writer's.
     const pauseWho = outcome === "failed" ? "The decision model failed" : (Array.isArray(detail.decisions) && (detail.decisions as KindRecord[]).some((r) => r.outcome === "writer_failed")) ? "A writer failed" : "A model failed";
@@ -438,6 +444,9 @@ export class MemoryLearningQueue {
         if (this.#unsupportedRecorded !== recorded) {
           this.#unsupportedRecorded = recorded;
           const suggested = learningSuggestedModel();
+          // The fix in doctor's words (learningUnsupportedFix): the measured model on this provider with its digest, or,
+          // when this model already names the measured tag, the digest it has and the measured one (no setting to change).
+          const fix = learningUnsupportedFix({ providerId: target.providerId, model: target.model }, support);
           this.#record(turn, "skipped_unsupported_model", {
             model: decisionModel,
             support: support.state,
@@ -445,8 +454,11 @@ export class MemoryLearningQueue {
             ...(support.state === "unsupported" ? { measured: support.measured } : {}),
             ...(support.state === "unreadable" ? { reason: redactSecrets(support.reason).slice(0, 300) } : {}),
             statusText: redactSecrets(measuredDigestStatusText(support, "learning")).slice(0, 400),
-            // The measured tag, and the setting's value on this model's provider (a decision model is named provider/model).
-            ...(suggested ? { suggested, suggestedName: `${target.providerId}/${suggested}` } : {}),
+            // The measured tag; the setting's value on this model's provider (a decision model is named provider/model) only
+            // when it isn't the model already set.
+            ...(suggested ? { suggested } : {}),
+            ...(suggested && fix && !fix.sameTag ? { suggestedName: `${target.providerId}/${suggested}` } : {}),
+            ...(fix ? { fix: fix.text } : {}),
           });
         }
         return;

@@ -34,14 +34,19 @@
 // kinds over and under, then the pass bar. --reply-for replaces one case's reply. Each pass starts with a header (the
 // model's digest from /api/tags by the shared reader, which must list it with 12 or more hex digits, and the server's
 // version by the shared version reader, both on the decisions' server root with no redirect followed; the commit and whether the tree is dirty, both null outside a git
-// repo; the Definition's hash; the set's sha256); --log <file> writes it all as JSONL; --repeat N
-// runs the set N times and exits 2 when a case's kept kinds, pass or guard result differ between passes.
+// repo; the Definition's hash; the set's sha256); --log <file> writes it all as JSONL to a new file (one already there
+// is refused, exit 3, never emptied); --repeat N runs the set N times and exits 2 when a case's kept kinds, pass or guard
+// result differ between passes.
 // --record <dir> writes each pass as one numbers-only record, <set>-<digest12>-<definition12>-run<pass>.json: the
 // digest, commit, set and Definition, every band, and each case's answers (value and probability) keyed by case id, or
 // by the case's 0-based place with --record-keys index; no case text. A pass with an errored case isn't recorded (exit 3).
+// It refuses a checkout that isn't a git tree, or has uncommitted changes, before anything is asked or written (exit 3).
 // --from-log <jsonl> --record <dir> rebuilds those records from a scored run's --log with no model call (bands from this
-// checkout's Definition: refused unless its hash is the log's, the tree is clean, the bands' file is the logged commit's,
-// and every logged certain flag and kept kind follows; --record-keys index needs --set).
+// checkout's Definition: refused unless its hash is the log's, the tree is a clean git tree, every pass ran in one, the
+// bands' file is the logged commit's, and every logged certain flag and kept kind follows; the set the log names must be
+// in this checkout's scripts/probe-sets, else it is given with --set; --record-keys index needs --set).
+// Every file the runner reads is capped (readCapped: a set 4 MiB, a log 64 MiB, --messages and --items 4 MiB), and a
+// refusal names the file and why, never what the file holds.
 //
 // --definition recall-relevance --set runs the recall check's labelled set (#317 PR C): each candidate asked in its own
 // request with only the owner's message and that memory (as the gateway asks it), its answer, p and certainty, whether
@@ -74,8 +79,75 @@
 // refused). Exit 0, or 2 on a record or set that doesn't fit.
 //
 // messages.json: a JSON array of owner message strings (oldest first). items.json: [{"class":"rule","text":"..."}].
-import { readFileSync, writeFileSync } from "node:fs";
-import { describeLeftOut, printable, probeSetHashesOfFile } from "./probe-set-hash.mjs";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync, writeFileSync } from "node:fs";
+import { describeLeftOut, printable, probeSetHashes } from "./probe-set-hash.mjs";
+
+// Every file the runner reads goes through readCapped, with a cap per kind of file: a regular file (a link is
+// followed; opened non-blocking, so a FIFO's open doesn't wait, and a FIFO or a device is refused by fstat on that
+// descriptor before anything is read), at most its cap, read through that one descriptor (at most its size and one byte
+// more, so a file that grows while it is read is refused, and so is one that gives fewer bytes than its size). A
+// --from-log set the log names is read once, from the real path checked to be in scripts/probe-sets. A refusal names the
+// file and why (its size against the cap, not a regular file, or the system's reason, which repeats the path), never
+// anything the file holds: a file that isn't JSON is "not JSON", without the parser's quote of it. The runner reads no
+// record: it checks only that a record's file isn't there yet.
+const MIB = 1024 * 1024;
+/** A set (--set, --cases-hash, and the set a --from-log log names). The learning set is about 17 KB. */
+const SET_MAX_BYTES = 4 * MIB;
+/** A scored run's --log, for --from-log. */
+const LOG_MAX_BYTES = 64 * MIB;
+/** The working note's --messages and --items. */
+const INPUT_MAX_BYTES = 4 * MIB;
+// The file is opened non-blocking (a FIFO's open returns at once instead of waiting for a writer) and every check is on
+// that one descriptor, so nothing can be swapped in between a check and the read. noFollow refuses a link as the last
+// part of the path (ELOOP), for a path already resolved and checked.
+function readCapped(file, cap, { noFollow = false } = {}) {
+  const fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | (noFollow ? fsConstants.O_NOFOLLOW : 0));
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error("not a regular file");
+    if (stat.size > cap) throw new Error(`${stat.size} bytes, over the cap of ${cap}`);
+    const bytes = Buffer.alloc(stat.size + 1);
+    let n = 0;
+    for (let got = -1; n < bytes.length && got !== 0;) {
+      got = readSync(fd, bytes, n, bytes.length - n, null);
+      n += got;
+    }
+    if (n > stat.size) throw new Error(`it grew past ${stat.size} bytes while it was read`);
+    if (n < stat.size) throw new Error(`it gave ${n} of its ${stat.size} bytes (it shrank while it was read, or it isn't a file on disk)`);
+    return bytes.subarray(0, n);
+  } finally {
+    closeSync(fd);
+  }
+}
+/** JSON from bytes: a parse error is "not JSON", since the parser's message quotes the text. */
+const jsonOf = (bytes) => {
+  try {
+    return JSON.parse(bytes.toString("utf8"));
+  } catch {
+    throw new Error("not JSON");
+  }
+};
+const whyOf = (error) => printable(error instanceof Error ? error.message : String(error));
+/** A JSON input the run needs ({ bytes, json }), or exit 2 naming it and why. */
+const readJsonInput = (file, cap, what) => {
+  try {
+    const bytes = readCapped(file, cap);
+    return { bytes, json: jsonOf(bytes) };
+  } catch (error) {
+    console.error(`can't read ${what} ${printable(String(file))} (${whyOf(error)}); nothing is asked or recorded`);
+    process.exit(2);
+  }
+};
+/** A set's two hashes (scripts/probe-set-hash.mjs) from bytes already read. */
+const setHashesOfBytes = (bytes) => {
+  try {
+    return probeSetHashes(bytes);
+  } catch (error) {
+    throw error instanceof SyntaxError ? new Error("not JSON") : error;
+  }
+};
+/** A set's two hashes from its capped bytes. */
+const setHashesOf = (file) => setHashesOfBytes(readCapped(file, SET_MAX_BYTES));
 
 const args = process.argv.slice(2);
 const arg = (name, fallback) => {
@@ -96,7 +168,7 @@ if (args.includes("--cases-hash")) {
   }
   let hashes;
   try {
-    hashes = probeSetHashesOfFile(casesHashPath);
+    hashes = setHashesOf(casesHashPath);
   } catch (error) {
     // The system's message can repeat the path, so it is printed the same way.
     console.error(`can't hash ${printable(casesHashPath)} (${printable(error instanceof Error ? error.message : String(error))})`);
@@ -231,9 +303,11 @@ if (args.includes("--choose-bands")) {
 }
 
 if (!model && !arg("from-log")) throw new Error("--model is required");
-// A set may name its Definition ("definition"); an explicit --definition must agree with it.
+// A set may name its Definition ("definition"); an explicit --definition must agree with it. The set is read once, here
+// (capped, readCapped), and every path below uses these bytes.
 const definitionGiven = args.includes("--definition");
-const setDefinition = arg("set") ? JSON.parse(readFileSync(arg("set"), "utf8")).definition : undefined;
+const setInput = arg("set") ? readJsonInput(arg("set"), SET_MAX_BYTES, "--set") : undefined;
+const setDefinition = setInput?.json?.definition;
 if (setDefinition === "working_note" && definitionGiven && which !== "working-note") throw new Error(`the set is the working note's; --definition says ${which}`);
 const consolidationSet = Object.values(CONSOLIDATION_PROBES).includes(setDefinition) || Object.hasOwn(CONSOLIDATION_PROBES, which);
 if (arg("set") && consolidationSet && definitionGiven && CONSOLIDATION_PROBES[which] !== setDefinition) throw new Error(`the set's definition is ${setDefinition}; --definition says ${which}`);
@@ -328,12 +402,13 @@ async function learningRecorder(nothingDone, definition = MEMORY_DECISION_DEFINI
   };
   return {
     keys: recordKeys,
-    // The set's cases-only hash (#883's probeSetHashesOfFile), from the set file itself, which must be the one the pass
+    // The set's cases-only hash (#883's probeSetHashes, over the capped bytes), from the set file itself, which must be the one the pass
     // read (its sha256 the pass's); and the pass a whole number whose record isn't there yet (nothing is overwritten, and
-    // nothing is written through a link). Exit 3 otherwise, before anything of the pass is written.
-    prepare(h, setFile) {
+    // nothing is written through a link). Exit 3 otherwise, before anything of the pass is written. setBytes, when given,
+    // are the set's bytes already read and checked (--from-log reads its set once), and the file isn't read again.
+    prepare(h, setFile, setBytes) {
       if (!Number.isInteger(h.pass) || h.pass < 1) {
-        console.error(`pass ${printable(String(h.pass)).slice(0, 40)} isn't a whole number from 1; nothing of it is recorded`);
+        console.error("a pass isn't a whole number from 1; nothing of it is recorded");
         process.exit(3);
       }
       const file = fileOf(h, setFile);
@@ -349,22 +424,22 @@ async function learningRecorder(nothingDone, definition = MEMORY_DECISION_DEFINI
       }
       let hashes;
       try {
-        hashes = probeSetHashesOfFile(setFile);
+        hashes = setBytes ? setHashesOfBytes(setBytes) : setHashesOf(setFile);
       } catch (error) {
         const why = error instanceof Error ? error.message : String(error);
         console.error(`can't hash the set ${printable(setFile)} (${printable(why)}); pass ${h.pass} is not recorded`);
         process.exit(3);
       }
       if (hashes.fileSha256 !== h.set.sha256) {
-        console.error(`the set ${printable(setFile)} isn't the one pass ${h.pass} read (sha256 ${hashes.fileSha256.slice(0, 12)}, the run's ${String(h.set.sha256).slice(0, 12)}); pass ${h.pass} is not recorded`);
+        console.error(`the set ${printable(setFile)} isn't the one pass ${h.pass} read (its sha256 is ${hashes.fileSha256.slice(0, 12)}, not the run's); pass ${h.pass} is not recorded`);
         process.exit(3);
       }
       return hashes;
     },
     // h: the pass's header; cases: [{ id, index, answers }] in the set's order.
-    write(h, setFile, cases) {
+    write(h, setFile, cases, setBytes) {
       const setPath = pathFromRoot(setFile);
-      const hashes = this.prepare(h, setFile);
+      const hashes = this.prepare(h, setFile, setBytes);
       const record = {
         kind: "memory-decision-answers",
         model: h.model,
@@ -417,57 +492,93 @@ if (arg("from-log")) {
       return { ok: false, out: "" };
     }
   };
-  let lines;
-  try {
-    lines = readFileSync(arg("from-log"), "utf8").split("\n").filter((l) => l.trim() !== "").map((l) => JSON.parse(l));
-  } catch (error) {
-    refuse(`can't read ${arg("from-log")} (${error instanceof Error ? error.message : String(error)})`);
-  }
-  const headers = lines.filter((l) => l?.type === "header");
-  if (headers.length === 0) refuse("the log has no header");
-  // A pass is a whole number from 1, once each: it names the record's file.
-  for (const h of headers) if (!Number.isInteger(h.pass) || h.pass < 1) refuse(`a header's pass ${printable(String(h.pass)).slice(0, 40)} isn't a whole number from 1`);
-  if (new Set(headers.map((h) => h.pass)).size !== headers.length) refuse("two headers give the same pass");
-  // A record names a commit, so a run made on a tree with uncommitted changes can't make one.
-  for (const h of headers) if (h.dirty !== false) refuse(`pass ${h.pass} was run on a tree with uncommitted changes (dirty ${String(h.dirty).slice(0, 10)})`);
-  const live = MEMORY_DECISION_DEFINITION;
-  // The digest the table matches on is the full 64 hex (the shared reader's); a log with less can't make a record.
-  for (const h of headers) if (typeof h.digest !== "string" || !/^[0-9a-f]{64}$/.test(h.digest)) refuse(`pass ${h.pass}'s digest ${String(h.digest).slice(0, 16)} isn't the full 64 hex`);
-  for (const h of headers) if (h.definition?.hash !== live.hash) refuse(`pass ${h.pass}'s Definition hash ${String(h.definition?.hash).slice(0, 12)} isn't this checkout's ${live.hash.slice(0, 12)}`);
+  // A record names a commit, so this checkout must be a clean git tree: said by name, before the log is read.
   const head = git("rev-parse", "HEAD");
   const status = head.ok ? git("status", "--porcelain", "--untracked-files=no") : { ok: false, out: "" };
   if (!head.ok || !status.ok) refuse("this checkout isn't a git tree, so the bands can't be tied to a commit");
   if (status.out !== "") refuse("this checkout has uncommitted changes");
+  // The log, capped (readCapped): a refusal names the file and why, never a line of it. Below, a refusal names the pass
+  // and the field, never the value the log holds there, except a refused set's path (its first 200 characters).
+  let lines;
+  try {
+    const text = readCapped(arg("from-log"), LOG_MAX_BYTES).toString("utf8");
+    lines = text.split("\n").filter((l) => l.trim() !== "").map((l, n) => {
+      try {
+        return JSON.parse(l);
+      } catch {
+        throw new Error(`line ${n + 1} of it isn't JSON`);
+      }
+    });
+  } catch (error) {
+    refuse(`can't read ${printable(String(arg("from-log")))} (${whyOf(error)})`);
+  }
+  const headers = lines.filter((l) => l?.type === "header");
+  if (headers.length === 0) refuse("the log has no header");
+  // A pass is a whole number from 1, once each: it names the record's file.
+  for (const h of headers) if (!Number.isInteger(h.pass) || h.pass < 1) refuse("a header's pass isn't a whole number from 1");
+  if (new Set(headers.map((h) => h.pass)).size !== headers.length) refuse("two headers give the same pass");
+  // A record names a commit, so a run made outside a git tree (no commit, dirty null) or on a tree with uncommitted
+  // changes can't make one: each said by its own name.
+  for (const h of headers) if (h.commit === null || h.dirty === null) refuse(`pass ${h.pass} was run outside a git tree (no commit), so it can't make a record`);
+  for (const h of headers) if (h.dirty !== false) refuse(`pass ${h.pass} was run on a tree with uncommitted changes`);
+  const live = MEMORY_DECISION_DEFINITION;
+  // The digest the table matches on is the full 64 hex (the shared reader's); a log with less can't make a record.
+  for (const h of headers) if (typeof h.digest !== "string" || !/^[0-9a-f]{64}$/.test(h.digest)) refuse(`pass ${h.pass}'s digest isn't the full 64 hex`);
+  for (const h of headers) if (h.definition?.hash !== live.hash) refuse(`pass ${h.pass}'s Definition hash isn't this checkout's ${live.hash.slice(0, 12)}`);
   for (const commit of new Set(headers.map((h) => h.commit))) {
-    if (typeof commit !== "string" || !/^[0-9a-f]{40}$/.test(commit)) refuse(`the log's commit ${String(commit)} isn't a full commit id`);
+    if (typeof commit !== "string" || !/^[0-9a-f]{40}$/.test(commit)) refuse("a header's commit isn't a full commit id");
     const same = git("diff", "--quiet", commit, "HEAD", "--", ":/packages/mindstone-core/src/memory/learning.ts");
     if (!same.ok) refuse(`the Definition's source (core memory/learning.ts) at the logged commit ${commit.slice(0, 12)} isn't this checkout's, or that commit isn't here`);
   }
   let setFile = headers[0].set?.file;
+  // The set's bytes, read once: every pass is hashed from these, and the file isn't opened again.
+  let setBytes;
   let placeOf;
   if (arg("set")) {
-    const bytes = readFileSync(arg("set"));
-    const sha = createHash("sha256").update(bytes).digest("hex");
-    for (const h of headers) if (h.set?.sha256 !== sha) refuse(`--set's sha256 ${sha.slice(0, 12)} isn't the log's ${String(h.set?.sha256).slice(0, 12)}`);
+    // The set given by the caller (read once above, capped).
+    setBytes = setInput.bytes;
+    const sha = createHash("sha256").update(setInput.bytes).digest("hex");
+    for (const h of headers) if (h.set?.sha256 !== sha) refuse(`--set's sha256 ${sha.slice(0, 12)} isn't the one the log's pass ${h.pass} read`);
     setFile = arg("set");
-    placeOf = new Map(JSON.parse(bytes.toString("utf8")).cases.map((c, i) => [c.id, i]));
+    if (!Array.isArray(setInput.json?.cases)) refuse(`--set ${printable(setFile)} has no cases list`);
+    placeOf = new Map(setInput.json.cases.map((c, i) => [c?.id, i]));
   } else if (recorder.keys === "index") {
     refuse("--record-keys index needs --set <file>, the set the run used");
+  } else {
+    // A set the log names is read only from this checkout's scripts/probe-sets (its real path, links resolved): a log
+    // can't point the runner at another file. A set kept elsewhere is given with --set.
+    if (typeof setFile !== "string" || setFile === "") refuse("the log's header names no set; give the set the run used with --set");
+    const { join, sep } = await import("node:path");
+    const setsDir = realpathSync(join(dirname(fileURLToPath(import.meta.url)), "probe-sets"));
+    let real;
+    try {
+      real = realpathSync(setFile);
+    } catch {
+      real = undefined;
+    }
+    if (!real || !real.startsWith(`${setsDir}${sep}`)) refuse(`the log's set ${printable(setFile.slice(0, 200))} isn't a file in this checkout's scripts/probe-sets; give the set the run used with --set`);
+    // Read from the real path just checked, not the log's name, and refusing a link swapped in as its last part, so a
+    // file put there after the check can't be read in its place.
+    try {
+      setBytes = readCapped(real, SET_MAX_BYTES, { noFollow: true });
+    } catch (error) {
+      refuse(`can't read the log's set ${printable(setFile.slice(0, 200))} (${whyOf(error)})`);
+    }
   }
   const bandOf = Object.fromEntries(live.questions.map((q) => [q.id, q.abstainBelow]));
   // Every pass is checked before any record is written: a refusal leaves nothing behind.
   const toWrite = [];
   for (const h of headers) {
     const cases = lines.filter((l) => l?.type === "case" && l.pass === h.pass);
-    if (cases.length !== h.set?.cases) refuse(`pass ${h.pass} has ${cases.length} cases, its header ${h.set?.cases}`);
+    if (cases.length !== h.set?.cases) refuse(`pass ${h.pass} has ${cases.length} cases, not the number its header gives`);
     const entries = [];
     for (const [i, c] of cases.entries()) {
       if (c.outcome === "error") refuse(`pass ${h.pass}: a case errored`);
       const answers = c.answers ?? {};
       for (const [q, a] of Object.entries(answers)) {
-        if (!Object.hasOwn(bandOf, q)) refuse(`pass ${h.pass}: an answer to ${q}, which this Definition doesn't ask`);
+        if (!Object.hasOwn(bandOf, q)) refuse(`pass ${h.pass}: an answer to a question this Definition doesn't ask`);
         if (typeof a?.probability !== "number" || typeof a.certain !== "boolean") refuse(`pass ${h.pass}: an answer to ${q} without its probability or certain flag`);
-        if (a.certain !== (a.probability >= bandOf[q])) refuse(`pass ${h.pass}: an answer to ${q} is logged ${a.certain ? "certain" : "uncertain"} at p ${a.probability}, against this band of ${bandOf[q]}`);
+        if (a.certain !== (a.probability >= bandOf[q])) refuse(`pass ${h.pass}: an answer to ${q} is logged ${a.certain ? "certain" : "uncertain"}, which its probability against this band of ${bandOf[q]} doesn't give`);
       }
       const asked = Object.keys(answers).length > 0;
       if (asked && !live.questions.every((q) => answers[q.id])) refuse(`pass ${h.pass}: a case is missing an answer`);
@@ -482,8 +593,8 @@ if (arg("from-log")) {
     entries.sort((a, b) => a.index - b.index);
     toWrite.push([h, entries]);
   }
-  for (const [h] of toWrite) recorder.prepare(h, setFile);
-  for (const [h, entries] of toWrite) recorder.write(h, setFile, entries);
+  for (const [h] of toWrite) recorder.prepare(h, setFile, setBytes);
+  for (const [h, entries] of toWrite) recorder.write(h, setFile, entries, setBytes);
   process.exit(0);
 }
 
@@ -491,7 +602,7 @@ if (arg("set") && which === "recall-relevance") {
   const { scoreRecallCase, recallTotals, recallPassBar } = await import("./probe-score.mjs");
   // The owner's typed words, exactly as the gateway takes them (quotes, the attached-file block and notes out).
   const { recallCheckOwnerText } = await import("../packages/mindstone-gateway/dist/recall-check.js");
-  const set = JSON.parse(readFileSync(arg("set"), "utf8"));
+  const set = setInput.json;
   const pct = (x) => `${(x * 100).toFixed(1)}%`;
   const runs = [];
   for (const framing of recallFramings()) {
@@ -551,7 +662,7 @@ if (arg("set") && which === "experiential-weighting") {
   // says it was not used-and-depended is a FALSE USE: it would inflate a memory, so the bar is 0. An error is a FAIL.
   const { EXPERIENTIAL_WEIGHTING_DEFINITION: def, experientialWeightingState, readWeightingAnswers, readWeightingContradicted, quotableOwnerText } = await import("../packages/mindstone-core/dist/index.js");
   const { AGENT_SAVE_STAND_INS } = await import("../packages/mindstone-gateway/dist/agent-saves.js");
-  const set = JSON.parse(readFileSync(arg("set"), "utf8"));
+  const set = setInput.json;
   const pct = (x) => `${(x * 100).toFixed(1)}%`;
   let falseUses = 0, goldUses = 0, foundUses = 0, notUses = 0, errors = 0, uncertain = 0, contradictedHits = 0, contradictedGold = 0;
   const byKind = {};
@@ -689,7 +800,7 @@ if (arg("set") && (setDefinition === "working_note" || (which === "working-note"
   // against the gold. The probe reads every message of a slice: a slice cut short to fit is an error, not a smaller test.
   const { lintWorkingNoteSet, workingNoteSetCounts, scoreWorkingNoteCase, workingNoteTotals, workingNotePassBar, workingNoteReportedLines } = await import("./probe-score.mjs");
   const records = [];
-  const set = JSON.parse(readFileSync(arg("set"), "utf8"));
+  const set = setInput.json;
   // Every slice must be well formed; which kinds a set covers is the set's own business (the repo set's coverage is
   // checked by its smoke row), so a smaller set, a held-out one included, is scored as it is.
   const problems = lintWorkingNoteSet(set, { addMax: WORKING_NOTE_ADD_MAX, kinds: [] });
@@ -779,24 +890,54 @@ if (arg("set")) {
   const { createHash } = await import("node:crypto");
   const { appendFileSync } = await import("node:fs");
   const setFile = arg("set");
-  const setBytes = readFileSync(setFile);
-  const set = JSON.parse(setBytes.toString("utf8"));
+  const setBytes = setInput.bytes;
+  const set = setInput.json;
   const replyFor = new Map(args.flatMap((a, i) => (a === "--reply-for" && args[i + 1] ? [args[i + 1].split(/=(.*)/s).slice(0, 2)] : [])));
   const repeat = Math.max(1, Number.parseInt(arg("repeat", "1"), 10) || 1);
   const logFile = arg("log");
-  if (logFile) writeFileSync(logFile, "");
-  const log = (entry) => { if (logFile) appendFileSync(logFile, `${JSON.stringify(entry)}\n`); };
   // --record <dir>: each pass as one numbers-only record, written after the pass (learningRecorder).
   const recorder = await learningRecorder("nothing measured");
-  // A record is tied to its commit, so --record refuses a checkout with uncommitted changes (untracked files aside),
-  // before anything is asked. Outside a git checkout a record names no commit (null), and no reader takes it.
+  // A record is tied to its commit, so --record refuses a checkout that isn't a git tree, and one with uncommitted
+  // changes (untracked files aside), each by its own name, before anything is asked or opened for writing.
   if (recorder) {
     const tree = await gitTree();
+    if (tree.commit === null || tree.dirty === null) {
+      console.error("--record refused: this checkout isn't a git tree (or git can't read its status), so a record couldn't be tied to a commit; nothing measured");
+      process.exit(3);
+    }
     if (tree.dirty) {
       console.error("--record refused: this checkout has uncommitted changes, so a record couldn't be tied to its commit; nothing measured");
       process.exit(3);
     }
   }
+  // --log <file> is a new file: a file already there is refused, never emptied (a scored run's log is what --from-log
+  // replays), and that refusal, like every one above, comes before anything is opened for writing. The log is opened
+  // with wx at its first line (after pass 1's checks), so a run refused before then leaves no log either.
+  if (logFile) {
+    let there = true;
+    try {
+      lstatSync(logFile);
+    } catch {
+      there = false;
+    }
+    if (there) {
+      console.error(`--log ${printable(logFile)} is already there; nothing is overwritten, so give a new file; nothing measured`);
+      process.exit(3);
+    }
+  }
+  let logFd;
+  const log = (entry) => {
+    if (!logFile) return;
+    if (logFd === undefined) {
+      try {
+        logFd = openSync(logFile, "wx");
+      } catch (error) {
+        console.error(`can't open --log ${printable(logFile)} (${whyOf(error)}); nothing more is measured`);
+        process.exit(3);
+      }
+    }
+    appendFileSync(logFd, `${JSON.stringify(entry)}\n`);
+  };
   const header = async (pass) => {
     const id = await runIdentity();
     if (id.digest === "unknown") {
@@ -808,11 +949,14 @@ if (arg("set")) {
       definition: { name: MEMORY_DECISION_DEFINITION.name, version: MEMORY_DECISION_DEFINITION.version, hash: MEMORY_DECISION_DEFINITION.hash },
       set: { file: setFile, sha256: createHash("sha256").update(setBytes).digest("hex"), cases: set.cases.length }, at: new Date().toISOString(),
     };
+    // With --record, the pass's record is checked before anything of it is asked or logged (its set, its pass, and no
+    // record already there), so a refusal costs no model time and writes nothing. Pass 1 also checks every later pass's
+    // record (under the digest read now), so a record already there for any pass refuses the run before anything is
+    // logged; a later pass is checked again at its own header.
+    if (recorder && pass === 1) for (let later = 2; later <= repeat; later += 1) recorder.prepare({ ...h, pass: later }, setFile);
+    if (recorder) recorder.prepare(h, setFile);
     console.log(`header ${JSON.stringify(h)}`);
     log(h);
-    // With --record, the pass's record is checked before anything of it is asked (its set, its pass, and no record
-    // already there), so a refusal costs no model time.
-    if (recorder) recorder.prepare(h, setFile);
     return h;
   };
   // The owner's own typed words, as the gateway takes them for learning (quoted lines, an attached file's text and
@@ -905,8 +1049,8 @@ let definition;
 let state;
 let derive;
 if (which === "working-note") {
-  const texts = JSON.parse(readFileSync(arg("messages"), "utf8"));
-  const items = arg("items") ? JSON.parse(readFileSync(arg("items"), "utf8")).map((item, j) => ({ id: `item-${j}`, ...item })) : [];
+  const texts = readJsonInput(arg("messages"), INPUT_MAX_BYTES, "--messages").json;
+  const items = arg("items") ? readJsonInput(arg("items"), INPUT_MAX_BYTES, "--items").json.map((item, j) => ({ id: `item-${j}`, ...item })) : [];
   const messages = texts.map((text, i) => ({ id: `msg-${i}`, text }));
   const input = workingNoteDecisionInput({ messages, items, model });
   if (!input) throw new Error("the slice does not fit the protocol's limits");
@@ -940,7 +1084,7 @@ if (which === "working-note") {
 if (which === "working-note" && args.includes("--per-message")) {
   // Comparison: each message asked alone (its own one-message Definition). Version 2 already asks each message in
   // its own request (group m<i>); this also leaves the items' close questions out.
-  const texts = JSON.parse(readFileSync(arg("messages"), "utf8"));
+  const texts = readJsonInput(arg("messages"), INPUT_MAX_BYTES, "--messages").json;
   for (const [i, text] of texts.entries()) {
     const one = workingNoteDecisionInput({ messages: [{ id: `msg-${i}`, text }], items: [], model });
     const r = await runDecision({ definition: one.definition, state: one.state, model, baseUrl: base, timeoutMs: 120_000 });

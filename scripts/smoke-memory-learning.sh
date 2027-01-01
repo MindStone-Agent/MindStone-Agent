@@ -588,7 +588,11 @@ import { upsertIsolatedProvider } from "./packages/mindstone-core/dist/index.js"
 const result = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "stub", { name: "Ollama stub", baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "chat" }] }, { replace: true });
 // A provider that is not Ollama (G10): a decision model named under it is refused.
 const plain = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "plain", { name: "Plain chat server", baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "chat" }] });
-if (!result.wrote || !plain.wrote) { console.error("could not register the stub providers: " + (result.error ?? plain.error)); process.exit(1); }'
+// An Ollama server whose nimble:latest is other weights (the /repulled routes of the stub, G19): the same tag, another digest.
+const repulled = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "repulled", { name: "Ollama re-pulled", baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/repulled/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "chat" }] });
+// One that lists no nimble (the /unlisted routes): the same tag, its digest unread.
+const unlisted = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "unlisted", { name: "Ollama unlisted", baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/unlisted/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "chat" }] });
+if (!result.wrote || !plain.wrote || !repulled.wrote || !unlisted.wrote) { console.error("could not register the stub providers: " + (result.error ?? plain.error ?? repulled.error ?? unlisted.error)); process.exit(1); }'
 node -e '
 const fs = require("fs"); const root = process.env.MINDSTONE_AGENT_RUNTIME_DIR; const p = root + "/mindstone/config.json";
 const c = JSON.parse(fs.readFileSync(p, "utf8"));
@@ -772,9 +776,15 @@ if (calls("LEARN-NONE", "writer").length) bad.push("G3 the writer was called for
 if (learnedFiles().length !== filesBefore3) bad.push("G3 a file was written for keep none");
 // The decision's record is bookkeeping: never in the recall index (it would recall itself).
 // The turn's transcript is indexed again with its event in it (a later turn of the conversation would).
-indexSqliteMemorySources({ config: readConfig(), transcriptFile: transcriptPathForSession(e3.sessionKey) });
-const bookkeeping = await sqlite().search({ text: "Memory decision nothing to keep", limit: 20 });
-if (bookkeeping.some((h) => /Memory decision/.test(h.text))) bad.push("G3 a memory_decision event was indexed for recall: " + JSON.stringify(bookkeeping.map((h) => h.text)));
+// With no event (a failure above, such as another process answering on this smoke's port), G3 says so and the rows go
+// on, so the first failure is the one reported, not a crash here.
+if (typeof e3?.sessionKey !== "string") {
+  bad.push("G3 no memory_decision event for the turn, so its transcript can't be indexed again: " + JSON.stringify(e3 ?? null));
+} else {
+  indexSqliteMemorySources({ config: readConfig(), transcriptFile: transcriptPathForSession(e3.sessionKey) });
+  const bookkeeping = await sqlite().search({ text: "Memory decision nothing to keep", limit: 20 });
+  if (bookkeeping.some((h) => /Memory decision/.test(h.text))) bad.push("G3 a memory_decision event was indexed for recall: " + JSON.stringify(bookkeeping.map((h) => h.text)));
+}
 
 // G4. Uncertain answers keep nothing, nor does a fact or correction only the reply states; a correction the owner's
 // message states is kept; a 429 is retried after its Retry-After.
@@ -1067,13 +1077,45 @@ const g19 = await chat("LEARN-FACT the owner's boat is green");
 const e19 = await waitDecision(g19.conv);
 const sent19 = records().slice(before19).filter((r) => r.role === "decision");
 if (e19?.metadata?.outcome !== "skipped_unsupported_model" || e19.metadata.support !== "unsupported" || e19.metadata.digest !== "7e5700000000" || JSON.stringify(e19.metadata.measured) !== '["nimble:latest 6aa3fde96874"]'
-  || e19.metadata.suggested !== "nimble:latest" || e19.metadata.suggestedName !== "stub/nimble:latest" || !/Set routing\.backgroundDecisionModel to stub\/nimble:latest \(measured\)/.test(e19.text ?? "") || sent19.length) bad.push("G19 an unmeasured digest is asked nothing, and the event names the measured model: " + JSON.stringify({ m: e19?.metadata, text: e19?.text, sent: sent19.length }));
+  || e19.metadata.suggested !== "nimble:latest" || e19.metadata.suggestedName !== "stub/nimble:latest" || !/Fix: set routing\.backgroundDecisionModel to stub\/nimble:latest \(measured at digest 6aa3fde96874; learning runs on it only when the server's nimble:latest has that digest\)\./.test(e19.text ?? "") || e19.metadata.fix !== "set routing.backgroundDecisionModel to stub/nimble:latest (measured at digest 6aa3fde96874; learning runs on it only when the server's nimble:latest has that digest)" || /ollama pull/.test(e19.text ?? "") || sent19.length) bad.push("G19 an unmeasured digest is asked nothing, and the event names the measured model: " + JSON.stringify({ m: e19?.metadata, text: e19?.text, sent: sent19.length }));
 const l19 = await learned19();
 if (l19?.support !== "unsupported" || l19.digest !== "7e5700000000" || JSON.stringify(l19.measured) !== '["nimble:latest 6aa3fde96874"]' || l19.suggested !== "nimble:latest") bad.push("G19 the learned route, an unmeasured digest: " + JSON.stringify(l19));
 // Doctor says the same: learning is off for this model, with the fix naming the measured one.
 const doctor19 = doctor().replace(/\n\s+/g, " ");
-if (!/Learning from conversations is off for this decision model[^\n]*for stub\/tev1:latest digest 7e5700000000 has not passed learning's measurement \(measured: nimble:latest 6aa3fde96874\)[^\n]*Fix: set routing\.backgroundDecisionModel to stub\/nimble:latest \(measured; on the Ollama host: ollama pull nimble:latest\)/.test(doctor19)) bad.push("G19 doctor, an unmeasured digest: " + doctor19.split(/(?=\[)/).filter((l) => l.includes("earning")).join(" | "));
+if (!/Learning from conversations is off for this decision model[^\n]*for stub\/tev1:latest digest 7e5700000000 has not passed learning's measurement \(measured: nimble:latest 6aa3fde96874\)[^\n]*Fix: set routing\.backgroundDecisionModel to stub\/nimble:latest \(measured at digest 6aa3fde96874; learning runs on it only when the server's nimble:latest has that digest\)/.test(doctor19) || /ollama pull/.test(doctor19)) bad.push("G19 doctor, an unmeasured digest: " + doctor19.split(/(?=\[)/).filter((l) => l.includes("earning")).join(" | "));
+// G19, the measured tag on other weights: repulled/nimble:latest names the measured tag, and its server lists it under
+// another digest (as a re-pull would). The event and doctor name the digest it has and the measured one and say learning
+// stays off; neither tells the owner to set the model already set (no suggestedName), and neither suggests a pull.
+setConfig((c) => { c.routing.backgroundDecisionModel = "repulled/nimble:latest"; });
+const before19r = records().length;
+const g19r = await chat("LEARN-FACT the owner's kite is orange");
+const e19r = await waitDecision(g19r.conv);
+const sent19r = records().slice(before19r).filter((r) => r.role === "decision");
+const fix19r = "repulled/nimble:latest already names nimble:latest, but its digest 5eed00000000 isn't the measured one (6aa3fde96874), so learning stays off on it until that digest is measured; setting the same model again changes nothing";
+if (e19r?.metadata?.outcome !== "skipped_unsupported_model" || e19r.metadata.digest !== "5eed00000000" || e19r.metadata.fix !== fix19r || "suggestedName" in e19r.metadata || !(e19r.text ?? "").includes(`Fix: ${fix19r}.`) || /set routing\.backgroundDecisionModel to|ollama pull/i.test(e19r.text ?? "") || sent19r.length)
+  bad.push("G19 the measured tag on other weights: the event names both digests and sets nothing: " + JSON.stringify({ m: e19r?.metadata, text: e19r?.text, sent: sent19r.length }));
+// The learned route (the Console shows its fix as it is) gives the same fix text, from the same helper.
+const l19r = await learned19();
+if (l19r?.support !== "unsupported" || l19r.digest !== "5eed00000000" || l19r.fix !== fix19r || /ollama pull/.test(JSON.stringify(l19r))) bad.push("G19 the learned route, the measured tag on other weights: its fix names both digests and sets nothing: " + JSON.stringify(l19r));
+const doctor19r = doctor().replace(/\n\s+/g, " ");
+if (!doctor19r.includes(`Fix: ${fix19r}`) || /ollama pull|Fix: set routing\.backgroundDecisionModel to repulled/.test(doctor19r)) bad.push("G19 doctor, the measured tag on other weights: " + doctor19r.split(/(?=\[)/).filter((l) => l.includes("earning")).join(" | "));
+// G19, the measured tag with its digest unread: unlisted/nimble:latest names the measured tag, and its server lists no
+// nimble (a failed read, as for a model served remotely): the event says the digest couldn't be read and that each turn
+// is skipped until it reads as the measured one, not that it isn't the measured one.
+setConfig((c) => { c.routing.backgroundDecisionModel = "unlisted/nimble:latest"; });
+const before19u = records().length;
+const g19u = await chat("LEARN-FACT the owner's kayak is yellow");
+const e19u = await waitDecision(g19u.conv);
+const sent19u = records().slice(before19u).filter((r) => r.role === "decision");
+const fix19u = "unlisted/nimble:latest already names nimble:latest, but its digest couldn't be read, so learning skips each turn until it reads as the measured one (6aa3fde96874); setting the same model again changes nothing";
+if (e19u?.metadata?.outcome !== "skipped_unsupported_model" || e19u.metadata.support !== "unreadable" || e19u.metadata.fix !== fix19u || "suggestedName" in e19u.metadata || /isn't the measured one|stays off/.test(e19u.text ?? "") || sent19u.length)
+  bad.push("G19 the measured tag with its digest unread: the event says it couldn't be read, and sets nothing: " + JSON.stringify({ m: e19u?.metadata, text: e19u?.text, sent: sent19u.length }));
+const l19u = await learned19();
+if (l19u?.support !== "unreadable" || l19u.fix !== fix19u) bad.push("G19 the learned route, the measured tag with its digest unread: " + JSON.stringify(l19u));
 setConfig((c) => { c.routing.backgroundDecisionModel = "stub/decider"; });
+// A measured model: the route gives no fix.
+const l19m = await learned19();
+if (l19m?.support !== "measured" || "fix" in (l19m ?? {})) bad.push("G19 the learned route, a measured digest has no fix: " + JSON.stringify(l19m));
 const doctor19b = doctor().replace(/\n\s+/g, " ");
 if (!/Learning from conversations is on[^\n]*digest 6aa3fde96874 passed learning's measurement \(nimble:latest, measured 2026-12-30 at commit f4986d0b366b\)/.test(doctor19b)) bad.push("G19 doctor, a measured digest: " + doctor19b.split(/(?=\[)/).filter((l) => l.includes("earning")).join(" | "));
 const l19b = await learned19();
