@@ -2,7 +2,8 @@
 // The guard's own server takes every call, as the sandbox manager will send it. No Docker, no network.
 // Run by scripts/smoke-sandbox-guard.sh (npm run smoke:sandbox-guard).
 import { request } from "node:http";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import fs, { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,9 +15,12 @@ import {
 import { startStubEngine } from "./stub-docker-engine.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-// A fixed umask, so the socket-mode row can't pass because the runner's own umask happened to give 0660.
+// A fixed umask, so the private-until-grouped row sees the guard's own umask at work.
 process.umask(0o077);
 const WORK = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "mindstone-guard-"));
+// A group the runner is in that a new file doesn't get anyway, so the socket row sees the guard's own chown.
+const SOCKET_GID = process.getuid() === 0 ? 4242 : process.getgroups().find((g) => g !== process.getgid() && g !== statSync(WORK).gid && g !== 0);
+if (SOCKET_GID === undefined) { console.log("FAIL GU1 the runner is in no second group to give the guard's socket"); process.exit(1); }
 let failed = 0;
 let rows = 0;
 const ok = (row, what) => { rows += 1; console.log(`ok ${row} ${what}`); };
@@ -50,8 +54,8 @@ const baseEnv = (engine) => ({
   MINDSTONE_SANDBOX_PIDS: "512",
   MINDSTONE_SANDBOX_WORKSPACE_SIZE: "1g",
   MINDSTONE_SANDBOX_SCRATCH_SIZE: "1g",
-  // The test's own group stands in for the one the guard and the manager share.
-  MINDSTONE_GUARD_SOCKET_GID: String(process.getgid()),
+  // A second group of the runner's stands in for the one the guard and the manager share.
+  MINDSTONE_GUARD_SOCKET_GID: String(SOCKET_GID),
 });
 const PROJECT_ENV = {
   MINDSTONE_PROJECT_DIR: "/home/dev/game",
@@ -154,22 +158,55 @@ try {
     }
     check("GU1", "every refused call reached the engine with zero bytes and no request", env.stub.raw === before && env.stub.requests.length === beforeRequests, `${env.stub.raw - before} bytes, ${env.stub.requests.length - beforeRequests} requests`);
     const info = statSync(env.guardSocket);
-    check("GU1", "the guard's socket is 0660 in the group the guard and the manager share", (info.mode & 0o777) === 0o660 && info.gid === process.getgid(), `${(info.mode & 0o777).toString(8)} gid ${info.gid}`);
+    check("GU1", "the guard's socket is 0660 in the group the guard and the manager share", (info.mode & 0o777) === 0o660 && info.gid === SOCKET_GID, `${(info.mode & 0o777).toString(8)} gid ${info.gid}`);
+    // The socket's mode at the moment the guard gives it to the group: the guard's alone until then.
+    const realChown = fs.lchownSync;
+    let modeAtChown = -1;
+    fs.lchownSync = (path, uid, gid) => { modeAtChown = fs.lstatSync(path).mode & 0o777; return realChown(path, uid, gid); };
+    syncBuiltinESMExports();
+    let privateServer;
+    try { privateServer = await serveGuard(env.guard, sock("private"), String(SOCKET_GID)); }
+    finally { fs.lchownSync = realChown; syncBuiltinESMExports(); }
+    check("GU1", "the guard's socket is the guard's alone until it's given to the group", modeAtChown === 0o600, modeAtChown.toString(8));
+    await new Promise((resolve) => privateServer.close(resolve));
     const { problems } = loadGuardConfig({ ...baseEnv("/dev/null"), MINDSTONE_GUARD_SOCKET_GID: "" });
-    check("GU1", "the guard won't start without the socket's group", problems.includes("MINDSTONE_GUARD_SOCKET_GID"), problems.join(", "));
-    // No compose file puts the guard's socket volume in any service but the guard and the manager: not a sandbox,
-    // not egress, not the gateway, nothing an agent's commands run in.
+    check("GU1", "the guard's config names a missing socket group", problems.includes("MINDSTONE_GUARD_SOCKET_GID"), problems.join(", "));
+    for (const [what, value] of [["no group", ""], ["a hex group", "0x3e8"], ["a group with a space", " 1000"]]) {
+      let refusedToServe = "";
+      try { (await serveGuard(env.guard, sock("nogroup"), value)).close(); } catch (error) { refusedToServe = error.message; }
+      check("GU1", `the guard won't serve with ${what}`, refusedToServe.includes("MINDSTONE_GUARD_SOCKET_GID"), refusedToServe || "served");
+    }
+    // No compose file puts the guard's socket volume in any service but the guard and the manager. YAML this reader
+    // can't follow (anchors, aliases, merge keys, extends, volumes_from, a shared pid or ipc namespace, the engine's
+    // volume folder) is refused outright, and so is a services line it can't read. The installers also check the
+    // resolved config (compose.override.yml included), which this can't see.
     const composeDir = join(ROOT, "deploy/docker");
     const leaks = [];
+    const unfollowable = /(^|[\s:[,-])[&*][A-Za-z0-9_-]+|<<\s*:|\b(?:volumes_from|extends)\s*:|\b(?:pid|ipc|network_mode)\s*:\s*["']?(?:service:|container:|host\b)|\/var\/lib\/docker/;
     for (const file of readdirSync(composeDir).filter((f) => /\.ya?ml$/.test(f))) {
       let top = "";
       let service = "";
-      readFileSync(join(composeDir, file), "utf8").split("\n").forEach((line, i) => {
-        const topKey = /^([A-Za-z_][\w-]*):/.exec(line);
+      readFileSync(join(composeDir, file), "utf8").split("\n").forEach((raw, i) => {
+        const at = `${file}:${i + 1}`;
+        const line = raw.replace(/\s+#.*$/, "").replace(/^\s*#.*$/, "");
+        if (line.trim() === "") return;
+        const topKey = /^([A-Za-z_][\w-]*):(.*)$/.exec(line);
         if (topKey) { top = topKey[1]; service = ""; }
-        const serviceKey = /^ {2}([A-Za-z0-9_.-]+):\s*$/.exec(line);
-        if (top === "services" && serviceKey) service = serviceKey[1];
-        if (top === "services" && /guard-socket/.test(line) && service !== "sandbox-guard" && service !== "sandbox-manager") leaks.push(`${file}:${i + 1} (${service})`);
+        if (unfollowable.test(line)) { leaks.push(`${at} (YAML the check can't follow)`); return; }
+        if (topKey) {
+          if (top === "services" && topKey[2].trim() !== "") leaks.push(`${at} (services isn't in block style)`);
+          return;
+        }
+        if (top === "services" && /^ {0,3}\S/.test(line)) {
+          const serviceKey = /^ {2}(["']?)([A-Za-z0-9_.-]+)\1:\s*$/.exec(line);
+          if (serviceKey) service = serviceKey[2];
+          else leaks.push(`${at} (a services line the check can't read)`);
+          return;
+        }
+        if (!raw.includes("guard-socket")) return;
+        if (top === "services" && (service === "sandbox-guard" || service === "sandbox-manager")) return;
+        if (top === "volumes" && /^ {2}guard-socket:\s*(\{\s*\})?\s*$/.test(line)) return;
+        leaks.push(`${at} (${top}${service ? `.${service}` : ""})`);
       });
     }
     check("GU1", "no compose file mounts the guard's socket volume in any service but the guard and the manager", leaks.length === 0, leaks.join(", "));
@@ -618,18 +655,28 @@ try {
       try { await engineCall(req, req.path.endsWith("/networks/create") ? { ...buildNetworkBody(config, UA), Name: name(CA) } : undefined); fail("GU19", `${what} is refused with zero bytes written`, "sent"); }
       catch { check("GU19", `${what} is refused with zero bytes written`, stub.bytes === before && stub.requests.length === count); }
     }
-    // The guard's imports are exactly these, it names httpRequest exactly twice (its import and the one call in the
-    // sink), and it has no other way to open a connection: no dynamic import, require, fetch, built-in module lookup,
-    // eval, Function, namespace import or binding.
+    // A lint against a second path to the engine, not a proof. The guard's and the contract's imports are exactly
+    // these, however spaced or commented, and counted; the guard names httpRequest twice (its import and the sink's one
+    // call) and reaches process only by the members it needs. No dynamic import, require, fetch, built-in module lookup,
+    // eval, Function, constructor access, escaped names, global object, Reflect or binding. String-built member access
+    // is the residual; the guard runs with --disallow-code-generation-from-strings (S5).
     const source = readFileSync(join(ROOT, "sandbox/control/guard.mjs"), "utf8");
-    const specifiers = [...source.matchAll(/\bfrom\s+["']([^"']+)["']/g)].map((m) => m[1]).sort();
+    const SPECIFIER = /\bfrom\s*(?:(?:\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)\s*)*["']([^"']+)["']/g;
+    const specifiers = [...source.matchAll(SPECIFIER)].map((m) => m[1]).sort();
     const httpNames = /import\s*\{([^}]*)\}\s*from\s*["']node:http["']/.exec(source)?.[1].replace(/\s+/g, " ").trim();
+    const processOther = (source.match(/\bprocess\b/g) ?? []).length - (source.match(/\bprocess\s*\.\s*(?:env|argv|stdout|stderr|umask|getuid|exit)\b/g) ?? []).length;
+    const contract = readFileSync(join(ROOT, "sandbox/control/contract.mjs"), "utf8");
     check("GU19", "the engine socket is opened in one place only",
       same(specifiers, ["./contract.mjs", "node:fs", "node:http", "node:url"])
+      && (source.match(/\bimport\b(?!\s*\.\s*meta\b)/g) ?? []).length === 4
       && httpNames === "request as httpRequest, createServer"
       && (source.match(/\bhttpRequest\b/g) ?? []).length === 2
-      && !/\bimport\s*\(|\brequire\s*\(|\bfetch\b|getBuiltinModule|process\s*\.\s*(binding|_linkedBinding|dlopen)|\beval\s*\(|\bFunction\s*\(|import\s*\*/.test(source),
-      `${specifiers.join(",")} / ${httpNames}`);
+      && processOther === 2
+      && !/\bimport\s*\(|\brequire\b|\bfetch\b|getBuiltinModule|\bbinding\b|_linkedBinding|dlopen|\beval\b|\bFunction\b|import\s*\*|\\u(?!0000)|\\x|\bglobalThis\b|\bglobal\b|\bReflect\b|\.\s*constructor\b|\[\s*["'`]constructor|getPrototypeOf|__proto__|\bWebSocket\b|\bWebAssembly\b|\bEventSource\b/.test(source)
+      && same([...contract.matchAll(SPECIFIER)].map((m) => m[1]).sort(), ["node:crypto", "node:fs", "node:path", "node:url"])
+      && (contract.match(/\bimport\b(?!\s*\.\s*meta\b)/g) ?? []).length === 4
+      && !/\bimport\s*\(|\brequire\s*\(|\bfetch\b|getBuiltinModule|\beval\b|\bFunction\b|import\s*\*|\bprocess\b|\bglobalThis\b|\bglobal\b|\bReflect\b|\\u(?!0000)|\\x|\.\s*constructor\b|getPrototypeOf|\bWebSocket\b|\bWebAssembly\b/.test(contract),
+      `${specifiers.join(",")} / ${httpNames} / process ${processOther}`);
     await stub.close();
   }
 

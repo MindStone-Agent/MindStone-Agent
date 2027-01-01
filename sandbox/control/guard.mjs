@@ -15,7 +15,7 @@
 // The guard never pulls, builds or execs. One JSON line per call on stdout: call, id, outcome, never a secret.
 
 import { request as httpRequest, createServer } from "node:http";
-import { chmodSync, chownSync, statSync, unlinkSync, existsSync } from "node:fs";
+import { chmodSync, lchownSync, lstatSync, statSync, unlinkSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   GUARD_CALL_MAX_BYTES, configuredAgentSandboxId, validateEngineRequest, validateGuardAnswer, validateGuardCall,
@@ -699,24 +699,35 @@ export function serveGuard(guard, socketPath, socketGid) {
       send(answer.ok ? 200 : 422, answer);
     });
   });
+  if (!/^[1-9][0-9]{0,9}$/.test(String(socketGid ?? ""))) throw new Error("the guard socket's group isn't set (MINDSTONE_GUARD_SOCKET_GID)");
   const gid = Number(socketGid);
-  if (!Number.isInteger(gid) || gid < 1) throw new Error("the guard socket's group isn't set (MINDSTONE_GUARD_SOCKET_GID)");
-  if (existsSync(socketPath)) unlinkSync(socketPath);
+  // An old socket is removed without following a link, and a missing one is fine.
+  try { unlinkSync(socketPath); } catch (error) { if (error.code !== "ENOENT") throw error; }
   return new Promise((resolve, reject) => {
-    const mask = process.umask(0o177);
     server.once("error", reject);
-    server.listen({ path: socketPath }, () => {
-      try {
-        chownSync(socketPath, process.getuid(), gid);
-        chmodSync(socketPath, 0o660);
-      } catch (error) {
-        server.close();
-        reject(new Error(`the guard socket can't be given to its group (${error.code ?? error.message})`));
-        return;
-      }
-      resolve(server);
-    });
-    process.umask(mask);
+    const mask = process.umask(0o177);
+    try {
+      server.listen({ path: socketPath }, () => {
+        try {
+          // The guard's own socket, not a link put in its place, before and after it is given to the group.
+          const before = lstatSync(socketPath);
+          if (!before.isSocket() || before.uid !== process.getuid()) throw new Error("the path isn't the guard's own socket");
+          lchownSync(socketPath, process.getuid(), gid);
+          chmodSync(socketPath, 0o660);
+          const after = lstatSync(socketPath);
+          if (!after.isSocket() || after.ino !== before.ino || after.dev !== before.dev || after.gid !== gid || (after.mode & 0o777) !== 0o660) {
+            throw new Error("the socket changed while it was given to its group");
+          }
+        } catch (error) {
+          server.close();
+          reject(new Error(`the guard socket can't be given to its group (${error.code ?? error.message})`));
+          return;
+        }
+        resolve(server);
+      });
+    } finally {
+      process.umask(mask);
+    }
   });
 }
 
