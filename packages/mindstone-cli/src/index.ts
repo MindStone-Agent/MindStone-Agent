@@ -8,6 +8,7 @@ import { makeTerminalPrompter } from "./terminal-prompter.js";
 import { setupProviderAuth } from "./provider-auth.js";
 import { createInterface } from "node:readline/promises";
 import {
+  readSandboxEgress,
   classificationPiResourceOverrides,
   classificationPolicyFor,
   ApprovalStore,
@@ -121,7 +122,7 @@ import {
   restoreIsolatedModelsFile,
   writeFileAtomicSync,
 } from "@mindstone-agent/core";
-import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents, probeLearningDecisionModel } from "@mindstone-agent/gateway";
+import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, agentSandboxDoctor, calendarProviderFromContext, createSandboxManagerClient, formatUpcomingEvents, probeLearningDecisionModel, sandboxManagerFromEnv } from "@mindstone-agent/gateway";
 import { runTuiCommand } from "./tui.js";
 
 type Command = "chat" | "tui" | "config" | "onboard" | "reset" | "auth" | "gateway" | "identity" | "persona" | "skill" | "kb" | "packs" | "channels" | "approvals" | "calendar" | "status" | "doctor" | "memory" | "help";
@@ -176,6 +177,7 @@ function usage(): string {
     "                         Pull the upcoming agenda from the configured calendar (read-only; --summarize routes it through the model)",
     "  mindstone status       Show isolated runtime/config status",
     "  mindstone doctor       Check runtime, config, identity, memory, routing, and provider discovery",
+    "                         --sandbox-live: also start the project agent's sandbox and ask it for the project folder (per-agent sandboxes)",
     "  mindstone memory backfill [--embed] [--force] [--maintain] [--dedupe-text] [--json]  Index memory/transcripts and optionally maintain/embed chunks",
     "  mindstone memory maintain [--dry-run] [--dedupe-text] [--json]  Clean stale rows and compact SQLite memory DB",
     "  mindstone memory rebuild [--embed] [--json]  Rebuild the memory index from memory files and transcripts (kept vectors stay; --embed embeds the rest)",
@@ -2421,10 +2423,23 @@ async function main(): Promise<void> {
       : undefined;
     // The background decision model (#317 phase 2): the decision probe, with its full 120 s (a cold load is slow).
     const learningProbe = await probeLearningDecisionModel(loaded.config, { agentDir: loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir, timeoutMs: DECISION_PROBE_TIMEOUT_MS });
-    // The project folder (#613): asked of the sandbox on a stack (in the gateway's container); nothing otherwise.
-    const sandboxProjectResult = await sandboxProjectDoctorResult(process.env);
+    // Per-agent sandboxes (#396, v2.2 2.22): what the gateway's client last saw, never starting a sandbox, except with
+    // --sandbox-live, which the Admin runs on purpose: the project agent's sandbox is ensured (never a retain) and asked.
+    const manager = sandboxManagerFromEnv(process.env);
+    const liveClient = hasOption(process.argv, "--sandbox-live") && "url" in manager
+      ? createSandboxManagerClient({
+          manager,
+          runtimeDir: paths.runtimeDir,
+          loadConfig: () => loaded,
+          egressLists: { read: () => readSandboxEgress(paths.dataDir), write: () => { throw new Error("doctor never writes the egress lists"); }, lock: (fn) => fn() },
+        })
+      : undefined;
+    const agentSandbox = await agentSandboxDoctor({ runtimeDir: paths.runtimeDir, config: loaded.config, ...(liveClient ? { live: { ensure: (id: string) => liveClient.ensure(id) } } : {}) });
+    // The project folder (#613): asked of the shared sandbox on a stack (in the gateway's container); nothing otherwise.
+    const sandboxProjectResult = agentSandbox.installed ? undefined : await sandboxProjectDoctorResult(process.env);
     const report = getMindStoneDoctorReport({
       ...(sandboxProjectResult ? { sandboxProjectResult } : {}),
+      agentSandbox,
       providerDiscovery: {
         providerCount: discovery.providers.length,
         modelCount: discovery.models.length,

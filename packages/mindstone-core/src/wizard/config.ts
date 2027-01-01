@@ -269,6 +269,16 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
     issues.push("gateway.auth password mode should use passwordEnv");
   }
 
+  // Per-agent sandboxes (#396; plan v2.2 2.21, 2.22): whole numbers in range, never taken as given otherwise.
+  const sandbox = config.sandbox;
+  const whole = (value: unknown, min: number, max: number): boolean => Number.isSafeInteger(value) && (value as number) >= min && (value as number) <= max;
+  const ceiling = Number(process.env.MINDSTONE_SANDBOX_MAX_RUNNING ?? "16");
+  if (sandbox?.maxRunning !== undefined && !whole(sandbox.maxRunning, 1, Number.isSafeInteger(ceiling) && ceiling >= 1 ? ceiling : 16)) {
+    issues.push(`sandbox.maxRunning must be a whole number from 1 to ${Number.isSafeInteger(ceiling) && ceiling >= 1 ? ceiling : 16} (the host's ceiling)`);
+  }
+  if (sandbox?.idleMinutes !== undefined && !whole(sandbox.idleMinutes, 0, 10080)) issues.push("sandbox.idleMinutes must be a whole number of minutes from 0 (never) to 10080");
+  if (sandbox?.userIdleMinutes !== undefined && !whole(sandbox.userIdleMinutes, 0, 10080)) issues.push("sandbox.userIdleMinutes must be a whole number of minutes from 0 (never) to 10080");
+
   const identityMode = config.onboarding?.identity?.mode;
   if (identityMode !== undefined && !["defer", "seed", "custom"].includes(identityMode)) {
     issues.push("onboarding.identity.mode must be defer, seed, or custom");

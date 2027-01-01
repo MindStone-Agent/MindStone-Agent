@@ -121,6 +121,9 @@ try {
   check("MG1", "no token is refused (401)", r.status === 401, `${r.status}`);
   r = await post(ensureBody(UA), { token: TOKEN });
   check("MG1", "a wrong token is refused (401)", r.status === 401, `${r.status}`);
+  // The token is checked before the body is read: the gateway's doctor reads 400 as "reachable with the token".
+  r = await post(undefined, { token: TOKEN, raw: "" });
+  check("MG1", "a wrong token with an empty body is refused 401, never 400 (the token is checked before the body)", r.status === 401, `${r.status}`);
   r = await post(ensureBody(UA), { token: `${MANAGER_TOKEN}x` });
   check("MG1", "the token with a character added is refused (401)", r.status === 401, `${r.status}`);
   // The manager's token file empty, or shorter than 32 characters: nothing is accepted, not even a matching token.
@@ -635,9 +638,11 @@ try {
 
     // RC1b: a leased sandbox with no ensure for longer than the idle time survives.
     await tpost(ensureBody(UA, { maxRunning: 2, generation: 20 }));
-    await tpost(retainBody(20, [UA], [UA]));
+    const reportsIdle = await tpost(retainBody(20, [UA], [UA]));
     clock += 40 * MIN;
-    await tpost(retainBody(21, [UA], [UA]));
+    const reportsNone = await tpost(retainBody(21, [UA], [UA]));
+    // The manager's own removals reach the gateway on the next retain's answer, once (plan v2.2 2.22).
+    check("RC1", "the next retain's answer reports the idle stop the manager decided (decided: UA, idle), and the one after reports nothing", same(reportsIdle.json?.decided, [{ id: UA, reason: "idle" }]) && same(reportsNone.json?.decided, []), `${JSON.stringify(reportsIdle.json)} then ${JSON.stringify(reportsNone.json)}`);
     swept = await tm.sweep();
     check("RC1b", "a sandbox leased by retain, with no ensure for longer than the idle time, survives the sweep", swept.length === 0 && same(runningIds(), [UA]), JSON.stringify(swept));
 

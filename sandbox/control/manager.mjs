@@ -61,6 +61,7 @@ const KEYS = {
   retain: ["action", "generation", "ids", "leased", "idle"],
 };
 const RETAIN_IDS_MAX = 500;
+const DECIDED_MAX = 500;
 const IDLE_MAX_MINUTES = 10080;
 const MINUTE = 60_000;
 const MARK_MS = 3 * MINUTE;
@@ -243,6 +244,8 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
   const lastUsed = new Map(); // id -> when it was last ensured or listed as leased (the LRU order)
   const retainReleased = new Map(); // id -> when a retain stopped listing it in leased, after one that did
   const ensures = new Map(); // id -> how many ensures have arrived for it (an all_busy answer releases its mark only if none came since)
+  // Removals the manager decided itself, not yet reported on a retain's answer (at most DECIDED_MAX, the newest kept).
+  const decidedSince = [];
   let lastRetain = { generation: -1, at: -Infinity, ids: new Set(), leased: new Set(), idle: DEFAULT_IDLE };
   const holding = (t) => lastRetain.generation < 0 && t - startedAt < HOLD_MS;
   const gatewayGone = (t) => t - Math.max(lastRetain.at, startedAt) > GATEWAY_GONE_MS;
@@ -475,7 +478,12 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
 
   /** One checked request, in its id's queue. Resolves to [status, answer]. */
   async function act(request) {
-    if (request.action === "retain") return [200, { ok: true, removed: await retain(request) }];
+    if (request.action === "retain") {
+      const removed = await retain(request);
+      // The removals the manager decided itself since the last answer (eviction, idle, image, stopped, orphan), each
+      // reported once, so the gateway audits them (plan v2.2 2.22). An answer lost on the way loses that batch's report.
+      return [200, { ok: true, removed, decided: decidedSince.splice(0) }];
+    }
     // An ensure leases its id from the moment it arrives, so a removal decided meanwhile finds it leased in the queue.
     if (request.action === "ensure") {
       marks.set(request.id, now() + MARK_MS);
@@ -505,6 +513,10 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
       try {
         const removed = await removeSandbox(id);
         log(JSON.stringify({ manager: reason, id, outcome: "ok" }));
+        if (reason !== "retain") {
+          decidedSince.push({ id, reason });
+          if (decidedSince.length > DECIDED_MAX) decidedSince.splice(0, decidedSince.length - DECIDED_MAX);
+        }
         return removed;
       } catch (error) {
         log(JSON.stringify({ manager: reason, id, outcome: error instanceof ManagerError ? error.code : "internal", reason: String(error.message ?? "").slice(0, 200) }));

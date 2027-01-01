@@ -110,6 +110,13 @@ export type MindStoneDoctorOptions = {
    */
   stackAddressResults?: Record<string, StackAddressDoctorResult>;
   /**
+   * Per-agent sandboxes (#396, plan v2.2 2.22): the gateway's checks (sandbox.manager, sandbox.agents, sandbox.egress,
+   * sandbox.project, gateway.inbound), computed by the gateway package from what the gateway can see, never by starting
+   * a sandbox. Installed: they replace the shared sandbox's token, address and project checks. Not installed: one info
+   * line says so, and the shared checks stand.
+   */
+  agentSandbox?: { installed: false; reason: string } | { installed: true; checks: MindStoneDoctorCheck[] };
+  /**
    * The web search provider, asked once by the caller (#342): whether it answered a sample search.
    * The gateway's doctor passes it; the CLI can't read the gateway's stored secrets, so it doesn't.
    */
@@ -1035,7 +1042,10 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   });
   // The project folder (#613), on a stack (the sandbox's token file is set): what the installer set
   // (MINDSTONE_PROJECT_DIR) against what the sandbox has mounted.
-  if (env.MINDSTONE_SANDBOX_TOKEN_FILE) {
+  const perAgentSandboxes = options.agentSandbox?.installed === true;
+  if (options.agentSandbox?.installed === false) check(checks, "info", "sandbox.agents", `Per-agent sandboxes: ${options.agentSandbox.reason}`, "the stack's shared sandbox serves the owner's turns");
+  if (options.agentSandbox?.installed === true) checks.push(...options.agentSandbox.checks);
+  if (env.MINDSTONE_SANDBOX_TOKEN_FILE && !perAgentSandboxes) {
     const projectDir = (env.MINDSTONE_PROJECT_DIR || "").trim();
     const result = options.sandboxProjectResult;
     const manualStart = "Re-run the installer (install-stack.sh, which keeps the folder), or start the stack in its install folder with docker compose -f compose.yml [-f compose.override.yml] -f compose.project.yml [-f compose.project-caseless.yml] up -d (the files that are there, in that order)";
@@ -1134,7 +1144,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     const externalChannels = configuredConnectorIds(config).filter((id) => id !== "loopback");
     // Sandbox mode (#218): the owner's built-ins run in the sandbox container; other turns get none.
     const sandboxOn = config?.sandbox?.enabled === true;
-    if (sandboxOn) {
+    if (sandboxOn && !perAgentSandboxes) {
       const configured = config?.routing?.pi?.gatewayBuiltinTools;
       const sandboxTools = configured === undefined ? [...PI_ENABLEABLE_BUILTIN_TOOL_NAMES] : enabledPiBuiltinTools(configured);
       const url = env.MINDSTONE_SANDBOX_URL || "http://sandbox:8080";

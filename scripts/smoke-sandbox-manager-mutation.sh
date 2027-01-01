@@ -119,6 +119,8 @@ the sweep doesn't map a running sandbox again|FAIL MG10 the sweep maps again a r
 the sweep keeps a stopped sandbox|FAIL RC2 the sweep the manager scheduled removes a stopped sandbox (after an engine restart, say) that isn't leased|sandbox/control/manager.mjs|      } else if (!running) {|      } else if (false) {
 the sweep isn't scheduled|FAIL SW1 the manager schedules its sweep every 10 minutes|sandbox/control/manager.mjs|    schedule(() => { sweep().catch(() => undefined); }, SWEEP_MS);\n|
 two sweeps overlap|FAIL SW1 a sweep asked for while one runs gets that one's answer (two sweeps never overlap)|sandbox/control/manager.mjs|    if (!sweeping) sweeping = sweepOnce().finally(() => { sweeping = undefined; });\n    return sweeping;|    return sweepOnce();
+the manager's own removals aren't reported|FAIL RC1 the next retain's answer reports the idle stop the manager decided (decided: UA, idle), and the one after reports nothing|sandbox/control/manager.mjs|decided: decidedSince.splice(0) }|decided: [] }
+the manager's own removals are reported again|FAIL RC1 the next retain's answer reports the idle stop the manager decided (decided: UA, idle), and the one after reports nothing|sandbox/control/manager.mjs|decided: decidedSince.splice(0) }|decided: [...decidedSince] }
 EOT
 
 killed=0

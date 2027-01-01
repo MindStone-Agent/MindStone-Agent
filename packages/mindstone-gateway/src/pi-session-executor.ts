@@ -2532,6 +2532,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         unsubscribe?.();
         unbindCompaction();
         session.dispose();
+        // Per-agent mode (#396): the turn's lease on its sandbox is given back.
+        try { this.#sandbox?.turnEnd?.(); } catch { /* released at most once; nothing to report */ }
         // A stopped turn whose caller had shown some of the reply: that text stays, as the model's
         // message, and the turn stands as answered with it.
         const stoppedReplyOf = request.metadata?.[PI_SESSION_STOPPED_REPLY_METADATA_KEY];

@@ -24,11 +24,22 @@ export const SANDBOX_PROJECT_ROOT = "/workspace/project";
 /** Where everything of ours goes when a project is mounted (#613): HOME, installs, output logs. Discarded on restart. */
 export const SANDBOX_SCRATCH_ROOT = "/scratch";
 
+/** Where one sandbox's exec server is, and the token it takes. */
+export type SandboxEndpoint = { url: string; token: string };
+
 export type PiSessionSandboxOptions = {
-  /** The exec server's base URL, e.g. http://sandbox:8080 (from the environment, never the config). */
+  /** The exec server's base URL, e.g. http://sandbox:8080 (from the environment, never the config). Unused with `endpoint`. */
   url: string;
-  /** File holding the shared token, read on every turn (from the environment, never the config). */
+  /** File holding the shared token, read on every turn (from the environment, never the config). Unused with `endpoint`. */
   tokenFile: string;
+  /**
+   * Per-agent mode (#396): the turn's own sandbox, asked for on the turn's first request (the sandbox
+   * manager starts it then), in place of the fixed `url` and `tokenFile`. A chat that never uses a tool
+   * starts nothing. A failure (every sandbox busy, say) fails that tool call, and the next one asks again.
+   */
+  endpoint?: () => Promise<SandboxEndpoint>;
+  /** Per-agent mode: called once the turn has ended, whatever way it ended (the turn's lease is given back). */
+  turnEnd?: () => void;
   /** The tools that run in the sandbox. Unknown names are dropped. */
   tools: string[];
   /** Default command timeout when the model gives none, in seconds. */
@@ -126,7 +137,7 @@ const MAX_EXEC_LINE_BYTES = 512 * 1024;
 const MAX_READ_BYTES = 32 * 1024 * 1024;
 
 /** The exec server's operations for Pi's tools. Errors throw; there is no local fallback. */
-export function createSandboxOperations(input: { url: string; token: string; commandTimeoutSeconds?: number; fetchImpl?: typeof fetch }): {
+export function createSandboxOperations(input: ({ url: string; token: string } | { endpoint: () => Promise<SandboxEndpoint> }) & { commandTimeoutSeconds?: number; fetchImpl?: typeof fetch }): {
   bash: BashOperations;
   read: ReadOperations;
   write: WriteOperations;
@@ -134,12 +145,23 @@ export function createSandboxOperations(input: { url: string; token: string; com
   /** A file's bytes as they arrive (share_file), not held whole. */
   openRead: (path: string, signal?: AbortSignal) => Promise<AsyncIterable<Uint8Array>>;
 } {
-  const base = sandboxBaseUrl(input.url);
   // The sandbox is reached only on a network the gateway is attached to, at the address that check
   // resolved (core security/stack-address.ts).
   const doFetch = input.fetchImpl ?? createStackFetch({ label: "sandbox" });
-  const headers = { authorization: `Bearer ${input.token}`, "content-type": "application/json" };
+  const fixed = "endpoint" in input ? undefined : { base: sandboxBaseUrl(input.url), headers: { authorization: `Bearer ${input.token}`, "content-type": "application/json" } };
+  // Per-agent mode: the endpoint is asked for once, on the first request; a failure isn't kept.
+  let resolved: Promise<{ base: string; headers: Record<string, string> }> | undefined;
+  const target = (): Promise<{ base: string; headers: Record<string, string> }> => {
+    if (fixed) return Promise.resolve(fixed);
+    if (!resolved) {
+      const endpoint = (input as { endpoint: () => Promise<SandboxEndpoint> }).endpoint;
+      resolved = endpoint().then((found) => ({ base: sandboxBaseUrl(found.url), headers: { authorization: `Bearer ${found.token}`, "content-type": "application/json" } }));
+      resolved.catch(() => { resolved = undefined; });
+    }
+    return resolved;
+  };
   const post = async (path: string, body: unknown, signal?: AbortSignal): Promise<Response> => {
+    const { base, headers } = await target();
     let response: Response;
     // File operations get a deadline of their own; exec is watched for silence instead.
     const deadline = path === "/v1/exec" ? signal : AbortSignal.any([AbortSignal.timeout(FILE_OP_TIMEOUT_MS), ...(signal ? [signal] : [])]);
@@ -318,8 +340,10 @@ export function createSandboxToolDefinitions(input: {
 }): PiToolDefinition[] {
   const names = sandboxToolNames(input.sandbox.tools);
   if (names.length === 0) return [];
-  const token = readSandboxToken(input.sandbox.tokenFile);
-  const operations = createSandboxOperations({ url: input.sandbox.url, token, commandTimeoutSeconds: input.sandbox.commandTimeoutSeconds, fetchImpl: input.fetchImpl });
+  const endpoint = input.sandbox.endpoint;
+  const operations = endpoint
+    ? createSandboxOperations({ endpoint, commandTimeoutSeconds: input.sandbox.commandTimeoutSeconds, fetchImpl: input.fetchImpl })
+    : createSandboxOperations({ url: input.sandbox.url, token: readSandboxToken(input.sandbox.tokenFile), commandTimeoutSeconds: input.sandbox.commandTimeoutSeconds, fetchImpl: input.fetchImpl });
   // With a project (#613) every conversation works in the one folder; otherwise each has its own.
   const roots = input.roots ?? { project: SANDBOX_PROJECT_ROOT, scratch: SANDBOX_SCRATCH_ROOT };
   const cwd = input.sandbox.project ? roots.project : sandboxWorkdirForSession(input.sessionKey);

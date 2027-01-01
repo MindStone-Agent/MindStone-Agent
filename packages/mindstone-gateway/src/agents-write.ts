@@ -67,6 +67,11 @@ export type AdminAgentsWriteDeps = Pick<AdminAgentsDeps, "sendJson" | "modelList
   readBody: (req: IncomingMessage, res: ServerResponse) => Promise<Record<string, unknown> | undefined>;
   /** The admin write lock (one admin write at a time). */
   writeLock: <T>(work: () => T | Promise<T>) => Promise<T>;
+  /**
+   * Per-agent sandboxes (#396, CL5): after an agent is removed, the gateway's sweep and a retain, before the route
+   * answers (called under the write lock). Absent when per-agent mode isn't installed.
+   */
+  sandboxAfterRemoval?: () => Promise<void>;
   /** The config file as it is now. */
   readConfig: () => { config?: MindStoneConfig; error?: string };
   /** Write the config atomically (through a linked config to its target). */
@@ -984,6 +989,8 @@ async function remove(req: IncomingMessage, url: URL, context: AdminAgentsContex
   }
   const removedAt = new Date().toISOString();
   const recordNote = writeRemovedAgents(context.paths.dataDir, [...readRemovedAgents(context.paths.dataDir).filter((entry) => entry.id !== id), { id, name: view.name, removedAt, usersCouldAsk }]);
+  // Its sandbox, token, credential and egress entries go before the answer (#396, CL5).
+  await deps.sandboxAfterRemoval?.();
   const note = [moved.note, recordNote].filter(Boolean).join(" ");
   return {
     status: 200,

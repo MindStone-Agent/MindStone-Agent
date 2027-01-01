@@ -384,6 +384,15 @@ export type MindStoneSandboxConfig = {
   /** A command's timeout when the model gives none, in seconds. Defaults to 300 (the sandbox caps it at 1800). */
   commandTimeoutSeconds?: number;
   /**
+   * Per-agent sandboxes (#396): how many run at once. Default 8, a whole number from 1 to the host's
+   * ceiling (`MINDSTONE_SANDBOX_MAX_RUNNING`, default 16). Advanced settings.
+   */
+  maxRunning?: number;
+  /** Per-agent sandboxes (#396): minutes a configured agent's sandbox may go unused before it's stopped (its files go with it). Default 0, never; at most 10080. */
+  idleMinutes?: number;
+  /** Per-agent sandboxes (#396): the same for Users' agents. Default 30; 0 means never; at most 10080. */
+  userIdleMinutes?: number;
+  /**
    * The sandbox's way out (#220): the egress proxy lets HTTPS (port 443) and plain HTTP (port 80)
    * through to these names only. `example.com` is that name; `*.example.com` any name under it (not
    * the name itself). Addresses, `localhost` and single names are never allowed, and nor is any name

@@ -81,6 +81,10 @@ import { mcpExtensionFactory } from "./mcp-extension.js";
 import { FILE_ID, contentDisposition, fileMarkdownLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
 import { pipeline } from "node:stream";
 import { SANDBOX_SHARE_MAX_BYTES, SANDBOX_TOOL_NAMES, sandboxToolNames, type PiSessionSandboxOptions } from "./sandbox-tools.js";
+import { guardInbound } from "./inbound-rule.js";
+import { agentSandboxDoctor } from "./sandbox-doctor.js";
+import { configuredAgentIds, configuredAgentSandboxId, createSandboxManagerClient, sandboxManagerFromEnv, type SandboxManagerClient } from "./sandbox-manager-client.js";
+import { effectiveSandboxEgress as effectiveSandboxEgressFor, readSandboxEgress, writeSandboxEgress } from "@mindstone-agent/core";
 import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { GatewayRunManager } from "./run-manager.js";
 import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "./usage-ledger.js";
@@ -219,6 +223,9 @@ export {
 export { openPiSessionManager, repairPiSessionTreeInMemory, reservePiSessionIds, type PiSessionTreeRepairStats } from "./pi-session-tree-repair.js";
 export { PiSessionMindStoneProvider, buildPiSessionPromptParts, createPiSessionEventCapture, piSessionFileForKey, summarizePiSessionEvent } from "./pi-session-provider.js";
 export { PiSessionAgentRunner } from "./pi-session-runner.js";
+export { agentSandboxDoctor } from "./sandbox-doctor.js";
+export { CONFIGURED_COMMAND_TIMEOUT_SECONDS, NOT_INSTALLED, RETAIN_IDS_MAX, configuredAgentIds, configuredAgentLimits, configuredAgentSandboxId, createSandboxManagerClient, sandboxLiveSet, sandboxManagerFromEnv, type SandboxManagerClient } from "./sandbox-manager-client.js";
+export { guardInbound, inboundAddresses, inboundAllowed } from "./inbound-rule.js";
 export { SANDBOX_TOOL_NAMES, SANDBOX_WORKSPACE_ROOT, SANDBOX_PROJECT_ROOT, SANDBOX_SCRATCH_ROOT, assertSandboxTools, createSandboxOperations, createSandboxToolDefinitions, readSandboxToken, sandboxToolNames, sandboxWorkdirForSession, type PiSessionSandboxOptions } from "./sandbox-tools.js";
 export { GatewayRunManager } from "./run-manager.js";
 export { LOOPBACK_CONNECTOR } from "./connectors/loopback.js";
@@ -1675,6 +1682,36 @@ export function gatewaySandboxOptions(config: MindStoneConfig | undefined, env: 
 }
 
 /**
+ * A configured agent's turn in per-agent mode (#396; plan v1.2 2.9.1, 2.4.5): the sandbox is asked for on the turn's
+ * first tool call, under a lease taken just before and given back when the turn ends. Only the project agent named in
+ * the gateway's environment (MINDSTONE_PROJECT_AGENT, with MINDSTONE_PROJECT_DIR) gets the project folder (R29); every
+ * other configured agent works in its conversation's folder. The tools are told the agent's own egress list.
+ */
+function perAgentSandboxOptions(client: SandboxManagerClient, config: MindStoneConfig | undefined, agentId: string, shared: PiSessionSandboxOptions): PiSessionSandboxOptions {
+  const id = configuredAgentSandboxId(agentId);
+  const project = id === client.projectAgentId;
+  let release: (() => void) | undefined;
+  const { project: _sharedProject, ...rest } = shared;
+  let allow = shared.egress?.allow;
+  if (shared.egress) {
+    try { allow = effectiveSandboxEgressFor({ config, lists: readSandboxEgress(runtimePathsFromEnv().dataDir), sandboxId: id }); } catch { /* the lists file can't be read: the install list stands */ }
+  }
+  return {
+    ...rest,
+    ...(shared.egress && allow ? { egress: { ...shared.egress, allow } } : {}),
+    ...(project ? { project: true as const } : {}),
+    endpoint: () => {
+      release ??= client.lease(id);
+      return client.ensure(id);
+    },
+    turnEnd: () => {
+      release?.();
+      release = undefined;
+    },
+  };
+}
+
+/**
  * Where a turn's skill_load may point at skills' files (#403): the sandbox's /skills, on an owner's turn
  * in sandbox mode, with the mirror configured, and a sandbox tool that can read (read or bash). Only a
  * version the mirror holds now is pointed at (isPublished).
@@ -1731,9 +1768,12 @@ export function piSessionRunnerOptions(
   const sandbox = config?.sandbox?.enabled === true ? gatewaySandboxOptions(config) : undefined;
   if (sandbox) options.builtinTools = [];
   if (audience === "owner" && sandbox) {
+    // Per-agent mode (#396): the turn's own agent's sandbox, by the resolved store's agent id only (R22).
+    const perAgent = activeSandboxManager ? perAgentSandboxOptions(activeSandboxManager, config, paths.agentId, sandbox) : undefined;
+    const base = perAgent ?? sandbox;
     // A scoped run can't propose a domain, so it isn't told how (#220); it still sees what it can reach.
-    const egress = sandbox.egress && turn?.scoped ? { ...sandbox.egress, canPropose: false } : sandbox.egress;
-    options.sandbox = { ...sandbox, ...(egress ? { egress } : {}), shareFile: sandboxShareFile(paths, { ...turn, audience }) };
+    const egress = base.egress && turn?.scoped ? { ...base.egress, canPropose: false } : base.egress;
+    options.sandbox = { ...base, ...(egress ? { egress } : {}), shareFile: sandboxShareFile(paths, { ...turn, audience }) };
   }
   // The owner's turns get the MCP tools an admin has allowed; no other turn does.
   // routing.pi.noExtensions switches them off with every other extension's tools.
@@ -5774,6 +5814,8 @@ async function handlePriceTableRequest(
  * so "In the sandbox" isn't offered. The doctor's sandbox.token check reads the same file.
  */
 function sandboxAvailability(): { available: boolean; reason?: string } {
+  // Per-agent mode (#396): each agent's sandbox comes from the sandbox manager; there is no shared token.
+  if (activeSandboxManager) return { available: true };
   const tokenFile = process.env.MINDSTONE_SANDBOX_TOKEN_FILE || "";
   if (!tokenFile) return { available: false, reason: "this install has no sandbox: it comes with the Docker stack" };
   try {
@@ -5792,6 +5834,8 @@ function sandboxAvailability(): { available: boolean; reason?: string } {
  */
 export async function projectFolderView(): Promise<{ folder: string | null; mounted: boolean | null; problem?: string; hookManagers?: SandboxHookManager[] | null }> {
   const folder = (process.env.MINDSTONE_PROJECT_DIR || "").trim() || null;
+  // Per-agent mode (#396): the project agent's own sandbox isn't started to answer this (doctor --sandbox-live does).
+  if (activeSandboxManager) return { folder, mounted: null };
   const result = await sandboxProjectDoctorResult(process.env, { timeoutMs: 2000 });
   if (!result || !result.ok) return { folder, mounted: null };
   const mounted = result.project !== null && result.mounted && result.gitReadOnly && !result.problem;
@@ -5815,7 +5859,8 @@ async function handleShellToolsRequest(
   res: ServerResponse,
   where: { configPath: string; dataDir: string; userId: string | undefined },
 ): Promise<void> {
-  const view = (config: MindStoneConfig | undefined) => ({ ok: true, ...shellToolsView(config), sandbox: sandboxAvailability() });
+  // agentSandboxes (#396, v1.2 2.12.3): read-only; not installed in shared mode.
+  const view = (config: MindStoneConfig | undefined) => ({ ok: true, ...shellToolsView(config), sandbox: sandboxAvailability(), agentSandboxes: activeSandboxManager ? activeSandboxManager.view(config) : { installed: false } });
   if (req.method === "GET") {
     const loaded = readGatewayConfigFile(where.configPath);
     if (loaded.error) {
@@ -5960,6 +6005,8 @@ function adminAgentsWriteDeps(req: IncomingMessage, context: AdminAgentsContext)
       const target = realConfigPath(context.configPath);
       writeFileAtomic(target, `${JSON.stringify(next, null, 2)}\n`, fileMode(target, 0o600));
     },
+    // Per-agent mode (#396, CL5): under the write lock the route already holds.
+    sandboxAfterRemoval: async () => { await activeSandboxManager?.afterConfigWrite({ locked: true }); },
     advancedSettings: () => readAdminPermissions(context.paths.dataDir).advancedSettings,
     audit: (event) => appendAdminAudit(context.paths.dataDir, { userId: userId ?? null, target: "agents", ...event }),
     personaProblem: agentPersonaProblem,
@@ -6373,9 +6420,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     } catch (error) {
       if (!(error instanceof McpRegistryError)) throw error;
     }
-    // The project folder (#613): what the sandbox has mounted, asked with its own short deadline.
-    const sandboxProjectResult = await sandboxProjectDoctorResult(process.env);
-    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals, ...(sandboxProjectResult ? { sandboxProjectResult } : {}) });
+    // Per-agent sandboxes (#396): what the gateway can see, never starting a sandbox (v2.2 2.22).
+    const agentSandbox = await agentSandboxDoctor({ runtimeDir: runtimePathsFromEnv().runtimeDir, config: loadGatewayConfig().config });
+    // The project folder (#613): what the shared sandbox has mounted, asked with its own short deadline.
+    const sandboxProjectResult = agentSandbox.installed ? undefined : await sandboxProjectDoctorResult(process.env);
+    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals, ...(sandboxProjectResult ? { sandboxProjectResult } : {}), agentSandbox });
     sendJson(res, 200, {
       ok: true,
       // The process that made this report (#555): a caller after a restart keeps only a report from the new one.
@@ -8825,7 +8874,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const ifMatch = typeof req.headers["if-match"] === "string" ? req.headers["if-match"].trim() : undefined;
     // Read the config and the permission only now, after the body, under the
     // write lock: a slow body can't write back a stale copy (#38 review).
-    await withAdminWriteLock(() => {
+    await withAdminWriteLock(async () => {
       const loadedConfig = readGatewayConfigFile(configPath);
       if (loadedConfig.error) {
         sendJson(res, 503, CONFIG_UNREADABLE_BODY);
@@ -9011,6 +9060,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const configTarget = realConfigPath(configPath);
       writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
       appendAdminAudit(paths.dataDir, { userId, action: "config_patched", section, changed, advanced });
+      // Per-agent mode (#396, CL6): a write that removes a configured agent runs the gateway's sweep and a retain before
+      // it answers (under the lock this write already holds).
+      if (activeSandboxManager && configuredAgentIds(current as MindStoneConfig).some((id) => !configuredAgentIds(next).includes(id))) {
+        await activeSandboxManager.afterConfigWrite({ locked: true });
+      }
       // A saved connector setting cancels its pending start retry (#486 review):
       // the settings apply at the next boot, so a connector waiting to start
       // again stands down now rather than coming up with the old ones.
@@ -10340,6 +10394,12 @@ function readLogTail(path: string, count: number): string[] | undefined {
 
 /** The running gateway's egress allow-list sync (#220), so an approved domain is written at once. */
 let activeEgressSync: EgressAllowSync | undefined;
+/** Per-agent mode (#396): the sandbox manager's client, when the manager's address and token are in the environment. */
+let activeSandboxManager: SandboxManagerClient | undefined;
+/** Sets (or clears) the client owner turns use. startGateway calls it; the gateway smoke calls it with a client on its stub manager. */
+export function installSandboxManagerClient(client: SandboxManagerClient | undefined): void {
+  activeSandboxManager = client;
+}
 
 /** The running gateway's skill-files mirror for the sandbox (#403), so an admin's install shows at once. */
 let activeSkillFilesSync: SkillFilesSync | undefined;
@@ -14852,6 +14912,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   server.on("upgrade", (req, socket) => {
     handleGatewayUpgrade(req, socket as Socket);
   });
+  // Per-agent mode (#396, R28): the gateway's port is closed to sandboxes, from the first connection.
+  if ("url" in sandboxManagerFromEnv(process.env)) guardInbound(server);
   // The stored secret ownership rule's one-time upgrade step, before the first request: each stored secret in use and
   // not yet bound to an address is bound to the one it is sent to now (the doctor names them).
   await bindStoredSecretsInUseAtStart();
@@ -14882,8 +14944,24 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   await seedDefaultPersonasAtStart();
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.
   const egressAllowFile = process.env.MINDSTONE_EGRESS_ALLOW_FILE;
-  const egressSync = egressAllowFile ? startEgressAllowSync({ file: egressAllowFile, load: loadGatewayConfig }) : undefined;
+  // Per-agent mode (#396): the sandbox manager's client, when the installer gave the gateway its address and token.
+  const managerAt = sandboxManagerFromEnv(process.env);
+  const sandboxManager = "url" in managerAt
+    ? createSandboxManagerClient({
+        manager: managerAt,
+        runtimeDir: runtimePathsFromEnv().runtimeDir,
+        loadConfig: loadGatewayConfig,
+        egressLists: { read: () => readSandboxEgress(runtimePathsFromEnv().dataDir), write: (lists) => { writeSandboxEgress(runtimePathsFromEnv().dataDir, lists); }, lock: (fn) => withAdminWriteLock(fn) },
+        syncEgress: () => { activeEgressSync?.syncNow(); },
+        audit: (event) => appendAdminAudit(runtimePathsFromEnv().dataDir, { userId: "gateway", ...event }),
+      })
+    : undefined;
+  const egressSync = egressAllowFile
+    ? startEgressAllowSync({ file: egressAllowFile, load: loadGatewayConfig, ...(sandboxManager ? { perAgent: (config: MindStoneConfig | undefined) => sandboxManager.perAgent(config) } : {}) })
+    : undefined;
   activeEgressSync = egressSync;
+  installSandboxManagerClient(sandboxManager);
+  sandboxManager?.start();
   // Installed skills' files for the sandbox (#403): mirrored into the folder the sandbox mounts read-only at /skills.
   const skillFilesDir = process.env.MINDSTONE_SKILL_FILES_DIR;
   const skillFilesSync = skillFilesDir ? startSkillFilesSync({ dir: skillFilesDir, load: loadGatewayConfig, dataDir: runtimePathsFromEnv().dataDir }) : undefined;
@@ -14905,6 +14983,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     if (finishedUpdateTimer) clearInterval(finishedUpdateTimer);
     egressSync?.stop();
     if (activeEgressSync === egressSync) activeEgressSync = undefined;
+    sandboxManager?.stop();
+    if (activeSandboxManager === sandboxManager) installSandboxManagerClient(undefined);
     skillFilesSync?.stop();
     if (activeSkillFilesSync === skillFilesSync) activeSkillFilesSync = undefined;
   });
