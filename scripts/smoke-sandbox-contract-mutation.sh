@@ -35,7 +35,7 @@ fi
 # {PIPE} is a "|", in both the text and its replacement) | replacement
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
-the validator ignores additionalProperties false|FAIL C3 a call with an extra key is refused|sandbox/control/contract.mjs|        if (schema.additionalProperties === false) errors.push|        if (false) errors.push
+the validator ignores additionalProperties|FAIL C3 a call with an extra key is refused|sandbox/control/contract.mjs|      else if (schema.additionalProperties !== undefined) {|      else if (false) {
 the validator ignores patterns|FAIL C3 a ua- id in upper case is refused|sandbox/control/contract.mjs|    if (schema.pattern !== undefined && !new RegExp|    if (false && !new RegExp
 oneOf accepts a value that matches two branches|FAIL C9 a value matching two oneOf branches is refused|sandbox/control/contract.mjs|    if (matched !== 1) errors.push|    if (matched < 1) errors.push
 const ignores keys the value has and the const doesn't|FAIL C9 an object with a key the const doesn't have is refused|sandbox/control/contract.mjs|  return ka.length === kb.length && ka.every((k) => Object.hasOwn(b, k) && deepEqual(a[k], b[k]));|  return kb.every((k) => deepEqual(a[k], b[k]));

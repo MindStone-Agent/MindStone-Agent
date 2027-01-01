@@ -330,7 +330,8 @@ const C5 = [
   ["R4 ExposedPorts", ua((b) => { b.ExposedPorts = { "22/tcp": {} }; })],
   ["R4 Healthcheck", ua((b) => { b.Healthcheck = { Test: ["CMD", "sh"] }; })],
   ["R4 another hostname", ua((b) => { b.Hostname = "gateway"; })],
-  ["R4 a second network", ua((b) => { b.NetworkingConfig.EndpointsConfig.other = { Aliases: ["x"] }; })],
+  // The second endpoint is well formed on its own (a sandbox name and its alias), so only the one-network rule refuses it.
+  ["R4 a second network", ua((b) => { b.NetworkingConfig.EndpointsConfig[net(CA)] = { Aliases: [`sbx-${CA}`] }; })],
   ["R4 an alias of another sandbox's form", ua((b) => { b.NetworkingConfig.EndpointsConfig[net(UA)].Aliases = ["egress"]; })],
   ["R4 an endpoint with IPAMConfig", ua((b) => { b.NetworkingConfig.EndpointsConfig[net(UA)].IPAMConfig = { IPv4Address: "10.0.0.9" }; })],
   ["R4 an extra label", ua((b) => { b.Labels["com.docker.compose.project"] = "mindstone"; })],
