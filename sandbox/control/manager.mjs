@@ -21,7 +21,7 @@
 // One JSON line per request on stdout: action, id, outcome, reason, ms. Never a token, a credential or a hash.
 
 import { createServer, request as httpRequest } from "node:http";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -170,6 +170,8 @@ export function createGuardClient(socketPath, timeoutMs = 120000) {
         });
         res.on("error", reject);
       });
+      // An idle limit: a guard that stops answering. A create the guard finishes after it is then an object this request
+      // didn't get back, which the rollback leaves alone (S2b's sweep removes it).
       req.setTimeout(timeoutMs, () => req.destroy(Object.assign(new Error("the guard didn't answer in time"), { code: "GUARD_TIMEOUT" })));
       req.on("error", (error) => reject(error.code === "GUARD_TIMEOUT"
         ? new ManagerError(504, "guard_timeout", `the guard didn't answer ${call.call} within ${timeoutMs} ms`)
@@ -213,6 +215,7 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
   const networkMap = new Map();
   let mapLock = Promise.resolve();
   let writes = 0;
+  const writer = randomBytes(6).toString("hex");
 
   async function guard(call) {
     const answer = await guardCall(call);
@@ -223,9 +226,9 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
   async function writeNetworkMap(map) {
     const sorted = Object.fromEntries([...map.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
     writes += 1;
-    const temporary = join(dirname(config.networkMap), `.networks.json.${process.pid}.${writes}.tmp`);
+    const temporary = join(dirname(config.networkMap), `.networks.json.${process.pid}.${writer}.${writes}.tmp`);
     try {
-      const file = await open(temporary, "w", 0o644);
+      const file = await open(temporary, "wx", 0o644);
       try { await file.writeFile(`${JSON.stringify(sorted)}\n`); await file.sync(); } finally { await file.close(); }
       await beforeRename();
       await rename(temporary, config.networkMap);
@@ -246,6 +249,19 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
       networkMap.clear();
       for (const [address, owner] of next) networkMap.set(address, owner);
       return "";
+    });
+    mapLock = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  /**
+   * At the manager's start the map is written empty: an entry from before may name a sandbox that is gone. S2b rebuilds
+   * it from the guard's list; until then a running sandbox is mapped again on its next ensure.
+   */
+  function clearMap() {
+    const run = mapLock.then(async () => {
+      await writeNetworkMap(new Map());
+      networkMap.clear();
     });
     mapLock = run.then(() => undefined, () => undefined);
     return run;
@@ -280,9 +296,19 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
 
   const mine = (id) => (object) => object.labels?.["com.mindstone.sandbox.id"] === id;
 
+  /** unmap, or the removal is refused: a map that can't be written leaves the sandbox and its entry as they were. */
+  async function unmapOrRefuse(id) {
+    try {
+      await unmap(id);
+    } catch {
+      throw new ManagerError(500, "map_unwritable", "the egress network map can't be written, so nothing was removed");
+    }
+  }
+
   async function removeSandbox(id) {
-    // Egress is cut first: the map entry goes before the sandbox does, so a removal that fails leaves nothing mapped.
-    await unmap(id);
+    // Egress is cut first: the map entry goes before the sandbox does, so a removal the guard refuses leaves nothing
+    // mapped.
+    await unmapOrRefuse(id);
     const answer = await guard({ call: "remove", id });
     created.delete(id);
     return answer.removed === true;
@@ -378,7 +404,7 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
     });
   }
 
-  return { act, networkMap, created, queues };
+  return { act, clearMap, networkMap, created, queues };
 }
 
 // --- The server: one route, the token by hash, the body's size before it is read whole. ---
@@ -459,10 +485,12 @@ async function main() {
   if (problems.length > 0) throw new Error(`the manager's environment is incomplete: ${problems.join(", ")}`);
   if (typeof process.getuid === "function" && process.getuid() === 0) throw new Error("the manager doesn't run as root");
   const manager = createManager({ config });
+  await manager.clearMap();
   const server = await serveManager(manager, config);
+  // Within Docker's default 10 seconds, so a request under way can finish.
   process.on("SIGTERM", () => {
     server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 3000).unref();
+    setTimeout(() => process.exit(0), 9000).unref();
   });
   process.stdout.write(`${JSON.stringify({ manager: "started", port: config.port })}\n`);
 }

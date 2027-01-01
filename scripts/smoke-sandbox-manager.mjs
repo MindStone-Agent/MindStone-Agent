@@ -65,6 +65,7 @@ async function startManager(name, port, extra, options = {}) {
   if (problems.length > 0) throw new Error(`manager config ${name}: ${problems.join(", ")}`);
   const stub = await startStubGuard(e.MINDSTONE_GUARD_SOCKET);
   const manager = createManager({ config, ...options });
+  await manager.clearMap();
   servers.push(await serveManager(manager, config, { log: (line) => audit.push(line) }));
   const post = async (body, { token = MANAGER_TOKEN, method = "POST", path = "/v1/sandbox", raw } = {}) => {
     const headers = { "content-type": "application/json" };
@@ -78,7 +79,10 @@ async function startManager(name, port, extra, options = {}) {
   return { stub, manager, config, post, map: () => JSON.parse(readFileSync(e.MINDSTONE_EGRESS_NETWORK_MAP, "utf8")) };
 }
 
+// A map left from before, naming a sandbox that is gone: the manager's start clears it.
+writeFileSync(join(WORK, "main-networks.json"), JSON.stringify({ "10.99.0.2": "ua-gone" }));
 const main = await startManager("main", BASE + 91);
+const clearedAtStart = readFileSync(join(WORK, "main-networks.json"), "utf8");
 const noProject = await startManager("noproject", BASE + 92, { MINDSTONE_PROJECT_AGENT: "", MINDSTONE_GUARD_TIMEOUT_MS: "1000" });
 const small = await startManager("small", BASE + 93, { MINDSTONE_SANDBOX_MAX_RUNNING: "2" });
 // Every network map write waits 150 ms between its temporary file and the rename, so writes that aren't one at a time
@@ -88,6 +92,8 @@ const { stub, post } = main;
 const guardCalls = (s = stub) => s.calls.length;
 
 try {
+  check("MG10", "a manager that starts writes the map empty (an entry from before may name a sandbox that is gone)", clearedAtStart.trim() === "{}", clearedAtStart);
+
   // --- MG1: another path, method, no token, wrong token: refused, the guard never asked. ---
   stub.reset();
   let r = await post(ensureBody(UA), { path: "/v1/other" });
@@ -425,8 +431,11 @@ try {
   await small.post({ action: "remove", id: UA2 });
   small.stub.reset();
   small.stub.knobs.delay.set("start", 200);
+  // Every capacity list arrives 100 ms late, so all three requests reach the capacity step before any list returns.
+  small.stub.knobs.delayAfter.set("list", 100);
   const three = await Promise.all([UA, UA2, UA3].map((id) => small.post(ensureBody(id, { maxRunning: 8 }))));
   small.stub.knobs.delay.delete("start");
+  small.stub.knobs.delayAfter.delete("list");
   const answered = three.map((x) => (x.json?.ok ? "ok" : x.json?.error)).sort().join();
   check("MGC", "three ensures at once with room for two: two start, one answers all_busy, never three running", answered === "all_busy,ok,ok" && small.stub.maxRunning <= 2, `${answered}, at most ${small.stub.maxRunning} running`);
   for (const id of [UA, UA2, UA3]) await small.post({ action: "remove", id });

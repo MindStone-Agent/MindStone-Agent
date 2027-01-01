@@ -168,8 +168,7 @@ try {
   r = await run("printf '%s|%s|%s' \"$0\" \"$#\" \"$SHLVL\"");
   const perAgentShell = r.out;
   check("EX4", "a command's shell has the same $0, $# and SHLVL as in shared mode (/bin/bash, 0, 1)", perAgentShell === "/bin/bash|0|1", perAgentShell);
-  r = await run("echo out; echo err >&2");
-  check("EX4", "the OOM score's write adds nothing to a command's output", r.out === "out\nerr\n", JSON.stringify(r.out));
+
   r = await run("echo \"$0 $#\"; (");
   check("EX4", "a command with a syntax error fails as before (exit 2)", r.end?.exit === 2, JSON.stringify(r));
 

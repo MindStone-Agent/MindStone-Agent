@@ -58,7 +58,6 @@ an id that isn't a sandbox id starts|FAIL EX2 per-agent mode with an id that isn
 no credential starts|FAIL EX2 per-agent mode with no credential refuses to start|sandbox/server.mjs|  if (!/^[A-Za-z0-9_-]{43}$/.test(EGRESS_CREDENTIAL)) problems.push(|  if (false) problems.push(
 a project folder with no identity starts|FAIL PJL2 a project folder with no identity refuses to start|sandbox/server.mjs|  if (PROJECT_DIR && !/^(native-linux{PIPE}vm):|  if (false && !/^(native-linux{PIPE}vm):
 R15 an empty token passes when its hash is set|FAIL EX2 an empty token is refused, even with its hash in the environment|sandbox/server.mjs|    if (given.length < 32) return false;\n    return timingSafeEqual(sha(given), Buffer.from(TOKEN_SHA256, "hex"));|    return timingSafeEqual(sha(given), Buffer.from(TOKEN_SHA256, "hex"));
-SHLVL isn't put back|FAIL EX4 a command's shell has the same $0, $# and SHLVL as in shared mode (/bin/bash, 0, 1)|sandbox/server.mjs|export SHLVL=0; |
 EOT
 
 killed=0

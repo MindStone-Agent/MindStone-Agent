@@ -915,8 +915,8 @@ async function identityProblem() {
 }
 
 // Per-agent mode: each command's shell, before the command. A failed write (no /proc) leaves the score as it was and
-// prints nothing. SHLVL is put back, so the command's shell sees the same level as in shared mode.
-const OOM_FIRST = '{ echo 1000 >/proc/self/oom_score_adj; } 2>/dev/null; export SHLVL=0; exec /bin/bash -c "$1"';
+// prints nothing. exec lowers SHLVL by one, so the command's shell sees the same level as in shared mode.
+const OOM_FIRST = '{ echo 1000 >/proc/self/oom_score_adj; } 2>/dev/null; exec /bin/bash -c "$1"';
 
 /**
  * The confinement (#613), for a write, a mkdir, an access check for writing, and a command's working folder.
