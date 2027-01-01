@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The sandbox manager against the real engine guard (#396, S2b's integration run): sandbox/control/manager.mjs drives
 # sandbox/control/guard.mjs over the guard's socket, and the guard drives the stub engine (scripts/stub-docker-engine.mjs).
-# Rows IG1 to IG10 and RC4. No Docker, no network but loopback, no build. The checks are
+# Rows IG1 to IG13 and RC4. No Docker, no network but loopback, no build. The checks are
 # scripts/smoke-sandbox-manager-guard.mjs. Ports: MINDSTONE_SMOKE_PORT_BASE + 88 and + 89.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

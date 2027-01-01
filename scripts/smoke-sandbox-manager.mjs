@@ -715,6 +715,17 @@ try {
     r = await tpost({ action: "remove", id: UA2 });
     await slowSweep;
     check("MG10", "the sweep doesn't put back a map entry removed while its list was read", addressOf2 !== undefined && r.json?.removed === true && !Object.values(timed.map()).includes(UA2) && !tm.networkMap.has(addressOf2), `${addressOf2} ${JSON.stringify(r.json)} ${JSON.stringify(timed.map())}`);
+    // MG10: nor the entry of a sandbox whose removal is under way when the sweep reads its list (the map entry is
+    // already gone, and the guard's remove is slow, so the list still shows the sandbox).
+    await tpost(ensureBody(UA2, { maxRunning: 2, generation: 31 }));
+    const addressNow = Object.entries(timed.map()).find(([, owner]) => owner === UA2)?.[0];
+    T.knobs.delay.set("remove", 300);
+    const removing2 = tpost({ action: "remove", id: UA2 });
+    await sleep(100);
+    await tm.sweep();
+    T.knobs.delay.delete("remove");
+    await removing2;
+    check("MG10", "the sweep doesn't map again a sandbox whose removal was under way when its list was read", addressNow !== undefined && !Object.values(timed.map()).includes(UA2), `${addressNow} ${JSON.stringify(timed.map())}`);
 
     // RC1: with no retain for 6 minutes the gateway counts as gone: the leases its last retain gave end, and idle
     // stop counts from that moment. UA is leased for 40 minutes, then the gateway goes quiet.

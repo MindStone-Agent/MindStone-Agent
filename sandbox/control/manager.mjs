@@ -359,13 +359,23 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
     }
   }
 
+  // Ids whose removal is under way (one at a time per id: every removal runs in the id's queue). The sweep's rebuild
+  // never maps one of them again.
+  const removing = new Set();
   async function removeSandbox(id) {
-    // Egress is cut first: the map entry goes before the sandbox does, so a removal the guard refuses leaves nothing
-    // mapped.
-    await unmapOrRefuse(id);
-    const answer = await guard({ call: "remove", id });
-    created.delete(id);
-    return answer.removed === true;
+    removing.add(id);
+    try {
+      // Egress is cut first: the map entry goes before the sandbox does, so a removal the guard refuses leaves nothing
+      // mapped.
+      await unmapOrRefuse(id);
+      const answer = await guard({ call: "remove", id });
+      created.delete(id);
+      return answer.removed === true;
+    } finally {
+      removing.delete(id);
+      // A list read before this removal finished may still show the sandbox: a rebuild from it is skipped.
+      mapVersion += 1;
+    }
   }
 
   /** Removes what this request made, in reverse, only when every object for the id is one this request got back. */
@@ -489,7 +499,7 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
       let removable;
       try { removable = await stillRemovable(); } catch { removable = false; }
       if (!removable) {
-        log(JSON.stringify({ manager: reason, id, outcome: "kept", reason: "leased or wanted again before the removal ran" }));
+        log(JSON.stringify({ manager: reason, id, outcome: "kept", reason: "leased again, no longer removable, or the guard's list failed when it was checked again" }));
         return false;
       }
       try {
@@ -508,9 +518,9 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
 
   /** retain (2.10, 2.11.3): the lease table, the idle times, and every sandbox of this install it doesn't keep removed. */
   async function retain(request) {
-    const t = now();
     // The guard's list first: a retain the guard can't answer changes nothing, so the gateway can send it again.
     const listing = await guard({ call: "list" });
+    const t = now();
     if (request.generation <= lastRetain.generation) throw new ManagerError(409, "stale", `retain ${request.generation} isn't above the last one applied (${lastRetain.generation}); nothing changed`);
     const leasedNow = new Set(request.leased);
     for (const id of lastRetain.leased) if (!leasedNow.has(id)) retainReleased.set(id, t);
@@ -542,10 +552,11 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
     }
     for (const address of taken) found.delete(address);
     return updateMap((next) => {
-      // Not from a list read before the map last changed: a removal since then would come back.
+      // Not from a list read before the map last changed or a removal finished: that sandbox would come back.
       if (!whole && mapVersion !== versionBefore) return "";
       if (whole) next.clear();
       for (const [address, id] of found) {
+        if (!whole && removing.has(id)) continue;
         const owner = next.get(address);
         if (owner === undefined || (whole && owner === id)) next.set(address, id);
       }
@@ -554,19 +565,19 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
   }
 
   /**
+   * A sweep removal's check in the id's queue: the guard's list, read again there, still shows the reason (an ensure that
+   * waited in the queue may have made the sandbox anew in the meantime), and the id isn't leased once it has been read.
+   */
+  const stillSo = (id, reason) => async () => {
+    const listing = await guard({ call: "list" });
+    if (leased(id)) return false;
+    return reason(listing.containers.filter(mine(id)), listing.networks.filter(mine(id)));
+  };
+  /**
    * The sweep (2.11.3), every 10 minutes: idle stop from the last release, sandboxes on another image, stopped
    * sandboxes, networks with no container. Nothing is removed during the start-up hold. One sweep at a time: a sweep
    * asked for while one runs gets that one's answer.
    */
-  /**
-   * A sweep removal's check in the id's queue: not leased, and the guard's list, read again there, still shows the reason
-   * (an ensure that waited in the queue may have made the sandbox anew in the meantime).
-   */
-  const stillSo = (id, reason) => async () => {
-    if (leased(id)) return false;
-    const listing = await guard({ call: "list" });
-    return reason(listing.containers.filter(mine(id)), listing.networks.filter(mine(id)));
-  };
   let sweeping;
   function sweep() {
     if (!sweeping) sweeping = sweepOnce().finally(() => { sweeping = undefined; });

@@ -123,12 +123,14 @@ try {
   check("IG7", "at the cap, the unleased sandbox is removed through the guard and the new one starts", r.json?.started === true && same(s.runningIds(), [PA, UA2].sort()), `${JSON.stringify(r.json)} running ${s.runningIds()}`);
   r = await s.post({ action: "stop", id: UA2 });
   check("IG8", "stop removes the sandbox and its map entry through the guard", r.json?.stopped === true && s.byName(UA2) === undefined && !Object.values(s.map()).includes(UA2), JSON.stringify(r.json));
-  // IG11 (MG9 through the real guard): a container outside this install's labels holds the sandbox's name, so the
-  // engine refuses the create. The network the request made is removed; the container it didn't make is left alone.
+  // IG11 (MG9's first half through the real guard): a container outside this install's labels holds the sandbox's
+  // name, so the engine refuses the create, and the network the request made is removed. The other container is left
+  // because the guard never lists or removes an object without this install's labels; MG9's second half (an object for
+  // the id that the request didn't make) is in scripts/smoke-sandbox-manager.mjs.
   const squatter = s.engine.addContainer(`mindstone-sbx-${UA2}`, {});
   r = await s.post(ensureBody(UA2, { generation: 12 }));
   const networkLeft = [...s.engine.networks.values()].some((n) => n.Labels?.["com.mindstone.sandbox.id"] === UA2);
-  check("IG11", "a failed create through the real guard is rolled back: the network it made is removed, the container it didn't make is left, nothing is mapped", r.status >= 400 && r.json?.ok !== true && !networkLeft && s.engine.containers.has(squatter) && !Object.values(s.map()).includes(UA2), `${r.status} ${JSON.stringify(r.json)} network left ${networkLeft}`);
+  check("IG11", "a failed create through the real guard is rolled back: the network it made is removed, nothing is mapped, and the other install's container is left", r.status >= 400 && r.json?.ok !== true && !networkLeft && s.engine.containers.has(squatter) && !Object.values(s.map()).includes(UA2), `${r.status} ${JSON.stringify(r.json)} network left ${networkLeft}`);
   s.engine.containers.delete(squatter);
   // IG12 (MG11 through the real guard): two ensures for one id at once make one container, and both are answered.
   const [both1, both2] = await Promise.all([s.post(ensureBody(UA2, { generation: 12 })), s.post(ensureBody(UA2, { generation: 12 }))]);
