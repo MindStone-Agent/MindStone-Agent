@@ -21,7 +21,9 @@
  *   (that weekday in the week after the written day's week).
  * - The token must end where it stands: the end of the clause, a punctuation mark, or a word that doesn't start with a
  *   capital letter may follow it. A possessive or a capitalized word right after it ("by Monday's talk", "until this
- *   month's end", "hired by Monday Consulting", "ends on Friday Street") is no date.
+ *   month's end", "hired by Monday Consulting", "ends on Friday Street") is no date, and so is one followed by a date
+ *   of its own or a shift ("Friday 13 March", "Friday, 19 June", "Friday the 19th", "Friday week", "Monday next", "3
+ *   March next year"): the fuller date isn't read.
  * - A clause is a sentence, or the part of one between semicolons. Any start word anywhere in it (START_WORDS, or
  *   "from" a date token that no range end follows) means no end, and so does any recurrence in it.
  * Month and weekday names count only capitalized ("march 10 miles" is not a date). When several ends are found, the
@@ -130,6 +132,12 @@ const DATE_TOKENS: DateToken[] = [
  * letter. A possessive ("Monday's") or a capitalized word ("Monday Consulting") right after it is no date.
  */
 const TOKEN_ENDS = /^(?:\s*$|[,.;:!?)\]]|\s+(?!\p{Lu})\S)/u;
+/**
+ * What may not follow a date token, because it names another day: a date of its own ("Friday 13 March", "Friday, 19
+ * June", "Friday the 19th") or a shift ("Friday week", "Friday fortnight", "Monday next", "3 March next year"). Such a
+ * token is no date, so it gives no end.
+ */
+const TOKEN_SHIFTED = new RegExp(`^,?\\s+(?:the\\s+)?(?:\\d|(?:${MONTH})\\b|week\\b|fortnight\\b|next\\b|after\\s+next\\b)`);
 
 /** The date token at the start of `text`, when one stands there whole: its day and words. */
 function dateToken(text: string, written: string): { day: string; words: string } | undefined {
@@ -137,6 +145,7 @@ function dateToken(text: string, written: string): { day: string; words: string 
     const m = pattern.exec(text);
     if (!m) continue;
     if (!TOKEN_ENDS.test(text.slice(m[0].length))) return undefined;
+    if (TOKEN_SHIFTED.test(text.slice(m[0].length))) return undefined;
     const day = read(m, written);
     return day ? { day, words: m[0] } : undefined;
   }
