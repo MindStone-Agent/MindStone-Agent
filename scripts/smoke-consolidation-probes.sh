@@ -20,6 +20,10 @@
 #       (an isolated question: two), and the header and the record say so.
 #   P6. --cue-verdict prints each condition's verdict from two pass records, with no model, and refuses a record of
 #       another probe file.
+#   P7. The DEV-only selection: variants ranked by eligible on DEV, then fewest false findings, then the highest lowest
+#       found share, the top eligible one selected (P7a); nothing selected, and a stop, when none is eligible (P7b); a
+#       record of a set outside the DEV sets (a new calibration set) refused by the rule and by --select-variant (P7c);
+#       --select-variant prints the ranking and selection, and refuses with no variants registered (P7d).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -234,7 +238,85 @@ const MET = [0.75, 0.9, 0.8];
   if (inconclusive !== "inconclusive" || structure !== "structure" || !PROBE_STRUCTURE_KINDS.includes("state-add")) bad.push("P4g the verdicts inconclusive and structure: " + JSON.stringify({ inconclusive, structure }));
 }
 
+// P7. The DEV-only selection (selectVariant, --select-variant).
+{
+  const { loadDevSets } = await import("./scripts/check-probe-files.mjs");
+  const { selectVariant } = await import("./scripts/probe-score.mjs");
+  const dev = loadDevSets();
+  const { MEMORY_STALE_DEFINITION: STALE, defineDecision } = core;
+  // Variants of the first Definitions, each told apart by one added sentence (so each has its own hash).
+  const variantOf = (definition, question, words) => defineDecision({ name: definition.name, version: 2, questions: definition.questions.map((q) => (q.id === question ? { ...q, instructions: `${q.instructions} ${words}` } : q)) });
+  const defs = { P1: PAIR, P2: variantOf(PAIR, "relation", "Fixture two."), P3: variantOf(PAIR, "relation", "Fixture three."), S1: STALE, S2: variantOf(STALE, "time_bound", "Fixture two.") };
+  const variants = Object.entries(defs).map(([slot, definition]) => ({ slot, definition, requestsPerCase: 1 }));
+  const sets = { pairCal: read(DEV_SETS.memory_pair.calibration.path), pairAcc: devPair, staleCal: read(DEV_SETS.memory_stale.calibration.path), staleAcc: read(DEV_SETS.memory_stale.acceptance.path) };
+  const gold = (set, c) => (set.definition === "memory_pair"
+    ? { same_subject: { value: true, probability: 0.95 }, relation: { value: c.gold === "contradicts" ? "contradicts" : c.gold === "replaced" ? "replaces" : c.class === "undated-or-same-day" ? "replaces" : "compatible", probability: 0.9 } }
+    : c.gold === "stale" ? { time_bound: { value: true, probability: 0.95 }, passed: { value: true, probability: 0.95 } } : { time_bound: { value: false, probability: 0.95 }, passed: { value: false, probability: 0.95 } });
+  let clock = 0;
+  const recordOf = (definition, set, sha, tweak = {}, setSha = sha) => ({
+    kind: "memory-decision-answers", model: "decider:latest", digest: "a".repeat(64), commit: "0".repeat(40), dirty: false, startedAt: `2026-12-31T02:00:${String(clock++).padStart(2, "0")}.000Z`,
+    set: { path: "x", sha256: setSha, casesSha256: "x", cases: set.cases.length }, definition: { name: definition.name, version: definition.version, hash: definition.hash }, bands: {}, keyedBy: "id",
+    answers: Object.fromEntries(set.cases.map((c) => [c.id, tweak[c.id] ?? gold(set, c)])),
+  });
+  const contradictions = sets.pairAcc.cases.filter((c) => c.gold === "contradicts").map((c) => c.id);
+  const scopes = sets.pairAcc.cases.filter((c) => c.class === "near-miss-scope").map((c) => c.id);
+  const staleGold = sets.staleAcc.cases.filter((c) => c.gold === "stale").map((c) => c.id);
+  const miss = (ids, n, answer) => Object.fromEntries(ids.slice(0, n).map((id) => [id, answer]));
+  const pairMiss = { same_subject: { value: true, probability: 0.95 }, relation: { value: "compatible", probability: 0.9 } };
+  const pairFalse = { same_subject: { value: true, probability: 0.95 }, relation: { value: "contradicts", probability: 0.9 } };
+  const staleMiss = { time_bound: { value: false, probability: 0.95 }, passed: { value: false, probability: 0.95 } };
+  // P1: one false contradicts a run and 8 of 13 found (not eligible); P2: 11 of 13 found (eligible); P3: two false
+  // contradicts a run, all found (not eligible); S1: 8 of 13 stale found; S2: 11 of 13 (both eligible).
+  const accTweaks = { P1: { ...miss(contradictions, 5, pairMiss), ...miss(scopes, 1, pairFalse) }, P2: miss(contradictions, 2, pairMiss), P3: miss(scopes, 2, pairFalse), S1: miss(staleGold, 5, staleMiss), S2: miss(staleGold, 2, staleMiss) };
+  const shaOf = (e) => e.sha256;
+  const recordsFor = (slot) => {
+    const definition = defs[slot];
+    const pair = definition.name === "memory_pair";
+    const [cal, acc, calSha, accSha] = pair ? [sets.pairCal, sets.pairAcc, shaOf(DEV_SETS.memory_pair.calibration), shaOf(DEV_SETS.memory_pair.acceptance)] : [sets.staleCal, sets.staleAcc, shaOf(DEV_SETS.memory_stale.calibration), shaOf(DEV_SETS.memory_stale.acceptance)];
+    return [recordOf(definition, cal, calSha), recordOf(definition, cal, calSha), recordOf(definition, acc, accSha, accTweaks[slot]), recordOf(definition, acc, accSha, accTweaks[slot])];
+  };
+  const all = Object.keys(defs).flatMap(recordsFor);
+  const result = selectVariant(variants, all, { dev, core });
+  const order = (name) => result[name].ranking.map((s) => s.slot).join(",");
+  if (result.memory_pair.selected?.slot !== "P2" || order("memory_pair") !== "P2,P1,P3" || result.memory_pair.ranking.find((s) => s.slot === "P1")?.best?.falseFindings !== 2
+    || result.memory_stale.selected?.slot !== "S2" || order("memory_stale") !== "S2,S1")
+    bad.push("P7a the selection follows its order: eligible, then fewest false findings, then the highest lowest found share: " + JSON.stringify({ pair: order("memory_pair"), stale: order("memory_stale"), selected: [result.memory_pair.selected?.slot, result.memory_stale.selected?.slot] }));
+  const none = selectVariant(variants.filter((v) => v.slot === "P1" || v.slot === "P3"), all, { dev, core });
+  if (none.memory_pair.selected !== null || !/^no variant of memory_pair is DEV-eligible on any digest: stop, no acceptance run$/.test(none.memory_pair.reason)) bad.push("P7b with nothing DEV-eligible, nothing is selected and the run stops: " + JSON.stringify(none.memory_pair.reason));
+  // P7c. A record of a set outside the DEV sets (a new calibration set) is refused, by the rule and by the CLI.
+  const newSet = { definition: "memory_pair", scoring: "s", cases: sets.pairCal.cases.slice(0, 3) };
+  const newSha = createHash("sha256").update(JSON.stringify(newSet)).digest("hex");
+  let thrown = "";
+  try { selectVariant(variants, [...all, recordOf(PAIR, newSet, newSha)], { dev, core }); } catch (error) { thrown = String(error.message); }
+  const dir = path.join(RUNTIME, "select-tree");
+  fs.mkdirSync(path.join(dir, "records"), { recursive: true });
+  for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-set-hash.mjs", "scripts/check-consolidation-sets.mjs", "scripts/check-probe-files.mjs", ...Object.values(DEV_SETS).flatMap((r) => Object.values(r).map((e) => e.path))]) {
+    fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+    fs.copyFileSync(f, path.join(dir, f));
+  }
+  fs.symlinkSync(path.resolve("packages"), path.join(dir, "packages"));
+  // The copy's variants: the same five, built the same way.
+  fs.writeFileSync(path.join(dir, "scripts/consolidation-variants.mjs"), [
+    "import * as core from \"../packages/mindstone-core/dist/index.js\";",
+    "export { VARIANT_SLOTS } from \"./probe-score.mjs\";",
+    "const variantOf = (definition, question, words) => core.defineDecision({ name: definition.name, version: 2, questions: definition.questions.map((q) => (q.id === question ? { ...q, instructions: `${q.instructions} ${words}` } : q)) });",
+    "const P = core.MEMORY_PAIR_DEFINITION; const S = core.MEMORY_STALE_DEFINITION;",
+    "export const CONSOLIDATION_VARIANTS = [[\"P1\", P], [\"P2\", variantOf(P, \"relation\", \"Fixture two.\")], [\"P3\", variantOf(P, \"relation\", \"Fixture three.\")], [\"S1\", S], [\"S2\", variantOf(S, \"time_bound\", \"Fixture two.\")]].map(([slot, definition]) => ({ slot, definition, requestsPerCase: 1 }));",
+  ].join("\n"));
+  const files = all.map((r, i) => { const f = path.join(dir, "records", `r${i}.json`); fs.writeFileSync(f, JSON.stringify(r)); return f; });
+  const offDev = path.join(dir, "records", "new-set.json");
+  fs.writeFileSync(offDev, JSON.stringify(recordOf(PAIR, newSet, newSha)));
+  const selectIn = (cwd, list) => runNode(["scripts/probe-decision.mjs", "--select-variant", list.join(",")], noGit, cwd);
+  const ok = await selectIn(dir, files);
+  const refused = await selectIn(dir, [...files, offDev]);
+  const empty = await selectIn(process.cwd(), [files[0]]);
+  if (!/isn't of a DEV set: selection reads DEV sets only/.test(thrown) || refused.code !== 2 || !/--select-variant refused: a record of set [0-9a-f]{12} isn't of a DEV set/.test(refused.out) || /selected:/.test(refused.out))
+    bad.push("P7c a record of a set outside the DEV sets is refused: " + JSON.stringify({ thrown, code: refused.code, out: refused.out.slice(-300) }));
+  if (ok.code !== 0 || !/^  selected: P2 on digest aaaaaaaaaaaa$/m.test(ok.out) || !/^  selected: S2 on digest aaaaaaaaaaaa$/m.test(ok.out) || empty.code !== 2 || !/no variants registered/.test(empty.out))
+    bad.push("P7d --select-variant prints the ranking and the selection, and refuses with no variants registered: " + JSON.stringify({ code: ok.code, out: ok.out.slice(-500), empty: empty.out.slice(-200) }));
+}
+
 await stub.close();
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 JS
-echo "PASS: memory consolidation probes: the probe-file checker (every kind's footprint, DEV bases only), the probe files, --cue-probe's numbers-only records with full answer tables, the replay, stability and quarter-void controls, the proven-cue rule at each threshold, the per-request timeout, and --cue-verdict"
+echo "PASS: memory consolidation probes: the probe-file checker (every kind's footprint, DEV bases only), the probe files, --cue-probe's numbers-only records with full answer tables, the replay, stability and quarter-void controls, the proven-cue rule at each threshold, the per-request timeout, --cue-verdict, and the DEV-only variant selection"

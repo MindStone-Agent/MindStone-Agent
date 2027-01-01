@@ -63,6 +63,9 @@ MP9 the 3-case minimum dropped|scripts/probe-score.mjs|moved: hits * 3 >= 2 * n 
 MP11 the flipped-readings line dropped|scripts/probe-score.mjs|flipped: readable && flips * 2 >= n,|flipped: readable,|P4e half the readings must flip
 MP10 a move the other way allowed|scripts/probe-score.mjs|noReverse: reverse === 0,|noReverse: true,|P4f a move the other way of 0.05 is allowed
 MT1p a probe Definition of two requests under one request's timeout|scripts/probe-decision.mjs|const timeoutOf = (definition) => decisionRequestGroups(definition).length * WEIGHTING_DECISION_TIMEOUT_MS;|const timeoutOf = (definition) => WEIGHTING_DECISION_TIMEOUT_MS;|P5 each probe request runs under the per-request timeout
+MS1 the selection takes a record of any set|scripts/probe-score.mjs|if (!dev.get(r?.set?.sha256)) throw new Error(|if (false) throw new Error(|P7c a record of a set outside the DEV sets is refused
+MS2 the selection ranks by found share before false findings|scripts/probe-score.mjs|      {PIPE}{PIPE} ((a.best?.falseFindings ?? Infinity) - (b.best?.falseFindings ?? Infinity))\n      {PIPE}{PIPE} ((b.best?.minFound ?? -1) - (a.best?.minFound ?? -1))|      {PIPE}{PIPE} ((b.best?.minFound ?? -1) - (a.best?.minFound ?? -1))\n      {PIPE}{PIPE} ((a.best?.falseFindings ?? Infinity) - (b.best?.falseFindings ?? Infinity))|P7a the selection follows its order
+MS3 a variant selected with nothing DEV-eligible|scripts/probe-score.mjs|const top = ranking.find((s) => s.eligible);|const top = ranking[0];|P7b with nothing DEV-eligible, nothing is selected
 MP13 --cue-verdict takes a record of another probe file|scripts/probe-decision.mjs|if (passes.some((p) => p?.kind !== "memory-consolidation-probe" {PIPE}{PIPE} p.probe?.sha256 !== fileSha))|if (passes.some((p) => p?.kind !== "memory-consolidation-probe"))|P6 --cue-verdict prints each condition's verdict
 EOT
 

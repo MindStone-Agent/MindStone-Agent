@@ -309,6 +309,68 @@ if (args.includes("--choose-bands")) {
   process.exit(0);
 }
 
+// --select-variant <record>,<record>,...: the DEV-only selection among the variants (scripts/consolidation-variants.mjs;
+// the rule: selectVariant in scripts/probe-score.mjs), with no model. Every record must be a decision answers record
+// with a full 64-hex digest, of a registered variant's Definition (its hash), on a DEV set (DEV_SETS, by sha256: any
+// other set is refused, a new calibration set included), each run given once (by path, bytes, or digest and start).
+// Prints each Definition's ranking and the selected variant; exit 0 when both Definitions have one, 1 when one has no
+// DEV-eligible variant (stop: no acceptance run is spent on it), 2 on a record that doesn't fit.
+if (args.includes("--select-variant")) {
+  const { createHash } = await import("node:crypto");
+  const { dirname, join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const core = await import("../packages/mindstone-core/dist/index.js");
+  const { loadDevSets } = await import("./check-probe-files.mjs");
+  const { selectVariant } = await import("./probe-score.mjs");
+  const { CONSOLIDATION_VARIANTS } = await import("./consolidation-variants.mjs");
+  const refuse = (why) => {
+    console.error(`--select-variant refused: ${why}; nothing selected`);
+    process.exit(2);
+  };
+  if (CONSOLIDATION_VARIANTS.length === 0) refuse("no variants registered (scripts/consolidation-variants.mjs)");
+  const dev = loadDevSets(join(dirname(fileURLToPath(import.meta.url)), ".."));
+  const hashes = new Set(CONSOLIDATION_VARIANTS.map((v) => v.definition.hash));
+  const files = String(arg("select-variant", "")).split(",").filter((f) => f.trim() !== "");
+  if (files.length === 0) refuse("it needs the DEV records, comma-separated");
+  const seen = new Set();
+  const records = [];
+  for (const file of files) {
+    let bytes;
+    let record;
+    try {
+      bytes = readCapped(file, RECORD_MAX_BYTES);
+      record = jsonOf(bytes);
+    } catch (error) {
+      refuse(`can't read the record ${printable(file)} (${whyOf(error)})`);
+    }
+    let where = file;
+    try {
+      where = realpathSync(file);
+    } catch {
+      where = file;
+    }
+    const keys = [where, createHash("sha256").update(bytes).digest("hex"), `${record?.digest}|${record?.startedAt}`];
+    if (keys.some((k) => seen.has(k))) refuse(`${printable(file)} is a run already given; each run counts once`);
+    for (const k of keys) seen.add(k);
+    if (record?.kind !== "memory-decision-answers") refuse(`${printable(file)} isn't a decision answers record`);
+    if (typeof record.digest !== "string" || !/^[0-9a-f]{64}$/.test(record.digest) || typeof record.startedAt !== "string") refuse(`${printable(file)} has no full digest or start`);
+    if (!hashes.has(record.definition?.hash)) refuse(`${printable(file)} is of Definition ${String(record.definition?.hash).slice(0, 12)}, which isn't a registered variant's`);
+    records.push(record);
+  }
+  let result;
+  try {
+    result = selectVariant(CONSOLIDATION_VARIANTS, records, { dev, core });
+  } catch (error) {
+    refuse(whyOf(error));
+  }
+  for (const [name, r] of Object.entries(result)) {
+    console.log(`${name}:`);
+    for (const s of r.ranking) console.log(`  ${s.slot} ${s.hash.slice(0, 12)}: ${s.eligible ? "DEV-eligible" : "not eligible"}${s.best ? ` on ${s.best.digest.slice(0, 12)}; false findings ${s.best.falseFindings}, lowest found share ${s.best.minFound.toFixed(3)}` : "; no digest with two runs on each DEV set"}; ${s.requestsPerCase} request(s) a case`);
+    console.log(`  ${r.selected ? `selected: ${r.reason}` : `stop: ${r.reason}`}`);
+  }
+  process.exit(Object.values(result).every((r) => r.selected) ? 0 : 1);
+}
+
 // --cue-probe <probe file> --record <dir> [--only <conditions>] and --cue-verdict <probe file> --records <r1>,<r2>:
 // memory consolidation's cue probes (#199 part 2; the file's format and checks: scripts/check-probe-files.mjs). A probe
 // file refused by the checker is refused here, before anything is asked (exit 2).

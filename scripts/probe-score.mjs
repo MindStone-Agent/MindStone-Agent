@@ -836,6 +836,69 @@ export function probeAnchorSummary(file, passes, definition) {
   return out;
 }
 
+/** The variant slots in their fixed order: three for pairs, two for stale. The order is the ranking's last tiebreak. */
+export const VARIANT_SLOTS = Object.freeze({ memory_pair: ["P1", "P2", "P3"], memory_stale: ["S1", "S2"] });
+
+/**
+ * The DEV-only selection among variants (fixed before any variant run). `variants`: [{ slot, definition, read?,
+ * requestsPerCase }] (read: the variant's reader, core's by default). `records`: recorded DEV runs (the set sha256 of
+ * each must be a DEV set's, or this throws: nothing outside DEV_SETS is ever scored here). `dev`: the DEV sets by sha256
+ * ({ definition, role, set }). For each variant and each digest with two or more runs on its DEV calibration set and
+ * two or more on its DEV acceptance set:
+ *   1. the bands: the floor-hold band rule on that digest's DEV calibration records only;
+ *   2. the DEV acceptance runs scored at those bands on the bar (consolidationBar); the digest is DEV-eligible when every
+ *      line holds;
+ *   3. its false findings (summed over the runs and kinds) and its lowest found share (over the runs and kinds).
+ * Each variant stands on its best digest: an eligible one if it has any, by the fewest false findings, then the highest
+ * lowest found share. Per Definition the variants are ranked by: eligible on at least one digest; the fewest false
+ * findings; the highest lowest found share; the fewest requests a case; the slot order. The top eligible variant is
+ * selected; when none is eligible, none is, and the reason says so (no acceptance run is spent on it).
+ */
+export function selectVariant(variants, records, { dev, core }) {
+  for (const r of records) {
+    if (!dev.get(r?.set?.sha256)) throw new Error(`a record of set ${String(r?.set?.sha256).slice(0, 12)} isn't of a DEV set: selection reads DEV sets only`);
+  }
+  const summaries = variants.map((v) => {
+    const own = records.filter((r) => r.definition?.hash === v.definition.hash && dev.get(r.set?.sha256)?.definition === v.definition.name);
+    const digests = [...new Set(own.map((r) => r.digest))];
+    const perDigest = [];
+    for (const digest of digests) {
+      const ofRole = (role) => own.filter((r) => r.digest === digest && dev.get(r.set?.sha256)?.role === role);
+      const cal = ofRole("calibration");
+      const acc = ofRole("acceptance");
+      if (cal.length < 2 || acc.length < 2) {
+        perDigest.push({ digest, eligible: false, why: `${cal.length} calibration and ${acc.length} acceptance run(s); two of each are needed` });
+        continue;
+      }
+      const calSet = dev.get(cal[0].set.sha256).set;
+      const accSet = dev.get(acc[0].set.sha256).set;
+      const chosen = consolidationBandsFromRecords(calSet, cal, { definition: v.definition, core, read: v.read });
+      const bands = Object.fromEntries(Object.entries(chosen).map(([q, c]) => [q, c.band]));
+      const runs = acc.map((r) => consolidationOutcomes(accSet, consolidationRecordAnswers(accSet, r), { definition: v.definition, bands, core, read: v.read }));
+      const bar = consolidationBar(accSet, runs);
+      const totals = runs.map((o) => consolidationTotals(accSet, o));
+      const falseFindings = totals.reduce((n, t) => n + Object.values(t.byKind).reduce((m, k) => m + k.false, 0), 0);
+      const minFound = Math.min(...totals.flatMap((t) => Object.values(t.byKind).map((k) => (k.gold ? k.found / k.gold : 1))));
+      perDigest.push({ digest, eligible: bar.every((l) => l.ok), bands, falseFindings, minFound, failing: bar.filter((l) => !l.ok).map((l) => l.label) });
+    }
+    const scored = perDigest.filter((d) => d.falseFindings !== undefined);
+    const pool = scored.some((d) => d.eligible) ? scored.filter((d) => d.eligible) : scored;
+    const best = [...pool].sort((a, b) => a.falseFindings - b.falseFindings || b.minFound - a.minFound)[0];
+    return { slot: v.slot, definition: v.definition.name, hash: v.definition.hash, requestsPerCase: v.requestsPerCase, eligible: Boolean(best?.eligible), best, perDigest };
+  });
+  const out = {};
+  for (const [name, slots] of Object.entries(VARIANT_SLOTS)) {
+    const ranking = summaries.filter((s) => s.definition === name).sort((a, b) => (Number(b.eligible) - Number(a.eligible))
+      || ((a.best?.falseFindings ?? Infinity) - (b.best?.falseFindings ?? Infinity))
+      || ((b.best?.minFound ?? -1) - (a.best?.minFound ?? -1))
+      || (a.requestsPerCase - b.requestsPerCase)
+      || (slots.indexOf(a.slot) - slots.indexOf(b.slot)));
+    const top = ranking.find((s) => s.eligible);
+    out[name] = { ranking, selected: top ?? null, reason: top ? `${top.slot} on digest ${top.best.digest.slice(0, 12)}` : `no variant of ${name} is DEV-eligible on any digest: stop, no acceptance run` };
+  }
+  return out;
+}
+
 /** A capability family's numbers: per condition and property, how often the note's answer was right, and certain. */
 export function probeCapabilitySummary(file, passes, band = 0.95) {
   const out = [];
