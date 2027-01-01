@@ -30,6 +30,10 @@ const BASE_ENV = ["SANDBOX_TOKEN_SHA256", "SANDBOX_DEFAULT_TIMEOUT_SECONDS", "SA
 // plan's list left it out.
 const PROJECT_ENV = ["SANDBOX_PROJECT_DIR", "SANDBOX_SCRATCH_DIR", "SANDBOX_PROJECT_HOST_DIR", "SANDBOX_PROJECT_EXPECT"];
 const EGRESS_PROXY = "http://egress:3128";
+// Contract version 3: the project folder a container was made with, as the host approved it (MINDSTONE_PROJECT_ID), or
+// "none". It comes from the guard's own environment, never from the caller, so the manager can tell a container made
+// for another approval, or with none, from a current one.
+const PROJECT_LABEL = "com.mindstone.sandbox.project";
 const TMP_MB = 512;
 const SHM_MB = 64;
 const EXEC_SERVER_MB = 256;
@@ -196,6 +200,7 @@ export function buildContainerBody(config, id, spec, imageId) {
       "com.mindstone.sandbox.token": spec.tokenSha256,
       "com.mindstone.sandbox.image": imageId,
       "com.mindstone.sandbox.limits": canonicalLimits(limits),
+      [PROJECT_LABEL]: project ? config.projectId : "none",
     },
     HostConfig: {
       Init: true,
@@ -312,6 +317,7 @@ export function assertSandboxInvariants(body, ctx) {
     "com.mindstone.sandbox.token": spec.tokenSha256,
     "com.mindstone.sandbox.image": imageId,
     "com.mindstone.sandbox.limits": canonicalLimits(spec.limits),
+    [PROJECT_LABEL]: project ? config.projectId : "none",
   };
   if (!deepEqual(body.Labels, wantLabels)) refuse("R4 Labels", "not exactly the sandbox's labels");
 }
@@ -675,7 +681,7 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
       return { removed: del.status === 204 };
     },
     async state() {
-      return { serving: state.serving, ...(state.serving ? { imageId: state.imageId } : {}), ...(state.reason ? { reason: state.reason.slice(0, 512) } : {}) };
+      return { serving: state.serving, ...(state.serving ? { imageId: state.imageId } : {}), ...(state.serving && config.projectDir !== "" ? { projectId: config.projectId } : {}), ...(state.reason ? { reason: state.reason.slice(0, 512) } : {}) };
     },
   };
 

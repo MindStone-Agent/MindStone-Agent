@@ -105,7 +105,7 @@ async function makeSandbox(env, id, s) {
 // --- Fixtures: the create bodies, written here independently of the guard's template code. ---
 const name = (id) => `mindstone-sbx-${id}`;
 const envList = (dflt, max, id) => [`SANDBOX_TOKEN_SHA256=${TOKEN}`, `SANDBOX_DEFAULT_TIMEOUT_SECONDS=${dflt}`, `SANDBOX_MAX_TIMEOUT_SECONDS=${max}`, "MINDSTONE_SANDBOX_EGRESS_PROXY=http://egress:3128", `MINDSTONE_SANDBOX_EGRESS_CREDENTIAL=${CRED}`, `MINDSTONE_SANDBOX_ID=${id}`];
-const labels = (id, limits) => ({ "com.mindstone.sandbox": "1", "com.mindstone.install": INSTALL, "com.mindstone.sandbox.id": id, "com.mindstone.sandbox.token": TOKEN, "com.mindstone.sandbox.image": IMAGE_ID, "com.mindstone.sandbox.limits": `{"memoryMb":${limits.memoryMb},"cpus":${limits.cpus},"pids":${limits.pids},"workspaceMb":${limits.workspaceMb},"commandTimeoutSeconds":${limits.commandTimeoutSeconds}}` });
+const labels = (id, limits, project = "none") => ({ "com.mindstone.sandbox": "1", "com.mindstone.install": INSTALL, "com.mindstone.sandbox.id": id, "com.mindstone.sandbox.token": TOKEN, "com.mindstone.sandbox.image": IMAGE_ID, "com.mindstone.sandbox.limits": `{"memoryMb":${limits.memoryMb},"cpus":${limits.cpus},"pids":${limits.pids},"workspaceMb":${limits.workspaceMb},"commandTimeoutSeconds":${limits.commandTimeoutSeconds}}`, "com.mindstone.sandbox.project": project });
 const hostBase = (id, mem, cpus, pids) => ({ Init: true, ReadonlyRootfs: true, Privileged: false, CapDrop: ["ALL"], SecurityOpt: ["no-new-privileges:true"], IpcMode: "private", CgroupnsMode: "private", RestartPolicy: { Name: "no" }, NetworkMode: name(id), Memory: mem * 1048576, MemorySwap: mem * 1048576, NanoCpus: cpus * 1e9, PidsLimit: pids });
 const SKILLS = { Type: "volume", Source: "mindstone_skill-files", Target: "/skills", ReadOnly: true };
 const FIXTURE = {
@@ -122,7 +122,7 @@ const FIXTURE = {
   [PA]: {
     Image: IMAGE_ID, User: "1001:1001", Hostname: "sandbox",
     Env: [...envList(300, 1800, PA), "SANDBOX_PROJECT_DIR=/workspace/project", "SANDBOX_SCRATCH_DIR=/scratch", "SANDBOX_PROJECT_HOST_DIR=/home/dev/game", "SANDBOX_PROJECT_EXPECT=native-linux:2049:131074"],
-    Labels: labels(PA, PA_LIMITS),
+    Labels: labels(PA, PA_LIMITS, "native-linux:2049:131074"),
     HostConfig: {
       ...hostBase(PA, 2048, 2, 512),
       Tmpfs: { "/workspace": "rw,exec,nosuid,nodev,size=64m,uid=1001,gid=1001,mode=0755", "/tmp": "rw,noexec,nosuid,nodev,size=512m,mode=1777", "/scratch": "rw,exec,nosuid,nodev,size=1024m,uid=1001,gid=1001,mode=0700" },
@@ -464,11 +464,20 @@ try {
     check("GU17", "gVisor without a project folder is accepted", none.length === 0, none.join(", "));
   }
 
+  // --- Contract version 3: state gives the approved project folder's identity, never its path. ---
+  {
+    const env = await setup({ env: PROJECT_ENV });
+    const state = (await env.call({ call: "state" })).answer;
+    check("GU21", "state gives the approved project folder's identity (MINDSTONE_PROJECT_ID), never its path", state.projectId === PROJECT_ENV.MINDSTONE_PROJECT_ID && !JSON.stringify(state).includes(PROJECT_ENV.MINDSTONE_PROJECT_DIR), JSON.stringify(state));
+    await env.close();
+  }
+
   // --- Contract version 2: egress's address and subnet, read from the engine for that network only; the image id. ---
   {
     const env = await setup();
     const state = (await env.call({ call: "state" })).answer;
     check("GU21", "state gives the image id the guard pinned", state.imageId === IMAGE_ID, JSON.stringify(state));
+    check("GU21", "state gives no project identity when the host approved no folder", !("projectId" in state), JSON.stringify(state));
     await env.call({ call: "createNetwork", id: UA });
     const connected = (await env.call({ call: "connect", id: UA })).answer;
     const net = [...env.stub.networks.values()].find((n) => n.Name === name(UA));
@@ -591,6 +600,8 @@ try {
       ["a .git bind left out", (b) => { b.HostConfig.Mounts.splice(2, 1); }],
       ["another folder bound", (b) => { b.HostConfig.Mounts[1].Source = "/"; }],
       ["another user", (b) => { b.User = "1000:1000"; }],
+      ["another project label", (b) => { b.Labels["com.mindstone.sandbox.project"] = "native-linux:1:1"; }],
+      ["the project label none", (b) => { b.Labels["com.mindstone.sandbox.project"] = "none"; }],
     ]) {
       const body = clone(paTemplate);
       change(body);
@@ -599,7 +610,7 @@ try {
     }
     const uaSpec = spec(UA_LIMITS);
     const uaTemplate = buildContainerBody(config, UA, uaSpec, IMAGE_ID);
-    for (const [what, change] of [["skill files", (b) => { b.HostConfig.Mounts = [clone(SKILLS)]; }], ["/scratch", (b) => { b.HostConfig.Tmpfs["/scratch"] = "rw,exec,nosuid,nodev,size=1024m,uid=1000,gid=1000,mode=0700"; }], ["a configured agent's default timeout", (b) => { b.Env[1] = "SANDBOX_DEFAULT_TIMEOUT_SECONDS=1"; }]]) {
+    for (const [what, change] of [["a project label", (b) => { b.Labels["com.mindstone.sandbox.project"] = "native-linux:2049:131074"; }], ["skill files", (b) => { b.HostConfig.Mounts = [clone(SKILLS)]; }], ["/scratch", (b) => { b.HostConfig.Tmpfs["/scratch"] = "rw,exec,nosuid,nodev,size=1024m,uid=1000,gid=1000,mode=0700"; }], ["a configured agent's default timeout", (b) => { b.Env[1] = "SANDBOX_DEFAULT_TIMEOUT_SECONDS=1"; }]]) {
       const body = clone(uaTemplate);
       change(body);
       try { assertSandboxInvariants(body, { config, id: UA, spec: uaSpec, imageId: IMAGE_ID }); fail("GU15", `a User agent's body with ${what} is refused by the invariants`, "accepted"); }

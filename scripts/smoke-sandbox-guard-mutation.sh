@@ -140,6 +140,9 @@ the address is another member's|FAIL GU21 connect gives egress's address on that
 state gives no image id|FAIL GU21 state gives the image id the guard pinned|sandbox/control/guard.mjs|...(state.serving ? { imageId: state.imageId } : {}), |
 list gives no addresses|FAIL GU21 list gives each network's egress address|sandbox/control/guard.mjs|          if (inspected.status === 200) Object.assign(n, egressOnNetwork(inspected.json, egress));\n|
 the caseless spellings aren't bound|FAIL GU10 eight read-only .git spellings|sandbox/control/guard.mjs|  const spellings = config.projectCaseless ? GIT_SPELLINGS : [".git"];|  const spellings = [".git"];
+the project label isn't pinned|FAIL GU15 the project agent's template with another project label is refused by the invariants|sandbox/control/guard.mjs|    "com.mindstone.sandbox.limits": canonicalLimits(spec.limits),\n    [PROJECT_LABEL]: project ? config.projectId : "none",|    "com.mindstone.sandbox.limits": canonicalLimits(spec.limits),\n    [PROJECT_LABEL]: body.Labels?.[PROJECT_LABEL],
+the guard writes none for the project agent|FAIL GU8 ca-8b7bf71d41eeef49e327: the whole body equals the fixture|sandbox/control/guard.mjs|      [PROJECT_LABEL]: project ? config.projectId : "none",{AND}    [PROJECT_LABEL]: project ? config.projectId : "none",\n  };|      [PROJECT_LABEL]: "none",{AND}    [PROJECT_LABEL]: "none",\n  };
+state gives no project identity|FAIL GU21 state gives the approved project folder's identity (MINDSTONE_PROJECT_ID), never its path|sandbox/control/guard.mjs|...(state.serving && config.projectDir !== "" ? { projectId: config.projectId } : {}), |
 EOT
 
 killed=0

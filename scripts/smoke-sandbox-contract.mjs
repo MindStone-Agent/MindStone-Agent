@@ -42,13 +42,14 @@ const CA = "ca-43649dd6642d69aa4a9d";
 const PA = "ca-8b7bf71d41eeef49e327";
 const EID = "e".repeat(64);
 const net = (id) => `mindstone-sbx-${id}`;
-const labels = (id, limits) => ({
+const labels = (id, limits, project = "none") => ({
   "com.mindstone.sandbox": "1",
   "com.mindstone.install": INSTALL,
   "com.mindstone.sandbox.id": id,
   "com.mindstone.sandbox.token": TOKEN,
   "com.mindstone.sandbox.image": IMAGE,
   "com.mindstone.sandbox.limits": JSON.stringify(limits),
+  "com.mindstone.sandbox.project": project,
 });
 const hostConfig = (id, { memoryMb, cpus, pids, workspaceMb }, uid = 1000) => ({
   Init: true,
@@ -100,7 +101,7 @@ const PA_BODY = {
     "SANDBOX_PROJECT_HOST_DIR=/home/dev/game",
     "SANDBOX_PROJECT_EXPECT=native-linux:2049:131074",
   ],
-  Labels: labels(PA, paLimits),
+  Labels: labels(PA, paLimits, "native-linux:2049:131074"),
   HostConfig: {
     ...hostConfig(PA, paLimits, 1001),
     Tmpfs: {
@@ -407,6 +408,10 @@ const C5 = [
   // A ca- prefix, so the kind rule passes it and only the id's form can refuse it.
   ["R4 a sandbox id of another form", shape((b) => { b.Env[5] = "MINDSTONE_SANDBOX_ID=ca-not-hex"; })],
   ["R4 the sandbox id in the credential's place", shape((b) => { b.Env[4] = `MINDSTONE_SANDBOX_EGRESS_CREDENTIAL=${CA}`; })],
+  // Version 3: the project label, of its form, required, and none on a User agent's container.
+  ["R4 a ua- sandbox with a project label other than none", uaBody((b) => { b.Labels["com.mindstone.sandbox.project"] = "native-linux:2049:131074"; })],
+  ["R4 a project label of another form", shape((b) => { b.Labels["com.mindstone.sandbox.project"] = "/home/dev/game"; })],
+  ["R4 a missing project label", shape((b) => { delete b.Labels["com.mindstone.sandbox.project"]; })],
   ["R4 limits label not canonical", shape((b) => { b.Labels["com.mindstone.sandbox.limits"] = JSON.stringify({ cpus: 1, memoryMb: 2048, pids: 256, workspaceMb: 1024, commandTimeoutSeconds: 300 }); })],
 ];
 for (const [what, request] of C5) expectRefused("C5", `${what} is refused`, validateEngineRequest, request);
@@ -450,6 +455,8 @@ expectValid("C7", "a list answer validates", validateGuardAnswer, {
 // Version 2: egress's address and subnet (connect, list) and the pinned image (state).
 expectValid("C7", "a connect answer with egress's address and subnet validates", validateGuardAnswer, { ok: true, egressAddress: "10.1.0.3", networkSubnet: "10.1.0.0/24" });
 expectValid("C7", "a state answer with the image id validates", validateGuardAnswer, { ok: true, serving: true, imageId: `sha256:${"a".repeat(64)}` });
+// Version 3: the project folder the host approved, as its identity, never its path.
+expectValid("C7", "a state answer with the approved project's identity validates", validateGuardAnswer, { ok: true, serving: true, imageId: `sha256:${"a".repeat(64)}`, projectId: "native-linux:2049:131074" });
 expectValid("C7", "a listed network with egress's address validates", validateGuardAnswer, { ok: true, networks: [{ engineId: "e".repeat(64), name: "mindstone-sbx-ua-x", labels: {}, members: [], egressAddress: "10.1.0.3", networkSubnet: "10.1.0.0/24" }] });
 for (const [what, answer] of [
   ["an address with its prefix length", { ok: true, egressAddress: "10.1.0.3/24" }],
@@ -459,6 +466,8 @@ for (const [what, answer] of [
   ["a subnet with no length", { ok: true, networkSubnet: "10.1.0.0" }],
   ["an image id in upper case", { ok: true, imageId: `sha256:${"A".repeat(64)}` }],
   ["an image by name", { ok: true, imageId: "alpine:latest" }],
+  ["a project id that is a path", { ok: true, projectId: "/home/dev/game" }],
+  ["a project id of another engine class", { ok: true, projectId: "linux:2049:131074" }],
   ["a listed network's address with its prefix", { ok: true, networks: [{ engineId: "e".repeat(64), name: "mindstone-sbx-ua-x", labels: {}, members: [], egressAddress: "10.1.0.3/24" }] }],
 ]) expectRefused("C7", `${what} is refused`, validateGuardAnswer, answer);
 expectValid("C7", "a refusal with a code validates", validateGuardAnswer, { ok: false, error: "engine_unsupported", detail: "the engine can't serve Docker API 1.47" });

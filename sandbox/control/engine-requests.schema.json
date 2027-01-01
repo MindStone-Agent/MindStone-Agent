@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/MindStone-Agent/MindStone-Agent/sandbox/control/engine-requests.schema.json",
-  "title": "Engine requests the guard may send (#396), version 2",
-  "description": "Every request the engine guard sends to the Docker socket, as { method, path, query, body }: query is the decoded query string (absent when there is none), body the parsed JSON body (absent when there is none). The guard's one sink (engineCall) refuses, before writing a byte, any request that doesn't match exactly one entry here; then the entry's runtime checks apply (the image is MINDSTONE_SANDBOX_IMAGE exactly, an engine id came from the guard's own create or list, the install id is this install's, the container and network bodies equal the guard's template key for key). Docker Engine API 1.47. The guard never calls exec, attach, archive, commit, update, build, pull, plugins or swarm. Frozen: a change here is a design change (docs/refactor/MULTI_USER_AGENTS_DESIGN.md section 8.3) made in the same PR as the code that needs it. The guard validates JSON.parse of the exact bytes it writes, never the object it built. Only the keywords sandbox/control/contract.mjs implements may be used. Version 2 (#396, the contract PR after S1): the container gets MINDSTONE_SANDBOX_ID, its own sandbox id, so the exec server can name itself to the egress proxy. It is not a credential: the proxy must decide by the network a connection arrives on and the credential, never by the id alone.",
+  "title": "Engine requests the guard may send (#396), version 3",
+  "description": "Every request the engine guard sends to the Docker socket, as { method, path, query, body }: query is the decoded query string (absent when there is none), body the parsed JSON body (absent when there is none). The guard's one sink (engineCall) refuses, before writing a byte, any request that doesn't match exactly one entry here; then the entry's runtime checks apply (the image is MINDSTONE_SANDBOX_IMAGE exactly, an engine id came from the guard's own create or list, the install id is this install's, the container and network bodies equal the guard's template key for key). Docker Engine API 1.47. The guard never calls exec, attach, archive, commit, update, build, pull, plugins or swarm. Frozen: a change here is a design change (docs/refactor/MULTI_USER_AGENTS_DESIGN.md section 8.3) made in the same PR as the code that needs it. The guard validates JSON.parse of the exact bytes it writes, never the object it built. Only the keywords sandbox/control/contract.mjs implements may be used. Version 2 (#396, the contract PR after S1): the container gets MINDSTONE_SANDBOX_ID, its own sandbox id, so the exec server can name itself to the egress proxy. It is not a credential: the proxy must decide by the network a connection arrives on and the credential, never by the id alone. Version 3 (#396, before S2a): the container gets the label com.mindstone.sandbox.project, the project folder it was made with as the host approved it (MINDSTONE_PROJECT_ID), or none, so the manager recreates a container made for another approval, or with none. A User agent's container can only say none.",
   "type": "object",
   "oneOf": [
     { "$ref": "#/$defs/version" },
@@ -275,7 +275,7 @@
     "userAgentContainer": {
       "type": "object",
       "properties": {
-        "Labels": { "type": "object", "properties": { "com.mindstone.sandbox.id": { "type": "string", "pattern": "^ua-" } } },
+        "Labels": { "type": "object", "properties": { "com.mindstone.sandbox.id": { "type": "string", "pattern": "^ua-" }, "com.mindstone.sandbox.project": { "const": "none" } } },
         "User": { "const": "1000:1000" },
         "Env": {
           "type": "array",
@@ -349,7 +349,8 @@
             "com.mindstone.sandbox.id",
             "com.mindstone.sandbox.token",
             "com.mindstone.sandbox.image",
-            "com.mindstone.sandbox.limits"
+            "com.mindstone.sandbox.limits",
+            "com.mindstone.sandbox.project"
           ],
           "additionalProperties": false,
           "properties": {
@@ -358,6 +359,11 @@
             "com.mindstone.sandbox.id": { "type": "string", "pattern": "^(ua-[a-z0-9]{1,37}|ca-[0-9a-f]{20})$" },
             "com.mindstone.sandbox.token": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
             "com.mindstone.sandbox.image": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+            "com.mindstone.sandbox.project": {
+              "description": "Contract version 3: the project folder the container was made with, as the host approved it (MINDSTONE_PROJECT_ID), or none. The guard writes it from its own environment and pins it.",
+              "type": "string",
+              "pattern": "^(none|(native-linux|vm):[0-9]{1,20}:[0-9]{1,20})$"
+            },
             "com.mindstone.sandbox.limits": {
               "description": "The limits as canonical JSON: these five keys in this order, integers only.",
               "type": "string",

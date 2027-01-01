@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/MindStone-Agent/MindStone-Agent/sandbox/control/guard-rpc.schema.json",
-  "title": "Engine guard calls (#396), version 2",
-  "description": "The only calls the engine guard accepts from the sandbox manager. Transport: HTTP/1.1 over the guard's Unix socket, one call per request, POST /v1/call, Content-Type application/json, a body of at most 16384 bytes that is exactly one `call` object. Anything else is refused before any engine request. The answer is one `answer` object. Frozen: a change here is a design change (docs/refactor/MULTI_USER_AGENTS_DESIGN.md section 8.3) and is made in the same PR as the code that needs it. Only the keywords sandbox/control/contract.mjs implements may be used. Version 2 (#396, the contract PR after S1): the ok answer may carry egressAddress and networkSubnet (connect, and each listed network) and imageId (state).",
+  "title": "Engine guard calls (#396), version 3",
+  "description": "The only calls the engine guard accepts from the sandbox manager. Transport: HTTP/1.1 over the guard's Unix socket, one call per request, POST /v1/call, Content-Type application/json, a body of at most 16384 bytes that is exactly one `call` object. Anything else is refused before any engine request. The answer is one `answer` object. Frozen: a change here is a design change (docs/refactor/MULTI_USER_AGENTS_DESIGN.md section 8.3) and is made in the same PR as the code that needs it. Only the keywords sandbox/control/contract.mjs implements may be used. Version 2 (#396, the contract PR after S1): the ok answer may carry egressAddress and networkSubnet (connect, and each listed network) and imageId (state). Version 3 (#396, before S2a): state may carry projectId, the project folder the host approved, as MINDSTONE_PROJECT_ID gives it (the folder's engine class, device and inode, never its path), so the manager can compare a container's project label with the approval.",
   "type": "object",
   "oneOf": [
     { "$ref": "#/$defs/createNetwork" },
@@ -158,6 +158,7 @@
             },
             "networkSubnet": { "description": "Contract version 2 (#396): the network's one IPv4 subnet, given with egressAddress.", "$ref": "#/$defs/ipv4Subnet" },
             "imageId": { "description": "Contract version 2 (#396): the image id the guard pinned at its start, from state. Only ever compared, never pulled.", "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+            "projectId": { "description": "Contract version 3 (#396): the project folder the host approved (MINDSTONE_PROJECT_ID), from state, when there is one. Only ever compared with a container's project label.", "type": "string", "pattern": "^(native-linux|vm):[0-9]{1,20}:[0-9]{1,20}$" },
             "reason": { "type": "string", "maxLength": 512 },
             "containers": {
               "type": "array",
