@@ -139,6 +139,8 @@
     "smoke:sandbox": "./scripts/smoke-sandbox.sh",
     "smoke:sandbox-contract": "./scripts/smoke-sandbox-contract.sh",
     "smoke:sandbox-contract-mutation": "./scripts/smoke-sandbox-contract-mutation.sh",
+    "smoke:sandbox-guard": "./scripts/smoke-sandbox-guard.sh",
+    "smoke:sandbox-guard-mutation": "./scripts/smoke-sandbox-guard-mutation.sh",
     "smoke:sandbox-reaper": "./scripts/smoke-sandbox-reaper.sh",
     "smoke:sandbox-reaper-mutation": "./scripts/smoke-sandbox-reaper-mutation.sh",
     "smoke:sandbox-reaper-image": "./scripts/smoke-sandbox-reaper-image.sh",
