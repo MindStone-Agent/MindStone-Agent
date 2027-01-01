@@ -1,4 +1,4 @@
-// The engine guard (#396): rows GU1 to GU20 against a stub engine on a Unix socket (scripts/stub-docker-engine.mjs).
+// The engine guard (#396): rows GU1 to GU21 against a stub engine on a Unix socket (scripts/stub-docker-engine.mjs).
 // The guard's own server takes every call, as the sandbox manager will send it. No Docker, no network.
 // Run by scripts/smoke-sandbox-guard.sh (npm run smoke:sandbox-guard).
 import { request } from "node:http";

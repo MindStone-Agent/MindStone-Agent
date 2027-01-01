@@ -24,7 +24,7 @@ import {
 export const API = "/v1.47";
 const GIT_SPELLINGS = [".git", ".giT", ".gIt", ".gIT", ".Git", ".GiT", ".GIt", ".GIT"];
 // MINDSTONE_SANDBOX_ID (contract version 2) names the sandbox to the egress proxy. It is not a credential: the proxy
-// decides by the network a connection arrives on and the credential, which is pinned here separately.
+// must decide by the network a connection arrives on and the credential, which is pinned here separately.
 const BASE_ENV = ["SANDBOX_TOKEN_SHA256", "SANDBOX_DEFAULT_TIMEOUT_SECONDS", "SANDBOX_MAX_TIMEOUT_SECONDS", "MINDSTONE_SANDBOX_EGRESS_PROXY", "MINDSTONE_SANDBOX_EGRESS_CREDENTIAL", "MINDSTONE_SANDBOX_ID"];
 // SANDBOX_PROJECT_HOST_DIR is #618's (compose.project.yml passes it; the exec server reads it), though the approved
 // plan's list left it out.
