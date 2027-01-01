@@ -16,9 +16,10 @@ set -euo pipefail
 #   container (#848), and the stack's `init: true` makes it docker-init's child. A sandbox container run any other way
 #   should use --init as well; scripts/smoke-sandbox-reaper-image.sh covers the image without and with it.
 # Fail closed: an unreachable sandbox, a wrong token and a missing token each run nothing anywhere.
-# Also: the compose definition and the running container carry the hardening; no service mounts the
-# Docker socket; the image is pinned by digest; non-owner turns get no built-ins in sandbox mode, and a
-# regular user's live turn gets no tools at all (the memory tools are owner-only); the
+# Also: the compose definition and the running container carry the hardening; no service in compose.yml
+# (the shared-sandbox stack) mounts the Docker socket, and with compose.agent-sandboxes.yml (per-agent
+# mode, #396) only sandbox-guard does; the image is pinned by digest; non-owner turns get no built-ins
+# in sandbox mode, and a regular user's live turn gets no tools at all (the memory tools are owner-only); the
 # guard refuses a session whose built-in names aren't exactly the sandbox's tools.
 # Skills with files (#403): the sandbox mounts the gateway's skill-files volume read-only at /skills
 # (bound here to a host folder the native gateway fills, MINDSTONE_SKILL_FILES_DIR). A skill installed
@@ -134,13 +135,29 @@ for (const [name, svc] of Object.entries(c.services)) {
 }
 if (!Object.keys(c.services.gateway?.networks ?? {}).includes("sandbox")) bad.push("the gateway is not on the sandbox network");
 for (const [name, svc] of Object.entries(c.services)) {
-  for (const v of svc.volumes ?? []) if (String(v.source ?? "").includes("docker.sock") || String(v.target ?? "").includes("docker.sock")) bad.push(`${name} mounts the Docker socket`);
+  for (const v of svc.volumes ?? []) if (String(v.source ?? "").includes("docker.sock") || String(v.target ?? "").includes("docker.sock")) bad.push(`${name} mounts the Docker socket in compose.yml (the shared-sandbox stack)`);
 }
 const dockerfile = fs.readFileSync(process.argv[3], "utf8");
 if (!/^FROM \S+@sha256:[0-9a-f]{64}\s*$/m.test(dockerfile)) bad.push("sandbox/Dockerfile's base image is not pinned by digest");
 if (!/^USER 1000:1000$/m.test(dockerfile)) bad.push("sandbox/Dockerfile does not end as uid 1000");
 if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
-console.log("ok: compose: the sandbox is read-only, unprivileged, limited, alone on an internal network, mounts only its token and skills' files (both read-only); only the gateway writes skills' files; no service mounts the Docker socket; the image is pinned");
+console.log("ok: compose: the sandbox is read-only, unprivileged, limited, alone on an internal network, mounts only its token and skills' files (both read-only); only the gateway writes skills' files; no service in compose.yml (the shared-sandbox stack) mounts the Docker socket; the image is pinned");
+NODE
+
+# Per-agent mode (#396): compose.agent-sandboxes.yml adds the engine guard, the one service that mounts the Docker
+# socket, on purpose. The row above stays for compose.yml alone; with the overlay (every profile on, so every service
+# is checked), sandbox-guard mounts it and nothing else does: the same text test, and the list must be exactly the guard,
+# so a second holder or a guard without it fails. scripts/smoke-agent-sandbox-compose.sh checks the rest (G1 to G13).
+cp deploy/docker/compose.agent-sandboxes.yml "${COMPOSE_DIR}/compose.agent-sandboxes.yml"
+AGENT_ENV=(MINDSTONE_BUILD_CONTEXT="${PROJECT_ROOT}" CONSOLE_BUILD_CONTEXT="${PROJECT_ROOT}" MINDSTONE_INSTALL_ID=0123456789abcdef0123456789abcdef
+  MINDSTONE_SANDBOX_IMAGE=mindstone-smoke-sandbox:fixture MINDSTONE_DOCKER_SOCKET_GID=991 MINDSTONE_GUARD_SOCKET_GID=10403)
+AGENT_PROFILES="$(cd "${COMPOSE_DIR}" && env "${AGENT_ENV[@]}" "${COMPOSE[@]}" -p "${PROJECT}" -f compose.yml -f compose.agent-sandboxes.yml config --profiles | paste -sd, -)" || fail "docker compose config --profiles with compose.agent-sandboxes.yml"
+(cd "${COMPOSE_DIR}" && env "${AGENT_ENV[@]}" COMPOSE_PROFILES="${AGENT_PROFILES}" "${COMPOSE[@]}" -p "${PROJECT}" -f compose.yml -f compose.agent-sandboxes.yml config --format json) >"${TEMP_RUNTIME}/compose-agent-sandboxes.json" || fail "docker compose config with compose.agent-sandboxes.yml"
+node - "${TEMP_RUNTIME}/compose-agent-sandboxes.json" <<'NODE' || fail "the Docker socket with compose.agent-sandboxes.yml"
+const c = JSON.parse(require("fs").readFileSync(process.argv[2], "utf8"));
+const holders = Object.entries(c.services).filter(([, svc]) => (svc.volumes ?? []).some((v) => String(v.source ?? "").includes("docker.sock") || String(v.target ?? "").includes("docker.sock"))).map(([name]) => name).sort();
+if (JSON.stringify(holders) !== '["sandbox-guard"]') { console.error("the services that mount the Docker socket with compose.agent-sandboxes.yml: " + JSON.stringify(holders)); process.exit(1); }
+console.log("ok: compose.yml with compose.agent-sandboxes.yml (per-agent mode): only sandbox-guard mounts the Docker socket");
 NODE
 
 # --- Start the sandbox (with its token) and the relay ---------------------------
@@ -166,7 +183,7 @@ if (!(h.PidsLimit > 0) || !(h.Memory > 0) || !(h.NanoCpus > 0)) bad.push("limits
 if (i.Config.User !== "1000:1000") bad.push("user " + i.Config.User);
 const nets = Object.keys(i.NetworkSettings.Networks);
 if (JSON.stringify(nets) !== JSON.stringify([`${process.argv[3]}_sandbox`])) bad.push("networks " + JSON.stringify(nets));
-if ((i.Mounts ?? []).some((m) => String(m.Source).includes("docker.sock"))) bad.push("docker socket mounted");
+if ((i.Mounts ?? []).some((m) => String(m.Source).includes("docker.sock"))) bad.push("the shared sandbox mounts the Docker socket");
 const skillsMount = (i.Mounts ?? []).filter((m) => m.Destination === "/skills");
 if (skillsMount.length !== 1 || skillsMount[0].RW !== false) bad.push("/skills is not mounted read-only: " + JSON.stringify(skillsMount));
 if (bad.length) { console.error(bad.join("\n")); process.exit(1); }

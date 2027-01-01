@@ -7,6 +7,13 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ## [Unreleased]
 
 ### Added
+- **The per-agent sandbox stack (#396; `deploy/docker/compose.agent-sandboxes.yml`, not used until the installer adds it, which a later part does).**
+  - **`sandbox-guard`,** the only service with the Docker socket: no network, a non-root user (65534) in the socket's group and the guard socket's, a read-only root, no capabilities, and node with code generation from strings turned off. It makes only this install's sandbox containers and networks, through a fixed set of calls on its own socket.
+  - **`sandbox-manager`,** which takes the gateway's sandbox requests on an internal `sandbox-control` network with its own token: user 10402, no Docker socket, a read-only root, no capabilities. It reaches the guard's socket through a read-only mount and reads its token through the gateway's group.
+  - **The gateway and the egress proxy** get the manager's address and token, the network map, and the labels the guard finds them by. The static shared sandbox moves under a `shared-sandbox` profile, so it doesn't run.
+  - **The images make the stack's volume folders** with the owners they need, and the gateway writes the manager's token on every start (0640, the gateway's group).
+  - **Doctor** checks that the manager's network map is present.
+  - `npm run smoke:agent-sandbox-compose` and its mutation check test the resolved compose config (which service gets the socket, each service's user, groups, network and mounts, the labels, the profile and the start order). `smoke:sandbox` keeps its checks for `compose.yml` and adds that, with the overlay, only `sandbox-guard` mounts the socket.
 - **The gateway's per-agent sandbox client (#396; used only when the installer gives the gateway the sandbox manager's address and token, which a later part does).**
   - **Each configured agent gets its own sandbox.** An owner turn's tools run in its agent's sandbox, asked for from the sandbox manager on the turn's first tool call, so a chat that never uses a tool starts nothing. The sandbox is chosen from the turn's own agent, never from anything in the request. A turn holds a lease on it until the turn ends, and a delegated child works in its parent's agent's sandbox.
   - **Its own token and egress credential.** Each sandbox gets a random token and a separate random egress credential, kept in the gateway's runtime folder (0600, in folders of 0700) and never logged. The manager gets only the token's hash, and the egress proxy's file gets each sandbox's credential hash and its own list (the install list plus the agent's own).

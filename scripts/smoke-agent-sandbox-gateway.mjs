@@ -1237,6 +1237,18 @@ try {
     const one = checkOf(await doctor({ MINDSTONE_EGRESS_ALLOW_FILE: v1 }), "sandbox.egress");
     check("EG", "doctor's sandbox.egress passes with MINDSTONE_EGRESS_ALLOW_FILE at a version 2 file", two?.severity === "pass", JSON.stringify(two));
     check("EG", "doctor's sandbox.egress fails with MINDSTONE_EGRESS_ALLOW_FILE at a version 1 file", one?.severity === "fail" && one.title.includes("version 2"), JSON.stringify(one));
+    // The manager's network map (S5a mounts it read-only in the gateway): present and readable passes with its count;
+    // missing, or not a JSON object, fails. Without the check, a stack whose manager never wrote it looks healthy.
+    const mapFile = join(WORK, "networks.json");
+    const mapCheck = async (env) => ((await doctor(env))?.checks ?? []).find((c) => c.id === "sandbox.egress" && c.title.includes("network map"));
+    writeFileSync(mapFile, `${JSON.stringify({ "10.210.0.3": CA_DEFAULT, "10.210.1.3": CA_HELPER })}\n`);
+    const present = await mapCheck({ MINDSTONE_EGRESS_NETWORK_MAP: mapFile });
+    rmSync(mapFile, { force: true });
+    const missing = await mapCheck({ MINDSTONE_EGRESS_NETWORK_MAP: mapFile });
+    writeFileSync(mapFile, "[1,2]\n");
+    const notObject = await mapCheck({ MINDSTONE_EGRESS_NETWORK_MAP: mapFile });
+    rmSync(mapFile, { force: true });
+    check("EG", "doctor's sandbox.egress passes with the manager's network map present, and fails when it is missing or isn't a map", present?.severity === "pass" && present.title.includes("2 sandbox networks") && missing?.severity === "fail" && notObject?.severity === "fail", JSON.stringify({ present, missing, notObject }));
   });
 
   // ---------------------------------------------------------------------------------------------------------------
