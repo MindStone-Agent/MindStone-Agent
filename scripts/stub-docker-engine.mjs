@@ -61,7 +61,8 @@ export async function startStubEngine(socketPath, options = {}) {
     if (method === "GET" && (m = /^\/containers\/([0-9a-f]{64})\/json$/.exec(p))) {
       const c = containers.get(m[1]);
       if (!c) return [404, { message: "no such container" }];
-      const own = Object.fromEntries([...networks.values()].filter((n) => n.members.has(c.Id)).map((n) => [n.Name, { NetworkID: n.Id }]));
+      // A container connected while it was stopped shows the network by name, without its id, until it runs.
+      const own = Object.fromEntries([...networks.values()].filter((n) => n.members.has(c.Id)).map((n) => [n.Name, { NetworkID: c.State === "running" || n.connectedRunning.has(c.Id) ? n.Id : "" }]));
       return [200, { Id: c.Id, Name: `/${c.name}`, State: { Status: c.State }, Config: { Labels: labelsOf(c.Id, c.Labels) }, NetworkSettings: { Networks: own } }];
     }
     if (method === "GET" && p === "/networks") {
@@ -81,7 +82,7 @@ export async function startStubEngine(socketPath, options = {}) {
     if (method === "POST" && p === "/networks/create") {
       if ([...networks.values()].some((n) => n.Name === body.Name)) return [409, { message: "network exists" }];
       const Id = hex64();
-      networks.set(Id, { Id, Name: body.Name, Labels: body.Labels ?? {}, members: new Set(), body });
+      networks.set(Id, { Id, Name: body.Name, Labels: body.Labels ?? {}, members: new Set(), connectedRunning: new Set(), body });
       return [201, { Id, Warning: "" }];
     }
     if (method === "POST" && (m = /^\/networks\/([0-9a-f]{64})\/(connect|disconnect)$/.exec(p))) {
@@ -91,9 +92,11 @@ export async function startStubEngine(socketPath, options = {}) {
       if (m[2] === "connect") {
         if (n.members.has(body.Container)) return [403, { message: "endpoint with name already exists in network" }];
         n.members.add(body.Container);
+        if (containers.get(body.Container).State === "running") n.connectedRunning.add(body.Container);
       } else {
         if (!n.members.has(body.Container)) return [500, { message: "container is not connected to network" }];
         n.members.delete(body.Container);
+        n.connectedRunning.delete(body.Container);
       }
       return [200, {}];
     }
@@ -163,7 +166,7 @@ export async function startStubEngine(socketPath, options = {}) {
     },
     addNetwork(Name, Labels) {
       const Id = hex64();
-      networks.set(Id, { Id, Name, Labels, members: new Set() });
+      networks.set(Id, { Id, Name, Labels, members: new Set(), connectedRunning: new Set() });
       return Id;
     },
     addVolume(Name, Labels) { volumes.set(Name, { Name, Labels }); },

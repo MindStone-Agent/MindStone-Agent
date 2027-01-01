@@ -505,29 +505,30 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
   }
 
   // Whether a stack container is attached to a network, from its own inspect: a network's inspect lists running
-  // endpoints only, so a stopped gateway would read as detached and keep a network that's then deleted under it.
-  async function attached(container, networkId, role) {
+  // endpoints only, so a stopped gateway would read as detached and keep a network that's then deleted under it. A
+  // container connected while stopped may not carry the network's id yet, so the network's name counts too.
+  async function attached(container, networkId, networkName, role) {
     const response = await engineCall({ method: "GET", path: `${API}/containers/${container}/json` });
     if (response.status !== 200) throw engineFail(response, `the ${role} inspect`);
-    return Object.values(response.json?.NetworkSettings?.Networks ?? {}).some((n) => n?.NetworkID === networkId);
+    return Object.entries(response.json?.NetworkSettings?.Networks ?? {}).some(([key, n]) => n?.NetworkID === networkId || key === networkName);
   }
 
-  async function connectStack(networkId) {
+  async function connectStack(networkId, networkName) {
     const gateway = await stackMember("gateway");
     const egress = await stackMember("egress");
     for (const [container, endpoint, role] of [[gateway, undefined, "gateway"], [egress, { Aliases: ["egress"] }, "egress"]]) {
       // The engine refuses to connect a container twice; one already attached is left as it is.
-      if (await attached(container, networkId, role)) continue;
+      if (await attached(container, networkId, networkName, role)) continue;
       const body = { Container: container, ...(endpoint ? { EndpointConfig: endpoint } : {}) };
       const response = await engineCall({ method: "POST", path: `${API}/networks/${networkId}/connect`, body });
       if (response.status !== 200) throw engineFail(response, "the connect");
     }
   }
 
-  async function disconnectStack(networkId) {
+  async function disconnectStack(networkId, networkName) {
     for (const role of ["gateway", "egress"]) {
       const container = await stackMember(role);
-      if (!(await attached(container, networkId, role))) continue;
+      if (!(await attached(container, networkId, networkName, role))) continue;
       const response = await engineCall({ method: "POST", path: `${API}/networks/${networkId}/disconnect`, body: { Container: container, Force: true } });
       if (response.status !== 200 && response.status !== 404) throw engineFail(response, "the disconnect");
     }
@@ -548,14 +549,14 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
       const { network } = await find(id);
       if (!network) throw new GuardError("not_found", `no network for ${id}`);
       await inspectOwned("network", network.engineId, id);
-      await connectStack(network.engineId);
+      await connectStack(network.engineId, network.name);
       return {};
     },
     async disconnect({ id }) {
       const { network } = await find(id);
       if (!network) throw new GuardError("not_found", `no network for ${id}`);
       await inspectOwned("network", network.engineId, id);
-      await disconnectStack(network.engineId);
+      await disconnectStack(network.engineId, network.name);
       return {};
     },
     async createContainer({ id, spec }) {
@@ -591,7 +592,7 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
       }
       let inspected;
       if (network) inspected = await inspectOwned("network", network.engineId, id);
-      if (network && inspected) await disconnectStack(network.engineId);
+      if (network && inspected) await disconnectStack(network.engineId, network.name);
       if (container) {
         const del = await engineCall({ method: "DELETE", path: `${API}/containers/${container.engineId}`, query: { force: "true" } });
         if (![204, 404].includes(del.status)) throw engineFail(del, "the container delete");
@@ -621,7 +622,7 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
         if (!network) return { removed: false };
         const inspected = await inspectOwned("network", network.engineId);
         if (!inspected) return { removed: false };
-        await disconnectStack(network.engineId);
+        await disconnectStack(network.engineId, network.name);
         const del = await engineCall({ method: "DELETE", path: `${API}/networks/${network.engineId}` });
         if (![204, 404].includes(del.status)) throw engineFail(del, "the network delete");
         return { removed: del.status === 204 };

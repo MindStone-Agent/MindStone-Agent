@@ -14,6 +14,8 @@ import {
 import { startStubEngine } from "./stub-docker-engine.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+// A fixed umask, so the socket-mode row can't pass because the runner's own umask happened to give 0660.
+process.umask(0o077);
 const WORK = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "mindstone-guard-"));
 let failed = 0;
 let rows = 0;
@@ -248,6 +250,8 @@ try {
     check("GU11", "no gateway: stack_not_running, nothing connected", none.answer.error === "stack_not_running" && members().length === 0, JSON.stringify(none.answer));
     const fresh = env.stub.addContainer("mindstone-gateway-1", { "com.mindstone.stack": INSTALL, "com.mindstone.stack.role": "gateway" });
     const later = await env.call({ call: "connect", id: UA });
+    await env.call({ call: "state" });
+    check("GU11", "no gateway or egress id outlives the call that found it", env.guard.known.stack.size === 0, [...env.guard.known.stack].join(","));
     check("GU11", "a recreated gateway is connected by its new id", later.answer.ok === true && members().includes(fresh) && !members().includes(env.ids.gateway), JSON.stringify(later.answer));
     env.stub.addContainer("other-gateway", { "com.mindstone.stack": OTHER_INSTALL, "com.mindstone.stack.role": "gateway" });
     await env.call({ call: "disconnect", id: UA });
@@ -352,10 +356,13 @@ try {
     const env = await setup({ stub: { ignoreFilters: true } });
     const other = { "com.mindstone.sandbox": "1", "com.mindstone.install": OTHER_INSTALL, "com.mindstone.sandbox.id": "ua-x" };
     env.stub.addContainer("other-sbx-ua-x", other, "exited");
+    env.stub.addContainer("mindstone-not-a-sandbox", { "com.mindstone.install": INSTALL }, "exited");
+    env.stub.addNetwork("mindstone-not-a-sandbox", { "com.mindstone.install": INSTALL });
     env.stub.addNetwork("other-sbx-ua-x", other);
     env.stub.addVolume("other-volume", { "com.mindstone.install": OTHER_INSTALL });
     const list = (await env.call({ call: "list" })).answer;
     check("GU14", "an engine that ignores the label filter: list still shows only this install's", list.ok === true && list.containers.length === 0 && list.networks.length === 0 && list.volumes.length === 0, JSON.stringify(list).slice(0, 200));
+    check("GU14", "list leaves out this install's objects that aren't sandboxes", list.ok === true && ![...list.containers, ...list.networks].some((o) => o.name === "mindstone-not-a-sandbox"), JSON.stringify(list).slice(0, 200));
     const mine = { "com.mindstone.sandbox": "1", "com.mindstone.install": INSTALL, "com.mindstone.sandbox.id": "ua-orphan" };
     const oc = env.stub.addContainer("mindstone-sbx-ua-orphan", mine, "exited");
     const on = env.stub.addNetwork("mindstone-sbx-ua-orphan", mine);
@@ -380,6 +387,12 @@ try {
     const from = env.stub.requests.length;
     const removed = (await env.call({ call: "remove", id: UA })).answer;
     check("GU16", "remove disconnects a stopped gateway too, then deletes the network", removed.ok === true && mutating(env.stub, from).filter((c) => c.endsWith("/disconnect")).length === 2 && [...env.stub.networks.values()].every((n) => n.Name !== name(UA)), `${JSON.stringify(removed)} ${mutating(env.stub, from).join(", ")}`);
+    // A gateway connected while it was stopped: its inspect names the network without its id.
+    await env.call({ call: "createNetwork", id: CA });
+    await env.call({ call: "connect", id: CA });
+    const fromStopped = env.stub.requests.length;
+    const removedStopped = (await env.call({ call: "remove", id: CA })).answer;
+    check("GU16", "remove disconnects a gateway connected while it was stopped", removedStopped.ok === true && mutating(env.stub, fromStopped).filter((c) => c.endsWith("/disconnect")).length === 2 && [...env.stub.networks.values()].every((n) => n.Name !== name(CA)), `${JSON.stringify(removedStopped)} ${mutating(env.stub, fromStopped).join(", ")}`);
     env.stub.containers.get(env.ids.gateway).State = "running";
     await env.call({ call: "createNetwork", id: UA });
     await env.call({ call: "createNetwork", id: CA });
@@ -493,7 +506,8 @@ try {
       catch (error) { check("GU15", `a template with ${what} is refused by the invariants`, refusedByR4(error), error.message); }
     }
     const withGuardSocket = clone(template);
-    withGuardSocket.HostConfig.Mounts.push({ Type: "volume", Source: "mindstone_guard-socket", Target: "/run/mindstone-guard", ReadOnly: true });
+    // At /skills, read-only, so only the rule on the volume's source can refuse it.
+    withGuardSocket.HostConfig.Mounts = [{ Type: "volume", Source: "mindstone_guard-socket", Target: "/skills", ReadOnly: true }];
     check("GU15", "a create body that mounts the guard's socket volume is refused by the engine schema", !validateEngineRequest({ method: "POST", path: `${API}/containers/create`, query: { name: name(CA) }, body: withGuardSocket }).valid);
     const paSpec = spec(PA_LIMITS, true);
     const paTemplate = buildContainerBody(config, PA, paSpec, IMAGE_ID);
@@ -605,7 +619,8 @@ try {
       catch { check("GU19", `${what} is refused with zero bytes written`, stub.bytes === before && stub.requests.length === count); }
     }
     // The guard's imports are exactly these, it names httpRequest exactly twice (its import and the one call in the
-    // sink), and it has no other way to open a connection: no dynamic import, require, fetch, namespace import or binding.
+    // sink), and it has no other way to open a connection: no dynamic import, require, fetch, built-in module lookup,
+    // eval, Function, namespace import or binding.
     const source = readFileSync(join(ROOT, "sandbox/control/guard.mjs"), "utf8");
     const specifiers = [...source.matchAll(/\bfrom\s+["']([^"']+)["']/g)].map((m) => m[1]).sort();
     const httpNames = /import\s*\{([^}]*)\}\s*from\s*["']node:http["']/.exec(source)?.[1].replace(/\s+/g, " ").trim();
@@ -613,7 +628,7 @@ try {
       same(specifiers, ["./contract.mjs", "node:fs", "node:http", "node:url"])
       && httpNames === "request as httpRequest, createServer"
       && (source.match(/\bhttpRequest\b/g) ?? []).length === 2
-      && !/\bimport\s*\(|\brequire\s*\(|\bfetch\s*\(|process\.binding|import\s*\*/.test(source),
+      && !/\bimport\s*\(|\brequire\s*\(|\bfetch\b|getBuiltinModule|process\s*\.\s*(binding|_linkedBinding|dlopen)|\beval\s*\(|\bFunction\s*\(|import\s*\*/.test(source),
       `${specifiers.join(",")} / ${httpNames}`);
     await stub.close();
   }
