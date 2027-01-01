@@ -121,16 +121,21 @@ export function projectSandboxId(env: NodeJS.ProcessEnv, config: MindStoneConfig
  * - `retain`: the same while shell tools are In the sandbox, otherwise none (the manager then removes every sandbox);
  * - `idle`: the two idle times, `maxRunning`: the setting, at most the host's ceiling.
  */
-export type SandboxLiveSet = { keep: string[]; retain: string[]; idle: { configured: number; users: number }; maxRunning: number };
+export type SandboxLiveSet = { keep: string[]; sandboxes: string[]; retain: string[]; idle: { configured: number; users: number }; maxRunning: number };
 
 export function sandboxLiveSet(config: MindStoneConfig, ceilingIn: number): SandboxLiveSet {
   const ceiling = Number.isSafeInteger(ceilingIn) && ceilingIn >= 1 ? ceilingIn : 16;
-  const keep = configuredAgentIds(config).map(configuredAgentSandboxId).sort();
+  // The configured agents' sandboxes (the default agent's alias counted as `default`).
+  const sandboxes = configuredAgentIds(config).map(configuredAgentSandboxId).sort();
+  // What the sweep keeps: those, and each `agents` key's own id too. An agent that became the default agent's alias is
+  // still in the config, so its token, credential and egress approvals stay (unused) until the alias changes back
+  // (plan v2.2 2.22 point 7(ii), Hearth's ruling); its sandbox goes, since no retain lists it.
+  const keep = [...new Set([...sandboxes, ...Object.keys(config.agents ?? {}).map(configuredAgentSandboxId)])].sort();
   const sandbox = config.sandbox ?? {};
   const configured = wholeIn(sandbox.idleMinutes, 0, IDLE_MAX_MINUTES) ? sandbox.idleMinutes : DEFAULT_IDLE_MINUTES;
   const users = wholeIn(sandbox.userIdleMinutes, 0, IDLE_MAX_MINUTES) ? sandbox.userIdleMinutes : DEFAULT_USER_IDLE_MINUTES;
   const wanted = wholeIn(sandbox.maxRunning, 1, Number.MAX_SAFE_INTEGER) ? sandbox.maxRunning : DEFAULT_MAX_RUNNING;
-  return { keep, retain: sandbox.enabled === true ? keep : [], idle: { configured, users }, maxRunning: Math.max(1, Math.min(wanted, ceiling)) };
+  return { keep, sandboxes, retain: sandbox.enabled === true ? sandboxes : [], idle: { configured, users }, maxRunning: Math.max(1, Math.min(wanted, ceiling)) };
 }
 
 type Audit = (event: { action: "sandbox_started" | "sandbox_refused" | "sandbox_removed"; id: string; code?: string; reason?: string }) => void;
@@ -437,7 +442,7 @@ export function createSandboxManagerClient(input: {
   function perAgent(config: MindStoneConfig | undefined): SandboxEgressEntry[] {
     if (!config) return [];
     const lists = input.egressLists.read();
-    return sandboxLiveSet(config, ceiling).keep.flatMap((id) => {
+    return sandboxLiveSet(config, ceiling).sandboxes.flatMap((id) => {
       const credential = readSecret(credentialsDir, id);
       return credential ? [{ id, credentialSha256: sha256(credential), allow: effectiveSandboxEgress({ config, lists, sandboxId: id }) }] : [];
     });
