@@ -37,7 +37,7 @@ export function assertSubset(schema, where = "#") {
       throw new Error(`contract: ${where} uses "${key}", which this validator doesn't check`);
     }
     if (key === "type" && !TYPES.has(value)) throw new Error(`contract: ${where}/type "${value}" isn't one this validator knows`);
-    if (key === "$ref" && !/^#\/\$defs\/[A-Za-z0-9_]+$/.test(value)) throw new Error(`contract: ${where}/$ref "${value}" isn't a local #/$defs/ reference`);
+    if (key === "$ref" && !(typeof value === "string" && /^#\/\$defs\/[A-Za-z0-9_]+$/.test(value))) throw new Error(`contract: ${where}/$ref "${value}" isn't a local #/$defs/ reference`);
     // A keyword's value of the wrong shape would compare as NaN, or require each character of a string: refused.
     if (COUNT_KEYWORDS.has(key) && !(Number.isInteger(value) && value >= 0)) throw new Error(`contract: ${where}/${key} must be a non-negative integer`);
     if ((key === "minimum" || key === "maximum") && !(typeof value === "number" && Number.isFinite(value))) throw new Error(`contract: ${where}/${key} must be a number`);
