@@ -853,7 +853,8 @@ export const VARIANT_SLOTS = Object.freeze({ memory_pair: ["P1", "P2", "P3"], me
 
 /**
  * The DEV-only selection among variants (fixed before any variant run). `variants`: [{ slot, definition, read?,
- * requestsPerCase }] (read: the variant's reader, core's by default). `records`: recorded DEV runs (the set sha256 of
+ * requestsPerCase }] (read: the variant's reader, core's by default); a variant whose slot isn't listed in
+ * VARIANT_SLOTS for its Definition is refused (this throws). `records`: recorded DEV runs (the set sha256 of
  * each must be a DEV set's, or this throws: nothing outside DEV_SETS is ever scored here). `dev`: the DEV sets by sha256
  * ({ definition, role, set }). For each variant and each digest with two or more runs on its DEV calibration set and
  * two or more on its DEV acceptance set:
@@ -869,6 +870,10 @@ export const VARIANT_SLOTS = Object.freeze({ memory_pair: ["P1", "P2", "P3"], me
  * false-finding key orders only the variants that aren't eligible.
  */
 export function selectVariant(variants, records, { dev, core }) {
+  // Only a slot listed for the variant's Definition is scored: a variant in any other slot (the dropped S1) is refused.
+  for (const v of variants) {
+    if (!VARIANT_SLOTS[v.definition?.name]?.includes(v.slot)) throw new Error(`variant slot ${String(v.slot)} isn't one of ${v.definition?.name}'s slots (${(VARIANT_SLOTS[v.definition?.name] ?? []).join(", ")})`);
+  }
   for (const r of records) {
     if (!dev.get(r?.set?.sha256)) throw new Error(`a record of set ${String(r?.set?.sha256).slice(0, 12)} isn't of a DEV set: selection reads DEV sets only`);
   }

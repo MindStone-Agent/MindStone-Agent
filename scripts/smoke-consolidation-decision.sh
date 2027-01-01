@@ -59,7 +59,9 @@
 #        probeSetHashes over its bytes (C14d); --choose-bands in a checkout whose own calibration set can't be read is
 #        refused with why (C14e).
 #   C15. No stated end is read: core exports no stated-end reading, no source file under packages/ or scripts/ calls
-#        or imports one, and a stale DEV note whose text states its end is asked with the stale state alone.
+#        or imports one, and a stale DEV note whose text states its end is asked with the stale state alone; every DEV
+#        stale case, under every answer combination, reads the same with its note's text replaced by a neutral one
+#        (C15b).
 #   C17. A measured run (a set that is neither a DEV set nor this checkout's calibration set: the acceptance set, a
 #        held-out set) records into round2/ and runs only when the bands in code are what the band rule gives over the
 #        committed round2/ calibration records of its Definition, with its attempt marked (C17a); refused when they give
@@ -929,6 +931,27 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   if (statedKeys.length || readers.length || fs.existsSync("packages/mindstone-core/src/memory/stated-end.ts") || !/ by 3 March 2026\.$/.test(visa.note.text)
     || JSON.stringify(Object.keys(state)) !== JSON.stringify(["memory", "written", "today"]) || sources.length < 20)
     bad.push("C15 no stated end is read anywhere: " + JSON.stringify({ statedKeys, readers, state: Object.keys(state), sources: sources.length }));
+}
+// C15b. A stale reading never depends on the note's text: every DEV stale case, under every answer combination, reads
+// the same with its text replaced by a neutral one.
+{
+  const { readConsolidationCase, consolidationBandsOf } = await import("./scripts/probe-score.mjs");
+  const bands = consolidationBandsOf(STALE);
+  const combos = [];
+  for (const tb of [true, false]) for (const pa of [true, false]) for (const p of [0.99, 0.6]) combos.push({ time_bound: { value: tb, probability: p }, passed: { value: pa, probability: p } });
+  const differ = [];
+  let compared = 0;
+  for (const set of [sets.stale, sets.calStale]) {
+    for (const c of set.cases) {
+      for (const answers of combos) {
+        const read = readConsolidationCase(set, c, answers, { definition: STALE, bands, core });
+        const neutral = readConsolidationCase(set, { ...c, note: { ...c.note, text: "A note." } }, answers, { definition: STALE, bands, core });
+        compared += 1;
+        if (JSON.stringify(read) !== JSON.stringify(neutral)) differ.push(c.id);
+      }
+    }
+  }
+  if (differ.length || compared !== (sets.stale.cases.length + sets.calStale.cases.length) * 8) bad.push("C15b a stale reading never depends on the note's text: " + JSON.stringify({ compared, differ: [...new Set(differ)].slice(0, 5) }));
 }
 
 // C16. The band rule stays sound: every question of a consolidation Definition gates its Definition's kinds, and no

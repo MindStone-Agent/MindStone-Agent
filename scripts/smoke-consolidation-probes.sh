@@ -28,7 +28,7 @@
 #       found share, the top eligible one selected (P7a); nothing selected, and a stop, when none is eligible (P7b); a
 #       record of a set outside the DEV sets (a new calibration set) refused by the rule and by --select-variant (P7c);
 #       --select-variant prints the ranking and selection, and refuses with no variants registered (P7d); a digest with
-#       one run on a DEV set isn't scored (P7e); the slots are P1, P2 and P3 for pairs and S2 alone for stale (P7f).
+#       one run on a DEV set isn't scored (P7e); the slots are P1, P2 and P3 for pairs and S2 alone for stale, and a variant in any other slot is refused (P7f).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -276,7 +276,7 @@ const MET = [0.75, 0.9, 0.8];
   const { MEMORY_STALE_DEFINITION: STALE, defineDecision } = core;
   // Variants of the first Definitions, each told apart by one added sentence (so each has its own hash).
   const variantOf = (definition, question, words) => defineDecision({ name: definition.name, version: 2, questions: definition.questions.map((q) => (q.id === question ? { ...q, instructions: `${q.instructions} ${words}` } : q)) });
-  const defs = { P1: PAIR, P2: variantOf(PAIR, "relation", "Fixture two."), P3: variantOf(PAIR, "relation", "Fixture three."), S1: STALE, S2: variantOf(STALE, "time_bound", "Fixture two.") };
+  const defs = { P1: PAIR, P2: variantOf(PAIR, "relation", "Fixture two."), P3: variantOf(PAIR, "relation", "Fixture three."), S2: variantOf(STALE, "time_bound", "Fixture two.") };
   const variants = Object.entries(defs).map(([slot, definition]) => ({ slot, definition, requestsPerCase: 1 }));
   const sets = { pairCal: read(DEV_SETS.memory_pair.calibration.path), pairAcc: devPair, staleCal: read(DEV_SETS.memory_stale.calibration.path), staleAcc: read(DEV_SETS.memory_stale.acceptance.path) };
   const gold = (set, c) => (set.definition === "memory_pair"
@@ -296,8 +296,8 @@ const MET = [0.75, 0.9, 0.8];
   const pairFalse = { same_subject: { value: true, probability: 0.95 }, relation: { value: "contradicts", probability: 0.9 } };
   const staleMiss = { time_bound: { value: false, probability: 0.95 }, passed: { value: false, probability: 0.95 } };
   // P1: one false contradicts a run and 8 of 13 found (not eligible); P2: 11 of 13 found (eligible); P3: two false
-  // contradicts a run, all found (not eligible); S1: 8 of 13 stale found; S2: 11 of 13 (both eligible).
-  const accTweaks = { P1: { ...miss(contradictions, 5, pairMiss), ...miss(scopes, 1, pairFalse) }, P2: miss(contradictions, 2, pairMiss), P3: miss(scopes, 2, pairFalse), S1: miss(staleGold, 5, staleMiss), S2: miss(staleGold, 2, staleMiss) };
+  // contradicts a run, all found (not eligible); S2: 11 of 13 stale found (eligible).
+  const accTweaks = { P1: { ...miss(contradictions, 5, pairMiss), ...miss(scopes, 1, pairFalse) }, P2: miss(contradictions, 2, pairMiss), P3: miss(scopes, 2, pairFalse), S2: miss(staleGold, 2, staleMiss) };
   const shaOf = (e) => e.sha256;
   const recordsFor = (slot) => {
     const definition = defs[slot];
@@ -309,12 +309,19 @@ const MET = [0.75, 0.9, 0.8];
   const result = selectVariant(variants, all, { dev, core });
   const order = (name) => result[name].ranking.map((s) => s.slot).join(",");
   if (result.memory_pair.selected?.slot !== "P2" || order("memory_pair") !== "P2,P1,P3" || result.memory_pair.ranking.find((s) => s.slot === "P1")?.best?.falseFindings !== 2
-    || result.memory_stale.selected?.slot !== "S2" || order("memory_stale") !== "S2,S1")
+    || result.memory_stale.selected?.slot !== "S2" || order("memory_stale") !== "S2")
     bad.push("P7a the selection follows its order: eligible, then fewest false findings, then the highest lowest found share: " + JSON.stringify({ pair: order("memory_pair"), stale: order("memory_stale"), selected: [result.memory_pair.selected?.slot, result.memory_stale.selected?.slot] }));
   // P7f. The variant slots: three for pairs, and S2 alone for stale (S1 was dropped).
   const { VARIANT_SLOTS } = await import("./scripts/probe-score.mjs");
   if (JSON.stringify(VARIANT_SLOTS.memory_stale) !== JSON.stringify(["S2"]) || JSON.stringify(VARIANT_SLOTS.memory_pair) !== JSON.stringify(["P1", "P2", "P3"]))
     bad.push("P7f the stale slots are exactly S2: " + JSON.stringify(VARIANT_SLOTS));
+  // A variant in an unlisted slot (the dropped S1, or any other) is refused, not scored.
+  const refusedSlot = (slot, definition) => { try { selectVariant([{ slot, definition, requestsPerCase: 1 }], [], { dev, core }); return ""; } catch (error) { return String(error.message); } };
+  const s1 = refusedSlot("S1", STALE);
+  const s9 = refusedSlot("S9", STALE);
+  const p2AsStale = refusedSlot("P2", STALE);
+  if (!/variant slot S1 isn't one of memory_stale's slots \(S2\)/.test(s1) || !/variant slot S9 isn't one of memory_stale's slots \(S2\)/.test(s9) || !/variant slot P2 isn't one of memory_stale's slots/.test(p2AsStale) || refusedSlot("S2", STALE) !== "")
+    bad.push("P7f the stale slots are exactly S2: a variant in the dropped slot S1, or another, is refused: " + JSON.stringify({ s1, s9, p2AsStale }));
   const none = selectVariant(variants.filter((v) => v.slot === "P1" || v.slot === "P3"), all, { dev, core });
   if (none.memory_pair.selected !== null || !/^no variant of memory_pair is DEV-eligible on any digest: stop, no acceptance run$/.test(none.memory_pair.reason)) bad.push("P7b with nothing DEV-eligible, nothing is selected and the run stops: " + JSON.stringify(none.memory_pair.reason));
   // P7e. A digest with one run on a DEV set isn't scored: two runs on each are needed.
@@ -333,13 +340,13 @@ const MET = [0.75, 0.9, 0.8];
     fs.copyFileSync(f, path.join(dir, f));
   }
   fs.symlinkSync(path.resolve("packages"), path.join(dir, "packages"));
-  // The copy's variants: the same five, built the same way.
+  // The copy's variants: the same four, built the same way.
   fs.writeFileSync(path.join(dir, "scripts/consolidation-variants.mjs"), [
     "import * as core from \"../packages/mindstone-core/dist/index.js\";",
     "export { VARIANT_SLOTS } from \"./probe-score.mjs\";",
     "const variantOf = (definition, question, words) => core.defineDecision({ name: definition.name, version: 2, questions: definition.questions.map((q) => (q.id === question ? { ...q, instructions: `${q.instructions} ${words}` } : q)) });",
     "const P = core.MEMORY_PAIR_DEFINITION; const S = core.MEMORY_STALE_DEFINITION;",
-    "export const CONSOLIDATION_VARIANTS = [[\"P1\", P], [\"P2\", variantOf(P, \"relation\", \"Fixture two.\")], [\"P3\", variantOf(P, \"relation\", \"Fixture three.\")], [\"S1\", S], [\"S2\", variantOf(S, \"time_bound\", \"Fixture two.\")]].map(([slot, definition]) => ({ slot, definition, requestsPerCase: 1 }));",
+    "export const CONSOLIDATION_VARIANTS = [[\"P1\", P], [\"P2\", variantOf(P, \"relation\", \"Fixture two.\")], [\"P3\", variantOf(P, \"relation\", \"Fixture three.\")], [\"S2\", variantOf(S, \"time_bound\", \"Fixture two.\")]].map(([slot, definition]) => ({ slot, definition, requestsPerCase: 1 }));",
   ].join("\n"));
   const files = all.map((r, i) => { const f = path.join(dir, "records", `r${i}.json`); fs.writeFileSync(f, JSON.stringify(r)); return f; });
   const offDev = path.join(dir, "records", "new-set.json");
