@@ -18,6 +18,8 @@ export async function startStubGuard(socketPath, options = {}) {
   const knobs = {
     serving: true,
     imageId: `sha256:${"b".repeat(64)}`,
+    // The project folder the host approved, as the guard's state gives it (contract version 3); "" for none
+    projectId: "native-linux:2049:131074",
     installId: "0".repeat(32),
     project: "mindstone",
     // call name -> { error, detail } answered instead of the call (kept until cleared)
@@ -79,7 +81,7 @@ export async function startStubGuard(socketPath, options = {}) {
       const engineId = hex64();
       containers.set(engineId, {
         engineId, name: nameFor(id), state: "created",
-        labels: { ...labelsFor(id), "com.mindstone.sandbox.token": spec.tokenSha256, "com.mindstone.sandbox.image": knobs.imageId, "com.mindstone.sandbox.limits": canonicalLimits(spec.limits) },
+        labels: { ...labelsFor(id), "com.mindstone.sandbox.token": spec.tokenSha256, "com.mindstone.sandbox.image": knobs.imageId, "com.mindstone.sandbox.limits": canonicalLimits(spec.limits), "com.mindstone.sandbox.project": spec.project ? knobs.projectId : "none" },
         spec,
       });
       return { ok: true, containerId: engineId };
@@ -110,7 +112,7 @@ export async function startStubGuard(socketPath, options = {}) {
       };
     },
     removeOrphan() { return { ok: true, removed: false }; },
-    state() { return knobs.serving ? { ok: true, serving: true, ...(knobs.imageId ? { imageId: knobs.imageId } : {}) } : { ok: true, serving: false, reason: "the engine can't be used (stub)" }; },
+    state() { return knobs.serving ? { ok: true, serving: true, ...(knobs.imageId ? { imageId: knobs.imageId } : {}), ...(knobs.projectId ? { projectId: knobs.projectId } : {}) } : { ok: true, serving: false, reason: "the engine can't be used (stub)" }; },
   };
 
   async function handle(call) {

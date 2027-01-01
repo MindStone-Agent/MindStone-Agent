@@ -55,7 +55,7 @@ R10 the manager's project check is gone|FAIL MG8 project for a ua- id is refused
 R29 project for any ca- id|FAIL MG8 project for a second ca- id is refused (422 project_not_allowed)|sandbox/control/manager.mjs|  if (spec.project && (config.projectAgentSandboxId === "" {PIPE}{PIPE} id !== config.projectAgentSandboxId)) {|  if (spec.project && config.projectAgentSandboxId === "") {
 R29 the project agent is default without an approval|FAIL MG8 project for the project agent without a host approval is refused (422 project_not_allowed)|sandbox/control/manager.mjs|    projectAgentSandboxId: env.MINDSTONE_PROJECT_AGENT ? configuredAgentSandboxId(env.MINDSTONE_PROJECT_AGENT) : "",|    projectAgentSandboxId: configuredAgentSandboxId(env.MINDSTONE_PROJECT_AGENT {PIPE}{PIPE} "default"),
 R16 reuse whatever the token hash|FAIL MG6 a new token hash removes the sandbox and creates it again|sandbox/control/manager.mjs|      && container.labels["com.mindstone.sandbox.token"] === spec.tokenSha256\n|
-R16 reuse whatever the limits|FAIL MG7 new limits remove the sandbox and create it again|sandbox/control/manager.mjs|\n      && container.labels["com.mindstone.sandbox.limits"] === canonicalLimits(spec.limits);|;
+R16 reuse whatever the limits|FAIL MG7 new limits remove the sandbox and create it again|sandbox/control/manager.mjs|      && container.labels["com.mindstone.sandbox.limits"] === canonicalLimits(spec.limits)\n|
 R16 reuse whatever the image|FAIL MG7 another image (the guard's state) removes the sandbox and creates it again|sandbox/control/manager.mjs|      && container.labels["com.mindstone.sandbox.image"] === state.imageId\n|
 R16 a stopped container is reused|FAIL MG12 an exited container and its network are removed, then created again (never restarted)|sandbox/control/manager.mjs| && container.state === "running"\n|\n
 R16 what exists isn't removed first|FAIL MG12 an exited container and its network are removed, then created again (never restarted)|sandbox/control/manager.mjs|    if (containers.length > 0 {PIPE}{PIPE} networks.length > 0) await removeSandbox(id);|
@@ -86,6 +86,8 @@ egress is cut after the guard's removal|FAIL MG10 a removal the guard refuses st
 R8 an empty token file accepts an empty token|FAIL MG1 an empty token file: a request with no token is refused (401)|sandbox/control/manager.mjs|  if (token.length < 32) return false;\n|
 a guard call has no time limit|FAIL MG6 a guard that doesn't answer within its time: 504 guard_timeout|sandbox/control/manager.mjs|      req.setTimeout(timeoutMs, |      if (false) req.setTimeout(timeoutMs, 
 the guard's network ceiling isn't all_busy|FAIL MGC the guard's own network ceiling is answered all_busy (409)|sandbox/control/manager.mjs|  if (call === "createNetwork" && answer.error === "over_ceiling") return|  if (false) return
+R16 the project label isn't compared|FAIL MG7 folder A, then B approved: created again, with B's folder and not A's|sandbox/control/manager.mjs|\n      && typeof wantProject === "string" && container.labels["com.mindstone.sandbox.project"] === wantProject;|;
+R16 the expected project label is the container's own, not the guard's approval|FAIL MG7 folder A, then B approved: created again, with B's folder and not A's|sandbox/control/manager.mjs|    const wantProject = spec.project ? state.projectId : "none";|    const wantProject = spec.project ? containers[0]?.labels["com.mindstone.sandbox.project"] : "none";
 EOT
 
 killed=0

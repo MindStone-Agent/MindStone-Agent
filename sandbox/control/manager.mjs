@@ -10,8 +10,8 @@
 //   R9   only a ua- id (at most 40 characters) or a ca- id, before any guard call
 //   R10, R29  the project folder only for the configured agent the host approved, and only when it did
 //   R11  limits within the host's ceilings, and the in-memory folders within the memory rule; refused, never capped
-//   R16  a running sandbox is kept only with the same token hash, image and limits; anything else is removed and
-//        created again, never restarted
+//   R16  a running sandbox is kept only with the same token hash, image, limits and project folder (the guard's
+//        project label against its approval); anything else is removed and created again, never restarted
 //   R17 (the manager's half)  the egress proxy's network map gets an address only when it is inside the network's
 //        subnet and no other sandbox has it; an address already mapped is refused, never overwritten
 // Every action on one id runs in that id's queue, in order. A failed create removes what this request made, and only
@@ -308,11 +308,15 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
     const containers = listed.containers.filter(mine(id));
     const networks = listed.networks.filter(mine(id));
     const [container] = containers;
-    // R16: kept only running, alone, with the same token hash, image and limits.
+    // The project folder it must have been made with (contract version 3): the host's approval as the guard gives it,
+    // or none. A container made for another approval, with none, or before the label existed is not current.
+    const wantProject = spec.project ? state.projectId : "none";
+    // R16: kept only running, alone, with the same token hash, image, limits and project folder.
     const current = containers.length === 1 && networks.length === 1 && container.state === "running"
       && container.labels["com.mindstone.sandbox.token"] === spec.tokenSha256
       && container.labels["com.mindstone.sandbox.image"] === state.imageId
-      && container.labels["com.mindstone.sandbox.limits"] === canonicalLimits(spec.limits);
+      && container.labels["com.mindstone.sandbox.limits"] === canonicalLimits(spec.limits)
+      && typeof wantProject === "string" && container.labels["com.mindstone.sandbox.project"] === wantProject;
     if (current) {
       // Mapped at the address the guard gives now, or mapped again from the guard's list (a manager restart, a stale entry).
       const mappedAt = [...networkMap].find(([, owner]) => owner === id)?.[0];

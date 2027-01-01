@@ -219,6 +219,32 @@ try {
   stub.knobs.imageId = `sha256:${"b".repeat(64)}`;
   await post({ action: "remove", id: UA });
 
+  // --- MG7 (contract version 3): the project folder a running sandbox was made with is compared too. ---
+  stub.reset();
+  const paBody = (over = {}) => ensureBody(PA, { project: true, limits: clone(PA_LIMITS), ...over });
+  const paBox = () => [...stub.containers.values()].find((c) => c.labels["com.mindstone.sandbox.id"] === PA);
+  r = await post(paBody());
+  const firstPa = paBox();
+  r = await post(paBody());
+  check("MG7", "the same project folder: kept, not created again", r.json?.started === false && stub.named("createContainer").length === 1 && paBox()?.engineId === firstPa?.engineId, JSON.stringify(r.json));
+  stub.knobs.projectId = "native-linux:2049:999999";
+  stub.reset();
+  r = await post(paBody());
+  check("MG7", "folder A, then B approved: created again, with B's folder and not A's", r.json?.started === true && stub.named("remove").length === 1 && stub.named("createContainer").length === 1 && paBox()?.labels["com.mindstone.sandbox.project"] === "native-linux:2049:999999" && paBox()?.engineId !== firstPa?.engineId, JSON.stringify(r.json));
+  stub.reset();
+  r = await post(paBody({ project: false }));
+  check("MG7", "the project agent, then project false: created again, with no project folder", r.json?.started === true && stub.named("remove").length === 1 && stub.named("createContainer").at(-1)?.spec?.project === false && paBox()?.labels["com.mindstone.sandbox.project"] === "none", JSON.stringify(r.json));
+  stub.reset();
+  r = await post(paBody());
+  check("MG7", "project false, then the project agent again: created again, with the folder", r.json?.started === true && stub.named("remove").length === 1 && paBox()?.labels["com.mindstone.sandbox.project"] === "native-linux:2049:999999", JSON.stringify(r.json));
+  stub.knobs.projectId = "native-linux:2049:131074";
+  await post({ action: "remove", id: PA });
+  stub.reset();
+  stub.add(UA3, { labels: { "com.mindstone.sandbox.token": TOKEN, "com.mindstone.sandbox.image": stub.knobs.imageId, "com.mindstone.sandbox.limits": canonicalLimits(UA_LIMITS) } });
+  r = await post(ensureBody(UA3));
+  check("MG7", "a running sandbox with no project label (made before version 3) is created again", r.json?.started === true && stub.named("remove").length === 1, JSON.stringify(r.json));
+  await post({ action: "remove", id: UA3 });
+
   // --- MG8: the project folder only for the agent the host approved, and only when it did (R10, R29). ---
   stub.reset();
   r = await post(ensureBody(UA, { project: true, limits: clone(PA_LIMITS) }));
@@ -293,7 +319,7 @@ try {
   await post({ action: "remove", id: UA2 });
   stub.knobs.egress = "normal";
   stub.reset();
-  const kept = stub.add(UA3, { labels: { "com.mindstone.sandbox.token": TOKEN, "com.mindstone.sandbox.image": stub.knobs.imageId, "com.mindstone.sandbox.limits": canonicalLimits(UA_LIMITS) } });
+  const kept = stub.add(UA3, { labels: { "com.mindstone.sandbox.token": TOKEN, "com.mindstone.sandbox.image": stub.knobs.imageId, "com.mindstone.sandbox.limits": canonicalLimits(UA_LIMITS), "com.mindstone.sandbox.project": "none" } });
   r = await post(ensureBody(UA3));
   const keptNet = stub.networks.get(kept.networkId);
   check("MG10", "a running, current sandbox the map doesn't have yet is mapped from the guard's list", r.json?.started === false && main.map()[keptNet.egressAddress] === UA3, `${JSON.stringify(r.json)} ${JSON.stringify(main.map())}`);
@@ -336,13 +362,13 @@ try {
 
   // --- MG12: an exited container is removed with its network and created again, never restarted. ---
   stub.reset();
-  const old = stub.add(UA, { state: "exited", labels: { "com.mindstone.sandbox.token": TOKEN, "com.mindstone.sandbox.image": stub.knobs.imageId, "com.mindstone.sandbox.limits": canonicalLimits(UA_LIMITS) } });
+  const old = stub.add(UA, { state: "exited", labels: { "com.mindstone.sandbox.token": TOKEN, "com.mindstone.sandbox.image": stub.knobs.imageId, "com.mindstone.sandbox.limits": canonicalLimits(UA_LIMITS), "com.mindstone.sandbox.project": "none" } });
   r = await post(ensureBody(UA));
   const mine = [...stub.containers.values()].filter((c) => c.labels["com.mindstone.sandbox.id"] === UA);
   check("MG12", "an exited container and its network are removed, then created again (never restarted)", r.json?.started === true && stub.named("remove").length === 1 && !stub.containers.has(old.engineId) && !stub.networks.has(old.networkId) && mine.length === 1 && mine[0].state === "running", JSON.stringify(r.json));
   await post({ action: "remove", id: UA });
   stub.reset();
-  stub.add(UA, { state: "running", labels: { "com.mindstone.sandbox.token": TOKEN, "com.mindstone.sandbox.image": stub.knobs.imageId, "com.mindstone.sandbox.limits": canonicalLimits(UA_LIMITS) }, network: false });
+  stub.add(UA, { state: "running", labels: { "com.mindstone.sandbox.token": TOKEN, "com.mindstone.sandbox.image": stub.knobs.imageId, "com.mindstone.sandbox.limits": canonicalLimits(UA_LIMITS), "com.mindstone.sandbox.project": "none" }, network: false });
   r = await post(ensureBody(UA));
   check("MG12", "a running container without its network is created again", r.json?.started === true && stub.named("remove").length === 1, JSON.stringify(r.json));
   await post({ action: "remove", id: UA });
