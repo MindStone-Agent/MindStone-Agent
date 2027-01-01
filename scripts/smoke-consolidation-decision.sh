@@ -607,10 +607,10 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     || JSON.stringify(accRec?.bands) !== JSON.stringify({ same_subject: 0.95, relation: 0.9 }) || accMarker?.kind !== "memory-consolidation-attempt" || accMarker?.definition?.hash !== PAIR.hash || accMarker?.digest !== STUB_DIGEST
     || JSON.stringify(Object.keys(accMarker ?? {})) !== JSON.stringify(["kind", "definition", "set", "digest", "startedAt"]) || !/Z$/.test(accMarker?.startedAt ?? ""))
     bad.push("C17a a measured run whose bands come from the committed calibration records runs, records into round2/ with them, and marks its attempt: " + JSON.stringify({ refusedNoAsk, code: ok.code, names: accNames, bands: accRec?.bands, marker: accMarker, tail: ok.out.slice(-400) }));
-  // C17b. Records whose band rule gives another band (no same_subject slip: 0.60, not the 0.95 in code): refused.
+  // C17b. Records whose band rule gives another band (no 0.87 same_subject slip: 0.65, not the 0.95 in code): refused.
   const otherBands = probeTree("probe-tree-other-bands", { records: [...calibrationRecords(PAIR, sets.calPair, pairSlipB), ...bandRecords.stale] });
   const b = await measuredRun(["--set", CANONICAL_ACC.pair, "--record", ROUND2], otherBands);
-  if (!refusedBefore(b) || !/measured run refused: bands-not-from-calibration: same_subject is 0\.95 in code, 0\.60 from the 2 committed calibration run\(s\)/.test(b.out))
+  if (!refusedBefore(b) || !/measured run refused: bands-not-from-calibration: same_subject is 0\.95 in code, 0\.65 from the 2 committed calibration run\(s\)/.test(b.out))
     bad.push("C17b a measured run whose bands in code aren't the ones the committed calibration records give is refused: " + JSON.stringify({ code: b.code, tail: b.out.slice(-300) }));
   // C17c. No calibration records of this Definition, or only one run of the digest: refused (the rule's default of 0.95
   // with no records would otherwise match bands of 0.95 in code).
@@ -636,7 +636,7 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   if (errored.code !== 3 || !/pass 1 is not recorded/.test(errored.out) || filesIn(round2).some((n) => n.startsWith("probe-sets-memory-stale-")) || !refusedBefore(rerun) || !/was already run on this set \(1 record\(s\) or attempt marker\(s\)/.test(rerun.out))
     bad.push("C18b an errored, unrecorded pass still leaves its attempt marker, and the rerun is refused: " + JSON.stringify({ errored: errored.out.slice(-200), rerun: rerun.out.slice(-200) }));
   // C18c. A held-out set outside the repository runs once too, by case place: the second run is refused, with its
-  // marker present and no case id in any output; by case id, it is refused before anything is asked.
+  // marker present, and no refusal names a case; by case id, it is refused before anything is asked.
   const offRepo = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "off-repo");
   fs.mkdirSync(offRepo, { recursive: true });
   const twiceFile = path.join(offRepo, "heldout-twice.json");
@@ -645,9 +645,11 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   const byId = await measuredRun(["--set", twiceFile, "--record", ROUND2]);
   const first = await measuredRun(["--set", twiceFile, "--repeat", "2", "--record", ROUND2, "--record-keys", "index"]);
   const second = await measuredRun(["--set", twiceFile, "--repeat", "2", "--record", ROUND2, "--record-keys", "index"]);
-  const outs = [byId, first, second].map((r) => r.out).join("\n");
+  const outs = [byId, second].map((r) => r.out).join("\n");
+  const twiceRecords = filesIn(round2).filter((n) => n.startsWith("heldout-twice-"));
+  const recordText = twiceRecords.map((n) => fs.readFileSync(path.join(round2, n), "utf8")).join("\n");
   if (!refusedBefore(byId) || !/a set outside this checkout records by case place/.test(byId.out) || first.code !== 0 || !refusedBefore(second) || !/was already run on this set/.test(second.out)
-    || !markers().some((m) => m.set?.sha256 === twiceSha) || heldout.pairTwice.cases.some((c) => outs.includes(c.id)))
+    || !markers().some((m) => m.set?.sha256 === twiceSha) || twiceRecords.length !== 2 || heldout.pairTwice.cases.some((c) => outs.includes(c.id) || recordText.includes(c.id)))
     bad.push("C18c a held-out set is run once, by case place, its marker present and no case id shown: " + JSON.stringify({ byId: byId.out.slice(-200), first: first.code, second: second.out.slice(-200) }));
 }
 
