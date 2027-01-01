@@ -632,10 +632,11 @@ const recallFramings = () => {
 // digits after an optional sha256: prefix), so a recorded run names the weights it measured: the whole hex digest,
 // lowercase, without the prefix. "unknown" when it can't be read. The working note's line and the learning set's header
 // both use it.
-const listedDigest = async () => {
+// (Function declarations, so the cue probe above can call them.)
+async function listedDigest() {
   const reading = await readModelDigest({ baseUrl: base, model }, { timeoutMs: 10_000 });
   return reading.ok ? { digest: reading.digest } : { digest: "unknown", reason: reading.reason };
-};
+}
 // The working note's line names the digest's first 12 digits, as `ollama list` does.
 const modelDigest = async () => {
   const { digest } = await listedDigest();
@@ -644,7 +645,7 @@ const modelDigest = async () => {
 // What a recorded run measured, read in one place: the digest (listedDigest, with the reader's reason when it can't be
 // read), the server's version (the shared version reader, readModelServerVersion; null when it can't be read), and the
 // commit and whether the tracked tree is dirty (both null outside a git repo). The runner builds no server request.
-const gitTree = async () => {
+async function gitTree() {
   const { execFileSync } = await import("node:child_process");
   const { dirname } = await import("node:path");
   const { fileURLToPath } = await import("node:url");
@@ -658,8 +659,8 @@ const gitTree = async () => {
   const commit = git("rev-parse", "HEAD");
   const status = commit === null ? null : git("status", "--porcelain", "--untracked-files=no");
   return { commit, dirty: status === null ? null : status !== "" };
-};
-const runIdentity = async () => {
+}
+async function runIdentity() {
   const { digest, reason: digestReason } = await listedDigest();
   const version = await readModelServerVersion({ baseUrl: base }, { timeoutMs: 10_000 });
   const ollamaVersion = version.ok ? version.version : null;
@@ -671,7 +672,7 @@ const runIdentity = async () => {
     commit,
     dirty,
   };
-};
+}
 const showAnswers = (def, r) => def.questions.map((q) => { const a = r.answers[q.id]; return `${q.id}=${JSON.stringify(a.value)}${a.certain ? "" : "?"}(p=${a.probability.toFixed(3)})`; }).join(" ");
 
 // A learning record (--record; the measured-digest table's format): one pass, numbers only. The digest, commit and dirty
