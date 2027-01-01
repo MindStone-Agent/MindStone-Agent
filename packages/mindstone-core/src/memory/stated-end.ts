@@ -10,12 +10,15 @@
  * One rule: an end exists only where an end marker is followed directly by a date token, in a clause with no start word
  * and no recurrence. It reads fewer ends than the labeling rules state; a missed end can only cost a finding.
  * - The end markers: until, till, through, by (so "due by"), no later than, due on, ends or ending (on), expires or
- *   expiring (on); and a range, "from" a date token, then "to", "until", "till" or "through" a date token, which is
- *   the end.
+ *   expiring (on); a range, "from" a date token, then "to", "until", "till" or "through" a date token, which is the
+ *   end; and a range from a bare day, "from 11 to 13 March 2026": "to" or "until" a day and its month (with or without
+ *   a year), the left day smaller than the right one.
  * - The date tokens: an explicit date ("3 March 2026", "the 3rd of March", "March 3, 2026"; a date without a year is the
  *   first such date on or after the written day), today, tomorrow, this week and next week (the Sunday that ends the
  *   written day's week, or the week after; weeks start on Monday), this month and next month (the last day of the
- *   written day's month, or of the month after), and a weekday (the first such day on or after the written day).
+ *   written day's month, or of the month after), "the end of the month", "the end of this month" and "the end of next
+ *   month" (that month's last day), a weekday (the first such day on or after the written day), and "next Friday"
+ *   (that weekday in the week after the written day's week).
  * - The token must end where it stands: the end of the clause, a punctuation mark, or a word that doesn't start with a
  *   capital letter may follow it. A possessive or a capitalized word right after it ("by Monday's talk", "until this
  *   month's end", "hired by Monday Consulting", "ends on Friday Street") is no date.
@@ -28,8 +31,8 @@
  * - a date token with no end marker right before it ("on Friday", "on 3 March 2026", "booked for 7 January", "closed
  *   this month", "back tomorrow"), so an end stated only as an event's date, or as a bare period, is not read;
  * - a duration ("for the next ten days", "for 3 days");
- * - a marker followed by anything but a date token ("until next Friday", "until the end of the month", "due on
- *   payday", "from 8 to 15 June": "8" alone is no date token);
+ * - a marker followed by anything but a date token ("until the end of the week", "due on payday", "until further
+ *   notice"), and a range from a bare day that breaks its bounds ("from 9 to 5", "from 28 to 3 March");
  * - "to" with no "from" date token before it ("moved to 3 March");
  * - any clause with a start word ("starting", "as of", "since", "after", "from tomorrow", ...) or a recurrence (every,
  *   each, weekly, monthly, daily, yearly, annually, fortnightly, "per week" and the like, a plural weekday ("on
@@ -93,10 +96,24 @@ const RANGE_TO = /^\s+(?:to|until|till|through)\s+/;
 /** The start words: any of them anywhere in a clause means no end ("from" a date token is one too, see `startsIn`). */
 const START_WORDS = /\b(?:starting|starts|started|beginning|begins|began|since|after|as\s+of|effective|onwards?|from\s+now\s+on)\b/i;
 
+type DateToken = [RegExp, (m: RegExpExecArray, written: string) => string | undefined];
+/** A day and its month, with or without a year ("3 March 2026", "the 3rd of March"). */
+const DAY_MONTH = new RegExp(`^(?:the\\s+)?(\\d{1,2})(?:st|nd|rd|th)?(?:\\s+of)?\\s+(${MONTH})\\b(?:,?\\s+(\\d{4})\\b)?`);
+/** "the end of the month", "the end of this month" and "the end of next month": that month's last day. */
+const END_OF_MONTH_TOKENS: DateToken[] = [
+  [/^the\s+end\s+of\s+(?:the|this)\s+month\b/, (_m, written) => monthEnd(written)],
+  [/^the\s+end\s+of\s+next\s+month\b/, (_m, written) => monthEnd(addDays(monthEnd(written), 1))],
+];
+/** "next Friday": that weekday in the week after the written day's week (the later reading). */
+const NEXT_WEEKDAY_TOKENS: DateToken[] = [
+  [new RegExp(`^next\\s+(${WEEKDAY})\\b`), (m, written) => addDays(weekStart(written), 7 + weekdayNumber(m[1]!))],
+];
 /** The date tokens, each read from the start of the text after a marker. */
-const DATE_TOKENS: Array<[RegExp, (m: RegExpExecArray, written: string) => string | undefined]> = [
-  [new RegExp(`^(?:the\\s+)?(\\d{1,2})(?:st|nd|rd|th)?(?:\\s+of)?\\s+(${MONTH})\\b(?:,?\\s+(\\d{4})\\b)?`), (m, written) => (m[3] ? realDay(Number(m[3]), monthNumber(m[2]!), Number(m[1])) : forwardDate(written, monthNumber(m[2]!), Number(m[1])))],
+const DATE_TOKENS: DateToken[] = [
+  [DAY_MONTH, (m, written) => (m[3] ? realDay(Number(m[3]), monthNumber(m[2]!), Number(m[1])) : forwardDate(written, monthNumber(m[2]!), Number(m[1])))],
   [new RegExp(`^(${MONTH})\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?:,\\s*(\\d{4})\\b)?`), (m, written) => (m[3] ? realDay(Number(m[3]), monthNumber(m[1]!), Number(m[2])) : forwardDate(written, monthNumber(m[1]!), Number(m[2])))],
+  ...END_OF_MONTH_TOKENS,
+  ...NEXT_WEEKDAY_TOKENS,
   [/^today\b/, (_m, written) => written],
   [/^tomorrow\b/, (_m, written) => addDays(written, 1)],
   [/^this\s+week\b/, (_m, written) => addDays(weekStart(written), 6)],
@@ -149,6 +166,23 @@ function rangeEnds(clause: string, written: string): StatedEnd[] {
   return ends;
 }
 
+/**
+ * A range from a bare day: "from 11 to 13 March 2026". The end is the right side, a day and its month (with or without
+ * a year) that ends where it stands; the left day must be smaller than the right one ("from 28 to 3 March" is none).
+ */
+const DAY_RANGE = /\b[Ff]rom\s+(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+(?:to|until)\s+/g;
+function dayRangeEnds(clause: string, written: string): StatedEnd[] {
+  const ends: StatedEnd[] = [];
+  for (const from of clause.matchAll(DAY_RANGE)) {
+    const after = clause.slice((from.index ?? 0) + from[0].length);
+    const right = DAY_MONTH.exec(after);
+    if (!right || Number(from[1]) >= Number(right[1])) continue;
+    const end = dateToken(after, written);
+    if (end) ends.push({ day: end.day, words: `${from[0]}${end.words}` });
+  }
+  return ends;
+}
+
 /** Whether a clause holds a start: a start word anywhere, or "from" a date token that is no range's start. */
 function startsIn(clause: string): boolean {
   if (START_WORDS.test(clause)) return true;
@@ -173,6 +207,7 @@ export function statedEnds(text: string, written: string): StatedEnd[] {
       if (end) found.push({ day: end.day, words: `${marker[0]}${end.words}` });
     }
     found.push(...rangeEnds(clause, written));
+    found.push(...dayRangeEnds(clause, written));
   }
   return found;
 }
