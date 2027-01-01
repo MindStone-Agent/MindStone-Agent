@@ -160,6 +160,8 @@ export function createSandboxManagerClient(input: {
    * retains, which remove it when it isn't theirs to keep. The gateway's own client starts from the clock.
    */
   initialGeneration?: number;
+  /** How often the sweep and a retain run (default 2 minutes; the smoke shortens it). */
+  retainEveryMs?: number;
   audit?: Audit;
   log?: (line: string) => void;
   now?: () => number;
@@ -402,17 +404,29 @@ export function createSandboxManagerClient(input: {
       const gone = new Set([...listed(tokensDir), ...listed(credentialsDir), ...Object.keys(lists.agents).filter((id) => SANDBOX_ID_CA.test(id))].filter((id) => !keep.has(id)));
       if (gone.size === 0) return [];
       const agents = Object.fromEntries(Object.entries(lists.agents).filter(([id]) => !gone.has(id)));
-      if (Object.keys(agents).length !== Object.keys(lists.agents).length) input.egressLists.write({ ...lists, agents });
-      for (const id of gone) dropSecrets(id);
-      input.syncEgress?.();
+      let failure: unknown;
+      try {
+        if (Object.keys(agents).length !== Object.keys(lists.agents).length) input.egressLists.write({ ...lists, agents });
+        for (const id of gone) {
+          try { dropSecrets(id); } catch (error) { failure ??= error; }
+        }
+      } finally {
+        // The egress proxy's file follows whatever was removed, even when a step failed.
+        try { input.syncEgress?.(); } catch (error) { failure ??= error; }
+      }
+      if (failure) throw failure;
       return [...gone].sort();
     });
   }
 
   /** After a config write that removes an agent (CL5, CL6): the sweep, then a retain, before the write answers. */
   async function afterConfigWrite(options: { locked?: boolean } = {}): Promise<void> {
-    await sweep(options);
+    // The retain runs even when the sweep fails, so the removed agent's sandbox goes now; the sweep's failure is then
+    // reported to the caller, which logs it (the next periodic sweep tries again).
+    let sweepFailure: unknown;
+    try { await sweep(options); } catch (error) { sweepFailure = error; }
     await retain("config_write");
+    if (sweepFailure) throw sweepFailure;
   }
 
   /** The egress proxy's version 2 entries: every configured agent's sandbox that has a credential, with its effective list. */
@@ -432,7 +446,7 @@ export function createSandboxManagerClient(input: {
   let timer: NodeJS.Timeout | undefined;
   function start(): void {
     sweepThenRetain("start");
-    timer = setInterval(() => { sweepThenRetain("periodic"); }, RETAIN_EVERY_MS);
+    timer = setInterval(() => { sweepThenRetain("periodic"); }, input.retainEveryMs ?? RETAIN_EVERY_MS);
     timer.unref();
   }
   function stop(): void { if (timer) clearInterval(timer); }

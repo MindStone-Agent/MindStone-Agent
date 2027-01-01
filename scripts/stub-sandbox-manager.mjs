@@ -6,14 +6,20 @@
 //     MINDSTONE_SANDBOX_EGRESS_CREDENTIAL, a clean environment) for the id on its own loopback port, or keeps the one
 //     that runs when the token hash, the limits and the project flag are the same (R16), and answers as the manager
 //     does: { ok, id, address: "sbx-<id>", started, egress: true };
-//   - retain keeps the ids it names (a sandbox ensured with a generation at or above the retain's is kept too),
-//     stops the others' exec servers and answers { ok, removed, decided }; a generation not above the last one
-//     applied answers 409 stale, as the manager does;
+//   - retain keeps the ids it names, stops the others' exec servers and answers { ok, removed, decided }; a generation
+//     not above the last one applied answers 409 stale, as the manager does. The stale-generation rule is
+//     manager.mjs's own (retain: `created.get(id)?.generation >= generation` keeps it): a sandbox whose CREATING ensure
+//     carried a generation at or above the retain's is kept; an ensure that finds it running (started: false) leaves
+//     the generation it was created with. The manager's 3-minute ensure mark (marks, MARK_MS), which also keeps a
+//     sandbox just asked for, is not modelled: a row here sees the generation rule alone;
 //   - stop and remove stop the id's exec server.
 // Every request that reaches the route is recorded in order with its raw body (requests), every request the manager's
 // checks let through with the body it came in (calls), and the manager's own log line for each (lines).
 // Knobs: busy ({ running, cap }: ensure answers 409 all_busy with the manager's detail), unsupported (ensure answers
-// 503 engine_unsupported), delayMs (every answer waits), decided (the next retain's answer reports them, once).
+// 503 engine_unsupported), delayMs (every answer waits), decided (the next retain's answer reports them, once),
+// address (an ensure answers this address instead of sbx-<id>).
+// drop(id) stops an id's exec server as if it had never run (so the next ensure creates it, with its generation);
+// setLastGeneration(n) makes n the last retain applied (so a retain not above it is answered 409 stale).
 // urlFor(id, address) maps "sbx-<id>" to the id's exec server (the gateway's client takes it as its urlFor).
 import { spawn } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -61,7 +67,7 @@ export async function startStubManager({ port, tokenFile, workDir, execPorts = [
   const calls = []; // every request the manager's checks let through: { n, action, id, body, raw, answer }
   const lines = []; // the manager's own log line per request, parsed
   const problemsSeen = []; // exec servers that wouldn't start, and why
-  const knobs = { busy: null, unsupported: false, delayMs: 0, decided: [] };
+  const knobs = { busy: null, unsupported: false, delayMs: 0, decided: [], address: null };
   let lastGeneration = -1;
   let current; // the raw body of the request whose "end" is being handled (act runs synchronously inside it)
 
@@ -179,7 +185,7 @@ export async function startStubManager({ port, tokenFile, workDir, execPorts = [
         answer = [200, { ok: true, removed: removed.sort(), decided: knobs.decided.splice(0) }];
       } else if (request.action === "ensure") {
         const result = await inQueue(request.id, () => ensure(request));
-        answer = [200, { ok: true, id: result.id, address: `sbx-${result.id}`, started: result.started, egress: true }];
+        answer = [200, { ok: true, id: result.id, address: knobs.address ?? `sbx-${result.id}`, started: result.started, egress: true }];
       } else {
         const box = boxes.get(request.id);
         const had = Boolean(box && !box.exited);
@@ -241,7 +247,16 @@ export async function startStubManager({ port, tokenFile, workDir, execPorts = [
     workspaceFor(id) { return boxes.get(id)?.workspace ?? join(workDir, "sbx", id, "workspace"); },
     /** A second gateway client in the same process starts its generations again from its own clock: a fresh manager start for the stub. */
     resetGeneration() { lastGeneration = -1; },
-    resetKnobs() { knobs.busy = null; knobs.unsupported = false; knobs.delayMs = 0; knobs.decided.splice(0); },
+    /** The last retain applied is n: a retain whose generation isn't above it is answered 409 stale. */
+    setLastGeneration(n) { lastGeneration = n; },
+    /** The id's exec server stopped and forgotten, in its queue: the next ensure creates it anew, with its generation. */
+    async drop(id) {
+      const box = boxes.get(id);
+      if (!box) return;
+      await inQueue(id, () => stopBox(box));
+      boxes.delete(id);
+    },
+    resetKnobs() { knobs.busy = null; knobs.unsupported = false; knobs.delayMs = 0; knobs.decided.splice(0); knobs.address = null; },
     async close() {
       // Kept-alive connections would hold close() open: they go first.
       const closed = new Promise((resolve) => httpServer.close(() => resolve()));

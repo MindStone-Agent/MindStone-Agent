@@ -34,4 +34,10 @@ if ! grep -qF "PASS: the gateway's per-agent sandbox client keeps each configure
   echo "Agent sandbox gateway smoke test failed: no pass line."
   exit 1
 fi
-echo "Agent sandbox gateway smoke test passed."
+# A leg that couldn't run here printed SKIP: the pass says how many, so it never reads as covering them.
+skipped="$(grep -c '^SKIP ' <<<"${out}" || true)"
+if [[ "${skipped}" -gt 0 ]]; then
+  echo "Agent sandbox gateway smoke test passed. ${skipped} legs were skipped (the SKIP lines above) and are not covered by this pass."
+else
+  echo "Agent sandbox gateway smoke test passed."
+fi

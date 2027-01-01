@@ -10,7 +10,8 @@
 // Rows (each prints "ok <ROW> <text>" or "FAIL <ROW> <text>: <detail>"; a leg that can't run here prints SKIP, never ok):
 //   GW9   configuredAgentSandboxId against every entry of sandbox/control/ca-test-vector.json (computed independently).
 //   VA    validateMindStoneConfig: maxRunning 1 and the ceiling (12, set for the run) accepted, 0 and 13 refused;
-//         idleMinutes and userIdleMinutes 0 and 10080 accepted, -1, 10081 and 1.5 refused.
+//         idleMinutes and userIdleMinutes 0 and 10080 accepted, -1, 10081 and 1.5 refused; with `before`, a stored 12
+//         left as it was under a ceiling lowered to 8 gives no issue, and 12 changed from 4 still does.
 //   NI    "per-agent mode not installed": sandboxManagerFromEnv without the URL or the token file, agentSandboxDoctor,
 //         and the core doctor's line.
 //   GW7   guardInbound: on an injected server every connection's local address is judged as it arrives; a real http
@@ -23,34 +24,53 @@
 //   EG    a new credential reaches syncEgress (and perAgent lists it) before its ensure reaches the manager; perAgent
 //         carries each agent's credential hash and its effective list; the tools are told the agent's own list.
 //   GW5   a turn whose store is helper's, naming default everywhere else it can, uses helper's sandbox (R22).
-//   LZ    building the turn sends no ensure; the first tool call one; later calls none; all_busy fails that call with
-//         the sentence, and the next call asks again.
+//   LZ    building the turn sends no ensure and takes no lease (checked after a 400 ms wait); the first tool call one;
+//         later calls none; all_busy fails that call with the sentence, and the next call asks again.
+//   AD    an ensure answered with an address other than sbx-<id> fails the tool call and is recorded as a refusal.
 //   LS    a running turn's id is in a retain's leased; after turnEnd a retain is sent without it; with shell tools Off
 //         and a lease held, leased is still a subset of ids (the manager refuses anything else).
 //   LM    a ca- ensure sends commandTimeoutSeconds 1800 and the host's .env limits; the tools keep the config's timeout.
 //   RT    a retain at start; every configured agent's ca- id; generation +1 per retain; an ensure carries the current
 //         generation; idle from idleMinutes and userIdleMinutes (defaults 0 and 30; 0 and 10080 sent as given).
 //   AU    sandbox_started, sandbox_refused with its code, and a retain answer's decided idle stop as sandbox_removed.
+//   AF    an audit callback that throws never fails a turn's ensure, a turn's end or a retain, and is logged; a retain
+//         whose own work throws (the config loader, once) resolves, is logged, and the next retain is sent.
+//   RF    a retain answered 409 stale and one that fails at the network are logged and recorded, and the next trigger
+//         sends a retain the manager takes.
 //   P7i   shell tools Off: a retain with no ids, nothing swept; On again: every approval and file still there.
 //   P7ii  an agent removed from the config loses its files and entry; the other keeps its; a ua- entry is untouched.
 //   CL6   afterConfigWrite has swept and retained when it resolves; live: PATCH /admin/config/agents on a real gateway.
 //   P7iii a config that can't be read: no retain, no sweep; a lists file that can't be read: no sweep; Off (an empty set
 //         on purpose) sends a retain with [], a failed read sends none.
 //   P7iv  over 500 configured agents: no retain, overLimit in the state file, the doctor warns.
+//   SW    an agent removed from the config file by hand (no afterConfigWrite): a client's start() sweeps its token,
+//         credential and egress entry, and its retain at start keeps only the agents the file still names.
 //   CL5   the Agents page's DELETE (handleAdminAgentsWrite, the gateway's own lock binding) runs the sweep and a retain
 //         before it answers; live: DELETE /admin/agents/<id> on a real gateway.
 //   GW8   the project agent (MINDSTONE_PROJECT_DIR and MINDSTONE_PROJECT_AGENT=default in the client's environment):
 //         project:true and /workspace/project for default; helper project:false, its own folder, and its command
 //         succeeds; MINDSTONE_PROJECT_DIR alone gives every turn project:false (R29).
-//   DR3   the doctor sends no ensure by default and reports from the state file; with `live` it sends one; the CLI's
-//         `mindstone doctor` without and with --sandbox-live.
+//   ID    through installSandboxManagerClient and piSessionRunnerOptions: with routing.defaultAgentId main, a main turn
+//         uses default's sandbox, and MINDSTONE_PROJECT_AGENT=main makes it the project turn; an id that isn't a
+//         configured agent gets no sandbox tools (never the shared sandbox); a User store gets no per-agent sandbox.
+//   DR3   the doctor sends no ensure by default and reports from the state file; with `live` it sends one, and none
+//         while shell tools are Off; a sandbox doctor's client (generation 0) started is removed by the gateway's next
+//         retain that doesn't keep it (and, as a control, one started from the clock is kept); the CLI's
+//         `mindstone doctor` without and with --sandbox-live (run as a child the smoke awaits, so the stub keeps serving),
+//         the same pin through the CLI, and --sandbox-live with shell tools Off.
 //   DR2   a state file whose last ensure was refused engine_unsupported fails sandbox.agents.
-//   DR1   400 with the right token and an empty body: pass; 401: fail; nothing listening: fail.
+//   DR1   400 with the right token and an empty body: pass; 401: fail; nothing listening: fail; the manager's address
+//         with a token file that can't be read: installed, sandbox.manager fails, gateway.inbound checked.
+//   EG    (doctor) sandbox.egress passes on a version 2 egress file and fails on a version 1 file.
 //   CR    the credential and the token differ, are 0600 in folders of 0700; neither is in a log line, an audit event,
 //         the state file (0600), or a body the manager got, except the token's hash and the credential as egressCredential.
-//   RUN   every request the clients sent passed the manager's own checks; every exec server came up; no stray rejection.
+//   RUN   every request the clients sent passed the manager's own checks (RF's one stale retain aside); every exec
+//         server came up; no stray rejection.
+//   CF    (live) a cleanup that fails after a config write (a token "file" that is a folder): the PATCH and the DELETE
+//         still answer 200, the DELETE still audits agent_removed, and each failure is logged.
+// A leg that prints SKIP is counted, and the PASS line says how many were skipped.
 // Ports: MINDSTONE_SMOKE_PORT_BASE + 101 to + 114 (the .sh checks them free first).
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -92,7 +112,9 @@ let failed = 0;
 const ok = (row, what) => { rows += 1; console.log(`ok ${row} ${what}`); };
 const fail = (row, what, detail) => { rows += 1; failed += 1; console.log(`FAIL ${row} ${what}${detail ? `: ${String(detail).replace(/\s+/g, " ").slice(0, 700)}` : ""}`); };
 const check = (row, what, cond, detail) => (cond ? ok(row, what) : fail(row, what, typeof detail === "function" ? detail() : detail));
-const skip = (row, what, why) => console.log(`SKIP ${row} ${what}: ${why}`);
+// Every SKIP is counted: the PASS line says how many legs didn't run, so a pass never reads as covering them.
+let skipped = 0;
+const skip = (row, what, why) => { skipped += 1; console.log(`SKIP ${row} ${what}: ${why}`); };
 const section = async (row, fn) => {
   try { await fn(); } catch (error) { fail(row, "(the row stopped on an error)", error instanceof Error ? error.stack : String(error)); }
   remember();
@@ -119,6 +141,9 @@ const SECRET = /^[A-Za-z0-9_-]{43}$/;
 const TOKENS = join(RUNTIME, "sandbox-tokens");
 const CREDENTIALS = join(RUNTIME, "sandbox-credentials");
 const STATE_FILE = join(RUNTIME, "sandbox-manager-state.json");
+const readState = () => { try { return JSON.parse(readText(STATE_FILE) ?? "{}"); } catch { return {}; } };
+// The manager's log lines of requests a row had refused on purpose (RF's stale retain): RUN doesn't count them.
+const refusedOnPurpose = new Set();
 const secretOf = (dir, id) => readText(join(dir, id))?.trim();
 const filesOf = (ids) => ids.map((id) => [id, secretOf(TOKENS, id) ?? null, secretOf(CREDENTIALS, id) ?? null]);
 
@@ -190,14 +215,21 @@ const writeLists = (lists) => { rmSync(LISTS_PATH, { force: true }); core.writeS
 const logs = [];
 const audits = [];
 const syncs = [];
-function makeClient(extraEnv = {}) {
+// RF: the next `failFetches` requests a client makes fail at the network, before they leave (as undici's "fetch failed").
+let failFetches = 0;
+const clientFetch = (url, init) => {
+  if (failFetches > 0) { failFetches -= 1; return Promise.reject(new TypeError("fetch failed (refused by the smoke before it left)")); }
+  return fetch(url, init);
+};
+/** `over` replaces any of the inputs below (AF: an audit that throws, a config loader that throws). */
+function makeClient(extraEnv = {}, over = {}) {
   const client = gw.createSandboxManagerClient({
     manager: { url: stub.url, tokenFile: managerTokenFile },
     runtimeDir: RUNTIME,
     loadConfig,
     egressLists: { read: () => core.readSandboxEgress(DATA), write: (lists) => { core.writeSandboxEgress(DATA, lists); }, lock: (fn) => withAdminWriteLock(fn) },
     env: { ...HOST_ENV, ...extraEnv },
-    fetchImpl: fetch,
+    fetchImpl: clientFetch,
     urlFor: (id, address) => stub.urlFor(id, address),
     // The egress proxy's file would be written here: what it would get, and how many requests the manager had by then.
     syncEgress: () => {
@@ -208,6 +240,7 @@ function makeClient(extraEnv = {}) {
     },
     audit: (event) => audits.push(event),
     log: (line) => logs.push(line),
+    ...over,
   });
   return client;
 }
@@ -275,10 +308,13 @@ async function execFetch(url, init, label) {
   return fetch(url, { ...init, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
 }
 
-/** One owner turn of a configured agent, as the gateway builds it: the runner's options, then the turn's tools. */
+/**
+ * One owner turn of an agent, as the gateway builds it: the runner's options, then the turn's tools. `paths` in extra
+ * gives the turn's store as is (ID: a User store); otherwise it is resolved from the agent id, as the gateway does.
+ */
 function turn(agentId, sessionKey, extra = {}) {
-  const { label = `${agentId}:${sessionKey}`, ...info } = extra;
-  const resolved = core.tryPathsForAgent(agentId, { config });
+  const { label = `${agentId}:${sessionKey}`, paths: givenPaths, ...info } = extra;
+  const resolved = givenPaths ? { ok: true, paths: givenPaths } : core.tryPathsForAgent(agentId, { config });
   let options;
   let tools = {};
   let error;
@@ -350,6 +386,22 @@ try {
         const issues = refused({ [key]: value }, key);
         check("VA", `sandbox.${key} ${value} is ${accepted ? "accepted" : "refused"}`, (issues.length === 0) === accepted, issues.join("; ") || "no issue");
       }
+    }
+    // A stored value the write leaves as it was is never held against it: the host's ceiling (read at each call) is
+    // lowered to 8 under a stored 12. The same next config without `before` gets the issue (so the ceiling is live), and
+    // 12 changed from 4 gets it too: only the comparison with `before` tells the two 12s apart.
+    process.env.MINDSTONE_SANDBOX_MAX_RUNNING = "8";
+    try {
+      const before = { memory: { learning: { enabled: false } }, sandbox: { maxRunning: 12 } };
+      const next = { memory: { learning: { enabled: true } }, sandbox: { maxRunning: 12 } };
+      const sandboxIssues = (issues) => issues.filter((issue) => issue.startsWith("sandbox."));
+      const kept = sandboxIssues(core.validateMindStoneConfig(next, { before }));
+      const bare = sandboxIssues(core.validateMindStoneConfig(next));
+      const changed = sandboxIssues(core.validateMindStoneConfig(next, { before: { ...before, sandbox: { maxRunning: 4 } } }));
+      check("VA", "a write that changes only another section, with sandbox.maxRunning 12 stored and the ceiling lowered to 8, gives no sandbox issue", kept.length === 0 && bare.some((issue) => issue.startsWith("sandbox.maxRunning ")), JSON.stringify({ kept, bare }));
+      check("VA", "changing sandbox.maxRunning to 12 from 4, over the ceiling of 8, still gives the issue", changed.some((issue) => issue.startsWith("sandbox.maxRunning ")), JSON.stringify(changed));
+    } finally {
+      process.env.MINDSTONE_SANDBOX_MAX_RUNNING = "12";
     }
   });
 
@@ -515,7 +567,12 @@ try {
   await section("LZ", async () => {
     const mark = stub.calls.length;
     const L = turn("helper", "agent:helper:lazy", { label: "lz" });
-    check("LZ", "building the turn's options and its tools sends no ensure", Boolean(L.tools.bash) && ensuresSince(mark).length === 0, `${ensuresSince(mark).length} ensures`);
+    // A start when the tools are built would have taken its lease and sent its ensure within milliseconds (helper's
+    // sandbox runs; the stub answers at once). After 400 ms, only the lazy resolve in createSandboxOperations leaves no
+    // ensure recorded and the id out of the state file's leased.
+    await sleep(400);
+    const lzLeased = readState().leased ?? [];
+    check("LZ", "building the turn's options and its tools sends no ensure", Boolean(L.tools.bash) && ensuresSince(mark).length === 0 && !lzLeased.includes(CA_HELPER), `${ensuresSince(mark).length} ensures; leased ${JSON.stringify(lzLeased)}`);
     const first = await run(L.tools.bash, { command: "true" });
     check("LZ", "the first tool call sends one ensure", first.ok && ensuresSince(mark).length === 1, `${first.text}; ${ensuresSince(mark).length} ensures`);
     const second = await run(L.tools.bash, { command: "true" });
@@ -535,6 +592,24 @@ try {
     const again = await run(Z.tools.bash, { command: "echo again" });
     check("LZ", "after a refused ensure the next tool call asks again (and succeeds)", again.ok && again.text.includes("again") && ensuresSince(busyMark).length === 2, `${again.text}; ${ensuresSince(busyMark).length} ensures`);
     Z.end();
+    await settle();
+  });
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // AD: the manager's answer names the sandbox's address, and only sbx-<id> is taken. The stub's urlFor refuses any other
+  // address too, so the row reads the gateway's own outcome: its sentence, and its state file recording a refusal
+  // (http_200), which only the check in ensure gives; without it the state file says "ok" and the stub's error surfaces.
+  await section("AD", async () => {
+    const mark = stub.calls.length;
+    stub.knobs.address = "sbx-ca-00000000000000000000";
+    const T = turn("helper", "agent:helper:address", { label: "ad" });
+    const result = await run(T.tools.bash, { command: "echo reached" });
+    stub.knobs.address = null;
+    const last = readState().lastEnsure?.[CA_HELPER];
+    check("AD", "an ensure answered with an address other than sbx-<id> fails the tool call, recorded as a refusal", ensuresSince(mark, CA_HELPER).length === 1 && !result.ok && result.text.startsWith("The agent's sandbox can't be started (http_200)") && last?.outcome === "http_200", JSON.stringify({ text: result.text, last }));
+    const again = await run(T.tools.bash, { command: "echo reached" });
+    check("AD", "control: answered with sbx-<id>, the next tool call asks again and succeeds", again.ok && again.text.includes("reached") && ensuresSince(mark, CA_HELPER).length === 2, again.text);
+    T.end();
     await settle();
   });
 
@@ -630,6 +705,80 @@ try {
     await main.retain("smoke");
     check("AU", "the next retain (nothing decided) audits no removal", !audits.slice(mark2).some((e) => e.action === "sandbox_removed" && e.reason === "idle"), JSON.stringify(audits.slice(mark2)));
     check("AU", "audit events carry the action, the id and a code or reason only", audits.length > 0 && audits.every((e) => Object.keys(e).every((key) => ["action", "id", "code", "reason"].includes(key))), JSON.stringify(audits.slice(0, 5)));
+  });
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // AF: an audit entry that can't be written (a full or read-only data volume: the callback throws). Only the guard around
+  // the audit call keeps a turn's ensure from failing with it (the ensure audits sandbox_started: helper's sandbox is
+  // dropped first so the ensure creates it). The turn's end and a retain audit a removal the answer reports (decided),
+  // so they call it too; the turn's end retain runs unawaited, so a rejection there is the RUN row's unhandledRejection.
+  await section("AF", async () => {
+    const auditFails = use(makeClient({}, { audit: () => { const error = new Error("the audit file can't be written"); error.code = "EROFS"; throw error; } }));
+    try {
+      await stub.drop(CA_HELPER);
+      const logMark = logs.length;
+      const mark = stub.calls.length;
+      const T = turn("helper", "agent:helper:audit", { label: "af" });
+      const result = await run(T.tools.bash, { command: "echo audited" });
+      const started = ensuresSince(mark, CA_HELPER)[0]?.answer?.[1]?.started === true;
+      check("AF", "a turn's ensure whose audit entry can't be written still succeeds, and the entry is logged as not written", started && result.ok && result.text.includes("audited") && logs.slice(logMark).some((line) => line.includes("a sandbox audit entry wasn't written (EROFS)")), JSON.stringify({ started, text: result.text, logs: logs.slice(logMark) }));
+      stub.knobs.decided.push({ id: CA_GHOST, reason: "idle" });
+      const endMark = stub.calls.length;
+      const endLogs = logs.length;
+      let threw;
+      try { T.end(); } catch (error) { threw = error; }
+      await waitFor(() => retainsSince(endMark).some((c) => c.answer?.[0] === 200), 5000);
+      await settle();
+      const endRetain = retainsSince(endMark).find((c) => c.answer?.[0] === 200 && c.answer[1].decided.some((d) => d.id === CA_GHOST));
+      check("AF", "the turn's end, whose retain audits a removal that can't be written, neither throws nor rejects, and the entry is logged as not written", threw === undefined && Boolean(endRetain) && logs.slice(endLogs).some((line) => line.includes("a sandbox audit entry wasn't written (EROFS)")), JSON.stringify({ threw: String(threw ?? ""), sent: retainsSince(endMark).map((c) => c.answer), logs: logs.slice(endLogs) }));
+      stub.knobs.decided.push({ id: CA_GHOST, reason: "idle" });
+      const retainLogs = logs.length;
+      const outcome = await auditFails.retain("smoke").then(() => "resolved", (error) => `rejected: ${error instanceof Error ? error.message : String(error)}`);
+      check("AF", "a retain whose audit entry can't be written resolves, and the entry is logged as not written", outcome === "resolved" && logs.slice(retainLogs).some((line) => line.includes("a sandbox audit entry wasn't written (EROFS)")), JSON.stringify({ outcome, logs: logs.slice(retainLogs) }));
+
+      // A retain whose own work throws (the config loader, once). Only the catch in retain's run makes it resolve and
+      // log; without it, it rejects, and `retaining` keeps the rejected promise, so the next retain is never sent.
+      let throwOnce = true;
+      const loaderThrows = makeClient({}, { loadConfig: () => { if (throwOnce) { throwOnce = false; throw new Error("the smoke's config loader threw"); } return loadConfig(); } });
+      const throwLogs = logs.length;
+      const first = await loaderThrows.retain("smoke").then(() => "resolved", (error) => `rejected: ${error instanceof Error ? error.message : String(error)}`);
+      const nextMark = stub.calls.length;
+      const second = await Promise.race([loaderThrows.retain("smoke").then(() => "resolved", (error) => `rejected: ${error instanceof Error ? error.message : String(error)}`), sleep(10_000).then(() => "still pending")]);
+      check("AF", "a retain whose work throws resolves, is logged, and the next retain is sent", first === "resolved" && logs.slice(throwLogs).some((line) => line.includes("sandbox retain (smoke) failed: the smoke's config loader threw")) && second === "resolved" && retainsSince(nextMark).some((c) => c.answer?.[0] === 200), JSON.stringify({ first, second, sent: retainsSince(nextMark).map((c) => c.answer?.[0]), logs: logs.slice(throwLogs) }));
+    } finally {
+      // helper's sandbox was created here with this client's generation: dropped, so main's next ensure makes its own.
+      await stub.drop(CA_HELPER);
+      use(main);
+    }
+  });
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // RF: the manager refuses a retain as stale (the stub is told a last generation far above main's), and a retain fails
+  // at the network (the client's fetch refused before it leaves). Each is logged and recorded in the state file, and
+  // the next trigger sends a retain the manager takes.
+  await section("RF", async () => {
+    const lineMark = stub.lines.length;
+    stub.setLastGeneration(Number.MAX_SAFE_INTEGER);
+    const mark = stub.calls.length;
+    const logMark = logs.length;
+    await main.retain("smoke");
+    stub.resetGeneration();
+    for (const line of stub.lines.slice(lineMark)) if (line.outcome === "stale") refusedOnPurpose.add(line);
+    const stale = readState().lastRetain;
+    check("RF", "a retain answered 409 stale is logged and recorded as stale", retainsSince(mark).length === 1 && refusedOnPurpose.size === 1 && stale?.outcome === "stale" && logs.slice(logMark).some((line) => line.includes("sandbox retain (smoke) refused: stale")), JSON.stringify({ sent: retainsSince(mark).length, stale, logs: logs.slice(logMark) }));
+    const mark2 = stub.calls.length;
+    await main.retain("smoke");
+    check("RF", "after a stale answer, the next retain is sent and taken", retainsSince(mark2).length === 1 && retainsSince(mark2)[0].answer?.[0] === 200 && readState().lastRetain?.outcome === "ok", JSON.stringify(retainsSince(mark2).map((c) => c.answer)));
+    failFetches = 1;
+    const mark3 = stub.calls.length;
+    const logMark3 = logs.length;
+    await main.retain("smoke");
+    const unreachable = readState().lastRetain;
+    check("RF", "a retain that fails at the network is logged and recorded as unreachable", failFetches === 0 && retainsSince(mark3).length === 0 && unreachable?.outcome === "unreachable" && logs.slice(logMark3).some((line) => line.includes("sandbox retain (smoke) failed: the sandbox manager didn't answer")), JSON.stringify({ failFetches, unreachable, logs: logs.slice(logMark3) }));
+    failFetches = 0;
+    const mark4 = stub.calls.length;
+    await main.retain("smoke");
+    check("RF", "after a network failure, the next retain is sent and taken", retainsSince(mark4).length === 1 && retainsSince(mark4)[0].answer?.[0] === 200 && readState().lastRetain?.outcome === "ok", JSON.stringify(retainsSince(mark4).map((c) => c.answer)));
   });
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -738,6 +887,45 @@ try {
   });
 
   // ---------------------------------------------------------------------------------------------------------------
+  // SW: a hand edit on the host removes helper from the config file; nothing goes through the gateway, so no
+  // afterConfigWrite runs. Only the sweep at start (start() runs it, then the retain; the 2-minute timer does the same)
+  // removes helper's token, credential and egress entry: the retain at start alone would leave them.
+  await section("SW", async () => {
+    setConfig(baseConfig());
+    writeLists(LISTS());
+    if (!secretOf(TOKENS, CA_HELPER) || !secretOf(CREDENTIALS, CA_HELPER)) await main.ensure(CA_HELPER).catch(() => undefined);
+    const had = filesOf([CA_HELPER])[0];
+    const hadEntry = Object.hasOwn(readLists().agents, CA_HELPER);
+    setConfig(baseConfig({ agents: { default: { id: "default" } } }));
+    const fresh = use(makeClient());
+    const mark = stub.calls.length;
+    fresh.start();
+    const gone = () => !existsSync(join(TOKENS, CA_HELPER)) && !existsSync(join(CREDENTIALS, CA_HELPER)) && !Object.hasOwn(readLists().agents, CA_HELPER);
+    const swept = await waitFor(() => gone() && retainsSince(mark).length > 0, 10_000);
+    fresh.stop();
+    main = fresh;
+    check("SW", "a client's start sweeps an agent removed from the config by hand: its token, credential and egress entry are gone", Boolean(had[1] && had[2]) && hadEntry && swept && gone(), JSON.stringify({ had: [Boolean(had[1]), Boolean(had[2]), hadEntry], token: existsSync(join(TOKENS, CA_HELPER)), credential: existsSync(join(CREDENTIALS, CA_HELPER)), entry: Object.hasOwn(readLists().agents, CA_HELPER) }));
+    check("SW", "and its retain at start keeps only the agents the file still names", same(retainsSince(mark)[0]?.body.ids, [CA_DEFAULT]), JSON.stringify(retainsSince(mark)[0]?.body));
+    // SW, the periodic tick (2 minutes in the gateway; 300 ms here): a hand edit made after start is swept on a later
+    // tick, with no start and no afterConfigWrite. Without the sweep on the tick, helper's files would stay.
+    setConfig(baseConfig());
+    writeLists(LISTS());
+    await main.ensure(CA_HELPER).catch(() => undefined);
+    const tickMark = stub.calls.length;
+    const ticking = use(makeClient({}, { retainEveryMs: 300 }));
+    ticking.start();
+    await waitFor(() => retainsSince(tickMark).length > 0, 10_000);
+    const keptAfterStart = Boolean(secretOf(TOKENS, CA_HELPER)) && Boolean(secretOf(CREDENTIALS, CA_HELPER)) && Object.hasOwn(readLists().agents, CA_HELPER);
+    setConfig(baseConfig({ agents: { default: { id: "default" } } }));
+    const tickSwept = await waitFor(gone, 10_000);
+    ticking.stop();
+    main = ticking;
+    check("SW", "the periodic sweep removes an agent taken out of the config by hand after start (its token, credential and egress entry)", keptAfterStart && tickSwept, JSON.stringify({ keptAfterStart, token: existsSync(join(TOKENS, CA_HELPER)), entry: Object.hasOwn(readLists().agents, CA_HELPER) }));
+    setConfig(baseConfig());
+    writeLists(LISTS());
+  });
+
+  // ---------------------------------------------------------------------------------------------------------------
   // CL5 (in process): the Agents page's DELETE through handleAdminAgentsWrite with the gateway's own lock binding, and
   // the hook index.ts gives it. Only the route awaiting sandboxAfterRemoval has these done before it answers.
   await section("CL5", async () => {
@@ -813,7 +1001,7 @@ try {
     await run(D2.tools.bash, { command: "true" });
     await run(H2.tools.bash, { command: "true" });
     const sent = ensuresSince(mark2);
-    check("GW8", "with MINDSTONE_PROJECT_DIR and no MINDSTONE_PROJECT_AGENT, every turn sends project:false and has no project", sent.length === 2 && sent.every((c) => c.body.project === false) && D2.sandbox?.project === undefined && H2.sandbox?.project === undefined && loose.projectAgentId === undefined, JSON.stringify({ sent: sent.map((c) => [c.id, c.body.project]), d: D2.sandbox?.project, h: H2.sandbox?.project }));
+    check("GW8", "with MINDSTONE_PROJECT_DIR and no MINDSTONE_PROJECT_AGENT, every turn sends project:false and has no project", sent.length === 2 && sent.every((c) => c.body.project === false) && D2.sandbox?.project === undefined && H2.sandbox?.project === undefined && loose.projectIdFor(config) === undefined, JSON.stringify({ sent: sent.map((c) => [c.id, c.body.project]), d: D2.sandbox?.project, h: H2.sandbox?.project }));
     D2.end();
     H2.end();
     await settle();
@@ -822,8 +1010,54 @@ try {
   });
 
   // ---------------------------------------------------------------------------------------------------------------
-  // DR3: the doctor starts no sandbox unless asked. Only the `live` option (the CLI's --sandbox-live) sends an ensure.
+  // ID: which configured agent a turn's sandbox is for, through installSandboxManagerClient and piSessionRunnerOptions.
+  await section("ID", async () => {
+    const CA_MAIN = contractSandboxId("main");
+    try {
+      // routing.defaultAgentId names default's alias: a connector turn runs as "main", a Console turn as "default". Only
+      // sandboxAgentName makes both one sandbox; agents.main is configured, so without it "main" gets its own (CA_MAIN).
+      setConfig({ ...baseConfig({ agents: { default: { id: "default" }, main: { id: "main" }, helper: { id: "helper" } } }), routing: { defaultAgentId: "main" } });
+      use(makeClient({ MINDSTONE_PROJECT_DIR: PROJECT_DIR, MINDSTONE_PROJECT_AGENT: "main" }));
+      const mark = stub.calls.length;
+      const M = turn("main", "agent:main:alias", { label: "id-main" });
+      const D = turn("default", "agent:default:alias", { label: "id-default" });
+      // The exec server has no project mounted, so these commands may be refused; the ensures are what is read.
+      await run(M.tools.bash, { command: "true" });
+      await run(D.tools.bash, { command: "true" });
+      const ids = ensuresSince(mark).map((c) => c.id);
+      check("ID", "with routing.defaultAgentId main, a turn whose store agentId is main uses default's sandbox (the same as a default turn)", Boolean(M.tools.bash && D.tools.bash) && ids.length === 2 && ids.every((id) => id === CA_DEFAULT), JSON.stringify({ ids, main: CA_MAIN, error: String(M.error ?? D.error ?? "") }));
+      // MINDSTONE_PROJECT_AGENT=main (with a project folder): the alias names default, so main's turn is the project turn.
+      check("ID", "with MINDSTONE_PROJECT_AGENT=main and a project folder, main's turn is the project agent's turn", M.sandbox?.project === true && ensuresSince(mark)[0]?.body.project === true, JSON.stringify({ project: M.sandbox?.project, sent: ensuresSince(mark).map((c) => [c.id, c.body.project]) }));
+      M.end();
+      D.end();
+      await settle();
+
+      // An id that isn't a configured agent: no sandbox tools at all (sandbox mode takes the built-ins), never the
+      // shared sandbox. Only the per-agent condition keeps the shared sandbox's options off it.
+      const S = turn("stranger", "agent:stranger:main", { label: "id-stranger" });
+      check("ID", "a turn for an id that isn't a configured agent gets no sandbox tools (no sandbox, no built-ins), never the shared sandbox", S.error === undefined && Boolean(S.options) && S.options.sandbox === undefined && Array.isArray(S.options.builtinTools) && S.options.builtinTools.length === 0, JSON.stringify({ url: S.options?.sandbox?.url, builtins: S.options?.builtinTools, error: String(S.error ?? "") }));
+
+      // A User store: its id is also listed in the config here (a config.agents key starting ua- keeps working while
+      // User agents are off), so only the store's kind decides. The control is the same id on the default store.
+      setConfig({ ...config, agents: { ...config.agents, "ua-smoke1": { id: "ua-smoke1" } } });
+      const userPaths = { ...core.tryPathsForAgent("default", { config }).paths, agentId: "ua-smoke1", store: "user", agentRoot: join(DATA, "agents", "ua-smoke1") };
+      const U = turn("ua-smoke1", "agent:ua-smoke1:main", { label: "id-user", paths: userPaths });
+      const C = turn("ua-smoke1", "agent:ua-smoke1:main", { label: "id-user-control", paths: { ...userPaths, store: "default" } });
+      check("ID", "a turn on a User store (paths.store user) gets no per-agent sandbox, even for an id the config lists", U.error === undefined && Boolean(U.options) && U.options.sandbox === undefined && C.options?.sandbox !== undefined, JSON.stringify({ user: U.options?.sandbox?.url ?? null, control: Boolean(C.options?.sandbox), error: String(U.error ?? "") }));
+      U.end();
+      C.end();
+    } finally {
+      setConfig(baseConfig());
+      use(main);
+      await settle();
+    }
+  });
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // DR3: the doctor starts no sandbox unless asked. Only the `live` option (the CLI's --sandbox-live) sends an ensure,
+  // and only while shell tools are In the sandbox.
   await section("DR3", async () => {
+    setConfig(baseConfig());
     await main.ensure(CA_DEFAULT).catch(() => undefined);
     const projectEnv = { MINDSTONE_PROJECT_DIR: PROJECT_DIR, MINDSTONE_PROJECT_AGENT: "default" };
     const mark = stub.calls.length;
@@ -838,20 +1072,83 @@ try {
     const unknown = checkOf(await doctor({ MINDSTONE_PROJECT_DIR: PROJECT_DIR, MINDSTONE_PROJECT_AGENT: "nobody" }), "sandbox.project");
     check("DR3", "a project agent that isn't configured warns", unknown?.severity === "warn" && unknown.title.includes("isn't a configured agent"), JSON.stringify(unknown));
 
-    // The CLI: `mindstone doctor` builds its live client only with --sandbox-live.
+    // Live, with shell tools Off: only the check on sandbox.enabled keeps doctor from starting a sandbox the gateway's
+    // retains (ids []) would not keep.
+    setConfig(baseConfig({ sandbox: { enabled: false } }));
+    const offMark = stub.calls.length;
+    const off = checkOf(await doctor(projectEnv, { live: { ensure: (id) => projectClient.ensure(id) } }), "sandbox.project");
+    setConfig(baseConfig());
+    check("DR3", "with live and shell tools Off (sandbox.enabled false) the doctor sends no ensure and says so", ensuresSince(offMark).length === 0 && Boolean(off) && off.title.startsWith("Shell tools aren't In the sandbox"), JSON.stringify({ ensures: ensuresSince(offMark).length, off }));
+
+    // The pin (in process): doctor's client as the CLI builds it (initialGeneration 0, writeState false) starts the
+    // project agent's sandbox; then the gateway's client (main, from the clock) retains without it (shell tools Off).
+    // The stub's retain keeps a sandbox whose creating ensure carried a generation at or above the retain's, as
+    // manager.mjs does (the manager's 3-minute ensure mark is not modelled: see the stub). So only generation 0 gets it
+    // removed; the control, a doctor's client started from the clock, shows the stub's rule keeps it.
+    const doctorClient = (initialGeneration) => gw.createSandboxManagerClient({
+      manager: { url: stub.url, tokenFile: managerTokenFile },
+      runtimeDir: RUNTIME,
+      loadConfig,
+      egressLists: { read: () => core.readSandboxEgress(DATA), write: () => { throw new Error("doctor never writes the egress lists"); }, lock: (fn) => fn() },
+      env: { ...HOST_ENV, ...projectEnv },
+      fetchImpl: fetch,
+      urlFor: (id, address) => stub.urlFor(id, address),
+      writeState: false,
+      ...(initialGeneration === undefined ? {} : { initialGeneration }),
+      log: (line) => logs.push(line),
+    });
+    const pinned = async (client) => {
+      await stub.drop(CA_DEFAULT);
+      setConfig(baseConfig());
+      const m = stub.calls.length;
+      await client.ensure(CA_DEFAULT).catch(() => undefined);
+      const sent = ensuresSince(m, CA_DEFAULT)[0];
+      setConfig(baseConfig({ sandbox: { enabled: false } }));
+      const r = stub.calls.length;
+      await main.retain("smoke");
+      setConfig(baseConfig());
+      const answer = retainsSince(r).at(-1)?.answer;
+      return { generation: sent?.body.generation, started: sent?.answer?.[1]?.started, retain: answer?.[0], removed: answer?.[1]?.removed ?? [] };
+    };
+    const zero = await pinned(doctorClient(0));
+    check("DR3", "a sandbox doctor's client (initialGeneration 0, as the CLI builds it) started is removed by the gateway's next retain that doesn't keep it", zero.generation === 0 && zero.started === true && zero.retain === 200 && zero.removed.includes(CA_DEFAULT), JSON.stringify(zero));
+    const clock = await pinned(doctorClient(undefined));
+    check("DR3", "control: started by a doctor's client whose generation comes from the clock, the stub's stale-generation rule keeps it", clock.started === true && clock.generation > 0 && clock.retain === 200 && !clock.removed.includes(CA_DEFAULT), JSON.stringify(clock));
+    await stub.drop(CA_DEFAULT);
+
+    // The CLI: `mindstone doctor` builds its live client only with --sandbox-live. Each run is a child the smoke awaits
+    // (never a synchronous one): the stub runs in this process and must answer the CLI's probe and ensure meanwhile.
     if (existsSync("/.dockerenv")) {
-      skip("DR3-cli", "mindstone doctor without and with --sandbox-live", "this host is a container: the CLI's stack fetch refuses a loopback manager there, so no leg could tell the two apart");
+      skip("DR3-cli", "mindstone doctor without and with --sandbox-live, its pin, and --sandbox-live with shell tools Off", "this host is a container: the CLI's stack fetch refuses a loopback manager there, so no leg could tell them apart");
     } else {
-      const cli = (args) => spawnSync("bash", ["-c", 'source scripts/env.sh; exec node packages/mindstone-cli/dist/index.js doctor "$@"', "bash", ...args], {
-        cwd: ROOT, encoding: "utf8", timeout: 180_000,
+      const cli = (args) => runChild("bash", ["-c", 'source scripts/env.sh; exec node packages/mindstone-cli/dist/index.js doctor "$@"', "bash", ...args], {
+        timeoutMs: 180_000,
         env: childEnv({ MINDSTONE_AGENT_RUNTIME_DIR: RUNTIME, ...HOST_ENV, ...projectEnv, MINDSTONE_SANDBOX_MANAGER_URL: stub.url, MINDSTONE_SANDBOX_MANAGER_TOKEN_FILE: managerTokenFile }),
       });
+      const tail = (result) => `${(result.stdout ?? "").slice(-600)} ${(result.stderr ?? "").slice(-300)}`;
+      // The CLI reads this config file: shell tools In the sandbox, so --sandbox-live asks.
+      setConfig(baseConfig());
       const m1 = stub.calls.length;
-      const plain = cli([]);
-      check("DR3", "mindstone doctor without --sandbox-live sends no ensure (and reports the per-agent checks)", /sandbox\.manager: /.test(plain.stdout ?? "") && /sandbox\.project: /.test(plain.stdout ?? "") && ensuresSince(m1).length === 0, `${ensuresSince(m1).length} ensures; ${(plain.stdout ?? "").slice(-600)} ${(plain.stderr ?? "").slice(-300)}`);
+      const plain = await cli([]);
+      check("DR3", "mindstone doctor without --sandbox-live sends no ensure (and reports the per-agent checks)", /sandbox\.manager: /.test(plain.stdout ?? "") && /sandbox\.project: /.test(plain.stdout ?? "") && ensuresSince(m1).length === 0, `${ensuresSince(m1).length} ensures; ${tail(plain)}`);
+      // Dropped first, so the CLI's ensure creates the sandbox and the pin below reads the generation it carried.
+      await stub.drop(CA_DEFAULT);
       const m2 = stub.calls.length;
-      const liveRun = cli(["--sandbox-live"]);
-      check("DR3", "mindstone doctor --sandbox-live sends one ensure, for the project agent", ensuresSince(m2).length === 1 && ensuresSince(m2, CA_DEFAULT)[0]?.body.project === true, `${ensuresSince(m2).length} ensures; ${(liveRun.stdout ?? "").slice(-600)} ${(liveRun.stderr ?? "").slice(-300)}`);
+      const liveRun = await cli(["--sandbox-live"]);
+      const cliEnsure = ensuresSince(m2, CA_DEFAULT)[0];
+      check("DR3", "mindstone doctor --sandbox-live sends one ensure, for the project agent", ensuresSince(m2).length === 1 && cliEnsure?.body.project === true, `${ensuresSince(m2).length} ensures; ${tail(liveRun)}`);
+      // The pin through the CLI: only the CLI's initialGeneration 0 gets its sandbox removed by the gateway's retain.
+      setConfig(baseConfig({ sandbox: { enabled: false } }));
+      const r = stub.calls.length;
+      await main.retain("smoke");
+      setConfig(baseConfig());
+      const pinAnswer = retainsSince(r).at(-1)?.answer;
+      check("DR3", "a sandbox mindstone doctor --sandbox-live started is removed by the gateway's next retain that doesn't keep it", cliEnsure?.body.generation === 0 && cliEnsure.answer?.[1]?.started === true && pinAnswer?.[0] === 200 && (pinAnswer[1].removed ?? []).includes(CA_DEFAULT), JSON.stringify({ generation: cliEnsure?.body.generation, started: cliEnsure?.answer?.[1]?.started, retain: pinAnswer }));
+      setConfig(baseConfig({ sandbox: { enabled: false } }));
+      const m3 = stub.calls.length;
+      const offRun = await cli(["--sandbox-live"]);
+      setConfig(baseConfig());
+      check("DR3", "mindstone doctor --sandbox-live with shell tools Off sends no ensure, and says shell tools aren't In the sandbox", ensuresSince(m3).length === 0 && (offRun.stdout ?? "").includes("Shell tools aren't In the sandbox"), `${ensuresSince(m3).length} ensures; ${tail(offRun)}`);
     }
   });
 
@@ -885,6 +1182,24 @@ try {
     check("DR1", "the right token with an empty body: the manager answers 400 and sandbox.manager passes", right?.severity === "pass" && outcomes[0] === "invalid_request", JSON.stringify({ right, outcomes }));
     check("DR1", "a wrong token (401) fails sandbox.manager", wrong?.severity === "fail" && wrong.title.includes("refuses the gateway's token") && outcomes[1] === "unauthorized", JSON.stringify({ wrong, outcomes }));
     check("DR1", "nothing listening fails sandbox.manager", none?.severity === "fail" && none.title.includes("can't be reached"), JSON.stringify(none));
+    // The manager's address is set but its token file can't be read: per-agent mode is installed and broken, never
+    // "not installed" (the gateway closes its port on the address alone). Only the address check in the doctor says so.
+    const unreadable = await doctor({ MINDSTONE_SANDBOX_MANAGER_TOKEN_FILE: join(WORK, "no-such-token") });
+    const unreadableManager = checkOf(unreadable, "sandbox.manager");
+    check("DR1", "the manager's address with a token file that can't be read: installed, sandbox.manager fails, and gateway.inbound is checked", unreadable.installed === true && unreadableManager?.severity === "fail" && unreadableManager.title.includes("token can't be used") && Boolean(checkOf(unreadable, "gateway.inbound")), JSON.stringify(unreadable));
+  });
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // EG (doctor): the egress proxy's file must be version 2 in per-agent mode; only the version read from it decides.
+  await section("EG", async () => {
+    const v2 = join(WORK, "egress-allow-v2.json");
+    const v1 = join(WORK, "egress-allow-v1.json");
+    writeFileSync(v2, `${JSON.stringify({ version: 2, allow: ["pypi.org"], agents: [] })}\n`);
+    writeFileSync(v1, `${JSON.stringify({ version: 1, allow: ["pypi.org"] })}\n`);
+    const two = checkOf(await doctor({ MINDSTONE_EGRESS_ALLOW_FILE: v2 }), "sandbox.egress");
+    const one = checkOf(await doctor({ MINDSTONE_EGRESS_ALLOW_FILE: v1 }), "sandbox.egress");
+    check("EG", "doctor's sandbox.egress passes with MINDSTONE_EGRESS_ALLOW_FILE at a version 2 file", two?.severity === "pass", JSON.stringify(two));
+    check("EG", "doctor's sandbox.egress fails with MINDSTONE_EGRESS_ALLOW_FILE at a version 1 file", one?.severity === "fail" && one.title.includes("version 2"), JSON.stringify(one));
   });
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -924,7 +1239,7 @@ try {
   // ---------------------------------------------------------------------------------------------------------------
   // RUN: every request the clients sent was one the manager takes. The doctor's probe (an empty body, so no action:
   // the manager logs "?") is the one request refused on purpose, by every doctor run.
-  const refusedLines = stub.lines.filter((line) => line.manager !== "?" && !["ok", "all_busy", "engine_unsupported"].includes(line.outcome));
+  const refusedLines = stub.lines.filter((line) => line.manager !== "?" && !refusedOnPurpose.has(line) && !["ok", "all_busy", "engine_unsupported"].includes(line.outcome));
   check("RUN", "every request the clients sent passed the manager's own checks", refusedLines.length === 0, JSON.stringify(refusedLines.slice(0, 5)));
   check("RUN", "every exec server the stub started came up in per-agent mode", stub.problems.length === 0, stub.problems.join(" | "));
 
@@ -937,9 +1252,9 @@ try {
 
 check("RUN", "no promise was rejected with nothing to catch it", unhandled.length === 0, unhandled.join(" | "));
 rmSync(WORK, { recursive: true, force: true });
-console.log(`${rows} rows, ${failed} failed`);
+console.log(`${rows} rows, ${failed} failed, ${skipped} legs skipped`);
 if (failed > 0) process.exit(1);
-console.log("PASS: the gateway's per-agent sandbox client keeps each configured agent in its own sandbox with its own token, asks the manager only as it should, and never loses the Admin's data (#396, S4)");
+console.log(`PASS: the gateway's per-agent sandbox client keeps each configured agent in its own sandbox with its own token, asks the manager only as it should, and never loses the Admin's data (#396, S4)${skipped > 0 ? `; ${skipped} legs were skipped (the SKIP lines above) and this pass doesn't cover them` : ""}`);
 process.exit(0);
 
 // -------------------------------------------------------------------------------------------------------------------
@@ -952,16 +1267,35 @@ function childEnv(extra) {
   return { ...env, ...extra };
 }
 
+/**
+ * A child process the smoke awaits, with its own time limit: never a synchronous one, which would stop this process's
+ * event loop, so the stub manager (in this process) couldn't answer the child and its pooled connections would race
+ * the stub's keep-alive timeout afterwards.
+ */
+function runChild(command, args, { env, timeoutMs, cwd = ROOT }) {
+  return new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+    const timer = setTimeout(() => { stderr += `\n(stopped by the smoke after ${timeoutMs} ms)`; child.kill("SIGKILL"); }, timeoutMs);
+    child.once("error", (error) => { clearTimeout(timer); resolve({ status: null, stdout, stderr: `${stderr}${error.message}` }); });
+    child.once("close", (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+  });
+}
+
 async function liveGateway() {
   if (existsSync("/.dockerenv")) {
     skip("CL6-live", "PATCH /admin/config/agents on a real gateway", "this host is a container: the gateway's stack fetch refuses a loopback manager there");
     skip("CL5-live", "DELETE /admin/agents/<id> on a real gateway", "this host is a container");
+    skip("CF-live", "a cleanup that fails after PATCH /admin/config/agents and DELETE /admin/agents/<id> on a real gateway", "this host is a container");
     return;
   }
   const GWRT = join(WORK, "gw-runtime");
   const GWDATA = join(GWRT, "mindstone");
   const base = childEnv({ MINDSTONE_AGENT_RUNTIME_DIR: GWRT });
-  const init = spawnSync("bash", ["./scripts/init-runtime.sh"], { cwd: ROOT, env: base, encoding: "utf8", timeout: 120_000 });
+  const init = await runChild("bash", ["./scripts/init-runtime.sh"], { env: base, timeoutMs: 120_000 });
   if (init.status !== 0) { fail("CL6", "the gateway's runtime is made (init-runtime.sh)", `${init.stdout}${init.stderr}`); return; }
   const gwConfigPath = join(GWDATA, "config.json");
   const gwConfig = JSON.parse(readFileSync(gwConfigPath, "utf8"));
@@ -974,16 +1308,26 @@ async function liveGateway() {
   gwConfig.routing = { mode: "mock", defaultAgentId: "default", defaultModel: "mindstone/mock" };
   gwConfig.gateway = { ...(gwConfig.gateway ?? {}), auth: { mode: "token", tokenFile: "secrets/gateway-token" }, admin: { tokenFile: adminTokenFile } };
   gwConfig.sandbox = { enabled: true };
-  // Exactly these three agents, so the retains' ids are known.
-  gwConfig.agents = { default: { ...(gwConfig.agents?.default ?? {}), id: "default" }, helper: { id: "helper" }, helper2: { id: "helper2" } };
+  // Exactly these five agents, so the retains' ids are known.
+  gwConfig.agents = { default: { ...(gwConfig.agents?.default ?? {}), id: "default" }, helper: { id: "helper" }, helper2: { id: "helper2" }, helper3: { id: "helper3" }, helper4: { id: "helper4" } };
   writeFileSync(gwConfigPath, `${JSON.stringify(gwConfig, null, 2)}\n`);
   const CA_HELPER2 = contractSandboxId("helper2");
-  // Their files, as earlier ensures would have left them.
+  const CA_HELPER3 = contractSandboxId("helper3");
+  const CA_HELPER4 = contractSandboxId("helper4");
+  // Their files, as earlier ensures would have left them. CF: helper3's and helper4's token "files" are folders, which
+  // the sweep's rmSync (no recursive) can't remove, as root too: their cleanup fails once they are removed.
   for (const dir of ["sandbox-tokens", "sandbox-credentials"]) {
     mkdirSync(join(GWRT, dir), { recursive: true, mode: 0o700 });
-    for (const id of [CA_DEFAULT, CA_HELPER, CA_HELPER2]) writeFileSync(join(GWRT, dir, id), `${randomBytes(32).toString("base64url")}\n`, { mode: 0o600 });
+    for (const id of [CA_DEFAULT, CA_HELPER, CA_HELPER2, CA_HELPER3, CA_HELPER4]) {
+      if (dir === "sandbox-tokens" && (id === CA_HELPER3 || id === CA_HELPER4)) {
+        mkdirSync(join(GWRT, dir, id), { mode: 0o700 });
+        writeFileSync(join(GWRT, dir, id, "keep"), "a folder where a token file would be\n", { mode: 0o600 });
+      } else {
+        writeFileSync(join(GWRT, dir, id), `${randomBytes(32).toString("base64url")}\n`, { mode: 0o600 });
+      }
+    }
   }
-  core.writeSandboxEgress(GWDATA, { version: 1, agents: { [CA_HELPER]: ["a.example.org"], [CA_HELPER2]: ["b.example.org"], "ua-keepme2": ["c.example.org"] }, owners: {} });
+  core.writeSandboxEgress(GWDATA, { version: 1, agents: { [CA_HELPER]: ["a.example.org"], [CA_HELPER2]: ["b.example.org"], [CA_HELPER3]: ["e.example.org"], [CA_HELPER4]: ["f.example.org"], "ua-keepme2": ["c.example.org"] }, owners: {} });
   const has = (id) => ({
     token: existsSync(join(GWRT, "sandbox-tokens", id)),
     credential: existsSync(join(GWRT, "sandbox-credentials", id)),
@@ -1013,7 +1357,7 @@ async function liveGateway() {
     const up = await waitFor(async () => (await fetch(`${GW}/health`, { signal: AbortSignal.timeout(1000) }).catch(() => undefined))?.ok === true, 60_000);
     if (!up) { fail("CL6", "the gateway starts with the manager's address and token", (readText(logPath) ?? "").slice(-1200)); return; }
     const startRetain = await waitFor(() => liveStub.calls.some((c) => c.action === "retain"), 15_000);
-    check("CL6", "the gateway, started in per-agent mode, sends its retain at start", startRetain && same(liveStub.calls.find((c) => c.action === "retain")?.body.ids, sorted([CA_DEFAULT, CA_HELPER, CA_HELPER2])), JSON.stringify(liveStub.calls.map((c) => c.body)));
+    check("CL6", "the gateway, started in per-agent mode, sends its retain at start", startRetain && same(liveStub.calls.find((c) => c.action === "retain")?.body.ids, sorted([CA_DEFAULT, CA_HELPER, CA_HELPER2, CA_HELPER3, CA_HELPER4])), JSON.stringify(liveStub.calls.map((c) => c.body)));
     await call("POST", "/admin/permissions/advanced", { enabled: true, confirm: "enable advanced settings" });
 
     const mark = liveStub.calls.length;
@@ -1021,7 +1365,7 @@ async function liveGateway() {
     const afterPatch = { helper: has(CA_HELPER), retains: liveStub.calls.slice(mark).filter((c) => c.action === "retain").map((c) => c.body.ids) };
     check("CL6", "PATCH /admin/config/agents removing helper answers 200", patched.status === 200, patched.text.slice(0, 400));
     check("CL6", "PATCH /admin/config/agents removing helper: its token, credential and egress entry are gone before the answer", !afterPatch.helper.token && !afterPatch.helper.credential && !afterPatch.helper.entry, JSON.stringify(afterPatch.helper));
-    check("CL6", "PATCH /admin/config/agents removing helper: a retain without its id reached the manager before the answer", afterPatch.retains.some((ids) => same(ids, sorted([CA_DEFAULT, CA_HELPER2]))), JSON.stringify(afterPatch.retains));
+    check("CL6", "PATCH /admin/config/agents removing helper: a retain without its id reached the manager before the answer", afterPatch.retains.some((ids) => same(ids, sorted([CA_DEFAULT, CA_HELPER2, CA_HELPER3, CA_HELPER4]))), JSON.stringify(afterPatch.retains));
     const lists = core.readSandboxEgress(GWDATA);
     check("CL6", "the gateway's sweep left helper2's files and the ua- entry alone", has(CA_HELPER2).token && has(CA_HELPER2).credential && has(CA_HELPER2).entry && same(lists.agents["ua-keepme2"], ["c.example.org"]), JSON.stringify(lists));
 
@@ -1031,7 +1375,22 @@ async function liveGateway() {
     const deleted = await call("DELETE", "/admin/agents/helper2", undefined, { "if-match": etag ?? "" });
     const afterDelete = { helper2: has(CA_HELPER2), retains: liveStub.calls.slice(mark2).filter((c) => c.action === "retain").map((c) => c.body.ids) };
     check("CL5", "DELETE /admin/agents/helper2 on the gateway answers 200", deleted.status === 200, `${listed.status} ${deleted.text.slice(0, 400)}`);
-    check("CL5", "DELETE /admin/agents/helper2 on the gateway: its token, credential and egress entry are gone, and a retain without its id was sent, before the answer", !afterDelete.helper2.token && !afterDelete.helper2.credential && !afterDelete.helper2.entry && afterDelete.retains.some((ids) => same(ids, [CA_DEFAULT])), JSON.stringify(afterDelete));
+    check("CL5", "DELETE /admin/agents/helper2 on the gateway: its token, credential and egress entry are gone, and a retain without its id was sent, before the answer", !afterDelete.helper2.token && !afterDelete.helper2.credential && !afterDelete.helper2.entry && afterDelete.retains.some((ids) => same(ids, sorted([CA_DEFAULT, CA_HELPER3, CA_HELPER4]))), JSON.stringify(afterDelete));
+
+    // CF: a cleanup that fails after the config is written. Only the catch at each site (index.ts: the config patch, and
+    // the Agents page's hook) keeps the write answering as saved; the failure is logged by the gateway (its log file).
+    const logAt = () => (readText(logPath) ?? "").length;
+    const patchLogFrom = logAt();
+    const patched3 = await call("PATCH", "/admin/config/agents", { helper3: null });
+    const patchLog = (readText(logPath) ?? "").slice(patchLogFrom);
+    check("CF", "PATCH /admin/config/agents removing helper3, whose cleanup fails, still answers 200 and logs the failure", patched3.status === 200 && patchLog.includes("sandbox cleanup after the config write failed"), `${patched3.status} ${patched3.text.slice(0, 300)} | ${patchLog.slice(-600)}`);
+    const listed4 = await call("GET", "/admin/agents");
+    const etag4 = listed4.json?.agents?.find((agent) => agent.id === "helper4")?.etag;
+    const deleteLogFrom = logAt();
+    const deleted4 = await call("DELETE", "/admin/agents/helper4", undefined, { "if-match": etag4 ?? "" });
+    const deleteLog = (readText(logPath) ?? "").slice(deleteLogFrom);
+    const auditEvents = (readText(join(GWDATA, "admin", "audit.jsonl")) ?? "").split("\n").filter(Boolean).map((line) => { try { return JSON.parse(line); } catch { return {}; } });
+    check("CF", "DELETE /admin/agents/helper4, whose cleanup fails, still answers 200, audits agent_removed and logs the failure", deleted4.status === 200 && auditEvents.some((event) => event.action === "agent_removed" && event.agentId === "helper4") && deleteLog.includes("sandbox cleanup after removing an agent failed"), `${listed4.status} ${deleted4.status} ${deleted4.text.slice(0, 300)} | ${deleteLog.slice(-600)} | ${JSON.stringify(auditEvents.filter((event) => event.agentId === "helper4"))}`);
     const refused = liveStub.lines.filter((line) => line.outcome !== "ok");
     check("RUN", "every request the live gateway sent passed the manager's own checks", refused.length === 0, JSON.stringify(refused.slice(0, 5)));
   } finally {

@@ -16,6 +16,7 @@
 # that kills fewer; a run of none, or one that kills none, fails. MUTATION_SMOKE_LIMIT=<seconds> (default 1500): a smoke
 # still running then is stopped, which is not a kill.
 # MUTATION_ANCHORS_ONLY=1 (npm run check:mutation-anchors): builds nothing and runs no smoke; only the anchor check.
+# The last line says how many of the listed mutants weren't run (not applicable here, or left out by MUTANT_FILTER).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -36,10 +37,10 @@ R15 one token for every agent|FAIL GW3 the two agents' tokens differ|packages/mi
 R15 the ensure carries the credential's hash|FAIL GW3 each ensure carries its own token's SHA-256|packages/mindstone-gateway/src/sandbox-manager-client.ts|tokenSha256: sha256(secrets.token),|tokenSha256: sha256(secrets.credential),
 the credential is the token|FAIL CR a sandbox's credential and token differ|packages/mindstone-gateway/src/sandbox-manager-client.ts|    const fresh = { token: randomBytes(32).toString("base64url"), credential: randomBytes(32).toString("base64url") };|    const one = randomBytes(32).toString("base64url");\n    const fresh = { token: one, credential: one };
 the state file holds the credential|FAIL CR no token or credential appears in the client's log lines, audit events or state file|packages/mindstone-gateway/src/sandbox-manager-client.ts|      record("ok", { started: answer.json.started === true });|      record("ok", { started: answer.json.started === true, detail: secrets.credential });
-R22 the sandbox id from the session key|FAIL GW5 a turn whose store is helper's ensures helper's sandbox only|packages/mindstone-gateway/src/index.ts|perAgentSandboxOptions(activeSandboxManager, config, paths.agentId, sandbox)|perAgentSandboxOptions(activeSandboxManager, config, turn?.sessionKey?.split(":")[1] ?? paths.agentId, sandbox)
+R22 the sandbox id from the session key|FAIL GW5 a turn whose store is helper's ensures helper's sandbox only|packages/mindstone-gateway/src/index.ts|sandboxAgentName(config, paths.agentId) : undefined;|sandboxAgentName(config, turn?.sessionKey?.split(":")[1] ?? paths.agentId) : undefined;
 R28 the inbound check removed|FAIL GW7 a connection on a non-loopback local address off the default route is closed on arrival|packages/mindstone-gateway/src/inbound-rule.ts|    if (inboundAllowed(socket.localAddress, allowedNow())) return;|    if (inboundAllowed(socket.localAddress, allowedNow()) {PIPE}{PIPE} socket.localAddress !== undefined) return;
 R28 every interface served|FAIL DR4 gateway.inbound passes, naming loopback and 172.30.0.5 only|packages/mindstone-gateway/src/inbound-rule.ts|entry.name !== undefined && routed.has(entry.name)|entry.name !== undefined
-R29 the project agent from MINDSTONE_PROJECT_DIR alone|FAIL GW8 with MINDSTONE_PROJECT_DIR and no MINDSTONE_PROJECT_AGENT, every turn sends project:false|packages/mindstone-gateway/src/sandbox-manager-client.ts|  const projectAgentId = env.MINDSTONE_PROJECT_AGENT && env.MINDSTONE_PROJECT_DIR ? configuredAgentSandboxId(env.MINDSTONE_PROJECT_AGENT) : undefined;|  const projectAgentId = env.MINDSTONE_PROJECT_DIR ? configuredAgentSandboxId(env.MINDSTONE_PROJECT_AGENT {PIPE}{PIPE} "default") : undefined;
+R29 the project agent from MINDSTONE_PROJECT_DIR alone|FAIL GW8 with MINDSTONE_PROJECT_DIR and no MINDSTONE_PROJECT_AGENT, every turn sends project:false|packages/mindstone-gateway/src/sandbox-manager-client.ts|  return name && (env.MINDSTONE_PROJECT_DIR ?? "").trim() ? configuredAgentSandboxId(sandboxAgentName(config, name)) : undefined;|  return (env.MINDSTONE_PROJECT_DIR ?? "").trim() ? configuredAgentSandboxId(sandboxAgentName(config, name {PIPE}{PIPE} "default")) : undefined;
 R29 the shared sandbox's project kept for every agent|FAIL GW8 helper's turn has no project|packages/mindstone-gateway/src/index.ts|  const { project: _sharedProject, ...rest } = shared;|  const rest = shared;
 lazy start removed|FAIL LZ building the turn's options and its tools sends no ensure|packages/mindstone-gateway/src/sandbox-tools.ts|      resolved.catch(() => { resolved = undefined; });\n    }\n    return resolved;\n  };|      resolved.catch(() => { resolved = undefined; });\n    }\n    return resolved;\n  };\n  if (!fixed) void target().catch(() => undefined);
 a refused ensure kept for the turn|FAIL LZ after a refused ensure the next tool call asks again|packages/mindstone-gateway/src/sandbox-tools.ts|      resolved.catch(() => { resolved = undefined; });|      resolved.catch(() => undefined);
@@ -47,7 +48,7 @@ every tool call ensures|FAIL LZ later tool calls send no ensure|packages/mindsto
 the lease not released at turnEnd|FAIL LS after turnEnd a retain is sent that no longer leases its id|packages/mindstone-gateway/src/index.ts|    turnEnd: () => {\n      release?.();\n      release = undefined;\n    },|    turnEnd: () => {\n      release = undefined;\n    },
 leased not filtered to ids|FAIL LS with shell tools Off and a lease held|packages/mindstone-gateway/src/sandbox-manager-client.ts|    const leased = [...leases].filter(([id, n]) => n > 0 && ids.has(id)).map(([id]) => id).sort();|    const leased = [...leases].filter(([, n]) => n > 0).map(([id]) => id).sort();
 the configured idle time read from the Users' key|FAIL RT idle.configured is sandbox.idleMinutes|packages/mindstone-gateway/src/sandbox-manager-client.ts|  const configured = wholeIn(sandbox.idleMinutes, 0, IDLE_MAX_MINUTES) ? sandbox.idleMinutes : DEFAULT_IDLE_MINUTES;|  const configured = wholeIn(sandbox.userIdleMinutes, 0, IDLE_MAX_MINUTES) ? sandbox.userIdleMinutes : DEFAULT_IDLE_MINUTES;
-no retain at start|FAIL RT the client sends a retain at start|packages/mindstone-gateway/src/sandbox-manager-client.ts|    void retain("start");|    void 0;
+no retain at start|FAIL RT the client sends a retain at start|packages/mindstone-gateway/src/sandbox-manager-client.ts|    sweepThenRetain("start");|    void sweep();
 the generation rises by two|FAIL RT each retain's generation is the last one's plus one|packages/mindstone-gateway/src/sandbox-manager-client.ts|    generation += 1;|    generation += 2;
 an ensure carries the next generation|FAIL RT an ensure carries the current generation|packages/mindstone-gateway/src/sandbox-manager-client.ts|        egressCredential: secrets.credential, project, maxRunning, generation,|        egressCredential: secrets.credential, project, maxRunning, generation: generation + 1,
 1800 replaced by the config's timeout|FAIL LM a configured agent's ensure sends commandTimeoutSeconds 1800|packages/mindstone-gateway/src/sandbox-manager-client.ts|        action: "ensure", id, limits: configuredAgentLimits(env, project), tokenSha256: sha256(secrets.token),|        action: "ensure", id, limits: { ...configuredAgentLimits(env, project), commandTimeoutSeconds: loaded.config?.sandbox?.commandTimeoutSeconds ?? 300 }, tokenSha256: sha256(secrets.token),
@@ -60,7 +61,7 @@ the sweep touches ua- entries|FAIL P7ii a ua- entry in sandbox-egress.json is ne
 over 500 sent truncated|FAIL P7iv over 500 configured agents: no retain is sent|packages/mindstone-gateway/src/sandbox-manager-client.ts|    if (live.retain.length > RETAIN_IDS_MAX) {{AND}ids: live.retain, leased,|    if (false) {{AND}ids: live.retain.slice(0, RETAIN_IDS_MAX), leased,
 cli: DR3 the doctor ensures by default|FAIL DR3 mindstone doctor without --sandbox-live sends no ensure|packages/mindstone-cli/src/index.ts|    const liveClient = hasOption(process.argv, "--sandbox-live") && "url" in manager|    const liveClient = "url" in manager
 the manager's decided removals not audited|FAIL AU a retain answer's decided idle stop is audited sandbox_removed with reason idle|packages/mindstone-gateway/src/sandbox-manager-client.ts|    for (const entry of decided) { running.delete(entry.id); audit({ action: "sandbox_removed", id: entry.id, reason: entry.reason }); }|    for (const entry of decided) { running.delete(entry.id); }
-syncEgress after the ensure|FAIL EG a new credential (default) is synced to the egress proxy before its ensure reaches the manager|packages/mindstone-gateway/src/sandbox-manager-client.ts|    if (secrets.made) input.syncEgress?.();\n{AND}    const address = answer.json.address;|{AND}    if (secrets.made) { input.syncEgress?.(); }\n    const address = answer.json.address;
+syncEgress after the ensure|FAIL EG a new credential (default) is synced to the egress proxy before its ensure reaches the manager|packages/mindstone-gateway/src/sandbox-manager-client.ts|    if (secrets.made) {\n      try { input.syncEgress?.(); }{AND}    const address = answer.json.address;|    if (false) {\n      try { input.syncEgress?.(); }{AND}    if (secrets.made) { input.syncEgress?.(); }\n    const address = answer.json.address;
 the validator takes maxRunning 0|FAIL VA sandbox.maxRunning 0 is refused|packages/mindstone-core/src/wizard/config.ts|!whole(sandbox.maxRunning, 1, |!whole(sandbox.maxRunning, 0,
 the validator takes maxRunning above the ceiling|FAIL VA sandbox.maxRunning 13 is refused (the ceiling plus one)|packages/mindstone-core/src/wizard/config.ts|!whole(sandbox.maxRunning, 1, Number.isSafeInteger(ceiling) && ceiling >= 1 ? ceiling : 16)|!whole(sandbox.maxRunning, 1, Number.isSafeInteger(ceiling) && ceiling >= 1 ? ceiling + 1 : 16)
 the validator takes idleMinutes -1|FAIL VA sandbox.idleMinutes -1 is refused|packages/mindstone-core/src/wizard/config.ts|!whole(sandbox.idleMinutes, 0, 10080)|!whole(sandbox.idleMinutes, -1, 10080)
@@ -69,15 +70,29 @@ the validator takes a fraction of idleMinutes|FAIL VA sandbox.idleMinutes 1.5 is
 the validator takes userIdleMinutes -1|FAIL VA sandbox.userIdleMinutes -1 is refused|packages/mindstone-core/src/wizard/config.ts|!whole(sandbox.userIdleMinutes, 0, 10080)|!whole(sandbox.userIdleMinutes, -1, 10080)
 the validator takes userIdleMinutes 10081|FAIL VA sandbox.userIdleMinutes 10081 is refused|packages/mindstone-core/src/wizard/config.ts|!whole(sandbox.userIdleMinutes, 0, 10080)|!whole(sandbox.userIdleMinutes, 0, 10081)
 the validator takes a fraction of userIdleMinutes|FAIL VA sandbox.userIdleMinutes 1.5 is refused|packages/mindstone-core/src/wizard/config.ts|!whole(sandbox.userIdleMinutes, 0, 10080)|!whole(Math.floor(Number(sandbox.userIdleMinutes)), 0, 10080)
-live: CL6's sweep skipped|FAIL CL6 PATCH /admin/config/agents removing helper: its token, credential and egress entry are gone before the answer|packages/mindstone-gateway/src/index.ts|        await activeSandboxManager.afterConfigWrite({ locked: true });\n      }\n      // A saved connector setting|        await activeSandboxManager.retain("config_write");\n      }\n      // A saved connector setting
-live: CL6's retain skipped|FAIL CL6 PATCH /admin/config/agents removing helper: a retain without its id reached the manager before the answer|packages/mindstone-gateway/src/index.ts|        await activeSandboxManager.afterConfigWrite({ locked: true });\n      }\n      // A saved connector setting|        await activeSandboxManager.sweep({ locked: true });\n      }\n      // A saved connector setting
-afterConfigWrite answers before its retain|FAIL CL6 afterConfigWrite has sent its retain (without helper's id) when it resolves|packages/mindstone-gateway/src/sandbox-manager-client.ts|    await sweep(options);\n    await retain("config_write");|    await sweep(options);\n    void retain("config_write");
+live: CL6's sweep skipped|FAIL CL6 PATCH /admin/config/agents removing helper: its token, credential and egress entry are gone before the answer|packages/mindstone-gateway/src/index.ts|await activeSandboxManager.afterConfigWrite({ locked: true });|await activeSandboxManager.retain("config_write");
+live: CL6's retain skipped|FAIL CL6 PATCH /admin/config/agents removing helper: a retain without its id reached the manager before the answer|packages/mindstone-gateway/src/index.ts|await activeSandboxManager.afterConfigWrite({ locked: true });|await activeSandboxManager.sweep({ locked: true });
+afterConfigWrite answers before its retain|FAIL CL6 afterConfigWrite has sent its retain (without helper's id) when it resolves|packages/mindstone-gateway/src/sandbox-manager-client.ts|    await retain("config_write");\n    if (sweepFailure) throw sweepFailure;|    void retain("config_write");\n    if (sweepFailure) throw sweepFailure;
 CL5's hook skipped by the Agents page's delete|FAIL CL5 DELETE /admin/agents/helper: the sweep and a retain without helper's id ran before the route answered|packages/mindstone-gateway/src/agents-write.ts|  await deps.sandboxAfterRemoval?.();\n|
-live: CL5's hook not wired in the gateway|FAIL CL5 DELETE /admin/agents/helper2 on the gateway: its token, credential and egress entry are gone|packages/mindstone-gateway/src/index.ts|    sandboxAfterRemoval: async () => { await activeSandboxManager?.afterConfigWrite({ locked: true }); },|    sandboxAfterRemoval: async () => {},
+live: CL5's hook not wired in the gateway|FAIL CL5 DELETE /admin/agents/helper2 on the gateway: its token, credential and egress entry are gone|packages/mindstone-gateway/src/index.ts|await activeSandboxManager?.afterConfigWrite({ locked: true });|await Promise.resolve(undefined);
 DR1 a refused token read as reachable|FAIL DR1 a wrong token (401) fails sandbox.manager|packages/mindstone-gateway/src/sandbox-doctor.ts|    if (response.status === 400) add("pass"|    if (response.status === 400 {PIPE}{PIPE} response.status === 401) add("pass"
 DR2 engine_unsupported not seen|FAIL DR2 an ensure refused engine_unsupported fails sandbox.agents|packages/mindstone-gateway/src/sandbox-doctor.ts|entry.outcome === "engine_unsupported");|entry.outcome === "unsupported");
 per-agent mode from the URL alone|FAIL NI the manager's URL without a token file: per-agent mode not installed|packages/mindstone-gateway/src/sandbox-manager-client.ts|  if (!url {PIPE}{PIPE} !tokenFile) return { reason: NOT_INSTALLED };|  if (!url && !tokenFile) return { reason: NOT_INSTALLED };
 the core doctor drops the reason|FAIL NI the doctor's check reads "Per-agent sandboxes: per-agent mode not installed"|packages/mindstone-core/src/doctor/doctor.ts|`Per-agent sandboxes: ${options.agentSandbox.reason}`|`Per-agent sandboxes: not reported`
+cli: doctor's client starts from the clock|FAIL DR3 a sandbox mindstone doctor --sandbox-live started is removed by the gateway's next retain that doesn't keep it|packages/mindstone-cli/src/index.ts|          initialGeneration: 0,\n|
+live asks with shell tools Off|FAIL DR3 with live and shell tools Off (sandbox.enabled false) the doctor sends no ensure and says so|packages/mindstone-gateway/src/sandbox-doctor.ts|    if (input.live && input.config?.sandbox?.enabled !== true) {|    if (false && input.live) {
+audit not guarded|FAIL AF a turn's ensure whose audit entry can't be written still succeeds|packages/mindstone-gateway/src/sandbox-manager-client.ts|    try { (input.audit ?? (() => {}))(event); } catch (error) { log(`[mindstone] a sandbox audit entry wasn't written (${(error as NodeJS.ErrnoException).code ?? "error"})`); }|    if (input.audit) input.audit(event);
+a retain rejects|FAIL AF a retain whose work throws resolves, is logged, and the next retain is sent|packages/mindstone-gateway/src/sandbox-manager-client.ts|        try { await retainOnce(why); } catch (error) { log(`[mindstone] sandbox retain (${why}) failed: ${error instanceof Error ? error.message.slice(0, 200) : "error"}`); }|        await retainOnce(why);
+the default agent's alias not normalized|FAIL ID with routing.defaultAgentId main, a turn whose store agentId is main uses default's sandbox|packages/mindstone-gateway/src/sandbox-manager-client.ts|  return typeof alias === "string" && alias !== "" && agentId === alias ? "default" : agentId;|  return typeof alias === "string" && alias === "(never an alias)" ? "default" : agentId;
+an unconfigured id gets the shared sandbox|FAIL ID a turn for an id that isn't a configured agent gets no sandbox tools|packages/mindstone-gateway/src/index.ts|  if (audience === "owner" && sandbox && (!activeSandboxManager {PIPE}{PIPE} perAgent)) {|  if (audience === "owner" && sandbox) {
+a User store gets a sandbox|FAIL ID a turn on a User store (paths.store user) gets no per-agent sandbox|packages/mindstone-gateway/src/index.ts|activeSandboxManager && config && paths.store !== "user" ? sandboxAgentName(|activeSandboxManager && config ? sandboxAgentName(
+the validator ignores before|FAIL VA a write that changes only another section, with sandbox.maxRunning 12 stored|packages/mindstone-core/src/wizard/config.ts|options.before === undefined {PIPE}{PIPE} sandbox?.[key] !== sandboxBefore?.[key]|options.before === undefined {PIPE}{PIPE} true
+no sweep at start|FAIL SW a client's start sweeps an agent removed from the config by hand|packages/mindstone-gateway/src/sandbox-manager-client.ts|    sweepThenRetain("start");|    void retain("start");
+no sweep on the periodic tick|FAIL SW the periodic sweep removes an agent taken out of the config by hand after start|packages/mindstone-gateway/src/sandbox-manager-client.ts|    timer = setInterval(() => { sweepThenRetain("periodic"); }|    timer = setInterval(() => { void retain("periodic"); }
+doctor reads an unreadable token with an address as not installed|FAIL DR1 the manager's address with a token file that can't be read: installed, sandbox.manager fails|packages/mindstone-gateway/src/sandbox-doctor.ts|    if (env.MINDSTONE_SANDBOX_MANAGER_URL?.trim()) {|    if (false) {
+live: a cleanup failure fails the config patch|FAIL CF PATCH /admin/config/agents removing helper3, whose cleanup fails, still answers 200|packages/mindstone-gateway/src/index.ts|        try { await activeSandboxManager.afterConfigWrite({ locked: true }); } catch (error) { console.warn(`[mindstone] sandbox cleanup after the config write failed: ${error instanceof Error ? error.message.slice(0, 200) : "error"}`); }|        await activeSandboxManager.afterConfigWrite({ locked: true });
+live: a cleanup failure fails the Agents page's delete|FAIL CF DELETE /admin/agents/helper4, whose cleanup fails, still answers 200|packages/mindstone-gateway/src/index.ts|      try { await activeSandboxManager?.afterConfigWrite({ locked: true }); } catch (error) { console.warn(`[mindstone] sandbox cleanup after removing an agent failed: ${error instanceof Error ? error.message.slice(0, 200) : "error"}`); }|      await activeSandboxManager?.afterConfigWrite({ locked: true });
+the manager's address not checked|FAIL AD an ensure answered with an address other than sbx-<id> fails the tool call|packages/mindstone-gateway/src/sandbox-manager-client.ts|answer.json.ok === true && address === `sbx-${id}`)|answer.json.ok === true && typeof address === "string")
 EOT
 
 # apply FILE FIND REPLACE: every edit of the mutant, in order; exit 3 when a text to find isn't there exactly once.
@@ -171,13 +186,14 @@ grep -q '^SKIP DR3-cli' "${WORK}/smoke.log" && cli_skipped=1
 
 killed=0
 ran=0
+filtered=0
 not_applicable=()
 survived=()
 broken=()
 wrong=()
 while IFS='|' read -r name expect file find replace; do
   [[ -n "${name}" ]] || continue
-  if [[ -n "${MUTANT_FILTER:-}" && ! "${name}" =~ ${MUTANT_FILTER} ]]; then continue; fi
+  if [[ -n "${MUTANT_FILTER:-}" && ! "${name}" =~ ${MUTANT_FILTER} ]]; then filtered=$((filtered + 1)); continue; fi
   if [[ "${name}" == live:* && -n "${live_skipped}" ]]; then not_applicable+=("${name} (the smoke's live gateway leg was skipped here)"); continue; fi
   if [[ "${name}" == cli:* && -n "${cli_skipped}" ]]; then not_applicable+=("${name} (the smoke's CLI leg was skipped here)"); continue; fi
   ran=$((ran + 1))
@@ -218,6 +234,9 @@ done <<<"${MUTANTS}"
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
 
 if [[ ${#not_applicable[@]} -gt 0 ]]; then printf 'NOT APPLICABLE HERE (not run, not counted): %s\n' "${not_applicable[@]}"; fi
+# Every pass or fail line says how many of the listed mutants didn't run, so a run of some never reads as a run of all.
+not_run=$((total - ran))
+not_run_text="${not_run} of ${total} listed mutants not run (${#not_applicable[@]} not applicable here, ${filtered} left out by MUTANT_FILTER)"
 # A run of no mutants, or one that killed none, proves nothing.
 if [[ ${ran} -eq 0 ]]; then echo "Agent sandbox gateway mutation check failed: no mutant ran (check MUTANT_FILTER)."; exit 1; fi
 if [[ ${killed} -eq 0 ]]; then echo "Agent sandbox gateway mutation check failed: no mutant was killed."; exit 1; fi
@@ -225,7 +244,7 @@ if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
 if [[ ${#wrong[@]} -gt 0 ]]; then printf 'NOT KILLED BY NAME: %s\n' "${wrong[@]}"; fi
 expect_kills="${MUTATION_EXPECT:-${ran}}"
 if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 || ${#wrong[@]} -gt 0 || ${killed} -lt ${expect_kills} ]]; then
-  echo "Agent sandbox gateway mutation check failed: ${killed} of ${ran} killed by name (${expect_kills} expected), ${#survived[@]} survived, ${#broken[@]} broken, ${#wrong[@]} not killed by name."
+  echo "Agent sandbox gateway mutation check failed: ${killed} of ${ran} killed by name (${expect_kills} expected), ${#survived[@]} survived, ${#broken[@]} broken, ${#wrong[@]} not killed by name; ${not_run_text}."
   exit 1
 fi
-echo "Agent sandbox gateway mutation check passed: all ${killed} mutants killed by the row named for them."
+echo "Agent sandbox gateway mutation check passed: all ${killed} mutants run were killed by the row named for them; ${not_run_text}."
