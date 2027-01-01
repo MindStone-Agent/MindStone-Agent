@@ -2,11 +2,11 @@
 // The guard's own server takes every call, as the sandbox manager will send it. No Docker, no network.
 // Run by scripts/smoke-sandbox-guard.sh (npm run smoke:sandbox-guard).
 import { request } from "node:http";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { configuredAgentSandboxId } from "../sandbox/control/contract.mjs";
+import { configuredAgentSandboxId, validateEngineRequest } from "../sandbox/control/contract.mjs";
 import {
   API, assertNetworkBody, assertSandboxBody, assertSandboxInvariants, assertSpec, buildContainerBody, buildNetworkBody, createEngineCall,
   createGuard, loadGuardConfig, serveGuard,
@@ -48,6 +48,8 @@ const baseEnv = (engine) => ({
   MINDSTONE_SANDBOX_PIDS: "512",
   MINDSTONE_SANDBOX_WORKSPACE_SIZE: "1g",
   MINDSTONE_SANDBOX_SCRATCH_SIZE: "1g",
+  // The test's own group stands in for the one the guard and the manager share.
+  MINDSTONE_GUARD_SOCKET_GID: String(process.getgid()),
 });
 const PROJECT_ENV = {
   MINDSTONE_PROJECT_DIR: "/home/dev/game",
@@ -71,7 +73,7 @@ async function setup({ env = {}, stub: stubOptions = {}, stack = true } = {}) {
   if (problems.length === 0) await guard.start();
   else guard.state.reason = problems.join(", ");
   const guardSocket = sock("guard");
-  const server = await serveGuard(guard, guardSocket);
+  const server = await serveGuard(guard, guardSocket, config.socketGid);
   const call = (body, { method = "POST", path = "/v1/call", type = "application/json", raw } = {}) => new Promise((resolve, reject) => {
     const bytes = Buffer.from(raw ?? JSON.stringify(body), "utf8");
     const req = request({ socketPath: guardSocket, method, path, headers: { "content-type": type, "content-length": bytes.length } }, (res) => {
@@ -149,8 +151,26 @@ try {
       check("GU1", `${what} is refused (${want})`, status === want && answer.ok === false, `${status} ${JSON.stringify(answer)}`);
     }
     check("GU1", "every refused call reached the engine with zero bytes and no request", env.stub.raw === before && env.stub.requests.length === beforeRequests, `${env.stub.raw - before} bytes, ${env.stub.requests.length - beforeRequests} requests`);
-    const mode = statSync(env.guardSocket).mode & 0o777;
-    check("GU1", "the guard's socket lets the manager's user connect (the volume limits who can)", (mode & 0o666) === 0o666, mode.toString(8));
+    const info = statSync(env.guardSocket);
+    check("GU1", "the guard's socket is 0660 in the group the guard and the manager share", (info.mode & 0o777) === 0o660 && info.gid === process.getgid(), `${(info.mode & 0o777).toString(8)} gid ${info.gid}`);
+    const { problems } = loadGuardConfig({ ...baseEnv("/dev/null"), MINDSTONE_GUARD_SOCKET_GID: "" });
+    check("GU1", "the guard won't start without the socket's group", problems.includes("MINDSTONE_GUARD_SOCKET_GID"), problems.join(", "));
+    // No compose file puts the guard's socket volume in any service but the guard and the manager: not a sandbox,
+    // not egress, not the gateway, nothing an agent's commands run in.
+    const composeDir = join(ROOT, "deploy/docker");
+    const leaks = [];
+    for (const file of readdirSync(composeDir).filter((f) => /\.ya?ml$/.test(f))) {
+      let top = "";
+      let service = "";
+      readFileSync(join(composeDir, file), "utf8").split("\n").forEach((line, i) => {
+        const topKey = /^([A-Za-z_][\w-]*):/.exec(line);
+        if (topKey) { top = topKey[1]; service = ""; }
+        const serviceKey = /^ {2}([A-Za-z0-9_.-]+):\s*$/.exec(line);
+        if (top === "services" && serviceKey) service = serviceKey[1];
+        if (top === "services" && /guard-socket/.test(line) && service !== "sandbox-guard" && service !== "sandbox-manager") leaks.push(`${file}:${i + 1} (${service})`);
+      });
+    }
+    check("GU1", "no compose file mounts the guard's socket volume in any service but the guard and the manager", leaks.length === 0, leaks.join(", "));
     check("GU1", "the audit line names the call, never a token or credential", env.lines.length > 0 && env.lines.every((l) => !l.includes(TOKEN) && !l.includes(CRED)), env.lines.at(-1));
     await env.close();
   }
@@ -462,6 +482,7 @@ try {
       ["another credential", (b) => { b.Env[4] = `MINDSTONE_SANDBOX_EGRESS_CREDENTIAL=${"B".repeat(43)}`; }],
       ["another egress proxy", (b) => { b.Env[3] = "MINDSTONE_SANDBOX_EGRESS_PROXY=http://attacker:3128"; }],
       ["a variable named twice", (b) => { b.Env[3] = b.Env[0]; }],
+      ["the guard's socket volume mounted", (b) => { b.HostConfig.Mounts.push({ Type: "volume", Source: "mindstone_guard-socket", Target: "/run/mindstone-guard", ReadOnly: false }); }],
     ];
     // Each must be refused by an R4 rule by name: a TypeError, or any other throw, is not a refusal.
     const refusedByR4 = (error) => error?.code === "invalid_call" && /^R4(b)? /.test(error.message);
@@ -471,6 +492,9 @@ try {
       try { assertSandboxBody(body, body, ctxFor(CA, s)); fail("GU15", `a template with ${what} is refused by the invariants`, "accepted"); }
       catch (error) { check("GU15", `a template with ${what} is refused by the invariants`, refusedByR4(error), error.message); }
     }
+    const withGuardSocket = clone(template);
+    withGuardSocket.HostConfig.Mounts.push({ Type: "volume", Source: "mindstone_guard-socket", Target: "/run/mindstone-guard", ReadOnly: true });
+    check("GU15", "a create body that mounts the guard's socket volume is refused by the engine schema", !validateEngineRequest({ method: "POST", path: `${API}/containers/create`, query: { name: name(CA) }, body: withGuardSocket }).valid);
     const paSpec = spec(PA_LIMITS, true);
     const paTemplate = buildContainerBody(config, PA, paSpec, IMAGE_ID);
     for (const [what, change] of [

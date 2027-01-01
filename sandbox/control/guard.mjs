@@ -15,7 +15,7 @@
 // The guard never pulls, builds or execs. One JSON line per call on stdout: call, id, outcome, never a secret.
 
 import { request as httpRequest, createServer } from "node:http";
-import { statSync, unlinkSync, existsSync } from "node:fs";
+import { chmodSync, chownSync, statSync, unlinkSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   GUARD_CALL_MAX_BYTES, configuredAgentSandboxId, validateEngineRequest, validateGuardAnswer, validateGuardCall,
@@ -76,6 +76,8 @@ export function loadGuardConfig(env = process.env) {
     image: need("MINDSTONE_SANDBOX_IMAGE", /^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$/),
     engineSocket: env.MINDSTONE_DOCKER_SOCKET_PATH || "/var/run/docker.sock",
     listenSocket: env.MINDSTONE_GUARD_SOCKET || "/run/mindstone-guard/guard.sock",
+    // The group the guard and the manager share, and nothing else: the guard's socket is 0660 in it.
+    socketGid: env.MINDSTONE_GUARD_SOCKET_GID ?? "",
     ceilings: {
       memoryMb: sizeMb(env.MINDSTONE_SANDBOX_MEMORY ?? "2g"),
       cpus: Math.floor(Number(env.MINDSTONE_SANDBOX_CPUS ?? "2")),
@@ -98,6 +100,7 @@ export function loadGuardConfig(env = process.env) {
   for (const [name, value] of Object.entries(config.ceilings)) if (!Number.isInteger(value) || value < 1) problems.push(`ceiling ${name}`);
   if (!Number.isInteger(config.scratchMb) || config.scratchMb < 1) problems.push("MINDSTONE_SANDBOX_SCRATCH_SIZE");
   if (!Number.isInteger(config.maxRunning) || config.maxRunning < 1) problems.push("MINDSTONE_SANDBOX_MAX_RUNNING");
+  if (!/^[1-9][0-9]{0,9}$/.test(config.socketGid)) problems.push("MINDSTONE_GUARD_SOCKET_GID");
   if (config.runtime !== "" && config.runtime !== "runsc") problems.push("MINDSTONE_SANDBOX_RUNTIME");
   if (config.projectDir !== "") {
     if (!/^\/[^\u0000\n\r]{0,4094}$/.test(config.projectDir) || config.projectDir.endsWith("/")) problems.push("MINDSTONE_PROJECT_DIR");
@@ -661,8 +664,12 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
   return { start, handle, state, known };
 }
 
-/** The guard's server on its Unix socket: POST /v1/call with one JSON call, nothing else. */
-export function serveGuard(guard, socketPath) {
+/**
+ * The guard's server on its Unix socket: POST /v1/call with one JSON call, nothing else. The socket is mode 0660 in
+ * socketGid, the group only the guard and the manager have: it is made under a umask that gives it to the guard alone,
+ * then given to the group, so no other user can connect at any moment.
+ */
+export function serveGuard(guard, socketPath, socketGid) {
   const server = createServer((req, res) => {
     const send = (status, answer) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(answer)); };
     if (req.url !== "/v1/call") { req.resume(); send(404, { ok: false, error: "invalid_call", detail: "not found" }); return; }
@@ -691,10 +698,25 @@ export function serveGuard(guard, socketPath) {
       send(answer.ok ? 200 : 422, answer);
     });
   });
+  const gid = Number(socketGid);
+  if (!Number.isInteger(gid) || gid < 1) throw new Error("the guard socket's group isn't set (MINDSTONE_GUARD_SOCKET_GID)");
   if (existsSync(socketPath)) unlinkSync(socketPath);
-  // The manager runs as another user. The socket's own mode lets it connect; what limits who can is the guard-socket
-  // volume, mounted into the guard and the manager only (design 8.3).
-  return new Promise((resolve) => server.listen({ path: socketPath, readableAll: true, writableAll: true }, () => resolve(server)));
+  return new Promise((resolve, reject) => {
+    const mask = process.umask(0o177);
+    server.once("error", reject);
+    server.listen({ path: socketPath }, () => {
+      try {
+        chownSync(socketPath, process.getuid(), gid);
+        chmodSync(socketPath, 0o660);
+      } catch (error) {
+        server.close();
+        reject(new Error(`the guard socket can't be given to its group (${error.code ?? error.message})`));
+        return;
+      }
+      resolve(server);
+    });
+    process.umask(mask);
+  });
 }
 
 // `node guard.mjs --probe`: print the engine socket's owner and group, for the installer (the guard's user).
@@ -711,7 +733,7 @@ async function main(argv) {
   } else {
     try { await guard.start(); } catch (error) { guard.state.reason = `the engine can't be read (${error.message})`; }
   }
-  await serveGuard(guard, config.listenSocket);
+  await serveGuard(guard, config.listenSocket, config.socketGid);
   process.stdout.write(`${JSON.stringify({ guard: "started", serving: guard.state.serving, reason: guard.state.reason || undefined })}\n`);
 }
 

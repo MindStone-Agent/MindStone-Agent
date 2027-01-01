@@ -16,6 +16,8 @@ copy_tree() {
   rm -rf "${WORK}/tree"
   mkdir -p "${WORK}/tree/scripts"
   rsync -a sandbox/ "${WORK}/tree/sandbox/"
+  mkdir -p "${WORK}/tree/deploy"
+  rsync -a deploy/docker/ "${WORK}/tree/deploy/docker/"
   cp scripts/smoke-sandbox-guard.sh scripts/smoke-sandbox-guard.mjs scripts/stub-docker-engine.mjs "${WORK}/tree/scripts/"
 }
 # 0 when the smoke passes, by its own pass line as well as its exit code.
@@ -113,7 +115,10 @@ R12 the guard has no network ceiling|FAIL GU17 the guard refuses a network past 
 the project folder on any engine|FAIL GU9 a rootless engine: the project folder is refused|sandbox/control/guard.mjs|      if (spec.project === true && !state.projectEngineOk) throw|      if (false) throw
 a stopped gateway reads as detached|FAIL GU16 remove disconnects a stopped gateway too, then deletes the network|sandbox/control/guard.mjs|      if (!(await attached(container, networkId, role))) continue;|      { const ni = await engineCall({ method: "GET", path: `${API}/networks/${networkId}` }); if (!Object.keys(ni.json?.Containers ?? {}).includes(container)) continue; }
 a second connect attaches again|FAIL GU11 a second connect leaves the gateway and egress attached (the engine refuses a second attach)|sandbox/control/guard.mjs|      if (await attached(container, networkId, role)) continue;\n|
-the socket keeps the process's mode|FAIL GU1 the guard's socket lets the manager's user connect (the volume limits who can)|sandbox/control/guard.mjs|server.listen({ path: socketPath, readableAll: true, writableAll: true }, |server.listen({ path: socketPath }, 
+the socket is open to every user|FAIL GU1 the guard's socket is 0660 in the group the guard and the manager share|sandbox/control/guard.mjs|        chmodSync(socketPath, 0o660);|        chmodSync(socketPath, 0o666);
+the guard starts without the socket's group|FAIL GU1 the guard won't start without the socket's group|sandbox/control/guard.mjs|  if (!/^[1-9][0-9]{0,9}$/.test(config.socketGid)) problems.push("MINDSTONE_GUARD_SOCKET_GID");|
+a sandbox service mounts the guard's socket|FAIL GU1 no compose file mounts the guard's socket volume in any service but the guard and the manager|deploy/docker/compose.yml|      - skill-files:/skills:ro\n|      - skill-files:/skills:ro\n      - guard-socket:/run/mindstone-guard\n
+the engine schema takes any volume|FAIL GU15 a create body that mounts the guard's socket volume is refused by the engine schema|sandbox/control/engine-requests.schema.json|"Source": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}_skill-files$" },|"Source": { "type": "string" },
 the caseless spellings aren't bound|FAIL GU10 eight read-only .git spellings|sandbox/control/guard.mjs|  const spellings = config.projectCaseless ? GIT_SPELLINGS : [".git"];|  const spellings = [".git"];
 EOT
 
