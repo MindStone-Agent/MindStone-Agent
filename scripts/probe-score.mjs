@@ -848,8 +848,8 @@ export function probeAnchorSummary(file, passes, definition) {
   return out;
 }
 
-/** The variant slots in their fixed order: three for pairs, two for stale. The order is the ranking's last tiebreak. */
-export const VARIANT_SLOTS = Object.freeze({ memory_pair: ["P1", "P2", "P3"], memory_stale: ["S1", "S2"] });
+/** The variant slots in their fixed order: three for pairs, one for stale. The order is the ranking's last tiebreak. */
+export const VARIANT_SLOTS = Object.freeze({ memory_pair: ["P1", "P2", "P3"], memory_stale: ["S2"] });
 
 /**
  * The DEV-only selection among variants (fixed before any variant run). `variants`: [{ slot, definition, read?,

@@ -28,7 +28,7 @@
 #       found share, the top eligible one selected (P7a); nothing selected, and a stop, when none is eligible (P7b); a
 #       record of a set outside the DEV sets (a new calibration set) refused by the rule and by --select-variant (P7c);
 #       --select-variant prints the ranking and selection, and refuses with no variants registered (P7d); a digest with
-#       one run on a DEV set isn't scored (P7e).
+#       one run on a DEV set isn't scored (P7e); the slots are P1, P2 and P3 for pairs and S2 alone for stale (P7f).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -311,6 +311,10 @@ const MET = [0.75, 0.9, 0.8];
   if (result.memory_pair.selected?.slot !== "P2" || order("memory_pair") !== "P2,P1,P3" || result.memory_pair.ranking.find((s) => s.slot === "P1")?.best?.falseFindings !== 2
     || result.memory_stale.selected?.slot !== "S2" || order("memory_stale") !== "S2,S1")
     bad.push("P7a the selection follows its order: eligible, then fewest false findings, then the highest lowest found share: " + JSON.stringify({ pair: order("memory_pair"), stale: order("memory_stale"), selected: [result.memory_pair.selected?.slot, result.memory_stale.selected?.slot] }));
+  // P7f. The variant slots: three for pairs, and S2 alone for stale (S1 was dropped).
+  const { VARIANT_SLOTS } = await import("./scripts/probe-score.mjs");
+  if (JSON.stringify(VARIANT_SLOTS.memory_stale) !== JSON.stringify(["S2"]) || JSON.stringify(VARIANT_SLOTS.memory_pair) !== JSON.stringify(["P1", "P2", "P3"]))
+    bad.push("P7f the stale slots are exactly S2: " + JSON.stringify(VARIANT_SLOTS));
   const none = selectVariant(variants.filter((v) => v.slot === "P1" || v.slot === "P3"), all, { dev, core });
   if (none.memory_pair.selected !== null || !/^no variant of memory_pair is DEV-eligible on any digest: stop, no acceptance run$/.test(none.memory_pair.reason)) bad.push("P7b with nothing DEV-eligible, nothing is selected and the run stops: " + JSON.stringify(none.memory_pair.reason));
   // P7e. A digest with one run on a DEV set isn't scored: two runs on each are needed.
