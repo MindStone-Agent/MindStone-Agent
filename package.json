@@ -188,6 +188,7 @@
     "smoke:decision": "./scripts/smoke-decision.sh",
     "smoke:measured-digests": "./scripts/smoke-measured-digests.sh",
     "smoke:measured-digests-mutation": "./scripts/smoke-measured-digests-mutation.sh",
+    "smoke:learning-decision-mutation": "./scripts/smoke-learning-decision-mutation.sh",
     "smoke:recall-relevance": "./scripts/smoke-recall-relevance.sh",
     "smoke:reset": "./scripts/smoke-reset.sh",
     "smoke:auto-recall": "./scripts/smoke-auto-recall.sh",

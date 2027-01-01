@@ -1,14 +1,15 @@
 /**
  * The owner's own typed words in a message, for a background decision about the owner (#317). Learning from a turn
- * uses it, and a later caller (the working note) should too, so both read the same words and skip for the same
- * reasons. (Agent saves, experiential weighting and the recall check apply quotableOwnerText with the same stand-ins
+ * uses it; it is the one function for this, and a later caller (the working note, which doesn't use it yet) should
+ * too, so both read the same words and skip for the same reasons rather than keeping a second copy of the rules.
+ * (Agent saves, experiential weighting and the recall check apply quotableOwnerText with the same stand-ins
  * themselves.)
  *
  * What code guarantees is left out: every line that starts with ">" (a quoted excerpt), the Console's attached-file
  * block (an attached document's text), and the gateway's stand-ins for an attachment (an image note, which may hold
- * a vision model's description, and the note for a file it didn't read). What code can't tell apart, and so rests on
- * the models: a quote inside the owner's own sentence, and a pasted or forwarded message with no ">" (the memory
- * writer is told that someone else's words are recorded by no kind).
+ * a vision model's description, and the note for a file it didn't read). What rests on the decision's wording: a
+ * quote inside the owner's own sentence, and a pasted or forwarded message with no ">" (its questions say that
+ * someone else's words are not the owner's).
  *
  * Fails closed: when the file block can't be told apart from the typed text, or nothing typed is left, nothing is
  * asked about the message.

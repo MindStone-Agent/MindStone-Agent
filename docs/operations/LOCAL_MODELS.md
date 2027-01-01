@@ -456,7 +456,8 @@ model.
   ```
 
 - **Ollama version:** 0.35.0 or later serves `/v1/systemone`. An older server is refused with that fix.
-- **Sizes for planning:** tev1 about 4.6 GB, nimble about 9.5 GB. tev1 is the suggested default.
+- **Sizes for planning:** tev1 about 4.6 GB, nimble about 9.5 GB. tev1 is the suggested default for the working note;
+  learning from conversations runs only on nimble (below).
 - **License and where they run:** both are Apache-2.0 per their model files, and run locally only.
 - **Check the ID:** `:latest` can move upstream, so after pulling, confirm the ID with `ollama list`. The IDs
   verified with another deployment are tev1:latest `7954dce22bc6` and nimble:latest `6aa3fde96874`. Those
@@ -470,9 +471,13 @@ mindstone config --section memory   # offers ollama/tev1:latest first, the defau
 
 or set `routing.backgroundDecisionModel` to `ollama/tev1:latest` (or `ollama/nimble:latest`). A decision model
 alone turns nothing on: the background decisions (implicit learning and the working note's updates) run only
-once `memory.implicitLearning.enabled` is also true. That is opt-in and unmeasured until it passes the labelled
-probe set, and turning it on through the admin API needs the advanced-settings permission (the memory section
-asks for it after you choose a model). Nothing turns either on by itself. `mindstone doctor` names the
+once `memory.implicitLearning.enabled` is also true. That is opt-in, and turning it on through the admin API needs
+the advanced-settings permission (the memory section asks for it after you choose a model). Nothing turns either on
+by itself. Learning from conversations runs only on a decision model whose digest passed its measurement, read
+before every decision: today `ollama/nimble:latest` with digest `6aa3fde96874`. On tev1, or on nimble with any other
+digest, the working note still updates, and learning asks nothing (doctor and the Console say so, and name the
+measured model; on nimble with another digest they name both digests, since setting it again or pulling the tag
+fetches whatever `:latest` is now, not the measured weights). `mindstone doctor` names the
 decision model, says whether it answers on `/v1/systemone`, and reports it as "not calibrated" (no
 calibration ships yet); with none set it suggests a tev1 tag your Ollama lists. How the decisions are asked
 is in `docs/refactor/MEMORY_STRATEGY.md`, "Decision models".

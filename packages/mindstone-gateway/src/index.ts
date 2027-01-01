@@ -60,7 +60,7 @@ import { memoryToolsForTurn } from "./memory-tools.js";
 import { kbSearchToolsForTurn } from "./kb-search-tool.js";
 import { probeWebSearch, webToolsForTurn } from "./web-tools.js";
 import { agentSaveToolsForTurn } from "./agent-saves.js";
-import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText, learningTurnSignals, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
+import { MemoryLearningQueue, learningSupportBody, learningSourceAllowed, learningTurnHasOutsideText, learningTurnSignals, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
 import { WorkingNoteMaintainer } from "./working-note.js";
 import { DecisionModelGate } from "./decision-model.js";
 import { recallCheckEventText, recallCheckForTurn } from "./recall-check.js";
@@ -357,6 +357,8 @@ import {
   memoryOwnerKeyOfSession,
   recordLastRecalled,
   implicitLearningOn,
+  learningDigestStatus,
+  type MeasuredDigestStatus,
   workingNoteFile,
   DECISION_NOT_CALIBRATED,
   workingNoteUpdateDue,
@@ -2372,16 +2374,21 @@ function decisionModelStatus(config: MindStoneConfig | undefined): Record<string
     calibrated: false,
     calibration: DECISION_NOT_CALIBRATED,
     ...(refused ? { refused: { reason: refused.reason, ...(refused.fix ? { fix: refused.fix } : {}) } } : {}),
+    // Whether learning runs on this model: its digest's status against the measured-digest table, as last read, and when.
+    ...(settings.on && settings.decision ? { learning: learningSupportBody(memoryLearning.lastSupport(settings.decision)?.status, memoryLearning.lastSupport(settings.decision)?.at, settings.decision) } : {}),
   };
 }
 
 /** The gate's own state for doctor, when the doctor's probe can't finish in time. */
-function decisionGateDoctorState(config: MindStoneConfig | undefined): { ok: boolean; refused?: boolean; error?: string; fix?: string; notChecked?: boolean; fromGateway?: boolean; calibrated: false } {
+function decisionGateDoctorState(config: MindStoneConfig | undefined): { ok: boolean; refused?: boolean; error?: string; fix?: string; notChecked?: boolean; fromGateway?: boolean; calibrated: false; support?: MeasuredDigestStatus; supportAt?: number } {
   const settings = memoryLearningSettings(config);
   const held = decisionGate.refusal(settings.decision);
-  if (held) return { ok: false, refused: true, error: held.reason, ...(held.fix ? { fix: held.fix } : {}), calibrated: false };
-  if (decisionGate.validated(settings.decision)) return { ok: true, fromGateway: true, calibrated: false };
-  return { ok: false, notChecked: true, calibrated: false };
+  // Learning's digest status as last read, with when it was read (none read yet: not checked).
+  const lastRead = memoryLearning.lastSupport(settings.decision);
+  const support = lastRead ? { support: lastRead.status, supportAt: lastRead.at } : {};
+  if (held) return { ok: false, refused: true, error: held.reason, ...(held.fix ? { fix: held.fix } : {}), calibrated: false, ...support };
+  if (decisionGate.validated(settings.decision)) return { ok: true, fromGateway: true, calibrated: false, ...support };
+  return { ok: false, notChecked: true, calibrated: false, ...support };
 }
 
 /** Conversations whose working-note queue already logged passing its ceiling in this process (logged once each). */
@@ -2437,6 +2444,8 @@ const memoryLearning = new MemoryLearningQueue({
   liveConfig: () => loadGatewayConfig().config,
   // Never into a User agent's store once it is removed; a removal waits for a job already running (store-work.ts).
   inStore: inLiveStore,
+  // Learning runs only on a decision model whose digest passed its measurement (the measured-digest table).
+  digestStatus: (target) => learningDigestStatus(target, { timeoutMs: 3_000 }),
 });
 
 /**
@@ -6173,6 +6182,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sendJson(res, 503, CONFIG_UNREADABLE_BODY);
       return;
     }
+    // Learning's digest status is read now, so the answer says whether learning runs on the model at this moment.
+    const learningNow = memoryLearningSettings(gateConfig.config);
+    if (learningNow.on && learningNow.decision) await memoryLearning.support(learningNow.decision);
     const answer = learnedListAnswer(data.store, { config: gateConfig.config, viewerKey: userId ? consoleUserOwnerKey(userId) : undefined, limit: url.searchParams.get("limit"), before: url.searchParams.get("before"), decisionModel: decisionModelStatus(gateConfig.config) });
     sendJson(res, answer.status, answer.body);
     return;

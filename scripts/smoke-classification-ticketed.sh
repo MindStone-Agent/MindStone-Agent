@@ -173,13 +173,13 @@ const ticketFor = async (model, level = "public") => (await preflightTurn({ load
   const config = { routing: { backgroundDecisionModel: "stub/d", pi: { agentDir } }, memory: { implicitLearning: { enabled: true } } };
   ok(core.memoryLearningSettings(config).on, "control: learning is on in this config");
   const events = []; let decided = 0, called = 0;
-  const queue = new MemoryLearningQueue({ decide: async () => { decided += 1; throw new Error("no"); }, call: async () => { called += 1; throw new Error("no"); }, appendEvent: (event) => events.push(event), indexWritten: () => {}, liveConfig: () => config });
+  const queue = new MemoryLearningQueue({ digestStatus: async () => ({ state: "measured" }), decide: async () => { decided += 1; throw new Error("no"); }, call: async () => { called += 1; throw new Error("no"); }, appendEvent: (event) => events.push(event), indexWritten: () => {}, liveConfig: () => config });
   const entry = (role, text) => ({ id: role, timestamp: "t", sessionKey: "s", agentId: "default", role, text });
   queue.enqueue({ config, sessionKey: "s", agentId: "default", runId: "r", userEntry: entry("user", "x"), assistantEntry: entry("assistant", "y"), recalledMemoryIds: [], classification: { skip: "stub/d isn't cleared for Confidential data" } });
   await queue.idle();
   eq([decided, called, events.at(-1)?.metadata.outcome], [0, 0, "skipped_classification"], "a learning job above clearance is recorded as skipped_classification and nothing is sent");
   // A refusal at call time (classification turned on after the job was queued) is a skip, not a failure that pauses learning.
-  const refusingQueue = new MemoryLearningQueue({ decide: async () => { throw new ClassificationCallRefusedError({ model: "stub/d", level: "restricted", reasons: [], why: "no_scope" }); }, call: async () => { throw new Error("no"); }, appendEvent: (event) => events.push(event), indexWritten: () => {}, liveConfig: () => config });
+  const refusingQueue = new MemoryLearningQueue({ digestStatus: async () => ({ state: "measured" }), decide: async () => { throw new ClassificationCallRefusedError({ model: "stub/d", level: "restricted", reasons: [], why: "no_scope" }); }, call: async () => { throw new Error("no"); }, appendEvent: (event) => events.push(event), indexWritten: () => {}, liveConfig: () => config });
   refusingQueue.enqueue({ config, sessionKey: "s", agentId: "default", runId: "r2", userEntry: entry("user", "x"), assistantEntry: entry("assistant", "y"), recalledMemoryIds: [] });
   await refusingQueue.idle();
   eq(events.at(-1)?.metadata.outcome, "skipped_classification", "a refused decision call is recorded as skipped_classification (no pause)");

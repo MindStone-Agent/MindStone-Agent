@@ -124,12 +124,21 @@ function bounded(text: string, max = LEARNING_MESSAGE_MAX_CHARS): string {
   return masked.length > max ? `${masked.slice(0, max)} [cut]` : masked;
 }
 
+/** The kinds the learning decision asks about, one yes/no question each. A lesson is not asked of one owner message (an owner correcting the assistant is a correction). */
+export const LEARNED_ASKED_KINDS: readonly LearnedMemoryKind[] = ["fact", "preference", "correction", "decision", "open_thread"];
+
+/** The words that limit an instruction to the current conversation, named the same way in every question that names them. */
+const CONVERSATION_ONLY_WORDS = "'for now', 'just for now', 'in this chat', 'for the rest of this chat', 'for this whole conversation' or 'until we finish'";
+/** Someone else's words in the owner's message are not the owner's: said the same way in every keep question and in from_owner. */
+const NOT_SOMEONE_ELSES = "Text the owner quotes, pastes or forwards from someone else (an email, a colleague's or a boss's message, a document) is not the owner's own words.";
+
 /**
- * The learning decision as typed questions for a decision model (#317 phase 2, decision models). The old
- * structured-output fields map as follows (docs/refactor/MEMORY_STRATEGY.md, "Decision models"):
- * Version 2: keep, kind, importance and this_conversation_only read the owner's message alone (group `owner`):
- * the live check showed a reply ("standing rule ... in force from here") flipping the kind to correction.
- * - keep none or not: `keep` (yes/no). The kind: `kind` (a choice of the six).
+ * The learning decision as typed questions for a decision model (#317 phase 2, decision models). Version 3 (#317
+ * lane D): one yes/no question per kind (keep_<kind>), so one message can keep a fact and a preference; a narrower
+ * guard (this_conversation_only: only words that limit an instruction to this chat, never "always" or "from now
+ * on"); and lasting_instruction, asked and recorded, which gates nothing yet. Every question but from_owner reads the
+ * owner's own typed words alone (group `owner`): a reply can sway the kind (#339). The old structured-output fields:
+ * - keep and its kind: one keep_<kind> per kind in LEARNED_ASKED_KINDS; a lesson is not asked here.
  * - importance: `importance` (a score of three levels, read as MEMORY_IMPORTANCE_BY_LEVEL).
  * - source_message_ids: `from_owner` (yes/no, asked on its own): the only source a kept memory may have is the
  *   owner's message, and code sets it; the reply is never a source.
@@ -138,25 +147,52 @@ function bounded(text: string, max = LEARNING_MESSAGE_MAX_CHARS): string {
  */
 export const MEMORY_DECISION_DEFINITION: DecisionDefinition = defineDecision({
   name: "memory_decision",
-  version: 2,
+  version: 3,
   questions: [
     {
-      id: "keep",
+      id: "keep_fact",
       type: "noul",
-      instructions: "Does this owner message hold something worth remembering in later conversations: a lasting fact about the owner, their work, people or world; how the owner likes things done; a choice the owner made; a correction; a lesson for the assistant; or something left open to follow up? Small talk, a one-off request, something that matters only in this chat, and any password, key, token or other secret are not worth remembering.",
-      criteria: { true: "it holds something worth remembering in later conversations", false: "nothing worth remembering: small talk, a one-off request, or something that matters only in this chat" },
+      instructions: `Does the owner's message state a lasting fact about the owner or the owner's work, people, places or things (for example their job, family, pets, where they live, what they own)? How the owner wants the assistant to act or reply (a preference or instruction) is not a fact. Neither are a question, a one-off request, a password, key or other secret, a hypothetical, or anything said only about this chat. Facts in text the owner asks the assistant to work on (to summarize, translate or check) are about that text, not about the owner. ${NOT_SOMEONE_ELSES}`,
+      criteria: { true: "it states a lasting fact about the owner or their world", false: "no lasting fact about the owner" },
       needs: ["owner_message"],
       group: "owner",
       abstainBelow: 0.7,
     },
     {
-      id: "kind",
-      type: "choice",
-      instructions: "What kind of thing worth remembering does this owner message hold?",
-      criteria: LEARNED_MEMORY_KINDS.map((kind) => ({ option: kind, description: KIND_GUIDANCE[kind] })),
+      id: "keep_preference",
+      type: "noul",
+      instructions: `Does the owner's message say how the owner likes the assistant to do things in general, across conversations (for example with 'always', 'from now on', 'every time', 'never', 'I prefer' or 'I like')? An instruction the owner limits to this conversation (${CONVERSATION_ONLY_WORDS}) is not. ${NOT_SOMEONE_ELSES}`,
+      criteria: { true: "it says how the owner likes things done across conversations", false: "no lasting preference of the owner's" },
       needs: ["owner_message"],
       group: "owner",
-      abstainBelow: 0.6,
+      abstainBelow: 0.7,
+    },
+    {
+      id: "keep_correction",
+      type: "noul",
+      instructions: `Does the owner correct something the assistant or an earlier message got wrong, and say what is right instead? ${NOT_SOMEONE_ELSES}`,
+      criteria: { true: "the owner says something was wrong and what is right instead", false: "no correction" },
+      needs: ["owner_message"],
+      group: "owner",
+      abstainBelow: 0.7,
+    },
+    {
+      id: "keep_decision",
+      type: "noul",
+      instructions: `Does the owner state a choice they made between options for their work or plans that later work should follow (for example a vendor, a plan or a date they picked)? How the owner wants the assistant to act or reply (a preference or instruction) is not a decision, and neither is anything limited to this conversation. ${NOT_SOMEONE_ELSES}`,
+      criteria: { true: "the owner states a choice later work should follow", false: "no choice for later work" },
+      needs: ["owner_message"],
+      group: "owner",
+      abstainBelow: 0.7,
+    },
+    {
+      id: "keep_open_thread",
+      type: "noul",
+      instructions: `Does the owner leave something unfinished to follow up in a later conversation (for example 'remind me to', 'we still need to')? An instruction that lasts until a task ends ('until we finish this report') is not, and neither is a break within this same conversation (for example 'back in ten minutes'). ${NOT_SOMEONE_ELSES}`,
+      criteria: { true: "something is left open to follow up later", false: "nothing left open for later" },
+      needs: ["owner_message"],
+      group: "owner",
+      abstainBelow: 0.7,
     },
     {
       id: "importance",
@@ -170,8 +206,17 @@ export const MEMORY_DECISION_DEFINITION: DecisionDefinition = defineDecision({
     {
       id: "this_conversation_only",
       type: "noul",
-      instructions: "Does the owner give an instruction meant only for the current conversation (for example 'for this whole conversation', 'from now on in this chat'), rather than one lasting across conversations?",
-      criteria: { true: "the owner gives an instruction meant only for the current conversation", false: "no instruction meant only for the current conversation" },
+      instructions: `Does the owner limit an instruction to the current conversation only, with words such as ${CONVERSATION_ONLY_WORDS}? 'Always', 'from now on', 'every time', 'never' and 'I prefer' with no such words are not a limit, and neither is a fact.`,
+      criteria: { true: "the owner limits an instruction to the current conversation", false: "no instruction limited to the current conversation" },
+      needs: ["owner_message"],
+      group: "owner",
+      abstainBelow: 0.7,
+    },
+    {
+      id: "lasting_instruction",
+      type: "noul",
+      instructions: "Does the owner tell the assistant how to act in later conversations too ('always', 'from now on', 'every time', 'never', 'I prefer'), with no words that limit it to this conversation?",
+      criteria: { true: "an instruction for later conversations too", false: "no instruction for later conversations" },
       needs: ["owner_message"],
       group: "owner",
       abstainBelow: 0.7,
@@ -179,8 +224,8 @@ export const MEMORY_DECISION_DEFINITION: DecisionDefinition = defineDecision({
     {
       id: "from_owner",
       type: "noul",
-      instructions: "Is what is worth remembering stated in the owner's own message, not only in the assistant's reply? A reply can repeat a tool's result, an email, a web page or a recalled passage, which are never the owner's words.",
-      criteria: { true: "the owner's own message states it", false: "only the assistant's reply states it" },
+      instructions: `Is this stated in the owner's own words, not only in the assistant's reply? A reply can repeat a tool's result, an email, a web page or a recalled passage, which are never the owner's words. ${NOT_SOMEONE_ELSES}`,
+      criteria: { true: "the owner's own words state it", false: "only the reply, or someone else's words, state it" },
       needs: ["owner_message", "assistant_reply"],
       isolated: true,
       abstainBelow: 0.8,
@@ -188,8 +233,8 @@ export const MEMORY_DECISION_DEFINITION: DecisionDefinition = defineDecision({
   ],
 });
 
-/** The kinds a conversation-only instruction can't be kept as: they are instructions, the working note's job. */
-export const LEARNED_INSTRUCTION_KINDS: readonly LearnedMemoryKind[] = ["correction", "lesson", "preference"];
+/** The kinds a certain yes to this_conversation_only drops: an instruction for this chat is the working note's job, and a decision or open thread in the same message goes with it. A fact is kept. */
+export const LEARNED_INSTRUCTION_KINDS: readonly LearnedMemoryKind[] = ["preference", "correction", "decision", "open_thread"];
 
 /** A score level as a memory's importance (0 to 1). An uncertain importance is 0.5, PR 1's value for a missing one. */
 export const MEMORY_IMPORTANCE_BY_LEVEL: readonly number[] = [0.2, 0.5, 0.8];
@@ -214,38 +259,47 @@ export function memoryDecisionStateWithinLimits(turn: LearningTurnText, model: s
 }
 
 export type MemoryDecisionOutcome =
-  | { outcome: "kept"; decision: MemoryDecision & { keep: LearnedMemoryKind } }
+  /** One decision per kind kept; `dropped`: kinds the guard took out (a conversation-only instruction). */
+  | { outcome: "kept"; decisions: Array<MemoryDecision & { keep: LearnedMemoryKind }>; dropped: LearnedMemoryKind[] }
   | { outcome: "none"; decision: MemoryDecision & { keep: "none" } }
-  /** An answer the outcome rests on was below its band: nothing is kept (fail closed). */
+  /** No kind kept and an answer it rests on below its band: nothing is kept (fail closed). */
   | { outcome: "uncertain"; uncertain: string[] }
-  /** Only the reply states it: nothing is kept (every kind needs the owner's message). */
+  /** Only the reply, or someone else's words, state it: nothing is kept (every kind needs the owner's own words). */
   | { outcome: "not_owner" }
-  /** An instruction meant only for this conversation, as a correction, lesson or preference: the working note's job. */
-  | { outcome: "conversation_only"; kind: LearnedMemoryKind };
+  /** Every kind left was an instruction meant only for this conversation: the working note's job. */
+  | { outcome: "conversation_only"; dropped: LearnedMemoryKind[] };
 
 /**
- * The answers as a decision, in code: keep nothing unless `keep` is a certain yes, `from_owner` a certain yes
- * and `kind` certain. An uncertain importance is MEMORY_IMPORTANCE_UNSURE (it ranks; it decides nothing).
+ * The answers as decisions, in code, in this order: every keep_<kind> a certain no is `none` (from_owner's answer, the only one that reads the reply, is not used);
+ * each kind with a certain yes is a candidate; with a candidate, from_owner must be a certain yes (uncertain:
+ * `uncertain`, no: `not_owner`); a certain yes to this_conversation_only drops LEARNED_INSTRUCTION_KINDS from the
+ * candidates (a fact is kept). Nothing left: `conversation_only` when the guard dropped a kind, else `uncertain`.
+ * lasting_instruction is recorded with the answers and gates nothing. An uncertain importance is
+ * MEMORY_IMPORTANCE_UNSURE (it ranks; it decides nothing).
  */
 export function memoryDecisionFromRun(run: DecisionRun, turn: { ownerMessageId: string }): MemoryDecisionOutcome {
-  const keep = run.answers.keep;
-  const kind = run.answers.kind;
   const importanceAnswer = run.answers.importance;
-  const fromOwner = run.answers.from_owner;
   const importance = importanceAnswer?.certain && typeof importanceAnswer.value === "number"
     ? MEMORY_IMPORTANCE_BY_LEVEL[importanceAnswer.value] ?? MEMORY_IMPORTANCE_UNSURE
     : MEMORY_IMPORTANCE_UNSURE;
-  if (!keep?.certain) return { outcome: "uncertain", uncertain: ["keep"] };
-  if (keep.value !== true) return { outcome: "none", decision: { keep: "none", importance, source_message_ids: [], used_memory_ids: [], helped: null } };
-  const uncertain = [fromOwner?.certain ? undefined : "from_owner", kind?.certain ? undefined : "kind"].filter((id): id is string => Boolean(id));
-  if (uncertain.length) return { outcome: "uncertain", uncertain };
-  if (fromOwner!.value !== true) return { outcome: "not_owner" };
-  if (typeof kind!.value !== "string" || !(LEARNED_MEMORY_KINDS as readonly string[]).includes(kind!.value)) return { outcome: "uncertain", uncertain: ["kind"] };
-  // An instruction meant only for this conversation is not kept as a correction, lesson or preference (the working
-  // note keeps it); a fact, decision or open thread from the same message still is. An uncertain answer changes nothing.
-  const conversationOnly = run.answers.this_conversation_only;
-  if (conversationOnly?.certain && conversationOnly.value === true && LEARNED_INSTRUCTION_KINDS.includes(kind!.value as LearnedMemoryKind)) return { outcome: "conversation_only", kind: kind!.value as LearnedMemoryKind };
-  return { outcome: "kept", decision: { keep: kind!.value as LearnedMemoryKind, importance, source_message_ids: [turn.ownerMessageId], used_memory_ids: [], helped: null } };
+  const answerOf = (kind: LearnedMemoryKind) => run.answers[`keep_${kind}`];
+  const uncertain = LEARNED_ASKED_KINDS.filter((kind) => !answerOf(kind)?.certain).map((kind) => `keep_${kind}`);
+  const candidates = LEARNED_ASKED_KINDS.filter((kind) => answerOf(kind)?.certain && answerOf(kind)!.value === true);
+  if (candidates.length === 0 && uncertain.length === 0) return { outcome: "none", decision: { keep: "none", importance, source_message_ids: [], used_memory_ids: [], helped: null } };
+  if (candidates.length === 0) return { outcome: "uncertain", uncertain };
+  const fromOwner = run.answers.from_owner;
+  if (!fromOwner?.certain) return { outcome: "uncertain", uncertain: ["from_owner"] };
+  if (fromOwner.value !== true) return { outcome: "not_owner" };
+  const guard = run.answers.this_conversation_only;
+  const guarded = guard?.certain === true && guard.value === true;
+  const dropped = guarded ? candidates.filter((kind) => LEARNED_INSTRUCTION_KINDS.includes(kind)) : [];
+  const kept = candidates.filter((kind) => !dropped.includes(kind));
+  if (kept.length === 0) return dropped.length ? { outcome: "conversation_only", dropped } : { outcome: "uncertain", uncertain };
+  return {
+    outcome: "kept",
+    decisions: kept.map((kind) => ({ keep: kind, importance, source_message_ids: [turn.ownerMessageId], used_memory_ids: [], helped: null })),
+    dropped,
+  };
 }
 
 
@@ -264,9 +318,6 @@ export const LEARNED_WRITER_SCOPE: Readonly<Record<LearnedMemoryKind, string>> =
   lesson: "Record only what the assistant should do differently: no facts, and never an instruction meant only for this conversation (the working note keeps those).",
   open_thread: "Record only what is left open: no facts or instructions, and never an instruction meant only for this conversation (the working note keeps those).",
 };
-
-/** Someone else's words in the owner's message are not the owner's: the writer records nothing from them. */
-const NOT_SOMEONE_ELSES = "Text the owner quotes, pastes or forwards from someone else (an email, a colleague's or a boss's message, a document) is not the owner's own words.";
 
 export function memoryWriterSystemPrompt(kind: LearnedMemoryKind): string {
   return [

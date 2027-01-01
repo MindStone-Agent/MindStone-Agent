@@ -54,6 +54,11 @@ export type DecideInput = {
   startBy?: number;
   /** Called just before each HTTP request is sent (a caller counting what was really sent). */
   onSend?: () => void;
+  /**
+   * Called once the model is validated and before any request of the run is sent (learning's measured-digest check): a
+   * throw sends nothing, holds nothing against the model, and reaches the caller as it was thrown.
+   */
+  afterValidation?: () => Promise<void>;
 };
 
 export type DecideResult = DecisionRun & { model: string };
@@ -178,6 +183,7 @@ export class DecisionModelGate {
     } else {
       await this.#validate(input.target);
     }
+    if (input.afterValidation) await input.afterValidation();
     const startBy = input.startBy ?? input.deadline;
     if (startBy !== undefined && this.#now() >= startBy) {
       // The caller's budget ended: nothing is sent, and nothing is held against the model.

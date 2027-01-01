@@ -3,7 +3,8 @@
 //   POST /v1/systemone   the decision protocol: { model, state, questions } -> { answers }
 //   POST /api/show       a model's description: capabilities ["decision"] for a decision-model name, else
 //                        ["completion"] (a chat model); a name with "remote" in it is marked remote
-//   GET  /api/tags       the listed models (tev1:latest and nimble:latest by default)
+//   GET  /api/tags       the listed models (tev1:latest and nimble:latest by default, each with a digest)
+//   GET  /api/version    the server's version (STUB_OLLAMA_VERSION, 0.40.21 by default)
 // Import handleOllamaDecisionRoutes(req, body, res, options) into a stub server that also serves chat, or run
 // this file directly for a decision-only server (prints {"port": N}; answers every question with the default
 // answers below, and the probe "up" with yes).
@@ -17,7 +18,8 @@
 //   isDecisionModel(model) -> whether /api/show says "decision". Default: DECISION_MODEL_NAME.
 //   missing(model)         -> whether the model is not on this server (404 with a JSON body). Default: names
 //                             containing "nope".
-//   tags                   -> the /api/tags model list.
+//   tags                   -> the /api/tags model list (default DEFAULT_TAGS).
+//   version                -> the /api/version answer's version (default STUB_OLLAMA_VERSION).
 //   needs(id, state)       -> the state keys question `id` reads (the wire carries no `needs`, so a stub that
 //                             knows its Definitions says so); with it, a state key no asked question needs is
 //                             refused with 400.
@@ -32,6 +34,18 @@ import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
 
 export const DECISION_MODEL_NAME = /^(?:tev1|nimble|decider|decision)/i;
+
+/** The default /api/tags list, each model with a made-up digest (Ollama lists a model's digest there). */
+// Implicit learning runs only on a decision model whose digest passed its measurement (core's measured-digest table): the
+// stub lists nimble and the decision models the gateway smokes learn with under nimble's measured digest, so learning
+// runs against it; tev1 keeps a digest no entry has (learning's unsupported case).
+export const MEASURED_LEARNING_DIGEST = "6aa3fde96874d5d9f03306e795016e232610aaa5f19efcb107bf9311c712ccd9";
+export const DEFAULT_TAGS = [
+  { name: "tev1:latest", model: "tev1:latest", digest: "7e57000000000000000000000000000000000000000000000000000000000001" },
+  { name: "nimble:latest", model: "nimble:latest", digest: MEASURED_LEARNING_DIGEST },
+  ...["decider", "decider2", "decider-once", "decider-slow", "d"].map((name) => ({ name: `${name}:latest`, model: `${name}:latest`, digest: MEASURED_LEARNING_DIGEST })),
+];
+export const STUB_OLLAMA_VERSION = process.env.STUB_OLLAMA_VERSION ?? "0.40.21";
 
 const blank = (value) => typeof value !== "string" || value.trim() === "";
 
@@ -67,8 +81,8 @@ export function systemOneViolation(body, parsed, needs, rawBytes = Buffer.byteLe
   return undefined;
 }
 
-/** The learning Definition's needs (MEMORY_DECISION_DEFINITION v2: the classification reads the owner's message alone). */
-export const learningNeeds = (id) => ({ keep: ["owner_message"], kind: ["owner_message"], importance: ["owner_message"], this_conversation_only: ["owner_message"], from_owner: ["owner_message", "assistant_reply"] })[id];
+/** The learning Definition's needs (MEMORY_DECISION_DEFINITION v3: every question but from_owner reads the owner's message alone). */
+export const learningNeeds = (id) => (/^keep_[a-z_]+$/.test(id) ? ["owner_message"] : { importance: ["owner_message"], this_conversation_only: ["owner_message"], lasting_instruction: ["owner_message"], from_owner: ["owner_message", "assistant_reply"] }[id]);
 
 /** The working-note Definition's needs (workingNoteDefinition): a message's questions read it; a close reads its item and every message. */
 export function workingNoteNeeds(id, state) {
@@ -149,8 +163,12 @@ export function handleOllamaDecisionRoutes(req, rawBody, res, options = {}) {
   }
   if (req.method === "GET" && url.startsWith("/api/tags")) {
     options.record?.({ route: "tags" });
-    const models = options.tags ?? [{ name: "tev1:latest", model: "tev1:latest" }, { name: "nimble:latest", model: "nimble:latest" }];
+    const models = options.tags ?? DEFAULT_TAGS;
     return send(res, 200, JSON.stringify({ models })), true;
+  }
+  if (req.method === "GET" && url.startsWith("/api/version")) {
+    options.record?.({ route: "version" });
+    return send(res, 200, JSON.stringify({ version: options.version ?? STUB_OLLAMA_VERSION })), true;
   }
   if (!(req.method === "POST" && url.startsWith("/v1/systemone"))) return false;
   const model = String(parsed.model ?? "");

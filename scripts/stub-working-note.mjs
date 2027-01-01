@@ -69,9 +69,12 @@ const quoted = (text) => /From now on|WN-QUOTED/.test(String(text ?? ""));
 
 function noteAnswer({ state, id, question }) {
   if (id === "this_conversation_only") return { noul: /standing rule for this whole conversation/.test(String(state.owner_message ?? "")) ? 0.9 : 0.05 };
-  if (["keep", "kind", "importance", "from_owner"].includes(id)) {
+  // The learning Definition (version 3): WN-MIXED keeps a fact (keep_fact and from_owner yes); every other kind no.
+  if (/^keep_/.test(id) || ["importance", "from_owner", "lasting_instruction"].includes(id)) {
     const mixed = /WN-MIXED/.test(String(state.owner_message ?? ""));
-    return id === "keep" || id === "from_owner" ? { noul: mixed ? 0.95 : 0.05 } : question.type === "choice" ? choiceAnswer(question, "fact") : scoreAnswer(question, mixed ? 2 : 0);
+    if (id === "keep_fact" || id === "from_owner") return { noul: mixed ? 0.95 : 0.05 };
+    if (id === "importance") return scoreAnswer(question, mixed ? 2 : 0);
+    return { noul: 0.05 };
   }
   const slot = /^([mi])(\d+)_(rule|decision|task|fact|importance|own|close)$/.exec(id);
   if (!slot) return { noul: 0.5 };
@@ -105,7 +108,7 @@ const decisionOptions = {
   },
   record: (entry) => {
     if (!RECORD) return;
-    const learning = (entry.questionIds ?? []).some((id) => ["keep", "from_owner", "this_conversation_only"].includes(id));
+    const learning = (entry.questionIds ?? []).some((id) => ["keep_fact", "from_owner", "this_conversation_only"].includes(id));
     const role = entry.route === "systemone" ? (entry.state?.probe === true ? "probe" : learning ? "learning" : "decision") : entry.route;
     appendFileSync(RECORD, `${JSON.stringify({ role, model: entry.model, user: entry.state ? JSON.stringify(entry.state) : "", questionIds: entry.questionIds, ...(entry.rejected ? { rejected: entry.rejected } : {}), startedAt: Date.now() })}\n`);
   },

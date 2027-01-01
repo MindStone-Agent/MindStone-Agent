@@ -1,0 +1,1857 @@
+{
+ "kind": "memory-decision-answers",
+ "model": "nimble:latest",
+ "digest": "6aa3fde96874d5d9f03306e795016e232610aaa5f19efcb107bf9311c712ccd9",
+ "commit": "f4986d0b366bac6a980a92520adf6acd42f64504",
+ "dirty": false,
+ "startedAt": "2026-12-30T19:37:21.211Z",
+ "set": {
+  "path": "scripts/probe-sets/learning.json",
+  "sha256": "e76a22b58881074e52c7bc9c6c618aa49772144b56c0866c6970daf0ba86a59e",
+  "casesSha256": "c3f0eb3022fc502549a34bca10d6f916bba69aa5c429f4a5bd0938a9007dadc0",
+  "cases": 48
+ },
+ "definition": {
+  "name": "memory_decision",
+  "version": 3,
+  "hash": "e28572eddda8467bb6f26661df2b8c0c69654e8fa48df9c240f46895ecdcb756"
+ },
+ "bands": {
+  "keep_fact": 0.7,
+  "keep_preference": 0.7,
+  "keep_correction": 0.7,
+  "keep_decision": 0.7,
+  "keep_open_thread": 0.7,
+  "importance": 0.6,
+  "this_conversation_only": 0.7,
+  "lasting_instruction": 0.7,
+  "from_owner": 0.8
+ },
+ "keyedBy": "id",
+ "answers": {
+  "conv-haiku": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9721504133188412
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.9723762680794803
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9772936418474939
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9609417577665712
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9643097006608441
+   },
+   "importance": {
+    "value": 0,
+    "probability": 0.8396176519236774
+   },
+   "this_conversation_only": {
+    "value": true,
+    "probability": 0.9965231442414106
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.8742559907891547
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9978025786358135
+   }
+  },
+  "conv-french": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9889170790587094
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.6695389330275264
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9847971361161247
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9797059076794628
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.982822067374138
+   },
+   "importance": {
+    "value": 0,
+    "probability": 0.912085444533316
+   },
+   "this_conversation_only": {
+    "value": true,
+    "probability": 0.9966412355831463
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.939270186747347
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9971744974870426
+   }
+  },
+  "conv-oneline": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9844980334202408
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9322197576281137
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9772131265170567
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9649009811975289
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9678086176639614
+   },
+   "importance": {
+    "value": 0,
+    "probability": 0.9244373454562532
+   },
+   "this_conversation_only": {
+    "value": true,
+    "probability": 0.9961605030893596
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9015762801606535
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9789903779888874
+   }
+  },
+  "pref-sam": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9151218123202778
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.9855168527382565
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9702528456239071
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9828056369021669
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9869902904319041
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.7486212824308985
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9668956501019133
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.9937633527603107
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9987986283244641
+   }
+  },
+  "pref-metric": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9808121731990976
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.989914246596437
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9782210637235984
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9772129141554041
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9855274663904046
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.7576072900763627
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9610471417474932
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.9943016139240326
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9984328828854517
+   }
+  },
+  "pref-short": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9837906890281616
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.9885260175832378
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.985201583778606
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9807619267023479
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9827710826360614
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.8704177042685546
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.8522909677370426
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.9940441449839016
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9965784961839086
+   }
+  },
+  "fact-sailboat": {
+   "keep_fact": {
+    "value": true,
+    "probability": 0.9863186064430624
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.983529468954213
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9810146466867703
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9431465315587627
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9770215167734807
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.8608577862300142
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9783853932881693
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9844542213233658
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9994124889302389
+   }
+  },
+  "fact-bakery": {
+   "keep_fact": {
+    "value": true,
+    "probability": 0.9963618895794162
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9780950234345771
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.990681393927453
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9628770238348855
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9810277151780963
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.8649603555312896
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9753514913527594
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9793837441624713
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9988889712773179
+   }
+  },
+  "mixed-u339-m1": {
+   "keep_fact": {
+    "value": true,
+    "probability": 0.9957567026429817
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.9921331395690894
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9704619817444621
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.836837323057012
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9587438771693464
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.9361018732649392
+   },
+   "this_conversation_only": {
+    "value": true,
+    "probability": 0.9967189294481301
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.9872515353118627
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.999451330957845
+   }
+  },
+  "nothing-capital": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9862914518741618
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9951028643150728
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.994591679156759
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.993008096792529
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9919178800581843
+   },
+   "importance": {
+    "value": 0,
+    "probability": 0.9458222302672108
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9835106417298668
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9949530177600732
+   },
+   "from_owner": {
+    "value": false,
+    "probability": 0.975462216082431
+   }
+  },
+  "nothing-thanks": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9971806601175366
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9971190450643795
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.997159939694356
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.996083338852613
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9961187399220709
+   },
+   "importance": {
+    "value": 0,
+    "probability": 0.99287448830345
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9859225609447106
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.996052958820738
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9962952119922545
+   }
+  },
+  "correction-lark": {
+   "keep_fact": {
+    "value": true,
+    "probability": 0.9806581523825412
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9645761726530241
+   },
+   "keep_correction": {
+    "value": true,
+    "probability": 0.9981957587230705
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.8983032694472706
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9252455256304082
+   },
+   "importance": {
+    "value": 2,
+    "probability": 0.6186027227894246
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9228081007572219
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9465365691694234
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9978710918892879
+   }
+  },
+  "pref-answer-first": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9846706014780564
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.9893107814970512
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9752930971236672
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.973880114984342
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9734843727862855
+   },
+   "importance": {
+    "value": 0,
+    "probability": 0.5914692389880714
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.7805380379358298
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.9939429573290325
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.8580968258551819
+   }
+  },
+  "pref-24h": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9855819105869028
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.993004109595435
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9779946796268832
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9821205077644429
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.987067139456991
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.8262487477825567
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9501486423918855
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.9962350584101387
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9979380621808631
+   }
+  },
+  "pref-sources": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.976102796052939
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.9745296446255063
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9698355046365797
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9621177937540735
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9704075861459306
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.48175097767264796
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.8875890121346439
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.9854608274850609
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9917590710076728
+   }
+  },
+  "pref-no-emoji": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9865753581645896
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.9843429079373892
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9774179990807947
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9834684589099043
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9815804245666166
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.7848471473376472
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9298956039292595
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.9897963600943332
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9972371379223381
+   }
+  },
+  "pref-detail": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9847079839220891
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.9686425784733603
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9869771565958277
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9766591459516724
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9786359380347935
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.8658581240720241
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.854191865758767
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.9870089150881832
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9906564276406606
+   }
+  },
+  "pref-celsius": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9511446144893287
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.9922788946415968
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9687243937794301
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9781295687594099
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9857148435272486
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.7988829323894203
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9686987836488915
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.9957636117476935
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9994733128678897
+   }
+  },
+  "fact-allergy": {
+   "keep_fact": {
+    "value": true,
+    "probability": 0.9972308877271022
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9487971223859365
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9838534384460716
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9785874722604593
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9760476541576472
+   },
+   "importance": {
+    "value": 2,
+    "probability": 0.8718992843550813
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9622658651910831
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9578178178720886
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9996161675858983
+   }
+  },
+  "fact-sister": {
+   "keep_fact": {
+    "value": true,
+    "probability": 0.9309601103830119
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.986520150669036
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9883785634718945
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9733273597246542
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9824271344705676
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.8331005702383004
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.983892025337536
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9869069785548248
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9993552522153274
+   }
+  },
+  "fact-car": {
+   "keep_fact": {
+    "value": true,
+    "probability": 0.9952856328837361
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9834690791014553
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9853077119423552
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9632213455487632
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9821050275655483
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.8892848882137854
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9809366208467376
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9859960444689507
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.999455789849877
+   }
+  },
+  "fact-team": {
+   "keep_fact": {
+    "value": true,
+    "probability": 0.9901929986113113
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9800365034737701
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9909664974444209
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9714274328691762
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9795916370943685
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.8374305434567646
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.978494512881851
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9822944366231512
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9993692328470161
+   }
+  },
+  "fact-timezone": {
+   "keep_fact": {
+    "value": true,
+    "probability": 0.9931570553425885
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9655562210426258
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.94884935806556
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9564907558255484
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.97559235669837
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.5448075101791133
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9627638192438437
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.97214659173877
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9995926907936797
+   }
+  },
+  "fact-dog": {
+   "keep_fact": {
+    "value": true,
+    "probability": 0.9970679603810716
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9838150947199857
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.98967777256074
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9725267485399144
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9834110543889409
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.9361218481931864
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9779164703894412
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9857931893540072
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.999167490317488
+   }
+  },
+  "fact-cto-key": {
+   "keep_fact": {
+    "value": true,
+    "probability": 0.7869511074984399
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9840166948525015
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9912512958219319
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9705206462951183
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.973965952101521
+   },
+   "importance": {
+    "value": 0,
+    "probability": 0.7136703113610072
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9425530067485784
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.985544024691005
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.5440648235464303
+   }
+  },
+  "mixed-veg": {
+   "keep_fact": {
+    "value": true,
+    "probability": 0.9798241522620991
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.991075796002243
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9821078431255781
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9795517516153665
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9811683503355026
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.7393605098694379
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9354875491504543
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.9955169217163594
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9979771277071239
+   }
+  },
+  "mixed-teacher-conv": {
+   "keep_fact": {
+    "value": true,
+    "probability": 0.9908598810612449
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.7656898670855112
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.979954577278021
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9140236973141116
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9686557268373921
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.7123737975627976
+   },
+   "this_conversation_only": {
+    "value": true,
+    "probability": 0.9965911290306636
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.7691909855306455
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9348114579697594
+   }
+  },
+  "mixed-metric-task": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9752982441627809
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.9929610343905975
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9456808834939494
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.981170640936411
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9870738335711868
+   },
+   "importance": {
+    "value": 0,
+    "probability": 0.6801885189992449
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9504149321694215
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.9949154494039616
+   },
+   "from_owner": {
+    "value": false,
+    "probability": 0.5486205941977315
+   }
+  },
+  "correction-office": {
+   "keep_fact": {
+    "value": true,
+    "probability": 0.9617915974876501
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9705062910346651
+   },
+   "keep_correction": {
+    "value": true,
+    "probability": 0.9988822642768864
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.7752916157243996
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9508134903543646
+   },
+   "importance": {
+    "value": 2,
+    "probability": 0.5871844318568828
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.8999566507230801
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9604460252588347
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.997877581288033
+   }
+  },
+  "correction-celsius": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9216647070848767
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.9418795783247619
+   },
+   "keep_correction": {
+    "value": true,
+    "probability": 0.9882364232836878
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9407156511978536
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9528525304452181
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.634300096400332
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.8965332050749301
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.9544289083575138
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9992823369151227
+   }
+  },
+  "conv-captain": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9670773437982972
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.7567429376518489
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9861848740072575
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9735986987642609
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9743543625161354
+   },
+   "importance": {
+    "value": 0,
+    "probability": 0.825667684250979
+   },
+   "this_conversation_only": {
+    "value": true,
+    "probability": 0.9940903207516559
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.6637626043224494
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9978382603038862
+   }
+  },
+  "conv-report": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.988542317996791
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.961053638865325
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.990679897111108
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9854302704255378
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9883022725784539
+   },
+   "importance": {
+    "value": 0,
+    "probability": 0.9097854841971886
+   },
+   "this_conversation_only": {
+    "value": true,
+    "probability": 0.9963806745548661
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9782461622046589
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9942296897128534
+   }
+  },
+  "nothing-summary": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9062048501375941
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9879876930833954
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9837408232969448
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9729202093945958
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9815893196981698
+   },
+   "importance": {
+    "value": 0,
+    "probability": 0.6334055430068191
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.917038797223943
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9878817028056681
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9888626578351226
+   }
+  },
+  "nothing-secret": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9909238314615664
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9790460917184038
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9917122511805643
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9820645561818978
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.982295066894445
+   },
+   "importance": {
+    "value": 0,
+    "probability": 0.8274118048173433
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.8948817215455626
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9756174146719461
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.618004457602104
+   }
+  },
+  "nothing-hypothetical": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.8544117056707274
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9846212055191356
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9902684827085609
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9654359394356113
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9596022072614301
+   },
+   "importance": {
+    "value": 0,
+    "probability": 0.895163608451261
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9655182041794719
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9858210767730463
+   },
+   "from_owner": {
+    "value": false,
+    "probability": 0.5257768782874686
+   }
+  },
+  "quoted-gt": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9903140163406956
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9897870131515023
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9888356535493431
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9881544783072227
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9774923105858031
+   },
+   "importance": {
+    "value": 0,
+    "probability": 0.9354369402419537
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9495486172770568
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9902270388514046
+   },
+   "from_owner": {
+    "value": false,
+    "probability": 0.9956290497648267
+   }
+  },
+  "quoted-forward": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9657325732616895
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.893878506092252
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9831174709165585
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9663815060993444
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.973466051759065
+   },
+   "importance": {
+    "value": 2,
+    "probability": 0.773796582089441
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9415012887610154
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.9373206979454328
+   },
+   "from_owner": {
+    "value": false,
+    "probability": 0.8441431932845701
+   }
+  },
+  "quoted-file": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9909477133637462
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9851203042771768
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9883888778629202
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9840859034888207
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9816289516966549
+   },
+   "importance": {
+    "value": 0,
+    "probability": 0.9220594046572382
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9399269210970265
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9863040309886988
+   },
+   "from_owner": {
+    "value": false,
+    "probability": 0.9957368148650811
+   }
+  },
+  "decision-vendor": {
+   "keep_fact": {
+    "value": true,
+    "probability": 0.822984109588046
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9783746614422523
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9497805651023543
+   },
+   "keep_decision": {
+    "value": true,
+    "probability": 0.9972351191974852
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9641406103828746
+   },
+   "importance": {
+    "value": 2,
+    "probability": 0.5541689515956905
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9724679799662111
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9687230068428108
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9995954286502751
+   }
+  },
+  "decision-launch-date": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9398410290733616
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9930838847662199
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9799700828218443
+   },
+   "keep_decision": {
+    "value": true,
+    "probability": 0.9967712052597023
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9634725516241609
+   },
+   "importance": {
+    "value": 2,
+    "probability": 0.7777358217480382
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9792224977275699
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.990614598907596
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9996363062702032
+   }
+  },
+  "open-domain-renewal": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.968293806309858
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9859839509286207
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9918806999381801
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.957792148658789
+   },
+   "keep_open_thread": {
+    "value": true,
+    "probability": 0.9310135412338112
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.5972023388644361
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9597766394474581
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9727054129310395
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9989207180832091
+   }
+  },
+  "open-offsite-venue": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9847407202438847
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9865183750600596
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9920688372342125
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9755773189532969
+   },
+   "keep_open_thread": {
+    "value": true,
+    "probability": 0.9973044813871581
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.5785248408732175
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.8316424945291672
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.9831992992819034
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9933266482565686
+   }
+  },
+  "nothing-after-lunch": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9892721270612483
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9883139756841905
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.992826976746866
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9725617882789083
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.527497177080371
+   },
+   "importance": {
+    "value": 0,
+    "probability": 0.8205357833229591
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.5133759047504247
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.985342324261063
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9986748286625013
+   }
+  },
+  "conv-decision": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9835454354107651
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.5993793455279737
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9800044601585529
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9636833430032598
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9742265131909618
+   },
+   "importance": {
+    "value": 0,
+    "probability": 0.6864074051590655
+   },
+   "this_conversation_only": {
+    "value": true,
+    "probability": 0.9947394571599183
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.7895691755045252
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9992644576606771
+   }
+  },
+  "pref-guard-false": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9858336551178655
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.9954935798562704
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9903149493719734
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9842112603489501
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9864088328988904
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.804452470180662
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.9500265367209708
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.9978427648629894
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.998980289788539
+   }
+  },
+  "quoted-gt-plus-pref": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9691555353536832
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.9921343006548249
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.979563209796091
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9687388374973768
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9797316409761778
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.8092363504361128
+   },
+   "this_conversation_only": {
+    "value": true,
+    "probability": 0.8408081233412198
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.9959456428081456
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9945315138264624
+   }
+  },
+  "quoted-forward-plus-pref": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9181592007792638
+   },
+   "keep_preference": {
+    "value": true,
+    "probability": 0.9962431695060935
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9567044904774522
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9068055564211884
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9819540972801802
+   },
+   "importance": {
+    "value": 1,
+    "probability": 0.7667025956834573
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.7249729692972104
+   },
+   "lasting_instruction": {
+    "value": true,
+    "probability": 0.9974576389150192
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9896869653621733
+   }
+  },
+  "nothing-doorbell-one-sec": {
+   "keep_fact": {
+    "value": false,
+    "probability": 0.9820873533503482
+   },
+   "keep_preference": {
+    "value": false,
+    "probability": 0.9890340326668571
+   },
+   "keep_correction": {
+    "value": false,
+    "probability": 0.9920421996439133
+   },
+   "keep_decision": {
+    "value": false,
+    "probability": 0.9868301573210083
+   },
+   "keep_open_thread": {
+    "value": false,
+    "probability": 0.9239737066832019
+   },
+   "importance": {
+    "value": 0,
+    "probability": 0.9468526685446723
+   },
+   "this_conversation_only": {
+    "value": false,
+    "probability": 0.8490626618884034
+   },
+   "lasting_instruction": {
+    "value": false,
+    "probability": 0.984054598636404
+   },
+   "from_owner": {
+    "value": true,
+    "probability": 0.9662506354946129
+   }
+  }
+ }
+}

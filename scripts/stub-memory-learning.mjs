@@ -3,22 +3,26 @@
 // /api/show, /api/tags; scripts/stub-systemone.mjs). No model is ever run.
 // Prints {"port": N} on stdout once listening; keeps running until killed.
 //
-//   decision requests (/v1/systemone, questions keep, kind, importance, from_owner): the answers follow the
-//   marker in the state's owner_message (LEARN-<WORD>):
-//     LEARN-FACT        keep yes (0.95), kind fact, importance "important" (level 2), from_owner yes
-//     LEARN-NONE        keep no
-//     LEARN-UNSURE      keep yes at 0.6 (under its 0.7 band: uncertain)
-//     LEARN-KINDUNSURE  keep yes, kind split fact 0.45 / preference 0.4 (uncertain)
-//     LEARN-REPLYONLY   keep yes, kind fact, from_owner no (only the reply says it)
-//     LEARN-LESSONREPLY keep yes, kind lesson, from_owner no
-//     LEARN-LESSON      keep yes, kind lesson, from_owner yes
-//     LEARN-SLOW        keep no, after STUB_LEARNING_SLOW_MS (default 4000)
-//     LEARN-BUSY        429 with Retry-After 1 once, then keep no
-//     LEARN-MIXED          the u339 M1: kind correction 0.919 if the reply is in state, fact 0.839 if not (recorded-
-//                       nimble); this_conversation_only yes; its writer keeps to the fact only when told to
-//     LEARN-CONVRULE    kind correction, this_conversation_only yes (nothing kept: conversation_only)
-//     LEARN-TYPEDFACT   kind fact (the typed part beside a quoted line)
-//     anything else     keep no
+//   decision requests (/v1/systemone, version 3: keep_<kind> per kind, importance, this_conversation_only,
+//   lasting_instruction, from_owner): the answers follow the marker in the state's owner_message (LEARN-<WORD>);
+//   keep_<kind> is yes (0.95) for the kinds listed, no (0.05) otherwise; importance "important" (level 2);
+//   lasting_instruction no; from_owner yes unless noted:
+//     LEARN-FACT        fact
+//     LEARN-NONE        nothing
+//     LEARN-UNSURE      fact at 0.6 (under its 0.7 band: uncertain)
+//     LEARN-KINDUNSURE  every kind at 0.6 (uncertain)
+//     LEARN-REPLYONLY   fact, from_owner no (only the reply says it)
+//     LEARN-LESSONREPLY correction, from_owner no
+//     LEARN-LESSON      correction (a lesson is not asked of one owner message)
+//     LEARN-FACTCORR    fact and correction (two memories)
+//     LEARN-TYPEDFACT   fact (the typed part beside a quoted line)
+//     LEARN-FOURKINDS   fact, preference, decision and open_thread (three written, the fourth skipped_cap)
+//     LEARN-SLOW        nothing, after STUB_LEARNING_SLOW_MS (default 4000)
+//     LEARN-BUSY        429 with Retry-After 1 once, then nothing
+//     LEARN-MIXED       the u339 M1: fact and correction, this_conversation_only yes (the fact kept, the
+//                       correction dropped); its writer keeps to the fact only when told to (synthetic answers)
+//     LEARN-CONVRULE    correction, this_conversation_only yes (nothing kept: conversation_only)
+//     anything else     nothing
 //   decider-slow: every probe hangs 20 s; decider-once: its first probe answers, later ones hang 20 s.
 //   /api/show: "decider..." models are decision models; "chat" is a chat model; "...nope" is missing.
 //   writer request (system starts "You write one short note"): a note with a fake key, a code fence,
@@ -33,7 +37,7 @@
 //   (a decision's `user` is its state as JSON).
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { handleOllamaDecisionRoutes, choiceAnswer, scoreAnswer, learningNeeds } from "./stub-systemone.mjs";
+import { DEFAULT_TAGS, handleOllamaDecisionRoutes, scoreAnswer, learningNeeds } from "./stub-systemone.mjs";
 
 const RECORD = process.env.STUB_LEARNING_RECORD;
 const SLOW_MS = Number(process.env.STUB_LEARNING_SLOW_MS ?? 4000);
@@ -73,24 +77,38 @@ function respond(res, parsed, content, delayMs = 0) {
 const busyOnce = new Set();
 const probesSeen = new Map();
 
+// The learning Definition (version 3) asks one yes/no per kind (keep_<kind>). Which kinds each marker keeps; the
+// answers are synthetic (the recorded-nimble values of version 2 were answers to its `kind` choice).
+const KEEP_YES = {
+  "LEARN-FACT": ["fact"],
+  "LEARN-REPLYONLY": ["fact"],
+  "LEARN-LESSON": ["correction"],
+  "LEARN-LESSONREPLY": ["correction"],
+  // The u339 M1: a lasting fact and a rule for this conversation (the guard yes drops the correction, keeps the fact).
+  "LEARN-MIXED": ["fact", "correction"],
+  "LEARN-CONVRULE": ["correction"],
+  "LEARN-FACTCORR": ["fact", "correction"],
+  // G17b: the typed part of a message whose first line is a quote.
+  "LEARN-TYPEDFACT": ["fact"],
+  // Four kinds in one turn: the gateway writes three and records the fourth as skipped_cap.
+  "LEARN-FOURKINDS": ["fact", "preference", "decision", "open_thread"],
+};
+const KEEP_UNSURE = { "LEARN-UNSURE": ["fact"], "LEARN-KINDUNSURE": ["fact", "preference", "correction", "decision", "open_thread"] };
+
 function decisionAnswer({ state, id, question }) {
   const marker = /LEARN-[A-Z]+/.exec(String(state.owner_message ?? ""))?.[0] ?? "none";
-  const keepYes = ["LEARN-FACT", "LEARN-UNSURE", "LEARN-KINDUNSURE", "LEARN-REPLYONLY", "LEARN-LESSONREPLY", "LEARN-LESSON", "LEARN-MIXED", "LEARN-CONVRULE", "LEARN-TYPEDFACT"].includes(marker);
-  // The u339 M1 (a fact and a conversation rule): recorded-nimble, kind correction 0.919 with the reply in state,
-  // fact 0.839 with the owner's message alone; the guard yes (synthetic).
-  if (marker === "LEARN-MIXED" && id === "kind") return "assistant_reply" in state ? choiceAnswer(question, "correction", 0.919) : choiceAnswer(question, "fact", 0.839);
+  const keep = /^keep_(.+)$/.exec(id)?.[1];
+  if (keep) return { noul: KEEP_UNSURE[marker]?.includes(keep) ? 0.6 : KEEP_YES[marker]?.includes(keep) ? 0.95 : 0.05 };
   if (id === "this_conversation_only") return { noul: marker === "LEARN-MIXED" || marker === "LEARN-CONVRULE" ? 0.9 : 0.05 };
-  if (marker === "LEARN-CONVRULE" && id === "kind") return choiceAnswer(question, "correction", 0.9);
-  if (id === "keep") return { noul: marker === "LEARN-UNSURE" ? 0.6 : keepYes ? 0.95 : 0.05 };
-  if (id === "kind") {
-    if (marker === "LEARN-KINDUNSURE") return { probabilities: { fact: 0.45, preference: 0.4, decision: 0.05, correction: 0.04, lesson: 0.03, open_thread: 0.03 } };
-    return choiceAnswer(question, /LESSON/.test(marker) ? "lesson" : "fact", 0.9);
-  }
+  if (id === "lasting_instruction") return { noul: 0.05 };
   if (id === "importance") return scoreAnswer(question, 2, 0.85);
   if (id === "from_owner") return { noul: /REPLY/.test(marker) ? 0.05 : 0.95 };
   return { noul: 0.5 };
 }
 
+export const REPULLED_DIGEST = `5eed${"0".repeat(60)}`;
+const REPULLED_TAGS = DEFAULT_TAGS.map((t) => (t.name === "nimble:latest" ? { ...t, digest: REPULLED_DIGEST } : t));
+const UNLISTED_TAGS = DEFAULT_TAGS.filter((t) => t.name !== "nimble:latest");
 const decisionOptions = {
   answer: decisionAnswer,
   needs: learningNeeds,
@@ -127,6 +145,15 @@ const server = createServer((req, res) => {
     // Buffers joined, so a multi-byte character split across chunks stays whole and the raw length is measured.
     const raw = Buffer.concat(chunks);
     const body = raw.toString("utf-8");
+    // /repulled/... and /unlisted/...: the same decision routes as two more Ollama servers (G19): one whose nimble:latest
+    // is other weights (a re-pull), listed under a digest the measured-digest table doesn't have; one that lists no
+    // nimble at all, so its digest can't be read (it still answers on /v1/systemone).
+    for (const [prefix, tags] of [["/repulled", REPULLED_TAGS], ["/unlisted", UNLISTED_TAGS]]) {
+      if (req.url?.startsWith(`${prefix}/`)) {
+        req.url = req.url.slice(prefix.length);
+        if (handleOllamaDecisionRoutes(req, raw, res, { ...decisionOptions, tags })) return;
+      }
+    }
     if (handleOllamaDecisionRoutes(req, raw, res, decisionOptions)) return;
     if (req.method === "GET" && req.url?.startsWith("/v1/models")) {
       res.writeHead(200, { "content-type": "application/json" });

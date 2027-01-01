@@ -300,7 +300,7 @@ node -e '
 const fs = require("fs"); const root = process.env.MINDSTONE_AGENT_RUNTIME_DIR; const p = root + "/mindstone/config.json";
 const c = JSON.parse(fs.readFileSync(p, "utf8"));
 c.gateway = { ...(c.gateway ?? {}), auth: { mode: "token", tokenEnv: "USAGE_TOKEN" }, admin: { tokenEnv: "USAGE_ADMIN_TOKEN" }, http: { chatCompletions: { enabled: true } } };
-c.routing = { mode: "pi-session", defaultAgentId: "default", defaultModel: "stub/m1", backgroundDecisionModel: "stub/tev1:latest", pi: { agentDir: root + "/pi-agent", gatewayBuiltinTools: ["read"], noSkills: true, noContextFiles: true } };
+c.routing = { mode: "pi-session", defaultAgentId: "default", defaultModel: "stub/m1", backgroundDecisionModel: "stub/nimble:latest", pi: { agentDir: root + "/pi-agent", gatewayBuiltinTools: ["read"], noSkills: true, noContextFiles: true } };
 c.agents = { ...(c.agents ?? {}), default: { ...(c.agents?.default ?? {}), id: "default", defaultModel: "stub/m1" }, helper: { id: "helper", defaultModel: "stub/m1", description: "Answers delegated questions" } };
 c.onboarding = { ...(c.onboarding ?? {}), identity: { mode: "defer" } };
 c.memory = { ...(c.memory ?? {}), vectorStore: "sqlite-vec", embeddingProvider: "openai-compatible:stub-embed", autoRecall: true, implicitLearning: { enabled: true } };
@@ -393,8 +393,8 @@ if (!embed1.length || embed1[0].user_id !== "smoke-admin" || embed1[0].input_tok
 const decision1 = await waitRows("conversation_id = ? AND purpose = 'memory_decision'", ["u-chat"], 2);
 // The decision model (#317 phase 2): one row per /v1/systemone request (the shared one and from_owner alone),
 // its model and latency, and no tokens (the protocol reports none, and none are estimated).
-if (decision1.length < 2 || decision1.some((d) => d.run_id !== r1?.run_id || d.user_id !== "smoke-admin" || d.provider !== "stub" || d.model !== "tev1:latest" || d.input_tokens !== 0 || d.output_tokens !== 0 || d.estimated !== 0 || typeof d.duration_ms !== "number")) bad.push("G1 the background decision rows: " + JSON.stringify(decision1));
-const probeRows = rowsWhere("purpose = 'provider_test' AND model = 'tev1:latest'");
+if (decision1.length < 2 || decision1.some((d) => d.run_id !== r1?.run_id || d.user_id !== "smoke-admin" || d.provider !== "stub" || d.model !== "nimble:latest" || d.input_tokens !== 0 || d.output_tokens !== 0 || d.estimated !== 0 || typeof d.duration_ms !== "number")) bad.push("G1 the background decision rows: " + JSON.stringify(decision1));
+const probeRows = rowsWhere("purpose = 'provider_test' AND model = 'nimble:latest'");
 if (probeRows.length !== 1) bad.push("G1 the decision model's probe should be one provider_test row: " + JSON.stringify(probeRows));
 
 // G2. A tool round.
