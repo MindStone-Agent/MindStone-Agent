@@ -1385,7 +1385,8 @@ A call: `{ id, at, userId, audience, agentId, personaId, conversationId, session
 > policy it serves is defined in `docs/refactor/MULTI_USER_AGENTS_DESIGN.md`, section 5 (the
 > schema, how the levels compose, the defaults and the fail-safe reading). Until a route ships it is
 > the generic unknown-route `404`. A change to this contract is made here first, in the same PR as
-> the code that needs it, and this note is removed route by route as each one ships.
+> the code that needs it, and this note is removed route by route as each one ships. `tools.sandbox` in
+> `GET /user/capabilities` is #396's (below), not #395's.
 
 **Rules for every route below.**
 
@@ -1519,11 +1520,12 @@ and new grant state (on or off, or ids), never any other content; a refused writ
 - **`tools.sandbox`** (#396, added 2026-12-31) is `on` when the User's agents get sandboxed tools
   (design 8.6's four rules). Otherwise its reason is, in this order: `not_available` (the install has no
   per-agent sandboxes), `shell_tools_not_in_sandbox` (the install's shell tools are Off or On the server),
-  `off_by_admin` (turned off for every User) or `off_for_user` (turned off for this User). #396 builds
-  this item; it doesn't read #395's policy file, which doesn't exist yet.
+  `off_by_admin` (turned off for every User) or `off_for_user` (turned off for this User, or every User
+  when the file that lists who is turned off can't be read). #396 builds this item; it doesn't read
+  #395's policy file, which doesn't exist yet.
 - **Only granted items are named.** MCP tools, skills, KBs and personas appear by name only when
   granted. For a User's agent, every skill surface (the "Available to turn on" block, `skill_describe` and `skill_load`'s refusal) sees only items granted to that User: an ungranted id gets the same answer as an unknown one, and no Admin-only name, group or count appears. Where something needs a grant, the text reads "ask your Admin to grant it". Ungranted ones are the Admin's information, so only the category's state shows.
-- With an invalid policy file, every category is off with `policy_unreadable`, and `agents.canCreate`
+- With an invalid policy file, every category but `tools.sandbox` (above) is off with `policy_unreadable`, and `agents.canCreate`
   is false.
 
 **Checks #395 adds to #391's User routes.**

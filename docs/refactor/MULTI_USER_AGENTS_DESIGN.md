@@ -1465,8 +1465,8 @@ cannot reach each other.
 - Docker's default address pool allows about 30 bridge networks (configurable in the host's
   `daemon.json`), so running sandboxes are capped below that pool (`sandbox.maxRunning`, 8.4).
 
-**The manager.** With A or D, a `sandbox-manager` service is the only holder of the Docker
-socket, which is root on the host.
+**The manager.** (As first approved; the amendment below replaces it.) With A or D, a `sandbox-manager`
+service is the only holder of the Docker socket, which is root on the host.
 
 > **Amended 2026-12-31 (#396): as built, the list below is replaced by this one.**
 > - **Two services, not one.** The `sandbox-manager` takes the gateway's requests and holds no socket.
@@ -1498,8 +1498,26 @@ socket, which is root on the host.
 >   engine. The stack's gate measures it on every accepted engine before Users' agents get sandboxes.
 >   Until then "no route to the host" holds only for the host's default-route address.
 > - **Per-agent mode** is on by default for fresh installs on an accepted engine (native rootful Linux
->   and colima), and off elsewhere, where the install keeps today's shared sandbox. An existing install
->   turns it on with `--agent-sandboxes`.
+>   and colima), unless `--no-agent-sandboxes` is given, and off elsewhere, where the install keeps
+>   today's shared sandbox. **An update never turns it on:** an existing install turns it on with
+>   `--agent-sandboxes`, which prints what changes for Users before it applies. `--users-sandbox on|off`
+>   sets Users' sandboxed tools install-wide on a fresh install, or on the run that installs per-agent
+>   mode, and is never written to `.env`, so the updater can't replay it over the Admin's later choice.
+> - **Networks.** Each sandbox network is created internal (no default route) with IPv6 off, labeled for
+>   this install, and has three members: the sandbox (alias `sbx-<id>`), the gateway (no alias) and
+>   egress (alias `egress`). The egress proxy picks an agent's list by the network a connection arrives
+>   on; the credential must also match.
+> - **The gateway's port is closed to sandboxes.** In per-agent mode the gateway closes every inbound
+>   connection whose local address isn't loopback or on the interface carrying its default route. Every
+>   sandbox network is internal, so none carries one, and no sandbox reaches the gateway.
+> - **`retain`** carries the ids the gateway still has and, of those, the ids leased now (`leased`):
+>   the manager removes every other sandbox of this install and never evicts a leased one.
+> - **`hasOwnSandbox(agentId)`** is true exactly when the agent is entitled to its own container now
+>   (per-agent mode installed, shell tools In the sandbox, and the agent configured or a live `ua-` agent
+>   its User's setting allows). It doesn't mean the container is running: containers start on the first
+>   tool call and stop when idle.
+> - **Removing a User** is a new route, `POST /admin/users/<userId>/remove-agents` (Admin role, audited
+>   as `user_agents_removed`), which the Console calls before it deletes the account.
 
 The list as first approved:
 - It reaches Docker through a filtering socket proxy, or runs against rootless Docker or Podman.
@@ -1522,8 +1540,8 @@ The host agent (7.3) is not used here, because a start must take seconds, not up
 
 ### 8.4 Resource limits and egress approvals
 
-- **Limits.** The policy sets them per User and per agent (5.1; from #396, which adds `sandbox`
-  to the policy, not in version 1): memory, CPUs, pids, workspace
+- **Limits.** The policy sets them per User and per agent (5.1; until #395's reader exists, #396's fixed
+  defaults below): memory, CPUs, pids, workspace
   size and a command timeout (today `sandbox.commandTimeoutSeconds`, `index.ts:1660-1665`). The
   manager applies them at container creation. **Amended 2026-12-31 (#396):** until #395's reader
   exists, Users' agents get fixed defaults (memory 2g, 1 CPU, 256 processes, a 1g workspace, a
@@ -1545,7 +1563,7 @@ The host agent (7.3) is not used here, because a start must take seconds, not up
 
 - **Removing an agent:**
   - the manager stops and removes its container and network;
-  - its workspace volume is deleted;
+  - its workspace goes with its container (in memory, decided below);
   - its exec token and proxy credential are revoked;
   - its egress entries are removed;
   - its files-out entries expire as today.
@@ -1570,6 +1588,7 @@ The host agent (7.3) is not used here, because a start must take seconds, not up
 
 ### 8.6 Admin policy
 
+**Superseded 2026-12-31 (#396) by the amendment below.** As first approved:
 - `users.sandbox.enabled` is off by default and turned on per User (and optionally per agent).
   **Amended 2026-12-12:** the key is not in the policy's version 1 (5.1). #396 adds `sandbox` as an
   optional key in the same version, and until then a User's agent has no sandbox at all.
@@ -1890,8 +1909,8 @@ labels and the model list. The model list is signed too, because it names a User
 | T11 | Group drift | n/a | 6.5, Q11. |
 | T12 | Network exposure | Loopback only | 7.7. |
 | T13 | An Admin reading User data through admin routes | Files by id, install memories, working note by session key (`index.ts:4532-4558`; `experiential-weights.ts:146`; `index.ts:4500-4530`) | 4.1 rows 6, 7, 16, 18. The gateway log tail (`/admin/logs`, `index.ts:4689-4705`) is masked for secrets, not verified for message text; issue 3 checks it. |
-| T14 | Cross-sandbox access | One container, one uid, folders by convention (8.1) | Per-agent sandbox (8.3). Separate networks and exec tokens. Workspace volumes per agent. The journey checks that agent B can't list agent A's workspace (15). |
-| T15 | Sandbox escape | Hardened container on a shared kernel (`compose.yml:110-117`) | Keep the hardening. Option D (gVisor or Kata) where the host supports it. A uid launcher (options B and C) is extra setuid-like code and is the weakest point. Egress through the proxy only. |
+| T14 | Cross-sandbox access | One container, one uid, folders by convention (8.1) | Per-agent sandbox (8.3). Separate networks and exec tokens. A workspace per agent (in memory, #396). The journey checks that agent B can't list agent A's workspace (15). |
+| T15 | Sandbox escape | Hardened container on a shared kernel (`compose.yml:133-139`, at `868a671b`) | Keep the hardening. Option D (gVisor or Kata) where the host supports it. A uid launcher (options B and C) is extra setuid-like code and is the weakest point. Egress through the proxy only. |
 | T16 | The sandbox manager or the engine guard compromised | n/a | The Docker socket is root on the host, so this is listed in 4.4. Mitigations (8.3, amended 2026-12-31): the manager holds no socket; the engine guard, with no network, holds it and accepts only the calls in `guard-rpc.schema.json`; every engine request is built from the guard's template, compared in full and limited to `engine-requests.schema.json`; one request type with its own token; limits refused above the host's ceilings; ids checked against `^ua-[a-z0-9]+$` (at most 40 characters) or `^ca-[0-9a-f]{20}$`; no other images, host mounts or capabilities; a network shared only with the gateway; every request audited. The internet-facing proxy never holds the socket. |
 | T17 | Egress approvals leaking across agents | One install-wide list | Per-agent lists and proxy credentials (8.4). |
 | T18 | Computer use acting outside its bounds (later) | n/a | Section 10: off by default, isolated desktop, allowlist or prompt, full audit. |

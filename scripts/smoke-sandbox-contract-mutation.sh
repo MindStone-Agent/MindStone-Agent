@@ -54,7 +54,25 @@ a sandbox network may have a route out|FAIL C5 R4b Internal false is refused|san
 the container list may leave out stopped containers|FAIL C5 R4c the container list without all is refused|sandbox/control/engine-requests.schema.json|          "required": ["all", "filters"],\n          "additionalProperties": false,\n          "properties": { "all": { "const": "true" }, "filters": { "$ref": "#/$defs/installFilter" } }|          "required": ["filters"],\n          "additionalProperties": false,\n          "properties": { "all": { "const": "true" }, "filters": { "$ref": "#/$defs/installFilter" } }
 egress may be connected under another alias|FAIL C5 R4c connect with another alias is refused|sandbox/control/engine-requests.schema.json|                  "properties": { "Aliases": { "const": ["egress"] } }|                  "properties": { "Aliases": { "type": "array" } }
 a disconnect may leave out Force|FAIL C5 R4c disconnect without Force is refused|sandbox/control/engine-requests.schema.json|"Force": { "const": true }|"Force": { "type": "boolean" }
-a restart policy may carry retries|FAIL C5 R4 a restart policy with retries is refused|sandbox/control/contract.mjs|  return ka.length === kb.length && ka.every((k) => Object.hasOwn(b, k) && deepEqual(a[k], b[k]));|  return kb.length <= ka.length && kb.every((k) => Object.hasOwn(a, k) && deepEqual(a[k], b[k]));
+a restart policy may carry retries|FAIL C5 R4 a restart policy with retries is refused|sandbox/control/engine-requests.schema.json|        "RestartPolicy": { "const": { "Name": "no" } },|        "RestartPolicy": { "type": "object" },
+a sandbox may join a network that isn't a sandbox's|FAIL C5 R4 an endpoint on another network is refused|sandbox/control/engine-requests.schema.json|              "propertyNames": { "$ref": "#/$defs/sandboxName" },\n|
+the validator ignores propertyNames|FAIL C9 propertyNames is checked|sandbox/control/contract.mjs|    if (schema.propertyNames !== undefined) for|    if (false) for
+a .git bind may be writable|FAIL C5 R4 a writable .git bind is refused|sandbox/control/engine-requests.schema.json|                  "ReadOnly": { "const": true },\n                  "BindOptions"|                  "ReadOnly": { "type": "boolean" },\n                  "BindOptions"
+HostConfig declares CapAdd|FAIL C6 HostConfig declares only the template's keys|sandbox/control/engine-requests.schema.json|        "Privileged": { "const": false },|        "Privileged": { "const": false },\n        "CapAdd": { "type": "array" },
+the validator ignores maxItems|FAIL C5 R4 a second alias is refused|sandbox/control/contract.mjs|    if (schema.maxItems !== undefined && value.length > schema.maxItems)|    if (false && value.length > schema.maxItems)
+the validator ignores minItems|FAIL C5 R4 Env of four variables is refused|sandbox/control/contract.mjs|    if (schema.minItems !== undefined && value.length < schema.minItems)|    if (false && value.length < schema.minItems)
+the validator ignores minProperties|FAIL C5 R4 no endpoint is refused|sandbox/control/contract.mjs|    if (schema.minProperties !== undefined && keys.length < schema.minProperties)|    if (false && keys.length < schema.minProperties)
+the validator ignores maxLength|FAIL C9 maxLength is checked|sandbox/control/contract.mjs|    if (schema.maxLength !== undefined && length > schema.maxLength)|    if (false && length > schema.maxLength)
+the validator ignores enum|FAIL C7 a refusal with an unknown code is refused|sandbox/control/contract.mjs|  if (schema.enum !== undefined && !schema.enum.some|  if (false && !schema.enum.some
+the validator ignores items|FAIL C9 items is checked for every element|sandbox/control/contract.mjs|    if (schema.items !== undefined) value.forEach|    if (false) value.forEach
+the validator ignores allOf|FAIL C5 R4 a ua- sandbox with the skills mount is refused|sandbox/control/contract.mjs|  if (schema.allOf !== undefined) for|  if (false) for
+a User agent's sandbox may mount skill files|FAIL C5 R4 a ua- sandbox with the skills mount is refused|sandbox/control/engine-requests.schema.json|            "Mounts": false,\n|
+a $ref resolves through the prototype|FAIL C1 a $ref to #/$defs/constructor is refused at load|sandbox/control/contract.mjs|  return isPlainObject(root.$defs) && Object.hasOwn(root.$defs, name) ? root.$defs[name] : undefined;|  return root.$defs?.[name];
+keyword values of the wrong shape are accepted|FAIL C1 maxLength given as a string is refused at load|sandbox/control/contract.mjs|    if (COUNT_KEYWORDS.has(key) && !(Number.isInteger(value) && value >= 0)) throw|    if (false) throw
+a $ref that doesn't resolve passes load|FAIL C1 a $ref that doesn't resolve is refused at load|sandbox/control/contract.mjs|  assertRefsResolve(root);\n|
+the loaded schemas can be changed|FAIL C1 the loaded schemas are frozen|sandbox/control/contract.mjs|  return deepFreeze(JSON.parse(|  return (JSON.parse(
+any runtime may be chosen|FAIL C5 R4 another runtime is refused|sandbox/control/engine-requests.schema.json|        "Runtime": { "const": "runsc" },|        "Runtime": { "type": "string" },
+an image path may climb|FAIL C5 R4c an image path that climbs is refused|sandbox/control/engine-requests.schema.json|images/(?!.*\\.\\.)[A-Za-z0-9]|images/[A-Za-z0-9]
 EOT
 
 killed=0

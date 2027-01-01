@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/MindStone-Agent/MindStone-Agent/sandbox/control/engine-requests.schema.json",
   "title": "Engine requests the guard may send (#396)",
-  "description": "Every request the engine guard sends to the Docker socket, as { method, path, query, body }: query is the decoded query string (absent when there is none), body the parsed JSON body (absent when there is none). The guard's one sink (engineCall) refuses, before writing a byte, any request that doesn't match exactly one entry here; then the entry's runtime checks apply (the image is MINDSTONE_SANDBOX_IMAGE exactly, an engine id came from the guard's own create or list, the install id is this install's, the container and network bodies equal the guard's template key for key). Docker Engine API 1.47. The guard never calls exec, attach, archive, commit, update, build, pull, plugins or swarm. Frozen: a change here is a design change (docs/refactor/MULTI_USER_AGENTS_DESIGN.md section 8.3) made in the same PR as the code that needs it. Only the keywords sandbox/control/contract.mjs implements may be used.",
+  "description": "Every request the engine guard sends to the Docker socket, as { method, path, query, body }: query is the decoded query string (absent when there is none), body the parsed JSON body (absent when there is none). The guard's one sink (engineCall) refuses, before writing a byte, any request that doesn't match exactly one entry here; then the entry's runtime checks apply (the image is MINDSTONE_SANDBOX_IMAGE exactly, an engine id came from the guard's own create or list, the install id is this install's, the container and network bodies equal the guard's template key for key). Docker Engine API 1.47. The guard never calls exec, attach, archive, commit, update, build, pull, plugins or swarm. Frozen: a change here is a design change (docs/refactor/MULTI_USER_AGENTS_DESIGN.md section 8.3) made in the same PR as the code that needs it. The guard validates JSON.parse of the exact bytes it writes, never the object it built. Only the keywords sandbox/control/contract.mjs implements may be used.",
   "type": "object",
   "oneOf": [
     { "$ref": "#/$defs/version" },
@@ -56,7 +56,7 @@
       "additionalProperties": false,
       "properties": {
         "method": { "const": "GET" },
-        "path": { "type": "string", "pattern": "^/v1\\.47/images/[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}/json$" }
+        "path": { "type": "string", "pattern": "^/v1\\.47/images/(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}/json$" }
       }
     },
     "containerList": {
@@ -262,7 +262,35 @@
       }
     },
     "containerBody": {
-      "description": "The sandbox container. Every key the template doesn't produce is refused, so a key a later API version adds is refused until it is reviewed. Entrypoint and Cmd are the image's own. The guard also checks, beyond this schema: Image is the id pinned at its start; Env names each allowed variable at most once, the project ones only for the project agent; User is 1000:1000, or MINDSTONE_SANDBOX_UID:MINDSTONE_SANDBOX_GID for the project agent; Memory equals MemorySwap; every limit is within its ceiling; the Tmpfs sizes meet the memory rule; Mounts are exactly the template's.",
+      "description": "The sandbox container: the shape every sandbox shares, and the rules of its kind. A User agent's (ua-) sandbox runs as 1000:1000 with the five base variables, no mounts and no /scratch: it never gets the project folder or skill files.",
+      "allOf": [
+        { "$ref": "#/$defs/containerShape" },
+        { "oneOf": [{ "$ref": "#/$defs/userAgentContainer" }, { "$ref": "#/$defs/configuredAgentContainer" }] }
+      ]
+    },
+    "userAgentContainer": {
+      "type": "object",
+      "properties": {
+        "Labels": { "type": "object", "properties": { "com.mindstone.sandbox.id": { "type": "string", "pattern": "^ua-" } } },
+        "User": { "const": "1000:1000" },
+        "Env": { "type": "array", "maxItems": 5 },
+        "HostConfig": {
+          "type": "object",
+          "properties": {
+            "Mounts": false,
+            "Tmpfs": { "type": "object", "properties": { "/scratch": false } }
+          }
+        }
+      }
+    },
+    "configuredAgentContainer": {
+      "type": "object",
+      "properties": {
+        "Labels": { "type": "object", "properties": { "com.mindstone.sandbox.id": { "type": "string", "pattern": "^ca-" } } }
+      }
+    },
+    "containerShape": {
+      "description": "The sandbox container. Every key the template doesn't produce is refused, so a key a later API version adds is refused until it is reviewed. Entrypoint and Cmd are the image's own. The guard also checks, beyond this schema: Image is the id pinned at its start; Env names each allowed variable at most once, the project ones only for the project agent (SANDBOX_PROJECT_HOST_DIR, which v1.2's list left out, is #618's and equals the project bind's Source); the network key, NetworkMode and the alias name this sandbox; User is 1000:1000, or MINDSTONE_SANDBOX_UID:MINDSTONE_SANDBOX_GID for the project agent; Memory equals MemorySwap; every limit is within its ceiling; the Tmpfs sizes meet the memory rule; Mounts are exactly the template's.",
       "type": "object",
       "required": ["Image", "User", "Hostname", "Env", "Labels", "HostConfig", "NetworkingConfig"],
       "additionalProperties": false,
@@ -299,7 +327,7 @@
             "com.mindstone.sandbox.limits": {
               "description": "The limits as canonical JSON: these five keys in this order, integers only.",
               "type": "string",
-              "pattern": "^\\{\"memoryMb\":[0-9]{1,7},\"cpus\":[0-9]{1,3},\"pids\":[0-9]{1,5},\"workspaceMb\":[0-9]{1,7},\"commandTimeoutSeconds\":[0-9]{1,4}\\}$"
+              "pattern": "^\\{\"memoryMb\":[1-9][0-9]{0,6},\"cpus\":[1-9][0-9]{0,2},\"pids\":[1-9][0-9]{0,4},\"workspaceMb\":[1-9][0-9]{0,6},\"commandTimeoutSeconds\":[1-9][0-9]{0,3}\\}$"
             }
           }
         },
@@ -314,6 +342,7 @@
               "type": "object",
               "minProperties": 1,
               "maxProperties": 1,
+              "propertyNames": { "$ref": "#/$defs/sandboxName" },
               "additionalProperties": {
                 "type": "object",
                 "required": ["Aliases"],
@@ -366,7 +395,7 @@
         "MemorySwap": { "type": "integer", "minimum": 1073741824, "maximum": 1099511627776 },
         "NanoCpus": { "type": "integer", "minimum": 1000000000, "maximum": 256000000000 },
         "PidsLimit": { "type": "integer", "minimum": 32, "maximum": 65536 },
-        "Runtime": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$" },
+        "Runtime": { "const": "runsc" },
         "Tmpfs": {
           "type": "object",
           "required": ["/workspace", "/tmp"],
@@ -396,26 +425,41 @@
                 }
               },
               {
+                "description": "The approved project folder, read-write. Its Source is MINDSTONE_PROJECT_DIR exactly (a runtime check).",
                 "type": "object",
                 "required": ["Type", "Source", "Target", "ReadOnly", "BindOptions"],
                 "additionalProperties": false,
                 "properties": {
                   "Type": { "const": "bind" },
                   "Source": { "type": "string", "pattern": "^/[^\\u0000\\n\\r]{0,4094}$" },
-                  "Target": { "type": "string", "pattern": "^/workspace/project(/\\.[gG][iI][tT])?$" },
-                  "ReadOnly": { "type": "boolean" },
-                  "BindOptions": {
-                    "type": "object",
-                    "required": ["CreateMountpoint"],
-                    "additionalProperties": false,
-                    "properties": { "CreateMountpoint": { "const": false } }
-                  }
+                  "Target": { "const": "/workspace/project" },
+                  "ReadOnly": { "const": false },
+                  "BindOptions": { "$ref": "#/$defs/noCreateMountpoint" }
+                }
+              },
+              {
+                "description": "The project's .git under one of its spellings, read-only over the folder. Its Source is MINDSTONE_PROJECT_DIR/.git exactly (a runtime check).",
+                "type": "object",
+                "required": ["Type", "Source", "Target", "ReadOnly", "BindOptions"],
+                "additionalProperties": false,
+                "properties": {
+                  "Type": { "const": "bind" },
+                  "Source": { "type": "string", "pattern": "^/[^\\u0000\\n\\r]{0,4089}/\\.git$" },
+                  "Target": { "type": "string", "pattern": "^/workspace/project/\\.[gG][iI][tT]$" },
+                  "ReadOnly": { "const": true },
+                  "BindOptions": { "$ref": "#/$defs/noCreateMountpoint" }
                 }
               }
             ]
           }
         }
       }
+    },
+    "noCreateMountpoint": {
+      "type": "object",
+      "required": ["CreateMountpoint"],
+      "additionalProperties": false,
+      "properties": { "CreateMountpoint": { "const": false } }
     },
     "containerStart": {
       "type": "object",

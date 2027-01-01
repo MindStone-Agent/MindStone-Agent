@@ -165,6 +165,34 @@ for (const [what, schema] of [["an external $ref", { $ref: "https://example.com/
   try { assertSubset(schema); fail("C1", `${what} is refused at load`, "accepted"); }
   catch { ok("C1", `${what} is refused at load`); }
 }
+for (const [what, schema] of [
+  ["a $ref to #/$defs/constructor", { $ref: "#/$defs/constructor", $defs: {} }],
+  ["a $ref to #/$defs/__proto__", { $ref: "#/$defs/__proto__", $defs: {} }],
+  ["a $ref that doesn't resolve", { type: "object", properties: { a: { $ref: "#/$defs/missing" } }, $defs: {} }],
+  ["maxLength given as a string", { type: "string", maxLength: "4" }],
+  ["a negative minItems", { type: "array", minItems: -1 }],
+  ["minimum given as null", { type: "integer", minimum: null }],
+  ["required given as a string", { type: "object", required: "id" }],
+  ["an empty enum", { enum: [] }],
+  ["a pattern that isn't a string", { type: "string", pattern: 5 }],
+]) {
+  try { compile(schema); fail("C1", `${what} is refused at load`, "accepted"); }
+  catch { ok("C1", `${what} is refused at load`); }
+}
+// The sandbox id rule is written in several places in the schemas; every copy must be the same rule.
+const ID_RULE = "(ua-[a-z0-9]{1,37}|ca-[0-9a-f]{20})";
+const idCopies = [
+  GUARD_RPC_SCHEMA.$defs.sandboxId.pattern,
+  ENGINE_REQUESTS_SCHEMA.$defs.sandboxName.pattern,
+  ENGINE_REQUESTS_SCHEMA.$defs.networkLabels.properties["com.mindstone.sandbox.id"].pattern,
+  ENGINE_REQUESTS_SCHEMA.$defs.containerShape.properties.Labels.properties["com.mindstone.sandbox.id"].pattern,
+  ENGINE_REQUESTS_SCHEMA.$defs.containerShape.properties.NetworkingConfig.properties.EndpointsConfig.additionalProperties.properties.Aliases.items.pattern,
+];
+const differ = idCopies.filter((pattern) => !pattern.endsWith(`${ID_RULE}$`));
+if (differ.length === 0) ok("C1", `every copy of the sandbox id rule ends with ${ID_RULE}`);
+else fail("C1", `every copy of the sandbox id rule ends with ${ID_RULE}`, differ.join(" "));
+if (Object.isFrozen(ENGINE_REQUESTS_SCHEMA.$defs.hostConfig.properties) && Object.isFrozen(GUARD_RPC_SCHEMA.$defs.spec)) ok("C1", "the loaded schemas are frozen");
+else fail("C1", "the loaded schemas are frozen");
 if (CHECKED_KEYWORDS.some((k) => ANNOTATION_KEYWORDS.includes(k))) fail("C1", "no keyword is both checked and an annotation");
 else ok("C1", "no keyword is both checked and an annotation");
 
@@ -230,8 +258,12 @@ if (extra.length === 0) ok("C4", "every fixture names a schema entry"); else fai
 
 // --- C5: engine requests outside the schema are refused (the mutants the design names, R4, R4b, R4c). ---
 const body = (base, change) => { const b = clone(base); change(b); return b; };
-const ua = (change) => create(body(UA_BODY, change), UA);
-const host = (change) => ua((b) => change(b.HostConfig));
+// Rows on the shape every sandbox shares change a configured agent's body: a User agent's body is refused for more
+// (any mount, a sixth variable, another uid), which would refuse a row for the wrong reason.
+const shape = (change) => create(body(CA_BODY, change), CA);
+const host = (change) => shape((b) => change(b.HostConfig));
+const pa = (change) => create(body(PA_BODY, change), PA);
+const uaBody = (change) => create(body(UA_BODY, change), UA);
 const netCreate = (change) => ({ method: "POST", path: "/v1.47/networks/create", body: body(NET_BODY, change) });
 const C5 = [
   ["R4c a request to /system/df", { method: "GET", path: "/v1.47/system/df" }],
@@ -264,7 +296,7 @@ const C5 = [
   ["R4c delete with link", { method: "DELETE", path: `/v1.47/containers/${EID}`, query: { force: "true", link: "true" } }],
   ["R4c delete with volumes", { method: "DELETE", path: `/v1.47/containers/${EID}`, query: { force: "true", v: "true" } }],
   ["R4c a volume delete with force", { method: "DELETE", path: "/v1.47/volumes/mindstone-sbx-orphan-test", query: { force: "true" } }],
-  ["R4c create under another name", { ...ua(() => {}), query: { name: "mindstone-console" } }],
+  ["R4c create under another name", { ...shape(() => {}), query: { name: "mindstone-console" } }],
   ["R4b Internal false", netCreate((b) => { b.Internal = false; })],
   ["R4b Internal absent", netCreate((b) => { delete b.Internal; })],
   ["R4b IPv6 on", netCreate((b) => { b.EnableIPv6 = true; })],
@@ -317,26 +349,44 @@ const C5 = [
   ["R4 a suid /workspace", host((h) => { h.Tmpfs["/workspace"] = "rw,exec,nodev,size=1024m,uid=1000,gid=1000,mode=0755"; })],
   ["R4 a root-owned /workspace", host((h) => { h.Tmpfs["/workspace"] = "rw,exec,nosuid,nodev,size=1024m,uid=0,gid=0,mode=0755"; })],
   ["R4 an extra tmpfs", host((h) => { h.Tmpfs["/run"] = "rw,size=64m"; })],
-  ["R4 Env gains NODE_OPTIONS", ua((b) => { b.Env.push("NODE_OPTIONS=--require=/workspace/x.js"); })],
-  ["R4 Env gains LD_PRELOAD", ua((b) => { b.Env.push("LD_PRELOAD=/workspace/x.so"); })],
-  ["R4 another egress proxy", ua((b) => { b.Env[3] = "MINDSTONE_SANDBOX_EGRESS_PROXY=http://attacker:3128"; })],
-  ["R4 User root", ua((b) => { b.User = "root"; })],
-  ["R4 User 0:0", ua((b) => { b.User = "0:0"; })],
-  ["R4 User without a group", ua((b) => { b.User = "1000"; })],
-  ["R4 Entrypoint", ua((b) => { b.Entrypoint = ["sh", "-c"]; })],
-  ["R4 Cmd", ua((b) => { b.Cmd = ["sleep", "infinity"]; })],
-  ["R4 top-level Volumes", ua((b) => { b.Volumes = { "/data": {} }; })],
-  ["R4 an image by name", ua((b) => { b.Image = "alpine:latest"; })],
-  ["R4 ExposedPorts", ua((b) => { b.ExposedPorts = { "22/tcp": {} }; })],
-  ["R4 Healthcheck", ua((b) => { b.Healthcheck = { Test: ["CMD", "sh"] }; })],
-  ["R4 another hostname", ua((b) => { b.Hostname = "gateway"; })],
+  ["R4 Env gains NODE_OPTIONS", shape((b) => { b.Env.push("NODE_OPTIONS=--require=/workspace/x.js"); })],
+  ["R4 Env gains LD_PRELOAD", shape((b) => { b.Env.push("LD_PRELOAD=/workspace/x.so"); })],
+  ["R4 another egress proxy", shape((b) => { b.Env[3] = "MINDSTONE_SANDBOX_EGRESS_PROXY=http://attacker:3128"; })],
+  ["R4 User root", shape((b) => { b.User = "root"; })],
+  ["R4 User 0:0", shape((b) => { b.User = "0:0"; })],
+  ["R4 User without a group", shape((b) => { b.User = "1000"; })],
+  ["R4 Entrypoint", shape((b) => { b.Entrypoint = ["sh", "-c"]; })],
+  ["R4 Cmd", shape((b) => { b.Cmd = ["sleep", "infinity"]; })],
+  ["R4 top-level Volumes", shape((b) => { b.Volumes = { "/data": {} }; })],
+  ["R4 an image by name", shape((b) => { b.Image = "alpine:latest"; })],
+  ["R4 ExposedPorts", shape((b) => { b.ExposedPorts = { "22/tcp": {} }; })],
+  ["R4 Healthcheck", shape((b) => { b.Healthcheck = { Test: ["CMD", "sh"] }; })],
+  ["R4 another hostname", shape((b) => { b.Hostname = "gateway"; })],
   // The second endpoint is well formed on its own (a sandbox name and its alias), so only the one-network rule refuses it.
-  ["R4 a second network", ua((b) => { b.NetworkingConfig.EndpointsConfig[net(CA)] = { Aliases: [`sbx-${CA}`] }; })],
-  ["R4 an alias of another sandbox's form", ua((b) => { b.NetworkingConfig.EndpointsConfig[net(UA)].Aliases = ["egress"]; })],
-  ["R4 an endpoint with IPAMConfig", ua((b) => { b.NetworkingConfig.EndpointsConfig[net(UA)].IPAMConfig = { IPv4Address: "10.0.0.9" }; })],
-  ["R4 an extra label", ua((b) => { b.Labels["com.docker.compose.project"] = "mindstone"; })],
-  ["R4 a missing label", ua((b) => { delete b.Labels["com.mindstone.sandbox.token"]; })],
-  ["R4 limits label not canonical", ua((b) => { b.Labels["com.mindstone.sandbox.limits"] = JSON.stringify({ cpus: 1, memoryMb: 2048, pids: 256, workspaceMb: 1024, commandTimeoutSeconds: 300 }); })],
+  ["R4 a second network", shape((b) => { b.NetworkingConfig.EndpointsConfig[net(UA)] = { Aliases: [`sbx-${UA}`] }; })],
+  ["R4 an endpoint on another network", shape((b) => { b.NetworkingConfig.EndpointsConfig = { mindstone_app: { Aliases: [`sbx-${CA}`] } }; })],
+  ["R4 no endpoint", shape((b) => { b.NetworkingConfig.EndpointsConfig = {}; })],
+  ["R4 a second alias", shape((b) => { b.NetworkingConfig.EndpointsConfig[net(CA)].Aliases.push(`sbx-${UA}`); })],
+  ["R4 no alias", shape((b) => { b.NetworkingConfig.EndpointsConfig[net(CA)].Aliases = []; })],
+  ["R4 the egress alias taken by a sandbox", shape((b) => { b.NetworkingConfig.EndpointsConfig[net(CA)].Aliases = ["egress"]; })],
+  ["R4 an endpoint with IPAMConfig", shape((b) => { b.NetworkingConfig.EndpointsConfig[net(CA)].IPAMConfig = { IPv4Address: "10.0.0.9" }; })],
+  ["R4 Env of four variables", shape((b) => { b.Env = b.Env.slice(0, 4); })],
+  ["R4 ten variables", shape((b) => { b.Env = [...b.Env, "SANDBOX_PROJECT_DIR=/workspace/project", "SANDBOX_SCRATCH_DIR=/scratch", "SANDBOX_PROJECT_HOST_DIR=/a", "SANDBOX_PROJECT_EXPECT=vm:1:1", "SANDBOX_PROJECT_DIR=/workspace/project"]; })],
+  ["R4 an empty Mounts list", host((h) => { h.Mounts = []; })],
+  ["R4 a writable .git bind", pa((b) => { b.HostConfig.Mounts[2].ReadOnly = false; })],
+  ["R4 a read-only project bind over another target", pa((b) => { b.HostConfig.Mounts[1].Target = "/workspace/project/src"; })],
+  ["R4 a .git bind from another folder", pa((b) => { b.HostConfig.Mounts[2].Source = "/home/dev/other"; })],
+  ["R4 a ua- sandbox with the skills mount", uaBody((b) => { b.HostConfig.Mounts = [SKILLS]; })],
+  ["R4 a ua- sandbox with the project bind", uaBody((b) => { b.HostConfig.Mounts = [PA_BODY.HostConfig.Mounts[1]]; })],
+  ["R4 a ua- sandbox with /scratch", uaBody((b) => { b.HostConfig.Tmpfs["/scratch"] = PA_BODY.HostConfig.Tmpfs["/scratch"]; })],
+  ["R4 a ua- sandbox as another user", uaBody((b) => { b.User = "1001:1001"; })],
+  ["R4 a ua- sandbox with the project variables", uaBody((b) => { b.Env.push("SANDBOX_PROJECT_DIR=/workspace/project"); })],
+  ["R4 an extra label", shape((b) => { b.Labels["com.docker.compose.project"] = "mindstone"; })],
+  ["R4 a missing label", shape((b) => { delete b.Labels["com.mindstone.sandbox.token"]; })],
+  ["R4 limits label with a leading zero", shape((b) => { b.Labels["com.mindstone.sandbox.limits"] = b.Labels["com.mindstone.sandbox.limits"].replace("\"cpus\":2", "\"cpus\":02"); })],
+  ["R4 another runtime", host((h) => { h.Runtime = "runc"; })],
+  ["R4c an image path that climbs", { method: "GET", path: "/v1.47/images/a/../../containers/json" }],
+  ["R4 limits label not canonical", shape((b) => { b.Labels["com.mindstone.sandbox.limits"] = JSON.stringify({ cpus: 1, memoryMb: 2048, pids: 256, workspaceMb: 1024, commandTimeoutSeconds: 300 }); })],
 ];
 for (const [what, request] of C5) expectRefused("C5", `${what} is refused`, validateEngineRequest, request);
 
@@ -349,12 +399,22 @@ const TEMPLATE_HOST = new Set([...Object.keys(PA_BODY.HostConfig), "Runtime"]);
 let addedKeys = 0;
 for (const key of CONTAINER_CONFIG_KEYS.filter((k) => !TEMPLATE_TOP.has(k))) {
   addedKeys += 1;
-  expectRefused("C6", `ContainerConfig.${key} added is refused`, validateEngineRequest, ua((b) => { b[key] = "x"; }));
+  expectRefused("C6", `ContainerConfig.${key} added is refused`, validateEngineRequest, shape((b) => { b[key] = "x"; }));
 }
 for (const key of HOST_CONFIG_KEYS.filter((k) => !TEMPLATE_HOST.has(k))) {
   addedKeys += 1;
   expectRefused("C6", `HostConfig.${key} added is refused`, validateEngineRequest, host((h) => { h[key] = 0; }));
 }
+// The rows above refuse one dummy value per key. These check the declared key sets themselves, so a key the schema
+// starts to declare with a type (CapAdd as a list, say) fails here even where its dummy value would still be refused.
+const def = (n) => ENGINE_REQUESTS_SCHEMA.$defs[n];
+const sameKeys = (a, b) => a.length === b.length && a.every((k) => b.includes(k));
+const HOST_ALLOWED = ["Init", "ReadonlyRootfs", "Privileged", "CapDrop", "SecurityOpt", "IpcMode", "CgroupnsMode", "RestartPolicy", "NetworkMode", "Memory", "MemorySwap", "NanoCpus", "PidsLimit", "Runtime", "Tmpfs", "Mounts"];
+const TOP_ALLOWED = ["Image", "User", "Hostname", "Env", "Labels", "HostConfig", "NetworkingConfig"];
+if (def("hostConfig").additionalProperties === false && sameKeys(Object.keys(def("hostConfig").properties), HOST_ALLOWED)) ok("C6", "HostConfig declares only the template's keys");
+else fail("C6", "HostConfig declares only the template's keys", Object.keys(def("hostConfig").properties).filter((k) => !HOST_ALLOWED.includes(k)).join(", "));
+if (def("containerShape").additionalProperties === false && sameKeys(Object.keys(def("containerShape").properties), TOP_ALLOWED)) ok("C6", "the container body declares only the template's keys");
+else fail("C6", "the container body declares only the template's keys", Object.keys(def("containerShape").properties).filter((k) => !TOP_ALLOWED.includes(k)).join(", "));
 expectRefused("C6", "a key the engine API doesn't have yet is refused", validateEngineRequest, host((h) => { h.FutureKey = true; }));
 if (addedKeys >= 60) ok("C6", `${addedKeys} keys outside the template were each tried`); else fail("C6", "enough keys outside the template were tried", String(addedKeys));
 
@@ -395,6 +455,21 @@ expectRefused("C9", "true is not the string true", compile({ const: "true" }), t
 expectValid("C9", "maxLength counts code points, not UTF-16 units", compile({ type: "string", maxLength: 2 }), "\u00e9\u{1F600}");
 expectRefused("C9", "a missing required key is refused", compile({ type: "object", required: ["id"] }), {});
 expectRefused("C9", "a pattern is matched with its anchors, not as a substring", compile({ type: "string", pattern: "^a$" }), "ba");
+expectRefused("C9", "maxItems is checked", compile({ type: "array", maxItems: 1 }), [1, 2]);
+expectRefused("C9", "minItems is checked", compile({ type: "array", minItems: 2 }), [1]);
+expectRefused("C9", "minProperties is checked", compile({ type: "object", minProperties: 1 }), {});
+expectRefused("C9", "maxProperties is checked", compile({ type: "object", maxProperties: 1 }), { a: 1, b: 2 });
+expectRefused("C9", "maxLength is checked", compile({ type: "string", maxLength: 3 }), "abcd");
+expectRefused("C9", "minLength is checked", compile({ type: "string", minLength: 2 }), "a");
+expectRefused("C9", "enum is checked", compile({ enum: ["a", "b"] }), "c");
+expectRefused("C9", "minimum is checked", compile({ type: "integer", minimum: 2 }), 1);
+expectRefused("C9", "maximum is checked", compile({ type: "integer", maximum: 2 }), 3);
+expectRefused("C9", "every allOf branch is checked", compile({ allOf: [{ type: "object" }, { required: ["a"] }] }), {});
+expectRefused("C9", "items is checked for every element", compile({ type: "array", items: { type: "string" } }), ["a", 1]);
+expectRefused("C9", "an additionalProperties schema is checked", compile({ type: "object", additionalProperties: { type: "string" } }), { a: 1 });
+expectValid("C9", "an additionalProperties schema passes a good value", compile({ type: "object", additionalProperties: { type: "string" } }), { a: "x" });
+expectRefused("C9", "propertyNames is checked", compile({ type: "object", propertyNames: { pattern: "^a$" } }), { b: 1 });
+expectRefused("C9", "a false property schema refuses the key", compile({ type: "object", properties: { a: false } }), { a: 1 });
 expectRefused("C9", "a $ref is followed", compile({ $ref: "#/$defs/s", $defs: { s: { type: "string" } } }), 1);
 
 console.log(`${rows} rows, ${failed} failed`);

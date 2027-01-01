@@ -6,6 +6,8 @@
 //
 // The validator implements a fixed subset of JSON Schema (draft 2020-12) and nothing else. A schema that uses any other
 // keyword is refused when it is loaded, so a keyword this code doesn't check can never be read as a check that passed.
+// The guard validates JSON.parse of the exact bytes it is about to write, never the object it built: a Map, a Date or
+// an object with a toJSON would validate as one thing and be sent as another.
 // Design: docs/refactor/MULTI_USER_AGENTS_DESIGN.md section 8.3. Checked by scripts/smoke-sandbox-contract.sh.
 
 import { createHash } from "node:crypto";
@@ -18,8 +20,10 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 /** The keywords the validator checks. */
 export const CHECKED_KEYWORDS = Object.freeze([
   "type", "const", "enum", "pattern", "minimum", "maximum", "minLength", "maxLength", "required", "properties",
-  "additionalProperties", "minProperties", "maxProperties", "items", "minItems", "maxItems", "oneOf", "allOf", "$ref",
+  "additionalProperties", "propertyNames", "minProperties", "maxProperties", "items", "minItems", "maxItems", "oneOf",
+  "allOf", "$ref",
 ]);
+const COUNT_KEYWORDS = new Set(["minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"]);
 /** Keywords that carry no check: allowed, ignored. */
 export const ANNOTATION_KEYWORDS = Object.freeze(["$schema", "$id", "$defs", "title", "description", "examples"]);
 const TYPES = new Set(["object", "array", "string", "integer", "number", "boolean", "null"]);
@@ -34,16 +38,39 @@ export function assertSubset(schema, where = "#") {
     }
     if (key === "type" && !TYPES.has(value)) throw new Error(`contract: ${where}/type "${value}" isn't one this validator knows`);
     if (key === "$ref" && !/^#\/\$defs\/[A-Za-z0-9_]+$/.test(value)) throw new Error(`contract: ${where}/$ref "${value}" isn't a local #/$defs/ reference`);
+    // A keyword's value of the wrong shape would compare as NaN, or require each character of a string: refused.
+    if (COUNT_KEYWORDS.has(key) && !(Number.isInteger(value) && value >= 0)) throw new Error(`contract: ${where}/${key} must be a non-negative integer`);
+    if ((key === "minimum" || key === "maximum") && !(typeof value === "number" && Number.isFinite(value))) throw new Error(`contract: ${where}/${key} must be a number`);
+    if (key === "required" && !(Array.isArray(value) && value.every((k) => typeof k === "string"))) throw new Error(`contract: ${where}/required must be a list of names`);
+    if (key === "enum" && !(Array.isArray(value) && value.length > 0)) throw new Error(`contract: ${where}/enum must be a non-empty list`);
+    if (key === "pattern" && typeof value !== "string") throw new Error(`contract: ${where}/pattern must be a string`);
+    if ((key === "properties" || key === "$defs") && !isPlainObject(value)) throw new Error(`contract: ${where}/${key} must be an object`);
     if (key === "pattern") new RegExp(value, "u");
     if (key === "properties" || key === "$defs") {
       for (const [name, sub] of Object.entries(value)) assertSubset(sub, `${where}/${key}/${name}`);
-    } else if (key === "additionalProperties" || key === "items") {
+    } else if (key === "additionalProperties" || key === "items" || key === "propertyNames") {
       assertSubset(value, `${where}/${key}`);
     } else if (key === "oneOf" || key === "allOf") {
       if (!Array.isArray(value) || value.length === 0) throw new Error(`contract: ${where}/${key} must be a non-empty list`);
       value.forEach((sub, i) => assertSubset(sub, `${where}/${key}/${i}`));
     }
   }
+}
+
+// A $defs entry by name, as an own property only: "constructor" or "__proto__" never resolves to Object's.
+function defOf(root, name) {
+  return isPlainObject(root.$defs) && Object.hasOwn(root.$defs, name) ? root.$defs[name] : undefined;
+}
+
+// Every $ref in a schema must resolve when the schema is loaded, not when a value first reaches it.
+function assertRefsResolve(root, schema = root, where = "#") {
+  if (!isPlainObject(schema)) return;
+  if (schema.$ref !== undefined && defOf(root, schema.$ref.slice("#/$defs/".length)) === undefined) {
+    throw new Error(`contract: ${where}/$ref ${schema.$ref} doesn't resolve`);
+  }
+  for (const key of ["properties", "$defs"]) for (const [name, sub] of Object.entries(schema[key] ?? {})) assertRefsResolve(root, sub, `${where}/${key}/${name}`);
+  for (const key of ["additionalProperties", "items", "propertyNames"]) assertRefsResolve(root, schema[key], `${where}/${key}`);
+  for (const key of ["oneOf", "allOf"]) (schema[key] ?? []).forEach((sub, i) => assertRefsResolve(root, sub, `${where}/${key}/${i}`));
 }
 
 function deepEqual(a, b) {
@@ -78,8 +105,7 @@ function check(root, schema, value, at, errors) {
   if (schema === true) return;
   if (schema === false) { errors.push({ at, rule: "false" }); return; }
   if (schema.$ref !== undefined) {
-    const name = schema.$ref.slice("#/$defs/".length);
-    const target = root.$defs?.[name];
+    const target = defOf(root, schema.$ref.slice("#/$defs/".length));
     if (target === undefined) throw new Error(`contract: $ref ${schema.$ref} doesn't resolve`);
     check(root, target, value, at, errors);
   }
@@ -101,6 +127,7 @@ function check(root, schema, value, at, errors) {
     for (const key of schema.required ?? []) if (!Object.hasOwn(value, key)) errors.push({ at: `${at}/${key}`, rule: "required" });
     if (schema.minProperties !== undefined && keys.length < schema.minProperties) errors.push({ at, rule: "minProperties" });
     if (schema.maxProperties !== undefined && keys.length > schema.maxProperties) errors.push({ at, rule: "maxProperties" });
+    if (schema.propertyNames !== undefined) for (const key of keys) check(root, schema.propertyNames, key, `${at}/${key}`, errors);
     for (const key of keys) {
       const sub = schema.properties && Object.hasOwn(schema.properties, key) ? schema.properties[key] : undefined;
       if (sub !== undefined) check(root, sub, value[key], `${at}/${key}`, errors);
@@ -125,7 +152,8 @@ function check(root, schema, value, at, errors) {
 /** A validator for one schema, or for one of its $defs. Throws on load if the schema leaves the subset. */
 export function compile(root, entry) {
   assertSubset(root);
-  const schema = entry === undefined ? root : root.$defs?.[entry];
+  assertRefsResolve(root);
+  const schema = entry === undefined ? root : defOf(root, entry);
   if (schema === undefined) throw new Error(`contract: no $defs/${entry}`);
   return (value) => {
     const errors = [];
@@ -134,8 +162,17 @@ export function compile(root, entry) {
   };
 }
 
+function deepFreeze(value) {
+  if (value !== null && typeof value === "object") {
+    for (const sub of Object.values(value)) deepFreeze(sub);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/** A schema from this folder, frozen all the way down, so nothing can change it after it is compiled. */
 export function loadSchema(name) {
-  return JSON.parse(readFileSync(join(HERE, name), "utf8"));
+  return deepFreeze(JSON.parse(readFileSync(join(HERE, name), "utf8")));
 }
 
 export const GUARD_RPC_SCHEMA = loadSchema("guard-rpc.schema.json");
