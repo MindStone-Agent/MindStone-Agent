@@ -376,9 +376,13 @@ try {
     env.stub.knobs.inspectLabels.set(cid, { "com.mindstone.sandbox": "1", "com.mindstone.install": OTHER_INSTALL, "com.mindstone.sandbox.id": CA });
     env.stub.knobs.inspectLabels.set(nid, { "com.mindstone.sandbox": "1", "com.mindstone.install": OTHER_INSTALL, "com.mindstone.sandbox.id": CA });
     env.stub.containers.get(cid).State = "exited";
+    const stackOn = [...env.stub.networks.values()].find((n) => n.Name === name(CA)).members;
     for (const act of ["start", "connect", "disconnect", "remove"]) {
+      // For connect, the gateway and egress start detached, so a connect that skipped the inspect would act at once.
+      if (act === "connect") { stackOn.delete(env.ids.gateway); stackOn.delete(env.ids.egress); }
       const from = env.stub.requests.length;
       const { answer } = await env.call({ call: act, id: CA });
+      if (act === "connect") { stackOn.add(env.ids.gateway); stackOn.add(env.ids.egress); }
       check("GU14", `${act} checks the labels by inspect first`, answer.error === "not_this_install" && mutating(env.stub, from).length === 0, `${JSON.stringify(answer)} ${mutating(env.stub, from).join(",")}`);
     }
     env.stub.knobs.inspectLabels.set(cid, { "com.mindstone.sandbox": "1", "com.mindstone.install": INSTALL, "com.mindstone.sandbox.id": "ua-someone-else" });

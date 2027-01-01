@@ -404,7 +404,8 @@ const C5 = [
   // Version 2: the sandbox id names the sandbox, of the body's own kind, and takes no other variable's place.
   ["R4 a ua- body naming a ca- sandbox id", uaBody((b) => { b.Env[5] = `MINDSTONE_SANDBOX_ID=${CA}`; })],
   ["R4 a ca- body naming a ua- sandbox id", shape((b) => { b.Env[5] = `MINDSTONE_SANDBOX_ID=${UA}`; })],
-  ["R4 a sandbox id of another form", shape((b) => { b.Env[5] = "MINDSTONE_SANDBOX_ID=sbx-1"; })],
+  // A ca- prefix, so the kind rule passes it and only the id's form can refuse it.
+  ["R4 a sandbox id of another form", shape((b) => { b.Env[5] = "MINDSTONE_SANDBOX_ID=ca-not-hex"; })],
   ["R4 the sandbox id in the credential's place", shape((b) => { b.Env[4] = `MINDSTONE_SANDBOX_EGRESS_CREDENTIAL=${CA}`; })],
   ["R4 limits label not canonical", shape((b) => { b.Labels["com.mindstone.sandbox.limits"] = JSON.stringify({ cpus: 1, memoryMb: 2048, pids: 256, workspaceMb: 1024, commandTimeoutSeconds: 300 }); })],
 ];
