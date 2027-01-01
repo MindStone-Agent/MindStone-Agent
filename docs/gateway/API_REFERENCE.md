@@ -1513,8 +1513,14 @@ and new grant state (on or off, or ids), never any other content; a refused writ
   `"rankedRecall": { "on": false, "reason": "off_by_admin" }` when the Admin turned it off, so the
   Owner's own switch is never a setting that silently does nothing.
 - **Reasons are codes:** `not_granted`, `off_at_install`, `not_available`, `at_cap`,
-  `creation_off`, `policy_unreadable`, `needs_agent_sandbox`, `off_by_admin`. The Console turns each into a sentence;
+  `creation_off`, `policy_unreadable`, `needs_agent_sandbox`, `off_by_admin`, `off_for_user`,
+  `shell_tools_not_in_sandbox`. The Console turns each into a sentence;
   it never shows a bare disabled control.
+- **`tools.sandbox`** (#396, added 2026-12-31) is `on` when the User's agents get sandboxed tools
+  (design 8.6's four rules). Otherwise its reason is, in this order: `not_available` (the install has no
+  per-agent sandboxes), `shell_tools_not_in_sandbox` (the install's shell tools are Off or On the server),
+  `off_by_admin` (turned off for every User) or `off_for_user` (turned off for this User). #396 builds
+  this item; it doesn't read #395's policy file, which doesn't exist yet.
 - **Only granted items are named.** MCP tools, skills, KBs and personas appear by name only when
   granted. For a User's agent, every skill surface (the "Available to turn on" block, `skill_describe` and `skill_load`'s refusal) sees only items granted to that User: an ungranted id gets the same answer as an unknown one, and no Admin-only name, group or count appears. Where something needs a grant, the text reads "ask your Admin to grant it". Ungranted ones are the Admin's information, so only the category's state shows.
 - With an invalid policy file, every category is off with `policy_unreadable`, and `agents.canCreate`

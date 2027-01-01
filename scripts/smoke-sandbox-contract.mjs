@@ -1,0 +1,401 @@
+// The sandbox contract (#396): the engine guard's call schema, the engine requests it may send, the validator both
+// sides use, and the configured agents' id rule. No Docker, no network: every row drives the validator directly.
+// Run by scripts/smoke-sandbox-contract.sh (npm run smoke:sandbox-contract).
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  ANNOTATION_KEYWORDS, CHECKED_KEYWORDS, ENGINE_REQUESTS_SCHEMA, GUARD_RPC_SCHEMA, assertSubset, compile,
+  configuredAgentSandboxId, validateEngineRequest, validateGuardAnswer, validateGuardCall,
+} from "../sandbox/control/contract.mjs";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+let failed = 0;
+let rows = 0;
+const ok = (row, what) => { rows += 1; console.log(`ok ${row} ${what}`); };
+const fail = (row, what, detail) => { rows += 1; failed += 1; console.log(`FAIL ${row} ${what}${detail ? `: ${detail}` : ""}`); };
+const clone = (value) => structuredClone(value);
+const brief = (result) => result.errors.slice(0, 3).map((e) => `${e.at} ${e.rule}`).join("; ");
+
+function expectValid(row, what, validate, value) {
+  const result = validate(value);
+  if (result.valid) ok(row, what);
+  else fail(row, what, `refused (${brief(result)})`);
+}
+function expectRefused(row, what, validate, value) {
+  const result = validate(value);
+  if (!result.valid) ok(row, what);
+  else fail(row, what, "accepted");
+}
+// Which of a schema's top-level oneOf branches a value matches (their $ref names).
+function branches(schema, value) {
+  return schema.oneOf.map((b) => b.$ref.slice("#/$defs/".length)).filter((name) => compile(schema, name)(value).valid);
+}
+
+// --- Fixtures, written here independently of any guard or manager code. ---
+const INSTALL = "0123456789abcdef0123456789abcdef";
+const IMAGE = `sha256:${"a".repeat(64)}`;
+const TOKEN = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+const CRED = "q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6j7k8l9z0x1c";
+const UA = "ua-k3x9q2m8p1z7";
+const CA = "ca-43649dd6642d69aa4a9d";
+const PA = "ca-8b7bf71d41eeef49e327";
+const EID = "e".repeat(64);
+const net = (id) => `mindstone-sbx-${id}`;
+const labels = (id, limits) => ({
+  "com.mindstone.sandbox": "1",
+  "com.mindstone.install": INSTALL,
+  "com.mindstone.sandbox.id": id,
+  "com.mindstone.sandbox.token": TOKEN,
+  "com.mindstone.sandbox.image": IMAGE,
+  "com.mindstone.sandbox.limits": JSON.stringify(limits),
+});
+const hostConfig = (id, { memoryMb, cpus, pids, workspaceMb }, uid = 1000) => ({
+  Init: true,
+  ReadonlyRootfs: true,
+  Privileged: false,
+  CapDrop: ["ALL"],
+  SecurityOpt: ["no-new-privileges:true"],
+  IpcMode: "private",
+  CgroupnsMode: "private",
+  RestartPolicy: { Name: "no" },
+  NetworkMode: net(id),
+  Memory: memoryMb * 1048576,
+  MemorySwap: memoryMb * 1048576,
+  NanoCpus: cpus * 1000000000,
+  PidsLimit: pids,
+  Tmpfs: {
+    "/workspace": `rw,exec,nosuid,nodev,size=${workspaceMb}m,uid=${uid},gid=${uid},mode=0755`,
+    "/tmp": "rw,noexec,nosuid,nodev,size=512m,mode=1777",
+  },
+});
+const baseEnv = (dflt, max) => [
+  `SANDBOX_TOKEN_SHA256=${TOKEN}`,
+  `SANDBOX_DEFAULT_TIMEOUT_SECONDS=${dflt}`,
+  `SANDBOX_MAX_TIMEOUT_SECONDS=${max}`,
+  "MINDSTONE_SANDBOX_EGRESS_PROXY=http://egress:3128",
+  `MINDSTONE_SANDBOX_EGRESS_CREDENTIAL=${CRED}`,
+];
+const networking = (id) => ({ EndpointsConfig: { [net(id)]: { Aliases: [`sbx-${id}`] } } });
+const SKILLS = { Type: "volume", Source: "mindstone_skill-files", Target: "/skills", ReadOnly: true };
+
+const uaLimits = { memoryMb: 2048, cpus: 1, pids: 256, workspaceMb: 1024, commandTimeoutSeconds: 300 };
+const UA_BODY = {
+  Image: IMAGE, User: "1000:1000", Hostname: "sandbox", Env: baseEnv(300, 300), Labels: labels(UA, uaLimits),
+  HostConfig: hostConfig(UA, uaLimits), NetworkingConfig: networking(UA),
+};
+const caLimits = { memoryMb: 2048, cpus: 2, pids: 512, workspaceMb: 1024, commandTimeoutSeconds: 1800 };
+const CA_BODY = {
+  Image: IMAGE, User: "1000:1000", Hostname: "sandbox", Env: baseEnv(300, 1800), Labels: labels(CA, caLimits),
+  HostConfig: { ...hostConfig(CA, caLimits), Mounts: [SKILLS] }, NetworkingConfig: networking(CA),
+};
+const paLimits = { memoryMb: 2048, cpus: 2, pids: 512, workspaceMb: 64, commandTimeoutSeconds: 1800 };
+const PA_BODY = {
+  Image: IMAGE, User: "1001:1001", Hostname: "sandbox",
+  Env: [
+    ...baseEnv(300, 1800),
+    "SANDBOX_PROJECT_DIR=/workspace/project",
+    "SANDBOX_SCRATCH_DIR=/scratch",
+    "SANDBOX_PROJECT_HOST_DIR=/home/dev/game",
+    "SANDBOX_PROJECT_EXPECT=native-linux:2049:131074",
+  ],
+  Labels: labels(PA, paLimits),
+  HostConfig: {
+    ...hostConfig(PA, paLimits, 1001),
+    Tmpfs: {
+      "/workspace": "rw,exec,nosuid,nodev,size=64m,uid=1001,gid=1001,mode=0755",
+      "/tmp": "rw,noexec,nosuid,nodev,size=512m,mode=1777",
+      "/scratch": "rw,exec,nosuid,nodev,size=1024m,uid=1001,gid=1001,mode=0700",
+    },
+    Mounts: [
+      SKILLS,
+      { Type: "bind", Source: "/home/dev/game", Target: "/workspace/project", ReadOnly: false, BindOptions: { CreateMountpoint: false } },
+      { Type: "bind", Source: "/home/dev/game/.git", Target: "/workspace/project/.git", ReadOnly: true, BindOptions: { CreateMountpoint: false } },
+    ],
+  },
+  NetworkingConfig: networking(PA),
+};
+const NET_BODY = {
+  Name: net(UA), Driver: "bridge", Internal: true, EnableIPv6: false,
+  Labels: { "com.mindstone.sandbox": "1", "com.mindstone.install": INSTALL, "com.mindstone.sandbox.id": UA },
+};
+const installFilter = JSON.stringify({ label: [`com.mindstone.install=${INSTALL}`] });
+const stackFilter = (role) => JSON.stringify({ label: [`com.mindstone.stack=${INSTALL}`, `com.mindstone.stack.role=${role}`] });
+const create = (body, id) => ({ method: "POST", path: "/v1.47/containers/create", query: { name: net(id) }, body });
+
+const ENGINE_OK = {
+  version: [{ method: "GET", path: "/v1.47/version" }],
+  info: [{ method: "GET", path: "/v1.47/info" }],
+  imageInspect: [{ method: "GET", path: "/v1.47/images/mindstone-agent-sandbox:latest/json" }],
+  containerList: [{ method: "GET", path: "/v1.47/containers/json", query: { all: "true", filters: installFilter } }],
+  stackLookup: [
+    { method: "GET", path: "/v1.47/containers/json", query: { all: "true", filters: stackFilter("gateway") } },
+    { method: "GET", path: "/v1.47/containers/json", query: { all: "true", filters: stackFilter("egress") } },
+  ],
+  networkList: [{ method: "GET", path: "/v1.47/networks", query: { filters: installFilter } }],
+  volumeList: [{ method: "GET", path: "/v1.47/volumes", query: { filters: installFilter } }],
+  containerInspect: [{ method: "GET", path: `/v1.47/containers/${EID}/json` }],
+  networkInspect: [{ method: "GET", path: `/v1.47/networks/${EID}` }],
+  volumeInspect: [{ method: "GET", path: "/v1.47/volumes/mindstone-sbx-orphan-test" }],
+  networkCreate: [
+    { method: "POST", path: "/v1.47/networks/create", body: NET_BODY },
+    { method: "POST", path: "/v1.47/networks/create", body: { ...NET_BODY, Options: { "com.docker.network.bridge.inhibit_ipv4": "true" } } },
+  ],
+  networkConnect: [
+    { method: "POST", path: `/v1.47/networks/${EID}/connect`, body: { Container: EID } },
+    { method: "POST", path: `/v1.47/networks/${EID}/connect`, body: { Container: EID, EndpointConfig: { Aliases: ["egress"] } } },
+  ],
+  networkDisconnect: [{ method: "POST", path: `/v1.47/networks/${EID}/disconnect`, body: { Container: EID, Force: true } }],
+  containerCreate: [create(UA_BODY, UA), create(CA_BODY, CA), create(PA_BODY, PA)],
+  containerStart: [{ method: "POST", path: `/v1.47/containers/${EID}/start` }],
+  containerStop: [{ method: "POST", path: `/v1.47/containers/${EID}/stop`, query: { t: "5" } }],
+  containerDelete: [{ method: "DELETE", path: `/v1.47/containers/${EID}`, query: { force: "true" } }],
+  networkDelete: [{ method: "DELETE", path: `/v1.47/networks/${EID}` }],
+  volumeDelete: [{ method: "DELETE", path: "/v1.47/volumes/mindstone-sbx-orphan-test" }],
+};
+
+// --- C1: the schemas stay inside the validator's subset, and a keyword outside it is refused at load. ---
+try { assertSubset(GUARD_RPC_SCHEMA); assertSubset(ENGINE_REQUESTS_SCHEMA); ok("C1", "both schemas use only keywords the validator checks"); }
+catch (error) { fail("C1", "both schemas use only keywords the validator checks", error.message); }
+for (const [keyword, value] of [["format", "uri"], ["patternProperties", {}], ["uniqueItems", true], ["if", {}], ["not", {}], ["anyOf", [{}]], ["dependentRequired", {}], ["exclusiveMinimum", 0], ["unevaluatedProperties", false]]) {
+  try { assertSubset({ type: "object", [keyword]: value }); fail("C1", `a schema using ${keyword} is refused at load`, "accepted"); }
+  catch { ok("C1", `a schema using ${keyword} is refused at load`); }
+}
+for (const [what, schema] of [["an external $ref", { $ref: "https://example.com/s.json" }], ["an unknown type", { type: "int" }]]) {
+  try { assertSubset(schema); fail("C1", `${what} is refused at load`, "accepted"); }
+  catch { ok("C1", `${what} is refused at load`); }
+}
+if (CHECKED_KEYWORDS.some((k) => ANNOTATION_KEYWORDS.includes(k))) fail("C1", "no keyword is both checked and an annotation");
+else ok("C1", "no keyword is both checked and an annotation");
+
+// --- C2: every example call validates, and together they cover every call. ---
+const covered = new Set();
+for (const example of GUARD_RPC_SCHEMA.examples) {
+  expectValid("C2", `example ${example.call}${example.id ? ` ${example.id}` : ""} validates`, validateGuardCall, example);
+  for (const name of branches(GUARD_RPC_SCHEMA, example)) covered.add(name);
+}
+const calls = GUARD_RPC_SCHEMA.oneOf.map((b) => b.$ref.slice("#/$defs/".length));
+const uncovered = calls.filter((c) => !covered.has(c));
+if (uncovered.length === 0) ok("C2", "the examples cover every call"); else fail("C2", "the examples cover every call", uncovered.join(", "));
+
+// --- C3: calls outside the schema are refused. ---
+const spec = clone(GUARD_RPC_SCHEMA.examples.find((e) => e.call === "createContainer").spec);
+const withSpec = (change) => { const s = clone(spec); change(s); return { call: "createContainer", id: UA, spec: s }; };
+const C3 = [
+  ["an unknown call", { call: "exec", id: UA }],
+  ["a call with an extra key", { call: "start", id: UA, image: "alpine" }],
+  ["a call with no id", { call: "start" }],
+  ["list with an id", { call: "list", id: UA }],
+  ["state with an extra key", { call: "state", verbose: true }],
+  ["a ua- id of 41 characters", { call: "start", id: `ua-${"a".repeat(38)}` }],
+  ["a ua- id in upper case", { call: "start", id: "ua-ABC" }],
+  ["a bare ua- prefix", { call: "start", id: "ua-" }],
+  ["a ca- id of 19 hex characters", { call: "start", id: `ca-${"a".repeat(19)}` }],
+  ["a ca- id in upper-case hex", { call: "start", id: `ca-${"A".repeat(20)}` }],
+  ["an id with another prefix", { call: "start", id: "sbx-abc" }],
+  ["an id with a path", { call: "start", id: "ua-abc/../x" }],
+  ["createContainer without a spec", { call: "createContainer", id: UA }],
+  ["a spec with an image", withSpec((s) => { s.image = "alpine"; })],
+  ["a spec with a mount", withSpec((s) => { s.mounts = ["/:/host"]; })],
+  ["a spec with no project flag", withSpec((s) => { delete s.project; })],
+  ["a 65-character token hash", withSpec((s) => { s.tokenSha256 += "0"; })],
+  ["an upper-case token hash", withSpec((s) => { s.tokenSha256 = s.tokenSha256.toUpperCase(); })],
+  ["a 42-character credential", withSpec((s) => { s.egressCredential = s.egressCredential.slice(1); })],
+  ["a credential with padding", withSpec((s) => { s.egressCredential = `${s.egressCredential.slice(1)}=`; })],
+  ["a fractional CPU limit", withSpec((s) => { s.limits.cpus = 1.5; })],
+  ["a memory limit as a string", withSpec((s) => { s.limits.memoryMb = "2048"; })],
+  ["a command timeout above 1800", withSpec((s) => { s.limits.commandTimeoutSeconds = 1801; })],
+  ["a memory limit under 1024", withSpec((s) => { s.limits.memoryMb = 512; })],
+  ["an extra limit", withSpec((s) => { s.limits.swapMb = 0; })],
+  ["a missing limit", withSpec((s) => { delete s.limits.pids; })],
+  ["removeOrphan of an image", { call: "removeOrphan", kind: "image", name: "alpine" }],
+  ["removeOrphan with a path for a name", { call: "removeOrphan", kind: "volume", name: "../etc" }],
+  ["a call that isn't an object", ["start", UA]],
+];
+for (const [what, value] of C3) expectRefused("C3", `${what} is refused`, validateGuardCall, value);
+
+// --- C4: every allowed engine request validates, matches exactly its own entry, and every entry is covered. ---
+const engineNames = ENGINE_REQUESTS_SCHEMA.oneOf.map((b) => b.$ref.slice("#/$defs/".length));
+for (const name of engineNames) {
+  const fixtures = ENGINE_OK[name] ?? [];
+  if (fixtures.length === 0) { fail("C4", `engine request ${name} has a fixture`, "none"); continue; }
+  fixtures.forEach((request, i) => {
+    const matched = branches(ENGINE_REQUESTS_SCHEMA, request);
+    if (matched.length === 1 && matched[0] === name && validateEngineRequest(request).valid) ok("C4", `engine request ${name} #${i + 1} is allowed, as ${name} only`);
+    else fail("C4", `engine request ${name} #${i + 1} is allowed, as ${name} only`, `matched [${matched.join(", ")}]`);
+  });
+}
+const extra = Object.keys(ENGINE_OK).filter((n) => !engineNames.includes(n));
+if (extra.length === 0) ok("C4", "every fixture names a schema entry"); else fail("C4", "every fixture names a schema entry", extra.join(", "));
+
+// --- C5: engine requests outside the schema are refused (the mutants the design names, R4, R4b, R4c). ---
+const body = (base, change) => { const b = clone(base); change(b); return b; };
+const ua = (change) => create(body(UA_BODY, change), UA);
+const host = (change) => ua((b) => change(b.HostConfig));
+const netCreate = (change) => ({ method: "POST", path: "/v1.47/networks/create", body: body(NET_BODY, change) });
+const C5 = [
+  ["R4c a request to /system/df", { method: "GET", path: "/v1.47/system/df" }],
+  ["R4c exec create", { method: "POST", path: `/v1.47/containers/${EID}/exec`, body: { Cmd: ["sh"] } }],
+  ["R4c exec start", { method: "POST", path: `/v1.47/exec/${EID}/start`, body: {} }],
+  ["R4c attach", { method: "POST", path: `/v1.47/containers/${EID}/attach` }],
+  ["R4c archive", { method: "GET", path: `/v1.47/containers/${EID}/archive`, query: { path: "/" } }],
+  ["R4c commit", { method: "POST", path: "/v1.47/commit", query: { container: EID } }],
+  ["R4c update", { method: "POST", path: `/v1.47/containers/${EID}/update`, body: { Memory: 0 } }],
+  ["R4c build", { method: "POST", path: "/v1.47/build" }],
+  ["R4c an image pull", { method: "POST", path: "/v1.47/images/create", query: { fromImage: "alpine" } }],
+  ["R4c a plugin install", { method: "POST", path: "/v1.47/plugins/pull" }],
+  ["R4c swarm init", { method: "POST", path: "/v1.47/swarm/init" }],
+  ["R4c another API version", { method: "GET", path: "/v1.41/version" }],
+  ["R4c the container list without all", { method: "GET", path: "/v1.47/containers/json", query: { filters: installFilter } }],
+  ["R4c the container list without the label filter", { method: "GET", path: "/v1.47/containers/json", query: { all: "true" } }],
+  ["R4c the container list with another label", { method: "GET", path: "/v1.47/containers/json", query: { all: "true", filters: JSON.stringify({ label: ["com.example=1"] }) } }],
+  ["R4c the network list without the label filter", { method: "GET", path: "/v1.47/networks" }],
+  ["R4c the volume list with an extra filter", { method: "GET", path: "/v1.47/volumes", query: { filters: installFilter, dangling: "true" } }],
+  ["R4c a stack lookup for another role", { method: "GET", path: "/v1.47/containers/json", query: { all: "true", filters: stackFilter("console") } }],
+  ["R4c inspect by name", { method: "GET", path: `/v1.47/containers/${net(UA)}/json` }],
+  ["R4c a network inspect by name", { method: "GET", path: `/v1.47/networks/${net(UA)}` }],
+  ["R4c connect with IPAMConfig", { method: "POST", path: `/v1.47/networks/${EID}/connect`, body: { Container: EID, EndpointConfig: { Aliases: ["egress"], IPAMConfig: { IPv4Address: "10.0.0.2" } } } }],
+  ["R4c connect with another alias", { method: "POST", path: `/v1.47/networks/${EID}/connect`, body: { Container: EID, EndpointConfig: { Aliases: ["gateway"] } } }],
+  ["R4c connect by container name", { method: "POST", path: `/v1.47/networks/${EID}/connect`, body: { Container: "mindstone-console-1" } }],
+  ["R4c disconnect without Force", { method: "POST", path: `/v1.47/networks/${EID}/disconnect`, body: { Container: EID, Force: false } }],
+  ["R4c start with a body", { method: "POST", path: `/v1.47/containers/${EID}/start`, body: {} }],
+  ["R4c stop with a signal", { method: "POST", path: `/v1.47/containers/${EID}/stop`, query: { t: "5", signal: "SIGKILL" } }],
+  ["R4c stop with another timeout", { method: "POST", path: `/v1.47/containers/${EID}/stop`, query: { t: "0" } }],
+  ["R4c delete with link", { method: "DELETE", path: `/v1.47/containers/${EID}`, query: { force: "true", link: "true" } }],
+  ["R4c delete with volumes", { method: "DELETE", path: `/v1.47/containers/${EID}`, query: { force: "true", v: "true" } }],
+  ["R4c a volume delete with force", { method: "DELETE", path: "/v1.47/volumes/mindstone-sbx-orphan-test", query: { force: "true" } }],
+  ["R4c create under another name", { ...ua(() => {}), query: { name: "mindstone-console" } }],
+  ["R4b Internal false", netCreate((b) => { b.Internal = false; })],
+  ["R4b Internal absent", netCreate((b) => { delete b.Internal; })],
+  ["R4b IPv6 on", netCreate((b) => { b.EnableIPv6 = true; })],
+  ["R4b EnableIPv4 set", netCreate((b) => { b.EnableIPv4 = true; })],
+  ["R4b an IPAM subnet", netCreate((b) => { b.IPAM = { Config: [{ Subnet: "192.168.1.0/24" }] }; })],
+  ["R4b an extra Options entry", netCreate((b) => { b.Options = { "com.docker.network.bridge.inhibit_ipv4": "true", "com.docker.network.bridge.enable_ip_masquerade": "true" }; })],
+  ["R4b another driver", netCreate((b) => { b.Driver = "macvlan"; })],
+  ["R4b Attachable", netCreate((b) => { b.Attachable = true; })],
+  ["R4b a network with another name", netCreate((b) => { b.Name = "host"; })],
+  ["R4b a network without its labels", netCreate((b) => { delete b.Labels["com.mindstone.install"]; })],
+  ["R4 Binds", host((h) => { h.Binds = ["/:/host"]; })],
+  ["R4 VolumeDriver", host((h) => { h.VolumeDriver = "local"; })],
+  ["R4 a volume mount with VolumeOptions", host((h) => { h.Mounts = [{ ...SKILLS, VolumeOptions: { DriverConfig: { Name: "local", Options: { type: "none", o: "bind", device: "/" } } } }]; })],
+  ["R4 a writable skill-files mount", host((h) => { h.Mounts = [{ ...SKILLS, ReadOnly: false }]; })],
+  ["R4 a bind that creates its mount point", host((h) => { h.Mounts = [{ Type: "bind", Source: "/home/dev/game", Target: "/workspace/project", ReadOnly: false, BindOptions: { CreateMountpoint: true } }]; })],
+  ["R4 a bind to another target", host((h) => { h.Mounts = [{ Type: "bind", Source: "/", Target: "/host", ReadOnly: true, BindOptions: { CreateMountpoint: false } }]; })],
+  ["R4 MaskedPaths empty", host((h) => { h.MaskedPaths = []; })],
+  ["R4 ReadonlyPaths empty", host((h) => { h.ReadonlyPaths = []; })],
+  ["R4 GroupAdd 0", host((h) => { h.GroupAdd = ["0"]; })],
+  ["R4 GroupAdd 1000", host((h) => { h.GroupAdd = ["1000"]; })],
+  ["R4 OomKillDisable", host((h) => { h.OomKillDisable = true; })],
+  ["R4 Privileged", host((h) => { h.Privileged = true; })],
+  ["R4 CapAdd", host((h) => { h.CapAdd = ["SYS_ADMIN"]; })],
+  ["R4 CapDrop emptied", host((h) => { h.CapDrop = []; })],
+  ["R4 a device", host((h) => { h.Devices = [{ PathOnHost: "/dev/kmsg", PathInContainer: "/dev/kmsg", CgroupPermissions: "r" }]; })],
+  ["R4 seccomp unconfined", host((h) => { h.SecurityOpt = ["seccomp=unconfined", "no-new-privileges:true"]; })],
+  ["R4 apparmor unconfined", host((h) => { h.SecurityOpt = ["no-new-privileges:true", "apparmor=unconfined"]; })],
+  ["R4 PidMode host", host((h) => { h.PidMode = "host"; })],
+  ["R4 IpcMode host", host((h) => { h.IpcMode = "host"; })],
+  ["R4 IpcMode empty", host((h) => { h.IpcMode = ""; })],
+  ["R4 IpcMode absent", host((h) => { delete h.IpcMode; })],
+  ["R4 UsernsMode host", host((h) => { h.UsernsMode = "host"; })],
+  ["R4 UTSMode host", host((h) => { h.UTSMode = "host"; })],
+  ["R4 CgroupnsMode host", host((h) => { h.CgroupnsMode = "host"; })],
+  ["R4 NetworkMode host", host((h) => { h.NetworkMode = "host"; })],
+  ["R4 NetworkMode another container", host((h) => { h.NetworkMode = `container:${EID}`; })],
+  ["R4 Sysctls", host((h) => { h.Sysctls = { "net.ipv4.ip_forward": "1" }; })],
+  ["R4 a runtime name with a path", host((h) => { h.Runtime = "/usr/bin/runc"; })],
+  ["R4 ReadonlyRootfs false", host((h) => { h.ReadonlyRootfs = false; })],
+  ["R4 Init false", host((h) => { h.Init = false; })],
+  ["R4 a restart policy", host((h) => { h.RestartPolicy = { Name: "always" }; })],
+  ["R4 a restart policy with retries", host((h) => { h.RestartPolicy = { Name: "no", MaximumRetryCount: 3 }; })],
+  ["R4 no memory limit", host((h) => { h.Memory = 0; })],
+  ["R4 no pids limit", host((h) => { h.PidsLimit = -1; })],
+  ["R4 ShmSize", host((h) => { h.ShmSize = 8589934592; })],
+  ["R4 PortBindings", host((h) => { h.PortBindings = { "8080/tcp": [{ HostPort: "8080" }] }; })],
+  ["R4 ExtraHosts", host((h) => { h.ExtraHosts = ["host.docker.internal:host-gateway"]; })],
+  ["R4 CgroupParent", host((h) => { h.CgroupParent = "/"; })],
+  ["R4 an executable /tmp", host((h) => { h.Tmpfs["/tmp"] = "rw,exec,nosuid,nodev,size=512m,mode=1777"; })],
+  ["R4 a suid /workspace", host((h) => { h.Tmpfs["/workspace"] = "rw,exec,nodev,size=1024m,uid=1000,gid=1000,mode=0755"; })],
+  ["R4 a root-owned /workspace", host((h) => { h.Tmpfs["/workspace"] = "rw,exec,nosuid,nodev,size=1024m,uid=0,gid=0,mode=0755"; })],
+  ["R4 an extra tmpfs", host((h) => { h.Tmpfs["/run"] = "rw,size=64m"; })],
+  ["R4 Env gains NODE_OPTIONS", ua((b) => { b.Env.push("NODE_OPTIONS=--require=/workspace/x.js"); })],
+  ["R4 Env gains LD_PRELOAD", ua((b) => { b.Env.push("LD_PRELOAD=/workspace/x.so"); })],
+  ["R4 another egress proxy", ua((b) => { b.Env[3] = "MINDSTONE_SANDBOX_EGRESS_PROXY=http://attacker:3128"; })],
+  ["R4 User root", ua((b) => { b.User = "root"; })],
+  ["R4 User 0:0", ua((b) => { b.User = "0:0"; })],
+  ["R4 User without a group", ua((b) => { b.User = "1000"; })],
+  ["R4 Entrypoint", ua((b) => { b.Entrypoint = ["sh", "-c"]; })],
+  ["R4 Cmd", ua((b) => { b.Cmd = ["sleep", "infinity"]; })],
+  ["R4 top-level Volumes", ua((b) => { b.Volumes = { "/data": {} }; })],
+  ["R4 an image by name", ua((b) => { b.Image = "alpine:latest"; })],
+  ["R4 ExposedPorts", ua((b) => { b.ExposedPorts = { "22/tcp": {} }; })],
+  ["R4 Healthcheck", ua((b) => { b.Healthcheck = { Test: ["CMD", "sh"] }; })],
+  ["R4 another hostname", ua((b) => { b.Hostname = "gateway"; })],
+  ["R4 a second network", ua((b) => { b.NetworkingConfig.EndpointsConfig.other = { Aliases: ["x"] }; })],
+  ["R4 an alias of another sandbox's form", ua((b) => { b.NetworkingConfig.EndpointsConfig[net(UA)].Aliases = ["egress"]; })],
+  ["R4 an endpoint with IPAMConfig", ua((b) => { b.NetworkingConfig.EndpointsConfig[net(UA)].IPAMConfig = { IPv4Address: "10.0.0.9" }; })],
+  ["R4 an extra label", ua((b) => { b.Labels["com.docker.compose.project"] = "mindstone"; })],
+  ["R4 a missing label", ua((b) => { delete b.Labels["com.mindstone.sandbox.token"]; })],
+  ["R4 limits label not canonical", ua((b) => { b.Labels["com.mindstone.sandbox.limits"] = JSON.stringify({ cpus: 1, memoryMb: 2048, pids: 256, workspaceMb: 1024, commandTimeoutSeconds: 300 }); })],
+];
+for (const [what, request] of C5) expectRefused("C5", `${what} is refused`, validateEngineRequest, request);
+
+// --- C6: every key of the engine's container create request that the template doesn't use is refused, added alone. ---
+const CONTAINER_CONFIG_KEYS = ["Hostname", "Domainname", "User", "AttachStdin", "AttachStdout", "AttachStderr", "ExposedPorts", "Tty", "OpenStdin", "StdinOnce", "Env", "Cmd", "Healthcheck", "ArgsEscaped", "Image", "Volumes", "WorkingDir", "Entrypoint", "NetworkDisabled", "MacAddress", "OnBuild", "Labels", "StopSignal", "StopTimeout", "Shell", "HostConfig", "NetworkingConfig"];
+const HOST_CONFIG_KEYS = ["CpuShares", "Memory", "CgroupParent", "BlkioWeight", "BlkioWeightDevice", "BlkioDeviceReadBps", "BlkioDeviceWriteBps", "BlkioDeviceReadIOps", "BlkioDeviceWriteIOps", "CpuPeriod", "CpuQuota", "CpuRealtimePeriod", "CpuRealtimeRuntime", "CpusetCpus", "CpusetMems", "Devices", "DeviceCgroupRules", "DeviceRequests", "KernelMemoryTCP", "MemoryReservation", "MemorySwap", "MemorySwappiness", "NanoCpus", "OomKillDisable", "Init", "PidsLimit", "Ulimits", "CpuCount", "CpuPercent", "IOMaximumIOps", "IOMaximumBandwidth", "Binds", "ContainerIDFile", "LogConfig", "NetworkMode", "PortBindings", "RestartPolicy", "AutoRemove", "VolumeDriver", "VolumesFrom", "Mounts", "ConsoleSize", "Annotations", "CapAdd", "CapDrop", "CgroupnsMode", "Dns", "DnsOptions", "DnsSearch", "ExtraHosts", "GroupAdd", "IpcMode", "Cgroup", "Links", "OomScoreAdj", "PidMode", "Privileged", "PublishAllPorts", "ReadonlyRootfs", "SecurityOpt", "StorageOpt", "Tmpfs", "UTSMode", "UsernsMode", "ShmSize", "Sysctls", "Runtime", "Isolation", "MaskedPaths", "ReadonlyPaths"];
+// Keys the template may carry: each is checked by its own rule, not by being absent.
+const TEMPLATE_TOP = new Set(Object.keys(PA_BODY));
+const TEMPLATE_HOST = new Set([...Object.keys(PA_BODY.HostConfig), "Runtime"]);
+let addedKeys = 0;
+for (const key of CONTAINER_CONFIG_KEYS.filter((k) => !TEMPLATE_TOP.has(k))) {
+  addedKeys += 1;
+  expectRefused("C6", `ContainerConfig.${key} added is refused`, validateEngineRequest, ua((b) => { b[key] = "x"; }));
+}
+for (const key of HOST_CONFIG_KEYS.filter((k) => !TEMPLATE_HOST.has(k))) {
+  addedKeys += 1;
+  expectRefused("C6", `HostConfig.${key} added is refused`, validateEngineRequest, host((h) => { h[key] = 0; }));
+}
+expectRefused("C6", "a key the engine API doesn't have yet is refused", validateEngineRequest, host((h) => { h.FutureKey = true; }));
+if (addedKeys >= 60) ok("C6", `${addedKeys} keys outside the template were each tried`); else fail("C6", "enough keys outside the template were tried", String(addedKeys));
+
+// --- C7: the guard's answers. ---
+expectValid("C7", "an ok answer with a container id validates", validateGuardAnswer, { ok: true, containerId: EID });
+expectValid("C7", "a list answer validates", validateGuardAnswer, {
+  ok: true,
+  containers: [{ engineId: EID, name: net(UA), state: "exited", labels: { "com.mindstone.sandbox": "1" } }],
+  networks: [{ engineId: EID, name: net(UA), labels: {}, members: [EID] }],
+  volumes: [{ name: "mindstone-sbx-orphan-test", labels: {} }],
+});
+expectValid("C7", "a refusal with a code validates", validateGuardAnswer, { ok: false, error: "engine_unsupported", detail: "the engine can't serve Docker API 1.47" });
+expectRefused("C7", "a refusal with an unknown code is refused", validateGuardAnswer, { ok: false, error: "oops" });
+expectRefused("C7", "an answer carrying a token is refused", validateGuardAnswer, { ok: true, token: "x" });
+expectRefused("C7", "a refusal that says ok is refused", validateGuardAnswer, { ok: true, error: "engine_error" });
+
+// --- C8: the configured agents' id rule, the same in the function, the vector file and the design. ---
+const vectors = JSON.parse(readFileSync(join(ROOT, "sandbox/control/ca-test-vector.json"), "utf8")).vectors;
+const design = readFileSync(join(ROOT, "docs/refactor/MULTI_USER_AGENTS_DESIGN.md"), "utf8");
+for (const { configuredId, sandboxId } of vectors) {
+  const computed = configuredAgentSandboxId(configuredId);
+  if (computed === sandboxId) ok("C8", `${configuredId} gives ${sandboxId}`); else fail("C8", `${configuredId} gives ${sandboxId}`, computed);
+  if (design.includes(`\`${configuredId}\` gives \`${sandboxId}\``)) ok("C8", `the design states ${configuredId} gives ${sandboxId}`);
+  else fail("C8", `the design states ${configuredId} gives ${sandboxId}`);
+  expectValid("C8", `${sandboxId} is a valid sandbox id`, validateGuardCall, { call: "start", id: sandboxId });
+}
+if (vectors.length >= 2) ok("C8", "the vector file has at least two vectors"); else fail("C8", "the vector file has at least two vectors");
+
+// --- C9: the validator itself, on rules the schemas above rely on. ---
+expectRefused("C9", "a value matching two oneOf branches is refused", compile({ oneOf: [{ type: "object" }, { type: "object" }] }), {});
+expectValid("C9", "a value matching one oneOf branch validates", compile({ oneOf: [{ type: "object" }, { type: "array" }] }), {});
+expectRefused("C9", "an object with a key the const doesn't have is refused", compile({ const: { Name: "no" } }), { Name: "no", MaximumRetryCount: 3 });
+expectRefused("C9", "an object missing a key the const has is refused", compile({ const: { Name: "no" } }), {});
+expectRefused("C9", "an array longer than the const is refused", compile({ const: ["ALL"] }), ["ALL", "NET_RAW"]);
+expectRefused("C9", "1.5 is not an integer", compile({ type: "integer" }), 1.5);
+expectValid("C9", "2 is an integer", compile({ type: "integer" }), 2);
+expectRefused("C9", "true is not the string true", compile({ const: "true" }), true);
+expectValid("C9", "maxLength counts code points, not UTF-16 units", compile({ type: "string", maxLength: 2 }), "\u00e9\u{1F600}");
+expectRefused("C9", "a missing required key is refused", compile({ type: "object", required: ["id"] }), {});
+expectRefused("C9", "a pattern is matched with its anchors, not as a substring", compile({ type: "string", pattern: "^a$" }), "ba");
+expectRefused("C9", "a $ref is followed", compile({ $ref: "#/$defs/s", $defs: { s: { type: "string" } } }), 1);
+
+console.log(`${rows} rows, ${failed} failed`);
+if (failed > 0) process.exit(1);
+console.log("PASS: the sandbox contract refuses every guard call and engine request outside its schemas (#396)");

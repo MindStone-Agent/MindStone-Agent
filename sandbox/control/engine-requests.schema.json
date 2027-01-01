@@ -1,0 +1,478 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/MindStone-Agent/MindStone-Agent/sandbox/control/engine-requests.schema.json",
+  "title": "Engine requests the guard may send (#396)",
+  "description": "Every request the engine guard sends to the Docker socket, as { method, path, query, body }: query is the decoded query string (absent when there is none), body the parsed JSON body (absent when there is none). The guard's one sink (engineCall) refuses, before writing a byte, any request that doesn't match exactly one entry here; then the entry's runtime checks apply (the image is MINDSTONE_SANDBOX_IMAGE exactly, an engine id came from the guard's own create or list, the install id is this install's, the container and network bodies equal the guard's template key for key). Docker Engine API 1.47. The guard never calls exec, attach, archive, commit, update, build, pull, plugins or swarm. Frozen: a change here is a design change (docs/refactor/MULTI_USER_AGENTS_DESIGN.md section 8.3) made in the same PR as the code that needs it. Only the keywords sandbox/control/contract.mjs implements may be used.",
+  "type": "object",
+  "oneOf": [
+    { "$ref": "#/$defs/version" },
+    { "$ref": "#/$defs/info" },
+    { "$ref": "#/$defs/imageInspect" },
+    { "$ref": "#/$defs/containerList" },
+    { "$ref": "#/$defs/stackLookup" },
+    { "$ref": "#/$defs/networkList" },
+    { "$ref": "#/$defs/volumeList" },
+    { "$ref": "#/$defs/containerInspect" },
+    { "$ref": "#/$defs/networkInspect" },
+    { "$ref": "#/$defs/volumeInspect" },
+    { "$ref": "#/$defs/networkCreate" },
+    { "$ref": "#/$defs/networkConnect" },
+    { "$ref": "#/$defs/networkDisconnect" },
+    { "$ref": "#/$defs/containerCreate" },
+    { "$ref": "#/$defs/containerStart" },
+    { "$ref": "#/$defs/containerStop" },
+    { "$ref": "#/$defs/containerDelete" },
+    { "$ref": "#/$defs/networkDelete" },
+    { "$ref": "#/$defs/volumeDelete" }
+  ],
+  "$defs": {
+    "installFilter": {
+      "description": "The label filter in the API's JSON encoding (map[string][]string), matched as encoded. The install id is MINDSTONE_INSTALL_ID: 32 lower-case hex characters, written once by the installer.",
+      "type": "string",
+      "pattern": "^\\{\"label\":\\[\"com\\.mindstone\\.install=[0-9a-f]{32}\"\\]\\}$"
+    },
+    "sandboxName": {
+      "description": "<compose project>-sbx-<sandbox id>.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}-sbx-(ua-[a-z0-9]{1,37}|ca-[0-9a-f]{20})$"
+    },
+    "engineId": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "version": {
+      "type": "object",
+      "required": ["method", "path"],
+      "additionalProperties": false,
+      "properties": { "method": { "const": "GET" }, "path": { "const": "/v1.47/version" } }
+    },
+    "info": {
+      "type": "object",
+      "required": ["method", "path"],
+      "additionalProperties": false,
+      "properties": { "method": { "const": "GET" }, "path": { "const": "/v1.47/info" } }
+    },
+    "imageInspect": {
+      "description": "Pins the image id at the guard's start. The name is MINDSTONE_SANDBOX_IMAGE exactly (a runtime check).",
+      "type": "object",
+      "required": ["method", "path"],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "const": "GET" },
+        "path": { "type": "string", "pattern": "^/v1\\.47/images/[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}/json$" }
+      }
+    },
+    "containerList": {
+      "description": "This install's labeled containers in every state: without all, a stopped sandbox could be neither seen nor removed.",
+      "type": "object",
+      "required": ["method", "path", "query"],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "const": "GET" },
+        "path": { "const": "/v1.47/containers/json" },
+        "query": {
+          "type": "object",
+          "required": ["all", "filters"],
+          "additionalProperties": false,
+          "properties": { "all": { "const": "true" }, "filters": { "$ref": "#/$defs/installFilter" } }
+        }
+      }
+    },
+    "stackLookup": {
+      "description": "Finds this install's gateway or egress before every connect and disconnect. Exactly one match each, else the call fails stack_not_running. The ids are never kept between calls.",
+      "type": "object",
+      "required": ["method", "path", "query"],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "const": "GET" },
+        "path": { "const": "/v1.47/containers/json" },
+        "query": {
+          "type": "object",
+          "required": ["all", "filters"],
+          "additionalProperties": false,
+          "properties": {
+            "all": { "const": "true" },
+            "filters": {
+              "type": "string",
+              "pattern": "^\\{\"label\":\\[\"com\\.mindstone\\.stack=[0-9a-f]{32}\",\"com\\.mindstone\\.stack\\.role=(gateway|egress)\"\\]\\}$"
+            }
+          }
+        }
+      }
+    },
+    "networkList": {
+      "type": "object",
+      "required": ["method", "path", "query"],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "const": "GET" },
+        "path": { "const": "/v1.47/networks" },
+        "query": {
+          "type": "object",
+          "required": ["filters"],
+          "additionalProperties": false,
+          "properties": { "filters": { "$ref": "#/$defs/installFilter" } }
+        }
+      }
+    },
+    "volumeList": {
+      "description": "The volume list takes the same key=value label filter as networks and containers (moby's MatchKVList splits on =).",
+      "type": "object",
+      "required": ["method", "path", "query"],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "const": "GET" },
+        "path": { "const": "/v1.47/volumes" },
+        "query": {
+          "type": "object",
+          "required": ["filters"],
+          "additionalProperties": false,
+          "properties": { "filters": { "$ref": "#/$defs/installFilter" } }
+        }
+      }
+    },
+    "containerInspect": {
+      "description": "The label check before every act on a container. The id came from the guard's own create or list.",
+      "type": "object",
+      "required": ["method", "path"],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "const": "GET" },
+        "path": { "type": "string", "pattern": "^/v1\\.47/containers/[0-9a-f]{64}/json$" }
+      }
+    },
+    "networkInspect": {
+      "type": "object",
+      "required": ["method", "path"],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "const": "GET" },
+        "path": { "type": "string", "pattern": "^/v1\\.47/networks/[0-9a-f]{64}$" }
+      }
+    },
+    "volumeInspect": {
+      "description": "The label check before removing an orphan volume. The name came from the guard's own volume list.",
+      "type": "object",
+      "required": ["method", "path"],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "const": "GET" },
+        "path": { "type": "string", "pattern": "^/v1\\.47/volumes/[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$" }
+      }
+    },
+    "networkCreate": {
+      "type": "object",
+      "required": ["method", "path", "body"],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "const": "POST" },
+        "path": { "const": "/v1.47/networks/create" },
+        "body": { "$ref": "#/$defs/networkBody" }
+      }
+    },
+    "networkBody": {
+      "description": "An internal bridge network: no default route, so a sandbox's only way out is the egress proxy. IPAM is the engine's default pool. Options holds only the bridge option the gate requires if the engine host's side of the bridge is reachable.",
+      "type": "object",
+      "required": ["Name", "Driver", "Internal", "EnableIPv6", "Labels"],
+      "additionalProperties": false,
+      "properties": {
+        "Name": { "$ref": "#/$defs/sandboxName" },
+        "Driver": { "const": "bridge" },
+        "Internal": { "const": true },
+        "EnableIPv6": { "const": false },
+        "Labels": { "$ref": "#/$defs/networkLabels" },
+        "Options": {
+          "type": "object",
+          "required": ["com.docker.network.bridge.inhibit_ipv4"],
+          "additionalProperties": false,
+          "properties": { "com.docker.network.bridge.inhibit_ipv4": { "const": "true" } }
+        }
+      }
+    },
+    "networkLabels": {
+      "type": "object",
+      "required": ["com.mindstone.sandbox", "com.mindstone.install", "com.mindstone.sandbox.id"],
+      "additionalProperties": false,
+      "properties": {
+        "com.mindstone.sandbox": { "const": "1" },
+        "com.mindstone.install": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+        "com.mindstone.sandbox.id": { "type": "string", "pattern": "^(ua-[a-z0-9]{1,37}|ca-[0-9a-f]{20})$" }
+      }
+    },
+    "networkConnect": {
+      "description": "The gateway gets no alias; egress gets exactly the alias egress. The container is this install's gateway or egress, found by stackLookup for this call.",
+      "type": "object",
+      "required": ["method", "path", "body"],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "const": "POST" },
+        "path": { "type": "string", "pattern": "^/v1\\.47/networks/[0-9a-f]{64}/connect$" },
+        "body": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["Container"],
+              "additionalProperties": false,
+              "properties": { "Container": { "$ref": "#/$defs/engineId" } }
+            },
+            {
+              "type": "object",
+              "required": ["Container", "EndpointConfig"],
+              "additionalProperties": false,
+              "properties": {
+                "Container": { "$ref": "#/$defs/engineId" },
+                "EndpointConfig": {
+                  "type": "object",
+                  "required": ["Aliases"],
+                  "additionalProperties": false,
+                  "properties": { "Aliases": { "const": ["egress"] } }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "networkDisconnect": {
+      "type": "object",
+      "required": ["method", "path", "body"],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "const": "POST" },
+        "path": { "type": "string", "pattern": "^/v1\\.47/networks/[0-9a-f]{64}/disconnect$" },
+        "body": {
+          "type": "object",
+          "required": ["Container", "Force"],
+          "additionalProperties": false,
+          "properties": { "Container": { "$ref": "#/$defs/engineId" }, "Force": { "const": true } }
+        }
+      }
+    },
+    "containerCreate": {
+      "type": "object",
+      "required": ["method", "path", "query", "body"],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "const": "POST" },
+        "path": { "const": "/v1.47/containers/create" },
+        "query": {
+          "type": "object",
+          "required": ["name"],
+          "additionalProperties": false,
+          "properties": { "name": { "$ref": "#/$defs/sandboxName" } }
+        },
+        "body": { "$ref": "#/$defs/containerBody" }
+      }
+    },
+    "containerBody": {
+      "description": "The sandbox container. Every key the template doesn't produce is refused, so a key a later API version adds is refused until it is reviewed. Entrypoint and Cmd are the image's own. The guard also checks, beyond this schema: Image is the id pinned at its start; Env names each allowed variable at most once, the project ones only for the project agent; User is 1000:1000, or MINDSTONE_SANDBOX_UID:MINDSTONE_SANDBOX_GID for the project agent; Memory equals MemorySwap; every limit is within its ceiling; the Tmpfs sizes meet the memory rule; Mounts are exactly the template's.",
+      "type": "object",
+      "required": ["Image", "User", "Hostname", "Env", "Labels", "HostConfig", "NetworkingConfig"],
+      "additionalProperties": false,
+      "properties": {
+        "Image": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "User": { "type": "string", "pattern": "^[1-9][0-9]{0,9}:[1-9][0-9]{0,9}$" },
+        "Hostname": { "const": "sandbox" },
+        "Env": {
+          "type": "array",
+          "minItems": 5,
+          "maxItems": 9,
+          "items": {
+            "type": "string",
+            "pattern": "^(SANDBOX_TOKEN_SHA256=[0-9a-f]{64}|SANDBOX_DEFAULT_TIMEOUT_SECONDS=[1-9][0-9]{0,3}|SANDBOX_MAX_TIMEOUT_SECONDS=[1-9][0-9]{0,3}|MINDSTONE_SANDBOX_EGRESS_PROXY=http://egress:3128|MINDSTONE_SANDBOX_EGRESS_CREDENTIAL=[A-Za-z0-9_-]{43}|SANDBOX_PROJECT_DIR=/workspace/project|SANDBOX_SCRATCH_DIR=/scratch|SANDBOX_PROJECT_HOST_DIR=/[^\\u0000\\n\\r]{0,4094}|SANDBOX_PROJECT_EXPECT=(native-linux|vm):[0-9]{1,20}:[0-9]{1,20})$"
+          }
+        },
+        "Labels": {
+          "type": "object",
+          "required": [
+            "com.mindstone.sandbox",
+            "com.mindstone.install",
+            "com.mindstone.sandbox.id",
+            "com.mindstone.sandbox.token",
+            "com.mindstone.sandbox.image",
+            "com.mindstone.sandbox.limits"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "com.mindstone.sandbox": { "const": "1" },
+            "com.mindstone.install": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+            "com.mindstone.sandbox.id": { "type": "string", "pattern": "^(ua-[a-z0-9]{1,37}|ca-[0-9a-f]{20})$" },
+            "com.mindstone.sandbox.token": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            "com.mindstone.sandbox.image": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+            "com.mindstone.sandbox.limits": {
+              "description": "The limits as canonical JSON: these five keys in this order, integers only.",
+              "type": "string",
+              "pattern": "^\\{\"memoryMb\":[0-9]{1,7},\"cpus\":[0-9]{1,3},\"pids\":[0-9]{1,5},\"workspaceMb\":[0-9]{1,7},\"commandTimeoutSeconds\":[0-9]{1,4}\\}$"
+            }
+          }
+        },
+        "HostConfig": { "$ref": "#/$defs/hostConfig" },
+        "NetworkingConfig": {
+          "description": "Only the sandbox's own network, with only the alias sbx-<id>. The key is the network's name, the same as HostConfig.NetworkMode (a runtime check).",
+          "type": "object",
+          "required": ["EndpointsConfig"],
+          "additionalProperties": false,
+          "properties": {
+            "EndpointsConfig": {
+              "type": "object",
+              "minProperties": 1,
+              "maxProperties": 1,
+              "additionalProperties": {
+                "type": "object",
+                "required": ["Aliases"],
+                "additionalProperties": false,
+                "properties": {
+                  "Aliases": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 1,
+                    "items": { "type": "string", "pattern": "^sbx-(ua-[a-z0-9]{1,37}|ca-[0-9a-f]{20})$" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "hostConfig": {
+      "description": "Absent on purpose, so refused: Binds, VolumeDriver, VolumesFrom, MaskedPaths, ReadonlyPaths, GroupAdd, CapAdd, Devices, DeviceRequests, DeviceCgroupRules, CgroupParent, Sysctls, Annotations, Ulimits, StorageOpt, LogConfig, Dns, DnsOptions, DnsSearch, ExtraHosts, Links, PortBindings, PublishAllPorts, AutoRemove, ContainerIDFile, Isolation, Cgroup, PidMode, UTSMode, UsernsMode, OomKillDisable, OomScoreAdj, ShmSize (Docker's 64 MB default /dev/shm applies).",
+      "type": "object",
+      "required": [
+        "Init",
+        "ReadonlyRootfs",
+        "Privileged",
+        "CapDrop",
+        "SecurityOpt",
+        "IpcMode",
+        "CgroupnsMode",
+        "RestartPolicy",
+        "NetworkMode",
+        "Memory",
+        "MemorySwap",
+        "NanoCpus",
+        "PidsLimit",
+        "Tmpfs"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "Init": { "const": true },
+        "ReadonlyRootfs": { "const": true },
+        "Privileged": { "const": false },
+        "CapDrop": { "const": ["ALL"] },
+        "SecurityOpt": { "const": ["no-new-privileges:true"] },
+        "IpcMode": { "const": "private" },
+        "CgroupnsMode": { "const": "private" },
+        "RestartPolicy": { "const": { "Name": "no" } },
+        "NetworkMode": { "$ref": "#/$defs/sandboxName" },
+        "Memory": { "type": "integer", "minimum": 1073741824, "maximum": 1099511627776 },
+        "MemorySwap": { "type": "integer", "minimum": 1073741824, "maximum": 1099511627776 },
+        "NanoCpus": { "type": "integer", "minimum": 1000000000, "maximum": 256000000000 },
+        "PidsLimit": { "type": "integer", "minimum": 32, "maximum": 65536 },
+        "Runtime": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$" },
+        "Tmpfs": {
+          "type": "object",
+          "required": ["/workspace", "/tmp"],
+          "additionalProperties": false,
+          "properties": {
+            "/workspace": { "type": "string", "pattern": "^rw,exec,nosuid,nodev,size=[1-9][0-9]{0,6}m,uid=[1-9][0-9]{0,9},gid=[1-9][0-9]{0,9},mode=0755$" },
+            "/tmp": { "const": "rw,noexec,nosuid,nodev,size=512m,mode=1777" },
+            "/scratch": { "type": "string", "pattern": "^rw,exec,nosuid,nodev,size=[1-9][0-9]{0,6}m,uid=[1-9][0-9]{0,9},gid=[1-9][0-9]{0,9},mode=0700$" }
+          }
+        },
+        "Mounts": {
+          "description": "A configured agent's skill files (read-only volume at /skills) and, for the project agent only, the approved folder at /workspace/project with every spelling of .git read-only over it. A User agent's sandbox has no Mounts.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "required": ["Type", "Source", "Target", "ReadOnly"],
+                "additionalProperties": false,
+                "properties": {
+                  "Type": { "const": "volume" },
+                  "Source": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}_skill-files$" },
+                  "Target": { "const": "/skills" },
+                  "ReadOnly": { "const": true }
+                }
+              },
+              {
+                "type": "object",
+                "required": ["Type", "Source", "Target", "ReadOnly", "BindOptions"],
+                "additionalProperties": false,
+                "properties": {
+                  "Type": { "const": "bind" },
+                  "Source": { "type": "string", "pattern": "^/[^\\u0000\\n\\r]{0,4094}$" },
+                  "Target": { "type": "string", "pattern": "^/workspace/project(/\\.[gG][iI][tT])?$" },
+                  "ReadOnly": { "type": "boolean" },
+                  "BindOptions": {
+                    "type": "object",
+                    "required": ["CreateMountpoint"],
+                    "additionalProperties": false,
+                    "properties": { "CreateMountpoint": { "const": false } }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "containerStart": {
+      "type": "object",
+      "required": ["method", "path"],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "const": "POST" },
+        "path": { "type": "string", "pattern": "^/v1\\.47/containers/[0-9a-f]{64}/start$" }
+      }
+    },
+    "containerStop": {
+      "type": "object",
+      "required": ["method", "path", "query"],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "const": "POST" },
+        "path": { "type": "string", "pattern": "^/v1\\.47/containers/[0-9a-f]{64}/stop$" },
+        "query": {
+          "type": "object",
+          "required": ["t"],
+          "additionalProperties": false,
+          "properties": { "t": { "const": "5" } }
+        }
+      }
+    },
+    "containerDelete": {
+      "type": "object",
+      "required": ["method", "path", "query"],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "const": "DELETE" },
+        "path": { "type": "string", "pattern": "^/v1\\.47/containers/[0-9a-f]{64}$" },
+        "query": {
+          "type": "object",
+          "required": ["force"],
+          "additionalProperties": false,
+          "properties": { "force": { "const": "true" } }
+        }
+      }
+    },
+    "networkDelete": {
+      "type": "object",
+      "required": ["method", "path"],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "const": "DELETE" },
+        "path": { "type": "string", "pattern": "^/v1\\.47/networks/[0-9a-f]{64}$" }
+      }
+    },
+    "volumeDelete": {
+      "type": "object",
+      "required": ["method", "path"],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "const": "DELETE" },
+        "path": { "type": "string", "pattern": "^/v1\\.47/volumes/[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$" }
+      }
+    }
+  }
+}
