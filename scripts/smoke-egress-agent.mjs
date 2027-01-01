@@ -56,7 +56,8 @@ const resolve = async (name) => (name.startsWith("files.") ? ["10.0.0.5"] : ["93
 // Stub upstream proxy: answers any CONNECT with 200 and holds the tunnel open; answers plain HTTP with what it saw.
 const upstreamSaw = [];
 const upstream = createServer((req, res) => { upstreamSaw.push(req.headers); res.writeHead(200, { "content-type": "text/plain" }).end("upstream-ok"); });
-upstream.on("connect", (req, socket) => { socket.write("HTTP/1.1 200 Connection Established\r\n\r\n"); socket.on("error", () => {}); });
+// Like a real server, it closes its side when the other side does, so a tunnel the sandbox closes is closed end to end.
+upstream.on("connect", (req, socket) => { socket.write("HTTP/1.1 200 Connection Established\r\n\r\n"); socket.on("error", () => {}); socket.on("end", () => socket.end()); socket.resume(); });
 await new Promise((r) => upstream.listen(UP, "127.0.0.1", r));
 
 // The proxy's JSON log lines, collected to check none holds a credential.
@@ -251,7 +252,7 @@ try {
       { id: "default", credentialSha256: hex("x"), allow: ["x.org"] },
       { id: C, credentialSha256: "not-hex", allow: ["x.org"] },
     ]));
-    check("EG10", "the sync's version 2 body has each sandbox by id, in order, and leaves out entries of another form", body.version === 2 && JSON.stringify(Object.keys(body.sandboxes)) === JSON.stringify([A, B]) && !("allow" in body), JSON.stringify(body));
+    check("EG10", "the sync's version 2 body has each sandbox by id, in order, and leaves out entries of another form", body.version === 2 && JSON.stringify(Object.keys(body.sandboxes)) === JSON.stringify([B, A].sort()) && Object.keys(body.sandboxes).length === 2 && !("allow" in body), JSON.stringify(body));
     const syncFile = join(WORK, "synced-allow.json");
     const sync = startEgressAllowSync({ file: syncFile, load: () => ({ config: { sandbox: { egress: { allow: ["github.com"] } } } }), intervalMs: 60_000, log: () => {}, perAgent: () => [{ id: A, credentialSha256: hex(CRED_A), allow: ["pypi.org"] }] });
     sync.stop();
