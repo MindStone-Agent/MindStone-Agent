@@ -260,11 +260,13 @@ const MET = [0.75, 0.9, 0.8];
   const diag = verdictOf([MET, MET, MET], { diagnostic: true });
   if (diag.verdict !== "diagnostic" || diag.hits !== 3 || diag.rows.length !== 3) bad.push("P4h a diagnostic condition gets no verdict: " + JSON.stringify({ verdict: diag.verdict, hits: diag.hits }));
   // P4i. A condition that adds a stated end is never asked: no numbers, no verdict, nothing divided by its zero cases,
-  // even when its passes hold answers; the runner plans none of its items and prints it as not asked.
+  // even when its passes hold answers; the runner plans none of its items and prints it as not asked, and the stale
+  // state it sends is core's memoryStaleState alone.
   const pt1 = verdictOf([MET, MET, MET], { kind: "state-add", extra: { key: "end", question: "relation" } });
   const runner = fs.readFileSync("scripts/probe-decision.mjs", "utf8");
   if (pt1.verdict !== "not asked" || pt1.reason !== PROBE_NO_STATED_END || PROBE_NO_STATED_END !== "not asked: no stated ends (statedEnd removed)" || pt1.n !== 0 || pt1.rows.length || JSON.stringify(pt1).includes("NaN")
-    || !runner.includes("if (!probeConditionAsked(c)) {\n      console.log(`${c.name} ${PROBE_NO_STATED_END}`);\n      continue;") || !runner.includes("if (v.verdict === \"not asked\") {"))
+    || !runner.includes("if (!probeConditionAsked(c)) {\n      console.log(`${c.name} ${PROBE_NO_STATED_END}`);\n      continue;") || !runner.includes("if (v.verdict === \"not asked\") {")
+    || !runner.includes("return memoryStaleState(consolidationNoteOf(asked.note), today);"))
     bad.push("P4i a condition that adds a stated end is not asked, with no verdict: " + JSON.stringify(pt1));
 }
 
