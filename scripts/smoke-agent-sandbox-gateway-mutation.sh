@@ -130,6 +130,12 @@ if anchors_only; then anchors_finish agent-sandbox-gateway "exactly once"; fi
 if [[ ${total} -eq 0 ]]; then echo "Agent sandbox gateway mutation check failed: no mutant is listed."; exit 1; fi
 if [[ ${stale} -gt 0 ]]; then echo "Agent sandbox gateway mutation check failed: ${stale} of ${total} mutants have a stale anchor (nothing was built)."; exit 1; fi
 echo "anchors: all ${total} mutants match exactly once"
+# Full mode builds the tree once per mutant: only inside a Spark lane, where ~/cairn/bin/lane-run sets CAIRN_LANE.
+# Anchors-only mode (above) runs anywhere.
+if [[ -z "${CAIRN_LANE:-}" ]]; then
+  echo "Agent sandbox gateway mutation check refused: full mode runs only inside a test lane started with ~/cairn/bin/lane-run (which sets CAIRN_LANE). Elsewhere, run it with MUTATION_ANCHORS_ONLY=1."
+  exit 2
+fi
 
 # The copy: everything but node_modules, vendor, .git and the runtime; vendor and node_modules linked, the workspace
 # packages linked to the copy's own.
