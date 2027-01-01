@@ -175,11 +175,12 @@ for (const [what, schema] of [
   ["required given as a string", { type: "object", required: "id" }],
   ["an empty enum", { enum: [] }],
   ["a pattern that isn't a string", { type: "string", pattern: 5 }],
+  ["a $ref that isn't a string", { $ref: ["#/$defs/a"], $defs: { a: {} } }],
 ]) {
   try { compile(schema); fail("C1", `${what} is refused at load`, "accepted"); }
   catch { ok("C1", `${what} is refused at load`); }
 }
-// The sandbox id rule is written in several places in the schemas; every copy must be the same rule.
+// The sandbox id rule is written in several places in the schemas; every copy must end with the same rule.
 const ID_RULE = "(ua-[a-z0-9]{1,37}|ca-[0-9a-f]{20})";
 const idCopies = [
   GUARD_RPC_SCHEMA.$defs.sandboxId.pattern,
@@ -374,13 +375,15 @@ const C5 = [
   ["R4 ten variables", shape((b) => { b.Env = [...b.Env, "SANDBOX_PROJECT_DIR=/workspace/project", "SANDBOX_SCRATCH_DIR=/scratch", "SANDBOX_PROJECT_HOST_DIR=/a", "SANDBOX_PROJECT_EXPECT=vm:1:1", "SANDBOX_PROJECT_DIR=/workspace/project"]; })],
   ["R4 an empty Mounts list", host((h) => { h.Mounts = []; })],
   ["R4 a writable .git bind", pa((b) => { b.HostConfig.Mounts[2].ReadOnly = false; })],
-  ["R4 a read-only project bind over another target", pa((b) => { b.HostConfig.Mounts[1].Target = "/workspace/project/src"; })],
-  ["R4 a .git bind from another folder", pa((b) => { b.HostConfig.Mounts[2].Source = "/home/dev/other"; })],
+  ["R4 a read-only bind over another project target", pa((b) => { Object.assign(b.HostConfig.Mounts[1], { Target: "/workspace/project/src", ReadOnly: true }); })],
+  ["R4 a .git bind whose source isn't a .git", pa((b) => { b.HostConfig.Mounts[2].Source = "/home/dev/other"; })],
+  ["R4 a ca- label on a ua- network with the project bind", pa((b) => { b.HostConfig.NetworkMode = net(UA); b.NetworkingConfig = networking(UA); })],
+  ["R4 a ua- label on a ca- network", uaBody((b) => { b.HostConfig.NetworkMode = net(CA); b.NetworkingConfig = networking(CA); })],
   ["R4 a ua- sandbox with the skills mount", uaBody((b) => { b.HostConfig.Mounts = [SKILLS]; })],
   ["R4 a ua- sandbox with the project bind", uaBody((b) => { b.HostConfig.Mounts = [PA_BODY.HostConfig.Mounts[1]]; })],
   ["R4 a ua- sandbox with /scratch", uaBody((b) => { b.HostConfig.Tmpfs["/scratch"] = PA_BODY.HostConfig.Tmpfs["/scratch"]; })],
   ["R4 a ua- sandbox as another user", uaBody((b) => { b.User = "1001:1001"; })],
-  ["R4 a ua- sandbox with the project variables", uaBody((b) => { b.Env.push("SANDBOX_PROJECT_DIR=/workspace/project"); })],
+  ["R4 a ua- sandbox with the project variables", uaBody((b) => { b.Env[4] = "SANDBOX_PROJECT_DIR=/workspace/project"; })],
   ["R4 an extra label", shape((b) => { b.Labels["com.docker.compose.project"] = "mindstone"; })],
   ["R4 a missing label", shape((b) => { delete b.Labels["com.mindstone.sandbox.token"]; })],
   ["R4 limits label with a leading zero", shape((b) => { b.Labels["com.mindstone.sandbox.limits"] = b.Labels["com.mindstone.sandbox.limits"].replace("\"cpus\":2", "\"cpus\":02"); })],

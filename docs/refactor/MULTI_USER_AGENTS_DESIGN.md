@@ -1492,8 +1492,8 @@ service is the only holder of the Docker socket, which is root on the host.
 >   every installer run, as today, and in the container before every request but the health and project
 >   status routes. On a VM-backed engine the in-container check can't compare the folder's device and
 >   inode, which is the same residual as the shared sandbox has today.
-> - **Option D** (a hardened runtime) is a host choice (`--sandbox-runtime`), never picked
->   automatically.
+> - **Option D** is gVisor (`runsc`), the only runtime the engine schema accepts. It is a host choice
+>   (`--sandbox-runtime`), never picked automatically.
 > - **The host's side of each sandbox network** may be reachable from a sandbox, depending on the
 >   engine. The stack's gate measures it on every accepted engine before Users' agents get sandboxes.
 >   Until then "no route to the host" holds only for the host's default-route address.
@@ -1910,7 +1910,7 @@ labels and the model list. The model list is signed too, because it names a User
 | T12 | Network exposure | Loopback only | 7.7. |
 | T13 | An Admin reading User data through admin routes | Files by id, install memories, working note by session key (`index.ts:4532-4558`; `experiential-weights.ts:146`; `index.ts:4500-4530`) | 4.1 rows 6, 7, 16, 18. The gateway log tail (`/admin/logs`, `index.ts:4689-4705`) is masked for secrets, not verified for message text; issue 3 checks it. |
 | T14 | Cross-sandbox access | One container, one uid, folders by convention (8.1) | Per-agent sandbox (8.3). Separate networks and exec tokens. A workspace per agent (in memory, #396). The journey checks that agent B can't list agent A's workspace (15). |
-| T15 | Sandbox escape | Hardened container on a shared kernel (`compose.yml:133-139`, at `868a671b`) | Keep the hardening. Option D (gVisor or Kata) where the host supports it. A uid launcher (options B and C) is extra setuid-like code and is the weakest point. Egress through the proxy only. |
+| T15 | Sandbox escape | Hardened container on a shared kernel (`compose.yml:133-139`, at `868a671b`) | Keep the hardening. Option D where the host supports it: under #396, gVisor (`runsc`) only; `engine-requests.schema.json` refuses any other runtime. A uid launcher (options B and C) is extra setuid-like code and is the weakest point. Egress through the proxy only. |
 | T16 | The sandbox manager or the engine guard compromised | n/a | The Docker socket is root on the host, so this is listed in 4.4. Mitigations (8.3, amended 2026-12-31): the manager holds no socket; the engine guard, with no network, holds it and accepts only the calls in `guard-rpc.schema.json`; every engine request is built from the guard's template, compared in full and limited to `engine-requests.schema.json`; one request type with its own token; limits refused above the host's ceilings; ids checked against `^ua-[a-z0-9]+$` (at most 40 characters) or `^ca-[0-9a-f]{20}$`; no other images, host mounts or capabilities; a network shared only with the gateway; every request audited. The internet-facing proxy never holds the socket. |
 | T17 | Egress approvals leaking across agents | One install-wide list | Per-agent lists and proxy credentials (8.4). |
 | T18 | Computer use acting outside its bounds (later) | n/a | Section 10: off by default, isolated desktop, allowlist or prompt, full audit. |
