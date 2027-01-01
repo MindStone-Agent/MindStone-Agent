@@ -116,6 +116,12 @@ export type PiSessionExecutorOptions = PiSessionResourceLoaderOptions & {
   ownerTurn?: boolean;
   /** Tools and connectors off on this install (#462), named in the owner's tools statement with where they are turned on. */
   offTools?: readonly OffTool[];
+  /**
+   * The turn came from the Console (#902): its tools statement carries the build lines. Unset for every other surface
+   * (Teams, email and the other connectors, the CLI, the webchat page, REST and RPC, a delegated child), whose text
+   * stays as it was: a page in a code block is no use in a channel.
+   */
+  consoleTurn?: boolean;
 };
 
 type PiModel = {
@@ -1973,7 +1979,7 @@ export function piSessionResourceOptions(options: PiSessionExecutorOptions): PiS
     extensionFactories: [
       ...(options.extensionFactories ?? []),
       // Every turn is told which tools it has, whatever else is switched off: this adds no tool and reads nothing.
-      createMindStoneToolsStatementExtension({ owner: options.ownerTurn !== false, ...(options.ownerTurn !== false && options.offTools?.length ? { off: options.offTools } : {}) }) as unknown as MindStonePiExtensionFactory,
+      createMindStoneToolsStatementExtension({ owner: options.ownerTurn !== false, ...(options.ownerTurn !== false && options.offTools?.length ? { off: options.offTools } : {}), ...(options.consoleTurn === true ? { build: true } : {}) }) as unknown as MindStonePiExtensionFactory,
       ...buildMindStonePiExtensionFactories({
         contextManagement: options.contextManagement,
         compaction: options.compaction,

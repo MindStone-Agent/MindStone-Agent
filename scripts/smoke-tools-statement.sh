@@ -9,8 +9,10 @@
 #   - with no tools, the agent is told to bring up a limit only when a request needs it
 #   - the statement is built from the session's real tool list
 #   - each known tool of the turn, and only those, gets a short when-to-use line (#342)
-#   - every turn is told to build the working thing when asked for something to use (#902): with write, one
-#     self-contained file it checks (shared with share_file when the turn has it); without, one page in the reply
+#   - a Console turn is told to build the working thing when asked for something to use (#902): with write, one
+#     self-contained file it checks (shared with share_file when the turn has it); without, one page in the reply.
+#     No other surface gets those lines (a connector such as Teams or email, the webchat page's REST turn, a request
+#     with no Console headers, the CLI): their statement is exactly what it was before
 # A stub OpenAI-compatible provider on base+50 records what the model is sent; the gateway is on base+49.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -68,15 +70,17 @@ for (const [who, text] of [["owner", ownerNone], ["non-owner", none]]) {
 // #902, build the usable thing: every turn is told to make the working thing when asked for something to use, in
 // the form its tools allow (a file it checks and shares, or one page in the reply), with a short reply and checked
 // facts. The rows read the text as the model gets it, not the constants, so a changed constant is caught too.
-const buildTurns = {
-  "an owner with no tools": toolsStatement([]),
-  "a turn with no tools that isn't the owner's": toolsStatement([], { owner: false }),
-  "a User agent's turn (memory and todo, no file tools)": toolsStatement(["mindstone_memory_search", "mindstone_memory_read", "todo", "memory_save"], { owner: false }),
-  "a turn with share_file but no write": toolsStatement(["read", "share_file"]),
-  "the sandbox's tools": toolsStatement(["bash", "edit", "read", "share_file", "write"]),
-  "write on the server, no share_file": toolsStatement(["read", "write"]),
+const buildCases = {
+  "an owner with no tools": [[], {}],
+  "a turn with no tools that isn't the owner's": [[], { owner: false }],
+  "a User agent's turn (memory and todo, no file tools)": [["mindstone_memory_search", "mindstone_memory_read", "todo", "memory_save"], { owner: false }],
+  "a turn with share_file but no write": [["read", "share_file"], {}],
+  "the sandbox's tools": [["bash", "edit", "read", "share_file", "write"], {}],
+  "write on the server, no share_file": [["read", "write"], {}],
 };
-const TRIGGER = "When the user asks you to create something they'll use (a tracker, schedule, checklist, calculator, form, game), build the working thing, not a description of it.";
+// A Console turn (build: true) gets the build lines; any other surface's statement is exactly what it was.
+const buildTurns = Object.fromEntries(Object.entries(buildCases).map(([who, [tools, options]]) => [who, toolsStatement(tools, { ...options, build: true })]));
+const TRIGGER = "When the user asks you to create something they'll use (a tracker, calculator, form, game, planner), build the working thing, not a description of it.";
 const FILE = "Write it as one self-contained file: an interactive HTML page when it is meant to be clicked or filled in, with its CSS and script inside it and nothing loaded from outside. Run what you can to check it.";
 const INLINE = "Give one complete, self-contained HTML page in a single ```html block in your reply (its CSS and script inside it, nothing loaded from outside), then one line on saving it as a .html file and opening it in a browser.";
 const count = (text, part) => text.split(part).length - 1;
@@ -100,11 +104,30 @@ for (const who of ["an owner with no tools", "a turn with no tools that isn't th
 // The wording names no test case (Hearth's ruling on #902): its examples are kinds of things, not the litmus's task.
 const buildText = Object.values(buildTurns).join("\n").split("\n").filter((line) => line.includes("create something they'll use") || line.startsWith("Leave details")).join("\n");
 if (/bracket|tournament|pool|elimination|seed/i.test(buildText)) bad.push("B5 the build lines name no test case: " + buildText);
+// Examples of interactive things only (Hearth's ruling): a schedule or a checklist is fine as text.
+if (/schedule|checklist/i.test(buildText)) bad.push("B5 the build lines' examples include a schedule or a checklist: " + buildText);
 for (const [who, text] of Object.entries(buildTurns)) {
   const lines = text.split("\n").filter((line) => line.startsWith(TRIGGER) || line.startsWith("Leave details"));
   const size = lines.join("\n").length;
   if (lines.length !== 2 || size > 720) bad.push("B6 the build lines are two lines of at most 720 characters: " + who + ": " + lines.length + " lines, " + size);
 }
+const TRIGGER_START = "When the user asks you to create something they'll use";
+for (const [who, [tools, options]] of Object.entries(buildCases)) {
+  for (const [how, text] of [["no build option", toolsStatement(tools, options)], ["build false", toolsStatement(tools, { ...options, build: false })]]) {
+    const withBuild = buildTurns[who].split("\n").filter((line) => !line.startsWith(TRIGGER_START) && !line.startsWith("Leave details")).join("\n");
+    if (text.includes(TRIGGER_START) || text.includes("Leave details the user didn't give") || text !== withBuild) bad.push("B9 a turn that isn't the Console's gets no build lines, and otherwise the same text: " + who + " (" + how + "): " + text);
+  }
+}
+// The runner passes the mark on only for a Console turn, whoever's turn it is.
+const consoleConfig = { routing: { mode: "pi-session", pi: { gatewayBuiltinTools: ["read"] } } };
+for (const [audience, tools] of [["owner", false], ["non_owner", false], ["non_owner", true]]) {
+  if (piSessionRunnerOptions(consoleConfig, audience, tools, { consoleTurn: true }).consoleTurn !== true) bad.push("B10 a Console turn's runner isn't told it is one: " + audience + ", tools " + tools);
+  if (piSessionRunnerOptions(consoleConfig, audience, tools).consoleTurn !== undefined || piSessionRunnerOptions(consoleConfig, audience, tools, { sessionKey: "k" }).consoleTurn !== undefined) bad.push("B10 a turn that isn't the Console's is told it is: " + audience + ", tools " + tools);
+}
+// Only the Console entry point marks a turn, and the CLI's runners never do (the terminal chat and the terminal UI).
+const gatewaySource = fs.readFileSync("packages/mindstone-gateway/src/index.ts", "utf8");
+if ((gatewaySource.match(/\[CONSOLE_TURN_METADATA_KEY\]: CONSOLE_TURN_TOKEN/g) || []).length !== 1 || !/function consoleTurnCaller[\s\S]*?\[CONSOLE_TURN_METADATA_KEY\]: CONSOLE_TURN_TOKEN[\s\S]*?\n}\n/.test(gatewaySource)) bad.push("B11 the Console turn mark is set somewhere other than the Console entry point, or in more than one place");
+for (const file of ["packages/mindstone-cli/src/index.ts", "packages/mindstone-cli/src/tui.ts"]) if (/consoleTurn/.test(fs.readFileSync(file, "utf8"))) bad.push("B11 the CLI marks its turns as the Console's: " + file);
 if (!TOOL_WHEN_TO_USE.write.includes("or they ask you to create something they'll use") || !TOOL_WHEN_TO_USE.share_file.includes("or when you built something for them")) bad.push("B8 write and share_file are told they serve a thing built for the user: " + TOOL_WHEN_TO_USE.write + " | " + TOOL_WHEN_TO_USE.share_file);
 const some = toolsStatement(["read", "mcp_docs_search", "read", "bad name", "x".repeat(65)]);
 if (!some.includes("exactly these: mcp_docs_search, read.") || some.includes("bad name") || some.includes("xxxx")) bad.push("the list is not the valid names, once each, sorted: " + some);
@@ -166,6 +189,10 @@ out = run(() => [], { forceSystemPrompt: piPrompt({ sections: {} }) + "\n\nIDENT
 if (!out.result.systemPrompt.startsWith(NO_TOOLS_PREAMBLE) || out.result.systemPrompt.includes("/srv/internal/path") || !out.result.systemPrompt.includes("IDENTITY-TEXT-FROM-ADAPTER") || !out.result.systemPrompt.includes("You have no tools")) bad.push("a replaced prompt on a turn with no tools: " + out.result.systemPrompt);
 out = run(() => [], {}, { owner: false });
 if (!out.result.systemPrompt.includes("they can ask an administrator")) bad.push("the handler does not pass the audience on");
+out = run(() => ["read", "write"], {}, { build: true });
+if (!out.result.systemPrompt.includes("Write it as one self-contained file")) bad.push("B10 the handler does not pass the build option on");
+out = run(() => ["read", "write"]);
+if (out.result.systemPrompt.includes("build the working thing")) bad.push("B10 the handler adds the build lines without the build option");
 out = run(() => []);
 if (!out.result.systemPrompt.includes("This conversation is the owner's")) bad.push("with no audience given the turn is not treated as the owner's");
 if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
@@ -181,6 +208,8 @@ c.setdefault("gateway", {})["auth"] = {"mode": "none"}
 c["gateway"].setdefault("http", {}).setdefault("chatCompletions", {})["enabled"] = True
 c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(root / "stub-pi-agent"), "gatewayBuiltinTools": ["read"], "noSkills": True, "noContextFiles": True}}
 c["workspace"] = {"root": os.environ["WORK"]}
+# A loopback connector (#902's channel rows): the same connector path Teams and email take to the model.
+c["channels"] = {**c.get("channels", {}), "loopback": {"enabled": True, "allowedSenders": ["owner1"], "ownerSenders": ["owner1"], "pollMs": 100}}
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
 
@@ -278,6 +307,22 @@ sent WRITE-TURN-MARK "${OWNER_CHECKS}"'
 if (!r.tools.includes("write") || r.tools.includes("share_file")) bad.push("control: the turn was not given write without share_file: " + r.tools.join(","));
 if (!r.system.includes("Write it as one self-contained file:") || !r.system.includes("Then tell the user where you saved it.") || r.system.includes("in a single ```html block in your reply") || r.system.includes("Then give it to the user with share_file.")) bad.push("B3 live: an owner with write and no share_file is not told to build one file and say where it is (#902)");
 ' || fail "what an owner's turn with write tells the model"
+
+# #902: only a Console turn gets the build lines. The same owner, with the same tools (read and write), through three
+# other surfaces: a chat completions request with no Console headers, the webchat page's REST turn, and a connector
+# (loopback, the path Teams and email take). None of them is told to build, and each keeps the rest of the statement.
+NO_BUILD_CHECKS='
+if (r.system.includes("build the working thing") || r.system.includes("Leave details the user") || r.system.includes("Write it as one self-contained file")) bad.push("B12 live: a turn that is not the Console gets the build lines (#902)");
+if (!r.system.includes("<available_tools>") || !r.system.includes("exactly these")) bad.push("B12 live: the statement itself is missing");
+'
+curl -s --max-time 60 -o "${TEMP_RUNTIME}/reply.json" -w '%{http_code}' -H 'Content-Type: application/json' -d '{"model":"mindstone/default","messages":[{"role":"user","content":"NOHEADER-TURN-MARK what can you do?"}]}' "${URL}/v1/chat/completions" | grep -q 200 || { cat "${TEMP_RUNTIME}/reply.json"; fail "a request with no Console headers was not answered"; }
+sent NOHEADER-TURN-MARK "${NO_BUILD_CHECKS}" || fail "what a request with no Console headers tells the model"
+curl -s --max-time 60 -o "${TEMP_RUNTIME}/reply.json" -w '%{http_code}' -H 'Content-Type: application/json' -d '{"text":"WEBCHAT-TURN-MARK what can you do?"}' "${URL}/chat/send" | grep -q 200 || { cat "${TEMP_RUNTIME}/reply.json"; fail "a webchat REST turn was not answered"; }
+sent WEBCHAT-TURN-MARK "${NO_BUILD_CHECKS}" || fail "what a webchat REST turn tells the model"
+mkdir -p "${TEMP_RUNTIME}/mindstone/connectors/loopback"
+printf '%s\n' '{"messageId":"k902","text":"CONNECTOR-TURN-MARK make me a packing checklist","senderId":"owner1","chatId":"dm","chatType":"direct"}' >> "${TEMP_RUNTIME}/mindstone/connectors/loopback/inbox.jsonl"
+for _ in $(seq 1 100); do grep -q CONNECTOR-TURN-MARK "${STUB_LOG}" 2>/dev/null && break; sleep 0.2; done
+sent CONNECTOR-TURN-MARK "${NO_BUILD_CHECKS}" || fail "what a connector turn tells the model"
 
 # An owner with no tools switched on is told so, as the owner. The memory tools (#120) and delegate are
 # off with routing.pi.noExtensions, so that is set here too.

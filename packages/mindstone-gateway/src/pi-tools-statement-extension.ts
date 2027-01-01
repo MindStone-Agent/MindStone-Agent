@@ -51,6 +51,11 @@ export type ToolsStatementOptions = {
    * the setting named instead of a plain "I can't". offTools() builds it from the config.
    */
   off?: readonly OffTool[];
+  /**
+   * The build lines (#902): only a Console turn gets them, where a page in a reply or a shared file is usable. Unset
+   * (Teams, email, the other connectors, the CLI, anything else): the statement is as it was before #902.
+   */
+  build?: boolean;
 };
 
 /** One tool or connector that is off (#462): what it is for, and where an Admin turns it on. */
@@ -93,11 +98,12 @@ const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
  * Build the usable thing (#902): when the user asks for something they'll use, the agent makes the working thing
  * instead of describing it. What it makes depends on the turn's tools: with write, one self-contained file it checks
  * (and shares, with share_file); without write (no tools, or a User agent's memory and todo tools), one
- * self-contained HTML page in the reply. Every pi-session turn gets one of the two, the owner's and a User agent's
- * alike. The wording names no test case: its examples are kinds of things, not the litmus's task.
+ * self-contained HTML page in the reply. Only a Console turn gets them (ToolsStatementOptions.build), the Admin's and a
+ * User's alike: in Teams, email or another channel a page in a code block is no use, so those turns' text is as before.
+ * The wording names no test case: its examples are kinds of things, not the litmus's task.
  */
 export const BUILD_TRIGGER =
-  "When the user asks you to create something they'll use (a tracker, schedule, checklist, calculator, form, game), build the working thing, not a description of it.";
+  "When the user asks you to create something they'll use (a tracker, calculator, form, game, planner), build the working thing, not a description of it.";
 /** With write: the file. */
 export const BUILD_FILE_LINE =
   "Write it as one self-contained file: an interactive HTML page when it is meant to be clicked or filled in, with its CSS and script inside it and nothing loaded from outside. Run what you can to check it.";
@@ -131,8 +137,8 @@ export function toolsStatement(tools: readonly string[], options: ToolsStatement
     return [
       "You have no tools in this conversation: no shell, no file access, no web access, nothing to call.",
       "Do not try to call a tool, and do not write as if you had run one. Answer questions as usual, from what you know.",
-      // #902: without tools the agent answered a request for something to use with a text table.
-      ...buildLines(names),
+      // #902: without tools the agent answered a request for something to use with a text table. Console turns only.
+      ...(options.build === true ? buildLines(names) : []),
       // Without this the agent answered "Who are you?" and "Hi!" with its tool setup.
       "Bring up a limit only when the user asks for something that needs it. Otherwise, including when asked what you can do or who you are, don't mention tools, access or setup.",
       options.owner !== false
@@ -152,8 +158,8 @@ export function toolsStatement(tools: readonly string[], options: ToolsStatement
     "If a request needs a tool that is not in this list, say so in a sentence; an administrator of this MindStone install decides which tools a conversation has.",
     ...(options.owner !== false ? offToolsLines(options.off) : []),
     ...whenToUse(names),
-    // #902: with file tools the agent still answered with a text table; every turn with tools gets the build lines.
-    ...buildLines(names),
+    // #902: with file tools the agent still answered with a text table; a Console turn with tools gets the build lines.
+    ...(options.build === true ? buildLines(names) : []),
   ].join("\n");
 }
 

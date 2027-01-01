@@ -16,7 +16,7 @@ The text is built in `packages/mindstone-gateway/src/pi-tools-statement-extensio
 - For example, `read` is for "when the answer depends on what it says", and `share_file` is for giving the user a file.
 - Turns with a tool that does work or can check it (`bash`, `read`, `write`, `edit`, `delegate`, `share_file`) are also told to check before they claim something is done.
 
-**Build the usable thing (#902).** When the user asks for something they'll use, such as a tracker, schedule, checklist, calculator, form or game, the agent builds the working thing instead of describing it. What it builds depends on the turn's tools:
+**Build the usable thing (#902), on Console turns only.** When the user asks for something they'll use, such as a tracker, calculator, form, game or planner, the agent is told to build the working thing instead of describing it. Only a turn the Console sent for a signed-in person gets these lines, the Admin's and a User's alike. Teams, email and the other connectors, the CLI, the webchat page, REST and RPC, a request with no Console headers and a delegated agent don't: a page in a code block is no use in a channel, where a text answer (a checklist, say) is the right one, and their statement is exactly what it was before. What the agent is told to build depends on the turn's tools:
 
 | The turn has | The agent is told to |
 |---|---|
@@ -24,13 +24,13 @@ The text is built in `packages/mindstone-gateway/src/pi-tools-statement-extensio
 | `write` without `share_file` (shell tools on the server) | the same file, then tell the user where it saved it |
 | no `write` (a User's agent, a conversation with no tools) | give one complete, self-contained HTML page in a single `html` code block in the reply, with one line on saving it as a `.html` file and opening it in a browser |
 
-Every turn is also told to:
+Every Console turn is also told to:
 - leave details the user didn't give (names, sizes) editable in what it makes, instead of asking first;
 - not answer with a text version instead;
 - keep the reply short: what it made and how to use it, not the steps it took;
 - check counts, arithmetic and rules before stating them.
 
-A question, an explanation or advice is answered as before: the build lines are for a request to make something.
+A question, an explanation or advice is answered as before: the build lines are for a request to make something. The examples are interactive things on purpose: a schedule or a checklist reads fine as text.
 
 **What the user gets:**
 - **With `share_file`:** a download link in the chat. A page downloads as a `.html` file that the person opens in their browser from their own disk. The Console saves it rather than showing it: [FILES.md](FILES.md) says how. Only Console Admins can download files for now.
@@ -38,14 +38,19 @@ A question, an explanation or advice is answered as before: the build lines are 
 
 ## Which turns don't get it
 
-The text is added on the `pi-session` route only. A configured install runs on it: the setup wizard writes `routing.mode: "pi-session"`. The other routing modes don't get it:
+The build lines are added on Console turns only (above). The rest of the statement is added on every turn of the `pi-session` route. A configured install runs on it: the setup wizard writes `routing.mode: "pi-session"`. The other routing modes don't get it:
 - `pi`;
 - `mock` and `placeholder` (an install that isn't set up yet).
 
 An install whose own system prompt replaces Pi's keeps that prompt, and the statement is added after it.
 
+## Known limits
+
+- **The build lines follow `write` alone.** A turn with `share_file` or `bash` but no `write` is told to put the page in its reply. The Admin's sandbox always has `write`, so no install has that turn today.
+- **Teams turns with tools don't get the file variant yet.** An agent with tools can share a file in Teams, but Teams file delivery isn't measured for this. A follow-up card covers it.
+
 ## Checking it
 
-- `npm run smoke:tools-statement`: the text for each kind of turn, including the build lines (rows B1 to B8) and live turns for a User, an owner with `read`, and an owner with `write`.
+- `npm run smoke:tools-statement`: the text for each kind of turn, including the build lines (rows B1 to B12): live Console turns for a User, an owner with `read` and an owner with `write`, and the same owner with `read` and `write` through a request with no Console headers, the webchat page and a connector (loopback, the path Teams and email take), none of which gets the build lines.
 - `npm run smoke:agent-defaults-mutation`: breaks each build rule and the `.html` download's headers in turn. Each break must fail the row named for it.
 - Whether a model follows the text is measured, not assumed. The measurement plan for #902 runs the same request on two models, with and without tools, against the current release and this change, plus a held-out set of everyday requests.
