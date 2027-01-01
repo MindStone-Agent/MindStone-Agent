@@ -726,9 +726,18 @@ if (arg("set") && consolidationSet) {
   const bands = consolidationBandsOf(definition);
   const runs = Math.max(1, Number.parseInt(arg("repeat", "1"), 10) || 1);
   const recorder = await learningRecorder("nothing measured", definition);
-  if (recorder && (await gitTree()).dirty) {
-    console.error("--record refused: this checkout has uncommitted changes, so a record couldn't be tied to its commit; nothing measured");
-    process.exit(3);
+  // A record is tied to its commit, as the learning set's is: --record refuses a checkout that isn't a git tree, and one
+  // with uncommitted changes, each by its own name, before anything is asked.
+  if (recorder) {
+    const checkout = await gitTree();
+    if (checkout.commit === null || checkout.dirty === null) {
+      console.error("--record refused: this checkout isn't a git tree (or git can't read its status), so a record couldn't be tied to a commit; nothing measured");
+      process.exit(3);
+    }
+    if (checkout.dirty) {
+      console.error("--record refused: this checkout has uncommitted changes, so a record couldn't be tied to its commit; nothing measured");
+      process.exit(3);
+    }
   }
   // The state a case is asked with: a pair's notes ordered by code (the older-dated first), or one note and today.
   const stateOf = (c) => {

@@ -135,6 +135,7 @@ MP23 a --choose-bands record read uncapped|scripts/probe-decision.mjs|      byte
 MP24 the --choose-bands set read uncapped|scripts/probe-decision.mjs|    setBytes = readCapped(arg("set"), SET_MAX_BYTES);|    setBytes = (await import("node:fs")).readFileSync(arg("set"));|C14b --choose-bands --set not a regular file
 MP25 the header's set sha256 over other bytes than the ones read|scripts/probe-decision.mjs|sha256: createHash("sha256").update(setBytes).digest("hex"), cases: set.cases.length }, at: new Date().toISOString(),\n      timeoutMs: WEIGHTING_DECISION_TIMEOUT_MS,|sha256: createHash("sha256").update(setBytes.subarray(1)).digest("hex"), cases: set.cases.length }, at: new Date().toISOString(),\n      timeoutMs: WEIGHTING_DECISION_TIMEOUT_MS,|C14d a record's set sha256 and casesSha256
 MP26 the record's casesSha256 not the set's cases hash|scripts/probe-decision.mjs|casesSha256: hashes.casesSha256,|casesSha256: hashes.fileSha256,|C14d a record's set sha256 and casesSha256
+MP27 a consolidation --record runs outside a git tree|scripts/probe-decision.mjs|    if (checkout.commit === null {PIPE}{PIPE} checkout.dirty === null) {|    if (false) {|C9m a consolidation --record outside a git tree is refused
 MP16 passes on two digests compared|scripts/probe-decision.mjs|    if (pass > 1 && identity.digest !== firstDigest) {|    if (false) {|C9j a digest that changes between passes stops the run
 EOT
 

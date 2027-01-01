@@ -35,7 +35,8 @@
 #       absolute path and records by place (C9h); every request's state is core's, masked and bounded with its label
 #       line (C9i); a digest that changes between passes stops the run (C9j); a --definition that disagrees with the
 #       set's is refused (C9k); every record, consolidation and learning alike, carries the server's version from its
-#       pass's header, null when /api/version can't be read (C9l).
+#       pass's header, null when /api/version can't be read (C9l); a consolidation --record outside a git tree is refused
+#       by that name, before anything is asked (C9m).
 #   C10. --choose-bands: each question's band from calibration records, the same as the rule over them; refused: a
 #        record of another set, an acceptance set (C10b), the same record twice by path, bytes, or digest and start
 #        time (C10c), a record whose answers don't read (C10d), a record of another Definition (C10e), of another kind
@@ -395,6 +396,20 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     || !/^  PASS the runs agree case for case \(0 differ\)$/m.test(run.out) || /^  FAIL /m.test(run.out) || !/^  reported: run 1: planted value changes found \(counted in the replaced gold\) \(2 of 2\)$/m.test(run.out)
     || !/^\[pass 1\] ok    pair-ud-locker \[undated-or-same-day\] gold=none no_finding \(replaced_needs_order\)/m.test(run.out))
     bad.push("C9a --repeat 2 --record passes the bar on gold-shaped answers, with the header: " + JSON.stringify({ code: run.code, header: headers[0], tail: run.out.slice(-900) }));
+  // C9m. --record outside a git tree: refused by that name, nothing asked, nothing written.
+  {
+    const bare = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "probe-tree-nogit");
+    for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-set-hash.mjs", "scripts/check-consolidation-sets.mjs", "scripts/probe-sets/memory-pair.json"]) {
+      fs.mkdirSync(path.dirname(path.join(bare, f)), { recursive: true });
+      fs.copyFileSync(f, path.join(bare, f));
+    }
+    fs.symlinkSync(path.resolve("packages"), path.join(bare, "packages"));
+    const nogitDir = recordDir("c9m");
+    const before = asked.length;
+    const r = await runNode(["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${process.env.CONSOLIDATION_STUB_PORT}`, "--model", "tev1:latest", "--set", "scripts/probe-sets/memory-pair.json", "--record", nogitDir], { GIT_CEILING_DIRECTORIES: path.dirname(bare) }, bare);
+    if (r.code !== 3 || !/--record refused: this checkout isn't a git tree/.test(r.out) || filesIn(nogitDir).length || asked.length !== before || /^header /m.test(r.out))
+      bad.push("C9m a consolidation --record outside a git tree is refused: " + JSON.stringify({ code: r.code, files: filesIn(nogitDir), asked: asked.length - before, tail: r.out.slice(-300) }));
+  }
   const names = filesIn(dir);
   const want = [1, 2].map((pass) => `probe-sets-memory-pair-7e5700000000-${PAIR.hash.slice(0, 12)}-run${pass}.json`);
   const rec = names.length ? read(path.join(dir, names[0])) : null;
