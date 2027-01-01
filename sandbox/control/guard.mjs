@@ -34,7 +34,7 @@ const EGRESS_PROXY = "http://egress:3128";
 // "none". It comes from the guard's own environment, never from the caller, so the manager can tell a container made
 // for another approval, or with none, from a current one.
 const PROJECT_LABEL = "com.mindstone.sandbox.project";
-// Contract version 3: start starts only a container this guard process created and hasn't started, within this
+// Contract version 3: start starts only a container this guard created (since it last started) and hasn't started, within this
 // long of its create (wide enough for a busy guard's queue). Nothing restarts a stopped sandbox: the manager creates it
 // again (R16).
 const START_WITHIN_MS = 600_000;
