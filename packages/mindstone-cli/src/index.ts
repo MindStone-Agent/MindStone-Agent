@@ -2438,7 +2438,11 @@ async function main(): Promise<void> {
           initialGeneration: 0,
         })
       : undefined;
-    if (hasOption(process.argv, "--sandbox-live") && !liveClient) console.log("--sandbox-live: per-agent sandboxes aren't installed here, so there is no project agent's sandbox to ask.");
+    if (hasOption(process.argv, "--sandbox-live") && !liveClient) {
+      console.log(process.env.MINDSTONE_SANDBOX_MANAGER_URL?.trim()
+        ? "--sandbox-live: the sandbox manager's token can't be used, so the project agent's sandbox wasn't asked (see sandbox.manager below)."
+        : "--sandbox-live: per-agent sandboxes aren't installed here, so there is no project agent's sandbox to ask.");
+    }
     const agentSandbox = await agentSandboxDoctor({ runtimeDir: paths.runtimeDir, config: loaded.config, ...(liveClient ? { live: { ensure: (id: string) => liveClient.ensure(id) } } : {}) });
     // The project folder (#613): asked of the shared sandbox on a stack (in the gateway's container); nothing otherwise.
     const sandboxProjectResult = agentSandbox.installed ? undefined : await sandboxProjectDoctorResult(process.env);

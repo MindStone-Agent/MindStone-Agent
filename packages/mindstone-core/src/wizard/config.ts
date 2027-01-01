@@ -273,7 +273,7 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
   // write doesn't change is never held against it (the host's ceiling may have been lowered since it was saved).
   const sandbox = config.sandbox;
   const sandboxBefore = (options.before as MindStoneConfig | undefined)?.sandbox;
-  const changedKey = (key: "maxRunning" | "idleMinutes" | "userIdleMinutes"): boolean => options.before === undefined || sandbox?.[key] !== sandboxBefore?.[key];
+  const changedKey = (key: "maxRunning" | "idleMinutes" | "userIdleMinutes"): boolean => options.before === undefined || JSON.stringify(sandbox?.[key]) !== JSON.stringify(sandboxBefore?.[key]);
   const whole = (value: unknown, min: number, max: number): boolean => Number.isSafeInteger(value) && (value as number) >= min && (value as number) <= max;
   const ceiling = Number(process.env.MINDSTONE_SANDBOX_MAX_RUNNING ?? "16");
   if (sandbox?.maxRunning !== undefined && changedKey("maxRunning") && !whole(sandbox.maxRunning, 1, Number.isSafeInteger(ceiling) && ceiling >= 1 ? ceiling : 16)) {

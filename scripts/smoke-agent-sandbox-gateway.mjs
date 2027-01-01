@@ -921,6 +921,22 @@ try {
     ticking.stop();
     main = ticking;
     check("SW", "the periodic sweep removes an agent taken out of the config by hand after start (its token, credential and egress entry)", keptAfterStart && tickSwept, JSON.stringify({ keptAfterStart, token: existsSync(join(TOKENS, CA_HELPER)), entry: Object.hasOwn(readLists().agents, CA_HELPER) }));
+    // SW, the lock: a sweep asked for while a config write holds the admin lock reads the config after that write.
+    // Here the write (inside the lock) adds helper back and writes its token and credential; a sweep that read the
+    // config before waiting for the lock would delete them once the lock is released.
+    setConfig(baseConfig({ agents: { default: { id: "default" } } }));
+    writeLists(LISTS());
+    let queuedSweep;
+    await withAdminWriteLock(async () => {
+      queuedSweep = main.sweep();
+      setConfig(baseConfig());
+      mkdirSync(TOKENS, { recursive: true, mode: 0o700 });
+      mkdirSync(CREDENTIALS, { recursive: true, mode: 0o700 });
+      writeFileSync(join(TOKENS, CA_HELPER), `${"t".repeat(43)}\n`, { mode: 0o600 });
+      writeFileSync(join(CREDENTIALS, CA_HELPER), `${"c".repeat(43)}\n`, { mode: 0o600 });
+    });
+    const sweptQueued = await queuedSweep;
+    check("SW", "a sweep asked for while a config write holds the lock reads the config after that write: the agent it adds keeps its files", !sweptQueued.includes(CA_HELPER) && existsSync(join(TOKENS, CA_HELPER)) && existsSync(join(CREDENTIALS, CA_HELPER)) && Object.hasOwn(readLists().agents, CA_HELPER), JSON.stringify({ sweptQueued, token: existsSync(join(TOKENS, CA_HELPER)), entry: Object.hasOwn(readLists().agents, CA_HELPER) }));
     setConfig(baseConfig());
     writeLists(LISTS());
   });
@@ -1111,7 +1127,7 @@ try {
       return { generation: sent?.body.generation, started: sent?.answer?.[1]?.started, retain: answer?.[0], removed: answer?.[1]?.removed ?? [] };
     };
     const zero = await pinned(doctorClient(0));
-    check("DR3", "a sandbox doctor's client (initialGeneration 0, as the CLI builds it) started is removed by the gateway's next retain that doesn't keep it", zero.generation === 0 && zero.started === true && zero.retain === 200 && zero.removed.includes(CA_DEFAULT), JSON.stringify(zero));
+    check("DR3", "a sandbox doctor's client (initialGeneration 0, as the CLI builds it) started is removed by a gateway retain that doesn't keep it (the generation rule; the manager's 3-minute ensure mark isn't modeled by the stub)", zero.generation === 0 && zero.started === true && zero.retain === 200 && zero.removed.includes(CA_DEFAULT), JSON.stringify(zero));
     const clock = await pinned(doctorClient(undefined));
     check("DR3", "control: started by a doctor's client whose generation comes from the clock, the stub's stale-generation rule keeps it", clock.started === true && clock.generation > 0 && clock.retain === 200 && !clock.removed.includes(CA_DEFAULT), JSON.stringify(clock));
     await stub.drop(CA_DEFAULT);
@@ -1143,7 +1159,7 @@ try {
       await main.retain("smoke");
       setConfig(baseConfig());
       const pinAnswer = retainsSince(r).at(-1)?.answer;
-      check("DR3", "a sandbox mindstone doctor --sandbox-live started is removed by the gateway's next retain that doesn't keep it", cliEnsure?.body.generation === 0 && cliEnsure.answer?.[1]?.started === true && pinAnswer?.[0] === 200 && (pinAnswer[1].removed ?? []).includes(CA_DEFAULT), JSON.stringify({ generation: cliEnsure?.body.generation, started: cliEnsure?.answer?.[1]?.started, retain: pinAnswer }));
+      check("DR3", "a sandbox mindstone doctor --sandbox-live started is removed by a gateway retain that doesn't keep it (the generation rule; the manager's 3-minute ensure mark isn't modeled by the stub)", cliEnsure?.body.generation === 0 && cliEnsure.answer?.[1]?.started === true && pinAnswer?.[0] === 200 && (pinAnswer[1].removed ?? []).includes(CA_DEFAULT), JSON.stringify({ generation: cliEnsure?.body.generation, started: cliEnsure?.answer?.[1]?.started, retain: pinAnswer }));
       setConfig(baseConfig({ sandbox: { enabled: false } }));
       const m3 = stub.calls.length;
       const offRun = await cli(["--sandbox-live"]);
@@ -1191,7 +1207,7 @@ try {
 
   // ---------------------------------------------------------------------------------------------------------------
   // EG (doctor): the egress proxy's file must be version 2 in per-agent mode; only the version read from it decides.
-  await section("EG", async () => {
+  await section("EG-doctor", async () => {
     const v2 = join(WORK, "egress-allow-v2.json");
     const v1 = join(WORK, "egress-allow-v1.json");
     writeFileSync(v2, `${JSON.stringify({ version: 2, allow: ["pypi.org"], agents: [] })}\n`);

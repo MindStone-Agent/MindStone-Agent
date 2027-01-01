@@ -210,11 +210,12 @@ export function createSandboxManagerClient(input: {
     state.leased = [...leases].filter(([, n]) => n > 0).map(([id]) => id).sort();
     state.running = [...running].sort();
     // Into the runtime folder as it is: its mode is the install's, never changed here.
+    const temporary = join(input.runtimeDir, `.sandbox-manager-state.${randomBytes(6).toString("hex")}.tmp`);
     try {
-      const temporary = join(input.runtimeDir, `.sandbox-manager-state.${randomBytes(6).toString("hex")}.tmp`);
       writeFileSync(temporary, `${JSON.stringify({ updatedAt: new Date(now()).toISOString(), ...state })}\n`, { mode: 0o600 });
       renameSync(temporary, stateFile);
     } catch (error) {
+      rmSync(temporary, { force: true });
       log(`[mindstone] the sandbox state file can't be written (${(error as NodeJS.ErrnoException).code ?? "error"})`);
     }
   };
@@ -255,9 +256,10 @@ export function createSandboxManagerClient(input: {
   }
 
   /** The id's sandbox, started by the manager if it isn't running; a refusal throws the sentence the tool call fails with. */
-  async function ensure(id: string): Promise<SandboxEndpoint> {
+  /** `project` comes from the turn's own options when the caller has them, so one config read decides both. */
+  async function ensure(id: string, projectIn?: boolean): Promise<SandboxEndpoint> {
     const loaded = input.loadConfig();
-    const project = id === projectSandboxId(env, loaded.config);
+    const project = projectIn ?? id === projectSandboxId(env, loaded.config);
     const maxRunning = loaded.config ? sandboxLiveSet(loaded.config, ceiling).maxRunning : Math.min(DEFAULT_MAX_RUNNING, ceiling);
     const secrets = secretsFor(id);
     // A new credential reaches the egress proxy's file before the sandbox's first command.
@@ -327,11 +329,12 @@ export function createSandboxManagerClient(input: {
         try { await retainOnce(why); } catch (error) { log(`[mindstone] sandbox retain (${why}) failed: ${error instanceof Error ? error.message.slice(0, 200) : "error"}`); }
       } while (again);
     };
-    retaining = run().then(() => {
+    // Settles either way, so a retain that failed in a way the loop didn't catch never blocks the next one.
+    const settle = (): Promise<void> | undefined => {
       retaining = undefined;
-      if (again) return retain(why);
-      return undefined;
-    });
+      return again ? retain(why) : undefined;
+    };
+    retaining = run().then(settle, () => settle());
     return retaining;
   }
 
@@ -392,13 +395,14 @@ export function createSandboxManagerClient(input: {
    * are Off. A config or lists file that can't be read means no sweep.
    */
   async function sweep(options: { locked?: boolean } = {}): Promise<string[]> {
-    const loaded = input.loadConfig();
-    if (loaded.error || !loaded.config) { log("[mindstone] sandbox sweep skipped: the config can't be read"); return []; }
-    const keep = new Set(sandboxLiveSet(loaded.config, ceiling).keep);
     const listed = (dir: string): string[] => { try { return readdirSync(dir).filter((name) => SANDBOX_ID_CA.test(name)); } catch { return []; } };
     // A caller inside the admin write lock (a config write) says so: the lock isn't taken twice.
     const underLock = <T>(fn: () => Promise<T>): Promise<T> => (options.locked ? fn() : input.egressLists.lock(fn));
     return underLock(async () => {
+      // The config is read under the lock: a write queued ahead of this sweep may add an agent.
+      const loaded = input.loadConfig();
+      if (loaded.error || !loaded.config) { log("[mindstone] sandbox sweep skipped: the config can't be read"); return []; }
+      const keep = new Set(sandboxLiveSet(loaded.config, ceiling).keep);
       let lists: SandboxEgressLists;
       try { lists = input.egressLists.read(); } catch { log("[mindstone] sandbox sweep skipped: the sandbox egress lists can't be read"); return []; }
       const gone = new Set([...listed(tokensDir), ...listed(credentialsDir), ...Object.keys(lists.agents).filter((id) => SANDBOX_ID_CA.test(id))].filter((id) => !keep.has(id)));

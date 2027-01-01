@@ -1702,7 +1702,7 @@ function perAgentSandboxOptions(client: SandboxManagerClient, config: MindStoneC
     ...(project ? { project: true as const } : {}),
     endpoint: () => {
       release ??= client.lease(id);
-      return client.ensure(id);
+      return client.ensure(id, project);
     },
     turnEnd: () => {
       release?.();
@@ -1770,7 +1770,7 @@ export function piSessionRunnerOptions(
   // Per-agent mode (#396): the turn's own configured agent's sandbox, by the resolved store's agent id only (R22), the
   // default agent's alias counted as `default`. A turn on a User store, or for an id that isn't a configured agent, gets
   // no sandbox tools: never the shared sandbox, and never a sandbox the live set doesn't keep.
-  const sandboxAgent = activeSandboxManager && config && paths.store !== "user" ? sandboxAgentName(config, paths.agentId) : undefined;
+  const sandboxAgent = activeSandboxManager && config && audience === "owner" && paths.store !== "user" ? sandboxAgentName(config, paths.agentId) : undefined;
   const perAgent = activeSandboxManager && sandbox && sandboxAgent && configuredAgentIds(config!).includes(sandboxAgent)
     ? perAgentSandboxOptions(activeSandboxManager, config, sandboxAgent, sandbox)
     : undefined;
