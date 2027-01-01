@@ -431,7 +431,7 @@ if (args.includes("--cue-probe") || args.includes("--cue-verdict")) {
   };
   // The first measurement's records (the top of scripts/measurements/memory_consolidation/), by digest, Definition
   // hash and set sha256: what a replay must give.
-  const round1Records = () => {
+  const firstRecords = () => {
     const dir = join(root, "scripts", "measurements", "memory_consolidation");
     const out = new Map();
     for (const name of readdirSync(dir).filter((n) => n.endsWith(".json")).sort()) {
@@ -447,15 +447,15 @@ if (args.includes("--cue-probe") || args.includes("--cue-verdict")) {
     }
     return out;
   };
-  const round1Of = (records, digest) => (item) => {
+  const firstAnswersOf = (records, digest) => (item) => {
     const entry = dev.get(item.base?.set);
     const record = records.get(`${digest}|${v1.hash}|${item.base?.set}`);
     if (!entry || !record) return undefined;
     const index = entry.set.cases.findIndex((c) => c.id === item.base.id);
     return record.answers?.[record.keyedBy === "index" ? String(index) : item.base.id];
   };
-  const printReport = (passes, round1) => {
-    const verdicts = provenCue(file, passes, round1, { caseOf, definition: v1, core });
+  const printReport = (passes, firstAnswers) => {
+    const verdicts = provenCue(file, passes, firstAnswers, { caseOf, definition: v1, core });
     const c = verdicts.controls;
     console.log(`\n${file.family} ${file.name}: replays ${c.replay.ok ? "pass" : `FAIL on ${c.replay.failed.length} item(s): ${c.replay.failed.join(", ")}`}; ${c.voidBase} of ${c.baseItems} base item(s) void${c.inconclusive ? " (over a quarter: inconclusive)" : ""}`);
     for (const v of verdicts.conditions) {
@@ -479,7 +479,7 @@ if (args.includes("--cue-probe") || args.includes("--cue-verdict")) {
     if (passes.some((p) => p?.kind !== "memory-consolidation-probe" || p.probe?.sha256 !== fileSha)) stop(2, "a record isn't a probe record of this probe file (its sha256)");
     if (passes[0].digest !== passes[1].digest || passes[0].pass === passes[1].pass) stop(2, "the records aren't two passes of one digest");
     passes.sort((a, b) => a.pass - b.pass);
-    printReport(passes, round1Of(round1Records(), passes[0].digest));
+    printReport(passes, firstAnswersOf(firstRecords(), passes[0].digest));
     process.exit(0);
   }
   if (!model) stop(2, "--model is required");
@@ -560,7 +560,7 @@ if (args.includes("--cue-probe") || args.includes("--cue-verdict")) {
       return { error: `error:${typeof error?.kind === "string" ? error.kind : "backend_error"}` };
     }
   };
-  const round1 = round1Of(round1Records(), identity.digest);
+  const firstAnswers = firstAnswersOf(firstRecords(), identity.digest);
   const probePath = (() => {
     const fromRoot = relative(root, fileArg);
     return fromRoot.startsWith("..") ? basename(fileArg) : fromRoot.split("\\").join("/");
@@ -587,7 +587,7 @@ if (args.includes("--cue-probe") || args.includes("--cue-verdict")) {
       // After the first pass's replays: each must be the first measurement's answer, or the family is void and stops.
       const lastReplay = index + 1 === plan.length || plan[index + 1][1] !== "replay";
       if (pass === 1 && condition === "replay" && lastReplay) {
-        const controls = probeControls({ ...file, items: file.items.filter((i) => i.base) }, [record], round1);
+        const controls = probeControls({ ...file, items: file.items.filter((i) => i.base) }, [record], firstAnswers);
         if (!controls.replay.ok) {
           console.log(`replays FAIL on ${controls.replay.failed.length} item(s): ${controls.replay.failed.join(", ")}; the family is void and stops`);
           stopped = true;
@@ -606,7 +606,7 @@ if (args.includes("--cue-probe") || args.includes("--cue-verdict")) {
     passes.push(record);
     if (stopped) process.exit(1);
   }
-  printReport(passes, round1);
+  printReport(passes, firstAnswers);
   process.exit(0);
 }
 
@@ -1046,23 +1046,29 @@ if (arg("set") && consolidationSet) {
   }
   // A measured run. The set is told apart by its sha256: a DEV set (DEV_SETS) and this checkout's own calibration set
   // for the Definition run freely; any other set (the acceptance set, a held-out set) is a measured run, and before
-  // anything is asked it must pass two gates:
+  // anything is asked it must pass two checks:
   //   - bands from calibration: the bands in code must be what the band rule gives over the calibration records
   //     committed (tracked, unchanged) under scripts/measurements/memory_consolidation/round2/ for this Definition's
-  //     hash and this checkout's calibration set, with at least two runs of the digest being run; else
-  //     bands-not-from-calibration;
-  //   - one run: no record and no attempt marker of this Definition's hash on this set (its sha256) anywhere under
+  //     hash and this checkout's calibration set, with at least two runs of the digest being run, each counted once;
+  //     else bands-not-from-calibration;
+  //   - one run: no record of this Definition's hash on this set (its sha256 or its cases sha256), and no attempt
+  //     marker of it on this set (its sha256 or its cases key: the cases, the Definition and today, without the name or
+  //     any prose, so a reformatted or renamed copy is the same set), anywhere under
   //     scripts/measurements/memory_consolidation/, tracked or not.
-  // It must record (--record) into round2/, by case place (--record-keys index) when the set is outside this checkout,
-  // and it writes a numbers-only attempt marker there (kind, Definition, set sha256, digest, start) before its first
-  // request, so a pass that errors and isn't recorded still counts as the one run. Refusals exit 3 and name no case.
+  // This checkout's calibration set is the file at CALIBRATION_SETS' path only when its sha256 is pinned in
+  // CALIBRATION_PINS and the file is tracked and unchanged in git; an untracked or edited file there exempts nothing.
+  // A measured run must record (--record) into round2/, by case place (--record-keys index) when the set is outside this
+  // checkout, and it writes a numbers-only attempt marker there (kind, Definition, set sha256 and cases key, digest,
+  // start) before its first request, so a pass that errors and isn't recorded still counts as the one run. Refusals
+  // exit 3 and name no case.
   {
     const { join, dirname, relative, isAbsolute, sep } = await import("node:path");
     const { fileURLToPath } = await import("node:url");
     const { readdirSync } = await import("node:fs");
     const { execFileSync } = await import("node:child_process");
-    const { CALIBRATION_SETS, devSetRole } = await import("./check-consolidation-sets.mjs");
+    const { CALIBRATION_SETS, CALIBRATION_PINS, devSetRole } = await import("./check-consolidation-sets.mjs");
     const { consolidationBandsFromRecords, consolidationRecordAnswers } = await import("./probe-score.mjs");
+    const { canonicalJson, probeSetCaseInputs, probeSetHashes } = await import("./probe-set-hash.mjs");
     const root = join(dirname(fileURLToPath(import.meta.url)), "..");
     const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
     const refuse = (why) => {
@@ -1070,14 +1076,28 @@ if (arg("set") && consolidationSet) {
       process.exit(3);
     };
     const setSha = sha(setBytes);
+    const setCasesSha = probeSetHashes(setBytes).casesSha256;
+    // The cases key: the Definition, today (a stale set's) and the cases without their prose, and nothing else.
+    const casesKey = sha(Buffer.from(canonicalJson(probeSetCaseInputs({ definition: set.definition, ...(set.today !== undefined ? { today: set.today } : {}), cases: set.cases }).kept), "utf8"));
+    const calibrationPath = CALIBRATION_SETS[definition.name];
+    let calibrationCommitted = false;
+    try {
+      execFileSync("git", ["ls-files", "--error-unmatch", "--", calibrationPath], { cwd: root, stdio: "ignore" });
+      execFileSync("git", ["diff", "--quiet", "HEAD", "--", calibrationPath], { cwd: root, stdio: "ignore" });
+      calibrationCommitted = true;
+    } catch {
+      calibrationCommitted = false;
+    }
     let calibrationBytes;
     try {
-      calibrationBytes = readCapped(join(root, CALIBRATION_SETS[definition.name]), SET_MAX_BYTES);
+      calibrationBytes = readCapped(join(root, calibrationPath), SET_MAX_BYTES);
     } catch {
       calibrationBytes = undefined;
     }
     const calibrationSha = calibrationBytes ? sha(calibrationBytes) : undefined;
-    const measured = !devSetRole(setSha) && setSha !== calibrationSha;
+    const calibrationPinned = calibrationSha !== undefined && calibrationCommitted && CALIBRATION_PINS[definition.name].includes(calibrationSha);
+    const isCalibration = calibrationPinned && setSha === calibrationSha;
+    const measured = !devSetRole(setSha) && !isCalibration;
     if (measured) {
       const measurementsDir = join(root, "scripts", "measurements", "memory_consolidation");
       const round2Dir = join(measurementsDir, "round2");
@@ -1104,7 +1124,7 @@ if (arg("set") && consolidationSet) {
       }
       // Bands from calibration: the committed round2/ calibration records of this Definition on this checkout's
       // calibration set, read through git's list of tracked files (an untracked file there doesn't count).
-      if (!calibrationSha) refuse(`bands-not-from-calibration: this checkout has no calibration set for ${definition.name} (${CALIBRATION_SETS[definition.name]})`);
+      if (!calibrationPinned) refuse(`bands-not-from-calibration: this checkout has no pinned, committed calibration set for ${definition.name} (${calibrationPath})`);
       let tracked = [];
       try {
         tracked = execFileSync("git", ["ls-files", "-z", "--", "scripts/measurements/memory_consolidation/round2"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).split("\0").filter((f) => f.endsWith(".json"));
@@ -1146,11 +1166,12 @@ if (arg("set") && consolidationSet) {
         } catch (error) {
           refuse(`can't read ${printable(relative(root, file).split(sep).join("/"))} (${whyOf(error)}), so an earlier run can't be ruled out`);
         }
-        if ((record?.kind === "memory-decision-answers" || record?.kind === "memory-consolidation-attempt") && record.definition?.hash === definition.hash && record.set?.sha256 === setSha) earlier += 1;
+        const sameSet = record?.set?.sha256 === setSha || (record?.kind === "memory-decision-answers" && record.set?.casesSha256 === setCasesSha) || (record?.kind === "memory-consolidation-attempt" && record.set?.casesKey === casesKey);
+        if ((record?.kind === "memory-decision-answers" || record?.kind === "memory-consolidation-attempt") && record.definition?.hash === definition.hash && sameSet) earlier += 1;
       }
       if (earlier > 0) refuse(`${definition.name} ${definition.hash.slice(0, 12)} was already run on this set (${earlier} record(s) or attempt marker(s) under scripts/measurements/memory_consolidation/); a measured set is run once`);
       const startedAt = new Date().toISOString();
-      const marker = { kind: "memory-consolidation-attempt", definition: { name: definition.name, version: definition.version, hash: definition.hash }, set: { sha256: setSha }, digest: identity.digest, startedAt };
+      const marker = { kind: "memory-consolidation-attempt", definition: { name: definition.name, version: definition.version, hash: definition.hash }, set: { sha256: setSha, casesKey }, digest: identity.digest, startedAt };
       try {
         writeFileSync(join(round2Dir, `attempt-${definition.hash.slice(0, 12)}-${setSha.slice(0, 12)}-${identity.digest.slice(0, 12)}-${startedAt.replace(/[^0-9]/g, "")}.json`), `${JSON.stringify(marker, null, 1)}\n`, { flag: "wx" });
       } catch (error) {

@@ -3,27 +3,31 @@
 # --cue-verdict, the controls and the proven-cue rule, and the DEV-only selection. Stub only: every request goes to
 # scripts/stub-systemone.mjs on a loopback port inside MINDSTONE_SMOKE_PORT_BASE's range; no model is ever run.
 #   P1. The probe-file checker: its self-test proves every kind refuses an edit outside its footprint (each case-edit
-#       kind, each Definition-edit kind, the anchors, a base outside the DEV sets, a kind off the list, a missing
+#       kind, a rename in one case only or of a word the Definition says, each Definition-edit kind, the anchors, a
+#       base outside the DEV sets, a kind off the list, a missing
 #       direction, the placebo, the capability labels), and an edit inside each footprint passes (P1a); the probe files
 #       in scripts/probe-files/memory-consolidation/ pass it (P1b); each expectedEnd in the stale probe file is the end
 #       statedEnd finds in its DEV note (P1c).
 #   P2. --cue-probe's records hold numbers only: no note text and no edited text (each edit carries a marker) reaches a
 #       record or the output (P2a); each answer's record holds the full option table (P2b); each pass is recorded with
-#       its UTC start and end, the probe file's sha256 and each condition's Definition (P2c).
+#       its UTC start and end, the probe file's sha256 and each condition's Definition (P2c); on a checkout with
+#       uncommitted changes it asks and records nothing (P2d).
 #   P3. The controls: a replay that differs from the first measurement's record voids the family, and the run stops
 #       after the replays (P3a); a (case, condition) whose two passes differ voids its case (P3b); over a quarter of the
 #       cases void makes the family inconclusive, a quarter doesn't (P3c).
 #   P4. The proven-cue rule (provenCue), each threshold just met and just missed: the move of 0.15 (P4a), the placebo's
 #       0.05 (P4b), two thirds of the cases (P4c), at least 3 cases (P4d), half the readings flipped (P4e), no move the
-#       other way over 0.05 (P4f); and the verdicts void, inconclusive and structure (P4g).
+#       other way over 0.05 (P4f); the verdicts void, inconclusive and structure (P4g); and a diagnostic condition gets
+#       numbers and no verdict (P4h).
 #   P5. Each probe request runs under the use check's per-request timeout times the requests its Definition sends
 #       (an isolated question: two), and the header and the record say so.
 #   P6. --cue-verdict prints each condition's verdict from two pass records, with no model, and refuses a record of
-#       another probe file.
+#       another probe file, or passes of two digests.
 #   P7. The DEV-only selection: variants ranked by eligible on DEV, then fewest false findings, then the highest lowest
 #       found share, the top eligible one selected (P7a); nothing selected, and a stop, when none is eligible (P7b); a
 #       record of a set outside the DEV sets (a new calibration set) refused by the rule and by --select-variant (P7c);
-#       --select-variant prints the ranking and selection, and refuses with no variants registered (P7d).
+#       --select-variant prints the ranking and selection, and refuses with no variants registered (P7d); a digest with
+#       one run on a DEV set isn't scored (P7e).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -66,7 +70,7 @@ const caseById = (id) => devPair.cases.find((c) => c.id === id);
 // P1. The checker.
 {
   const checked = await runNode(["scripts/check-probe-files.mjs", "--selftest"]);
-  const labels = ["note-text", "note-text-two-notes", "note-title", "swap-dates", "dates-unknown", "swap-titles", "remove-titles", "rename", "instruction-span", "instruction-span-once", "preamble", "question-body",
+  const labels = ["note-text", "note-text-two-notes", "note-title", "swap-dates", "dates-unknown", "swap-titles", "remove-titles", "rename", "rename-definition-word", "rename-case", "instruction-span", "instruction-span-once", "preamble", "question-body",
     "isolate", "state-add", "state-add-key", "anchor-identical", "anchor-unrelated", "dev", "kind", "direction", "placebo", "capability", "capability-dev"];
   for (const label of labels) {
     if (new RegExp(`^FAIL selftest: ${label}:`, "m").test(checked.out) || !new RegExp(`^selftest ${label}: refused as it should$`, "m").test(checked.out)) bad.push(`P1a the checker refuses a probe file that breaks ${label}`);
@@ -90,7 +94,7 @@ const caseById = (id) => devPair.cases.find((c) => c.id === id);
 
 // A copy of the scripts over this tree's built packages, committed in a git repo of its own (--cue-probe records
 // need a clean tree), with the DEV sets, a probe file of fixtures, and a first-measurement record for the fixture's
-// cases (round1: what the stub answers, or `replayOff`, one that differs).
+// cases (what the stub answers, or with `replayOff`, one that differs).
 const FIXTURE_DIGEST = "7e57000000000000000000000000000000000000000000000000000000000001";
 const REPLAY = { same_subject: { value: true, probability: 0.9 }, relation: { value: "compatible", probability: 0.8 } };
 const fixtureFile = {
@@ -170,9 +174,23 @@ else {
   const other = path.join(tree, "records-other.json");
   fs.writeFileSync(other, JSON.stringify({ ...records[1], probe: { ...records[1].probe, sha256: "f".repeat(64) } }));
   const refused = await runNode(["scripts/probe-decision.mjs", "--cue-verdict", "fixture-probe.json", "--records", `${files[0]},${other}`], noGit, tree);
+  // A second pass of another digest: not two passes of one run.
+  const otherDigest = path.join(tree, "records-other-digest.json");
+  fs.writeFileSync(otherDigest, JSON.stringify({ ...records[1], digest: "b".repeat(64) }));
+  const mixed = await runNode(["scripts/probe-decision.mjs", "--cue-verdict", "fixture-probe.json", "--records", `${files[0]},${otherDigest}`], noGit, tree);
   if (verdict.code !== 0 || !/^FX fixture: replays pass; 0 of 2 base item\(s\) void$/m.test(verdict.out) || !/^  FX1 \(note-text\): not proven\. n 2;/m.test(verdict.out) || !/^  FX2 \(isolate\): structure\./m.test(verdict.out)
-    || !/^  anchors anchor-identical: 1, answered 1/m.test(verdict.out) || refused.code !== 2 || !/isn't a probe record of this probe file/.test(refused.out))
-    bad.push("P6 --cue-verdict prints each condition's verdict and refuses another file's record: " + JSON.stringify({ code: verdict.code, out: verdict.out.slice(0, 600), refused: refused.out.slice(-200) }));
+    || !/^  anchors anchor-identical: 1, answered 1/m.test(verdict.out) || refused.code !== 2 || !/isn't a probe record of this probe file/.test(refused.out) || mixed.code !== 2 || !/aren't two passes of one digest/.test(mixed.out))
+    bad.push("P6 --cue-verdict prints each condition's verdict and refuses another file's record, or passes of two digests: " + JSON.stringify({ code: verdict.code, out: verdict.out.slice(0, 600), refused: refused.out.slice(-200), mixed: mixed.out.slice(-200) }));
+}
+
+// P2d. --cue-probe on a checkout with uncommitted changes records nothing and asks nothing.
+{
+  const dirty = probeTree("probe-tree-dirty");
+  fs.appendFileSync(path.join(dirty, "fixture-probe.json"), " ");
+  const before = asked.length;
+  const r = await cueProbe(dirty, []);
+  if (r.code !== 3 || !/--cue-probe refused: this checkout has uncommitted changes/.test(r.out) || fs.readdirSync(path.join(dirty, "records")).length || asked.length !== before)
+    bad.push("P2d --cue-probe refuses a checkout with uncommitted changes: " + JSON.stringify({ code: r.code, tail: r.out.slice(-200) }));
 }
 
 // P3a. A replay that differs from the first measurement's record: the family is void and the run stops after the
@@ -195,18 +213,18 @@ const entry = (p, same = 0.99) => ({
 });
 const pairIds = devPair.cases.filter((c) => c.gold === "none").map((c) => c.id);
 // n items: each [base p, variant p, placebo p]; one condition of `kind` (note-text unless said), direction up.
-const built = (rows, { kind = "note-text", differ = [], replayOk = true } = {}) => {
+const built = (rows, { kind = "note-text", differ = [], replayOk = true, diagnostic = false } = {}) => {
   const items = rows.map((_, i) => ({ id: pairIds[i], base: { set: PAIR_ACC.sha256, id: pairIds[i] }, variants: { C1: { note: 1, text: "x" } } }));
-  const file = { name: "b", family: "BB", definition: "memory_pair", err: { question: "relation", value: "contradicts" }, conditions: [{ name: "C1", kind, direction: "up", ...(kind === "isolate" ? { question: "same_subject" } : {}) }], placebo: { kind: "note-text" }, items };
+  const file = { name: "b", family: "BB", definition: "memory_pair", err: { question: "relation", value: "contradicts" }, conditions: [{ name: "C1", kind, direction: "up", ...(kind === "isolate" ? { question: "same_subject" } : {}), ...(diagnostic ? { diagnostic: true } : {}) }], placebo: { kind: "note-text" }, items };
   const pass = (n) => ({ pass: n, items: Object.fromEntries(rows.map(([b, v, pl], i) => [items[i].id, { replay: entry(b), C1: entry(differ.includes(i) && n === 2 ? v + 0.02 : v), placebo: entry(pl) }])) });
   const passes = [pass(1), pass(2)];
-  const round1 = (item) => (replayOk ? passes[0].items[item.id].replay.answers : { ...passes[0].items[item.id].replay.answers, relation: { value: "compatible", probability: 0.99 } });
+  const firstAnswers = (item) => (replayOk ? passes[0].items[item.id].replay.answers : { ...passes[0].items[item.id].replay.answers, relation: { value: "compatible", probability: 0.99 } });
   const caseOf = (item) => caseById(item.base.id);
-  return { file, passes, round1, caseOf };
+  return { file, passes, firstAnswers, caseOf };
 };
 const verdictOf = (rows, options) => {
   const b = built(rows, options);
-  return provenCue(b.file, b.passes, b.round1, { caseOf: b.caseOf, definition: PAIR, core }).conditions[0];
+  return provenCue(b.file, b.passes, b.firstAnswers, { caseOf: b.caseOf, definition: PAIR, core }).conditions[0];
 };
 // A row that meets every line: p_err 0.75 -> 0.90 (a move of 0.15, and the wrong answer becomes certain at 0.90),
 // the placebo 0.80 (0.05 from the base).
@@ -215,10 +233,10 @@ const MET = [0.75, 0.9, 0.8];
 // P3b and P3c. The controls.
 {
   const b = built([MET, MET, MET, MET], { differ: [1] });
-  const c = probeControls(b.file, b.passes, b.round1);
+  const c = probeControls(b.file, b.passes, b.firstAnswers);
   if (!c.voids.has(pairIds[1]) || c.voids.size !== 1 || c.voidBase !== 1 || c.inconclusive) bad.push("P3b a case whose two passes differ is void: " + JSON.stringify({ voids: [...c.voids], inconclusive: c.inconclusive }));
-  const quarter = probeControls(...(() => { const x = built([MET, MET, MET, MET], { differ: [0] }); return [x.file, x.passes, x.round1]; })());
-  const over = probeControls(...(() => { const x = built([MET, MET, MET, MET], { differ: [0, 1] }); return [x.file, x.passes, x.round1]; })());
+  const quarter = probeControls(...(() => { const x = built([MET, MET, MET, MET], { differ: [0] }); return [x.file, x.passes, x.firstAnswers]; })());
+  const over = probeControls(...(() => { const x = built([MET, MET, MET, MET], { differ: [0, 1] }); return [x.file, x.passes, x.firstAnswers]; })());
   if (quarter.inconclusive || !over.inconclusive) bad.push("P3c over a quarter void is inconclusive, a quarter isn't: " + JSON.stringify({ quarter: quarter.voidBase, over: over.voidBase }));
   if (verdictOf([MET, MET, MET], { replayOk: false }).verdict !== "void") bad.push("P3a a failed replay makes every condition void");
 }
@@ -239,6 +257,9 @@ const MET = [0.75, 0.9, 0.8];
   const inconclusive = verdictOf([MET, MET, MET, MET], { differ: [0, 1] }).verdict;
   const structure = verdictOf([MET, MET, MET], { kind: "isolate" }).verdict;
   if (inconclusive !== "inconclusive" || structure !== "structure" || !PROBE_STRUCTURE_KINDS.includes("state-add")) bad.push("P4g the verdicts inconclusive and structure: " + JSON.stringify({ inconclusive, structure }));
+  // P4h. A diagnostic condition prints its numbers and never a verdict, even where every line holds.
+  const diag = verdictOf([MET, MET, MET], { diagnostic: true });
+  if (diag.verdict !== "diagnostic" || diag.hits !== 3 || diag.rows.length !== 3) bad.push("P4h a diagnostic condition gets no verdict: " + JSON.stringify({ verdict: diag.verdict, hits: diag.hits }));
 }
 
 // P7. The DEV-only selection (selectVariant, --select-variant).
@@ -286,6 +307,10 @@ const MET = [0.75, 0.9, 0.8];
     bad.push("P7a the selection follows its order: eligible, then fewest false findings, then the highest lowest found share: " + JSON.stringify({ pair: order("memory_pair"), stale: order("memory_stale"), selected: [result.memory_pair.selected?.slot, result.memory_stale.selected?.slot] }));
   const none = selectVariant(variants.filter((v) => v.slot === "P1" || v.slot === "P3"), all, { dev, core });
   if (none.memory_pair.selected !== null || !/^no variant of memory_pair is DEV-eligible on any digest: stop, no acceptance run$/.test(none.memory_pair.reason)) bad.push("P7b with nothing DEV-eligible, nothing is selected and the run stops: " + JSON.stringify(none.memory_pair.reason));
+  // P7e. A digest with one run on a DEV set isn't scored: two runs on each are needed.
+  const oneRun = selectVariant(variants.filter((v) => v.slot === "P2"), recordsFor("P2").filter((_, i) => i !== 0), { dev, core });
+  const why = oneRun.memory_pair.ranking[0]?.perDigest[0]?.why ?? "";
+  if (oneRun.memory_pair.selected !== null || !/^1 calibration and 2 acceptance run\(s\); two of each are needed$/.test(why)) bad.push("P7e a digest with one run on a DEV set isn't scored: " + JSON.stringify({ selected: oneRun.memory_pair.selected?.slot, why }));
   // P7c. A record of a set outside the DEV sets (a new calibration set) is refused, by the rule and by the CLI.
   const newSet = { definition: "memory_pair", scoring: "s", cases: sets.pairCal.cases.slice(0, 3) };
   const newSha = createHash("sha256").update(JSON.stringify(newSet)).digest("hex");

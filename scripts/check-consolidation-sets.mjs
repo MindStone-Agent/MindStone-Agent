@@ -53,6 +53,13 @@ export const DEV_SETS = Object.freeze({
     calibration: Object.freeze({ path: "scripts/dev-sets/memory-consolidation/calibration/memory-stale.json", sha256: "76d4db46301524633a380f444ba2c7a7561a8eca6d39806819d3d81a651bd3c2" }),
   }),
 });
+/**
+ * The pinned calibration sets, by file sha256 per Definition. A set counts as this checkout's calibration set (so its
+ * runs are not measured runs, and its committed records choose a measured run's bands) only when its sha256 is pinned
+ * here and the file at CALIBRATION_SETS' path is tracked and unchanged in git. Until the next measurement's calibration
+ * sets are added with their pins, there are none.
+ */
+export const CALIBRATION_PINS = Object.freeze({ memory_pair: Object.freeze([]), memory_stale: Object.freeze([]) });
 /** A set's DEV role by its file sha256: { definition, role ("acceptance" or "calibration"), path }, or undefined. */
 export function devSetRole(sha256) {
   for (const [definition, roles] of Object.entries(DEV_SETS)) {

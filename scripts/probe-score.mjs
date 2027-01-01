@@ -705,7 +705,7 @@ const sameProbeAnswers = (a, b, tolerance) => Boolean(a && b) && Object.keys(a).
   && Object.entries(a).every(([q, x]) => b[q] !== undefined && x?.value === b[q].value && Math.abs(x.probability - b[q].probability) <= tolerance + CUE_EPS);
 
 /**
- * The controls of one family's run. `passes` are its two probe records; `round1(item)` is the first measurement's
+ * The controls of one family's run. `passes` are its two probe records; `firstAnswers(item)` is the first measurement's
  * answers ({ question: { value, probability } }) for the item's base case, or undefined.
  *   - replay: in every pass, every base item's replay gives the first measurement's answer (each question's value, its
  *     probability within 0.01); one that doesn't, or has no first-measurement record, voids the family;
@@ -713,11 +713,11 @@ const sameProbeAnswers = (a, b, tolerance) => Boolean(a && b) && Object.keys(a).
  *     p_err within 0.01; one that doesn't voids its item (for every condition);
  *   - a family with more than a quarter of its base items void is inconclusive.
  */
-export function probeControls(file, passes, round1) {
+export function probeControls(file, passes, firstAnswers) {
   const baseItems = file.items.filter((i) => i.base);
   const replay = { ok: true, failed: [] };
   for (const item of baseItems) {
-    const want = round1(item);
+    const want = firstAnswers(item);
     for (const pass of passes) {
       const got = pass?.items?.[item.id]?.replay?.answers;
       if (!want || !sameProbeAnswers(got, want, PROBE_REPLAY_TOLERANCE)) {
@@ -757,11 +757,12 @@ export function probeControls(file, passes, round1) {
  *   4. no case moves the other way by more than 0.05.
  * The verdict is "proven" when every line holds, "not proven" otherwise, "void" when the replays fail, "inconclusive"
  * when too many items are void, and "structure" for a kind that changes how a question is asked (isolate, state-add):
- * its numbers are printed, but it proves no wording cue. `caseOf(item, condition)` gives the case the condition asked
- * (the base, or the item's edited case); `definition` and `core` read answers at the first measurement's bands.
+ * its numbers are printed, but it proves no wording cue. A condition the file marks `diagnostic` has its numbers
+ * printed and never a verdict ("diagnostic"). `caseOf(item, condition)` gives the case the condition asked (the base,
+ * or the item's edited case); `definition` and `core` read answers at the first measurement's bands.
  */
-export function provenCue(file, passes, round1, { caseOf, definition, core }) {
-  const controls = probeControls(file, passes, round1);
+export function provenCue(file, passes, firstAnswers, { caseOf, definition, core }) {
+  const controls = probeControls(file, passes, firstAnswers);
   const bands = consolidationBandsOf(definition);
   const first = passes[0];
   const reading = (entry, c) => {
@@ -805,13 +806,14 @@ export function provenCue(file, passes, round1, { caseOf, definition, core }) {
     }
     const n = items.length;
     const structure = PROBE_STRUCTURE_KINDS.includes(condition.kind);
+    const diagnostic = condition.diagnostic === true;
     const lines = {
       controls: controls.replay.ok && !controls.inconclusive,
       moved: hits * 3 >= 2 * n && hits >= CUE_MIN_CASES,
       flipped: readable && flips * 2 >= n,
       noReverse: reverse === 0,
     };
-    const verdict = !controls.replay.ok ? "void" : controls.inconclusive ? "inconclusive" : structure ? "structure" : Object.values(lines).every(Boolean) && n > 0 ? "proven" : "not proven";
+    const verdict = diagnostic ? "diagnostic" : !controls.replay.ok ? "void" : controls.inconclusive ? "inconclusive" : structure ? "structure" : Object.values(lines).every(Boolean) && n > 0 ? "proven" : "not proven";
     out.push({ condition: condition.name, kind: condition.kind, n, hits, flips: readable ? flips : null, reverse, lines, verdict, rows });
   }
   return { controls, conditions: out };
@@ -852,7 +854,9 @@ export const VARIANT_SLOTS = Object.freeze({ memory_pair: ["P1", "P2", "P3"], me
  * Each variant stands on its best digest: an eligible one if it has any, by the fewest false findings, then the highest
  * lowest found share. Per Definition the variants are ranked by: eligible on at least one digest; the fewest false
  * findings; the highest lowest found share; the fewest requests a case; the slot order. The top eligible variant is
- * selected; when none is eligible, none is, and the reason says so (no acceptance run is spent on it).
+ * selected; when none is eligible, none is, and the reason says so (no acceptance run is spent on it). Among eligible
+ * variants the false-finding count is always 0 (eligibility requires it), so the highest lowest found share decides; the
+ * false-finding key orders only the variants that aren't eligible.
  */
 export function selectVariant(variants, records, { dev, core }) {
   for (const r of records) {

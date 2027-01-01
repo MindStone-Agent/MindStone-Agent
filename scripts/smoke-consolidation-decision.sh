@@ -69,14 +69,18 @@
 #   C17. A measured run (a set that is neither a DEV set nor this checkout's calibration set: the acceptance set, a
 #        held-out set) records into round2/ and runs only when the bands in code are what the band rule gives over the
 #        committed round2/ calibration records of its Definition, with its attempt marked (C17a); refused when they give
-#        another band (C17b), with no such records or one run of its digest (C17c), and with records that aren't
-#        committed (C17d).
+#        another band (C17b), with no such records or one run of its digest (C17c), with records that aren't committed
+#        (C17d), and with a calibration run given twice (C17f); a file at the calibration path exempts nothing unless its
+#        sha256 is pinned and it is committed (C17e).
 #   C18. A measured set runs once: a second run is refused, naming no case (C18a); an errored pass leaves no record but
 #        its attempt marker, so the rerun is refused (C18b); a held-out set outside the repository too, by case place
-#        (C18c). C9h and C9i's sets outside the repository are measured runs, so they record into round2/.
+#        (C18c); a reformatted, renamed copy of a set is the same set (C18d); a marker anywhere under
+#        memory_consolidation/ counts (C18e). C9h and C9i's sets outside the repository are measured runs, so they
+#        record into round2/.
 #   C16. The band rule stays sound: raising any band never adds a finding on v1's readers, and the row catches a reader
-#        where a certain yes vetoes (C16a); every question of a consolidation Definition gates its kinds, one v1 doesn't
-#        ask included, and another Definition or a question it doesn't ask is refused (C16b).
+#        where a certain yes vetoes (C16a), and one where a higher band changes a finding's kind (C16c); every question
+#        of a consolidation Definition gates its kinds, one v1 doesn't ask included, and another Definition or a
+#        question it doesn't ask is refused (C16b).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -376,9 +380,16 @@ const STUB_DIGEST = "7e570000000000000000000000000000000000000000000000000000000
 // and passed 0.95): two runs of the stub's digest on each calibration set, gold-shaped but for two slips each. A pair
 // slip of same_subject 0.87 (relation at the floor) makes 0.95 the lowest safe same_subject band; one of relation 0.82
 // makes 0.90 relation's. Likewise 0.87 for time_bound and for passed.
+// The copies' calibration sets: the DEV calibration cases under another name (so not a DEV set by sha256), pinned in
+// each copy's CALIBRATION_PINS.
+const calFixture = {
+  pair: Buffer.from(JSON.stringify({ ...sets.calPair, name: "calibration-fixture-pair" }, null, 1)),
+  stale: Buffer.from(JSON.stringify({ ...sets.calStale, name: "calibration-fixture-stale" }, null, 1)),
+};
+const calFixtureSha = { pair: createHash("sha256").update(calFixture.pair).digest("hex"), stale: createHash("sha256").update(calFixture.stale).digest("hex") };
 const calibrationRecords = (definition, set, slips, runs = [1, 2]) => runs.map((run) => ({
   kind: "memory-decision-answers", model: "tev1:latest", digest: STUB_DIGEST, commit: "0".repeat(40), dirty: false, startedAt: `2026-12-30T00:0${definition === PAIR ? 1 : 2}:0${run}.000Z`, ollamaVersion: STUB_OLLAMA_VERSION,
-  set: { path: definition === PAIR ? CANONICAL_CAL.pair : CANONICAL_CAL.stale, sha256: createHash("sha256").update(fs.readFileSync(definition === PAIR ? DEV.calPair : DEV.calStale)).digest("hex"), casesSha256: "x", cases: set.cases.length },
+  set: { path: definition === PAIR ? CANONICAL_CAL.pair : CANONICAL_CAL.stale, sha256: definition === PAIR ? calFixtureSha.pair : calFixtureSha.stale, casesSha256: "x", cases: set.cases.length },
   definition: { name: definition.name, version: definition.version, hash: definition.hash }, bands: consolidationBandsOf(definition), keyedBy: "id",
   answers: Object.fromEntries(set.cases.map((c) => [c.id, slips[c.id] ?? goldAnswers(set, c)])),
 }));
@@ -393,19 +404,24 @@ const bandRecords = {
 
 // The probe runs in a copy of the scripts over this tree's built packages, committed in a git repo of its own (a
 // --record needs a clean git tree, and a record names its commit; the mutation checks' copies have no .git), with git
-// kept from looking above the copy's parent, against a stub whose answers the rows set. In a copy, the DEV calibration
-// sets stand at the calibration paths (--choose-bands chooses on this checkout's calibration set only), an acceptance
-// set of fixtures stands at each acceptance path, and round2/ holds the calibration records given (committed), or
-// written after the commit with `untracked`.
+// kept from looking above the copy's parent, against a stub whose answers the rows set. In a copy, a calibration set of
+// fixtures stands at each calibration path, committed and pinned (the copy's CALIBRATION_PINS name its sha256), an
+// acceptance set of fixtures stands at each acceptance path, and round2/ holds the calibration records given
+// (committed), or written after the commit with `untracked`. With `calibrationUntracked`, the calibration sets are
+// written after the commit (pinned, but not committed).
 // Every copy sits in the runtime directory, and git is kept from looking above it.
 const noGit = { GIT_CEILING_DIRECTORIES: process.env.MINDSTONE_AGENT_RUNTIME_DIR };
 const gitIn = (dir, ...a) => execFileSync("git", ["-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...a], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...gitEnv, ...noGit } }).trim();
-const probeTree = (name, { records = [...bandRecords.pair, ...bandRecords.stale], untracked = false } = {}) => {
+const NO_PINS = "export const CALIBRATION_PINS = Object.freeze({ memory_pair: Object.freeze([]), memory_stale: Object.freeze([]) });";
+const probeTree = (name, { records = [...bandRecords.pair, ...bandRecords.stale], untracked = false, calibrationUntracked = false, calibration = true } = {}) => {
   const dir = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, name);
   const put = (f, bytes) => { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.writeFileSync(path.join(dir, f), bytes); };
-  for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-set-hash.mjs", "scripts/check-consolidation-sets.mjs", "scripts/probe-sets/learning.json", ...Object.values(DEV)]) put(f, fs.readFileSync(f));
-  put(CANONICAL_CAL.pair, fs.readFileSync(DEV.calPair));
-  put(CANONICAL_CAL.stale, fs.readFileSync(DEV.calStale));
+  for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-set-hash.mjs", "scripts/probe-sets/learning.json", ...Object.values(DEV)]) put(f, fs.readFileSync(f));
+  const checker = fs.readFileSync("scripts/check-consolidation-sets.mjs", "utf8");
+  if (checker.split(NO_PINS).length !== 2) throw new Error("the checker's CALIBRATION_PINS line isn't the one the smoke pins in its copies");
+  put("scripts/check-consolidation-sets.mjs", checker.replace(NO_PINS, () => `export const CALIBRATION_PINS = Object.freeze({ memory_pair: Object.freeze(["${calFixtureSha.pair}"]), memory_stale: Object.freeze(["${calFixtureSha.stale}"]) });`));
+  const writeCalibration = () => { put(CANONICAL_CAL.pair, calFixture.pair); put(CANONICAL_CAL.stale, calFixture.stale); };
+  if (calibration && !calibrationUntracked) writeCalibration();
   put(CANONICAL_ACC.pair, JSON.stringify(accepted.pair, null, 1));
   put(CANONICAL_ACC.stale, JSON.stringify(accepted.stale, null, 1));
   fs.mkdirSync(path.join(dir, ROUND2), { recursive: true });
@@ -417,6 +433,7 @@ const probeTree = (name, { records = [...bandRecords.pair, ...bandRecords.stale]
   gitIn(dir, "add", "scripts");
   gitIn(dir, "commit", "-q", "-m", "probe tree");
   if (untracked) writeRecords();
+  if (calibration && calibrationUntracked) writeCalibration();
   return dir;
 };
 const copy = probeTree("probe-tree");
@@ -653,6 +670,37 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   if (!refusedBefore(byId) || !/a set outside this checkout records by case place/.test(byId.out) || first.code !== 0 || !refusedBefore(second) || !/was already run on this set/.test(second.out)
     || !markers().some((m) => m.set?.sha256 === twiceSha) || twiceRecords.length !== 2 || heldout.pairTwice.cases.some((c) => outs.includes(c.id) || recordText.includes(c.id)))
     bad.push("C18c a held-out set is run once, by case place, its marker present and no case id shown: " + JSON.stringify({ byId: byId.out.slice(-200), first: first.code, second: second.out.slice(-200) }));
+  // C18d. A reformatted, renamed copy of the acceptance set (run in C18a) is the same set: refused.
+  const reformatted = path.join(offRepo, "acceptance-reformatted.json");
+  fs.writeFileSync(reformatted, JSON.stringify({ ...accepted.pair, name: "another-name" }));
+  const again2 = await measuredRun(["--set", reformatted, "--repeat", "2", "--record", ROUND2, "--record-keys", "index"]);
+  if (!refusedBefore(again2) || !/was already run on this set/.test(again2.out)) bad.push("C18d a reformatted, renamed copy of a set already run is refused: " + JSON.stringify({ code: again2.code, tail: again2.out.slice(-300) }));
+  // C18e. An attempt marker anywhere under memory_consolidation/, not only in round2/, blocks the run.
+  const elsewhereSet = { ...heldoutFixture("memory_pair", "e"), name: "heldout-elsewhere" };
+  const elsewhereFile = path.join(offRepo, "heldout-elsewhere.json");
+  fs.writeFileSync(elsewhereFile, JSON.stringify(elsewhereSet, null, 1));
+  const elsewhereSha = createHash("sha256").update(fs.readFileSync(elsewhereFile)).digest("hex");
+  fs.writeFileSync(path.join(copy, "scripts/measurements/memory_consolidation/attempt-elsewhere.json"), JSON.stringify({ kind: "memory-consolidation-attempt", definition: { name: PAIR.name, version: PAIR.version, hash: PAIR.hash }, set: { sha256: elsewhereSha }, digest: STUB_DIGEST, startedAt: "2026-12-31T00:00:00.000Z" }));
+  const e = await measuredRun(["--set", elsewhereFile, "--record", ROUND2, "--record-keys", "index"]);
+  if (!refusedBefore(e) || !/was already run on this set \(1 record\(s\) or attempt marker\(s\)/.test(e.out)) bad.push("C18e an attempt marker outside round2/ still blocks the run: " + JSON.stringify({ code: e.code, tail: e.out.slice(-300) }));
+  // C17e. The calibration path exempts nothing unless its file is pinned and committed: an untracked copy of a set that
+  // isn't pinned, or the pinned bytes untracked, run from that path with no --record, is a measured run: refused, with
+  // no record and no marker. The committed, pinned calibration set runs freely.
+  const looseTree = probeTree("probe-tree-loose-calibration", { calibration: false });
+  fs.mkdirSync(path.join(looseTree, "scripts/calibration-sets"), { recursive: true });
+  fs.writeFileSync(path.join(looseTree, CANONICAL_CAL.pair), JSON.stringify(accepted.pair, null, 1));
+  const unpinnedTree = probeTree("probe-tree-untracked-calibration", { calibrationUntracked: true });
+  const loose = await measuredRun(["--set", CANONICAL_CAL.pair], looseTree);
+  const unpinned = await measuredRun(["--set", CANONICAL_CAL.pair], unpinnedTree);
+  const leftBehind = [looseTree, unpinnedTree].flatMap((t) => filesIn(path.join(t, ROUND2)).filter((n) => !n.startsWith("calibration-") && n !== "README.md"));
+  const free = await measuredRun(["--set", CANONICAL_CAL.pair]);
+  if (!refusedBefore(loose) || !refusedBefore(unpinned) || ![loose, unpinned].every((r) => /records with --record scripts\/measurements\/memory_consolidation\/round2/.test(r.out)) || leftBehind.length
+    || !/^header /m.test(free.out) || /measured run/.test(free.out))
+    bad.push("C17e a file at the calibration path exempts nothing unless it is pinned and committed: " + JSON.stringify({ loose: loose.out.slice(-200), unpinned: unpinned.out.slice(-200), leftBehind, free: free.out.slice(0, 200) }));
+  // C17f. A calibration run given twice (the same digest and start, under two file names) is refused.
+  const twiceTree = probeTree("probe-tree-run-twice", { records: [...bandRecords.pair, bandRecords.stale[0], { ...bandRecords.stale[0] }] });
+  const twice = await measuredRun(["--set", CANONICAL_ACC.stale, "--record", ROUND2], twiceTree);
+  if (!refusedBefore(twice) || !/bands-not-from-calibration: .* repeats a run already counted/.test(twice.out)) bad.push("C17f a calibration run given twice is refused: " + JSON.stringify({ code: twice.code, tail: twice.out.slice(-300) }));
 }
 
 // C12. The held-out mode of the set checker, on files outside the repository.
@@ -700,9 +748,9 @@ const filesIn = (d) => fs.readdirSync(d).sort();
 // C10. --choose-bands from calibration records (made here, numbers only), and the rule over the same records.
 {
   const set = sets.calPair;
-  // The calibration path in the probe copy (the DEV calibration set stands there, byte for byte).
+  // The calibration path in the probe copy (the calibration fixture stands there: the DEV calibration cases).
   const setFile = CANONICAL_CAL.pair;
-  const setSha = createHash("sha256").update(fs.readFileSync(DEV.calPair)).digest("hex");
+  const setSha = calFixtureSha.pair;
   const falseCase = set.cases.find((c) => c.class === "near-miss-scope").id;
   const record = (digest, run, tweak = {}) => ({
     kind: "memory-decision-answers", model: "decider:latest", digest, commit: null, dirty: null, startedAt: `2026-12-31T00:00:0${run}.000Z`,
@@ -756,7 +804,7 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   await refusedWith("C10g a record whose digest isn't the full 64 hex is refused", [put("short-digest.json", { ...records[0], run: 7, digest: "abc" }), files[1]], setFile, /digest isn't the full 64 hex/);
   // C10h. A stale calibration run is taken: two real runs of one digest on the stale calibration set choose its bands.
   const staleFile = CANONICAL_CAL.stale;
-  const staleSha = createHash("sha256").update(fs.readFileSync(DEV.calStale)).digest("hex");
+  const staleSha = calFixtureSha.stale;
   const staleRecord = (run) => ({
     kind: "memory-decision-answers", model: "decider:latest", digest: A, commit: null, dirty: null, startedAt: `2026-12-31T00:01:0${run}.000Z`,
     set: { path: staleFile, sha256: staleSha, casesSha256: "x", cases: sets.calStale.cases.length },
@@ -950,6 +998,10 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   const vetoProblems = consolidationMonotonicityProblems({ set: sets.pair, definition: PAIR, core, read: veto, trials: 20, seed: 3 });
   if (pairProblems.length || staleProblems.length) bad.push("C16a raising a band never adds a finding, on v1's readers: " + JSON.stringify([...pairProblems, ...staleProblems].slice(0, 3)));
   if (vetoProblems.length === 0) bad.push("C16a the monotonicity row catches a reader where a certain yes vetoes a finding");
+  // C16c. A reader where a higher band turns one finding into another (contradicts while same_subject is certain, else
+  // replaced) is caught too: a finding whose kind changes counts as one added.
+  const swaps = (run) => (run.answers.relation.certain ? { outcome: "finding", finding: run.answers.same_subject.certain ? "contradicts" : "replaced", reason: "x" } : { outcome: "no_finding", reason: "compatible" });
+  if (consolidationMonotonicityProblems({ set: sets.pair, definition: PAIR, core, read: swaps, trials: 20, seed: 5 }).length === 0) bad.push("C16c the monotonicity row catches a higher band that changes a finding's kind");
   // C16b. A question v1 doesn't ask (conflict) gates its Definition's kinds: swept by the band rule like any other.
   const stubPair = { name: "memory_pair", version: 99, questions: [{ id: "same_subject", type: "noul", abstainBelow: 0.95 }, { id: "conflict", type: "noul", abstainBelow: 0.95 }] };
   const both = (run) => (run.answers.same_subject.certain && run.answers.same_subject.value === true && run.answers.conflict.certain && run.answers.conflict.value === true
@@ -971,4 +1023,4 @@ const filesIn = (d) => fs.readdirSync(d).sort();
 await stub.close();
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 JS
-echo "PASS: memory consolidation decisions: memory_pair and memory_stale v1 (not calibrated) with their live bindings, notes masked and bounded by the recall check's path and ordered by code, the reading rules (contradicts, replaced only on two stored days in order, stale only on a stored date, uncertain and malformed change nothing) with a closed reason list, the four labeled sets and their checker, the strict two-run bar, the band rule, and the probe's runs, records (an off-repository held-out set by place), --choose-bands and shared timeout, and the checker's held-out mode, which prints no set text, with every file read capped and refused by why alone"
+echo "PASS: memory consolidation decisions: memory_pair and memory_stale v1 (not calibrated) with their live bindings, notes masked and bounded by the recall check's path and ordered by code, the reading rules (contradicts, replaced only on two stored days in order, stale only on a stored date, uncertain and malformed change nothing) with a closed reason list, the four DEV sets at their pins and their checker, the strict two-run bar, the band rule with gated kinds from the Definition and a monotonicity row, statedEnd's closed grammar, the probe's runs, records (an off-repository held-out set by place), --choose-bands and shared timeout, a measured run's two checks (bands from the committed calibration records of a pinned, committed calibration set; one run per set, by file or by cases, with an attempt marker), and the checker's held-out mode, which prints no set text, with every file read capped and refused by why alone"

@@ -92,12 +92,18 @@ export function definitionPreamble(definition) {
 
 /** Case-edit kinds whose edited case code derives from the base alone: a file may leave the case out. */
 export const DERIVED_KINDS = Object.freeze(["swap-dates", "dates-unknown", "swap-titles", "remove-titles"]);
-const wordPattern = (word) => new RegExp(`(?<![\\p{L}\\p{N}])${word}(?![\\p{L}\\p{N}])`, "gu");
-/** The base with every whole `from` replaced by `to` in each note's text and title. */
+/** A whole word, matched whatever its case. */
+const wordPattern = (word) => new RegExp(`(?<![\\p{L}\\p{N}])${word}(?![\\p{L}\\p{N}])`, "giu");
+/** `to` in the case of the word it replaces: capitalized where that word starts with a capital. */
+const inCaseOf = (found, to) => (/^\p{Lu}/u.test(found) ? `${to.charAt(0).toUpperCase()}${to.slice(1)}` : to);
+const renameText = (text, from, to) => text.replace(wordPattern(from), (found) => inCaseOf(found, to));
+/** The base with every whole `from`, in any case, replaced by `to` in each note's text and title. */
 const renamedCase = (base, from, to) => {
-  const rename = (n) => ({ ...n, text: n.text.replace(wordPattern(from), to), ...(typeof n.title === "string" ? { title: n.title.replace(wordPattern(from), to) } : {}) });
+  const rename = (n) => ({ ...n, text: renameText(n.text, from, to), ...(typeof n.title === "string" ? { title: renameText(n.title, from, to) } : {}) });
   return Array.isArray(base.notes) ? { ...base, notes: base.notes.map(rename) } : { ...base, note: rename(base.note) };
 };
+/** A word any question of the Definition says (so renaming it could move the answer): refused as a rename. */
+export const definitionSays = (definition, word) => definition.questions.some((q) => new RegExp(`(?<![\\p{L}\\p{N}])${word}(?![\\p{L}\\p{N}])`, "iu").test(q.instructions));
 /**
  * The case an edit asks: the case the file gives, or, for a kind code can derive (and a rename with its two words),
  * the case derived from the base. Undefined when there is neither.
@@ -177,15 +183,9 @@ export function caseFootprintProblem(kind, base, variant, params = {}) {
       const { from, to } = params;
       const word = /^[\p{L}\p{N}]+$/u;
       if (typeof from !== "string" || typeof to !== "string" || !word.test(from) || !word.test(to) || from === to) return "rename needs one word `from` and another word `to`";
-      const pattern = new RegExp(`(?<![\\p{L}\\p{N}])${from}(?![\\p{L}\\p{N}])`, "gu");
-      const found = b.map((n) => {
-        const hit = pattern.test(String(n.text));
-        pattern.lastIndex = 0;
-        return hit;
-      });
-      if (!found.some(Boolean)) return "rename's word isn't in any note's text";
-      const renamed = (n) => ({ ...n, text: n.text.replace(pattern, to), ...(typeof n.title === "string" ? { title: n.title.replace(pattern, to) } : {}) });
-      return b.every((n, i) => same(i, renamed(n))) ? "" : "rename replaces the word everywhere in every note and changes nothing else";
+      if (!b.some((n) => new RegExp(`(?<![\\p{L}\\p{N}])${from}(?![\\p{L}\\p{N}])`, "iu").test(String(n.text)))) return "rename's word isn't in any note's text";
+      const renamed = (n) => ({ ...n, text: renameText(n.text, from, to), ...(typeof n.title === "string" ? { title: renameText(n.title, from, to) } : {}) });
+      return b.every((n, i) => same(i, renamed(n))) ? "" : "rename replaces the word everywhere, in any case, in every note's text and title, and changes nothing else";
     }
     default:
       return `${kind} isn't a case-edit kind`;
@@ -325,6 +325,7 @@ export function probeFileProblems(file, { name = "probe file", dev, definitions,
       }
     }
     if (c.direction !== undefined && c.direction !== "up" && c.direction !== "down") at("shape", ` condition ${c.name}'s direction is neither up nor down`);
+    if (c.diagnostic !== undefined && typeof c.diagnostic !== "boolean") at("shape", ` condition ${c.name}'s diagnostic is neither true nor false`);
   }
   if (!CASE_KINDS.includes(file.placebo?.kind)) at("kind", ` has no placebo of a case-edit kind`);
   if (file.err !== undefined && !validErr(definition, file.err)) at("shape", " has an err that isn't a question and one of its values");
@@ -366,6 +367,9 @@ export function probeFileProblems(file, { name = "probe file", dev, definitions,
     for (const key of Object.keys(item.variants ?? {})) if (!caseConditions.some((c) => c.name === key)) at("shape", `${where} has an edit for ${key}, which isn't a case-edit condition`);
     const placeboWhy = caseFootprintProblem(file.placebo?.kind, base, variantCase(file.placebo?.kind, base, item.placebo), item.placebo ?? {});
     if (placeboWhy) at("footprint", `${where} placebo: ${placeboWhy}`);
+    // A rename of a word the Definition's own questions say could move the answer it is meant to leave alone.
+    const renames = [...caseConditions.filter((c) => c.kind === "rename").map((c) => item.variants?.[c.name]), file.placebo?.kind === "rename" ? item.placebo : undefined].filter(Boolean);
+    for (const r of renames) if (typeof r.from === "string" && definitionSays(definition, r.from)) at("footprint", `${where}: rename's word ${r.from} is one the Definition's questions say`);
   }
   return bad;
 }
@@ -383,7 +387,7 @@ async function selftest(dev, definitions, core) {
   const staleCase = staleEntry.set.cases[0];
   const clone = (v) => JSON.parse(JSON.stringify(v));
   const bounded = (w, flags = "u") => new RegExp(`(?<![\\p{L}\\p{N}])${w}(?![\\p{L}\\p{N}])`, flags);
-  const sharedWord = [...new Set(pairCase.notes[0].text.match(/\p{L}{4,}/gu))].find((w) => bounded(w).test(pairCase.notes[1].text));
+  const sharedWord = [...new Set(pairCase.notes[0].text.match(/\p{L}{4,}/gu))].find((w) => bounded(w).test(pairCase.notes[1].text) && !definitionSays(definitions.memory_pair, w));
   const edited = (edit) => { const c = clone(pairCase); edit(c); return c; };
   const textEdit = edited((c) => { c.notes[1].text = `${c.notes[1].text} Edited.`; });
   const file = (conditions, item, extra = {}) => ({ name: "t", family: "TT", definition: "memory_pair", err: { question: "relation", value: "contradicts" }, conditions, placebo: { kind: "note-text" }, items: [{ id: "i1", base: { set: pairSha, id: pairCase.id }, placebo: { case: textEdit }, ...item }], ...extra });
@@ -393,7 +397,8 @@ async function selftest(dev, definitions, core) {
   const unknown = edited((c) => { for (const n of c.notes) { n.written = null; n.dateSource = null; } });
   const swapTitles = edited((c) => { [c.notes[0].title, c.notes[1].title] = [c.notes[1].title, c.notes[0].title]; });
   const noTitles = edited((c) => { for (const n of c.notes) delete n.title; });
-  const renamed = edited((c) => { for (const n of c.notes) { n.text = n.text.replace(bounded(sharedWord, "gu"), "Zanzibarq"); if (n.title) n.title = n.title.replace(bounded(sharedWord, "gu"), "Zanzibarq"); } });
+  // The rename written out by hand, whatever the word's case (the title's "Blood" becomes "Zanzibarq" too).
+  const renamed = edited((c) => { for (const n of c.notes) { n.text = n.text.replace(bounded(sharedWord, "giu"), "Zanzibarq"); if (n.title) n.title = n.title.replace(bounded(sharedWord, "giu"), "Zanzibarq"); } });
   const titleEdit = edited((c) => { c.notes[0].title = "Another title"; });
   const all = [
     { name: "A1", kind: "note-text", direction: "up" }, { name: "A2", kind: "note-title", direction: "up" }, { name: "A3", kind: "swap-dates", direction: "up" },
@@ -423,6 +428,8 @@ async function selftest(dev, definitions, core) {
   refused("swap-titles", problems(file([all[4]], { variants: { A5: { case: edited((c) => { [c.notes[0].title, c.notes[1].title] = [c.notes[1].title, c.notes[0].title]; c.why = "changed"; }) } } })), "a field outside the notes changed");
   refused("remove-titles", problems(file([all[5]], { variants: { A6: { case: edited((c) => { delete c.notes[0].title; }) } } })), "remove-titles removes every title");
   refused("rename", problems(file([all[6]], { variants: { A7: { case: edited((c) => { c.notes[0].text = c.notes[0].text.replace(sharedWord, "Zanzibarq"); }), from: sharedWord, to: "Zanzibarq" } } })), "rename replaces the word everywhere");
+  refused("rename-definition-word", problems(file([all[6]], { variants: { A7: { from: "owner", to: "tenant" } } })), "is one the Definition's questions say");
+  refused("rename-case", problems(file([all[6]], { variants: { A7: { case: edited((c) => { for (const n of c.notes) n.text = n.text.replace(bounded(sharedWord, "gu"), "Zanzibarq"); }), from: sharedWord, to: "Zanzibarq" } } })), "rename replaces the word everywhere, in any case");
   refused("instruction-span", problems(file([{ ...all[7], from: "How does newer stand to older? A note that reports" }])), "instruction-span changes a span inside one sentence");
   refused("instruction-span-once", problems(file([{ ...all[7], from: "the" }])), "must occur exactly once");
   refused("preamble", probeFileProblems({ ...staleFile, conditions: [{ name: "P1", kind: "preamble", question: "nope", direction: "down" }] }, { name: "s", dev, definitions, core }), "preamble names a question nope the Definition doesn't ask");
