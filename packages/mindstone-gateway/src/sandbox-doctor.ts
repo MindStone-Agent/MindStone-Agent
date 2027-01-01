@@ -110,7 +110,7 @@ export async function agentSandboxDoctor(input: {
       const info = fstatSync(fd);
       if (!info.isFile() || info.size > 1_048_576) throw new Error("not a small regular file");
       const bytes = Buffer.alloc(info.size);
-      readSync(fd, bytes, 0, info.size, 0);
+      if (readSync(fd, bytes, 0, info.size, 0) !== info.size) throw new Error("short read");
       const parsed = JSON.parse(bytes.toString("utf8")) as unknown;
       entries = parsed && typeof parsed === "object" && !Array.isArray(parsed)
         ? Object.entries(parsed as Record<string, unknown>).filter(([address, id]) => isIP(address) === 4 && typeof id === "string" && /^(ua-[a-z0-9]{1,37}|ca-[0-9a-f]{20})$/.test(id)).length

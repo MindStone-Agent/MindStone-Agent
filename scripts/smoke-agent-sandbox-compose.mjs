@@ -101,11 +101,11 @@ const guardVolumeName = (c) => `${c.name}_guard-socket`;
 const isGuardSocket = (c, m) => m?.type === "volume" && typeof m.source === "string" && (m.source === "guard-socket" || c.volumes?.[m.source]?.name === guardVolumeName(c));
 // S2-2: what reaches the engine is decided by containment, not by path text (smoke-sandbox.sh's socket rows use the
 // same rule). A host path reaches the engine when it equals, contains or is inside one of the engine's paths: its
-// sockets, its data and state folders, and the guard's own socket source (MINDSTONE_DOCKER_SOCKET, when the installer
+// sockets, its data and state folders, containerd's (whose socket is as much root on the host), and the guard's own socket source (MINDSTONE_DOCKER_SOCKET, when the installer
 // names another). `/` contains all of them, and a rootless engine's data (~/.local/share/docker) counts wherever it is.
 // A mount's host paths are a bind's source and, for a volume, its device when the volume is a local bind
 // (driver_opts o=bind). So /var/run, /run, / and a volume bound to /run are caught, not only a path spelling docker.sock.
-const ENGINE_PATHS = ["/var/run/docker.sock", "/run/docker.sock", "/var/lib/docker", "/run/docker", "/var/run/docker"];
+const ENGINE_PATHS = ["/var/run/docker.sock", "/run/docker.sock", "/var/lib/docker", "/run/docker", "/var/run/docker", "/run/containerd", "/var/run/containerd", "/var/lib/containerd"];
 const SOCKET_TARGET = "/var/run/docker.sock";
 const normPath = (p) => posix.normalize(String(p)).replace(/(.)\/+$/, "$1");
 const within = (outer, inner) => outer === "/" || inner === outer || inner.startsWith(`${outer}/`);
@@ -509,7 +509,7 @@ try {
 // /var/lib/docker, so the old text test passed every one: /var/run and / contain the engine's socket, a local volume
 // bound to /run contains /run/docker.sock, and privileged, devices, cap_add and network_mode host reach the host
 // directly. Each must be in checkG9's list by name, and the bind-reaching ones must also make G7's holder list.
-const HOSTILE = "console binds /var/run; mongodb binds /; meilisearch mounts volume hostrun, a bind of /run; volume hostrun binds /run; hostile is privileged, has devices, has cap_add, has network_mode: host";
+const HOSTILE = "console binds /var/run; mongodb binds /; meilisearch mounts volume hostrun, a bind of /run; volume hostrun binds /run; ollama binds /run/containerd; hostile is privileged, has devices, has cap_add, has network_mode: host";
 try {
   const o = withOverride([
     "services:",
@@ -525,6 +525,9 @@ try {
     "  meilisearch:",
     "    volumes:",
     "      - hostrun:/host-run-volume",
+    "  ollama:",
+    "    volumes:",
+    "      - /run/containerd:/host-containerd",
     "  hostile:",
     "    image: busybox:1.36.1",
     "    privileged: true",
@@ -545,6 +548,7 @@ try {
     !mounts(o.services?.console).some((m) => m.type === "bind" && m.source === "/var/run" && m.target === "/host-run") && "console's /var/run bind",
     !mounts(o.services?.mongodb).some((m) => m.type === "bind" && m.source === "/" && m.target === "/host") && "mongodb's / bind",
     !mounts(o.services?.meilisearch).some((m) => m.type === "volume" && m.source === "hostrun") && "meilisearch's hostrun mount",
+    !mounts(o.services?.ollama).some((m) => m.type === "bind" && m.source === "/run/containerd" && m.target === "/host-containerd") && "ollama's /run/containerd bind",
     o.volumes?.hostrun?.driver_opts?.device !== "/run" && "the hostrun volume's device",
     o.services?.hostile?.privileged !== true && "hostile's privileged",
     o.services?.hostile?.network_mode !== "host" && "hostile's network_mode",
@@ -552,11 +556,11 @@ try {
   const found = checkG9(o);
   const caught = (w) => found.some((f) => f === w || f.startsWith(`${w} `));
   const want = ["console binds /var/run", "mongodb binds /", "meilisearch mounts volume hostrun, a bind of /run", "volume hostrun binds /run",
-    "hostile is privileged", "hostile has devices", "hostile has cap_add", "hostile has network_mode: host"];
+    "ollama binds /run/containerd", "hostile is privileged", "hostile has devices", "hostile has cap_add", "hostile has network_mode: host"];
   const socketHolders = holders(o, (m) => reachesEngine(o, m));
   row("G9H", `G9's check fails on an override with each host reach: ${HOSTILE}`,
     [...reached(o), ...here, ...want.filter((w) => !caught(w)).map((w) => `not caught: ${w} (found: ${found.join(" | ")})`),
-      ...["console", "meilisearch", "mongodb"].filter((n) => !socketHolders.includes(n)).map((n) => `G7's socket holders leave out ${n}: ${show(socketHolders)}`)]);
+      ...["console", "meilisearch", "mongodb", "ollama"].filter((n) => !socketHolders.includes(n)).map((n) => `G7's socket holders leave out ${n}: ${show(socketHolders)}`)]);
 } catch (error) {
   row("G9H", `G9's check fails on an override with each host reach: ${HOSTILE}`, [`the fixture didn't resolve: ${error.message}`]);
 }

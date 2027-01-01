@@ -8,7 +8,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ### Added
 - **The per-agent sandbox stack (#396; `deploy/docker/compose.agent-sandboxes.yml`, not used until the installer adds it, which a later part does).**
-  - **`sandbox-guard`,** the only service with the Docker socket: no network, a non-root user (65534) in the socket's group and the guard socket's, a read-only root, no capabilities, and node with code generation from strings turned off. It makes only this install's sandbox containers and networks, through a fixed set of calls on its own socket.
+  - **`sandbox-guard`,** the only service with the Docker socket: no network, a non-root user (65534) in the socket's group and the guard socket's, a read-only root, no capabilities, and node with code generation from strings turned off. It makes only this install's sandbox containers and networks, through a fixed set of calls on its own socket. When it looks for the stack's gateway and egress, it never counts a one-off container from `docker compose run`.
   - **`sandbox-manager`,** which takes the gateway's sandbox requests on an internal `sandbox-control` network with its own token: user 10402, no Docker socket, a read-only root, no capabilities. It reaches the guard's socket through a read-only mount and reads its token through the gateway's group.
   - **The gateway and the egress proxy** get the manager's address and token, the network map, and the labels the guard finds them by. The static shared sandbox moves under a `shared-sandbox` profile, so it doesn't run.
   - **The images make the stack's volume folders** with the owners they need. The gateway makes the manager's token once, and sets its mode and group (0640, the gateway's group) on every start.

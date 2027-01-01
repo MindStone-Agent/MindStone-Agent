@@ -138,7 +138,7 @@ if (!Object.keys(c.services.gateway?.networks ?? {}).includes("sandbox")) bad.pu
 // host path reaches it when it equals, contains or is inside one of the engine's paths (and `/` contains them all), so
 // /var/run, /run and a volume bound to /run count, not only a path that spells docker.sock. A mount's host paths: a
 // bind's source, and a volume's device when the volume is a local bind (driver_opts o=bind).
-const ENGINE = ["/var/run/docker.sock", "/run/docker.sock", "/var/lib/docker", "/run/docker", "/var/run/docker"];
+const ENGINE = ["/var/run/docker.sock", "/run/docker.sock", "/var/lib/docker", "/run/docker", "/var/run/docker", "/run/containerd", "/var/run/containerd", "/var/lib/containerd"];
 const norm = (p) => require("path").posix.normalize(String(p)).replace(/(.)\/+$/, "$1");
 const within = (outer, inner) => outer === "/" || inner === outer || inner.startsWith(`${outer}/`);
 const reaches = (p, extra = []) => typeof p === "string" && p.startsWith("/") && (norm(p) === "/" || /(^|\/)\.local\/share\/docker(\/|$)/.test(norm(p)) || [...ENGINE, ...extra].map(norm).some((e) => within(norm(p), e) || within(e, norm(p))));
@@ -171,7 +171,7 @@ const c = JSON.parse(require("fs").readFileSync(process.argv[2], "utf8"));
 // host path reaches it when it equals, contains or is inside one of the engine's paths (and `/` contains them all), so
 // /var/run, /run and a volume bound to /run count, not only a path that spells docker.sock. A mount's host paths: a
 // bind's source, and a volume's device when the volume is a local bind (driver_opts o=bind).
-const ENGINE = ["/var/run/docker.sock", "/run/docker.sock", "/var/lib/docker", "/run/docker", "/var/run/docker"];
+const ENGINE = ["/var/run/docker.sock", "/run/docker.sock", "/var/lib/docker", "/run/docker", "/var/run/docker", "/run/containerd", "/var/run/containerd", "/var/lib/containerd"];
 const norm = (p) => require("path").posix.normalize(String(p)).replace(/(.)\/+$/, "$1");
 const within = (outer, inner) => outer === "/" || inner === outer || inner.startsWith(`${outer}/`);
 const reaches = (p, extra = []) => typeof p === "string" && p.startsWith("/") && (norm(p) === "/" || /(^|\/)\.local\/share\/docker(\/|$)/.test(norm(p)) || [...ENGINE, ...extra].map(norm).some((e) => within(norm(p), e) || within(e, norm(p))));
@@ -209,7 +209,7 @@ const nets = Object.keys(i.NetworkSettings.Networks);
 if (JSON.stringify(nets) !== JSON.stringify([`${process.argv[3]}_sandbox`])) bad.push("networks " + JSON.stringify(nets));
 // By containment (as the compose rows above), over binds: a volume's Source is the engine's own folder for it
 // (/var/lib/docker/volumes/...) whatever the volume holds; a volume bound to a host path is the compose rows' to catch.
-const ENGINE = ["/var/run/docker.sock", "/run/docker.sock", "/var/lib/docker", "/run/docker", "/var/run/docker"];
+const ENGINE = ["/var/run/docker.sock", "/run/docker.sock", "/var/lib/docker", "/run/docker", "/var/run/docker", "/run/containerd", "/var/run/containerd", "/var/lib/containerd"];
 const norm = (p) => require("path").posix.normalize(String(p)).replace(/(.)\/+$/, "$1");
 const within = (outer, inner) => outer === "/" || inner === outer || inner.startsWith(`${outer}/`);
 const reaches = (p) => typeof p === "string" && p.startsWith("/") && ENGINE.map(norm).some((e) => within(norm(p), e) || within(e, norm(p)));
