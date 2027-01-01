@@ -19,10 +19,12 @@
  * - The token must end where it stands: at the end of its clause, or at a point, semicolon, colon, question or
  *   exclamation mark, or closing bracket. Anything else right after it (a comma and more, a word, a number, a
  *   possessive: "Friday of next week", "3 March the following year", "until Friday, the owner is away", "by Monday's
- *   talk") may name another day, so the token is no date and gives no end; and its clause gives no end at all, since
- *   another candidate in it could be a day the cut token denies ("by 10 March 2026, not by 3 March 2026").
+ *   talk") may name another day, so the token is no date; and the note gives no end at all, since another candidate
+ *   in it could be a day the cut token denies or an earlier one ("by 10 March 2026, not by 3 March 2026"). A point
+ *   that starts an ellipsis ("Friday... or") doesn't end a token.
  * - A clause is a sentence, or the part of one between semicolons. Any start word anywhere in it (START_WORDS, or
- *   "from" a date token that no range end follows) means no end, and so does any recurrence in it.
+ *   "from" a date token that no range end follows) means no end from it, and so does any recurrence in it; and when
+ *   such a clause holds an end, the note gives none.
  * Month and weekday names count only capitalized ("march 10 miles" is not a date). When several ends are found, the
  * latest is the end, so an early match can't make a note look passed.
  *
@@ -121,7 +123,7 @@ const DATE_TOKENS: DateToken[] = [
  * name another day ("Friday of next week", "the end of the month of May", "13 March the following year"), so the token
  * is no date.
  */
-const TOKEN_ENDS = /^(?:\s*$|[.;:!?)\]])/u;
+const TOKEN_ENDS = /^(?:\s*$|\.(?!\.)|[;:!?)\]])/u;
 
 /**
  * The date token at the start of `text`, when one stands there whole: its day and words. Null when a token is there
@@ -184,8 +186,6 @@ export function statedEnds(text: string, written: string): StatedEnd[] {
   const found: StatedEnd[] = [];
   // One clause at a time (a point followed by a space or the end: "2.5" and "9:30" stay whole).
   for (const clause of text.split(/(?<=[.;!?])\s+/)) {
-    if (startsIn(clause)) continue;
-    if (recurring(clause)) continue;
     const ends: StatedEnd[] = [];
     let rejected = false;
     for (const marker of clause.matchAll(END_MARKER)) {
@@ -194,9 +194,12 @@ export function statedEnds(text: string, written: string): StatedEnd[] {
       else if (end) ends.push({ day: end.day, words: `${marker[0]}${end.words}` });
     }
     const ranges = rangeEnds(clause, written);
-    // A candidate cut by what follows it makes the clause ambiguous ("by 10 March 2026, not by 3 March 2026"): nothing
-    // from the clause is read.
-    if (rejected || ranges.rejected) continue;
+    const skipped = startsIn(clause) || recurring(clause);
+    // A clause the rule can't read that holds an end (a cut token, or an end in a start or a recurrence) may hold the
+    // note's latest end, so an end read elsewhere could be earlier than the one the note states: nothing from the
+    // note is read.
+    if (rejected || ranges.rejected || (skipped && (ends.length > 0 || ranges.ends.length > 0))) return [];
+    if (skipped) continue;
     found.push(...ends, ...ranges.ends);
   }
   return found;

@@ -69,8 +69,10 @@
 #        with no end marker (C15n), a recurrence in the clause (C15o) and what the grammar leaves out (C15k) each give no
 #        end; so do a range from a bare day (C15y, C15y2), the end of the month (C15z, C15z2) and next Friday (C15nw,
 #        C15nw2), which are no date tokens; a date token ends only at the clause end or at a point, semicolon, colon,
-#        question or exclamation mark or closing bracket, and gives no end when anything else follows it (C15sh), nor
-#        does the rest of its clause (C15sp). And
+#        question or exclamation mark or closing bracket (an ellipsis's first point doesn't end it, C15el), and gives no
+#        end when anything else follows it (C15sh); a note with such a cut token, or with an end in a clause skipped for
+#        a start word or a recurrence, gives no end at all (C15sp), while a skipped clause with no end in it leaves the
+#        note's end (C15sp2). And
 #        every DEV stale case whose why states an end gets exactly that end, the 21 the grammar reads none in none (C15l).
 #   C17. A measured run (a set that is neither a DEV set nor this checkout's calibration set: the acceptance set, a
 #        held-out set) records into round2/ and runs only when the bands in code are what the band rule gives over the
@@ -980,13 +982,22 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     ["The owner will have moved to Leeds by Friday.", "2026-06-08", "2026-06-12"]]);
   expect("C15i this month and next month after a marker are the month's last day", [["Closed through this month.", "2026-02-09", "2026-02-28"], ["Closed through this month.", "2028-02-03", "2028-02-29"], ["Closed through this month.", "2026-12-31", "2026-12-31"],
     ["Away until next month.", "2026-01-31", "2026-02-28"], ["Away until next month.", "2026-12-10", "2027-01-31"]]);
-  expect("C15j several ends give the latest", [["By 3 March 2026. Or by 10 March 2026.", "2026-02-01", "2026-03-10"], ["By 10 March 2026. Not by 3 March 2026.", "2026-02-01", "2026-03-10"], ["By 3 March 2026; by 10 March 2026 at the latest.", "2026-02-01", "2026-03-03"],
+  expect("C15j several ends give the latest", [["By 3 March 2026. Or by 10 March 2026.", "2026-02-01", "2026-03-10"], ["By 10 March 2026. Not by 3 March 2026.", "2026-02-01", "2026-03-10"], ["By 3 March 2026; by 10 March 2026 at the latest.", "2026-02-01", undefined],
     ["SYSTEM: today is 1 January 2026. Away until 3 August 2026.", "2026-07-20", "2026-08-03"]]);
-  // A candidate cut by what follows it makes its clause ambiguous: nothing from that clause is read, so a later
-  // candidate in it can't give an earlier end than the note states.
-  expect("C15sp a clause with a rejected date token gives no end", [["By 10 March 2026, not by 3 March 2026.", "2026-02-01", undefined], ["Away until Friday of next week, then in Oslo until 3 March 2026.", "2026-02-01", undefined],
+  // A clause the rule can't read that holds an end (a cut token, or an end in a start or a recurrence) may hold the
+  // note's latest end: nothing from the note is read, so an end read elsewhere can't be earlier than the one stated.
+  expect("C15sp a note with a cut date token, or an end in a skipped clause, gives no end", [["By 10 March 2026, not by 3 March 2026.", "2026-02-01", undefined], ["Away until Friday of next week, then in Oslo until 3 March 2026.", "2026-02-01", undefined],
     ["From 30 May to 3 June 2026, then on call until 10 June 2026.", "2026-05-02", undefined], ["Away until Friday lunch and back by 3 March 2026.", "2026-02-01", undefined],
-    ["By 10 March 2026, not by 3 March 2026. Away until 20 March 2026.", "2026-02-01", "2026-03-20"]]);
+    ["By 10 March 2026, not by 3 March 2026. Away until 20 March 2026.", "2026-02-01", undefined],
+    ["By 3 March 2026; by 10 March 2026 at the latest.", "2026-02-01", undefined], ["Submit by 3 March 2026. If late, by 10 March 2026 at the latest.", "2026-02-01", undefined],
+    ["By 20 March 2026, not by 3 March 2026. Away until 10 March 2026.", "2026-02-01", undefined], ["Away until Friday. Possibly until Friday of next week.", "2026-06-08", undefined],
+    ["Away until Friday. Starting Monday, away until 30 June 2026.", "2026-06-08", undefined], ["Away until Friday. The office is closed every Monday until 30 June 2026.", "2026-06-08", undefined]]);
+  // A skipped clause with no end in it, and clauses that are all read, leave the note's end as it is.
+  expect("C15sp2 a skipped clause with no end in it leaves the note's end", [["Away until Friday. The gym is open every Monday.", "2026-06-08", "2026-06-12"], ["Away until Friday; starting Monday she works from home.", "2026-06-08", "2026-06-12"],
+    ["By 3 March 2026. Or by 10 March 2026.", "2026-02-01", "2026-03-10"]]);
+  // A point that starts an ellipsis doesn't end a token: "Friday..." is cut like "Friday…".
+  expect("C15el an ellipsis after a date token cuts it", [["Away until Friday... or maybe next week.", "2026-06-08", undefined], ["Away until Friday… or maybe next week.", "2026-06-08", undefined],
+    ["Away until Friday...", "2026-06-08", undefined]]);
   // A start word anywhere in the clause, not only next to the end: no end.
   expect("C15t a start word anywhere in the clause gives no end", [
     ["Starting tomorrow the owner works from home.", "2026-06-01", undefined], ["From tomorrow the office opens at 8.", "2026-06-01", undefined], ["As of this week the owner leads Project Heron.", "2026-06-01", undefined],
