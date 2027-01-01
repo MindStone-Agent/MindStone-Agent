@@ -21,6 +21,8 @@
     "start:gateway": "./scripts/start-gateway.sh",
     "mindstone": "./scripts/mindstone",
     "smoke:native": "./scripts/smoke-native.sh",
+    "smoke:egress-agent": "./scripts/smoke-egress-agent.sh",
+    "smoke:egress-agent-mutation": "./scripts/smoke-egress-agent-mutation.sh",
     "smoke:egress-proxy": "./scripts/smoke-egress-proxy.sh",
     "smoke:egress-approval": "./scripts/smoke-egress-approval.sh",
     "smoke:egress-stack": "./scripts/smoke-egress-stack.sh",

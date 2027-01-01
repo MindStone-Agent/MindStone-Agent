@@ -10,11 +10,21 @@
 // sandbox reaches it, and on the `egress` network, which has a route out. The sandbox stays on the
 // internal network only. The allow-list file is on a volume only the gateway writes; the sandbox
 // doesn't mount it.
+//
+// Per-agent mode (#396, plan v1.2 2.7.2, rule R17): the allow-list file is version 2, one entry per sandbox (its
+// credential's hash and its own list), and the sandbox manager writes a network map (`networks.json`: the proxy's
+// address on each sandbox's network -> that sandbox's id) on a volume the proxy mounts read-only. Each connection is
+// identified by the network it arrives on (its local address, an IPv4-mapped form made plain IPv4), then must carry
+// `Proxy-Authorization: Basic` with that sandbox's id as the user and its credential, then is judged against that
+// sandbox's list. An unknown arrival address is refused (403); a missing or wrong credential, or a user that isn't the
+// network's sandbox, is refused 407. The id alone never opens a list, and no connection is ever answered from
+// another sandbox's list or the install list. Each sandbox gets at most 64 of the 256 open connections.
 
 import { createServer, request as httpRequest } from "node:http";
 import { connect as netConnect, BlockList, isIP } from "node:net";
 import { lookup } from "node:dns/promises";
 import { readFileSync, statSync } from "node:fs";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
 /** The ports the proxy opens: HTTPS through a tunnel, HTTP forwarded. */
@@ -126,13 +136,20 @@ export function hostAllowed(host, list) {
  * The decision before any connection: the host and port, from what the sandbox asked for. Returns
  * `{ host, port }` or `{ refused }` with the reason the sandbox is told.
  */
-export function judgeTarget(rawHost, port, kind, list) {
+export function judgeTarget(rawHost, port, kind, list, perAgent = false) {
   const wantPort = kind === "connect" ? TUNNEL_PORT : HTTP_PORT;
   if (port !== wantPort) return { refused: `port ${port} is not allowed (${kind === "connect" ? "HTTPS tunnels go to port 443" : "plain HTTP goes to port 80"})` };
   const host = normalHost(rawHost);
   // What the sandbox sent is repeated only when it is an address or a name: never other text (a path or query).
   if (!host) return { refused: `${shownTarget(rawHost)} is not a domain name (addresses and single names are never allowed)` };
   if (!hostAllowed(host, list)) {
+    // Per-agent mode: a neutral refusal, since who approves depends on the agent (the owner for a configured agent,
+    // an Admin for a User's).
+    if (perAgent) {
+      return { refused: proposable(host)
+        ? `${host} is not on this sandbox's allow-list. Ask for it with a mindstone-network-proposal block naming ${host}`
+        : `${host} is not on this sandbox's allow-list, and names a local or internal network, which a sandbox is never allowed to reach` };
+    }
     return { refused: proposable(host)
       ? `${host} is not on the sandbox's egress allow-list. The owner can approve it: ask with a mindstone-network-proposal block naming ${host}`
       : `${host} is not on the sandbox's egress allow-list, and names a local or internal network, which the sandbox is never allowed to reach` };
@@ -186,28 +203,117 @@ function log(fields) {
   process.stdout.write(JSON.stringify({ time: new Date().toISOString(), ...fields }) + "\n");
 }
 
-function makeAllowListReader(file) {
-  // Keyed on inode too: the gateway replaces the file by rename, which always gives a new inode,
-  // so a same-size list written within the same mtime tick is still read.
-  let cached = { mtimeMs: -1, size: -1, ino: -1, list: parseAllowList([]) };
+const SANDBOX_ID = /^(ua-[a-z0-9]{1,37}|ca-[0-9a-f]{20})$/;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/**
+ * The allow-list file, parsed: version 1 `{ allow }` (shared mode: one list) or version 2 `{ version: 2, sandboxes }`
+ * (per-agent mode: each sandbox's credential hash and list). An entry of another form is left out, and a file of
+ * neither version is an empty version 1 list (everything refused).
+ */
+export function parseAllowFile(parsed) {
+  if (parsed?.version === 2) {
+    const sandboxes = new Map();
+    const raw = parsed.sandboxes;
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      for (const [id, entry] of Object.entries(raw)) {
+        if (!SANDBOX_ID.test(id) || !SHA256_HEX.test(String(entry?.credentialSha256 ?? ""))) continue;
+        sandboxes.set(id, { credentialSha256: entry.credentialSha256, list: parseAllowList(entry.allow) });
+      }
+    }
+    return { version: 2, sandboxes };
+  }
+  return { version: 1, list: parseAllowList(parsed?.allow) };
+}
+
+/** The network map, parsed: a plain IPv4 address -> a sandbox id. Anything else is left out. */
+export function parseNetworkMap(parsed) {
+  const map = new Map();
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    for (const [address, id] of Object.entries(parsed)) {
+      if (isIP(address) === 4 && typeof id === "string" && SANDBOX_ID.test(id)) map.set(address, id);
+    }
+  }
+  return map;
+}
+
+// A file read again only when it changed. Keyed on inode too: its writer replaces it by rename, which always gives a
+// new inode, so a same-size file written within the same mtime tick is still read.
+function makeFileReader(file, parse, empty, describe) {
+  let cached = { mtimeMs: -1, size: -1, ino: -1, value: empty() };
   return () => {
     let stats;
     try { stats = statSync(file); } catch {
-      if (cached.mtimeMs !== 0) { cached = { mtimeMs: 0, size: 0, ino: 0, list: parseAllowList([]) }; log({ event: "allow_list", entries: 0, note: "no allow-list file: everything is refused" }); }
-      return cached.list;
+      if (cached.mtimeMs !== 0) { cached = { mtimeMs: 0, size: 0, ino: 0, value: empty() }; log(describe.missing()); }
+      return cached.value;
     }
-    if (stats.mtimeMs === cached.mtimeMs && stats.size === cached.size && stats.ino === cached.ino) return cached.list;
-    let list = parseAllowList([]);
+    if (stats.mtimeMs === cached.mtimeMs && stats.size === cached.size && stats.ino === cached.ino) return cached.value;
+    let value = empty();
     try {
-      const parsed = JSON.parse(readFileSync(file, "utf8"));
-      list = parseAllowList(parsed?.allow);
-      log({ event: "allow_list", entries: list.exact.size + list.suffixes.size, dropped: list.dropped.slice(0, 20) });
+      value = parse(JSON.parse(readFileSync(file, "utf8")));
+      log(describe.read(value));
     } catch (error) {
-      log({ event: "allow_list", entries: 0, note: `the allow-list file could not be read (${error.message}): everything is refused` });
+      log(describe.unreadable(error));
     }
-    cached = { mtimeMs: stats.mtimeMs, size: stats.size, ino: stats.ino, list };
-    return list;
+    cached = { mtimeMs: stats.mtimeMs, size: stats.size, ino: stats.ino, value };
+    return value;
   };
+}
+
+function makeAllowListReader(file) {
+  return makeFileReader(file, parseAllowFile, () => ({ version: 1, list: parseAllowList([]) }), {
+    missing: () => ({ event: "allow_list", entries: 0, note: "no allow-list file: everything is refused" }),
+    read: (value) => (value.version === 2
+      ? { event: "allow_list", version: 2, sandboxes: value.sandboxes.size }
+      : { event: "allow_list", entries: value.list.exact.size + value.list.suffixes.size, dropped: value.list.dropped.slice(0, 20) }),
+    unreadable: (error) => ({ event: "allow_list", entries: 0, note: `the allow-list file could not be read (${error.message}): everything is refused` }),
+  });
+}
+
+function makeNetworkMapReader(file) {
+  return makeFileReader(file, parseNetworkMap, () => new Map(), {
+    missing: () => ({ event: "network_map", networks: 0, note: "no network map: in per-agent mode every connection is refused" }),
+    read: (value) => ({ event: "network_map", networks: value.size }),
+    unreadable: (error) => ({ event: "network_map", networks: 0, note: `the network map could not be read (${error.message}): in per-agent mode every connection is refused` }),
+  });
+}
+
+/** The address a connection arrived on, as the network map names it: plain IPv4 (a mapped form made plain), or undefined. */
+export function arrivalAddress(localAddress) {
+  if (typeof localAddress !== "string") return undefined;
+  if (isIP(localAddress) === 4) return localAddress;
+  if (isIP(localAddress) === 6) return mappedIPv4(localAddress);
+  return undefined;
+}
+
+/** `Proxy-Authorization: Basic <user:password>` -> { user, password }, or undefined. */
+export function basicCredentials(header) {
+  const match = /^Basic\s+([A-Za-z0-9+/=]{1,1024})$/i.exec(String(header ?? "").trim());
+  if (!match) return undefined;
+  const text = Buffer.from(match[1], "base64").toString("utf8");
+  const at = text.indexOf(":");
+  if (at <= 0) return undefined;
+  return { user: text.slice(0, at), password: text.slice(at + 1) };
+}
+
+const sha256 = (value) => createHash("sha256").update(value).digest();
+
+/**
+ * R17: which sandbox a connection is, and its list, in per-agent mode. The network it arrived on decides the sandbox;
+ * the credential must be that sandbox's, with its id as the user. Returns { id, list, credentialSha256 } or
+ * { status, refused }. Shared mode (a version 1 file) returns { list } for every connection.
+ */
+export function identify(allow, networkMap, localAddress, authorization) {
+  if (allow.version !== 2) return { list: allow.list };
+  const arrival = arrivalAddress(localAddress);
+  const id = arrival === undefined ? undefined : networkMap.get(arrival);
+  const entry = id === undefined ? undefined : allow.sandboxes.get(id);
+  if (!entry) return { status: 403, refused: "this connection didn't arrive on a sandbox's network the proxy knows" };
+  const credentials = basicCredentials(authorization);
+  const matches = credentials !== undefined && credentials.user === id && credentials.password.length > 0
+    && timingSafeEqual(sha256(credentials.password), Buffer.from(entry.credentialSha256, "hex"));
+  if (!matches) return { status: 407, refused: "this sandbox's egress credential is missing or wrong", id };
+  return { id, arrival, list: entry.list, credentialSha256: entry.credentialSha256 };
 }
 
 /** An address as it goes in a URL or a CONNECT line: IPv6 in brackets. */
@@ -223,30 +329,52 @@ export function parseUpstream(raw) {
   return { host: url.hostname.replace(/^\[|\]$/g, ""), port: Number(url.port || 80) };
 }
 
-export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream, resolve = resolveAddresses, connectTimeoutMs = 15_000, idleMs = 120_000, maxConnections = 256, upstreamNames = false, revokeCheckMs = 2_000 } = {}) {
+export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, networkMapFile, upstream, resolve = resolveAddresses, connectTimeoutMs = 15_000, idleMs = 120_000, maxConnections = 256, maxPerSandbox = 64, upstreamNames = false, revokeCheckMs = 2_000 } = {}) {
   const readAllowList = makeAllowListReader(allowFile);
+  const readNetworkMap = networkMapFile ? makeNetworkMapReader(networkMapFile) : () => new Map();
   // Open requests of both kinds (tunnels and plain HTTP), counted from the moment one is taken on,
-  // before any await, so a burst can't all pass the check while their lookups are pending.
+  // before any await, so a burst can't all pass the check while their lookups are pending. In per-agent mode each
+  // sandbox also has its own share, so one agent can't use up everyone's.
   let open = 0;
-  const take = () => { if (open >= maxConnections) return false; open += 1; return true; };
-  const release = () => { open -= 1; };
+  const perSandbox = new Map();
+  const take = (id) => {
+    if (open >= maxConnections) return false;
+    if (id !== undefined && (perSandbox.get(id) ?? 0) >= maxPerSandbox) return false;
+    open += 1;
+    if (id !== undefined) perSandbox.set(id, (perSandbox.get(id) ?? 0) + 1);
+    return true;
+  };
+  const release = (id) => {
+    open -= 1;
+    if (id !== undefined) { const left = (perSandbox.get(id) ?? 1) - 1; if (left > 0) perSandbox.set(id, left); else perSandbox.delete(id); }
+  };
 
   // Connections now open to an allowed name, so a name taken off the list closes them too: every
   // revokeCheckMs the list is read again (only if the file changed), and a tunnel or request whose
   // name it no longer allows is closed, with a "revoked" line in the log.
+  // In per-agent mode the check is against the sandbox's own list, and its network must still be that sandbox's
+  // with the same credential: a connection whose network was mapped to another sandbox, or whose sandbox was made
+  // again with another credential, is closed too.
   const live = new Set();
-  const track = (kind, host, close) => {
-    const entry = { kind, host, close };
+  const track = (kind, host, close, who = {}) => {
+    const entry = { kind, host, close, ...who };
     live.add(entry);
     return () => live.delete(entry);
   };
+  const stillAllowed = (entry, allow, networkMap) => {
+    if (entry.id === undefined) return allow.version === 1 && hostAllowed(entry.host, allow.list);
+    if (allow.version !== 2 || networkMap.get(entry.arrival) !== entry.id) return false;
+    const sandbox = allow.sandboxes.get(entry.id);
+    return sandbox !== undefined && sandbox.credentialSha256 === entry.credentialSha256 && hostAllowed(entry.host, sandbox.list);
+  };
   const sweeper = setInterval(() => {
     if (live.size === 0) return;
-    const list = readAllowList();
+    const allow = readAllowList();
+    const networkMap = readNetworkMap();
     for (const entry of [...live]) {
-      if (hostAllowed(entry.host, list)) continue;
+      if (stillAllowed(entry, allow, networkMap)) continue;
       live.delete(entry);
-      log({ kind: entry.kind, host: entry.host, decision: "revoked", reason: `${entry.host} is no longer on the allow-list (taken off it, or the list can't be read); the open connection was closed` });
+      log({ kind: entry.kind, host: entry.host, sandbox: entry.id, decision: "revoked", reason: `${entry.host} is no longer on the allow-list (taken off it, the list can't be read, or the sandbox's network or credential changed); the open connection was closed` });
       entry.close();
     }
   }, revokeCheckMs);
@@ -274,8 +402,8 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
     // A request for the proxy itself (a relative path): only the health check.
     if (req.url?.startsWith("/")) {
       if (req.url === "/healthz" && req.method === "GET") {
-        const list = readAllowList();
-        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, entries: list.exact.size + list.suffixes.size }));
+        const allow = readAllowList();
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(allow.version === 2 ? { ok: true, version: 2, sandboxes: allow.sandboxes.size } : { ok: true, entries: allow.list.exact.size + allow.list.suffixes.size }));
       } else res.writeHead(404).end();
       return;
     }
@@ -286,18 +414,25 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
       res.writeHead(400, { "content-type": "text/plain" }).end("The sandbox's proxy forwards http:// URLs and tunnels HTTPS (CONNECT) only.\n");
       return;
     }
-    if (!take()) {
-      log({ kind: "http", decision: "refused", reason: "too many open connections" });
+    const allow = readAllowList();
+    const who = identify(allow, readNetworkMap(), req.socket.localAddress, req.headers["proxy-authorization"]);
+    if (who.refused) {
+      log({ kind: "http", sandbox: who.id, decision: "refused", reason: who.refused });
+      res.writeHead(who.status, { "content-type": "text/plain", ...(who.status === 407 ? { "proxy-authenticate": 'Basic realm="mindstone-egress"' } : {}) }).end(`Refused by the sandbox's egress proxy: ${who.refused}\n`);
+      return;
+    }
+    if (!take(who.id)) {
+      log({ kind: "http", sandbox: who.id, decision: "refused", reason: "too many open connections" });
       res.writeHead(503, { "content-type": "text/plain" }).end("Refused by the sandbox's egress proxy: too many open connections\n");
       return;
     }
     let released = false;
-    const done = () => { if (!released) { released = true; release(); } };
+    const done = () => { if (!released) { released = true; release(who.id); } };
     res.on("close", done);
-    const target = judgeTarget(url.hostname, Number(url.port || 80), "http", readAllowList());
+    const target = judgeTarget(url.hostname, Number(url.port || 80), "http", who.list, allow.version === 2);
     const routed = target.refused ? target : await route(target);
     if (routed.refused) {
-      log({ kind: "http", host: shownTarget(url.hostname), port: Number(url.port || 80), decision: "refused", reason: routed.refused });
+      log({ kind: "http", sandbox: who.id, host: shownTarget(url.hostname), port: Number(url.port || 80), decision: "refused", reason: routed.refused });
       res.writeHead(403, { "content-type": "text/plain" }).end(`Refused by the sandbox's egress proxy: ${routed.refused}\n`);
       return;
     }
@@ -306,7 +441,7 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
       log({ kind: "http", host: target.host, port: target.port, decision: "failed", reason: "the sandbox closed the connection before it was opened" });
       return;
     }
-    const untrack = track("http", target.host, () => { outgoing.destroy(); res.destroy(); });
+    const untrack = track("http", target.host, () => { outgoing.destroy(); res.destroy(); }, { id: who.id, arrival: who.arrival, credentialSha256: who.credentialSha256 });
     res.on("close", untrack);
     const headers = { ...req.headers };
     for (const name of ["proxy-connection", "proxy-authorization", "connection", "keep-alive", "te", "trailer", "upgrade"]) delete headers[name];
@@ -323,7 +458,7 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
       res.writeHead(answer.statusCode ?? 502, answer.headers);
       answer.on("data", (chunk) => { down += chunk.length; });
       answer.pipe(res);
-      answer.on("end", () => log({ kind: "http", host: target.host, port: target.port, address: routed.checked, upstream: routed.viaUpstream || undefined, decision: "allowed", status: answer.statusCode, down, ms: Date.now() - started }));
+      answer.on("end", () => log({ kind: "http", sandbox: who.id, host: target.host, port: target.port, address: routed.checked, upstream: routed.viaUpstream || undefined, decision: "allowed", status: answer.statusCode, down, ms: Date.now() - started }));
     });
     outgoing.on("timeout", () => outgoing.destroy(new Error("timed out")));
     outgoing.on("error", (error) => {
@@ -336,29 +471,33 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
 
   server.on("connect", async (req, client, head) => {
     const started = Date.now();
+    const allow = readAllowList();
+    const who = identify(allow, readNetworkMap(), client.localAddress, req.headers["proxy-authorization"]);
     const refuse = (status, reason, fields = {}) => {
-      log({ kind: "connect", decision: "refused", reason, ...fields });
-      client.end(`HTTP/1.1 ${status}\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nRefused by the sandbox's egress proxy: ${reason}\n`);
+      log({ kind: "connect", sandbox: who.id, decision: "refused", reason, ...fields });
+      const challenge = status.startsWith("407") ? 'proxy-authenticate: Basic realm="mindstone-egress"\r\n' : "";
+      client.end(`HTTP/1.1 ${status}\r\ncontent-type: text/plain\r\n${challenge}connection: close\r\n\r\nRefused by the sandbox's egress proxy: ${reason}\n`);
     };
     client.on("error", () => client.destroy());
-    if (!take()) { refuse("503 Service Unavailable", "too many open connections"); return; }
+    if (who.refused) { refuse(who.status === 407 ? "407 Proxy Authentication Required" : "403 Forbidden", who.refused); return; }
+    if (!take(who.id)) { refuse("503 Service Unavailable", "too many open connections"); return; }
     // The slot is given back once, when the client's socket closes, whatever stage it closed in:
     // during the lookup, while connecting, or mid-tunnel. Idle sockets are closed from here too.
     let released = false;
     let remote;
     client.on("close", () => {
-      if (!released) { released = true; release(); }
+      if (!released) { released = true; release(who.id); }
       remote?.destroy();
     });
     client.setTimeout(idleMs, () => client.destroy());
     const match = /^([^:\s]+):(\d{1,5})$/.exec(req.url ?? "");
     if (!match) { refuse("400 Bad Request", "CONNECT needs host:port"); return; }
-    const target = judgeTarget(match[1], Number(match[2]), "connect", readAllowList());
+    const target = judgeTarget(match[1], Number(match[2]), "connect", who.list, allow.version === 2);
     if (target.refused) { refuse("403 Forbidden", target.refused, { host: shownTarget(match[1]), port: Number(match[2]) }); return; }
     const routed = await route(target);
     if (routed.refused) { refuse("403 Forbidden", routed.refused, { host: target.host, port: target.port }); return; }
     if (client.destroyed) { log({ kind: "connect", host: target.host, port: target.port, decision: "failed", reason: "the sandbox closed the connection before it was opened" }); return; }
-    client.on("close", track("connect", target.host, () => { client.destroy(); remote?.destroy(); }));
+    client.on("close", track("connect", target.host, () => { client.destroy(); remote?.destroy(); }, { id: who.id, arrival: who.arrival, credentialSha256: who.credentialSha256 }));
 
     let up = head.length;
     let down = 0;
@@ -369,7 +508,7 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
     const finish = (decision, reason) => {
       if (settled) return;
       settled = true;
-      log({ kind: "connect", host: target.host, port: target.port, address: routed.checked, upstream: routed.viaUpstream || undefined, decision, reason, up, down, ms: Date.now() - started });
+      log({ kind: "connect", sandbox: who.id, host: target.host, port: target.port, address: routed.checked, upstream: routed.viaUpstream || undefined, decision, reason, up, down, ms: Date.now() - started });
     };
     const timer = setTimeout(() => server.destroy(new Error("timed out connecting")), connectTimeoutMs);
     server.on("error", (error) => {
@@ -429,6 +568,8 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const allowFile = process.env.EGRESS_ALLOW_FILE ?? "/run/mindstone-egress/allow.json";
   const port = Number(process.env.EGRESS_PORT ?? 3128);
   const upstreamNames = process.env.MINDSTONE_EGRESS_UPSTREAM_NAMES === "1";
-  await startProxy({ port, allowFile, upstream, upstreamNames });
+  // Per-agent mode: the sandbox manager's network map, read-only here. Used only while the allow-list file is version 2.
+  const networkMapFile = process.env.MINDSTONE_EGRESS_NETWORK_MAP ?? "/run/mindstone-egress-map/networks.json";
+  await startProxy({ port, allowFile, networkMapFile, upstream, upstreamNames });
   log({ event: "started", port, allowFile, upstream: upstream ? `${upstream.host}:${upstream.port}` : undefined, upstreamNames: upstream ? upstreamNames : undefined });
 }
