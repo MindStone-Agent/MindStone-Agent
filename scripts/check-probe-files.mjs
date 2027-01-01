@@ -26,8 +26,9 @@
 //     preamble          the preamble every question of the Definition starts with, removed from one question;
 //     question-body     one question's own text after the preamble replaced by `to`;
 //     isolate           one question asked in a request of its own;
-//     state-add         only one question kept, one state key (`end`, computed by code: statedEnd) added to what it
-//                       needs, and one sentence about it added to its instructions;
+//     state-add         only one question kept, one state key (`end`) added to what it needs, and one sentence about
+//                       it added to its instructions; no code computes `end` (statedEnd was removed), so the runner
+//                       never asks such a condition;
 //   built items:
 //     anchor            a pair of DEV notes word for word: the same note twice (anchor-identical) or notes of two
 //                       different DEV cases (anchor-unrelated);
@@ -51,7 +52,7 @@ export const DEFINITION_KINDS = Object.freeze(["instruction-span", "preamble", "
 /** Kinds that change how a question is asked, not its words: their verdict is "structure", never a wording cue. */
 export const STRUCTURE_KINDS = PROBE_STRUCTURE_KINDS;
 export const ANCHOR_KINDS = Object.freeze(["anchor-identical", "anchor-unrelated"]);
-/** The state keys a state-add condition can add, each computed by code from the case (never written in a file). */
+/** The state keys a state-add condition can name (never written in a file). No code computes `end`, so it isn't asked. */
 export const STATE_ADD_KEYS = Object.freeze(["end"]);
 const RESERVED_CONDITIONS = ["replay", "placebo"];
 
@@ -217,7 +218,7 @@ export function definitionFootprintProblem(condition, definition) {
     case "isolate":
       return q.isolated ? "isolate names a question already asked alone" : "";
     case "state-add":
-      if (!STATE_ADD_KEYS.includes(condition.key)) return `state-add adds one of ${STATE_ADD_KEYS.join(", ")}, computed by code`;
+      if (!STATE_ADD_KEYS.includes(condition.key)) return `state-add adds one of ${STATE_ADD_KEYS.join(", ")}`;
       if (q.needs.includes(condition.key)) return "state-add's key is already in what the question needs";
       if (typeof condition.sentence !== "string" || !/[.?]$/.test(condition.sentence.trim()) || innerBoundary(condition.sentence)) return "state-add adds one sentence";
       return "";

@@ -683,6 +683,10 @@ export const CUE_REVERSE_MAX = 0.05;
 export const CUE_MIN_CASES = 3;
 /** Kinds that change how a question is asked, not its words: their verdict is "structure", never a wording cue. */
 export const PROBE_STRUCTURE_KINDS = Object.freeze(["isolate", "state-add"]);
+/** Why a condition that adds a stated end is never asked: no code computes a stated end (statedEnd was removed). */
+export const PROBE_NO_STATED_END = "not asked: no stated ends (statedEnd removed)";
+/** Whether a condition is asked at all: one that adds the state key `end` isn't, since nothing computes an end. */
+export const probeConditionAsked = (condition) => !(condition?.kind === "state-add" && condition?.key === "end");
 /** Floating-point slack on the thresholds, so a value exactly at a threshold counts as meeting it. */
 const CUE_EPS = 1e-9;
 
@@ -758,7 +762,8 @@ export function probeControls(file, passes, firstAnswers) {
  * The verdict is "proven" when every line holds, "not proven" otherwise, "void" when the replays fail, "inconclusive"
  * when too many items are void, and "structure" for a kind that changes how a question is asked (isolate, state-add):
  * its numbers are printed, but it proves no wording cue. A condition the file marks `diagnostic` has its numbers
- * printed and never a verdict ("diagnostic"). `caseOf(item, condition)` gives the case the condition asked (the base,
+ * printed and never a verdict ("diagnostic"). A condition that adds a stated end is never asked, so it gets n 0, no
+ * numbers and the verdict "not asked" (PROBE_NO_STATED_END). `caseOf(item, condition)` gives the case the condition asked (the base,
  * or the item's edited case); `definition` and `core` read answers at the first measurement's bands.
  */
 export function provenCue(file, passes, firstAnswers, { caseOf, definition, core }) {
@@ -772,6 +777,11 @@ export function provenCue(file, passes, firstAnswers, { caseOf, definition, core
   };
   const out = [];
   for (const condition of file.conditions.filter((c) => c.kind !== "anchor" && c.kind !== "capability")) {
+    // A condition that is never asked has no numbers and no verdict (and nothing is divided by its zero cases).
+    if (!probeConditionAsked(condition)) {
+      out.push({ condition: condition.name, kind: condition.kind, n: 0, hits: 0, flips: null, reverse: 0, lines: {}, verdict: "not asked", reason: PROBE_NO_STATED_END, rows: [] });
+      continue;
+    }
     const items = file.items.filter((i) => i.base && !controls.voids.has(i.id) && first?.items?.[i.id]?.[condition.name]?.answers);
     let hits = 0;
     let flips = 0;

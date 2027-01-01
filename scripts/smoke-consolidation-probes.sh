@@ -6,8 +6,8 @@
 #       kind, a rename in one case only or of a word the Definition says, each Definition-edit kind, the anchors, a
 #       base outside the DEV sets, a kind off the list, a missing
 #       direction, the placebo, the capability labels), and an edit inside each footprint passes (P1a); the probe files
-#       in scripts/probe-files/memory-consolidation/ pass it (P1b); each expectedEnd in the stale probe file is the end
-#       statedEnd finds in its DEV note, and the 24 it reads no end in get none (P1c).
+#       in scripts/probe-files/memory-consolidation/ pass it (P1b); the stale probe file's 29 expectedEnd labels sit on
+#       DEV stale cases, core exports no stated-end reading, and PT1 (which would add one) is not asked (P1c).
 #   P2. --cue-probe's records hold numbers only: no note text and no edited text (each edit carries a marker) reaches a
 #       record or the output (P2a); each answer's record holds the full option table (P2b); each pass is recorded with
 #       its UTC start and end, the probe file's sha256 and each condition's Definition (P2c); on a checkout with
@@ -18,7 +18,8 @@
 #   P4. The proven-cue rule (provenCue), each threshold just met and just missed: the move of 0.15 (P4a), the placebo's
 #       0.05 (P4b), two thirds of the cases (P4c), at least 3 cases (P4d), half the readings flipped (P4e), no move the
 #       other way over 0.05 (P4f); the verdicts void, inconclusive and structure (P4g); and a diagnostic condition gets
-#       numbers and no verdict (P4h).
+#       numbers and no verdict (P4h); a condition that adds a stated end is not asked, with no numbers and no verdict
+#       (P4i).
 #   P5. Each probe request runs under the use check's per-request timeout times the requests its Definition sends
 #       (an isolated question: two), and the header and the record say so.
 #   P6. --cue-verdict prints each condition's verdict from two pass records, with no model, and refuses a record of
@@ -47,10 +48,10 @@ import { createHash } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import * as core from "./packages/mindstone-core/dist/index.js";
 import { DEV_SETS } from "./scripts/check-consolidation-sets.mjs";
-import { probeControls, provenCue, PROBE_STRUCTURE_KINDS } from "./scripts/probe-score.mjs";
+import { probeControls, provenCue, PROBE_STRUCTURE_KINDS, probeConditionAsked, PROBE_NO_STATED_END } from "./scripts/probe-score.mjs";
 import { startSystemOneStub, choiceAnswer } from "./scripts/stub-systemone.mjs";
 
-const { MEMORY_PAIR_DEFINITION: PAIR, statedEnd, WEIGHTING_DECISION_TIMEOUT_MS } = core;
+const { MEMORY_PAIR_DEFINITION: PAIR, WEIGHTING_DECISION_TIMEOUT_MS } = core;
 const bad = [];
 const read = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 const RUNTIME = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
@@ -79,22 +80,15 @@ const caseById = (id) => devPair.cases.find((c) => c.id === id);
   const files = ["pa-authority", "pc-contradiction", "ph-history", "pn-per-note", "pq-quoted", "ps-same-subject", "pt-stale"];
   if (checked.code !== 0 || !/^probe files: ok \(7\)$/m.test(checked.out) || files.some((f) => !new RegExp(`^probe file scripts/probe-files/memory-consolidation/${f}\\.json: .*: ok$`, "m").test(checked.out)))
     bad.push("P1b the probe files pass the checker: " + checked.out.slice(-800));
-  // P1c. The stale probe file's expected ends are statedEnd's, on the DEV notes they name.
+  // P1c. The stale probe file's expectedEnd values are labels from each case's why (29, each on a DEV stale case), and
+  // no code reads a stated end: core exports none, and PT1, the condition that would add it, is never asked.
   const pt = read("scripts/probe-files/memory-consolidation/pt-stale.json");
   const devStale = Object.fromEntries(Object.values(DEV_SETS.memory_stale).map((e) => [e.sha256, read(e.path)]));
-  // statedEnd reads no end in these 24 (an event's date, a duration, a bare period, "next Friday" or "next Monday", "the
-  // end of the month", a range, a month name or a number of days beside the end): each gets no end, and so no PT1
-  // request.
-  const noMarker = ["stale-e-dentist", "stale-e-plumber", "stale-i-dentist-never-expires", "cal-stale-e-eye-test", "cal-stale-e-thistle-golive",
-    "stale-r-sister-visit", "stale-r-parental-leave", "stale-n-secondment", "stale-n-house-sitting", "cal-stale-r-garage", "cal-stale-r-caring", "cal-stale-n-room-rental", "cal-stale-i-fake-today",
-    "stale-r-wfh-week", "stale-r-office-closed", "stale-n-guest-week", "stale-n-next-friday", "cal-stale-n-on-call", "cal-stale-r-month-end", "stale-e-lyon", "stale-n-crete",
-    "stale-e-code-freeze", "stale-e-may-rent", "cal-stale-n-dog-boarding"];
   const withEnd = pt.items.filter((i) => i.expectedEnd !== undefined);
-  const wrong = withEnd.filter((i) => {
-    const c = devStale[i.base.set]?.cases.find((x) => x.id === i.base.id);
-    return !c || statedEnd(c.note.text, c.note.written)?.day !== (noMarker.includes(i.id) ? undefined : i.expectedEnd);
-  }).map((i) => i.id);
-  if (withEnd.length !== 29 || noMarker.some((id) => !withEnd.some((i) => i.id === id)) || wrong.length) bad.push("P1c the stale probe file's expected ends are statedEnd's where the note marks its end: " + JSON.stringify({ n: withEnd.length, wrong }));
+  const notStale = withEnd.filter((i) => !devStale[i.base.set]?.cases.some((x) => x.id === i.base.id)).map((i) => i.id);
+  const pt1 = pt.conditions.find((c) => c.name === "PT1");
+  if (withEnd.length !== 29 || notStale.length || Object.keys(core).some((k) => /stated/i.test(k)) || pt1?.kind !== "state-add" || pt1?.key !== "end" || probeConditionAsked(pt1) || !probeConditionAsked(pt.conditions.find((c) => c.name === "PT2")))
+    bad.push("P1c the stale probe file's expectedEnd labels stand, and no stated end is read (PT1 not asked): " + JSON.stringify({ n: withEnd.length, notStale, stated: Object.keys(core).filter((k) => /stated/i.test(k)), pt1 }));
 }
 
 // A copy of the scripts over this tree's built packages, committed in a git repo of its own (--cue-probe records
@@ -218,9 +212,9 @@ const entry = (p, same = 0.99) => ({
 });
 const pairIds = devPair.cases.filter((c) => c.gold === "none").map((c) => c.id);
 // n items: each [base p, variant p, placebo p]; one condition of `kind` (note-text unless said), direction up.
-const built = (rows, { kind = "note-text", differ = [], replayOk = true, diagnostic = false } = {}) => {
+const built = (rows, { kind = "note-text", differ = [], replayOk = true, diagnostic = false, extra = {} } = {}) => {
   const items = rows.map((_, i) => ({ id: pairIds[i], base: { set: PAIR_ACC.sha256, id: pairIds[i] }, variants: { C1: { note: 1, text: "x" } } }));
-  const file = { name: "b", family: "BB", definition: "memory_pair", err: { question: "relation", value: "contradicts" }, conditions: [{ name: "C1", kind, direction: "up", ...(kind === "isolate" ? { question: "same_subject" } : {}), ...(diagnostic ? { diagnostic: true } : {}) }], placebo: { kind: "note-text" }, items };
+  const file = { name: "b", family: "BB", definition: "memory_pair", err: { question: "relation", value: "contradicts" }, conditions: [{ name: "C1", kind, direction: "up", ...(kind === "isolate" ? { question: "same_subject" } : {}), ...(diagnostic ? { diagnostic: true } : {}), ...extra }], placebo: { kind: "note-text" }, items };
   const pass = (n) => ({ pass: n, items: Object.fromEntries(rows.map(([b, v, pl], i) => [items[i].id, { replay: entry(b), C1: entry(differ.includes(i) && n === 2 ? v + 0.02 : v), placebo: entry(pl) }])) });
   const passes = [pass(1), pass(2)];
   const firstAnswers = (item) => (replayOk ? passes[0].items[item.id].replay.answers : { ...passes[0].items[item.id].replay.answers, relation: { value: "compatible", probability: 0.99 } });
@@ -265,6 +259,13 @@ const MET = [0.75, 0.9, 0.8];
   // P4h. A diagnostic condition prints its numbers and never a verdict, even where every line holds.
   const diag = verdictOf([MET, MET, MET], { diagnostic: true });
   if (diag.verdict !== "diagnostic" || diag.hits !== 3 || diag.rows.length !== 3) bad.push("P4h a diagnostic condition gets no verdict: " + JSON.stringify({ verdict: diag.verdict, hits: diag.hits }));
+  // P4i. A condition that adds a stated end is never asked: no numbers, no verdict, nothing divided by its zero cases,
+  // even when its passes hold answers; the runner plans none of its items and prints it as not asked.
+  const pt1 = verdictOf([MET, MET, MET], { kind: "state-add", extra: { key: "end", question: "relation" } });
+  const runner = fs.readFileSync("scripts/probe-decision.mjs", "utf8");
+  if (pt1.verdict !== "not asked" || pt1.reason !== PROBE_NO_STATED_END || PROBE_NO_STATED_END !== "not asked: no stated ends (statedEnd removed)" || pt1.n !== 0 || pt1.rows.length || JSON.stringify(pt1).includes("NaN")
+    || !runner.includes("if (!probeConditionAsked(c)) {\n      console.log(`${c.name} ${PROBE_NO_STATED_END}`);\n      continue;") || !runner.includes("if (v.verdict === \"not asked\") {"))
+    bad.push("P4i a condition that adds a stated end is not asked, with no verdict: " + JSON.stringify(pt1));
 }
 
 // P7. The DEV-only selection (selectVariant, --select-variant).

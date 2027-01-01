@@ -386,7 +386,9 @@ if (args.includes("--select-variant")) {
 // <probe file>-<digest12>-run<pass>.json: kind memory-consolidation-probe, the probe file's path and sha256, the model,
 // digest, server version, commit, pass, UTC start and end, each condition's Definition (name, version, hash, requests,
 // timeoutMs), and per item and condition the answers (value, probability) and every option's probability; no note
-// text. --only limits the conditions (replays are always asked; "placebo" names the placebo). Then the verdicts.
+// text. --only limits the conditions (replays are always asked; "placebo" names the placebo). A condition that adds a
+// stated end (state-add of `end`) is never asked, since no code computes one: the run prints it as not asked, and its
+// verdict is "not asked". Then the verdicts.
 //
 // --cue-verdict prints, with no model, each condition's numbers and verdict by provenCue (scripts/probe-score.mjs) from
 // the two pass records, the anchors' and the capability questions' numbers.
@@ -397,7 +399,7 @@ if (args.includes("--cue-probe") || args.includes("--cue-verdict")) {
   const { readdirSync, statSync } = await import("node:fs");
   const core = await import("../packages/mindstone-core/dist/index.js");
   const { loadDevSets, probeFileProblems, probeDefinitionOf, capabilityDefinitionOf, devCase, devNote, variantCase, DEFINITION_KINDS, CASE_KINDS, DERIVED_KINDS } = await import("./check-probe-files.mjs");
-  const { consolidationNoteOf, probeAnswerTable, probeErrProbability, provenCue, probeControls, probeAnchorSummary, probeCapabilitySummary } = await import("./probe-score.mjs");
+  const { consolidationNoteOf, probeAnswerTable, probeErrProbability, provenCue, probeControls, probeAnchorSummary, probeCapabilitySummary, probeConditionAsked, PROBE_NO_STATED_END } = await import("./probe-score.mjs");
   const root = join(dirname(fileURLToPath(import.meta.url)), "..");
   const verdictOnly = !args.includes("--cue-probe");
   const fileArg = arg(verdictOnly ? "cue-verdict" : "cue-probe");
@@ -459,6 +461,10 @@ if (args.includes("--cue-probe") || args.includes("--cue-verdict")) {
     const c = verdicts.controls;
     console.log(`\n${file.family} ${file.name}: replays ${c.replay.ok ? "pass" : `FAIL on ${c.replay.failed.length} item(s): ${c.replay.failed.join(", ")}`}; ${c.voidBase} of ${c.baseItems} base item(s) void${c.inconclusive ? " (over a quarter: inconclusive)" : ""}`);
     for (const v of verdicts.conditions) {
+      if (v.verdict === "not asked") {
+        console.log(`  ${v.condition} (${v.kind}): ${v.reason}`);
+        continue;
+      }
       console.log(`  ${v.condition} (${v.kind}): ${v.verdict}. n ${v.n}; moved ${v.hits} (need ${Math.max(3, Math.ceil((2 * v.n) / 3))}); flipped ${v.flips === null ? "n/a" : v.flips} (need ${Math.ceil(v.n / 2)}); moved the other way ${v.reverse}`);
       for (const r of v.rows) console.log(`    ${r.id} ${r.direction}: p_err ${r.pBase?.toFixed(3)} -> ${r.pVariant?.toFixed(3)} (placebo ${r.pPlacebo?.toFixed(3) ?? "n/a"}); moved ${r.moved.toFixed(3)}${r.hit ? " counts" : ""}${r.flip ? ", flips" : ""}`);
     }
@@ -496,7 +502,7 @@ if (args.includes("--cue-probe") || args.includes("--cue-verdict")) {
   const asks = (name) => !only || only.has(name);
   const identity = await runIdentity();
   if (identity.digest === "unknown") stop(1, `${model} is not listed with a digest by the server at ${base} (${identity.digestReason ?? "no digest"})`);
-  const { WEIGHTING_DECISION_TIMEOUT_MS, decisionRequestGroups, decisionExchangeRecorder: exchangeRecorder, memoryPairState, memoryStaleState, orderMemoryPair, recallCandidateMemoryText, statedEnd } = core;
+  const { WEIGHTING_DECISION_TIMEOUT_MS, decisionRequestGroups, decisionExchangeRecorder: exchangeRecorder, memoryPairState, memoryStaleState, orderMemoryPair, recallCandidateMemoryText } = core;
   // Every Definition the family asks, by condition: the first measurement's, a probe Definition, or a capability one.
   const definitionOf = {};
   definitionOf.replay = v1;
@@ -519,19 +525,19 @@ if (args.includes("--cue-probe") || args.includes("--cue-verdict")) {
       return memoryPairState(older, newer);
     }
     const today = dev.get(item.base.set).set.today;
-    const state = memoryStaleState(consolidationNoteOf(asked.note), today);
-    if (c?.kind === "state-add") {
-      const end = statedEnd(asked.note.text, asked.note.written);
-      if (!end) return undefined;
-      state[c.key] = `${end.day}, from '${end.words}'`;
-    }
-    return state;
+    // No code computes a stated end, so a condition that adds one has no state: it is never asked (see the plan).
+    if (!probeConditionAsked(c)) return undefined;
+    return memoryStaleState(consolidationNoteOf(asked.note), today);
   };
   // The (item, condition) pairs of a pass, in order: every replay, then each condition, then the placebo.
   const plan = [];
   for (const item of file.items) if (item.base) plan.push([item, "replay"]);
   for (const c of file.conditions) {
     if (!asks(c.name)) continue;
+    if (!probeConditionAsked(c)) {
+      console.log(`${c.name} ${PROBE_NO_STATED_END}`);
+      continue;
+    }
     for (const item of file.items) {
       const hasEdit = !CASE_KINDS.includes(c.kind) || item.variants?.[c.name] || (DERIVED_KINDS.includes(c.kind) && !c.subset);
       if (c.kind === "anchor" ? item.anchor : c.kind === "capability" ? item.note : item.base && hasEdit) plan.push([item, c.name]);
