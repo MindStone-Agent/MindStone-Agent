@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Mutation check for the agent defaults (#902): the build lines every turn is told, and the .html download. Each rule
+# Mutation check for the agent defaults (#902): the build lines a Console turn is told (and no other surface is), and
+# the .html download. Each rule
 # is broken in a copy of the tree, the copy is built, and the smoke named for that mutant must fail on the check named
 # for it (its text in the smoke's output; a failure on some other check is not a kill):
 #   - tools-statement: scripts/smoke-tools-statement.sh (binds base+49 and base+50)
@@ -33,7 +34,7 @@ build() { (cd "${WORK}/tree" && npm run build:mindstone -- --force >"${WORK}/bui
 run_smoke() {
   local script pass
   case "$1" in
-    tools-statement) script=smoke-tools-statement.sh; pass="PASS: every turn is told to build the working thing" ;;
+    tools-statement) script=smoke-tools-statement.sh; pass="PASS: every Console turn is told to build the working thing" ;;
     files) script=smoke-files.sh; pass="Files out smoke test passed." ;;
     *) echo "unknown smoke $1" >&2; return 2 ;;
   esac
@@ -50,7 +51,8 @@ if ! anchors_only; then
 fi
 
 # name | smoke | the check that must fail (text in the smoke's output) | file | text to find (exactly once; \n is a line
-# break and {PIPE} is a "|", in both the text and its replacement) | replacement
+# break and {PIPE} is a "|", in both the text and its replacement; {AND} separates several edits of the file, each found
+# exactly once) | replacement (the same number of {AND} parts)
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
 a turn with tools gets no build lines|tools-statement|B1 every turn is told to build the working thing, once: the sandbox's tools|packages/mindstone-gateway/src/pi-tools-statement-extension.ts|    // #902: with file tools the agent still answered with a text table; a Console turn with tools gets the build lines.\n    ...(options.build === true ? buildLines(names) : []),\n|
@@ -70,6 +72,7 @@ a channel turn with no tools gets the build lines|tools-statement|B9 a turn that
 a Console turn loses them (the route drops the mark)|tools-statement|B4 live: a regular user turn is not told to give one page in the reply|packages/mindstone-gateway/src/index.ts|paths: agentPaths, consoleTurn: isConsoleTurn(input.metadata) });|paths: agentPaths, consoleTurn: false });
 a Console turn loses them (the runner options drop it)|tools-statement|B10 a Console turn's runner isn't told it is one|packages/mindstone-gateway/src/index.ts|  if (turn?.consoleTurn === true) options.consoleTurn = true;\n|
 a Console turn loses them (the extension isn't told)|tools-statement|B4 live: a regular user turn is not told to give one page in the reply|packages/mindstone-gateway/src/pi-session-executor.ts|, ...(options.consoleTurn === true ? { build: true } : {}) })|, ...({}) })
+the Console mark is set in another entry point|tools-statement|B11 the Console turn mark is set somewhere other than the Console entry point|packages/mindstone-gateway/src/index.ts|    ...(forwarded.userId && roleHeaderSent ? { [CONSOLE_TURN_METADATA_KEY]: CONSOLE_TURN_TOKEN } : {}),\n{AND}      metadata: { source: "gateway-rpc", method: "chat.send", threadId: stringParam(params.threadId) },|{AND}      metadata: { source: "gateway-rpc", method: "chat.send", threadId: stringParam(params.threadId), [CONSOLE_TURN_METADATA_KEY]: CONSOLE_TURN_TOKEN },
 every request is marked as the Console's|tools-statement|B12 live: a turn that is not the Console gets the build lines|packages/mindstone-gateway/src/index.ts|    ...(forwarded.userId && roleHeaderSent ? { [CONSOLE_TURN_METADATA_KEY]: CONSOLE_TURN_TOKEN } : {}),|    ...({ [CONSOLE_TURN_METADATA_KEY]: CONSOLE_TURN_TOKEN }),
 the build lines come before the when-to-use lines|tools-statement|B1 the build lines come after the when-to-use lines|packages/mindstone-gateway/src/pi-tools-statement-extension.ts|    ...whenToUse(names),\n    // #902: with file tools|    ...buildLines(names),\n    ...whenToUse(names),\n    // #902: with file tools
 the build lines grow without a cap|tools-statement|B6 the build lines are two lines of at most 720 characters|packages/mindstone-gateway/src/pi-tools-statement-extension.ts|export const BUILD_PATH_LINE = "Then tell the user where you saved it.";|export const BUILD_PATH_LINE = "Then tell the user where you saved it, the full path, the file name, its size, what it holds, how to open it, how to move it to another folder, how to share it with someone else, and what to do when it won't open in the browser they use.";
@@ -94,11 +97,16 @@ while IFS='|' read -r name smoke expect file find replace; do
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import sys
 unescape = lambda text: text.replace("\\n", "\n").replace("{PIPE}", "|")
-path, find, replace = sys.argv[1], unescape(sys.argv[2]), unescape(sys.argv[3])
+# {AND} separates several edits of the same file, each found exactly once.
+path, finds, replaces = sys.argv[1], sys.argv[2].split("{AND}"), sys.argv[3].split("{AND}")
+if len(finds) != len(replaces):
+    sys.exit("the find and replace parts differ in number")
 text = open(path).read()
-if text.count(find) != 1:
-    sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
-open(path, "w").write(text.replace(find, replace))
+for find, replace in zip(map(unescape, finds), map(unescape, replaces)):
+    if text.count(find) != 1:
+        sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
+    text = text.replace(find, replace)
+open(path, "w").write(text)
 PY
   then
     if anchors_only; then anchors_stale "${name}" "text not found once"; continue; fi
