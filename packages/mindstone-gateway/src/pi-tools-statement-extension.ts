@@ -89,6 +89,36 @@ export const PI_OTHER_TOOLS_LINE = "In addition to the tools above, you may have
 /** A tool name as it may be shown to the model: the characters providers accept, at most 64. */
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 
+/**
+ * Build the usable thing (#902): when the user asks for something they'll use, the agent makes the working thing
+ * instead of describing it. What it makes depends on the turn's tools: with write, one self-contained file it checks
+ * (and shares, with share_file); without write (no tools, or a User agent's memory and todo tools), one
+ * self-contained HTML page in the reply. Every pi-session turn gets one of the two, the owner's and a User agent's
+ * alike. The wording names no test case: its examples are kinds of things, not the litmus's task.
+ */
+export const BUILD_TRIGGER =
+  "When the user asks you to create something they'll use (a tracker, schedule, checklist, calculator, form, game), build the working thing, not a description of it.";
+/** With write: the file. */
+export const BUILD_FILE_LINE =
+  "Write it as one self-contained file: an interactive HTML page when it is meant to be clicked or filled in, with its CSS and script inside it and nothing loaded from outside. Run what you can to check it.";
+/** With write and share_file: how it reaches the user. */
+export const BUILD_SHARE_LINE = "Then give it to the user with share_file.";
+/** With write but no share_file (tools on the server): the user is told where it is. */
+export const BUILD_PATH_LINE = "Then tell the user where you saved it.";
+/** Without write: the page goes in the reply. */
+export const BUILD_INLINE_LINE =
+  "Give one complete, self-contained HTML page in a single ```html block in your reply (its CSS and script inside it, nothing loaded from outside), then one line on saving it as a .html file and opening it in a browser.";
+/** Every turn: fill gaps in the thing rather than asking, and no text version in its place. */
+export const BUILD_ASK_LINE = "Leave details the user didn't give (names, sizes) editable in it instead of asking first, and don't answer with a text version instead.";
+/** Every turn: a short reply, and checked facts. */
+export const BUILD_REPLY_LINE = "Keep the reply short: what you made and how to use it, not the steps you took. Check counts, arithmetic and rules before you state them.";
+
+/** The build lines for a turn with these (already stated) tool names. */
+export function buildLines(names: readonly string[]): string[] {
+  const made = names.includes("write") ? [BUILD_FILE_LINE, names.includes("share_file") ? BUILD_SHARE_LINE : BUILD_PATH_LINE] : [BUILD_INLINE_LINE];
+  return [[BUILD_TRIGGER, ...made].join(" "), [BUILD_ASK_LINE, BUILD_REPLY_LINE].join(" ")];
+}
+
 /** The tools as they are named in the statement: valid names, once each, sorted. */
 export function statedToolNames(tools: readonly string[]): string[] {
   return [...new Set(tools.filter((name) => TOOL_NAME.test(name)))].sort();
@@ -101,6 +131,8 @@ export function toolsStatement(tools: readonly string[], options: ToolsStatement
     return [
       "You have no tools in this conversation: no shell, no file access, no web access, nothing to call.",
       "Do not try to call a tool, and do not write as if you had run one. Answer questions as usual, from what you know.",
+      // #902: without tools the agent answered a request for something to use with a text table.
+      ...buildLines(names),
       // Without this the agent answered "Who are you?" and "Hi!" with its tool setup.
       "Bring up a limit only when the user asks for something that needs it. Otherwise, including when asked what you can do or who you are, don't mention tools, access or setup.",
       options.owner !== false
@@ -120,6 +152,8 @@ export function toolsStatement(tools: readonly string[], options: ToolsStatement
     "If a request needs a tool that is not in this list, say so in a sentence; an administrator of this MindStone install decides which tools a conversation has.",
     ...(options.owner !== false ? offToolsLines(options.off) : []),
     ...whenToUse(names),
+    // #902: with file tools the agent still answered with a text table; every turn with tools gets the build lines.
+    ...buildLines(names),
   ].join("\n");
 }
 
@@ -137,10 +171,10 @@ export const TOOL_WHEN_TO_USE: Readonly<Record<string, string>> = {
     "search when the user asks about a topic the knowledge bases cover (the tool's description names them). Not for general knowledge or things about the owner (memory search).",
   delegate:
     "hand off self-contained work (research, a long draft, parallel parts); do quick requests yourself. Treat its result as a hypothesis: re-check it before stating it as fact.",
-  share_file: "give the user a sandbox file when they want a file or download (a report, a deck, an archive).",
+  share_file: "give the user a sandbox file when they want a file or download (a report, a deck, an archive), or when you built something for them.",
   bash: "run a command when the work needs one (compute, inspect or change files); not for what you can answer yourself.",
   read: "read a file when the answer depends on what it says.",
-  write: "create or fully replace a file when the user wants one or the work needs it.",
+  write: "create or fully replace a file when the user wants one, the work needs it, or they ask you to create something they'll use.",
   edit: "change part of an existing file; read it first.",
   web_search:
     "search the web for anything current or that may have changed (news, prices, versions, events), or when asked to look something up; not for stable knowledge. Cite the URLs you used.",

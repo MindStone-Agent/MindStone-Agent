@@ -13,6 +13,8 @@
 #   - a hostile name and type: kept as a plain .bin served as application/octet-stream
 #   - a .json file (#426): keeps its name and downloads as application/json, an attachment with nosniff;
 #     json elsewhere in a name (a.json.exe, x.jsonp) still gets .bin
+#   - a .html page (#902): keeps its name and downloads as text/html, only as an attachment with nosniff, the
+#     sandbox CSP and no-store; html elsewhere in a name, and .htm, .xhtml, .shtml, .svg, .xml, .mhtml, get .bin
 # Binds gateway port base+56 and a stub MCP server on base+57. Synthetic data only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,7 +38,7 @@ export FILES_SMOKE_ADMIN_TOKEN="files-smoke-admin-token"
 export MINDSTONE_ENTERPRISE_PRIVATE_HOSTS=1
 cd "${PROJECT_ROOT}"
 echo "== Files out smoke test =="
-npm run build:mindstone >/dev/null
+if [[ "${SMOKE_SKIP_BUILD:-}" != "1" ]]; then npm run build:mindstone >/dev/null; fi
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
 DATA="${TEMP_RUNTIME}/mindstone"
 export DATA
@@ -58,7 +60,7 @@ const eq = (got, want, label) => { if (got !== want) bad.push(`${label}: ${JSON.
 eq(sanitizeFileName("file:///quarterly-update.pptx"), "quarterly-update.pptx", "a file uri");
 eq(sanitizeFileName("../../etc/passwd"), "passwd.bin", "a path climbing out");
 eq(sanitizeFileName("C:\\Users\\x\\report.PDF"), "report.pdf", "a Windows path, upper-case extension");
-eq(sanitizeFileName("evil.html"), "evil.html.bin", "an extension outside the list");
+eq(sanitizeFileName("evil.svg"), "evil.svg.bin", "an extension outside the list");
 eq(sanitizeFileName("deck.pptx.exe"), "deck.pptx.exe.bin", "a double extension");
 eq(sanitizeFileName("a\u0000b\u202e\nc.txt"), "abc.txt", "control and format characters");
 eq(sanitizeFileName(".bashrc"), "bashrc.bin", "a dot file");
@@ -86,6 +88,14 @@ eq(sanitizeFileName("a.json.exe"), "a.json.exe.bin", "json before another extens
 eq(servedType(sanitizeFileName("a.json.exe")), "application/octet-stream", "and is served as octet-stream (#426)");
 eq(sanitizeFileName("x.jsonp"), "x.jsonp.bin", "an extension that only starts with json still gets .bin (#426)");
 eq(sanitizeFileName("payload.js"), "payload.js.bin", "a script still gets .bin (#426)");
+// #902: a page the agent built keeps its .html name and is served as text/html, as an attachment like the rest;
+// html anywhere else in a name, and the other page types, widen nothing.
+eq(sanitizeFileName("planner.html"), "planner.html", "a .html name is kept (#902)");
+eq(sanitizeFileName("file:///workspace/Planner.HTML"), "Planner.html", "a .html path, upper-case extension (#902)");
+eq(servedType("planner.html"), "text/html", "html type (#902)");
+eq(contentDisposition("planner.html"), "attachment; filename=\"planner.html\"; filename*=UTF-8''planner.html", "a .html file is an attachment (#902)");
+eq(sanitizeFileName("planner.html.exe"), "planner.html.exe.bin", "html before another extension still gets .bin (#902)");
+for (const other of ["a.htm", "a.xhtml", "a.shtml", "a.svg", "a.xml", "a.mhtml"]) eq(sanitizeFileName(other), other + ".bin", "another page type still gets .bin (#902): " + other);
 const dir = mkdtempSync(join(tmpdir(), "files-store-"));
 const src = { kind: "mcp", server: "s", tool: "t" };
 const short = storeFileBytes({ dataDir: dir, name: "a.txt", bytes: Buffer.from("hello"), source: src, ttlHours: 1 / 3600, maxBytes: 100 });
@@ -366,6 +376,22 @@ cmp -s "${TEMP_RUNTIME}/download.json" <(node -e 'process.stdout.write(Buffer.fr
 [[ "$(header content-disposition)" == "attachment; filename=\"scenario.json\"; filename*=UTF-8''scenario.json" ]] || fail "a .json file's content-disposition (#426): $(header content-disposition)"
 [[ "$(header x-content-type-options)" == "nosniff" ]] || fail "a .json file: nosniff"
 [[ "$(header content-security-policy)" == "sandbox; default-src 'none'" ]] || fail "a .json file's csp: $(header content-security-policy)"
+# A .html page (#902), stored the way share_file stores one: its own name and text/html, but only ever an
+# attachment with nosniff, the sandbox CSP and no caching, so a browser saves it and never runs it here.
+HTML_ID="$(node --input-type=module -e '
+import { storeFileBytes } from "./packages/mindstone-gateway/dist/file-store.js";
+const page = "<!doctype html><title>x</title><script>document.title=\"ran\"</script><p>planner</p>\n";
+process.stdout.write(storeFileBytes({ dataDir: process.env.DATA, name: "file:///workspace/planner.html", bytes: Buffer.from(page), source: { kind: "sandbox", path: "/workspace/planner.html" }, ttlHours: 1, maxBytes: 1024 * 1024 }).id);')"
+[[ "${HTML_ID}" =~ ^[0-9a-f]{32}$ ]] || fail "the .html page was not stored (#902): ${HTML_ID}"
+HDRS="${TEMP_RUNTIME}/html-headers.txt"
+code="$(curl -s -D "${HDRS}" -o "${TEMP_RUNTIME}/download.html" -w '%{http_code}' "${ADMIN[@]}" "${BASE}/admin/files/${HTML_ID}")"
+expect "${code}" 200 "the .html download (#902)"
+grep -q '<p>planner</p>' "${TEMP_RUNTIME}/download.html" || fail "the .html download isn't the stored bytes (#902)"
+[[ "$(header content-type)" == "text/html" ]] || fail "a .html file's content-type (#902): $(header content-type)"
+[[ "$(header content-disposition)" == "attachment; filename=\"planner.html\"; filename*=UTF-8''planner.html" ]] || fail "a .html file's content-disposition (#902): $(header content-disposition)"
+[[ "$(header x-content-type-options)" == "nosniff" ]] || fail "a .html file: nosniff (#902)"
+[[ "$(header content-security-policy)" == "sandbox; default-src 'none'" ]] || fail "a .html file's csp (#902): $(header content-security-policy)"
+[[ "$(header cache-control)" == "no-store" ]] || fail "a .html file: cache-control (#902)"
 # The admin credential is needed; unknown and malformed ids are 404.
 code="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${FILES_SMOKE_TOKEN}" "${BASE}/admin/files/${ID}")"
 [[ "${code}" == 401 || "${code}" == 403 ]] || fail "the gateway token alone should not download (got ${code})"
@@ -407,6 +433,6 @@ const out = (await tools.get("mcp_files_four").execute("c", {})).content[0].text
 if (attempts !== 3 || !/1 more file was returned and not kept: this turn has already handled 3 files/.test(out)) { console.error(`attempts ${attempts}: ${out}`); process.exit(1); }
 console.log("ok: a failed store counts against the turn's 3");
 NODE
-echo "ok: the download is the stored bytes as an attachment (allow-list type, nosniff, sandbox CSP, no-store), audited; a .json file keeps its name and type; it needs the admin credential; unknown, malformed and expired ids are 404"
+echo "ok: the download is the stored bytes as an attachment (allow-list type, nosniff, sandbox CSP, no-store), audited; a .json file keeps its name and type; a .html page keeps its name and text/html, only as an attachment; it needs the admin credential; unknown, malformed and expired ids are 404"
 
 echo "Files out smoke test passed."

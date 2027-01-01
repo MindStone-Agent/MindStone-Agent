@@ -9,6 +9,8 @@
 #   - with no tools, the agent is told to bring up a limit only when a request needs it
 #   - the statement is built from the session's real tool list
 #   - each known tool of the turn, and only those, gets a short when-to-use line (#342)
+#   - every turn is told to build the working thing when asked for something to use (#902): with write, one
+#     self-contained file it checks (shared with share_file when the turn has it); without, one page in the reply
 # A stub OpenAI-compatible provider on base+50 records what the model is sent; the gateway is on base+49.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,7 +30,7 @@ export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
 cd "${PROJECT_ROOT}"
 echo "== Tools statement smoke test =="
-npm run build:mindstone
+if [[ "${SMOKE_SKIP_BUILD:-}" != "1" ]]; then npm run build:mindstone; fi
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
 URL="http://127.0.0.1:${GATEWAY_PORT}"
 STUB_LOG="${TEMP_RUNTIME}/stub.log"
@@ -63,6 +65,47 @@ if (!ownerNone.includes("an admin can enable it in the MindStone Console")) bad.
 for (const [who, text] of [["owner", ownerNone], ["non-owner", none]]) {
   if (!text.includes("Bring up a limit only when the user asks for something that needs it")) bad.push("the " + who + "'s no-tools text does not keep the tool setup out of answers that don't need it: " + text);
 }
+// #902, build the usable thing: every turn is told to make the working thing when asked for something to use, in
+// the form its tools allow (a file it checks and shares, or one page in the reply), with a short reply and checked
+// facts. The rows read the text as the model gets it, not the constants, so a changed constant is caught too.
+const buildTurns = {
+  "an owner with no tools": toolsStatement([]),
+  "a turn with no tools that isn't the owner's": toolsStatement([], { owner: false }),
+  "a User agent's turn (memory and todo, no file tools)": toolsStatement(["mindstone_memory_search", "mindstone_memory_read", "todo", "memory_save"], { owner: false }),
+  "a turn with share_file but no write": toolsStatement(["read", "share_file"]),
+  "the sandbox's tools": toolsStatement(["bash", "edit", "read", "share_file", "write"]),
+  "write on the server, no share_file": toolsStatement(["read", "write"]),
+};
+const TRIGGER = "When the user asks you to create something they'll use (a tracker, schedule, checklist, calculator, form, game), build the working thing, not a description of it.";
+const FILE = "Write it as one self-contained file: an interactive HTML page when it is meant to be clicked or filled in, with its CSS and script inside it and nothing loaded from outside. Run what you can to check it.";
+const INLINE = "Give one complete, self-contained HTML page in a single ```html block in your reply (its CSS and script inside it, nothing loaded from outside), then one line on saving it as a .html file and opening it in a browser.";
+const count = (text, part) => text.split(part).length - 1;
+for (const [who, text] of Object.entries(buildTurns)) {
+  if (count(text, TRIGGER) !== 1) bad.push("B1 every turn is told to build the working thing, once: " + who + ": " + text);
+  if (count(text, "Leave details the user didn't give (names, sizes) editable in it instead of asking first, and don't answer with a text version instead.") !== 1) bad.push("B1 every turn fills gaps instead of asking, with no text version instead: " + who);
+  if (count(text, "Keep the reply short: what you made and how to use it, not the steps you took.") !== 1) bad.push("B1 every turn keeps the reply short: " + who);
+  if (count(text, "Check counts, arithmetic and rules before you state them.") !== 1) bad.push("B7 every turn checks counts and rules before stating them: " + who);
+  if (text.includes("When to use them.") && text.indexOf(TRIGGER) < text.indexOf("When to use them.")) bad.push("B1 the build lines come after the when-to-use lines: " + who);
+}
+for (const who of ["the sandbox's tools", "write on the server, no share_file"]) {
+  const text = buildTurns[who];
+  if (count(text, FILE) !== 1 || text.includes(INLINE)) bad.push("B2 a turn with write builds one self-contained file, not a page in the reply: " + who + ": " + text);
+}
+if (!buildTurns["the sandbox's tools"].includes(FILE + " Then give it to the user with share_file.") || buildTurns["the sandbox's tools"].includes("Then tell the user where you saved it.")) bad.push("B2 with share_file, the file is shared with it: " + buildTurns["the sandbox's tools"]);
+if (!buildTurns["write on the server, no share_file"].includes(FILE + " Then tell the user where you saved it.") || buildTurns["write on the server, no share_file"].includes("Then give it to the user with share_file.")) bad.push("B3 without share_file, the user is told where the file is, and share_file isn't named: " + buildTurns["write on the server, no share_file"]);
+for (const who of ["an owner with no tools", "a turn with no tools that isn't the owner's", "a User agent's turn (memory and todo, no file tools)", "a turn with share_file but no write"]) {
+  const text = buildTurns[who];
+  if (count(text, TRIGGER + " " + INLINE) !== 1 || text.includes(FILE) || /Then give it to the user with share_file|Then tell the user where you saved it/.test(text)) bad.push("B4 a turn without write gives one self-contained page in the reply: " + who + ": " + text);
+}
+// The wording names no test case (Hearth's ruling on #902): its examples are kinds of things, not the litmus's task.
+const buildText = Object.values(buildTurns).join("\n").split("\n").filter((line) => line.includes("create something they'll use") || line.startsWith("Leave details")).join("\n");
+if (/bracket|tournament|pool|elimination|seed/i.test(buildText)) bad.push("B5 the build lines name no test case: " + buildText);
+for (const [who, text] of Object.entries(buildTurns)) {
+  const lines = text.split("\n").filter((line) => line.startsWith(TRIGGER) || line.startsWith("Leave details"));
+  const size = lines.join("\n").length;
+  if (lines.length !== 2 || size > 720) bad.push("B6 the build lines are two lines of at most 720 characters: " + who + ": " + lines.length + " lines, " + size);
+}
+if (!TOOL_WHEN_TO_USE.write.includes("or they ask you to create something they'll use") || !TOOL_WHEN_TO_USE.share_file.includes("or when you built something for them")) bad.push("B8 write and share_file are told they serve a thing built for the user: " + TOOL_WHEN_TO_USE.write + " | " + TOOL_WHEN_TO_USE.share_file);
 const some = toolsStatement(["read", "mcp_docs_search", "read", "bad name", "x".repeat(65)]);
 if (!some.includes("exactly these: mcp_docs_search, read.") || some.includes("bad name") || some.includes("xxxx")) bad.push("the list is not the valid names, once each, sorted: " + some);
 if (!some.includes("No other tool exists here.")) bad.push("a turn with tools is not told there are no others");
@@ -196,6 +239,7 @@ if (!r.system.includes("they can ask an administrator of this MindStone install"
 if (!r.system.includes("Do not tell the user how to turn tools on")) bad.push("the prompt does not rule out setup advice");
 if (r.system.includes("This conversation is the owner")) bad.push("a regular user is given the owner text");
 if (r.system.includes("<cwd>") || r.system.includes(process.env.WORKDIR)) bad.push("a turn with no tools is told the working directory");
+if (!r.system.includes("build the working thing") || !r.system.includes("in a single ```html block in your reply") || r.system.includes("one self-contained file:")) bad.push("B4 live: a regular user turn is not told to give one page in the reply (#902)");
 ' || fail "what a regular user's turn tells the model"
 
 [[ "$(turn admin smoke-admin conv-tools-admin 'ADMIN-TURN-MARK what can you do?')" == "200" ]] || { cat "${TEMP_RUNTIME}/reply.json"; fail "an admin's turn was not answered"; }
@@ -214,6 +258,7 @@ if (!r.tools.includes("read")) bad.push("control: the owner turn was not given t
 if (!r.tools.includes("mindstone_memory_search") || !r.system.includes("mindstone_memory_search")) bad.push("the owner turn was not given, or not told about, the memory search tool (#120): " + r.tools.join(","));
 if (!r.system.includes("- mindstone_memory_search: search before") || !r.system.includes("- read: ") || r.system.includes("- delegate: ")) bad.push("the owner turn is not told when to use exactly its own tools (#342)");
 if (!r.system.includes("<cwd>")) bad.push("a turn with tools lost its working directory");
+if (!r.system.includes("in a single ```html block in your reply") || r.system.includes("one self-contained file:")) bad.push("B4 live: an owner turn with read but no write is not told to give one page in the reply (#902)");
 ' || fail "what an owner's turn tells the model"
 
 # With the MindStone adapter loaded, which replaces the prompt with its own rendering and adds the memory
@@ -224,6 +269,15 @@ sent ADAPTER-TURN-MARK "${OWNER_CHECKS}"'
 if (!r.tools.some((name) => name.startsWith("mindstone_memory"))) bad.push("control: the memory tools of the adapter were not sent, so this case tested nothing: " + r.tools.join(","));
 ' || fail "what an owner's turn with the adapter tells the model"
 set_pi additionalExtensionPaths '[]'
+
+# #902: an owner whose turn can write (tools on the server, so no share_file) is told to build one file and say
+# where it is, not to put the page in the reply.
+set_pi gatewayBuiltinTools '["read","write"]'
+[[ "$(turn admin smoke-admin conv-tools-write 'WRITE-TURN-MARK what can you do?')" == "200" ]] || { cat "${TEMP_RUNTIME}/reply.json"; fail "an admin's turn with write was not answered"; }
+sent WRITE-TURN-MARK "${OWNER_CHECKS}"'
+if (!r.tools.includes("write") || r.tools.includes("share_file")) bad.push("control: the turn was not given write without share_file: " + r.tools.join(","));
+if (!r.system.includes("Write it as one self-contained file:") || !r.system.includes("Then tell the user where you saved it.") || r.system.includes("in a single ```html block in your reply") || r.system.includes("Then give it to the user with share_file.")) bad.push("B3 live: an owner with write and no share_file is not told to build one file and say where it is (#902)");
+' || fail "what an owner's turn with write tells the model"
 
 # An owner with no tools switched on is told so, as the owner. The memory tools (#120) and delegate are
 # off with routing.pi.noExtensions, so that is set here too.
@@ -254,4 +308,4 @@ if (!r.system.includes("- skill_load: ")) bad.push("the delegate turn is not tol
 if (!r.system.includes("- delegate: ") || !r.system.includes("re-check it before stating it as fact") || r.system.includes("- read: ")) bad.push("the delegate turn is not told when to use delegate, or is told about read it does not have (#342)");
 ' || fail "what an owner's turn with a second agent tells the model"
 
-echo "PASS: delegate is offered only when there is another agent to hand a task to; a turn with no tools is told so (a regular user is pointed to an administrator, an owner to the Console, with no setting names; neither brings up its tools unasked), in a prompt that describes no coding agent and no working directory, and is sent no tool definitions; a turn with tools is told exactly the tools it was sent, once, with the adapter loaded too, and no longer that it runs commands or may have other tools"
+echo "PASS: every turn is told to build the working thing when asked for something to use, as one checked file with write or one page in the reply without (#902); delegate is offered only when there is another agent to hand a task to; a turn with no tools is told so (a regular user is pointed to an administrator, an owner to the Console, with no setting names; neither brings up its tools unasked), in a prompt that describes no coding agent and no working directory, and is sent no tool definitions; a turn with tools is told exactly the tools it was sent, once, with the adapter loaded too, and no longer that it runs commands or may have other tools"

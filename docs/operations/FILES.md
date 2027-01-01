@@ -34,7 +34,8 @@ The model is told to copy that Markdown link into its reply as written, not insi
 A file's name and type come from outside: a command in the sandbox, or an MCP server. So only a cleaned name is kept, and the type is never taken from the source:
 
 - **Name:** the last path segment only, with no separators, control characters or half-characters (lone surrogates), cut to 120 characters on whole characters. An MCP resource's `name` is used if it has one, otherwise its `uri`'s last segment. The `uri` itself is never fetched.
-- **Extension:** one of `pptx`, `docx`, `xlsx`, `pdf`, `png`, `jpg`, `jpeg`, `csv`, `txt`, `md`, `json` or `zip`. Anything else gets `.bin` added (`report.html` becomes `report.html.bin`, `a.json.exe` becomes `a.json.exe.bin`).
+- **Extension:** one of `pptx`, `docx`, `xlsx`, `pdf`, `png`, `jpg`, `jpeg`, `csv`, `txt`, `md`, `json`, `zip` or `html`. Anything else gets `.bin` added (`report.htm` becomes `report.htm.bin`, `a.json.exe` becomes `a.json.exe.bin`).
+- **A page the agent built (`.html`, #902)** downloads as `text/html`, as an attachment with `nosniff` and the sandbox CSP like every other file, so the browser saves it and never shows or runs it in the Console. The person opens it from their own disk. The Console passes it on as `application/octet-stream`, which changes nothing about the saved file. See [AGENT_DEFAULTS.md](AGENT_DEFAULTS.md).
 - **Type:** the one that extension maps to, otherwise `application/octet-stream`. The `mimeType` an MCP server sends is recorded but never served. Text types (`csv`, `txt`, `md`, `json`) are safe on this list because every download is an attachment with nosniff and a sandbox CSP: the browser saves the file and never renders or runs it. The Console checks the type against its own list as well; a Console whose list doesn't have `application/json` yet sends a `.json` file as `application/octet-stream`, still saved under its `.json` name.
 
 ## Lifetime, limits and the record

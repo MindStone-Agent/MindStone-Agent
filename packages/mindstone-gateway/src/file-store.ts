@@ -23,7 +23,8 @@ const MAX_NAME_CHARS = 120;
 /**
  * The types served, by extension. Anything else is served as application/octet-stream, under a .bin name.
  * Every download is an attachment with nosniff and a sandbox CSP (GET /admin/files/<id>), so a text type
- * here (csv, txt, md, json) is saved, never rendered or run in the browser.
+ * here (csv, txt, md, json, html) is saved, never rendered or run in the browser. html (#902) is a page the
+ * agent built for the user to open from their own disk; the Console serves it as octet-stream on top of that.
  */
 export const SERVED_TYPES: Record<string, string> = {
   pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -39,6 +40,8 @@ export const SERVED_TYPES: Record<string, string> = {
   // A tool's generated data, such as a scenario file (#426).
   json: "application/json",
   zip: "application/zip",
+  // A page the agent built (#902): a download like the rest, never shown in the Console.
+  html: "text/html",
 };
 
 export type StoredFileSource =
