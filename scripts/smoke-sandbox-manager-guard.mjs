@@ -1,15 +1,18 @@
 // The sandbox manager against the real engine guard (#396, S2b's integration run): sandbox/control/manager.mjs asks
 // sandbox/control/guard.mjs over the guard's own Unix socket (mode 0660 in a second group of the runner's), and the
 // guard drives the stub engine (scripts/stub-docker-engine.mjs), which answers as Docker does where the guard depends on
-// it. Rows IG1 to IG10: create, keep and recreate; the project agent; a stopped container created again (the guard
-// refuses to start it); the network map from the guard's real answers; stop; retain and another install's objects
-// (RC4); eviction at the cap; the guard's own network ceiling. No Docker, no network but loopback.
-// Run by scripts/smoke-sandbox-manager-guard.sh (npm run smoke:sandbox-manager-guard). Port: MINDSTONE_SMOKE_PORT_BASE + 90.
+// it. Rows IG1 to IG13: create, keep and recreate (a new token hash, new limits); the project agent; a stopped
+// container removed and created again; the network map from the guard's real answers; stop; retain and another
+// install's objects (RC4); eviction at the cap; the guard's own network ceiling (CAP5); a failed create rolled
+// back; two ensures for one id at once. No Docker, no network but loopback. The manager's own rules are mutated against
+// scripts/smoke-sandbox-manager.mjs (the stub guard); this run shows the two halves agree.
+// Run by scripts/smoke-sandbox-manager-guard.sh (npm run smoke:sandbox-manager-guard). Ports: MINDSTONE_SMOKE_PORT_BASE
+// + 88 and + 89.
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { configuredAgentSandboxId } from "../sandbox/control/contract.mjs";
-import { createGuard, loadGuardConfig, serveGuard } from "../sandbox/control/guard.mjs";
+import { canonicalLimits, createGuard, loadGuardConfig, serveGuard } from "../sandbox/control/guard.mjs";
 import { createManager, loadManagerConfig, serveManager } from "../sandbox/control/manager.mjs";
 import { startStubEngine } from "./stub-docker-engine.mjs";
 
@@ -84,7 +87,7 @@ async function stack({ guardEnv = {}, managerEnv = {}, port }) {
 }
 
 try {
-  const s = await stack({ port: BASE + 90 });
+  const s = await stack({ port: BASE + 88 });
   let r = await s.post(ensureBody(UA));
   const first = s.byName(UA);
   check("IG1", "ensure through the real guard creates and starts the sandbox", r.status === 200 && r.json?.started === true && first?.State === "running", JSON.stringify(r.json));
@@ -98,7 +101,7 @@ try {
   check("IG4", "the project agent's sandbox is made with the project folder the guard approves, and labeled with it", r.json?.started === true && pa?.Labels?.["com.mindstone.sandbox.project"] === "native-linux:2049:131074", JSON.stringify(r.json));
   r = await s.post(ensureBody(PA, { project: true, limits: { ...PA_LIMITS } }));
   check("IG4", "the project agent ensured again: kept (the label matches the guard's approval)", r.json?.started === false && s.byName(PA)?.Id === pa.Id, JSON.stringify(r.json));
-  // A stopped container: the guard won't start it again, so the manager creates it anew.
+  // A stopped container: the manager removes it and creates it anew (it never asks the guard to start it again).
   s.byName(UA).State = "exited";
   const exitedId = s.byName(UA).Id;
   r = await s.post(ensureBody(UA, { tokenSha256: TOKEN2 }));
@@ -120,6 +123,22 @@ try {
   check("IG7", "at the cap, the unleased sandbox is removed through the guard and the new one starts", r.json?.started === true && same(s.runningIds(), [PA, UA2].sort()), `${JSON.stringify(r.json)} running ${s.runningIds()}`);
   r = await s.post({ action: "stop", id: UA2 });
   check("IG8", "stop removes the sandbox and its map entry through the guard", r.json?.stopped === true && s.byName(UA2) === undefined && !Object.values(s.map()).includes(UA2), JSON.stringify(r.json));
+  // IG11 (MG9 through the real guard): a container outside this install's labels holds the sandbox's name, so the
+  // engine refuses the create. The network the request made is removed; the container it didn't make is left alone.
+  const squatter = s.engine.addContainer(`mindstone-sbx-${UA2}`, {});
+  r = await s.post(ensureBody(UA2, { generation: 12 }));
+  const networkLeft = [...s.engine.networks.values()].some((n) => n.Labels?.["com.mindstone.sandbox.id"] === UA2);
+  check("IG11", "a failed create through the real guard is rolled back: the network it made is removed, the container it didn't make is left, nothing is mapped", r.status >= 400 && r.json?.ok !== true && !networkLeft && s.engine.containers.has(squatter) && !Object.values(s.map()).includes(UA2), `${r.status} ${JSON.stringify(r.json)} network left ${networkLeft}`);
+  s.engine.containers.delete(squatter);
+  // IG12 (MG11 through the real guard): two ensures for one id at once make one container, and both are answered.
+  const [both1, both2] = await Promise.all([s.post(ensureBody(UA2, { generation: 12 })), s.post(ensureBody(UA2, { generation: 12 }))]);
+  const madeFor2 = [...s.engine.containers.values()].filter((c) => c.name === `mindstone-sbx-${UA2}`);
+  check("IG12", "two ensures for one id at once through the real guard: one container made, both answered ok", both1.json?.ok === true && both2.json?.ok === true && [both1.json.started, both2.json.started].filter(Boolean).length === 1 && madeFor2.length === 1, `${JSON.stringify(both1.json)} ${JSON.stringify(both2.json)} ${madeFor2.length} made`);
+  // IG13 (MG7 through the real guard): new limits remove the sandbox and create it again with them.
+  const beforeLimits = s.byName(UA2)?.Id;
+  const newLimits = { ...UA_LIMITS, cpus: 2 };
+  r = await s.post(ensureBody(UA2, { generation: 12, limits: newLimits }));
+  check("IG13", "new limits through the real guard: removed and created again, labeled with the new limits", r.json?.started === true && s.byName(UA2)?.Id !== beforeLimits && s.byName(UA2)?.Labels?.["com.mindstone.sandbox.limits"] === canonicalLimits(newLimits), `${JSON.stringify(r.json)} ${s.byName(UA2)?.Labels?.["com.mindstone.sandbox.limits"]}`);
   // The manager started after the guard had a running sandbox: the map is rebuilt from the guard's list.
   const { config: restartConfig } = loadManagerConfig({ MINDSTONE_GUARD_SOCKET: join(WORK, "guard1.sock"), MINDSTONE_EGRESS_NETWORK_MAP: join(WORK, "networks-restart.json"), MINDSTONE_MANAGER_TOKEN_FILE: join(WORK, "manager-token") });
   const restarted = createManager({ config: restartConfig, log: () => {} });
@@ -131,7 +150,7 @@ try {
   const tight = await stack({ port: BASE + 89, guardEnv: { MINDSTONE_SANDBOX_MAX_RUNNING: "1" }, managerEnv: { MINDSTONE_SANDBOX_MAX_RUNNING: "16" } });
   await tight.post(ensureBody(UA));
   r = await tight.post(ensureBody(UA2));
-  check("IG10", "the guard's own network ceiling refuses a second network, answered all_busy (409)", r.status === 409 && r.json?.error === "all_busy" && tight.byName(UA2) === undefined, JSON.stringify(r.json));
+  check("IG10", "CAP5: the guard's own network ceiling refuses a second network, answered all_busy (409)", r.status === 409 && r.json?.error === "all_busy" && tight.byName(UA2) === undefined, JSON.stringify(r.json));
 } catch (error) {
   fail("IG", "the smoke stopped on an error", error.stack);
 } finally {

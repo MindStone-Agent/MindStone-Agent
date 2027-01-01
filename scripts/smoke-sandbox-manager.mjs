@@ -1,7 +1,8 @@
 // The sandbox manager (#396): rows MG1 to MG14, and S2a's capacity row (MGC), against a stub engine guard on a Unix
 // socket (scripts/stub-sandbox-guard.mjs), which checks every call and answer against the guard's schema. The manager's
 // own server takes every request, as the gateway will send it. No Docker, no guard, no network but loopback.
-// S2b adds CAP1 to CAP7 and RC1 to RC8, and runs these rows again against the real guard and a stub engine.
+// S2b adds CAP1 to CAP3, CAP6, CAP7, RC1 to RC3, RC5 to RC8 and SW1 (the sweep's timer). CAP4 is S2a's MGC row for the
+// host's ceiling; CAP5 and RC4 are in scripts/smoke-sandbox-manager-guard.mjs, against the real guard.
 // Run by scripts/smoke-sandbox-manager.sh (npm run smoke:sandbox-manager).
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -31,6 +32,8 @@ const CRED = "q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6j7k8l9z0x1c";
 const UA = "ua-k3x9q2m8p1z7";
 const UA2 = "ua-m2n4b6v8c0x1";
 const UA3 = "ua-p9o8i7u6y5t4";
+const UA4 = "ua-r5e4w3q2a1s0";
+const UA5 = "ua-z9x8c7v6b5n4";
 const PA = configuredAgentSandboxId("default");
 const CA = configuredAgentSandboxId("helper");
 const UA_LIMITS = { memoryMb: 2048, cpus: 1, pids: 256, workspaceMb: 1024, commandTimeoutSeconds: 300 };
@@ -93,7 +96,9 @@ const small = await startManager("small", BASE + 93, { MINDSTONE_SANDBOX_MAX_RUN
 const paced = await startManager("paced", BASE + 95, {}, { beforeRename: () => sleep(150) });
 // S2b: a manager on an injected clock, with room for two.
 let clock = 2_000_000_000_000;
-const timed = await startManager("timed", BASE + 90, { MINDSTONE_SANDBOX_MAX_RUNNING: "2" }, { now: () => clock });
+// Its sweep timer, kept here instead of set: a row runs it.
+let scheduled = {};
+const timed = await startManager("timed", BASE + 90, { MINDSTONE_SANDBOX_MAX_RUNNING: "2" }, { now: () => clock, schedule: (fn, ms) => { scheduled = { fn, ms }; } });
 // A manager whose guard already has a running sandbox with egress's address when it starts.
 const rebuilt = await startManager("rebuilt", BASE + 94, {}, {}, (stub) => {
   stub.add(UA, { labels: { "com.mindstone.sandbox.token": TOKEN, "com.mindstone.sandbox.image": stub.knobs.imageId, "com.mindstone.sandbox.limits": canonicalLimits(UA_LIMITS), "com.mindstone.sandbox.project": "none" } });
@@ -508,12 +513,19 @@ try {
     const current = { "com.mindstone.sandbox.token": TOKEN, "com.mindstone.sandbox.image": T.knobs.imageId, "com.mindstone.sandbox.limits": canonicalLimits(UA_LIMITS), "com.mindstone.sandbox.project": "none" };
     const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
-    // RC7, RC3: after a manager start with sandboxes in use, nothing is removed before the first retain.
+    // RC7, RC3: after a manager start with sandboxes in use, nothing is removed before the first retain. The guard
+    // also has a network with no container (UA4) and a stopped sandbox (UA5), which the sweep removes once the hold ends.
     T.add(UA, { labels: current });
     T.add(UA2, { labels: current });
+    T.add(UA4, { labels: current });
+    for (const c of [...T.containers.values()]) if (c.labels["com.mindstone.sandbox.id"] === UA4) T.containers.delete(c.engineId);
+    T.add(UA5, { labels: current, state: "exited" });
     T.reset();
     let swept = await tm.sweep();
-    check("RC3", "the sweep removes nothing before the first retain (the start-up hold)", swept.length === 0 && T.named("remove").length === 0, JSON.stringify(swept));
+    check("RC3", "the sweep removes nothing before the first retain (the start-up hold), not even a network with no container or a stopped sandbox", swept.length === 0 && T.named("remove").length === 0 && T.named("list").length >= 1, JSON.stringify(swept));
+    await tpost({ action: "remove", id: UA4 });
+    await tpost({ action: "remove", id: UA5 });
+    T.reset();
     r = await tpost(ensureBody(UA3, { maxRunning: 2 }));
     check("RC7", "after a manager start with sandboxes in use, an ensure at the cap answers all_busy before the first retain, and nothing is evicted", r.status === 409 && r.json?.error === "all_busy" && T.named("remove").length === 0 && same(runningIds(), [UA, UA2].sort()), JSON.stringify(r.json));
 
@@ -548,10 +560,19 @@ try {
     T.knobs.delay.delete("remove");
     // UA3 was last used at its ensure, UA later (retain 12 listed it as leased): UA3 is the least recently used.
     check("CAP1", "at the cap, the least recently used unleased sandbox is removed and the new one starts, never above the cap", r.json?.started === true && same(runningIds(), [UA, UA2].sort()) && T.maxRunning <= 2, `${JSON.stringify(r.json)} running ${runningIds()} at most ${T.maxRunning}`);
+    // CAP1: a victim the guard won't remove isn't chosen again: one removal asked, then all_busy. Raced against 3
+    // seconds, since choosing it again would never end.
+    T.reset();
+    T.knobs.refuse.set("remove", { error: "engine_error", detail: "the remove failed (stub)" });
+    const refusedVictim = await Promise.race([tpost(ensureBody(UA3, { maxRunning: 2, generation: 13 })), sleep(3000).then(() => ({ status: 0, json: { error: "no answer in 3 seconds" } }))]);
+    T.knobs.refuse.delete("remove");
+    check("CAP1", "a victim the guard won't remove isn't chosen again: one removal asked, then all_busy", refusedVictim.status === 409 && refusedVictim.json?.error === "all_busy" && T.named("remove").length === 1 && same(runningIds(), [UA, UA2].sort()), `${JSON.stringify(refusedVictim.json)} ${T.named("remove").length} removals`);
 
     // CAP3: a leased sandbox is never evicted, even when it is the least recently used; the unleased one goes.
     clock += 4 * MIN;
     await tpost(retainBody(14, [UA2, UA3, UA], [UA]));
+    // A minute later, so UA (used at the retain) is the least recently used, and only its lease keeps it.
+    clock += 1 * MIN;
     await tpost(ensureBody(UA2, { maxRunning: 2, generation: 14 }));
     clock += 4 * MIN;
     r = await tpost(ensureBody(UA3, { maxRunning: 2, generation: 14 }));
@@ -562,6 +583,17 @@ try {
     T.reset();
     r = await tpost(ensureBody(UA2, { maxRunning: 2, generation: 15 }));
     check("CAP2", "at the cap with every running sandbox leased, all_busy (409), and nothing removed", r.status === 409 && r.json?.error === "all_busy" && T.named("remove").length === 0 && same(runningIds(), [UA, UA3].sort()), JSON.stringify(r.json));
+    // An all_busy answer releases only its own ensure's lease. A second ensure for the id arrives while the first is
+    // deciding (the guard's list is slow), at the same clock time, so its mark is the same value as the first's.
+    T.knobs.delay.set("list", 200);
+    const firstAsk = tpost(ensureBody(UA2, { maxRunning: 2, generation: 15 }));
+    await sleep(100);
+    const secondAsk = tpost(ensureBody(UA2, { maxRunning: 2, generation: 15 }));
+    const firstAnswer = await firstAsk;
+    const heldWhileWaiting = tm.leased(UA2);
+    const secondAnswer = await secondAsk;
+    T.knobs.delay.delete("list");
+    check("CAP2", "an all_busy answer releases only its own ensure's lease: a later ensure for the id, still waiting, keeps its own until it is answered", firstAnswer.json?.error === "all_busy" && heldWhileWaiting && secondAnswer.json?.error === "all_busy" && !tm.leased(UA2), `${JSON.stringify(firstAnswer.json)} held ${heldWhileWaiting} ${JSON.stringify(secondAnswer.json)} after ${tm.leased(UA2)}`);
 
     // CAP6: an id ensured after a retain was built isn't evicted by a capacity decision that follows. The retain
     // leases the other one, so the only one a request's snapshot of the retain would leave unleased is the new one.
@@ -638,13 +670,74 @@ try {
     swept = await tm.sweep();
     check("RC2", "the sweep removes a sandbox network left with no container", same(swept, [UA2]) && ![...T.networks.values()].some((n) => n.labels["com.mindstone.sandbox.id"] === UA2), JSON.stringify(swept));
 
-    // With no retain for 6 minutes, the gateway counts as gone: its ensure marks end, and idle stop goes on.
-    await tpost(ensureBody(UA, { maxRunning: 2, generation: 27 }));
+    // SW1, RC2: the sweep the manager scheduled (every 10 minutes) removes a stopped sandbox that isn't leased.
+    T.add(UA3, { labels: current, state: "exited" });
+    await tpost(retainBody(30, [UA3], []));
+    T.reset();
+    check("SW1", "the manager schedules its sweep every 10 minutes", typeof scheduled.fn === "function" && scheduled.ms === 10 * MIN, `${scheduled.ms}`);
+    if (typeof scheduled.fn === "function") scheduled.fn();
+    for (let i = 0; i < 40 && T.named("remove").length === 0; i += 1) await sleep(50);
+    check("RC2", "the sweep the manager scheduled removes a stopped sandbox (after an engine restart, say) that isn't leased", T.named("remove").length === 1 && ![...T.containers.values()].some((c) => c.labels["com.mindstone.sandbox.id"] === UA3), `${T.named("remove").length} removals`);
+    const sweepA = tm.sweep();
+    const sweepB = tm.sweep();
+    await sweepA;
+    check("SW1", "a sweep asked for while one runs gets that one's answer (two sweeps never overlap)", sweepA === sweepB);
+
+    // RC2: a removal the sweep decided from a list read before an ensure waiting in the id's queue made the sandbox is
+    // checked again against the guard's list in the queue, and kept. The ensure's mark has run out by then, so only
+    // the list read again can keep it.
+    T.add(UA2, { labels: current });
+    for (const c of [...T.containers.values()]) if (c.labels["com.mindstone.sandbox.id"] === UA2) T.containers.delete(c.engineId);
+    await tpost(retainBody(31, [UA2], []));
+    let openQueue;
+    const held = new Promise((resolveQueue) => { openQueue = resolveQueue; });
+    tm.inQueue(UA2, () => held);
+    const waitingEnsure = tpost(ensureBody(UA2, { maxRunning: 2, generation: 31 }));
+    await sleep(150);
+    const decidedSweep = tm.sweep();
+    await sleep(150);
     clock += 4 * MIN;
-    await tpost(retainBody(27, [UA], [UA]));
+    openQueue();
+    const [madeAgain, sweptAfter] = await Promise.all([waitingEnsure, decidedSweep]);
+    check("RC2", "a removal the sweep decided (no container) before a waiting ensure made the sandbox lists again in the queue and keeps it", madeAgain.json?.started === true && same(sweptAfter, []) && runningIds().includes(UA2), `${JSON.stringify(madeAgain.json)} swept ${JSON.stringify(sweptAfter)} running ${runningIds()}`);
+
+    // MG10: the sweep adds map entries only from a list read after the map last changed, so an entry removed while
+    // its list was read stays removed. The guard's list is made, then held 300 ms, while UA2 is removed.
+    const addressOf2 = Object.entries(timed.map()).find(([, owner]) => owner === UA2)?.[0];
+    // MG10: the sweep maps again a running sandbox the map lacks (after a map write that failed, say).
+    await tm.clearMap();
+    await tm.sweep();
+    check("MG10", "the sweep maps again a running sandbox the network map lacks", addressOf2 !== undefined && timed.map()[addressOf2] === UA2, JSON.stringify(timed.map()));
+    T.knobs.delayAfter.set("list", 300);
+    const slowSweep = tm.sweep();
+    await sleep(100);
+    T.knobs.delayAfter.delete("list");
+    r = await tpost({ action: "remove", id: UA2 });
+    await slowSweep;
+    check("MG10", "the sweep doesn't put back a map entry removed while its list was read", addressOf2 !== undefined && r.json?.removed === true && !Object.values(timed.map()).includes(UA2) && !tm.networkMap.has(addressOf2), `${addressOf2} ${JSON.stringify(r.json)} ${JSON.stringify(timed.map())}`);
+
+    // RC1: with no retain for 6 minutes the gateway counts as gone: the leases its last retain gave end, and idle
+    // stop counts from that moment. UA is leased for 40 minutes, then the gateway goes quiet.
+    await tpost(ensureBody(UA, { maxRunning: 2, generation: 40 }));
+    clock += 4 * MIN;
+    await tpost(retainBody(40, [UA], [UA]));
     check("RC1", "a retain's leased list leases its ids", tm.leased(UA));
-    clock += 7 * MIN;
+    clock += 40 * MIN;
+    await tpost(retainBody(41, [UA], [UA]));
+    clock += 11 * MIN;
     check("RC1", "with no retain for 6 minutes the gateway counts as gone: its leases end", !tm.leased(UA));
+    swept = await tm.sweep();
+    const quietAt5 = swept.length;
+    clock += 26 * MIN;
+    swept = await tm.sweep();
+    check("RC1", "a sandbox leased until the gateway went quiet is kept for its idle time from then (kept 5 minutes after, stopped 31 minutes after)", quietAt5 === 0 && same(swept, [UA]) && runningIds().length === 0, `${quietAt5} then ${JSON.stringify(swept)}`);
+
+    // RC1: an ensure's own mark still leases while the gateway counts as gone (the ensure came from a gateway that is
+    // there): at a cap of one, the sandbox ensured a moment ago isn't evicted.
+    await tpost(ensureBody(UA, { maxRunning: 2, generation: 42 }));
+    T.reset();
+    r = await tpost(ensureBody(UA2, { maxRunning: 1, generation: 42 }));
+    check("RC1", "with the gateway gone, a sandbox ensured a moment ago is still leased: an ensure at the cap answers all_busy and evicts nothing", r.status === 409 && r.json?.error === "all_busy" && T.named("remove").length === 0 && same(runningIds(), [UA]), `${JSON.stringify(r.json)} running ${runningIds()}`);
     await tpost({ action: "remove", id: UA });
   }
 

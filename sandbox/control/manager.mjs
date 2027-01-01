@@ -18,7 +18,8 @@
 // when every object for the id is one whose engine id this request got back.
 // S2b (plan v1.2 2.10, 2.11.3; rule R12):
 //   - leases: an id is leased while an ensure named it in the last 3 minutes (from the moment it arrives), or the last
-//     retain listed it in `leased`; with no retain for 6 minutes the gateway counts as gone and its marks as ended;
+//     retain listed it in `leased`; with no retain for 6 minutes the gateway counts as gone and the retain's leases end
+//     (an ensure's mark still counts: it came from a gateway that is there);
 //   - the start-up hold: until the first retain (or 6 minutes without one) nothing is removed, and every running
 //     sandbox counts as leased, so an ensure at the cap answers all_busy;
 //   - capacity: at min(maxRunning, ceiling) the least recently used running sandbox that isn't leased at that moment
@@ -26,9 +27,12 @@
 //   - retain: a generation not above the last applied answers 409 stale and changes nothing; every sandbox of this
 //     install not in `ids` is removed, unless its ensure carried a generation at or above the retain's; it carries the
 //     idle times (`idle`, minutes, 0 for never), one for configured agents and one for Users' agents;
-//   - the sweep (at start and every 10 minutes): the network map rebuilt from the guard's list at start (added to
-//     afterwards), idle stop counted from an id's last release, sandboxes on another image removed, and networks with
-//     no container removed. Every removal the manager decides runs in that id's queue and is re-checked there.
+//   - the network map is rebuilt whole from the guard's list at start;
+//   - the sweep, every 10 minutes from the manager's start (the first one after the start-up hold): entries the map
+//     lacks added from the guard's list (skipped when the map changed while the list was read), idle stop counted from
+//     an id's last release, and sandboxes on another image, stopped sandboxes and networks with no container removed.
+//     Every removal the manager decides runs in that id's queue and is re-checked there; an ensure for the id that
+//     arrives after the decision keeps it.
 // One JSON line per request on stdout: action, id, outcome, reason, ms. Never a token, a credential or a hash.
 
 import { createServer, request as httpRequest } from "node:http";
@@ -218,7 +222,7 @@ function guardRefusal(call, answer) {
 // --- The manager. ---
 
 // beforeRename: a test's hook, awaited between writing the network map's temporary file and renaming it into place.
-export function createManager({ config, guardCall = createGuardClient(config.guardSocket, config.guardTimeoutMs), beforeRename = async () => {}, now = () => Date.now(), log = (line) => process.stdout.write(`${line}\n`) }) {
+export function createManager({ config, guardCall = createGuardClient(config.guardSocket, config.guardTimeoutMs), beforeRename = async () => {}, now = () => Date.now(), log = (line) => process.stdout.write(`${line}\n`), schedule = (fn, ms) => setInterval(fn, ms).unref() }) {
   // Every action on one id runs in that id's queue, in order (2.3.3 step 0).
   const queues = new Map();
   function inQueue(id, task) {
@@ -238,23 +242,31 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
   const marks = new Map(); // id -> until when its last ensure leases it
   const lastUsed = new Map(); // id -> when it was last ensured or listed as leased (the LRU order)
   const retainReleased = new Map(); // id -> when a retain stopped listing it in leased, after one that did
+  const ensures = new Map(); // id -> how many ensures have arrived for it (an all_busy answer releases its mark only if none came since)
   let lastRetain = { generation: -1, at: -Infinity, ids: new Set(), leased: new Set(), idle: DEFAULT_IDLE };
   const holding = (t) => lastRetain.generation < 0 && t - startedAt < HOLD_MS;
   const gatewayGone = (t) => t - Math.max(lastRetain.at, startedAt) > GATEWAY_GONE_MS;
   /** R12: leased now (the table as it stands, never a request's snapshot). */
   function leased(id, t = now()) {
     if (holding(t)) return true;
+    // A live ensure mark always counts (it came from a gateway that is there); a gone gateway ends only the retain's leases.
+    if ((marks.get(id) ?? 0) > t) return true;
     if (gatewayGone(t)) return false;
-    return (marks.get(id) ?? 0) > t || lastRetain.leased.has(id);
+    return lastRetain.leased.has(id);
   }
-  /** When the id last stopped being leased: its ensure mark running out, or a retain no longer listing it. */
-  const lastRelease = (id) => Math.max(marks.get(id) ?? 0, retainReleased.get(id) ?? 0, startedAt);
+  /**
+   * When the id last stopped being leased: its ensure mark running out, a retain no longer listing it, or, for one the
+   * last retain still listed, the moment the gateway counted as gone.
+   */
+  const lastRelease = (id) => Math.max(marks.get(id) ?? 0, retainReleased.get(id) ?? 0, startedAt,
+    lastRetain.leased.has(id) && gatewayGone(now()) ? Math.max(lastRetain.at, startedAt) + GATEWAY_GONE_MS : 0);
   const idleMs = (id) => (id.startsWith("ca-") ? lastRetain.idle.configured : lastRetain.idle.users) * MINUTE;
   // The egress proxy's network map: the proxy's address on each sandbox network -> that sandbox's id. Every change is
   // made under one lock, on a copy of the map as it stands then, and written whole (a new temporary file each time,
   // flushed, then renamed over the map) before the map in memory takes it. A write that fails changes nothing.
   const networkMap = new Map();
   let mapLock = Promise.resolve();
+  let mapVersion = 0; // raised by every write, so a rebuild from a list read before it is skipped
   let writes = 0;
   const writer = randomBytes(6).toString("hex");
 
@@ -268,6 +280,7 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
     const sorted = Object.fromEntries([...map.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
     writes += 1;
     const temporary = join(dirname(config.networkMap), `.networks.json.${process.pid}.${writer}.${writes}.tmp`);
+    mapVersion += 1;
     try {
       const file = await open(temporary, "wx", 0o644);
       try { await file.writeFile(`${JSON.stringify(sorted)}\n`); await file.sync(); } finally { await file.close(); }
@@ -419,7 +432,8 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
         unleased.sort((a, b) => (lastUsed.get(a) ?? 0) - (lastUsed.get(b) ?? 0));
         victim = unleased[0];
         if (victim === undefined) {
-          marks.delete(id);
+          // Only this request's own mark: none has arrived for the id since (a later one's mark may carry the same time).
+          if (ensures.get(id) === request.ensureNo) marks.delete(id);
           throw new ManagerError(409, "all_busy", `every sandbox on this install is busy (${running.size} running, the most allowed is ${cap})`);
         }
       } finally {
@@ -456,6 +470,8 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
     if (request.action === "ensure") {
       marks.set(request.id, now() + MARK_MS);
       lastUsed.set(request.id, now());
+      request.ensureNo = (ensures.get(request.id) ?? 0) + 1;
+      ensures.set(request.id, request.ensureNo);
     }
     return inQueue(request.id, async () => {
       if (request.action === "ensure") {
@@ -470,7 +486,9 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
   /** A removal the manager decided: in the id's queue, and only if it is still removable there. */
   function removeDecided(id, reason, stillRemovable = () => !leased(id)) {
     return inQueue(id, async () => {
-      if (!stillRemovable()) {
+      let removable;
+      try { removable = await stillRemovable(); } catch { removable = false; }
+      if (!removable) {
         log(JSON.stringify({ manager: reason, id, outcome: "kept", reason: "leased or wanted again before the removal ran" }));
         return false;
       }
@@ -491,13 +509,14 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
   /** retain (2.10, 2.11.3): the lease table, the idle times, and every sandbox of this install it doesn't keep removed. */
   async function retain(request) {
     const t = now();
+    // The guard's list first: a retain the guard can't answer changes nothing, so the gateway can send it again.
+    const listing = await guard({ call: "list" });
     if (request.generation <= lastRetain.generation) throw new ManagerError(409, "stale", `retain ${request.generation} isn't above the last one applied (${lastRetain.generation}); nothing changed`);
     const leasedNow = new Set(request.leased);
     for (const id of lastRetain.leased) if (!leasedNow.has(id)) retainReleased.set(id, t);
     for (const id of leasedNow) { retainReleased.delete(id); lastUsed.set(id, t); }
     const generation = request.generation;
     lastRetain = { generation, at: t, ids: new Set(request.ids), leased: leasedNow, idle: request.idle };
-    const listing = await guard({ call: "list" });
     const removed = [];
     await Promise.all([...idsIn(listing)].filter((id) => !lastRetain.ids.has(id)).map(async (id) => {
       // Re-checked in the queue: still not kept by the latest retain, not asked for since this retain was built, not marked.
@@ -508,7 +527,7 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
   }
 
   /** The network map from the guard's list: at start the whole map; afterwards only entries it lacks are added. */
-  async function rebuildMap(listing, whole) {
+  async function rebuildMap(listing, whole, versionBefore = mapVersion) {
     const found = new Map();
     const taken = new Set();
     for (const network of listing.networks) {
@@ -523,6 +542,8 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
     }
     for (const address of taken) found.delete(address);
     return updateMap((next) => {
+      // Not from a list read before the map last changed: a removal since then would come back.
+      if (!whole && mapVersion !== versionBefore) return "";
       if (whole) next.clear();
       for (const [address, id] of found) {
         const owner = next.get(address);
@@ -533,12 +554,28 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
   }
 
   /**
-   * The sweep (2.11.3), at start and every 10 minutes: idle stop from the last release, sandboxes on another image,
-   * networks with no container. Nothing is removed during the start-up hold.
+   * The sweep (2.11.3), every 10 minutes: idle stop from the last release, sandboxes on another image, stopped
+   * sandboxes, networks with no container. Nothing is removed during the start-up hold. One sweep at a time: a sweep
+   * asked for while one runs gets that one's answer.
    */
-  async function sweep() {
+  /**
+   * A sweep removal's check in the id's queue: not leased, and the guard's list, read again there, still shows the reason
+   * (an ensure that waited in the queue may have made the sandbox anew in the meantime).
+   */
+  const stillSo = (id, reason) => async () => {
+    if (leased(id)) return false;
+    const listing = await guard({ call: "list" });
+    return reason(listing.containers.filter(mine(id)), listing.networks.filter(mine(id)));
+  };
+  let sweeping;
+  function sweep() {
+    if (!sweeping) sweeping = sweepOnce().finally(() => { sweeping = undefined; });
+    return sweeping;
+  }
+  async function sweepOnce() {
     let state;
     let listing;
+    const versionBefore = mapVersion;
     try {
       state = await guard({ call: "state" });
       listing = await guard({ call: "list" });
@@ -546,20 +583,25 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
       log(JSON.stringify({ manager: "sweep", outcome: error instanceof ManagerError ? error.code : "internal" }));
       return [];
     }
-    await rebuildMap(listing, false).catch(() => undefined);
+    await rebuildMap(listing, false, versionBefore).catch(() => undefined);
     const t = now();
     if (holding(t)) return [];
     const decided = [];
     for (const id of idsIn(listing)) {
       const containers = listing.containers.filter(mine(id));
       const running = containers.some((c) => c.state === "running");
-      const unleased = () => !leased(id) && !starting.has(id);
-      if (running && containers.some((c) => typeof state.imageId === "string" && c.labels["com.mindstone.sandbox.image"] !== state.imageId)) {
-        decided.push(removeDecided(id, "image", unleased).then((gone) => (gone ? id : undefined)));
+      const oldImage = (cs) => cs.some((c) => c.state === "running") && cs.some((c) => typeof state.imageId === "string" && c.labels["com.mindstone.sandbox.image"] !== state.imageId);
+      const orphan = (cs, ns) => cs.length === 0 && ns.length > 0;
+      const stopped = (cs) => cs.length > 0 && !cs.some((c) => c.state === "running");
+      if (oldImage(containers)) {
+        decided.push(removeDecided(id, "image", stillSo(id, oldImage)).then((gone) => (gone ? id : undefined)));
       } else if (running && idleMs(id) > 0 && t - lastRelease(id) >= idleMs(id)) {
-        decided.push(removeDecided(id, "idle", () => unleased() && now() - lastRelease(id) >= idleMs(id)).then((gone) => (gone ? id : undefined)));
+        decided.push(removeDecided(id, "idle", () => !leased(id) && now() - lastRelease(id) >= idleMs(id)).then((gone) => (gone ? id : undefined)));
       } else if (containers.length === 0) {
-        decided.push(removeDecided(id, "orphan", unleased).then((gone) => (gone ? id : undefined)));
+        decided.push(removeDecided(id, "orphan", stillSo(id, orphan)).then((gone) => (gone ? id : undefined)));
+      } else if (!running) {
+        // Stopped (an engine restart, a crash): its network still counts against the guard's ceiling.
+        decided.push(removeDecided(id, "stopped", stillSo(id, stopped)).then((gone) => (gone ? id : undefined)));
       }
     }
     return (await Promise.all(decided)).filter((id) => id !== undefined).sort();
@@ -571,6 +613,8 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
     try { listing = await guard({ call: "list" }); } catch { listing = undefined; }
     await clearMap();
     if (listing) await rebuildMap(listing, true);
+    // The sweep every 10 minutes. None at start: the start-up hold would keep it from removing anything.
+    schedule(() => { sweep().catch(() => undefined); }, SWEEP_MS);
   }
 
   return { act, clearMap, start, sweep, inQueue, leased, networkMap, created, queues };
@@ -656,8 +700,6 @@ async function main() {
   const manager = createManager({ config });
   await manager.start();
   const server = await serveManager(manager, config);
-  const sweeper = setInterval(() => { manager.sweep().catch(() => undefined); }, SWEEP_MS);
-  sweeper.unref();
   // Within Docker's default 10 seconds, so a request under way can finish.
   process.on("SIGTERM", () => {
     server.close(() => process.exit(0));

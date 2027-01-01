@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sandbox manager smoke (#396): sandbox/control/manager.mjs against a stub engine guard on a Unix socket
-# (scripts/stub-sandbox-guard.mjs), rows MG1 to MG14, the capacity rows MGC and CAP1 to CAP7, RC1 to RC8, and G3 and G8's image half. No Docker,
+# (scripts/stub-sandbox-guard.mjs), rows MG1 to MG14, the capacity rows MGC (CAP4 among them), CAP1 to CAP3, CAP6 and CAP7, RC1 to RC3 and RC5 to RC8, SW1, and G3 and G8's image half. No Docker,
 # no network but loopback, no build. The checks are scripts/smoke-sandbox-manager.mjs;
 # scripts/smoke-sandbox-manager-mutation.sh shows each rule can fail. Ports: MINDSTONE_SMOKE_PORT_BASE + 90 to + 95.
 set -euo pipefail
