@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/MindStone-Agent/MindStone-Agent/sandbox/control/guard-rpc.schema.json",
   "title": "Engine guard calls (#396), version 3",
-  "description": "The only calls the engine guard accepts from the sandbox manager. Transport: HTTP/1.1 over the guard's Unix socket, one call per request, POST /v1/call, Content-Type application/json, a body of at most 16384 bytes that is exactly one `call` object. Anything else is refused before any engine request. The answer is one `answer` object. Frozen: a change here is a design change (docs/refactor/MULTI_USER_AGENTS_DESIGN.md section 8.3) and is made in the same PR as the code that needs it. Only the keywords sandbox/control/contract.mjs implements may be used. Version 2 (#396, the contract PR after S1): the ok answer may carry egressAddress and networkSubnet (connect, and each listed network) and imageId (state). Version 3 (#396, before S2a): state may carry projectId, the project folder the host approved, as MINDSTONE_PROJECT_ID gives it (the folder's engine class, device and inode, never its path), so the manager can compare a container's project label with the approval.",
+  "description": "The only calls the engine guard accepts from the sandbox manager. Transport: HTTP/1.1 over the guard's Unix socket, one call per request, POST /v1/call, Content-Type application/json, a body of at most 16384 bytes that is exactly one `call` object. Anything else is refused before any engine request. The answer is one `answer` object. Frozen: a change here is a design change (docs/refactor/MULTI_USER_AGENTS_DESIGN.md section 8.3) and is made in the same PR as the code that needs it. Only the keywords sandbox/control/contract.mjs implements may be used. Version 2 (#396, the contract PR after S1): the ok answer may carry egressAddress and networkSubnet (connect, and each listed network) and imageId (state). Version 3 (#396, before S2a): start starts only a container the guard just created (the new error start_not_allowed), and state may carry projectId, the project folder the host approved, as MINDSTONE_PROJECT_ID gives it (the folder's engine class, device and inode, never its path), so the manager can compare a container's project label with the approval.",
   "type": "object",
   "oneOf": [
     { "$ref": "#/$defs/createNetwork" },
@@ -68,7 +68,7 @@
       "allOf": [{ "$ref": "#/$defs/idCall" }, { "type": "object", "properties": { "call": { "const": "disconnect" } } }]
     },
     "start": {
-      "description": "Start the container this guard created for the id. Contract version 3: refused project_not_allowed, with nothing sent to the engine, unless its project label, its mounts and the host folder in its variables are those the host approves now for this id (a container labeled none has only its kind's mounts and no host folder). A container with no project label, made before version 3, is refused too.",
+      "description": "Start the container this guard created for the id. Contract version 3: refused project_not_allowed, with nothing sent to the engine, unless its project label, its mounts and the host folder in its variables are those the host approves now for this id (a container labeled none has only its kind's mounts and no host folder). A container with no project label, made before version 3, is refused too. And start starts only a container this guard created and hasn't started yet, within 60 seconds of its create (start_not_allowed otherwise): a stopped sandbox is created again, never restarted.",
       "allOf": [{ "$ref": "#/$defs/idCall" }, { "type": "object", "properties": { "call": { "const": "start" } } }]
     },
     "remove": {
@@ -121,7 +121,8 @@
         "stack_not_running",
         "not_this_install",
         "not_found",
-        "engine_error"
+        "engine_error",
+        "start_not_allowed"
       ]
     },
     "engineId": { "type": "string", "pattern": "^[0-9a-f]{64}$" },

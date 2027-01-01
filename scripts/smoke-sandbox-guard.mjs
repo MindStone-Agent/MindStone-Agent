@@ -65,7 +65,7 @@ const PROJECT_ENV = {
   MINDSTONE_SANDBOX_GID: "1001",
 };
 
-async function setup({ env = {}, stub: stubOptions = {}, stack = true } = {}) {
+async function setup({ env = {}, stub: stubOptions = {}, stack = true, now } = {}) {
   const engineSocket = sock("engine");
   const stub = await startStubEngine(engineSocket, stubOptions);
   const ids = {};
@@ -75,7 +75,7 @@ async function setup({ env = {}, stub: stubOptions = {}, stack = true } = {}) {
   }
   const { config, problems } = loadGuardConfig({ ...baseEnv(engineSocket), ...env });
   const lines = [];
-  const guard = createGuard({ config, log: (line) => lines.push(line) });
+  const guard = createGuard({ config, log: (line) => lines.push(line), ...(now ? { now } : {}) });
   if (problems.length === 0) await guard.start();
   else guard.state.reason = problems.join(", ");
   const guardSocket = sock("guard");
@@ -481,6 +481,40 @@ try {
     await idle.close();
   }
 
+  // --- Contract version 3: start starts only what this guard just created, once. ---
+  {
+    let clock = 1_000_000;
+    const env = await setup({ now: () => clock });
+    const startOf = async (id) => { const from = env.stub.requests.length; const { answer } = await env.call({ call: "start", id }); return { answer, acts: mutating(env.stub, from) }; };
+    const created = await makeSandbox(env, UA, spec(UA_LIMITS));
+    const firstStart = env.stub.requests.filter((r) => r.path.endsWith("/start")).length;
+    check("GU14", "create then start in one ensure: the container starts", created.answer.ok === true && firstStart === 1 && [...env.stub.containers.values()].find((c) => c.name === name(UA))?.State === "running", `${JSON.stringify(created.answer)} starts ${firstStart}`);
+    let got = await startOf(UA);
+    check("GU14", "start twice: the second is refused (start_not_allowed), nothing sent", got.answer.error === "start_not_allowed" && got.acts.length === 0, JSON.stringify(got));
+    [...env.stub.containers.values()].find((c) => c.name === name(UA)).State = "exited";
+    got = await startOf(UA);
+    check("GU14", "a stopped container from an earlier ensure is refused (start_not_allowed), nothing sent", got.answer.error === "start_not_allowed" && got.acts.length === 0, JSON.stringify(got));
+    await env.call({ call: "createNetwork", id: CA });
+    await env.call({ call: "connect", id: CA });
+    await env.call({ call: "createContainer", id: CA, spec: spec(CA_LIMITS) });
+    const other = createGuard({ config: env.config, log: () => {}, now: () => clock });
+    await other.start();
+    const from = env.stub.requests.length;
+    const otherAnswer = await other.handle({ call: "start", id: CA });
+    check("GU14", "a container another guard process created is refused (start_not_allowed), nothing sent", otherAnswer.error === "start_not_allowed" && mutating(env.stub, from).length === 0, JSON.stringify(otherAnswer));
+    clock += 30_000;
+    got = await startOf(CA);
+    check("GU14", "the guard that created it starts it within 60 seconds", got.answer.ok === true && got.acts.some((a) => a.endsWith("/start")), JSON.stringify(got));
+    await env.call({ call: "remove", id: CA });
+    await env.call({ call: "createNetwork", id: CA });
+    await env.call({ call: "connect", id: CA });
+    await env.call({ call: "createContainer", id: CA, spec: spec(CA_LIMITS) });
+    clock += 61_000;
+    got = await startOf(CA);
+    check("GU14", "a container created more than 60 seconds ago is refused (start_not_allowed), nothing sent", got.answer.error === "start_not_allowed" && got.acts.length === 0, JSON.stringify(got));
+    await env.close();
+  }
+
   // --- Contract version 3: start checks the project label and the bind's host folder against the approval now. ---
   {
     const env = await setup({ env: PROJECT_ENV });
@@ -489,7 +523,7 @@ try {
     const startPa = async () => { const from = env.stub.requests.length; const { answer } = await env.call({ call: "start", id: PA }); return { answer, acts: mutating(env.stub, from) }; };
     pa.State = "exited";
     let got = await startPa();
-    check("GU14", "start starts the project agent's stopped container made for the approval the host gives now", got.answer.ok === true && got.acts.some((a) => a.endsWith("/start")), JSON.stringify(got));
+    check("GU14", "start refuses the project agent's stopped container from an earlier ensure, even for the approval the host gives now (start_not_allowed)", got.answer.error === "start_not_allowed" && got.acts.length === 0, JSON.stringify(got));
     pa.State = "exited";
     env.stub.knobs.inspectLabels.set(pa.Id, { ...pa.Labels, "com.mindstone.sandbox.project": "native-linux:1:1" });
     got = await startPa();

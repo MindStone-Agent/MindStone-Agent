@@ -34,6 +34,9 @@ const EGRESS_PROXY = "http://egress:3128";
 // "none". It comes from the guard's own environment, never from the caller, so the manager can tell a container made
 // for another approval, or with none, from a current one.
 const PROJECT_LABEL = "com.mindstone.sandbox.project";
+// Contract version 3: start starts only a container this guard process created and hasn't started, within this
+// long of its create. Nothing restarts a stopped sandbox: the manager creates it again (R16).
+const START_WITHIN_MS = 60_000;
 const TMP_MB = 512;
 const SHM_MB = 64;
 const EXEC_SERVER_MB = 256;
@@ -424,12 +427,14 @@ export function engineProblem(version, info) {
   return "";
 }
 
-export function createGuard({ config, engineSocket = config.engineSocket, log = (line) => process.stdout.write(`${line}\n`), onWrite } = {}) {
+export function createGuard({ config, engineSocket = config.engineSocket, log = (line) => process.stdout.write(`${line}\n`), onWrite, now = Date.now } = {}) {
   const known = { sandbox: new Set(), stack: new Set(), volume: new Set() };
   const listed = { container: new Set(), network: new Set(), volume: new Set() };
   const engineCall = createEngineCall({ config, socketPath: engineSocket, known, onWrite });
   const state = { serving: false, reason: "the guard hasn't checked the engine yet", imageId: "", projectEngineOk: false };
   let queue = Promise.resolve();
+  // Containers this guard created and hasn't started yet: engine id -> when it was created.
+  const unstarted = new Map();
 
   const engineFail = (response, what) => new GuardError("engine_error", `${what} answered ${response.status}`);
   const labelsOk = (labels, id) => labels?.["com.mindstone.install"] === config.installId && (id === undefined || labels?.["com.mindstone.sandbox.id"] === id);
@@ -610,6 +615,8 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
         if (![204, 404].includes(del.status)) throw engineFail(del, "removing the container the engine warned about");
         throw new GuardError("limits_not_enforced", `the engine warned: ${String(warnings).slice(0, 200)}`);
       }
+      for (const [engineId, at] of unstarted) if (now() - at > START_WITHIN_MS) unstarted.delete(engineId);
+      unstarted.set(response.json.Id, now());
       return { containerId: response.json.Id };
     },
     async start({ id }) {
@@ -631,12 +638,17 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
       const mountsOk = deepEqual((inspected.HostConfig?.Mounts ?? []).map(mountKey).sort(), wantMounts.map(mountKey).sort());
       const approved = mountsOk && (label === "none" ? hostDir === undefined : config.projectDir !== "" && id === config.projectAgentSandboxId && label === config.projectId && hostDir === config.projectDir);
       if (!approved) throw new GuardError("project_not_allowed", "the container was made for a project folder the host doesn't approve now");
+      // Only what this guard just created, once: a stopped sandbox is created again, never restarted.
+      const createdAt = unstarted.get(container.engineId);
+      unstarted.delete(container.engineId);
+      if (createdAt === undefined || now() - createdAt > START_WITHIN_MS) throw new GuardError("start_not_allowed", "start starts only a container this guard just created; a stopped sandbox is created again");
       const response = await engineCall({ method: "POST", path: `${API}/containers/${container.engineId}/start` });
       if (response.status !== 204 && response.status !== 304) throw engineFail(response, "the start");
       return {};
     },
     async remove({ id }) {
       const { container, network } = await find(id);
+      if (container) unstarted.delete(container.engineId);
       if (container && await inspectOwned("container", container.engineId, id)) {
         const stop = await engineCall({ method: "POST", path: `${API}/containers/${container.engineId}/stop`, query: { t: "5" } });
         if (![204, 304, 404].includes(stop.status)) throw engineFail(stop, "the stop");
