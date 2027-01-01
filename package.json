@@ -149,6 +149,8 @@
     "smoke:sandbox-manager": "./scripts/smoke-sandbox-manager.sh",
     "smoke:sandbox-manager-guard": "./scripts/smoke-sandbox-manager-guard.sh",
     "smoke:sandbox-manager-mutation": "./scripts/smoke-sandbox-manager-mutation.sh",
+    "smoke:agent-sandbox-gateway": "./scripts/smoke-agent-sandbox-gateway.sh",
+    "smoke:agent-sandbox-gateway-mutation": "./scripts/smoke-agent-sandbox-gateway-mutation.sh",
     "smoke:sandbox-reaper": "./scripts/smoke-sandbox-reaper.sh",
     "smoke:sandbox-reaper-mutation": "./scripts/smoke-sandbox-reaper-mutation.sh",
     "smoke:sandbox-reaper-image": "./scripts/smoke-sandbox-reaper-image.sh",

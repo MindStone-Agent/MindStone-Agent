@@ -10,7 +10,7 @@
  *   (`<runtime>/sandbox-credentials/<id>`): 32 random bytes each, as base64url, independent of each other,
  *   0600 in folders of 0700, written atomically, never logged. The manager gets only the token's SHA-256;
  *   the credential goes into the sandbox's environment, and its SHA-256 into the egress proxy's file.
- * - A turn leases its sandbox while it runs. `retain` tells the manager which sandboxes to keep and which are
+ * - A turn leases its sandbox from its first tool call (just before the `ensure`) until the turn ends. `retain` tells the manager which sandboxes to keep and which are
  *   leased, with the idle times, at start, every 2 minutes, when a turn ends and after a config write that
  *   removes an agent. Each `retain` carries the next generation; an `ensure` carries the current one.
  * - The sweep deletes the files and egress entries of configured agents gone from the config, and only those.
@@ -126,6 +126,11 @@ export function createSandboxManagerClient(input: {
   urlFor?: (id: string, address: string) => string;
   /** The egress proxy's file, written before a new credential's first command. */
   syncEgress?: () => void;
+  /**
+   * False for doctor's own client (`mindstone doctor --sandbox-live`): it only ensures, and never writes the state file,
+   * which is the gateway's view.
+   */
+  writeState?: boolean;
   audit?: Audit;
   log?: (line: string) => void;
   now?: () => number;
@@ -136,7 +141,9 @@ export function createSandboxManagerClient(input: {
   const doFetch = input.fetchImpl ?? createStackFetch({ label: "sandbox-manager" });
   const urlFor = input.urlFor ?? ((_id: string, address: string) => `http://${address}:8080`);
   const audit: Audit = input.audit ?? (() => {});
-  const ceiling = Number(env.MINDSTONE_SANDBOX_MAX_RUNNING ?? "16");
+  // The host's ceiling; a value that isn't a whole number of 1 or more reads as the default.
+  const ceilingRaw = Number(env.MINDSTONE_SANDBOX_MAX_RUNNING ?? "16");
+  const ceiling = Number.isSafeInteger(ceilingRaw) && ceilingRaw >= 1 ? ceilingRaw : 16;
   const tokensDir = join(input.runtimeDir, "sandbox-tokens");
   const credentialsDir = join(input.runtimeDir, "sandbox-credentials");
   const stateFile = join(input.runtimeDir, "sandbox-manager-state.json");
@@ -164,9 +171,15 @@ export function createSandboxManagerClient(input: {
     renameSync(temporary, join(dir, file));
   };
   const writeState = (): void => {
+    if (input.writeState === false) return;
     state.leased = [...leases].filter(([, n]) => n > 0).map(([id]) => id).sort();
     state.running = [...running].sort();
-    try { atomicWrite(input.runtimeDir, "sandbox-manager-state.json", `${JSON.stringify({ updatedAt: new Date(now()).toISOString(), ...state })}\n`); } catch (error) {
+    // Into the runtime folder as it is: its mode is the install's, never changed here.
+    try {
+      const temporary = join(input.runtimeDir, `.sandbox-manager-state.${randomBytes(6).toString("hex")}.tmp`);
+      writeFileSync(temporary, `${JSON.stringify({ updatedAt: new Date(now()).toISOString(), ...state })}\n`, { mode: 0o600 });
+      renameSync(temporary, stateFile);
+    } catch (error) {
       log(`[mindstone] the sandbox state file can't be written (${(error as NodeJS.ErrnoException).code ?? "error"})`);
     }
   };
@@ -261,13 +274,6 @@ export function createSandboxManagerClient(input: {
       writeState();
       void retain("turn_end");
     };
-  }
-
-  /** A turn's sandbox: leased now, asked for on its first tool call. */
-  function forTurn(agentId: string): { id: string; project: boolean; endpoint: () => Promise<SandboxEndpoint>; release: () => void } {
-    const id = configuredAgentSandboxId(agentId);
-    const release = lease(id);
-    return { id, project: id === projectAgentId, endpoint: () => ensure(id), release };
   }
 
   let retaining: Promise<void> | undefined;
@@ -389,5 +395,5 @@ export function createSandboxManagerClient(input: {
     return { installed: true, running: running.size, maxRunning: config ? sandboxLiveSet(config, ceiling).maxRunning : Math.min(DEFAULT_MAX_RUNNING, ceiling) };
   }
 
-  return { ensure, forTurn, lease, retain, sweep, afterConfigWrite, perAgent, start, stop, view, projectAgentId, stateFile, currentGeneration: () => generation };
+  return { ensure, lease, retain, sweep, afterConfigWrite, perAgent, start, stop, view, projectAgentId, stateFile, currentGeneration: () => generation };
 }

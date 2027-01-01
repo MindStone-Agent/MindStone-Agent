@@ -2432,6 +2432,8 @@ async function main(): Promise<void> {
           runtimeDir: paths.runtimeDir,
           loadConfig: () => loaded,
           egressLists: { read: () => readSandboxEgress(paths.dataDir), write: () => { throw new Error("doctor never writes the egress lists"); }, lock: (fn) => fn() },
+          // The state file is the gateway's view; doctor's live check only ensures and asks for the folder (no egress).
+          writeState: false,
         })
       : undefined;
     const agentSandbox = await agentSandboxDoctor({ runtimeDir: paths.runtimeDir, config: loaded.config, ...(liveClient ? { live: { ensure: (id: string) => liveClient.ensure(id) } } : {}) });

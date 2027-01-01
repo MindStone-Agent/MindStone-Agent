@@ -22,6 +22,7 @@ import type { SandboxEndpoint } from "./sandbox-tools.js";
 import { networkInterfaces } from "node:os";
 
 type State = {
+  leased?: string[];
   lastEnsure?: Record<string, { at: string; outcome: string; started?: boolean; detail?: string }>;
   lastRetain?: { at: string; outcome: string; detail?: string };
   running?: string[];
@@ -72,7 +73,7 @@ export async function agentSandboxDoctor(input: {
   if (unsupported) add("fail", "sandbox.agents", "The engine guard says this engine can't run agents' sandboxes", `${unsupported[0]} at ${unsupported[1].at}: ${unsupported[1].detail ?? "engine_unsupported"}`);
   else if (state.overLimit) add("warn", "sandbox.agents", `${state.overLimit} agents' sandboxes, more than 500: the gateway sends no retain, so none is removed for idleness or because its agent is gone`, "remove agents to bring the count to 500 or fewer");
   else if (state.lastRetain?.outcome === "skipped") add("warn", "sandbox.agents", "The gateway's last retain was skipped", `${state.lastRetain.at}: ${state.lastRetain.detail ?? ""}`);
-  else add("info", "sandbox.agents", `Per-agent sandboxes: ${(state.running ?? []).length} running of at most ${maxRunning ?? "?"} (as the gateway last saw)`, state.lastRetain ? `last retain ${state.lastRetain.outcome} at ${state.lastRetain.at}` : "no retain yet");
+  else add("info", "sandbox.agents", `Per-agent sandboxes: ${(state.running ?? []).length} running of at most ${maxRunning ?? "?"} (as the gateway last saw)`, `leased: ${(state.leased ?? []).join(", ") || "none"}; ${state.lastRetain ? `last retain ${state.lastRetain.outcome} at ${state.lastRetain.at}` : "no retain yet"}`);
 
   // The egress proxy's file, version 2 in per-agent mode.
   const allowFile = env.MINDSTONE_EGRESS_ALLOW_FILE;
