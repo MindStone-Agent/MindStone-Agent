@@ -10,7 +10,7 @@
  *   that isn't JSON, or in a version this build doesn't read, is refused, never replaced by a write.
  * - It is written whole, to a temporary file renamed over it, mode 0600. The writers (the approve route, the Admin's
  *   list routes, removal) hold the admin write lock; this module doesn't take it.
- * - Every entry is normalised as the install list's are (`normalEgressEntry`), and one that isn't a domain name, or a
+ * - Every entry is normalized as the install list's are (`normalEgressEntry`), and one that isn't a domain name, or a
  *   key that isn't a sandbox id or a user key, is dropped.
  *
  * Effective lists (what the egress proxy gets for one sandbox):
@@ -35,9 +35,9 @@ export type SandboxEgressLists = { version: 1; agents: Record<string, string[]>;
 
 /** Why the file was refused. The message names no path. */
 export class SandboxEgressStoreError extends Error {
-  readonly code: "unsafe" | "unreadable";
-  constructor(code: "unsafe" | "unreadable") {
-    super(code === "unsafe" ? "the sandbox egress lists file is a link or not a regular file" : "the sandbox egress lists file can't be read as version 1");
+  readonly code: "unsafe" | "unreadable" | "too_large";
+  constructor(code: "unsafe" | "unreadable" | "too_large") {
+    super(code === "unsafe" ? "the sandbox egress lists file is a link or not a regular file" : code === "too_large" ? "the sandbox egress lists would be larger than the file may be" : "the sandbox egress lists file can't be read as version 1");
     this.code = code;
   }
 }
@@ -48,7 +48,7 @@ export function sandboxEgressPath(dataDir: string): string {
 
 const emptyLists = (): SandboxEgressLists => ({ version: 1, agents: {}, owners: {} });
 
-/** A list of entries, normalised and without repeats; anything that isn't a domain name is dropped. */
+/** A list of entries, normalized and without repeats; anything that isn't a domain name is dropped. */
 function normalList(raw: unknown): string[] {
   const out: string[] = [];
   for (const entry of Array.isArray(raw) ? raw : []) {
@@ -69,7 +69,7 @@ function normalMap(raw: unknown, key: RegExp): Record<string, string[]> {
   return out;
 }
 
-/** The lists, normalised: keys that aren't ids, and entries that aren't domain names, are left out. */
+/** The lists, normalized: keys that aren't ids, and entries that aren't domain names, are left out. */
 export function normalSandboxEgress(raw: unknown): SandboxEgressLists {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return emptyLists();
   const value = raw as Record<string, unknown>;
@@ -122,13 +122,16 @@ export function readSandboxEgress(dataDir: string): SandboxEgressLists {
 }
 
 /**
- * Writes the lists whole (normalised), mode 0600. The caller holds the admin write lock. A file already there that this
+ * Writes the lists whole (normalized), mode 0600. The caller holds the admin write lock. A file already there that this
  * build can't read (a link, not a regular file, not JSON, another version) is refused, never replaced.
  */
 export function writeSandboxEgress(dataDir: string, lists: SandboxEgressLists): SandboxEgressLists {
   readSandboxEgress(dataDir);
   const normal = normalSandboxEgress(lists);
-  writeFileAtomicSync(sandboxEgressPath(dataDir), `${JSON.stringify(normal, null, 2)}\n`, 0o600);
+  const text = `${JSON.stringify(normal, null, 2)}\n`;
+  // Never larger than the reader takes, or every later read and write would be refused.
+  if (Buffer.byteLength(text) > MAX_BYTES) throw new SandboxEgressStoreError("too_large");
+  writeFileAtomicSync(sandboxEgressPath(dataDir), text, 0o600);
   return normal;
 }
 

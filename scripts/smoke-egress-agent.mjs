@@ -174,28 +174,41 @@ try {
   r = await tunnel(NET_A, PV1, "pypi.org");
   check("EG4", "a version 1 file never serves a network mapped to a sandbox: the install list doesn't reach it (403)", r.status === 403 && /isn't per-agent/.test(r.head), r.head);
 
-  // --- A file that fails to read isn't remembered: fixed, it's read again (same size, time and inode). ---
-  chmodSync(MAP, 0o000);
+  // --- A file that fails to read isn't remembered: made readable (same size, time and inode), it's read again. ---
+  // A new map, unreadable from the start (a new inode, so the proxy reads it and fails); then only its mode changes.
+  if (process.getuid?.() === 0) fail("EG4", "the unreadable-map row runs as a user a mode of 000 stops (not root)", "root");
+  const unreadable = `${MAP}.unreadable`;
+  writeFileSync(unreadable, JSON.stringify({ [NET_A]: A, [NET_B]: B }));
+  chmodSync(unreadable, 0o000);
+  renameSync(unreadable, MAP);
   r = await tunnel(NET_A, P4, "pypi.org", basic(A, CRED_A));
   const whileUnreadable = r.status;
   r.socket?.destroy();
+  const sharedWhileUnreadable = await tunnel(NET_A, PV1, "pypi.org");
+  check("EG4", "while the map can't be read, a version 1 file serves no network the map might list (403)", sharedWhileUnreadable.status === 403, sharedWhileUnreadable.head);
   chmodSync(MAP, 0o644);
   r = await tunnel(NET_A, P4, "pypi.org", basic(A, CRED_A));
   check("EG4", "a network map that can't be read refuses (403), and once readable again is read again", whileUnreadable === 403 && r.status === 200, `${whileUnreadable} then ${r.status}`);
   r.socket?.destroy();
 
   // --- A refused tunnel is closed by the proxy even when the client never closes its side. ---
+  // The client keeps its side open and sends a byte every half second: only the proxy can close it.
   const held403 = await new Promise((resolveHeld) => {
-    const socket = connect({ host: NET_UNKNOWN, port: P4 });
+    const socket = connect({ host: NET_UNKNOWN, port: P4, allowHalfOpen: true });
     const started = Date.now();
-    socket.on("connect", () => socket.write("CONNECT pypi.org:443 HTTP/1.1\r\nhost: pypi.org:443\r\n\r\n"));
+    let trickle;
+    const end = (value) => { clearInterval(trickle); resolveHeld(value); };
+    socket.on("connect", () => {
+      socket.write("CONNECT pypi.org:443 HTTP/1.1\r\nhost: pypi.org:443\r\n\r\n");
+      trickle = setInterval(() => { if (!socket.destroyed) socket.write("x"); }, 500);
+    });
     socket.on("data", () => {});
     socket.on("end", () => {});
-    socket.on("error", () => {});
-    socket.on("close", () => resolveHeld(Date.now() - started));
-    setTimeout(() => { socket.destroy(); resolveHeld(-1); }, 9000);
+    socket.on("error", () => end(Date.now() - started));
+    socket.on("close", () => end(Date.now() - started));
+    setTimeout(() => { socket.destroy(); end(-1); }, 9000);
   });
-  check("EG4", "a refused tunnel whose client never closes its side is closed by the proxy within seconds", held403 > 0 && held403 < 8000, `${held403} ms`);
+  check("EG4", "a refused tunnel whose client keeps its side open and keeps sending is closed by the proxy within seconds", held403 > 0 && held403 < 8000, `${held403} ms`);
 
   // --- Each request on a kept-alive connection is identified again. ---
   const twice = await new Promise((resolveTwice) => {
@@ -264,7 +277,7 @@ try {
     check("ST", "the store reads no file as empty lists", JSON.stringify(core.readSandboxEgress(data)) === JSON.stringify({ version: 1, agents: {}, owners: {} }));
     const written = core.writeSandboxEgress(data, { version: 1, agents: { [A]: ["PyPI.org", "not a domain", "pypi.org"], [B]: ["crates.io"], "default": ["x.org"] }, owners: { "user:alice": ["registry.npmjs.org"] } });
     const back = core.readSandboxEgress(data);
-    check("ST", "the store writes whole and reads back normalised: ids only, domain names only, no repeats", JSON.stringify(back) === JSON.stringify(written) && JSON.stringify(back.agents) === JSON.stringify({ [A]: ["pypi.org"], [B]: ["crates.io"] }), JSON.stringify(back));
+    check("ST", "the store writes whole and reads back normalized: ids only, domain names only, no repeats", JSON.stringify(back) === JSON.stringify(written) && JSON.stringify(back.agents) === JSON.stringify({ [A]: ["pypi.org"], [B]: ["crates.io"] }), JSON.stringify(back));
     check("ST", "the store's file is mode 0600", (statSync(core.sandboxEgressPath(data)).mode & 0o777) === 0o600, (statSync(core.sandboxEgressPath(data)).mode & 0o777).toString(8));
     const config = { sandbox: { egress: { allow: ["github.com"] } } };
     const caList = core.effectiveSandboxEgress({ config, lists: back, sandboxId: B });
@@ -291,6 +304,11 @@ try {
     code = "";
     try { core.writeSandboxEgress(data, { version: 1, agents: {}, owners: {} }); } catch (error) { code = error.code; }
     check("ST", "the store never replaces a file it can't read: the write is refused, the file unchanged", code === "unreadable" && readFileSync(core.sandboxEgressPath(data), "utf8") === before, code);
+    const fresh = join(WORK, "fresh");
+    const huge = Array.from({ length: 30000 }, (_, i) => `d${i}.example.org`);
+    code = "";
+    try { core.writeSandboxEgress(fresh, { version: 1, agents: { [A]: huge }, owners: {} }); } catch (error) { code = error.code; }
+    check("ST", "the store refuses a write larger than its reader takes (too_large), and writes nothing", code === "too_large" && JSON.stringify(core.readSandboxEgress(fresh)) === JSON.stringify({ version: 1, agents: {}, owners: {} }), code);
   } else fail("ST", "the core build's store is present (CORE_MODULE)", "not set");
 
   // --- The gateway's sync, version 2, read by the proxy. ---

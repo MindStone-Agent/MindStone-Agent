@@ -50,9 +50,10 @@ revocation ignores a new credential|FAIL EG10 A made again with another credenti
 revocation ignores the sandbox's own list|FAIL EG10 a domain taken off A's list closes A's open tunnel to it|sandbox/egress/proxy.mjs|hostAllowed(entry.host, sandbox.list);|true;
 no Basic challenge on a tunnel|FAIL EG5 (::) a missing credential is refused 407, with a Basic challenge|sandbox/egress/proxy.mjs|const challenge = status.startsWith("407") ? |const challenge = false ? 
 the credential forwarded upstream|FAIL EG5 the forwarded request carries no Proxy-Authorization|sandbox/egress/proxy.mjs|["proxy-connection", "proxy-authorization", "connection",|["proxy-connection", "connection",
-a failed read is remembered|FAIL EG4 a network map that can't be read refuses (403), and once readable again is read again|sandbox/egress/proxy.mjs|      cached = { mtimeMs: -1, size: -1, ino: -1, value: empty() };\n      return cached.value;|      cached = { mtimeMs: stats.mtimeMs, size: stats.size, ino: stats.ino, value: empty() };\n      return cached.value;
-a version 1 file serves a mapped network|FAIL EG4 a version 1 file never serves a network mapped to a sandbox: the install list doesn't reach it (403)|sandbox/egress/proxy.mjs|    if (arrival !== undefined && readNetworkMap().has(arrival)) return|    if (false) return
-a refused tunnel stays open|FAIL EG4 a refused tunnel whose client never closes its side is closed by the proxy within seconds|sandbox/egress/proxy.mjs|      client.setTimeout(5_000, () => client.destroy());\n|
+a failed read is remembered|FAIL EG4 a network map that can't be read refuses (403), and once readable again is read again|sandbox/egress/proxy.mjs|      cached = { mtimeMs: -1, size: -1, ino: -1, value };|      cached = { mtimeMs: stats.mtimeMs, size: stats.size, ino: stats.ino, value };
+a version 1 file serves a mapped network|FAIL EG4 a version 1 file never serves a network mapped to a sandbox: the install list doesn't reach it (403)|sandbox/egress/proxy.mjs|    if (arrival !== undefined && (networkMap.failed {PIPE}{PIPE} networkMap.has(arrival))) return|    if (false) return
+a refused tunnel stays open|FAIL EG4 a refused tunnel whose client keeps its side open and keeps sending is closed by the proxy within seconds|sandbox/egress/proxy.mjs|      const deadline = setTimeout(() => client.destroy(), 5_000);|      const deadline = setTimeout(() => {}, 5_000);
+a version 1 file serves while the map can't be read|FAIL EG4 while the map can't be read, a version 1 file serves no network the map might list (403)|sandbox/egress/proxy.mjs|(networkMap.failed {PIPE}{PIPE} networkMap.has(arrival))|networkMap.has(arrival)
 EOT
 
 killed=0

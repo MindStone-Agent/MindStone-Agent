@@ -257,7 +257,9 @@ function makeFileReader(file, parse, empty, describe) {
       // half there) isn't remembered as the file's content.
       if (error.message !== lastFailure) log(describe.unreadable(error));
       lastFailure = error.message;
-      cached = { mtimeMs: -1, size: -1, ino: -1, value: empty() };
+      const value = empty();
+      value.failed = true;
+      cached = { mtimeMs: -1, size: -1, ino: -1, value };
       return cached.value;
     }
     lastFailure = "";
@@ -315,8 +317,10 @@ export function identify(allow, readNetworkMap, localAddress, authorization) {
   if (allow.version !== 2) {
     // A version 1 file (shared mode) never serves a sandbox's own network: the install list never reaches a sandbox
     // per agent, even if the gateway went back to writing version 1.
-    if (arrival !== undefined && readNetworkMap().has(arrival)) return { status: 403, refused: "this is a sandbox's own network, and the allow-list file isn't per-agent: nothing is answered from the install list" };
-    return { list: allow.list };
+    // A map that can't be read counts as listing every address (fail closed).
+    const networkMap = readNetworkMap();
+    if (arrival !== undefined && (networkMap.failed || networkMap.has(arrival))) return { status: 403, refused: "this is a sandbox's own network, and the allow-list file isn't per-agent: nothing is answered from the install list" };
+    return { list: allow.list, arrival };
   }
   const id = arrival === undefined ? undefined : readNetworkMap().get(arrival);
   if (id === undefined) return { status: 403, refused: "this connection didn't arrive on a sandbox's network the proxy knows" };
@@ -375,7 +379,7 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, networkMa
     return () => live.delete(entry);
   };
   const stillAllowed = (entry, allow, networkMap) => {
-    if (entry.id === undefined) return allow.version === 1 && hostAllowed(entry.host, allow.list);
+    if (entry.id === undefined) return allow.version === 1 && !networkMap.failed && !(entry.arrival !== undefined && networkMap.has(entry.arrival)) && hostAllowed(entry.host, allow.list);
     if (allow.version !== 2 || networkMap.get(entry.arrival) !== entry.id) return false;
     const sandbox = allow.sandboxes.get(entry.id);
     return sandbox !== undefined && sandbox.credentialSha256 === entry.credentialSha256 && hostAllowed(entry.host, sandbox.list);
@@ -488,8 +492,10 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, networkMa
     const who = identify(allow, readNetworkMap, client.localAddress, req.headers["proxy-authorization"]);
     const refuse = (status, reason, fields = {}) => {
       log({ kind: "connect", sandbox: who.id, decision: "refused", reason, ...fields });
-      // Closed from here within seconds, whatever the client does with its side: a refused socket holds nothing.
-      client.setTimeout(5_000, () => client.destroy());
+      // Closed from here within seconds, whatever the client does with its side or sends: a deadline, not an idle timer.
+      const deadline = setTimeout(() => client.destroy(), 5_000);
+      deadline.unref?.();
+      client.once("close", () => clearTimeout(deadline));
       const challenge = status.startsWith("407") ? 'proxy-authenticate: Basic realm="mindstone-egress"\r\n' : "";
       client.end(`HTTP/1.1 ${status}\r\ncontent-type: text/plain\r\n${challenge}connection: close\r\n\r\nRefused by the sandbox's egress proxy: ${reason}\n`);
     };
