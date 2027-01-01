@@ -253,6 +253,8 @@ try {
   const reA = await tunnel(NET_A, P4, "pypi.org", basic(A, CRED_A));
   replace(MAP, { [NET_A]: C, [NET_B]: B });
   check("EG10", "A's network mapped to another sandbox closes A's open tunnel", reA.status === 200 && await closed(reA.socket), "still open");
+  const noEntry = await tunnel(NET_A, P4, "pypi.org", basic(C, CRED_A));
+  check("EG4", "a network mapped to a sandbox with no allow-list entry yet is refused (403), and gets no other list", noEntry.status === 403 && /no allow-list entry yet/.test(noEntry.head), noEntry.head);
   replace(MAP, { [NET_A]: A, [NET_B]: B });
   const credA = await tunnel(NET_A, P4, "pypi.org", basic(A, CRED_A));
   replace(ALLOW, allowV2({ [A]: { credentialSha256: hex(`${CRED_A}x`), allow: ["pypi.org"] } }));
