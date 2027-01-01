@@ -150,6 +150,9 @@ state gives the identity while not serving|FAIL GU21 state gives no project iden
 any configured agent gets the approval's label|FAIL GU15 a template with the approval's project label on a configured agent that isn't the project agent is refused by the invariants|sandbox/control/guard.mjs|      [PROJECT_LABEL]: project ? config.projectId : "none",{AND}    [PROJECT_LABEL]: project ? config.projectId : "none",\n  };|      [PROJECT_LABEL]: id.startsWith("ca-") && config.projectDir !== "" ? config.projectId : "none",{AND}    [PROJECT_LABEL]: id.startsWith("ca-") && config.projectDir !== "" ? config.projectId : "none",\n  };
 start takes any agent for the approved folder|FAIL GU14 start refuses the project container of an agent the approval has moved away from|sandbox/control/guard.mjs| && id === config.projectAgentSandboxId && label === config.projectId| && label === config.projectId
 start takes any mounts|FAIL GU14 start refuses a project container whose mounts aren't the ones the approval gives now|sandbox/control/guard.mjs|      const approved = mountsOk && (|      const approved = (
+start takes any container the guard didn't just create|FAIL GU14 a container another guard process created is refused (start_not_allowed), nothing sent|sandbox/control/guard.mjs|      if (createdAt === undefined {PIPE}{PIPE} now() - createdAt > START_WITHIN_MS) throw|      if (false) throw
+start takes a container created long ago|FAIL GU14 a container created more than 60 seconds ago is refused (start_not_allowed), nothing sent|sandbox/control/guard.mjs|      if (createdAt === undefined {PIPE}{PIPE} now() - createdAt > START_WITHIN_MS) throw|      if (createdAt === undefined) throw
+start can start the same container twice|FAIL GU14 start twice: the second is refused (start_not_allowed), nothing sent|sandbox/control/guard.mjs|      unstarted.delete(container.engineId);\n      if (createdAt|      if (createdAt
 EOT
 
 killed=0

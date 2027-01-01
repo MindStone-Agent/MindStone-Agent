@@ -471,6 +471,7 @@ for (const [what, answer] of [
   ["a listed network's address with its prefix", { ok: true, networks: [{ engineId: "e".repeat(64), name: "mindstone-sbx-ua-x", labels: {}, members: [], egressAddress: "10.1.0.3/24" }] }],
 ]) expectRefused("C7", `${what} is refused`, validateGuardAnswer, answer);
 expectValid("C7", "a refusal with a code validates", validateGuardAnswer, { ok: false, error: "engine_unsupported", detail: "the engine can't serve Docker API 1.47" });
+expectValid("C7", "a start_not_allowed refusal validates (version 3)", validateGuardAnswer, { ok: false, error: "start_not_allowed" });
 expectRefused("C7", "a refusal with an unknown code is refused", validateGuardAnswer, { ok: false, error: "oops" });
 expectRefused("C7", "an answer carrying a token is refused", validateGuardAnswer, { ok: true, token: "x" });
 expectRefused("C7", "a refusal that says ok is refused", validateGuardAnswer, { ok: true, error: "engine_error" });
