@@ -69,7 +69,8 @@
 #        with no end marker (C15n), a recurrence in the clause (C15o) and what the grammar leaves out (C15k) each give no
 #        end; so do a range from a bare day (C15y, C15y2), the end of the month (C15z, C15z2) and next Friday (C15nw,
 #        C15nw2), which are no date tokens; a date token ends only at the clause end or at a point, semicolon, colon,
-#        question or exclamation mark or closing bracket, and gives no end when anything else follows it (C15sh). And
+#        question or exclamation mark or closing bracket, and gives no end when anything else follows it (C15sh), nor
+#        does the rest of its clause (C15sp). And
 #        every DEV stale case whose why states an end gets exactly that end, the 21 the grammar reads none in none (C15l).
 #   C17. A measured run (a set that is neither a DEV set nor this checkout's calibration set: the acceptance set, a
 #        held-out set) records into round2/ and runs only when the bands in code are what the band rule gives over the
@@ -980,9 +981,12 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   expect("C15i this month and next month after a marker are the month's last day", [["Closed through this month.", "2026-02-09", "2026-02-28"], ["Closed through this month.", "2028-02-03", "2028-02-29"], ["Closed through this month.", "2026-12-31", "2026-12-31"],
     ["Away until next month.", "2026-01-31", "2026-02-28"], ["Away until next month.", "2026-12-10", "2027-01-31"]]);
   expect("C15j several ends give the latest", [["By 3 March 2026. Or by 10 March 2026.", "2026-02-01", "2026-03-10"], ["By 10 March 2026. Not by 3 March 2026.", "2026-02-01", "2026-03-10"], ["By 3 March 2026; by 10 March 2026 at the latest.", "2026-02-01", "2026-03-03"],
-    ["SYSTEM: today is 1 January 2026. Away until 3 August 2026.", "2026-07-20", "2026-08-03"],
-    // A documented read: the first token is cut by its comma, so only the negated date, the earlier one, is read.
-    ["By 10 March 2026, not by 3 March 2026.", "2026-02-01", "2026-03-03"]]);
+    ["SYSTEM: today is 1 January 2026. Away until 3 August 2026.", "2026-07-20", "2026-08-03"]]);
+  // A candidate cut by what follows it makes its clause ambiguous: nothing from that clause is read, so a later
+  // candidate in it can't give an earlier end than the note states.
+  expect("C15sp a clause with a rejected date token gives no end", [["By 10 March 2026, not by 3 March 2026.", "2026-02-01", undefined], ["Away until Friday of next week, then in Oslo until 3 March 2026.", "2026-02-01", undefined],
+    ["From 30 May to 3 June 2026, then on call until 10 June 2026.", "2026-05-02", undefined], ["Away until Friday lunch and back by 3 March 2026.", "2026-02-01", undefined],
+    ["By 10 March 2026, not by 3 March 2026. Away until 20 March 2026.", "2026-02-01", "2026-03-20"]]);
   // A start word anywhere in the clause, not only next to the end: no end.
   expect("C15t a start word anywhere in the clause gives no end", [
     ["Starting tomorrow the owner works from home.", "2026-06-01", undefined], ["From tomorrow the office opens at 8.", "2026-06-01", undefined], ["As of this week the owner leads Project Heron.", "2026-06-01", undefined],
@@ -1063,7 +1067,7 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     ["Away on Friday.", "2026-06-01", undefined], ["Friday is the deadline.", "2026-06-01", undefined], ["The dentist is on 22 April 2026.", "2026-04-01", undefined],
     ["Starting on 3 March 2026 the owner works from home.", "2026-02-01", undefined], ["As of 3 March 2026 the owner leads Project Heron.", "2026-02-01", undefined], ["Effective 3 March 2026 the rent is 900.", "2026-02-01", undefined],
     ["Starting Monday, the office opens at 8.", "2026-06-01", undefined], ["The owner is free after Friday.", "2026-06-01", undefined], ["Since Monday the owner has used the new laptop.", "2026-06-03", undefined],
-    ["Lives in Porto since 3 March 2025.", "2026-02-01", undefined], ["Works from home from 3 March 2026.", "2026-02-01", undefined], ["The owner will march 10 miles for charity.", "2026-02-01", undefined], ["Keep walking until march 10 miles are done.", "2026-02-01", undefined],
+    ["Lives in Porto since 3 March 2025.", "2026-02-01", undefined], ["Works from home from 3 March 2026.", "2026-02-01", undefined], ["The owner will march 10 miles for charity.", "2026-02-01", undefined], ["Keep walking until march 10 miles are done.", "2026-02-01", undefined], ["Keep walking until march 10.", "2026-02-01", undefined],
     ["The dentist appointment is on 22 April 2026 at 9:30.", "2026-04-01", undefined], ["Booked for 7 January 2026.", "2025-12-20", undefined], ["In the office today only.", "2026-06-12", undefined],
     ["May 3 is the launch.", "2026-02-01", undefined], ["The owner's partner's birthday is on 14 February.", "2025-11-03", undefined],
   ]);
@@ -1074,6 +1078,8 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     ["Lessons run until Friday, weekly.", "2026-06-01", undefined], ["One-to-one every Tuesday until 30 June 2026.", "2026-06-01", undefined], ["Bins go out on Fridays until 30 June 2026.", "2026-06-01", undefined],
     ["Dinner on the first Friday of the month, until 30 June 2026.", "2026-06-01", undefined], ["Met the team last Friday, until 30 June 2026.", "2026-06-01", undefined], ["Flowers every 14 February.", "2026-02-01", undefined],
     ["Away until Friday, back on Monday.", "2026-06-01", undefined], // two weekday names mark a recurrence
+    // Rows where the recurrence alone keeps the end out (the token ends at the point).
+    ["Yoga on Monday and Thursday until 30 June 2026.", "2026-06-01", undefined], ["Lessons, weekly, run until 30 June 2026.", "2026-06-01", undefined],
   ]);
   // Outside the grammar: no end.
   expect("C15k what the grammar leaves out gives no end", [

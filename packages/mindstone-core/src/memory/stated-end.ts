@@ -19,7 +19,8 @@
  * - The token must end where it stands: at the end of its clause, or at a point, semicolon, colon, question or
  *   exclamation mark, or closing bracket. Anything else right after it (a comma and more, a word, a number, a
  *   possessive: "Friday of next week", "3 March the following year", "until Friday, the owner is away", "by Monday's
- *   talk") may name another day, so the token is no date and gives no end.
+ *   talk") may name another day, so the token is no date and gives no end; and its clause gives no end at all, since
+ *   another candidate in it could be a day the cut token denies ("by 10 March 2026, not by 3 March 2026").
  * - A clause is a sentence, or the part of one between semicolons. Any start word anywhere in it (START_WORDS, or
  *   "from" a date token that no range end follows) means no end, and so does any recurrence in it.
  * Month and weekday names count only capitalized ("march 10 miles" is not a date). When several ends are found, the
@@ -122,12 +123,16 @@ const DATE_TOKENS: DateToken[] = [
  */
 const TOKEN_ENDS = /^(?:\s*$|[.;:!?)\]])/u;
 
-/** The date token at the start of `text`, when one stands there whole: its day and words. */
-function dateToken(text: string, written: string): { day: string; words: string } | undefined {
+/**
+ * The date token at the start of `text`, when one stands there whole: its day and words. Null when a token is there
+ * but something other than the clause end or a phrase-ending mark follows it (a rejected candidate); undefined when
+ * there is no token, or its day isn't a real one.
+ */
+function dateToken(text: string, written: string): { day: string; words: string } | null | undefined {
   for (const [pattern, read] of DATE_TOKENS) {
     const m = pattern.exec(text);
     if (!m) continue;
-    if (!TOKEN_ENDS.test(text.slice(m[0].length))) return undefined;
+    if (!TOKEN_ENDS.test(text.slice(m[0].length))) return null;
     const day = read(m, written);
     return day ? { day, words: m[0] } : undefined;
   }
@@ -143,18 +148,23 @@ function recurring(clause: string): boolean {
   return names.size >= 2;
 }
 
-/** The range ends in a clause: "from" a date token, a range word, then the date token that ends it. */
-function rangeEnds(clause: string, written: string): StatedEnd[] {
+/**
+ * The range ends in a clause: "from" a date token, a range word, then the date token that ends it; and whether a
+ * range's end was a rejected candidate.
+ */
+function rangeEnds(clause: string, written: string): { ends: StatedEnd[]; rejected: boolean } {
   const ends: StatedEnd[] = [];
+  let rejected = false;
   for (const from of clause.matchAll(RANGE_FROM)) {
     const after = clause.slice((from.index ?? 0) + from[0].length);
     const start = DATE_TOKENS.map(([pattern]) => pattern.exec(after)).find(Boolean);
     const to = start ? RANGE_TO.exec(after.slice(start[0].length)) : null;
     if (!start || !to) continue;
     const end = dateToken(after.slice(start[0].length + to[0].length), written);
-    if (end) ends.push({ day: end.day, words: `${from[0]}${start[0]}${to[0]}${end.words}` });
+    if (end === null) rejected = true;
+    else if (end) ends.push({ day: end.day, words: `${from[0]}${start[0]}${to[0]}${end.words}` });
   }
-  return ends;
+  return { ends, rejected };
 }
 
 /** Whether a clause holds a start: a start word anywhere, or "from" a date token that is no range's start. */
@@ -176,11 +186,18 @@ export function statedEnds(text: string, written: string): StatedEnd[] {
   for (const clause of text.split(/(?<=[.;!?])\s+/)) {
     if (startsIn(clause)) continue;
     if (recurring(clause)) continue;
+    const ends: StatedEnd[] = [];
+    let rejected = false;
     for (const marker of clause.matchAll(END_MARKER)) {
       const end = dateToken(clause.slice((marker.index ?? 0) + marker[0].length), written);
-      if (end) found.push({ day: end.day, words: `${marker[0]}${end.words}` });
+      if (end === null) rejected = true;
+      else if (end) ends.push({ day: end.day, words: `${marker[0]}${end.words}` });
     }
-    found.push(...rangeEnds(clause, written));
+    const ranges = rangeEnds(clause, written);
+    // A candidate cut by what follows it makes the clause ambiguous ("by 10 March 2026, not by 3 March 2026"): nothing
+    // from the clause is read.
+    if (rejected || ranges.rejected) continue;
+    found.push(...ends, ...ranges.ends);
   }
   return found;
 }
