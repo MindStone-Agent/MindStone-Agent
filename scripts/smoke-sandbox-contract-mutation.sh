@@ -69,7 +69,7 @@ the validator ignores allOf|FAIL C5 R4 a ua- sandbox with the skills mount is re
 a User agent's sandbox may mount skill files|FAIL C5 R4 a ua- sandbox with the skills mount is refused|sandbox/control/engine-requests.schema.json|            "Mounts": false,\n|
 a $ref resolves through the prototype|FAIL C1 a $ref to #/$defs/constructor is refused at load|sandbox/control/contract.mjs|  return isPlainObject(root.$defs) && Object.hasOwn(root.$defs, name) ? root.$defs[name] : undefined;|  return root.$defs?.[name];
 keyword values of the wrong shape are accepted|FAIL C1 maxLength given as a string is refused at load|sandbox/control/contract.mjs|    if (COUNT_KEYWORDS.has(key) && !(Number.isInteger(value) && value >= 0)) throw|    if (false) throw
-a $ref that doesn't resolve passes load|FAIL C1 a $ref that doesn't resolve is refused at load|sandbox/control/contract.mjs|  assertRefsResolve(root);\n|
+a $ref that doesn't resolve passes load|FAIL C1 a $ref that doesn't resolve is refused at load|sandbox/control/contract.mjs|  assertRefsResolve(root, root, "#");\n|
 the loaded schemas can be changed|FAIL C1 the loaded schemas are frozen|sandbox/control/contract.mjs|  return deepFreeze(JSON.parse(|  return (JSON.parse(
 any runtime may be chosen|FAIL C5 R4 another runtime is refused|sandbox/control/engine-requests.schema.json|        "Runtime": { "const": "runsc" },|        "Runtime": { "type": "string" },
 an image path may climb|FAIL C5 R4c an image path that climbs is refused|sandbox/control/engine-requests.schema.json|images/(?!.*\\.\\.)[A-Za-z0-9]|images/[A-Za-z0-9]

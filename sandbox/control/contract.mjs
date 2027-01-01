@@ -63,7 +63,8 @@ function defOf(root, name) {
 }
 
 // Every $ref in a schema must resolve when the schema is loaded, not when a value first reaches it.
-function assertRefsResolve(root, schema = root, where = "#") {
+// No default for schema: an absent keyword passes undefined, which must end the walk, not restart it at the root.
+function assertRefsResolve(root, schema, where) {
   if (!isPlainObject(schema)) return;
   if (schema.$ref !== undefined && defOf(root, schema.$ref.slice("#/$defs/".length)) === undefined) {
     throw new Error(`contract: ${where}/$ref ${schema.$ref} doesn't resolve`);
@@ -152,7 +153,7 @@ function check(root, schema, value, at, errors) {
 /** A validator for one schema, or for one of its $defs. Throws on load if the schema leaves the subset. */
 export function compile(root, entry) {
   assertSubset(root);
-  assertRefsResolve(root);
+  assertRefsResolve(root, root, "#");
   const schema = entry === undefined ? root : defOf(root, entry);
   if (schema === undefined) throw new Error(`contract: no $defs/${entry}`);
   return (value) => {
