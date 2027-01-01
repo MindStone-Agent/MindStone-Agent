@@ -2,14 +2,14 @@
 # Sandbox manager smoke (#396): sandbox/control/manager.mjs against a stub engine guard on a Unix socket
 # (scripts/stub-sandbox-guard.mjs), rows MG1 to MG14, S2a's capacity row MGC, and G3 and G8's image half. No Docker,
 # no network but loopback, no build. The checks are scripts/smoke-sandbox-manager.mjs;
-# scripts/smoke-sandbox-manager-mutation.sh shows each rule can fail. Ports: MINDSTONE_SMOKE_PORT_BASE + 91 to + 93.
+# scripts/smoke-sandbox-manager-mutation.sh shows each rule can fail. Ports: MINDSTONE_SMOKE_PORT_BASE + 91 to + 93, and + 95.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
 echo "== Sandbox manager smoke test =="
 BASE="${MINDSTONE_SMOKE_PORT_BASE:-45800}"
-for port in $((BASE + 91)) $((BASE + 92)) $((BASE + 93)); do
+for port in $((BASE + 91)) $((BASE + 92)) $((BASE + 93)) $((BASE + 95)); do
   if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then echo "SKIP: port ${port} is in use on this machine; nothing was checked." >&2; exit 2; fi
 done
 rc=0

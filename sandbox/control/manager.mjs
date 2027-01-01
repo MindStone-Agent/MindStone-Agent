@@ -22,7 +22,7 @@
 
 import { createServer, request as httpRequest } from "node:http";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configuredAgentSandboxId, validateGuardAnswer, validateGuardCall } from "./contract.mjs";
@@ -75,6 +75,8 @@ export function loadManagerConfig(env = process.env) {
     },
     scratchMb: sizeMb(env.MINDSTONE_SANDBOX_SCRATCH_SIZE ?? "1g"),
     maxRunning: Number(env.MINDSTONE_SANDBOX_MAX_RUNNING ?? "16"),
+    // How long one guard call may take before the request gives up (a hung engine must not hold every id up).
+    guardTimeoutMs: Number(env.MINDSTONE_GUARD_TIMEOUT_MS ?? "120000"),
     // The host approved a project folder for this one configured agent (the installer writes MINDSTONE_PROJECT_AGENT
     // only with a project). The manager never learns the path: only that the approval exists, and for which agent.
     projectAgentSandboxId: env.MINDSTONE_PROJECT_AGENT ? configuredAgentSandboxId(env.MINDSTONE_PROJECT_AGENT) : "",
@@ -83,6 +85,7 @@ export function loadManagerConfig(env = process.env) {
   for (const [name, value] of Object.entries(config.ceilings)) if (!Number.isInteger(value) || value < 1) problems.push(`ceiling ${name}`);
   if (!Number.isInteger(config.scratchMb) || config.scratchMb < 1) problems.push("MINDSTONE_SANDBOX_SCRATCH_SIZE");
   if (!Number.isInteger(config.maxRunning) || config.maxRunning < 1) problems.push("MINDSTONE_SANDBOX_MAX_RUNNING");
+  if (!Number.isInteger(config.guardTimeoutMs) || config.guardTimeoutMs < 100) problems.push("MINDSTONE_GUARD_TIMEOUT_MS");
   return { config, problems };
 }
 
@@ -151,7 +154,7 @@ export function checkRequest(config, body) {
 
 // --- The guard, over its Unix socket. Every call and every answer is checked against the guard's schema. ---
 
-export function createGuardClient(socketPath) {
+export function createGuardClient(socketPath, timeoutMs = 120000) {
   return function guardCall(call) {
     if (!validateGuardCall(call).valid) return Promise.reject(new ManagerError(500, "guard_error", `the manager built a ${call?.call} call outside the guard's schema`));
     const payload = JSON.stringify(call);
@@ -167,7 +170,10 @@ export function createGuardClient(socketPath) {
         });
         res.on("error", reject);
       });
-      req.on("error", (error) => reject(new ManagerError(503, "guard_unreachable", `the guard can't be reached (${error.code ?? error.message})`)));
+      req.setTimeout(timeoutMs, () => req.destroy(Object.assign(new Error("the guard didn't answer in time"), { code: "GUARD_TIMEOUT" })));
+      req.on("error", (error) => reject(error.code === "GUARD_TIMEOUT"
+        ? new ManagerError(504, "guard_timeout", `the guard didn't answer ${call.call} within ${timeoutMs} ms`)
+        : new ManagerError(503, "guard_unreachable", `the guard can't be reached (${error.code ?? error.message})`)));
       req.end(payload);
     });
   };
@@ -176,6 +182,8 @@ export function createGuardClient(socketPath) {
 // A guard refusal, as the manager answers it.
 const GUARD_STATUS = { over_ceiling: 422, limits_inconsistent: 422, project_not_allowed: 422, engine_unsupported: 503, limits_not_enforced: 503, stack_not_running: 503 };
 function guardRefusal(call, answer) {
+  // The guard's own count of sandbox networks is at the host's ceiling: as the gateway sees it, every sandbox is busy.
+  if (call === "createNetwork" && answer.error === "over_ceiling") return new ManagerError(409, "all_busy", `every sandbox on this install is busy (the guard's count is at the host's ceiling${answer.detail ? `: ${answer.detail}` : ""})`.slice(0, 512));
   const code = answer.error === "limits_not_enforced" ? "engine_unsupported" : answer.error;
   const status = GUARD_STATUS[answer.error] ?? 502;
   return new ManagerError(status, status === 502 ? "guard_error" : code, `the guard refused ${call}: ${answer.error}${answer.detail ? ` (${answer.detail})` : ""}`.slice(0, 512));
@@ -183,7 +191,8 @@ function guardRefusal(call, answer) {
 
 // --- The manager. ---
 
-export function createManager({ config, guardCall = createGuardClient(config.guardSocket) }) {
+// beforeRename: a test's hook, awaited between writing the network map's temporary file and renaming it into place.
+export function createManager({ config, guardCall = createGuardClient(config.guardSocket, config.guardTimeoutMs), beforeRename = async () => {} }) {
   // Every action on one id runs in that id's queue, in order (2.3.3 step 0).
   const queues = new Map();
   function inQueue(id, task) {
@@ -198,8 +207,12 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
   let capacity = Promise.resolve();
   const starting = new Set();
   const created = new Map(); // id -> { generation }: the generation its ensure carried (S2b's retain reads it)
-  // The egress proxy's network map: the proxy's address on each sandbox network -> that sandbox's id.
+  // The egress proxy's network map: the proxy's address on each sandbox network -> that sandbox's id. Every change is
+  // made under one lock, on a copy of the map as it stands then, and written whole (a new temporary file each time,
+  // flushed, then renamed over the map) before the map in memory takes it. A write that fails changes nothing.
   const networkMap = new Map();
+  let mapLock = Promise.resolve();
+  let writes = 0;
 
   async function guard(call) {
     const answer = await guardCall(call);
@@ -207,18 +220,43 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
     return answer;
   }
 
-  async function writeNetworkMap() {
-    const sorted = Object.fromEntries([...networkMap.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
-    const temporary = join(dirname(config.networkMap), `.networks.json.${process.pid}.tmp`);
-    await writeFile(temporary, `${JSON.stringify(sorted)}\n`, { mode: 0o644 });
-    await rename(temporary, config.networkMap);
+  async function writeNetworkMap(map) {
+    const sorted = Object.fromEntries([...map.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+    writes += 1;
+    const temporary = join(dirname(config.networkMap), `.networks.json.${process.pid}.${writes}.tmp`);
+    try {
+      const file = await open(temporary, "w", 0o644);
+      try { await file.writeFile(`${JSON.stringify(sorted)}\n`); await file.sync(); } finally { await file.close(); }
+      await beforeRename();
+      await rename(temporary, config.networkMap);
+    } catch (error) {
+      await unlink(temporary).catch(() => undefined);
+      throw error;
+    }
   }
 
-  /** Drops every entry for the id, and writes the map before the removal answers. */
-  async function unmap(id) {
-    let changed = false;
-    for (const [address, owner] of networkMap) if (owner === id) { networkMap.delete(address); changed = true; }
-    if (changed) await writeNetworkMap();
+  /** change(next) edits a copy of the map and returns "" to keep it, or why not (nothing is written). */
+  function updateMap(change) {
+    const run = mapLock.then(async () => {
+      const next = new Map(networkMap);
+      const reason = change(next);
+      if (reason) return reason;
+      if (next.size === networkMap.size && [...next].every(([address, owner]) => networkMap.get(address) === owner)) return "";
+      await writeNetworkMap(next);
+      networkMap.clear();
+      for (const [address, owner] of next) networkMap.set(address, owner);
+      return "";
+    });
+    mapLock = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  /** Drops every entry for the id, written before the removal goes on. */
+  function unmap(id) {
+    return updateMap((next) => {
+      for (const [address, owner] of next) if (owner === id) next.delete(address);
+      return "";
+    });
   }
 
   /** R17's manager half: map the proxy's address on the id's network to the id, or say why it isn't. */
@@ -227,24 +265,25 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
     const subnet = network?.networkSubnet;
     if (address === undefined || subnet === undefined) return "the guard gave no egress address for this sandbox's network";
     if (!IPV4.test(address) || !IPV4_CIDR.test(subnet) || !inSubnet(address, subnet)) return `egress's address ${String(address).slice(0, 40)} isn't inside the network's subnet`;
-    const owner = networkMap.get(address);
-    if (owner !== undefined && owner !== id) return `egress's address ${address} is already mapped to another sandbox; the map wasn't changed`;
-    for (const [other, holder] of networkMap) if (holder === id && other !== address) networkMap.delete(other);
-    networkMap.set(address, id);
     try {
-      await writeNetworkMap();
+      return await updateMap((next) => {
+        const owner = next.get(address);
+        if (owner !== undefined && owner !== id) return `egress's address ${address} is already mapped to another sandbox; the map wasn't changed`;
+        for (const [other, holder] of next) if (holder === id && other !== address) next.delete(other);
+        next.set(address, id);
+        return "";
+      });
     } catch (error) {
-      networkMap.delete(address);
       return `the network map can't be written (${error.code ?? error.message})`;
     }
-    return "";
   }
 
   const mine = (id) => (object) => object.labels?.["com.mindstone.sandbox.id"] === id;
 
   async function removeSandbox(id) {
-    const answer = await guard({ call: "remove", id });
+    // Egress is cut first: the map entry goes before the sandbox does, so a removal that fails leaves nothing mapped.
     await unmap(id);
+    const answer = await guard({ call: "remove", id });
     created.delete(id);
     return answer.removed === true;
   }
@@ -275,8 +314,9 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
       && container.labels["com.mindstone.sandbox.image"] === state.imageId
       && container.labels["com.mindstone.sandbox.limits"] === canonicalLimits(spec.limits);
     if (current) {
-      // Mapped already, or mapped now from the guard's list (after a manager restart, say).
-      const unmapped = [...networkMap.values()].includes(id) ? "" : await publish(id, networks[0]);
+      // Mapped at the address the guard gives now, or mapped again from the guard's list (a manager restart, a stale entry).
+      const mappedAt = [...networkMap].find(([, owner]) => owner === id)?.[0];
+      const unmapped = mappedAt !== undefined && mappedAt === networks[0].egressAddress ? "" : await publish(id, networks[0]);
       return { id, started: false, unmapped };
     }
     // Anything else that exists is removed first, then created anew: a stopped container is never restarted.
@@ -289,9 +329,11 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
     capacity = new Promise((resolve) => { release = resolve; });
     try {
       await gate;
+      // Who is starting is read before the list, so one that finishes while the list is read is in one or the other.
+      const counted = new Set(starting);
       const now = await guard({ call: "list" });
       const running = new Set(now.containers.filter((c) => c.state === "running").map((c) => c.labels["com.mindstone.sandbox.id"]));
-      for (const other of starting) running.add(other);
+      for (const other of counted) running.add(other);
       running.delete(id);
       if (running.size >= cap) throw new ManagerError(409, "all_busy", `every sandbox on this install is busy (${running.size} running, the most allowed is ${cap})`);
       starting.add(id);
@@ -358,7 +400,12 @@ export function serveManager(manager, config, { log = (line) => process.stdout.w
       res.end(JSON.stringify(answer));
       log(JSON.stringify({ manager: action, id, outcome: answer.ok ? "ok" : answer.error, ...(answer.ok ? {} : { reason: String(answer.detail ?? "").slice(0, 200) }), ms: Date.now() - started }));
     };
-    const refuse = (status, error, detail) => { req.resume(); send(status, { ok: false, error, ...(detail ? { detail } : {}) }); };
+    // A refused request's body is read and dropped, up to the largest body any request may have.
+    const refuse = (status, error, detail) => {
+      let dropped = 0;
+      req.on("data", (chunk) => { dropped += chunk.length; if (dropped > RETAIN_MAX_BYTES) req.destroy(); });
+      send(status, { ok: false, error, ...(detail ? { detail } : {}) });
+    };
     const url = new URL(req.url ?? "/", "http://manager");
     if (url.pathname !== ROUTE || url.search !== "") return refuse(404, "not_found");
     if (req.method !== "POST") return refuse(405, "method_not_allowed");
@@ -408,7 +455,11 @@ async function main() {
   if (problems.length > 0) throw new Error(`the manager's environment is incomplete: ${problems.join(", ")}`);
   if (typeof process.getuid === "function" && process.getuid() === 0) throw new Error("the manager doesn't run as root");
   const manager = createManager({ config });
-  await serveManager(manager, config);
+  const server = await serveManager(manager, config);
+  process.on("SIGTERM", () => {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3000).unref();
+  });
   process.stdout.write(`${JSON.stringify({ manager: "started", port: config.port })}\n`);
 }
 

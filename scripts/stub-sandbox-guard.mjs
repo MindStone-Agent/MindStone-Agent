@@ -2,7 +2,7 @@
 // an in-memory set of containers and networks, so the sandbox manager's smoke can see what the manager asks for, in
 // which order. Every call is checked against the guard's schema (a call outside it is answered invalid_call and counted
 // in `invalidCalls`), and every answer the stub gives is checked too (one outside it is counted in `invalidAnswers`).
-// Knobs: a refusal at any call, a delay at any call, an answer bent outside the schema, the guard not serving, egress's address on each network (normal,
+// Knobs: a refusal at any call, a delay at any call (before or after its answer is made), an answer bent outside the schema, the guard not serving, egress's address on each network (normal,
 // none, outside the subnet, or one address for every network), and objects the manager didn't make.
 // Used by scripts/smoke-sandbox-manager.mjs. Not the guard: it checks nothing the manager should check itself. The
 // manager against the real guard and a stub engine is S2b's run.
@@ -24,6 +24,8 @@ export async function startStubGuard(socketPath, options = {}) {
     refuse: new Map(),
     // call name -> milliseconds to wait before answering
     delay: new Map(),
+    // call name -> milliseconds to wait after the answer is made and before it is sent (a list read, then slow to arrive)
+    delayAfter: new Map(),
     // call name -> a function that bends the stub's answer before it is sent (a guard that answers outside its schema)
     bend: new Map(),
     // "normal": egress at .2 of the network's own 10.<n>.0.0/24; "none": no address; "outside": an address in
@@ -89,11 +91,13 @@ export async function startStubGuard(socketPath, options = {}) {
       maxRunning = Math.max(maxRunning, running());
       return { ok: true };
     },
+    // As the guard does: the first container and the first network labeled for the id.
     remove({ id }) {
-      const found = [...byId(containers, id), ...byId(networks, id)];
-      for (const c of byId(containers, id)) containers.delete(c.engineId);
-      for (const n of byId(networks, id)) networks.delete(n.engineId);
-      return { ok: true, removed: found.length > 0 };
+      const [container] = byId(containers, id);
+      const [network] = byId(networks, id);
+      if (container) containers.delete(container.engineId);
+      if (network) networks.delete(network.engineId);
+      return { ok: true, removed: Boolean(container || network) };
     },
     list() {
       return {
@@ -106,7 +110,7 @@ export async function startStubGuard(socketPath, options = {}) {
       };
     },
     removeOrphan() { return { ok: true, removed: false }; },
-    state() { return knobs.serving ? { ok: true, serving: true, imageId: knobs.imageId } : { ok: true, serving: false, reason: "the engine can't be used (stub)" }; },
+    state() { return knobs.serving ? { ok: true, serving: true, ...(knobs.imageId ? { imageId: knobs.imageId } : {}) } : { ok: true, serving: false, reason: "the engine can't be used (stub)" }; },
   };
 
   async function handle(call) {
@@ -119,7 +123,10 @@ export async function startStubGuard(socketPath, options = {}) {
     if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
     if (call.call !== "state" && !knobs.serving) return { ok: false, error: "engine_unsupported", detail: "the engine can't be used (stub)" };
     if (knobs.refuse.has(call.call)) return { ok: false, ...knobs.refuse.get(call.call) };
-    return handlers[call.call](call);
+    const answer = handlers[call.call](call);
+    const after = knobs.delayAfter.get(call.call);
+    if (after) await new Promise((resolve) => setTimeout(resolve, after));
+    return answer;
   }
 
   const server = createServer((req, res) => {

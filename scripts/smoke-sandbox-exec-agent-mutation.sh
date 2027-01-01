@@ -57,6 +57,8 @@ a malformed token hash starts|FAIL EX2 per-agent mode with a token hash that isn
 an id that isn't a sandbox id starts|FAIL EX2 per-agent mode with an id that isn't a sandbox id refuses to start|sandbox/server.mjs|  if (!/^(ua-[a-z0-9]{1,37}{PIPE}ca-[0-9a-f]{20})$/.test(SANDBOX_ID)) problems.push(|  if (false) problems.push(
 no credential starts|FAIL EX2 per-agent mode with no credential refuses to start|sandbox/server.mjs|  if (!/^[A-Za-z0-9_-]{43}$/.test(EGRESS_CREDENTIAL)) problems.push(|  if (false) problems.push(
 a project folder with no identity starts|FAIL PJL2 a project folder with no identity refuses to start|sandbox/server.mjs|  if (PROJECT_DIR && !/^(native-linux{PIPE}vm):|  if (false && !/^(native-linux{PIPE}vm):
+R15 an empty token passes when its hash is set|FAIL EX2 an empty token is refused, even with its hash in the environment|sandbox/server.mjs|    if (given.length < 32) return false;\n    return timingSafeEqual(sha(given), Buffer.from(TOKEN_SHA256, "hex"));|    return timingSafeEqual(sha(given), Buffer.from(TOKEN_SHA256, "hex"));
+SHLVL isn't put back|FAIL EX4 a command's shell has the same $0, $# and SHLVL as in shared mode (/bin/bash, 0, 1)|sandbox/server.mjs|export SHLVL=0; |
 EOT
 
 killed=0
@@ -97,6 +99,8 @@ PY
   fi
 done <<<"${MUTANTS}"
 if anchors_only; then anchors_finish sandbox-exec-agent "exactly once"; fi
+# A run that killed nothing proves nothing.
+if [[ ${killed} -eq 0 ]]; then echo "Exec server per-agent mutation check failed: no mutant was killed."; exit 1; fi
 
 if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
 if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 ]]; then

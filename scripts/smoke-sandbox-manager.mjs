@@ -4,7 +4,7 @@
 // S2b adds CAP1 to CAP7 and RC1 to RC8, and runs these rows again against the real guard and a stub engine.
 // Run by scripts/smoke-sandbox-manager.sh (npm run smoke:sandbox-manager).
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -59,12 +59,12 @@ const env = (name, port, extra = {}) => ({
 
 const servers = [];
 const audit = [];
-async function startManager(name, port, extra) {
+async function startManager(name, port, extra, options = {}) {
   const e = env(name, port, extra);
   const { config, problems } = loadManagerConfig(e);
   if (problems.length > 0) throw new Error(`manager config ${name}: ${problems.join(", ")}`);
   const stub = await startStubGuard(e.MINDSTONE_GUARD_SOCKET);
-  const manager = createManager({ config });
+  const manager = createManager({ config, ...options });
   servers.push(await serveManager(manager, config, { log: (line) => audit.push(line) }));
   const post = async (body, { token = MANAGER_TOKEN, method = "POST", path = "/v1/sandbox", raw } = {}) => {
     const headers = { "content-type": "application/json" };
@@ -79,8 +79,11 @@ async function startManager(name, port, extra) {
 }
 
 const main = await startManager("main", BASE + 91);
-const noProject = await startManager("noproject", BASE + 92, { MINDSTONE_PROJECT_AGENT: "" });
+const noProject = await startManager("noproject", BASE + 92, { MINDSTONE_PROJECT_AGENT: "", MINDSTONE_GUARD_TIMEOUT_MS: "1000" });
 const small = await startManager("small", BASE + 93, { MINDSTONE_SANDBOX_MAX_RUNNING: "2" });
+// Every network map write waits 150 ms between its temporary file and the rename, so writes that aren't one at a time
+// overlap for certain.
+const paced = await startManager("paced", BASE + 95, {}, { beforeRename: () => sleep(150) });
 const { stub, post } = main;
 const guardCalls = (s = stub) => s.calls.length;
 
@@ -99,6 +102,16 @@ try {
   check("MG1", "a wrong token is refused (401)", r.status === 401, `${r.status}`);
   r = await post(ensureBody(UA), { token: `${MANAGER_TOKEN}x` });
   check("MG1", "the token with a character added is refused (401)", r.status === 401, `${r.status}`);
+  // The manager's token file empty, or shorter than 32 characters: nothing is accepted, not even a matching token.
+  writeFileSync(tokenFile, "");
+  r = await post({ action: "stop", id: UA }, { token: null });
+  check("MG1", "an empty token file: a request with no token is refused (401)", r.status === 401, `${r.status}`);
+  r = await post({ action: "stop", id: UA }, { token: "" });
+  check("MG1", "an empty token file: an empty bearer token is refused (401)", r.status === 401, `${r.status}`);
+  writeFileSync(tokenFile, "b".repeat(31));
+  r = await post({ action: "stop", id: UA }, { token: "b".repeat(31) });
+  check("MG1", "a 31-character token file: the same token is refused (401)", r.status === 401, `${r.status}`);
+  writeFileSync(tokenFile, `${MANAGER_TOKEN}\n`);
   check("MG1", "none of them reached the guard", guardCalls() === 0, `${guardCalls()} calls`);
 
   // --- MG2: unknown key, wrong type, over 8 KB (a retain of 500 and 500 ids fits), not JSON. ---
@@ -239,9 +252,9 @@ try {
   check("MG9", "a failed createNetwork: nothing was made, nothing is removed", r.status === 502 && stub.named("remove").length === 0, `${r.status} ${JSON.stringify(r.json)}`);
   stub.reset();
   stub.knobs.refuse.set("connect", { error: "engine_error", detail: "the connect failed (stub)" });
-  stub.knobs.delay.set("connect", 300);
+  stub.knobs.delay.set("connect", 600);
   const pending = post(ensureBody(UA2));
-  await sleep(120);
+  await sleep(150);
   const foreign = stub.add(UA2, { network: false });
   r = await pending;
   stub.knobs.refuse.delete("connect");
@@ -285,6 +298,33 @@ try {
   const keptNet = stub.networks.get(kept.networkId);
   check("MG10", "a running, current sandbox the map doesn't have yet is mapped from the guard's list", r.json?.started === false && main.map()[keptNet.egressAddress] === UA3, `${JSON.stringify(r.json)} ${JSON.stringify(main.map())}`);
   await post({ action: "remove", id: UA3 });
+
+  stub.reset();
+  r = await post(ensureBody(UA));
+  const moved = [...stub.networks.values()].find((n) => n.labels["com.mindstone.sandbox.id"] === UA);
+  const before = moved.egressAddress;
+  Object.assign(moved, { egressAddress: "10.251.0.2", networkSubnet: "10.251.0.0/24" });
+  r = await post(ensureBody(UA));
+  check("MG10", "a current sandbox mapped at an address its network no longer gives is mapped again at the new one", r.json?.started === false && r.json?.egress === true && main.map()["10.251.0.2"] === UA && !(before in main.map()), JSON.stringify(main.map()));
+  stub.knobs.refuse.set("remove", { error: "engine_error", detail: "the remove failed (stub)" });
+  r = await post({ action: "remove", id: UA });
+  stub.knobs.refuse.delete("remove");
+  check("MG10", "a removal the guard refuses still leaves nothing mapped for the id (egress is cut first)", r.status === 502 && !Object.values(main.map()).includes(UA), `${r.status} ${JSON.stringify(main.map())}`);
+  await post({ action: "remove", id: UA });
+
+  // Writes of the map one at a time, each whole: ensures and removals of different ids at once.
+  const trio = [UA, UA2, UA3];
+  const mapFile = join(WORK, "paced-networks.json");
+  const starts = await Promise.all(trio.map((id) => paced.post(ensureBody(id))));
+  const want = Object.fromEntries([...paced.stub.networks.values()].map((n) => [n.egressAddress, n.labels["com.mindstone.sandbox.id"]]));
+  let onDisk;
+  try { onDisk = JSON.parse(readFileSync(mapFile, "utf8")); } catch (error) { onDisk = `not JSON: ${error.message}`; }
+  check("MG10", "three ensures of different ids at once: the map holds all three, as one whole file", starts.every((x) => x.json?.egress === true) && JSON.stringify(onDisk) === JSON.stringify(Object.fromEntries(Object.entries(want).sort())), `${JSON.stringify(onDisk)} want ${JSON.stringify(want)}`);
+  const ends = await Promise.all([paced.post({ action: "remove", id: UA }), paced.post({ action: "stop", id: UA2 })]);
+  try { onDisk = JSON.parse(readFileSync(mapFile, "utf8")); } catch (error) { onDisk = `not JSON: ${error.message}`; }
+  check("MG10", "two removals at once: the map holds only the third, and each answered after its write", ends.every((x) => x.status === 200) && Object.values(onDisk).join() === UA3 && Object.keys(onDisk).length === 1, JSON.stringify(onDisk));
+  check("MG10", "no temporary map file is left behind", readdirSync(WORK).filter((f) => f.startsWith(".networks.json.")).length === 0, readdirSync(WORK).join(" "));
+  await paced.post({ action: "remove", id: UA3 });
 
   // --- MG11: two ensures for one id at once: one container, both answered ok. ---
   stub.reset();
@@ -363,6 +403,27 @@ try {
   small.stub.knobs.delay.delete("start");
   const answered = three.map((x) => (x.json?.ok ? "ok" : x.json?.error)).sort().join();
   check("MGC", "three ensures at once with room for two: two start, one answers all_busy, never three running", answered === "all_busy,ok,ok" && small.stub.maxRunning <= 2, `${answered}, at most ${small.stub.maxRunning} running`);
+  for (const id of [UA, UA2, UA3]) await small.post({ action: "remove", id });
+  small.stub.reset();
+  // The second request's list is read while the first is still creating (createNetwork waits 50 ms), and arrives 300
+  // ms later, after the first has started and stopped counting itself as starting.
+  small.stub.knobs.delayAfter.set("list", 300);
+  small.stub.knobs.delay.set("createNetwork", 50);
+  const pair = await Promise.all([UA, UA2].map((id) => small.post(ensureBody(id, { maxRunning: 1 }))));
+  small.stub.knobs.delayAfter.delete("list");
+  small.stub.knobs.delay.delete("createNetwork");
+  const pairAnswered = pair.map((x) => (x.json?.ok ? "ok" : x.json?.error)).sort().join();
+  check("MGC", "a request that finishes while another's list is read is still counted (room for one: one starts)", pairAnswered === "all_busy,ok" && small.stub.maxRunning <= 1, `${pairAnswered}, at most ${small.stub.maxRunning} running`);
+  for (const id of [UA, UA2]) await small.post({ action: "remove", id });
+  stub.reset();
+  stub.knobs.refuse.set("createNetwork", { error: "over_ceiling", detail: "16 sandbox networks, and the host's ceiling is 16" });
+  r = await post(ensureBody(UA));
+  stub.knobs.refuse.delete("createNetwork");
+  check("MGC", "the guard's own network ceiling is answered all_busy (409)", r.status === 409 && r.json?.error === "all_busy", JSON.stringify(r.json));
+  noProject.stub.knobs.delay.set("state", 1500);
+  r = await noProject.post(ensureBody(UA));
+  noProject.stub.knobs.delay.delete("state");
+  check("MG6", "a guard that doesn't answer within its time: 504 guard_timeout", r.status === 504 && r.json?.error === "guard_timeout", `${r.status} ${JSON.stringify(r.json)}`);
 
   // --- The guard's refusals and state keep their meaning. ---
   stub.reset();
@@ -370,6 +431,12 @@ try {
   r = await post(ensureBody(UA));
   stub.knobs.serving = true;
   check("MG6", "a guard that doesn't serve: 503 engine_unsupported, nothing created", r.status === 503 && r.json?.error === "engine_unsupported" && stub.named("createNetwork").length === 0, JSON.stringify(r.json));
+  stub.reset();
+  const pinned = stub.knobs.imageId;
+  stub.knobs.imageId = undefined;
+  r = await post(ensureBody(UA));
+  stub.knobs.imageId = pinned;
+  check("MG6", "a guard whose state gives no image id: 503 engine_unsupported, nothing created", r.status === 503 && r.json?.error === "engine_unsupported" && stub.named("createNetwork").length === 0, JSON.stringify(r.json));
   stub.reset();
   stub.knobs.refuse.set("createContainer", { error: "over_ceiling", detail: "over the guard's own ceiling (stub)" });
   r = await post(ensureBody(UA));
@@ -387,7 +454,7 @@ try {
   for (const n of [...stub.networks.values()]) if (n.labels["com.mindstone.sandbox.id"] === UA2) stub.networks.delete(n.engineId);
 
   // --- Every call the manager sent, and every answer the stub gave, was of the guard's schema. ---
-  const invalid = [main, noProject, small].reduce((n, m) => n + m.stub.invalidCalls + m.stub.invalidAnswers, 0);
+  const invalid = [main, noProject, small, paced].reduce((n, m) => n + m.stub.invalidCalls + m.stub.invalidAnswers, 0);
   check("MG1", "every call the manager sent was in the guard's schema, and every answer too", invalid === 0, `${invalid} outside it`);
 
   // --- The audit: one line per request, never a token, a hash or a credential. ---
@@ -398,7 +465,7 @@ try {
   check("MG1", "no audit line holds a token, a token hash or a credential", leaks.length === 0, leaks[0]);
 
   // --- G3: the manager runs only the manager. Its modules start no program and load no code at run time. ---
-  const forbidden = /node:(child_process|worker_threads|vm|cluster|net|dgram|inspector|repl|module)\b|\beval\s*\(|\bnew\s+Function\b|\bFunction\s*\(|process\.(binding|dlopen|getBuiltinModule)|\bimport\s*\(|\brequire\s*\(/;
+  const forbidden = /["'](node:)?(child_process|worker_threads|vm|cluster|net|dgram|inspector|repl|module)["']|\beval\s*\(|\bnew\s+Function\b|\bFunction\s*\(|process\.(binding|dlopen|getBuiltinModule)|\bimport\s*\(|\brequire\s*\(/;
   for (const file of ["sandbox/control/manager.mjs", "sandbox/control/guard.mjs", "sandbox/control/contract.mjs"]) {
     const text = readFileSync(join(ROOT, file), "utf8").replace(/^\s*\/\/.*$/gm, "");
     const hit = forbidden.exec(text);
@@ -420,7 +487,7 @@ try {
   fail("MG", "the smoke stopped on an error", error.stack);
 } finally {
   for (const server of servers) server.close();
-  for (const m of [main, noProject, small]) await m.stub.close();
+  for (const m of [main, noProject, small, paced]) await m.stub.close();
   rmSync(WORK, { recursive: true, force: true });
 }
 

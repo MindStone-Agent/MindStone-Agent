@@ -66,18 +66,26 @@ a removal answers before the map is written|FAIL MG10 remove drops the entry bef
 an address mapped to another sandbox is overwritten|FAIL MG10 an address already mapped to another sandbox is refused, never overwritten|sandbox/control/manager.mjs|    if (owner !== undefined && owner !== id) return|    if (false) return
 the subnet isn't checked again|FAIL MG10 an address outside the network's subnet isn't mapped, and the answer says why|sandbox/control/manager.mjs| {PIPE}{PIPE} !inSubnet(address, subnet)) return|) return
 a missing address isn't named|FAIL MG10 no address from the guard: the sandbox isn't mapped, and the answer says why|sandbox/control/manager.mjs|    if (address === undefined {PIPE}{PIPE} subnet === undefined) return "the guard gave no egress address for this sandbox's network";\n|
-a current sandbox isn't mapped from the list|FAIL MG10 a running, current sandbox the map doesn't have yet is mapped from the guard's list|sandbox/control/manager.mjs|[...networkMap.values()].includes(id) ? "" : await publish(id, networks[0]);|"";
+a current sandbox isn't mapped from the list|FAIL MG10 a running, current sandbox the map doesn't have yet is mapped from the guard's list|sandbox/control/manager.mjs|mappedAt !== undefined && mappedAt === networks[0].egressAddress ? "" : await publish(id, networks[0]);|"";
+a stale entry counts as mapped|FAIL MG10 a current sandbox mapped at an address its network no longer gives is mapped again at the new one|sandbox/control/manager.mjs|mappedAt !== undefined && mappedAt === networks[0].egressAddress ? "" :|mappedAt !== undefined ? "" :
 the cap isn't checked|FAIL MGC at maxRunning, an ensure answers all_busy (409) and creates nothing|sandbox/control/manager.mjs|      if (running.size >= cap) throw|      if (false) throw
 the host's ceiling is ignored|FAIL MGC the host's ceiling wins over a higher maxRunning (all_busy at 2 of 8)|sandbox/control/manager.mjs|    const cap = Math.min(maxRunning, config.maxRunning);|    const cap = maxRunning;
-a starting sandbox isn't counted|FAIL MGC three ensures at once with room for two: two start, one answers all_busy, never three running|sandbox/control/manager.mjs|      for (const other of starting) running.add(other);\n|
+a starting sandbox isn't counted|FAIL MGC three ensures at once with room for two: two start, one answers all_busy, never three running|sandbox/control/manager.mjs|      for (const other of counted) running.add(other);\n|
 no capacity lock|FAIL MGC three ensures at once with room for two: two start, one answers all_busy, never three running|sandbox/control/manager.mjs|      await gate;\n|
 the guard's answers aren't checked|FAIL MGS a guard answer outside the guard's schema is refused (502 guard_error), and nothing is made|sandbox/control/manager.mjs|          if (!validateGuardAnswer(answer).valid) {|          if (false) {
-the guard not serving isn't noticed|FAIL MG6 a guard that doesn't serve: 503 engine_unsupported, nothing created|sandbox/control/manager.mjs|    if (state.serving !== true {PIPE}{PIPE} typeof state.imageId !== "string") throw|    if (false) throw
+the guard's state isn't checked|FAIL MG6 a guard whose state gives no image id: 503 engine_unsupported, nothing created|sandbox/control/manager.mjs|    if (state.serving !== true {PIPE}{PIPE} typeof state.imageId !== "string") throw|    if (false) throw
 the audit holds the token|FAIL MG1 no audit line holds a token, a token hash or a credential|sandbox/control/manager.mjs|      log(JSON.stringify({ manager: action, id, |      log(JSON.stringify({ manager: action, id, auth: req.headers.authorization, 
 G3 the manager can start a program|FAIL G3 sandbox/control/manager.mjs (loaded by the manager) starts no program and loads no code at run time|sandbox/control/manager.mjs|import { fileURLToPath } from "node:url";|import { fileURLToPath } from "node:url";\nimport { spawn } from "node:child_process";
 G8 the image runs as root|FAIL G8 the manager's image runs as a numeric non-root uid and gid, not the sandbox's 1000|sandbox/control/Dockerfile.manager|USER 10402:10402|USER 0:0
 G8 a shell starts the manager|FAIL G8 its entrypoint is node on the manager, in exec form (no shell), with no CMD|sandbox/control/Dockerfile.manager|ENTRYPOINT ["node", "--disallow-code-generation-from-strings", "/app/control/manager.mjs"]|ENTRYPOINT node /app/control/manager.mjs
 a guard refusal loses its code|FAIL MG5 the guard's own over_ceiling is answered 422 over_ceiling|sandbox/control/manager.mjs|const GUARD_STATUS = { over_ceiling: 422, |const GUARD_STATUS = { 
+the map writes aren't one at a time|FAIL MG10 three ensures of different ids at once: the map holds all three, as one whole file|sandbox/control/manager.mjs|    const run = mapLock.then(async () => {|    const run = Promise.resolve().then(async () => {
+the starting set is read after the list|FAIL MGC a request that finishes while another's list is read is still counted (room for one: one starts)|sandbox/control/manager.mjs|      const counted = new Set(starting);\n      const now = await guard({ call: "list" });|      const now = await guard({ call: "list" });\n      const counted = new Set(starting);
+a removal doesn't wait for the map|FAIL MG10 two removals at once: the map holds only the third, and each answered after its write|sandbox/control/manager.mjs|    await unmap(id);\n    const answer|    unmap(id);\n    const answer
+egress is cut after the guard's removal|FAIL MG10 a removal the guard refuses still leaves nothing mapped for the id (egress is cut first)|sandbox/control/manager.mjs|    await unmap(id);\n    const answer = await guard({ call: "remove", id });|    const answer = await guard({ call: "remove", id });\n    await unmap(id);
+R8 an empty token file accepts an empty token|FAIL MG1 an empty token file: a request with no token is refused (401)|sandbox/control/manager.mjs|  if (token.length < 32) return false;\n|
+a guard call has no time limit|FAIL MG6 a guard that doesn't answer within its time: 504 guard_timeout|sandbox/control/manager.mjs|      req.setTimeout(timeoutMs, |      if (false) req.setTimeout(timeoutMs, 
+the guard's network ceiling isn't all_busy|FAIL MGC the guard's own network ceiling is answered all_busy (409)|sandbox/control/manager.mjs|  if (call === "createNetwork" && answer.error === "over_ceiling") return|  if (false) return
 EOT
 
 killed=0
@@ -118,6 +126,8 @@ PY
   fi
 done <<<"${MUTANTS}"
 if anchors_only; then anchors_finish sandbox-manager "exactly once"; fi
+# A run that killed nothing proves nothing.
+if [[ ${killed} -eq 0 ]]; then echo "Sandbox manager mutation check failed: no mutant was killed."; exit 1; fi
 
 if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
 if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 ]]; then

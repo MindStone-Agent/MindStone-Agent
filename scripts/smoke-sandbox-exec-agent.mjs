@@ -143,6 +143,14 @@ try {
   check("EX2", "no token is refused (401)", r.status === 401, `${r.status}`);
   r = await call("/health", undefined, null, "GET");
   check("EX2", "GET /health needs no token", r.status === 200, `${r.status}`);
+  // A token shorter than 32 characters is refused even when its hash is the one the server has (an empty one, say).
+  await start({ ...uaEnv, SANDBOX_TOKEN_SHA256: sha("") });
+  r = await call("/v1/access", { path: WS }, "");
+  check("EX2", "an empty token is refused, even with its hash in the environment", r.status === 401, `${r.status}`);
+  await start({ ...uaEnv, SANDBOX_TOKEN_SHA256: sha("a".repeat(31)) });
+  r = await call("/v1/access", { path: WS }, "a".repeat(31));
+  check("EX2", "a 31-character token is refused, even with its hash in the environment", r.status === 401, `${r.status}`);
+  await start(uaEnv);
 
   // --- R28 and the proxy: this sandbox, its credential, and no gateway in NO_PROXY. ---
   r = await run("printf '%s|%s|%s' \"$HTTP_PROXY\" \"$https_proxy\" \"$NO_PROXY\"");
@@ -157,6 +165,11 @@ try {
   check("EX4", "the server's own OOM score isn't raised", serverScore !== "1000", serverScore);
   r = await run("exit 3");
   check("EX4", "a command's exit code is its own", r.end?.exit === 3, JSON.stringify(r.end));
+  r = await run("printf '%s|%s|%s' \"$0\" \"$#\" \"$SHLVL\"");
+  const perAgentShell = r.out;
+  check("EX4", "a command's shell has the same $0, $# and SHLVL as in shared mode (/bin/bash, 0, 1)", perAgentShell === "/bin/bash|0|1", perAgentShell);
+  r = await run("echo out; echo err >&2");
+  check("EX4", "the OOM score's write adds nothing to a command's output", r.out === "out\nerr\n", JSON.stringify(r.out));
   r = await run("echo \"$0 $#\"; (");
   check("EX4", "a command with a syntax error fails as before (exit 2)", r.end?.exit === 2, JSON.stringify(r));
 
@@ -190,6 +203,8 @@ try {
   check("EX2", "shared mode still reads the token file", r.status === 204, `${r.status}`);
   r = await run("printf '%s|%s' \"$HTTP_PROXY\" \"$NO_PROXY\"; echo; cat /proc/self/oom_score_adj", WS, undefined, SHARED_TOKEN);
   check("EX2", "shared mode keeps today's proxy and NO_PROXY, and raises no OOM score", r.out.startsWith("http://egress:3128|gateway,localhost,127.0.0.1\n") && !r.out.endsWith("\n1000\n"), JSON.stringify(r.out));
+  r = await run("printf '%s|%s|%s' \"$0\" \"$#\" \"$SHLVL\"", WS, undefined, SHARED_TOKEN);
+  check("EX4", "shared mode's command shell is the one the per-agent rows compare with (/bin/bash, 0, 1)", r.out === "/bin/bash|0|1", r.out);
 
   // --- PJL2: the project folder's identity, checked before every request but /health and /v1/project. ---
   const projectEnv = (expect, dir = PROJECT) => ({
