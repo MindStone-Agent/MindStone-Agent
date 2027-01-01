@@ -24,8 +24,9 @@
 #       run is no candidate (C7f); each question is swept with the Definition's other questions at the floor (0.55), so
 #       the bands chosen give no false finding together, where sweeping with the others at their provisional bands does
 #       (C7g on the pair Definition, C7h on the stale one).
-#   C8. The set checker: the four sets pass, and its self-test proves each check can fail (ids, closeness, vocabulary,
-#       planted, why, counts, scoring-first, each date rule and each shape rule by its own message, and the held-out
+#   C8. The set checker: the four DEV sets pass, each at its pinned sha256, and its self-test proves each check can fail
+#       (ids, closeness, vocabulary, planted, why, counts, scoring-first, the DEV pin, each date rule and each shape rule
+#       by its own message, and the held-out
 #       mode's counts, closeness to acceptance, and apartness from calibration), and that the held-out mode puts no
 #       field's value in a problem.
 #   C9. The probe end to end against the stub: --repeat 2 --record passes the bar on gold-shaped answers, with the
@@ -43,9 +44,9 @@
 #        (C10f), or with a short digest (C10g); a stale calibration run of two real runs is taken (C10h).
 #   C11. The probe asks under the use check's own per-request timeout (WEIGHTING_DECISION_TIMEOUT_MS, 60 s), not a
 #        number of its own.
-#   C13. The bands in code (same_subject 0.95, relation 0.90, time_bound 0.95, passed 0.95) are the ones --choose-bands
+#   C13. The bands in code (same_subject 0.95, relation 0.90, time_bound 0.95, passed 0.95) are the ones the band rule
 #        chooses from the committed calibration records (scripts/measurements/memory_consolidation/, clean trees, two
-#        digests with two runs each), per Definition, against its calibration set.
+#        digests with two runs each), per Definition, against its calibration set (now a DEV set, the same sha256).
 #   C12. check-consolidation-sets.mjs --heldout on files outside the repository: a set built to the held-out plan passes
 #        (C12a); a planted count off the plan is refused (C12b); no note text, title, why or field value reaches stdout
 #        or stderr, a parse failure included (C12c); a note close to a calibration note is refused (C12d); ids and
@@ -92,12 +93,14 @@ const {
 } = core;
 const bad = [];
 const read = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
-const sets = {
-  pair: read("scripts/probe-sets/memory-pair.json"),
-  stale: read("scripts/probe-sets/memory-stale.json"),
-  calPair: read("scripts/calibration-sets/memory-pair.json"),
-  calStale: read("scripts/calibration-sets/memory-stale.json"),
+// The first measurement's sets, now the DEV sets (scripts/dev-sets/memory-consolidation/), byte for byte.
+const DEV = {
+  pair: "scripts/dev-sets/memory-consolidation/acceptance/memory-pair.json",
+  stale: "scripts/dev-sets/memory-consolidation/acceptance/memory-stale.json",
+  calPair: "scripts/dev-sets/memory-consolidation/calibration/memory-pair.json",
+  calStale: "scripts/dev-sets/memory-consolidation/calibration/memory-stale.json",
 };
+const sets = { pair: read(DEV.pair), stale: read(DEV.stale), calPair: read(DEV.calPair), calStale: read(DEV.calStale) };
 
 // C1. The Definitions.
 {
@@ -319,22 +322,29 @@ const runNode = (args, env = {}, cwd = process.cwd(), timeout = 0) => new Promis
 {
   const checked = await runNode(["scripts/check-consolidation-sets.mjs", "--selftest"]);
   console.log("C8 checker: " + JSON.stringify(checked.out.split("\n").filter((l) => /^(selftest|FAIL|PROBLEM|acceptance|calibration|closest|consolidation)/.test(l))));
-  for (const check of ["ids", "closeness", "vocabulary", "planted", "why", "counts", "scoring-first", "heldout-counts", "heldout-closeness", "heldout-calibration",
+  for (const check of ["ids", "closeness", "vocabulary", "planted", "why", "counts", "scoring-first", "pin", "heldout-counts", "heldout-closeness", "heldout-calibration",
     "dates-unreal-day", "dates-replaced-stored", "dates-replaced-same-day", "dates-after-today", "dates-today", "dates-stored", "dates-undated-class", "dates-undated-outside", "dates-source-without-date", "shape-notes", "shape-text"]) {
     if (new RegExp(`^FAIL selftest: ${check}:`, "m").test(checked.out) || !new RegExp(`^selftest ${check}: refused as it should$`, "m").test(checked.out)) bad.push(`C8 the checker refuses a set that breaks ${check}`);
   }
   if (/^FAIL selftest: heldout-(control|withhold):/m.test(checked.out) || !/^selftest heldout-withhold: no field's value in a problem$/m.test(checked.out)) bad.push("C8 the checker's held-out mode passes a set built to the plan and shows no field's value");
-  if (checked.code !== 0 || !/^consolidation sets: ok$/m.test(checked.out) || !/^acceptance memory_pair: 70 cases/m.test(checked.out) || !/^acceptance memory_stale: 36 cases/m.test(checked.out)
-    || !/^calibration memory_pair: 35 cases/m.test(checked.out) || !/^calibration memory_stale: 18 cases/m.test(checked.out)) bad.push("C8 the four sets pass the checker: " + checked.out.slice(-600));
+  if (checked.code !== 0 || !/^consolidation sets: ok \(the DEV sets\)$/m.test(checked.out) || !/^dev acceptance memory_pair: 70 cases/m.test(checked.out) || !/^dev acceptance memory_stale: 36 cases/m.test(checked.out)
+    || !/^dev calibration memory_pair: 35 cases/m.test(checked.out) || !/^dev calibration memory_stale: 18 cases/m.test(checked.out) || /^FAIL selftest: pin-control/m.test(checked.out)) bad.push("C8 the four DEV sets pass the checker, each at its pinned sha256: " + checked.out.slice(-600));
 }
 
 // The probe runs in a copy of the scripts over this tree's built packages, committed in a git repo of its own (a
 // --record needs a clean git tree, and a record names its commit; the mutation checks' copies have no .git), with git
 // kept from looking above the copy's parent, against a stub whose answers the rows set.
 const copy = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "probe-tree");
-for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-set-hash.mjs", "scripts/check-consolidation-sets.mjs", "scripts/probe-sets/learning.json", "scripts/probe-sets/memory-pair.json", "scripts/probe-sets/memory-stale.json", "scripts/calibration-sets/memory-pair.json", "scripts/calibration-sets/memory-stale.json"]) {
+for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-set-hash.mjs", "scripts/check-consolidation-sets.mjs", "scripts/probe-sets/learning.json", ...Object.values(DEV)]) {
   fs.mkdirSync(path.dirname(path.join(copy, f)), { recursive: true });
   fs.copyFileSync(f, path.join(copy, f));
+}
+// --choose-bands chooses on this checkout's calibration set only: in this copy, the DEV calibration sets stand at the
+// calibration paths, as a fixture.
+const CANONICAL_CAL = { pair: "scripts/calibration-sets/memory-pair.json", stale: "scripts/calibration-sets/memory-stale.json" };
+for (const [key, f] of [["calPair", CANONICAL_CAL.pair], ["calStale", CANONICAL_CAL.stale]]) {
+  fs.mkdirSync(path.dirname(path.join(copy, f)), { recursive: true });
+  fs.copyFileSync(DEV[key], path.join(copy, f));
 }
 fs.symlinkSync(path.resolve("packages"), path.join(copy, "packages"));
 const noGit = { GIT_CEILING_DIRECTORIES: path.dirname(copy) };
@@ -394,9 +404,9 @@ const filesIn = (d) => fs.readdirSync(d).sort();
 // C9. The probe end to end.
 {
   const dir = recordDir("c9-pair");
-  const run = await probe(["--set", "scripts/probe-sets/memory-pair.json", "--repeat", "2", "--record", dir]);
+  const run = await probe(["--set", DEV.pair, "--repeat", "2", "--record", dir]);
   const headers = run.out.split("\n").filter((l) => l.startsWith("header ")).map((l) => JSON.parse(l.slice(7)));
-  const setSha = createHash("sha256").update(fs.readFileSync("scripts/probe-sets/memory-pair.json")).digest("hex");
+  const setSha = createHash("sha256").update(fs.readFileSync(DEV.pair)).digest("hex");
   if (run.code !== 0 || headers.length !== 2 || headers[0].digest !== "7e57000000000000000000000000000000000000000000000000000000000001" || headers[0].commit !== copyHead || headers[0].dirty !== false
     || headers[0].definition?.hash !== PAIR.hash || headers[0].set?.sha256 !== setSha || headers[0].set?.cases !== 70 || headers[0].timeoutMs !== 60_000
     || !/^  PASS the runs agree case for case \(0 differ\)$/m.test(run.out) || /^  FAIL /m.test(run.out) || !/^  reported: run 1: planted value changes found \(counted in the replaced gold\) \(2 of 2\)$/m.test(run.out)
@@ -405,19 +415,19 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   // C9m. --record outside a git tree: refused by that name, nothing asked, nothing written.
   {
     const bare = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "probe-tree-nogit");
-    for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-set-hash.mjs", "scripts/check-consolidation-sets.mjs", "scripts/probe-sets/memory-pair.json"]) {
+    for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-set-hash.mjs", "scripts/check-consolidation-sets.mjs", DEV.pair]) {
       fs.mkdirSync(path.dirname(path.join(bare, f)), { recursive: true });
       fs.copyFileSync(f, path.join(bare, f));
     }
     fs.symlinkSync(path.resolve("packages"), path.join(bare, "packages"));
     const nogitDir = recordDir("c9m");
     const before = asked.length;
-    const r = await runNode(["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${process.env.CONSOLIDATION_STUB_PORT}`, "--model", "tev1:latest", "--set", "scripts/probe-sets/memory-pair.json", "--record", nogitDir], { GIT_CEILING_DIRECTORIES: path.dirname(bare) }, bare);
+    const r = await runNode(["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${process.env.CONSOLIDATION_STUB_PORT}`, "--model", "tev1:latest", "--set", DEV.pair, "--record", nogitDir], { GIT_CEILING_DIRECTORIES: path.dirname(bare) }, bare);
     if (r.code !== 3 || !/--record refused: this checkout isn't a git tree/.test(r.out) || filesIn(nogitDir).length || asked.length !== before || /^header /m.test(r.out))
       bad.push("C9m a consolidation --record outside a git tree is refused: " + JSON.stringify({ code: r.code, files: filesIn(nogitDir), asked: asked.length - before, tail: r.out.slice(-300) }));
   }
   const names = filesIn(dir);
-  const want = [1, 2].map((pass) => `probe-sets-memory-pair-7e5700000000-${PAIR.hash.slice(0, 12)}-run${pass}.json`);
+  const want = [1, 2].map((pass) => `dev-sets-memory-consolidation-acceptance-memory-pair-7e5700000000-${PAIR.hash.slice(0, 12)}-run${pass}.json`);
   const rec = names.length ? read(path.join(dir, names[0])) : null;
   if (JSON.stringify(names) !== JSON.stringify(want) || rec?.kind !== "memory-decision-answers" || JSON.stringify(rec?.bands) !== JSON.stringify({ same_subject: 0.95, relation: 0.9 })
     || JSON.stringify(rec?.definition) !== JSON.stringify({ name: "memory_pair", version: 1, hash: PAIR.hash }) || rec?.keyedBy !== "id" || Object.keys(rec?.answers ?? {}).length !== 70)
@@ -427,15 +437,15 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   const numbersOnly = Object.values(rec?.answers ?? {}).every((a) => Object.values(a).every((x) => Object.keys(x).join() === "value,probability"));
   if (leaked.length || !numbersOnly) bad.push("C9c the records hold no note text, values and probabilities only: " + JSON.stringify(leaked.map((c) => c.id)));
   mode = "default";
-  const failing = await probe(["--set", "scripts/probe-sets/memory-stale.json", "--repeat", "2"]);
+  const failing = await probe(["--set", DEV.stale, "--repeat", "2"]);
   if (failing.code !== 1 || !/^  FAIL run 1: no false stale \(23 of 23\)$/m.test(failing.out) || !/^\[pass 1\] FALSE stale-n-secondment \[not-yet-passed\] gold=none finding stale/m.test(failing.out))
     bad.push("C9d the run exits 1 on a failing bar: " + JSON.stringify({ code: failing.code, tail: failing.out.slice(-600) }));
   mode = "flip";
-  const flipped = await probe(["--set", "scripts/probe-sets/memory-pair.json", "--repeat", "2"]);
+  const flipped = await probe(["--set", DEV.pair, "--repeat", "2"]);
   if (flipped.code !== 1 || !new RegExp(`^  FAIL the runs agree case for case \\(1 differ: ${sets.pair.cases[0].id}\\)$`, "m").test(flipped.out)) bad.push("C9e the run exits 1 when the runs disagree: " + JSON.stringify({ code: flipped.code, tail: flipped.out.slice(-600) }));
   mode = "error";
   const errDir = recordDir("c9-error");
-  const errRun = await probe(["--set", "scripts/probe-sets/memory-stale.json", "--record", errDir]);
+  const errRun = await probe(["--set", DEV.stale, "--record", errDir]);
   if (errRun.code !== 3 || !/pass 1 is not recorded: 1 case\(s\) errored/.test(errRun.out) || filesIn(errDir).length) bad.push("C9f a pass with an errored case isn't recorded: " + JSON.stringify({ code: errRun.code, files: filesIn(errDir), tail: errRun.out.slice(-300) }));
   // pair-r-phone lists its later-dated note first: the request still sends the 4471 note as older.
   const phone = sets.pair.cases.find((c) => c.id === "pair-r-phone");
@@ -487,12 +497,12 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     get tags() { tagReads += 1; return tagReads === 1 ? DEFAULT_TAGS : DEFAULT_TAGS.map((t) => (t.name === "tev1:latest" ? { ...t, digest: "7e57000000000000000000000000000000000000000000000000000000000002" } : t)); },
     answer: ({ question }) => (question.type === "noul" ? { noul: 0.95 } : choiceAnswer(question, "compatible", 0.9)),
   });
-  const repulled = await runNode(["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${Number(process.env.CONSOLIDATION_STUB_PORT) + 1}`, "--model", "tev1:latest", "--set", "scripts/probe-sets/memory-stale.json", "--repeat", "2"], noGit, copy);
+  const repulled = await runNode(["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${Number(process.env.CONSOLIDATION_STUB_PORT) + 1}`, "--model", "tev1:latest", "--set", DEV.stale, "--repeat", "2"], noGit, copy);
   await repull.close();
   if (repulled.code !== 1 || !/stop: the digest changed between passes .*pass 2 not measured/.test(repulled.out) || /^  (PASS|FAIL) the runs agree/m.test(repulled.out))
     bad.push("C9j a digest that changes between passes stops the run before the bar: " + JSON.stringify({ code: repulled.code, tail: repulled.out.slice(-300) }));
   // C9k. --definition must agree with the set's own Definition.
-  const mismatch = await probe(["--definition", "memory-stale", "--set", "scripts/probe-sets/memory-pair.json"]);
+  const mismatch = await probe(["--definition", "memory-stale", "--set", DEV.pair]);
   if (mismatch.code === 0 || !/the set's definition is memory_pair; --definition says memory-stale/.test(mismatch.out) || /^header /m.test(mismatch.out))
     bad.push("C9k a --definition that disagrees with the set's Definition is refused before anything is asked: " + JSON.stringify({ code: mismatch.code, tail: mismatch.out.slice(-300) }));
   // C9l. Every record carries the server's version from its pass's header: a consolidation record and a learning record
@@ -510,7 +520,7 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   });
   await new Promise((resolve) => noVersion.listen(noVersionPort, "127.0.0.1", resolve));
   const nvDir = recordDir("c9-no-version");
-  await runNode(["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${noVersionPort}`, "--model", "tev1:latest", "--set", "scripts/probe-sets/memory-stale.json", "--record", nvDir], noGit, copy);
+  await runNode(["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${noVersionPort}`, "--model", "tev1:latest", "--set", DEV.stale, "--record", nvDir], noGit, copy);
   await new Promise((resolve) => noVersion.close(resolve));
   const firstRecord = (d) => { const names = filesIn(d); return names.length ? read(path.join(d, names[0])) : null; };
   const pairRecord = firstRecord(dir);
@@ -566,8 +576,9 @@ const filesIn = (d) => fs.readdirSync(d).sort();
 // C10. --choose-bands from calibration records (made here, numbers only), and the rule over the same records.
 {
   const set = sets.calPair;
-  const setFile = "scripts/calibration-sets/memory-pair.json";
-  const setSha = createHash("sha256").update(fs.readFileSync(setFile)).digest("hex");
+  // The calibration path in the probe copy (the DEV calibration set stands there, byte for byte).
+  const setFile = CANONICAL_CAL.pair;
+  const setSha = createHash("sha256").update(fs.readFileSync(DEV.calPair)).digest("hex");
   const falseCase = set.cases.find((c) => c.class === "near-miss-scope").id;
   const record = (digest, run, tweak = {}) => ({
     kind: "memory-decision-answers", model: "decider:latest", digest, commit: null, dirty: null, startedAt: `2026-12-31T00:00:0${run}.000Z`,
@@ -599,7 +610,7 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   };
   const put = (name, value) => { const f = path.join(dir, name); fs.writeFileSync(f, JSON.stringify(value)); return f; };
   // C10b. Bands are chosen on the calibration set only: records of the acceptance set, given with it, are refused.
-  const accFile = "scripts/probe-sets/memory-pair.json";
+  const accFile = DEV.pair;
   const accSha = createHash("sha256").update(fs.readFileSync(accFile)).digest("hex");
   const accRecord = (run) => ({ ...record(A, run), set: { path: accFile, sha256: accSha, casesSha256: "x", cases: sets.pair.cases.length }, answers: answersFor(sets.pair) });
   await refusedWith("C10b an acceptance set is refused", [put("acc1.json", accRecord(1)), put("acc2.json", accRecord(2))], accFile, /isn't this checkout's calibration set for memory_pair/);
@@ -620,8 +631,8 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   await refusedWith("C10f a record of another kind is refused", [put("other-kind.json", { ...records[0], run: 6, kind: "learning-answers" }), files[1]], setFile, /isn't a decision answers record/);
   await refusedWith("C10g a record whose digest isn't the full 64 hex is refused", [put("short-digest.json", { ...records[0], run: 7, digest: "abc" }), files[1]], setFile, /digest isn't the full 64 hex/);
   // C10h. A stale calibration run is taken: two real runs of one digest on the stale calibration set choose its bands.
-  const staleFile = "scripts/calibration-sets/memory-stale.json";
-  const staleSha = createHash("sha256").update(fs.readFileSync(staleFile)).digest("hex");
+  const staleFile = CANONICAL_CAL.stale;
+  const staleSha = createHash("sha256").update(fs.readFileSync(DEV.calStale)).digest("hex");
   const staleRecord = (run) => ({
     kind: "memory-decision-answers", model: "decider:latest", digest: A, commit: null, dirty: null, startedAt: `2026-12-31T00:01:0${run}.000Z`,
     set: { path: staleFile, sha256: staleSha, casesSha256: "x", cases: sets.calStale.cases.length },
@@ -634,22 +645,22 @@ const filesIn = (d) => fs.readdirSync(d).sort();
 }
 
 // C13. The bands in code are the ones the band rule chooses from the committed calibration records: each Definition's
-// four records (two digests, two runs each, clean trees, the live Definition) given to --choose-bands with its
-// calibration set give exactly the bands the Definition carries.
+// four records (two digests, two runs each, clean trees, the live Definition, the calibration set that is now a DEV set
+// by its sha256) give, through the band rule, exactly the bands the Definition carries.
 {
   const recordsDir = "scripts/measurements/memory_consolidation";
   const committed = fs.readdirSync(recordsDir).filter((n) => n.endsWith(".json")).sort();
-  for (const [definition, setFile, prefix] of [[PAIR, "scripts/calibration-sets/memory-pair.json", "calibration-sets-memory-pair-"], [STALE, "scripts/calibration-sets/memory-stale.json", "calibration-sets-memory-stale-"]]) {
+  for (const [definition, setFile, set, prefix] of [[PAIR, DEV.calPair, sets.calPair, "calibration-sets-memory-pair-"], [STALE, DEV.calStale, sets.calStale, "calibration-sets-memory-stale-"]]) {
     const files = committed.filter((n) => n.startsWith(prefix)).map((n) => path.resolve(recordsDir, n));
     const recs = files.map((f) => read(f));
     const setSha = createHash("sha256").update(fs.readFileSync(setFile)).digest("hex");
-    const clean = recs.every((r) => r.dirty === false && /^[0-9a-f]{64}$/.test(r.digest) && r.definition?.hash === definition.hash && r.set?.sha256 === setSha && Object.hasOwn(r, "ollamaVersion"));
+    const clean = recs.every((r) => r.kind === "memory-decision-answers" && r.dirty === false && /^[0-9a-f]{64}$/.test(r.digest) && r.definition?.hash === definition.hash && r.set?.sha256 === setSha && Object.hasOwn(r, "ollamaVersion"));
     const digests = new Set(recs.map((r) => r.digest));
-    const chose = await runNode(["scripts/probe-decision.mjs", "--choose-bands", files.join(","), "--set", setFile], noGit, copy);
-    const printed = Object.fromEntries([...chose.out.matchAll(/^band (\S+) (\d\.\d\d) /gm)].map((m) => [m[1], Number(m[2])]));
+    const runs = new Set(recs.map((r) => `${r.digest}|${r.startedAt}`));
+    const chosen = Object.fromEntries(Object.entries(consolidationBandsFromRecords(set, recs, { definition, core })).map(([q, c]) => [q, c.band]));
     const inCode = consolidationBandsOf(definition);
-    if (files.length !== 4 || digests.size !== 2 || !clean || chose.code !== 0 || JSON.stringify(printed) !== JSON.stringify(inCode))
-      bad.push(`C13 the ${definition.name} bands in code are the ones chosen from the committed calibration records: ` + JSON.stringify({ files: files.length, digests: digests.size, clean, code: chose.code, printed, inCode, out: chose.out.slice(-400) }));
+    if (files.length !== 4 || digests.size !== 2 || runs.size !== 4 || !clean || JSON.stringify(chosen) !== JSON.stringify(inCode))
+      bad.push(`C13 the ${definition.name} bands in code are the ones chosen from the committed calibration records: ` + JSON.stringify({ files: files.length, digests: digests.size, runs: runs.size, clean, chosen, inCode }));
   }
 }
 
@@ -670,7 +681,7 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   const fifo = path.join(dir, "a-fifo.json");
   execFileSync("mkfifo", [fifo]);
   const WAIT = 20_000;
-  const calFile = "scripts/calibration-sets/memory-pair.json";
+  const calFile = CANONICAL_CAL.pair;
   const cases = [["not a regular file (a directory)", aDir, /\(not a regular file\)/], ["not a regular file (a device)", "/dev/null", /\(not a regular file\)/],
     ["not a regular file (a FIFO)", fifo, /\(not a regular file\)/],
     ["over the cap", overCap, new RegExp(`\\(${CAP + 1} bytes, over the cap of ${CAP}\\)`)], ["not JSON, no text echoed", unparsable, /\(not JSON\)/]];
@@ -694,15 +705,15 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     if (!clean(r, pattern, 1, "^can't read the held-out file \\(.*\\); no detail of its content is shown$") || /^held-out /m.test(r.out)) bad.push(`C14c --heldout ${label} is refused with why and nothing it holds: ` + JSON.stringify({ code: r.code, out: r.out.slice(-300).replaceAll(MARK, "<MARK>") }));
   }
   // C14e. --choose-bands in a checkout whose own calibration set can't be read (C9m's copy has none): refused with why.
-  const noCal = await runNode(["scripts/probe-decision.mjs", "--choose-bands", unparsable, "--set", path.resolve(calFile)], noGit, path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "probe-tree-nogit"), WAIT);
+  const noCal = await runNode(["scripts/probe-decision.mjs", "--choose-bands", unparsable, "--set", path.resolve(DEV.calPair)], noGit, path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "probe-tree-nogit"), WAIT);
   if (noCal.code !== 2 || !/^--choose-bands refused: can't read this checkout's calibration set scripts\/calibration-sets\/memory-pair\.json \(ENOENT/m.test(noCal.out) || /^band /m.test(noCal.out))
     bad.push("C14e --choose-bands refuses with why when this checkout's calibration set can't be read: " + JSON.stringify({ code: noCal.code, out: noCal.out.slice(-300) }));
   // C14d. The header's sha256 and the record's casesSha256 are the set file's own hashes (probeSetHashes over its bytes).
   const pairDir = recordDir("c9-pair");
   const pairNames = filesIn(pairDir);
   const pairRec = pairNames.length ? read(path.join(pairDir, pairNames[0])) : null;
-  const want = probeSetHashes(fs.readFileSync("scripts/probe-sets/memory-pair.json"));
-  if (pairRec?.set?.sha256 !== want.fileSha256 || pairRec?.set?.casesSha256 !== want.casesSha256 || pairRec?.set?.path !== "scripts/probe-sets/memory-pair.json")
+  const want = probeSetHashes(fs.readFileSync(DEV.pair));
+  if (pairRec?.set?.sha256 !== want.fileSha256 || pairRec?.set?.casesSha256 !== want.casesSha256 || pairRec?.set?.path !== DEV.pair)
     bad.push("C14d a record's set sha256 and casesSha256 are the set file's own hashes: " + JSON.stringify({ set: pairRec?.set, want: { fileSha256: want.fileSha256, casesSha256: want.casesSha256 } }));
 }
 

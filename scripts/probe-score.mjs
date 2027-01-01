@@ -402,8 +402,8 @@ export function workingNoteReportedLines(t) {
   ];
 }
 
-// Memory consolidation's sets (#199 part 2): scripts/probe-sets/memory-pair.json and memory-stale.json (acceptance),
-// scripts/calibration-sets/ (the same classes at about half the size, written apart). A set names its Definition
+// Memory consolidation's sets (#199 part 2): an acceptance set per Definition and a calibration set at about half its
+// size, written apart (the canonical paths and the DEV sets: scripts/check-consolidation-sets.mjs). A set names its Definition
 // ("memory_pair" or "memory_stale"); each case has an id, a class, its gold ("contradicts", "replaced", "stale" or
 // "none") and a why. A pair case has two notes, each { title?, text, written (YYYY-MM-DD or null), dateSource
 // ("stored", "file modified", or null with no date) }, in any order: code orders them (orderMemoryPair). A stale case
