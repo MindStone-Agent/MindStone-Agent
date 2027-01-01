@@ -549,42 +549,44 @@ try {
     // UA3 was last used at its ensure, UA later (retain 12 listed it as leased): UA3 is the least recently used.
     check("CAP1", "at the cap, the least recently used unleased sandbox is removed and the new one starts, never above the cap", r.json?.started === true && same(runningIds(), [UA, UA2].sort()) && T.maxRunning <= 2, `${JSON.stringify(r.json)} running ${runningIds()} at most ${T.maxRunning}`);
 
-    // CAP3: a leased sandbox is never evicted; the unleased one is.
+    // CAP3: a leased sandbox is never evicted, even when it is the least recently used; the unleased one goes.
     clock += 4 * MIN;
-    await tpost(retainBody(14, [UA2, UA3, UA], [UA2]));
+    await tpost(retainBody(14, [UA2, UA3, UA], [UA]));
+    await tpost(ensureBody(UA2, { maxRunning: 2, generation: 14 }));
+    clock += 4 * MIN;
     r = await tpost(ensureBody(UA3, { maxRunning: 2, generation: 14 }));
-    check("CAP3", "a leased sandbox is never evicted: the unleased one goes instead", r.json?.started === true && same(runningIds(), [UA2, UA3].sort()), `${JSON.stringify(r.json)} running ${runningIds()}`);
+    check("CAP3", "a leased sandbox is never evicted: the unleased one goes instead", r.json?.started === true && same(runningIds(), [UA, UA3].sort()), `${JSON.stringify(r.json)} running ${runningIds()}`);
 
     // CAP2: none unleased: all_busy.
-    await tpost(retainBody(15, [UA, UA2, UA3], [UA2, UA3]));
+    await tpost(retainBody(15, [UA, UA2, UA3], [UA, UA3]));
     T.reset();
-    r = await tpost(ensureBody(UA, { maxRunning: 2, generation: 15 }));
-    check("CAP2", "at the cap with every running sandbox leased, all_busy (409), and nothing removed", r.status === 409 && r.json?.error === "all_busy" && T.named("remove").length === 0 && same(runningIds(), [UA2, UA3].sort()), JSON.stringify(r.json));
+    r = await tpost(ensureBody(UA2, { maxRunning: 2, generation: 15 }));
+    check("CAP2", "at the cap with every running sandbox leased, all_busy (409), and nothing removed", r.status === 409 && r.json?.error === "all_busy" && T.named("remove").length === 0 && same(runningIds(), [UA, UA3].sort()), JSON.stringify(r.json));
 
     // CAP6: an id ensured after a retain was built isn't evicted by a capacity decision that follows. The retain
     // leases the other one, so the only one a request's snapshot of the retain would leave unleased is the new one.
     clock += 4 * MIN;
     await tpost(retainBody(16, [UA, UA2, UA3], [UA3]));
-    await tpost(ensureBody(UA2, { maxRunning: 2, generation: 16 }));
+    await tpost(ensureBody(UA, { maxRunning: 2, generation: 16 }));
     T.reset();
-    r = await tpost(ensureBody(UA, { maxRunning: 2, generation: 16 }));
-    check("CAP6", "an id ensured after the last retain isn't evicted by the capacity decision that follows (all_busy instead)", r.status === 409 && r.json?.error === "all_busy" && T.named("remove").length === 0 && same(runningIds(), [UA2, UA3].sort()), `${JSON.stringify(r.json)} running ${runningIds()}`);
+    r = await tpost(ensureBody(UA2, { maxRunning: 2, generation: 16 }));
+    check("CAP6", "an id ensured after the last retain isn't evicted by the capacity decision that follows (all_busy instead)", r.status === 409 && r.json?.error === "all_busy" && T.named("remove").length === 0 && same(runningIds(), [UA, UA3].sort()), `${JSON.stringify(r.json)} running ${runningIds()}`);
 
     // CAP7: an eviction decided while the victim's own ensure waits in the victim's queue doesn't remove it; the
     // request that chose it decides again (here: all_busy), and never more than the cap run.
     clock += 4 * MIN;
-    await tpost(retainBody(17, [UA, UA3, UA2], [UA2]));
+    await tpost(retainBody(17, [UA, UA3, UA2], [UA]));
     T.reset();
     let openGate;
     const gate = new Promise((resolveGate) => { openGate = resolveGate; });
     tm.inQueue(UA3, () => gate);
-    const chooser = tpost(ensureBody(UA, { maxRunning: 2, generation: 17 }));
+    const chooser = tpost(ensureBody(UA2, { maxRunning: 2, generation: 17 }));
     await sleep(150);
     const victimsOwn = tpost(ensureBody(UA3, { maxRunning: 2, generation: 17 }));
     await sleep(150);
     openGate();
     const [chose, own] = await Promise.all([chooser, victimsOwn]);
-    check("CAP7", "an eviction decided while the victim's own ensure waits in its queue doesn't remove it; the chooser decides again (all_busy), never above the cap", chose.status === 409 && chose.json?.error === "all_busy" && own.json?.ok === true && own.json.started === false && T.named("remove").length === 0 && same(runningIds(), [UA2, UA3].sort()) && T.maxRunning <= 2, `${JSON.stringify(chose.json)} ${JSON.stringify(own.json)} running ${runningIds()}`);
+    check("CAP7", "an eviction decided while the victim's own ensure waits in its queue doesn't remove it; the chooser decides again (all_busy), never above the cap", chose.status === 409 && chose.json?.error === "all_busy" && own.json?.ok === true && own.json.started === false && T.named("remove").length === 0 && same(runningIds(), [UA, UA3].sort()) && T.maxRunning <= 2, `${JSON.stringify(chose.json)} ${JSON.stringify(own.json)} running ${runningIds()}`);
 
     // RC1, RC1c: an unleased sandbox idle past its idle time is stopped; a configured agent's (never) isn't.
     await tpost({ action: "remove", id: UA2 });
