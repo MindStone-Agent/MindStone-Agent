@@ -1511,6 +1511,8 @@ export type GatewayTurnInfo = {
   scoped?: boolean;
   /** The turn's agent store (#391): its Pi sessions and the files it stores. Absent: the default store. */
   paths?: AgentPaths;
+  /** The Console sent the turn (#902): its tools statement carries the build lines. */
+  consoleTurn?: boolean;
 };
 
 /** The files.ttlHours the config sets now, read when a file is stored. */
@@ -1725,6 +1727,8 @@ export function piSessionRunnerOptions(
     options.additionalExtensionPaths = [];
     options.noContextFiles = true;
   }
+  // The build lines (#902): a Console turn's statement only, whoever's turn it is.
+  if (turn?.consoleTurn === true) options.consoleTurn = true;
   // Sandbox mode (#218): the owner's built-ins run in the sandbox; no other turn gets any.
   const sandbox = config?.sandbox?.enabled === true ? gatewaySandboxOptions(config) : undefined;
   if (sandbox) options.builtinTools = [];
@@ -2987,6 +2991,19 @@ function isConsoleOwnerTurn(metadata: Record<string, unknown> | undefined): bool
 }
 
 /**
+ * Marks a turn the Console sent for a signed-in person, any role (#902): the forwarded user id with the role header.
+ * A symbol value, as above, so no request's JSON metadata can mark its own turn. Only such a turn's tools statement
+ * carries the build lines; Teams, email, the other connectors, the CLI, the webchat page, REST, RPC and a delegated
+ * child don't.
+ */
+const CONSOLE_TURN_METADATA_KEY = "mindstoneConsoleTurn";
+const CONSOLE_TURN_TOKEN = Symbol("mindstone-console-turn");
+
+function isConsoleTurn(metadata: Record<string, unknown> | undefined): boolean {
+  return metadata?.[CONSOLE_TURN_METADATA_KEY] === CONSOLE_TURN_TOKEN;
+}
+
+/**
  * The Console admin's forwarded user id on such a turn (#188), held in an instance of a class only this module makes,
  * so a request's JSON metadata can't name it. Experiential weighting reads who the turn is for from it, never from the
  * session key (a caller can choose metadata.sessionKey).
@@ -3055,7 +3072,9 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
     ? requestMetadata
     : Object.fromEntries(Object.entries(requestMetadata).filter(([key]) => key !== "sessionKey" && key !== "agentId"));
   const metadata: Record<string, unknown> = {
-    ...Object.fromEntries(Object.entries(metadata0).filter(([key]) => key !== CONSOLE_OWNER_METADATA_KEY && key !== CONSOLE_OWNER_USER_METADATA_KEY && key !== AGENT_OWNER_METADATA_KEY)),
+    ...Object.fromEntries(Object.entries(metadata0).filter(([key]) => key !== CONSOLE_OWNER_METADATA_KEY && key !== CONSOLE_OWNER_USER_METADATA_KEY && key !== AGENT_OWNER_METADATA_KEY && key !== CONSOLE_TURN_METADATA_KEY)),
+    // A turn the Console sent for a signed-in person (#902): the user id and role headers, never the body.
+    ...(forwarded.userId && roleHeaderSent ? { [CONSOLE_TURN_METADATA_KEY]: CONSOLE_TURN_TOKEN } : {}),
     ...(forwarded.userRole ? { userRole: forwarded.userRole } : {}),
     ...(forwarded.conversationId ? { conversationId: forwarded.conversationId } : {}),
     // The Console's logged-in admin (#342 PR B): both headers, never the body.
@@ -4308,7 +4327,7 @@ async function runConfiguredRouteUncounted(input: {
     // One decision for every tool surface this turn: the Pi runner's built-in
     // tools and skills, and the installed-skills prompt.
     const toolsAllowed = input.audience === "owner" || input.toolsAllowed === true;
-    const runner = resolveRunner(input.config, provider, input.audience, toolsAllowed, { sessionKey: input.sessionKey, scoped: Boolean(input.scope), paths: agentPaths });
+    const runner = resolveRunner(input.config, provider, input.audience, toolsAllowed, { sessionKey: input.sessionKey, scoped: Boolean(input.scope), paths: agentPaths, consoleTurn: isConsoleTurn(input.metadata) });
     const streamOptions = resolveRunnerStreamOptions(input.config);
     // Deterministic routing authority (App Engine): request > workflow decision > the agent's own persona
     // (#534) > config rules/active.

@@ -1419,7 +1419,7 @@ Current operational docs:
 - [Local Models Setup](docs/operations/LOCAL_MODELS.md) · [Choosing a model](#choosing-a-model)
 - [Gateway API Reference](docs/gateway/API_REFERENCE.md)
 - [OpenWebUI Setup Prep](docs/gateway/OPENWEBUI.md)
-- [Personas](docs/operations/PERSONAS.md) · [Skills and skills on demand](docs/operations/SKILLS.md) · [Knowledgebases and kb_search](docs/operations/KNOWLEDGEBASES.md) · [Workflows](docs/operations/WORKFLOWS.md)
+- [Agent defaults: what every turn is told](docs/operations/AGENT_DEFAULTS.md) · [Personas](docs/operations/PERSONAS.md) · [Skills and skills on demand](docs/operations/SKILLS.md) · [Knowledgebases and kb_search](docs/operations/KNOWLEDGEBASES.md) · [Workflows](docs/operations/WORKFLOWS.md)
 - [Pack Authoring Guide](docs/operations/PACK_AUTHORING.md)
 - [Channel Connectors](docs/operations/CONNECTORS.md) · [Email](docs/operations/EMAIL_CONNECTOR.md) · [Calendar](docs/operations/CALENDAR_CONNECTOR.md) · [Teams setup](docs/operations/TEAMS_SETUP.md) · [Teams design](docs/operations/TEAMS_CONNECTOR_DESIGN.md)
 - [Sandboxed shell and network approvals](docs/operations/SANDBOX.md) · [Files out](docs/operations/FILES.md)

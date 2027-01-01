@@ -251,6 +251,8 @@
     "smoke:chat-regenerate": "./scripts/smoke-chat-regenerate.sh",
     "smoke:slash-text": "./scripts/smoke-slash-text.sh",
     "smoke:tools-statement": "./scripts/smoke-tools-statement.sh",
+    "smoke:files": "./scripts/smoke-files.sh",
+    "smoke:agent-defaults-mutation": "./scripts/smoke-agent-defaults-mutation.sh",
     "smoke:tool-use-eval": "./scripts/smoke-tool-use-eval.sh",
     "eval:tool-use": "node scripts/eval-tool-use.mjs",
     "probe:skill-availability": "node scripts/probe-skill-availability.mjs",

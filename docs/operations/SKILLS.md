@@ -148,7 +148,7 @@ coming back to this release keeps those skills on (and, since the marker is alre
 
 ## How skills reach the prompt
 
-Skills reach the owner's prompt in one of two forms.
+Skills reach the owner's prompt in one of two forms. Alongside them, every turn (a User's agent's too, which gets no skills) is told which tools it has and how to work with them, and a Console turn also to build the usable thing when asked for something to use: see [AGENT_DEFAULTS.md](AGENT_DEFAULTS.md).
 
 **On demand (the default on the gateway).** The prompt carries a catalog: one
 line per skill with its id, its label, its description and its when-to-use
