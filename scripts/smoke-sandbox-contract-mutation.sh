@@ -90,6 +90,10 @@ a subnet may be any length|FAIL C7 a subnet past /32 is refused|sandbox/control/
 the image id may be in any case|FAIL C7 an image id in upper case is refused|sandbox/control/guard-rpc.schema.json|"imageId": { "description": "Contract version 2 (#396): the image id the guard pinned at its start, from state. Only ever compared, never pulled.", "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }|"imageId": { "description": "Contract version 2 (#396): the image id the guard pinned at its start, from state. Only ever compared, never pulled.", "type": "string", "pattern": "^sha256:[0-9A-Fa-f]{64}$" }
 any runtime may be chosen|FAIL C5 R4 another runtime is refused|sandbox/control/engine-requests.schema.json|        "Runtime": { "const": "runsc" },|        "Runtime": { "type": "string" },
 an image path may climb|FAIL C5 R4c an image path that climbs is refused|sandbox/control/engine-requests.schema.json|images/(?!.*\\.\\.)[A-Za-z0-9]|images/[A-Za-z0-9]
+a ua- container may name a project|FAIL C5 R4 a ua- sandbox with a project label other than none is refused|sandbox/control/engine-requests.schema.json|, "com.mindstone.sandbox.project": { "const": "none" } } },| } },
+the project label takes any form|FAIL C5 R4 a project label of another form is refused|sandbox/control/engine-requests.schema.json|              "pattern": "^(none{PIPE}(native-linux{PIPE}vm):[0-9]{1,20}:[0-9]{1,20})$"|              "pattern": "^.+$"
+the project label isn't required|FAIL C5 R4 a missing project label is refused|sandbox/control/engine-requests.schema.json|            "com.mindstone.sandbox.limits",\n            "com.mindstone.sandbox.project"\n          ],|            "com.mindstone.sandbox.limits"\n          ],
+a project id may be a path|FAIL C7 a project id that is a path is refused|sandbox/control/guard-rpc.schema.json|"type": "string", "pattern": "^(native-linux{PIPE}vm):[0-9]{1,20}:[0-9]{1,20}$" },|"type": "string", "pattern": "^.+$" },
 EOT
 
 killed=0
