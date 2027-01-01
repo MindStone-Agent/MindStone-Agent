@@ -29,7 +29,7 @@
 #       mode's counts, closeness to acceptance, and apartness from calibration), and that the held-out mode puts no
 #       field's value in a problem.
 #   C9. The probe end to end against the stub: --repeat 2 --record passes the bar on gold-shaped answers, with the
-#       header (C9a); the records carry the run's Definition's bands (C9b) and no note text (C9c); the run exits 1 on a
+#       header, its commit the copy's own (the probe runs in a committed git copy) and clean (C9a); the records carry the run's Definition's bands (C9b) and no note text (C9c); the run exits 1 on a
 #       failing bar (C9d) and on runs that disagree (C9e); a pass with an errored case isn't recorded (C9f); the older-
 #       dated note is sent as older whatever the set's order (C9g); a held-out set outside the repository runs by its
 #       absolute path and records by place (C9h); every request's state is core's, masked and bounded with its label
@@ -49,6 +49,11 @@
 #        (C12a); a planted count off the plan is refused (C12b); no note text, title, why or field value reaches stdout
 #        or stderr, a parse failure included (C12c); a note close to a calibration note is refused (C12d); ids and
 #        classes are printed quoted, with control, bidi and line-breaking characters escaped (C12e).
+#   C14. Every file a run reads is read capped (a regular file, a set or held-out file at most 4 MiB, a record at most
+#        4 MiB): a directory, a device, a file over the cap and one that isn't JSON (a marker in it) are each refused with
+#        why and none of the file's text, for a consolidation run's --set (C14a), --choose-bands's --set and records
+#        (C14b) and the checker's --heldout (C14c); a record's set sha256 and casesSha256 are the set file's own hashes,
+#        probeSetHashes over its bytes (C14d).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -65,9 +70,10 @@ node --input-type=module <<'JS'
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import * as core from "./packages/mindstone-core/dist/index.js";
 import { PLANNED_COUNTS } from "./scripts/check-consolidation-sets.mjs";
+import { probeSetHashes } from "./scripts/probe-set-hash.mjs";
 import {
   CONSOLIDATION_BAND_GRID, CONSOLIDATION_CLASSES, chooseConsolidationBand, consolidationBandsFromRecords, consolidationBandsOf, consolidationBar,
   consolidationOutcomes, consolidationReported, consolidationTotals,
@@ -315,8 +321,9 @@ const runNode = (args, env = {}, cwd = process.cwd()) => new Promise((resolve) =
     || !/^calibration memory_pair: 35 cases/m.test(checked.out) || !/^calibration memory_stale: 18 cases/m.test(checked.out)) bad.push("C8 the four sets pass the checker: " + checked.out.slice(-600));
 }
 
-// The probe runs in a copy of the scripts (no .git: a record there names commit null and dirty null) over this tree's
-// built packages, against a stub whose answers the rows set.
+// The probe runs in a copy of the scripts over this tree's built packages, committed in a git repo of its own (a
+// --record needs a clean git tree, and a record names its commit; the mutation checks' copies have no .git), with git
+// kept from looking above the copy's parent, against a stub whose answers the rows set.
 const copy = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "probe-tree");
 for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-set-hash.mjs", "scripts/check-consolidation-sets.mjs", "scripts/probe-sets/learning.json", "scripts/probe-sets/memory-pair.json", "scripts/probe-sets/memory-stale.json", "scripts/calibration-sets/memory-pair.json", "scripts/calibration-sets/memory-stale.json"]) {
   fs.mkdirSync(path.dirname(path.join(copy, f)), { recursive: true });
@@ -324,6 +331,11 @@ for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scrip
 }
 fs.symlinkSync(path.resolve("packages"), path.join(copy, "packages"));
 const noGit = { GIT_CEILING_DIRECTORIES: path.dirname(copy) };
+const gitCopy = (...a) => execFileSync("git", ["-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...a], { cwd: copy, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...noGit } }).trim();
+gitCopy("init", "-q");
+gitCopy("add", "scripts");
+gitCopy("commit", "-q", "-m", "probe tree");
+const copyHead = gitCopy("rev-parse", "HEAD");
 let mode = "gold";
 const asked = [];
 const seen = new Map();
@@ -378,7 +390,7 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   const run = await probe(["--set", "scripts/probe-sets/memory-pair.json", "--repeat", "2", "--record", dir]);
   const headers = run.out.split("\n").filter((l) => l.startsWith("header ")).map((l) => JSON.parse(l.slice(7)));
   const setSha = createHash("sha256").update(fs.readFileSync("scripts/probe-sets/memory-pair.json")).digest("hex");
-  if (run.code !== 0 || headers.length !== 2 || headers[0].digest !== "7e57000000000000000000000000000000000000000000000000000000000001" || headers[0].commit !== null || headers[0].dirty !== null
+  if (run.code !== 0 || headers.length !== 2 || headers[0].digest !== "7e57000000000000000000000000000000000000000000000000000000000001" || headers[0].commit !== copyHead || headers[0].dirty !== false
     || headers[0].definition?.hash !== PAIR.hash || headers[0].set?.sha256 !== setSha || headers[0].set?.cases !== 70 || headers[0].timeoutMs !== 60_000
     || !/^  PASS the runs agree case for case \(0 differ\)$/m.test(run.out) || /^  FAIL /m.test(run.out) || !/^  reported: run 1: planted value changes found \(counted in the replaced gold\) \(2 of 2\)$/m.test(run.out)
     || !/^\[pass 1\] ok    pair-ud-locker \[undated-or-same-day\] gold=none no_finding \(replaced_needs_order\)/m.test(run.out))
@@ -517,7 +529,7 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     await check(write("unparsable.json", `${MARK} {"cases": [`), "memory_pair"),
   ];
   const leaked = runs.filter((r) => r.out.includes(MARK) || r.out.includes("ZQX"));
-  if (leaked.length || runs.some((r) => r.code !== 1) || !/^PROBLEM vocabulary: held-out case "ho-p-contradiction-0"'s gold \(not shown\)/m.test(runs[0].out) || !/^can't read or parse the held-out file/m.test(runs[3].out))
+  if (leaked.length || runs.some((r) => r.code !== 1) || !/^PROBLEM vocabulary: held-out case "ho-p-contradiction-0"'s gold \(not shown\)/m.test(runs[0].out) || !/^can't read the held-out file \(not JSON\); no detail of its content is shown$/m.test(runs[3].out))
     bad.push("C12c no held-out text reaches stdout or stderr: " + JSON.stringify({ leaked: leaked.length, codes: runs.map((r) => r.code), first: runs[0].out.slice(0, 300).replaceAll(MARK, "<MARK>") }));
   // C12e. A held-out id or class is printed as a JSON string with control, bidi and line-breaking characters escaped,
   // so it can't reorder or break a line.
@@ -620,6 +632,49 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   }
 }
 
+// C14. Every file a run reads is read capped: a regular file under its cap (a set or a held-out file 4 MiB, a record
+// 4 MiB), refused otherwise with why and nothing the file holds; and the set's hashes are taken over the bytes read.
+{
+  const MARK = "ZQYMARK";
+  const CAP = 4 * 1024 * 1024;
+  const dir = recordDir("c14");
+  const aDir = path.join(dir, "a-directory.json");
+  fs.mkdirSync(aDir, { recursive: true });
+  const overCap = path.join(dir, "over-cap.json");
+  fs.writeFileSync(overCap, Buffer.alloc(CAP + 1, 0x20));
+  const unparsable = path.join(dir, "unparsable.json");
+  fs.writeFileSync(unparsable, `${MARK} {"definition": "memory_pair", "cases": [`);
+  const calFile = "scripts/calibration-sets/memory-pair.json";
+  const cases = [["not a regular file (a directory)", aDir, /\(not a regular file\)/], ["not a regular file (a device)", "/dev/null", /\(not a regular file\)/],
+    ["over the cap", overCap, new RegExp(`\\(${CAP + 1} bytes, over the cap of ${CAP}\\)`)], ["not JSON, no text echoed", unparsable, /\(not JSON\)/]];
+  const clean = (r, pattern, code, prefix) => r.code === code && pattern.test(r.out) && new RegExp(prefix, "m").test(r.out) && !r.out.includes(MARK) && !r.out.includes("ZQY") && !/^(header|band) /m.test(r.out);
+  // C14a. --set on a consolidation run: refused before anything is asked.
+  for (const [label, file, pattern] of cases) {
+    const before = asked.length;
+    const r = await probe(["--definition", "memory-pair", "--set", file]);
+    if (!clean(r, pattern, 2, "can't read --set .*; nothing is asked or recorded") || asked.length !== before) bad.push(`C14a --set ${label} is refused with why and nothing it holds: ` + JSON.stringify({ code: r.code, asked: asked.length - before, out: r.out.slice(-300).replaceAll(MARK, "<MARK>") }));
+  }
+  // C14b. --choose-bands: its --set and each record.
+  for (const [label, file, pattern] of cases) {
+    const setRun = await runNode(["scripts/probe-decision.mjs", "--choose-bands", unparsable, "--set", file], noGit, copy);
+    if (!clean(setRun, pattern, 2, "--choose-bands refused: can't read the set ")) bad.push(`C14b --choose-bands --set ${label} is refused with why and nothing it holds: ` + JSON.stringify({ code: setRun.code, out: setRun.out.slice(-300).replaceAll(MARK, "<MARK>") }));
+    const recordRun = await runNode(["scripts/probe-decision.mjs", "--choose-bands", file, "--set", calFile], noGit, copy);
+    if (!clean(recordRun, pattern, 2, "--choose-bands refused: can't read the record ")) bad.push(`C14b a --choose-bands record ${label} is refused with why and nothing it holds: ` + JSON.stringify({ code: recordRun.code, out: recordRun.out.slice(-300).replaceAll(MARK, "<MARK>") }));
+  }
+  // C14c. check-consolidation-sets.mjs --heldout.
+  for (const [label, file, pattern] of cases) {
+    const r = await runNode(["scripts/check-consolidation-sets.mjs", "--heldout", file, "--definition", "memory_pair"]);
+    if (!clean(r, pattern, 1, "^can't read the held-out file \\(.*\\); no detail of its content is shown$") || /^held-out /m.test(r.out)) bad.push(`C14c --heldout ${label} is refused with why and nothing it holds: ` + JSON.stringify({ code: r.code, out: r.out.slice(-300).replaceAll(MARK, "<MARK>") }));
+  }
+  // C14d. The header's sha256 and the record's casesSha256 are the set file's own hashes (probeSetHashes over its bytes).
+  const pairDir = recordDir("c9-pair");
+  const pairNames = filesIn(pairDir);
+  const pairRec = pairNames.length ? read(path.join(pairDir, pairNames[0])) : null;
+  const want = probeSetHashes(fs.readFileSync("scripts/probe-sets/memory-pair.json"));
+  if (pairRec?.set?.sha256 !== want.fileSha256 || pairRec?.set?.casesSha256 !== want.casesSha256 || pairRec?.set?.path !== "scripts/probe-sets/memory-pair.json")
+    bad.push("C14d a record's set sha256 and casesSha256 are the set file's own hashes: " + JSON.stringify({ set: pairRec?.set, want: { fileSha256: want.fileSha256, casesSha256: want.casesSha256 } }));
+}
+
 // C11. The use check's own per-request timeout.
 {
   const source = fs.readFileSync("scripts/probe-decision.mjs", "utf8");
@@ -634,4 +689,4 @@ const filesIn = (d) => fs.readdirSync(d).sort();
 await stub.close();
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 JS
-echo "PASS: memory consolidation decisions: memory_pair and memory_stale v1 (not calibrated) with their live bindings, notes masked and bounded by the recall check's path and ordered by code, the reading rules (contradicts, replaced only on two stored days in order, stale only on a stored date, uncertain and malformed change nothing) with a closed reason list, the four labeled sets and their checker, the strict two-run bar, the band rule, and the probe's runs, records (an off-repository held-out set by place), --choose-bands and shared timeout, and the checker's held-out mode, which prints no set text"
+echo "PASS: memory consolidation decisions: memory_pair and memory_stale v1 (not calibrated) with their live bindings, notes masked and bounded by the recall check's path and ordered by code, the reading rules (contradicts, replaced only on two stored days in order, stale only on a stored date, uncertain and malformed change nothing) with a closed reason list, the four labeled sets and their checker, the strict two-run bar, the band rule, and the probe's runs, records (an off-repository held-out set by place), --choose-bands and shared timeout, and the checker's held-out mode, which prints no set text, with every file read capped and refused by why alone"

@@ -19,14 +19,16 @@
 // kept apart from BOTH the acceptance and the calibration sets (no shared id, no note as close as a Jaccard of 0.5).
 // Its output never holds a note's text, a title, a why or any other field's value: only check names, case ids, classes
 // and counts, and the closest Jaccard with the two case ids. The held-out file's ids and classes are printed as JSON
-// strings, with control, bidi and zero-width characters escaped. A file that can't be read or parsed is named as such, with
+// strings, with control, bidi and zero-width characters escaped. The held-out file is read capped (a regular file, at
+// most 4 MiB), and a file it can't read is named with why (not a regular file, over the cap, not JSON) and nothing more. A file that can't be read or parsed is named as such, with
 // no detail (a parser's message can quote the file). Exit 1 on any problem.
 //
 //   node scripts/check-consolidation-sets.mjs [--selftest]
 //   node scripts/check-consolidation-sets.mjs --heldout <path> --definition memory_pair|memory_stale [--selftest]
-import { readFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { CONSOLIDATION_CLASSES } from "./probe-score.mjs";
+import { printable } from "./probe-set-hash.mjs";
 
 export const ACCEPTANCE_SETS = { memory_pair: "scripts/probe-sets/memory-pair.json", memory_stale: "scripts/probe-sets/memory-stale.json" };
 export const CALIBRATION_SETS = { memory_pair: "scripts/calibration-sets/memory-pair.json", memory_stale: "scripts/calibration-sets/memory-stale.json" };
@@ -49,6 +51,42 @@ export const PLANNED_COUNTS = {
   },
 };
 const DATE_SOURCES = ["stored", "file modified"];
+
+/** The most a held-out file may hold (the acceptance pair set is about 40 KB). */
+export const HELDOUT_MAX_BYTES = 4 * 1024 * 1024;
+
+/**
+ * A file read capped, as the probe's readCapped reads one: opened non-blocking (a FIFO's open doesn't wait), refused by
+ * fstat on that descriptor unless it's a regular file, refused over its cap, and read through that one descriptor (a
+ * file that grows or shrinks while it's read is refused). An error names why, never what the file holds.
+ */
+export function readCappedFile(file, cap) {
+  const fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error("not a regular file");
+    if (stat.size > cap) throw new Error(`${stat.size} bytes, over the cap of ${cap}`);
+    const bytes = Buffer.alloc(stat.size + 1);
+    let n = 0;
+    for (let got = -1; n < bytes.length && got !== 0;) {
+      got = readSync(fd, bytes, n, bytes.length - n, null);
+      n += got;
+    }
+    if (n !== stat.size) throw new Error(`it changed size while it was read (${n} of ${stat.size} bytes)`);
+    return bytes.subarray(0, n);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** JSON from bytes: a parse error is "not JSON", since the parser's message quotes the text. */
+export function jsonOfBytes(bytes) {
+  try {
+    return JSON.parse(bytes.toString("utf8"));
+  } catch {
+    throw new Error("not JSON");
+  }
+}
 
 /** A real calendar day written YYYY-MM-DD. */
 export function isDay(value) {
@@ -313,11 +351,13 @@ if (isMain) {
       console.error("--heldout needs a path and --definition memory_pair or memory_stale");
       process.exit(1);
     }
+    // Read capped (a regular file, at most HELDOUT_MAX_BYTES); a refusal says why, never what the file holds.
     let set;
     try {
-      set = JSON.parse(readFileSync(heldoutPath, "utf8"));
-    } catch {
-      console.error("can't read or parse the held-out file (no detail is shown: a parser's message can quote the file)");
+      set = jsonOfBytes(readCappedFile(heldoutPath, HELDOUT_MAX_BYTES));
+    } catch (error) {
+      // Why, from the reader (or the system's reason, which repeats the path): never the file's text.
+      console.error(`can't read the held-out file (${printable(error instanceof Error ? error.message : String(error))}); no detail of its content is shown`);
       process.exit(1);
     }
     const repository = { acceptance: Object.values(ACCEPTANCE_SETS).map(read), calibration: Object.values(CALIBRATION_SETS).map(read) };

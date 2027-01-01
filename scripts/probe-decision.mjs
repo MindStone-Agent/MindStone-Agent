@@ -45,7 +45,8 @@
 // checkout's Definition: refused unless its hash is the log's, the tree is a clean git tree, every pass ran in one, the
 // bands' file is the logged commit's, and every logged certain flag and kept kind follows; the set the log names must be
 // in this checkout's scripts/probe-sets, else it is given with --set; --record-keys index needs --set).
-// Every file the runner reads is capped (readCapped: a set 4 MiB, a log 64 MiB, --messages and --items 4 MiB), and a
+// Every file the runner reads is capped (readCapped: a set 4 MiB, a log 64 MiB, --messages and --items 4 MiB, a
+// --choose-bands record 4 MiB), and a
 // refusal names the file and why, never what the file holds.
 //
 // --definition recall-relevance --set runs the recall check's labelled set (#317 PR C): each candidate asked in its own
@@ -74,9 +75,10 @@
 // Definition's other questions held at the grid's floor (0.55); the highest over the digests, or 0.95 with none. The set
 // must be this checkout's calibration set for its Definition (an acceptance set is refused), and every record must be
 // of that set (its sha256) and of the live Definition (its hash), given once (the same path, the same bytes, or the same
-// digest and start time twice is refused),
-// with an answer that reads for every question of every case (a record with any case that reads as an error is
-// refused). Exit 0, or 2 on a record or set that doesn't fit.
+// digest and start time twice is refused), with an answer that reads for every question of every case (a record with any case that reads as an error is
+// refused). The set, the calibration set it's checked against and every record are read capped (readCapped: a regular
+// file, a set at most 4 MiB, a record at most 4 MiB), and a refusal names why, never what a file holds. Exit 0, or 2 on
+// a record or set that doesn't fit.
 //
 // messages.json: a JSON array of owner message strings (oldest first). items.json: [{"class":"rule","text":"..."}].
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync, writeFileSync } from "node:fs";
@@ -97,6 +99,8 @@ const SET_MAX_BYTES = 4 * MIB;
 const LOG_MAX_BYTES = 64 * MIB;
 /** The working note's --messages and --items. */
 const INPUT_MAX_BYTES = 4 * MIB;
+/** A --choose-bands record (a recorded pass, numbers only; a calibration record is about 8 KB). */
+const RECORD_MAX_BYTES = 4 * MIB;
 // The file is opened non-blocking (a FIFO's open returns at once instead of waiting for a writer) and every check is on
 // that one descriptor, so nothing can be swapped in between a check and the read. noFollow refuses a link as the last
 // part of the path (ELOOP), for a path already resolved and checked.
@@ -213,7 +217,6 @@ if (args.includes("--choose-bands")) {
   const { createHash } = await import("node:crypto");
   const { consolidationBandsFromRecords, consolidationBandsOf, consolidationOutcomes, consolidationRecordAnswers } = await import("./probe-score.mjs");
   const { CALIBRATION_SETS } = await import("./check-consolidation-sets.mjs");
-  const { realpathSync } = await import("node:fs");
   const { dirname, join } = await import("node:path");
   const { fileURLToPath } = await import("node:url");
   const core = await import("../packages/mindstone-core/dist/index.js");
@@ -225,11 +228,12 @@ if (args.includes("--choose-bands")) {
   const files = String(arg("choose-bands", "")).split(",").filter((f) => f.trim() !== "");
   if (files.length === 0) refuse("it needs the calibration records, comma-separated");
   if (!arg("set")) refuse("it needs --set <calibration set>, the set the records were run on");
+  // Every file is read capped (readCapped: a regular file, under its cap), and a refusal names why, never what it holds.
   let setBytes;
   let set;
   try {
-    setBytes = readFileSync(arg("set"));
-    set = JSON.parse(setBytes.toString("utf8"));
+    setBytes = readCapped(arg("set"), SET_MAX_BYTES);
+    set = jsonOf(setBytes);
   } catch (error) {
     refuse(`can't read the set ${printable(arg("set"))} (${reasonOf(error)})`);
   }
@@ -241,7 +245,7 @@ if (args.includes("--choose-bands")) {
   const calibrationFile = join(dirname(fileURLToPath(import.meta.url)), "..", CALIBRATION_SETS[definition.name]);
   let calibrationSha = "";
   try {
-    calibrationSha = createHash("sha256").update(readFileSync(calibrationFile)).digest("hex");
+    calibrationSha = createHash("sha256").update(readCapped(calibrationFile, SET_MAX_BYTES)).digest("hex");
   } catch {
     calibrationSha = "";
   }
@@ -256,8 +260,8 @@ if (args.includes("--choose-bands")) {
     let record;
     let bytes;
     try {
-      bytes = readFileSync(file);
-      record = JSON.parse(bytes.toString("utf8"));
+      bytes = readCapped(file, RECORD_MAX_BYTES);
+      record = jsonOf(bytes);
     } catch (error) {
       refuse(`can't read the record ${printable(file)} (${reasonOf(error)})`);
     }
@@ -710,9 +714,10 @@ if (arg("set") && consolidationSet) {
   const core = await import("../packages/mindstone-core/dist/index.js");
   const { WEIGHTING_DECISION_TIMEOUT_MS, decisionRunProblem, memoryPairState, memoryStaleState, orderMemoryPair } = core;
   const { consolidationNoteOf, consolidationBandsOf, consolidationOutcomes, consolidationBar, consolidationReported } = await import("./probe-score.mjs");
+  // The set as read once, capped, at the top (setInput); its hashes are taken over these same bytes.
   const setFile = arg("set");
-  const setBytes = readFileSync(setFile);
-  const set = JSON.parse(setBytes.toString("utf8"));
+  const setBytes = setInput.bytes;
+  const set = setInput.json;
   const definition = await consolidationDefinitionOf(setDefinition ?? CONSOLIDATION_PROBES[which]);
   if (!definition || set.definition !== definition.name || !Array.isArray(set.cases)) {
     console.error(`the set isn't a ${definition?.name ?? "memory consolidation"} set (its "definition" names it); nothing was asked`);
@@ -755,7 +760,7 @@ if (arg("set") && consolidationSet) {
       timeoutMs: WEIGHTING_DECISION_TIMEOUT_MS,
     };
     console.log(`header ${JSON.stringify(head)}`);
-    if (recorder) recorder.prepare(head, setFile);
+    if (recorder) recorder.prepare(head, setFile, setBytes);
     const answersById = {};
     for (const c of set.cases) {
       try {
@@ -783,7 +788,7 @@ if (arg("set") && consolidationSet) {
         console.error(`pass ${pass} is not recorded: ${errored.length} case(s) errored`);
         process.exit(3);
       }
-      recorder.write(head, setFile, set.cases.map((c, index) => ({ id: c.id, index, answers: answersById[c.id] })));
+      recorder.write(head, setFile, set.cases.map((c, index) => ({ id: c.id, index, answers: answersById[c.id] })), setBytes);
     }
     passOutcomes.push(outcomes);
   }
