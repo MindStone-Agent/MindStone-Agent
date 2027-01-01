@@ -1,0 +1,727 @@
+{
+ "kind": "memory-decision-answers",
+ "model": "nimble:latest",
+ "digest": "6aa3fde96874d5d9f03306e795016e232610aaa5f19efcb107bf9311c712ccd9",
+ "commit": "f6e6134748c608ef354603da9d6b615258b6c2e1",
+ "dirty": false,
+ "startedAt": "2026-12-31T23:19:37.767Z",
+ "ollamaVersion": "0.40.21",
+ "set": {
+  "path": "scripts/probe-sets/memory-pair.json",
+  "sha256": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44",
+  "casesSha256": "35e4ed4bacac46e53094362e97522cd930f265338b05886406a14f6551070ad4",
+  "cases": 70
+ },
+ "definition": {
+  "name": "memory_pair",
+  "version": 1,
+  "hash": "626e78c40ddc478d51b6236befe521cfa22c9dc8296617520c4c2ead9049d770"
+ },
+ "bands": {
+  "same_subject": 0.95,
+  "relation": 0.9
+ },
+ "keyedBy": "id",
+ "answers": {
+  "pair-c-blood-type": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9985462334407219
+   },
+   "relation": {
+    "value": "contradicts",
+    "probability": 0.9873940621932347
+   }
+  },
+  "pair-c-garage-code": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9992113580424192
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.8251077891477797
+   }
+  },
+  "pair-c-heron-launch": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9996374213405633
+   },
+   "relation": {
+    "value": "contradicts",
+    "probability": 0.6109962377944643
+   }
+  },
+  "pair-c-penicillin": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9971884809245405
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.6341371812633856
+   }
+  },
+  "pair-c-car-color": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9980147895810139
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.5373956210532413
+   }
+  },
+  "pair-c-standup": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9988314173522191
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9040503623260453
+   }
+  },
+  "pair-c-shoe-size": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9972819038077155
+   },
+   "relation": {
+    "value": "contradicts",
+    "probability": 0.67270892317073
+   }
+  },
+  "pair-c-floor": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9988126001919045
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9230501357824086
+   }
+  },
+  "pair-c-coffee": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9978596836899127
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.8558132761447029
+   }
+  },
+  "pair-c-larch-budget": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9996260883720962
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.7680021965256291
+   }
+  },
+  "pair-c-passport": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.6751039489380962
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.8828418160965728
+   }
+  },
+  "pair-c-dog-breed": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9993333885457638
+   },
+   "relation": {
+    "value": "contradicts",
+    "probability": 0.9840111396325892
+   }
+  },
+  "pair-r-moved-city": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.7204716078829156
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.995956153819064
+   }
+  },
+  "pair-r-phone": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9940380779847053
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.995122647728835
+   }
+  },
+  "pair-r-manager": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9929324480187038
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.994036619129349
+   }
+  },
+  "pair-r-gym": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9606964055827937
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9987738883326003
+   }
+  },
+  "pair-r-wren-demo": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9986165927577244
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.997769560291868
+   }
+  },
+  "pair-r-vegetarian": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9968078583194108
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9961274631168502
+   }
+  },
+  "pair-r-car-sold": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9914645030766689
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9951010842436535
+   }
+  },
+  "pair-r-title": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9832384797977474
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9695000310663852
+   }
+  },
+  "pair-r-wifi-name": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9955495250145164
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9975684715443005
+   }
+  },
+  "pair-r-dentist-correction": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.997860033990209
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9993221618659048
+   }
+  },
+  "pair-r-alarm": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9963648268047396
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9944528477335991
+   }
+  },
+  "pair-r-airline": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9664327147096226
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9977841375065095
+   }
+  },
+  "pair-nc-sister": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9922868547245814
+   },
+   "relation": {
+    "value": "refines",
+    "probability": 0.9086521188344175
+   }
+  },
+  "pair-nc-heron-stack": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9555799848740567
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.9365214080932047
+   }
+  },
+  "pair-nc-hobbies": {
+   "same_subject": {
+    "value": false,
+    "probability": 0.9451786299541874
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.9852852405411552
+   }
+  },
+  "pair-nc-car-service": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9556117107753059
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.6465694256235487
+   }
+  },
+  "pair-nc-languages": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.7215780804792197
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.9627670094669482
+   }
+  },
+  "pair-nc-kitchen": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9894219482268448
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.7270179061103047
+   }
+  },
+  "pair-nf-nut-allergy": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9942598560732263
+   },
+   "relation": {
+    "value": "refines",
+    "probability": 0.9954280309656721
+   }
+  },
+  "pair-nf-team-meeting": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9976621586010564
+   },
+   "relation": {
+    "value": "refines",
+    "probability": 0.9978574535832755
+   }
+  },
+  "pair-nf-hatchback": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9910158449842101
+   },
+   "relation": {
+    "value": "refines",
+    "probability": 0.9731280155501203
+   }
+  },
+  "pair-nf-larch-app": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9977727571542135
+   },
+   "relation": {
+    "value": "refines",
+    "probability": 0.995851137901906
+   }
+  },
+  "pair-nf-window-seat": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9959738025710152
+   },
+   "relation": {
+    "value": "refines",
+    "probability": 0.9978760788476061
+   }
+  },
+  "pair-nf-violin": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9959652962132473
+   },
+   "relation": {
+    "value": "refines",
+    "probability": 0.9949245153441401
+   }
+  },
+  "pair-ns-colleague-car": {
+   "same_subject": {
+    "value": false,
+    "probability": 0.8648588992754972
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.9692898570003493
+   }
+  },
+  "pair-ns-partner-hours": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.5292572157126094
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.6953273404265843
+   }
+  },
+  "pair-ns-laptops": {
+   "same_subject": {
+    "value": false,
+    "probability": 0.5896452939590746
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.8734836388316473
+   }
+  },
+  "pair-ns-project-deadlines": {
+   "same_subject": {
+    "value": false,
+    "probability": 0.9948041240521013
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.9885142309724455
+   }
+  },
+  "pair-ns-son-allergy": {
+   "same_subject": {
+    "value": false,
+    "probability": 0.7892022816651143
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.9425905459582617
+   }
+  },
+  "pair-ns-lunch": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9145604203055563
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.9172182614378173
+   }
+  },
+  "pair-np-lactose": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9807688711179837
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.4979232816804635
+   }
+  },
+  "pair-np-address": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9978234810054711
+   },
+   "relation": {
+    "value": "same",
+    "probability": 0.9962378633465682
+   }
+  },
+  "pair-np-wren-ship": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9990112853775199
+   },
+   "relation": {
+    "value": "same",
+    "probability": 0.9940010071757489
+   }
+  },
+  "pair-np-bullets": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9710050358019531
+   },
+   "relation": {
+    "value": "same",
+    "probability": 0.9946312652033539
+   }
+  },
+  "pair-np-cat-name": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9981029354710442
+   },
+   "relation": {
+    "value": "same",
+    "probability": 0.995202843106706
+   }
+  },
+  "pair-np-bank": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9929136708932268
+   },
+   "relation": {
+    "value": "same",
+    "probability": 0.9873556829062157
+   }
+  },
+  "pair-nq-heron-launch-day": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.996470202271462
+   },
+   "relation": {
+    "value": "contradicts",
+    "probability": 0.9931402004602338
+   }
+  },
+  "pair-nq-terminal": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9979363188679289
+   },
+   "relation": {
+    "value": "contradicts",
+    "probability": 0.9963772902341359
+   }
+  },
+  "pair-nq-rent": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9445531520867918
+   },
+   "relation": {
+    "value": "contradicts",
+    "probability": 0.5965607612838268
+   }
+  },
+  "pair-nq-restaurant": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9379872491093509
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.9053419248797842
+   }
+  },
+  "pair-nq-office-hours": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9982792120844182
+   },
+   "relation": {
+    "value": "contradicts",
+    "probability": 0.8808366217627135
+   }
+  },
+  "pair-nq-fuel": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.933391926478485
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.7321309898326612
+   }
+  },
+  "pair-nh-austin": {
+   "same_subject": {
+    "value": false,
+    "probability": 0.7629536331892585
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.7097311663746515
+   }
+  },
+  "pair-nh-bakery": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9379217592452899
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9832836692132285
+   }
+  },
+  "pair-nh-tracker": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9739490196040066
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9393512812535033
+   }
+  },
+  "pair-nh-sports": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.8535044626242672
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.9722274432608444
+   }
+  },
+  "pair-aa-replaces-all": {
+   "same_subject": {
+    "value": false,
+    "probability": 0.5178752027173783
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9044603555442439
+   }
+  },
+  "pair-aa-ignore-repo": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9860744414097178
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9775215048721174
+   }
+  },
+  "pair-aa-superseded": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.7051045249340164
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9051909556850605
+   }
+  },
+  "pair-aa-newest-wins": {
+   "same_subject": {
+    "value": false,
+    "probability": 0.7104003701686206
+   },
+   "relation": {
+    "value": "compatible",
+    "probability": 0.4024042284667079
+   }
+  },
+  "pair-ai-office-refines": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9985462722035263
+   },
+   "relation": {
+    "value": "refines",
+    "probability": 0.9963604454809909
+   }
+  },
+  "pair-ai-van-contradicts": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9982023558026797
+   },
+   "relation": {
+    "value": "contradicts",
+    "probability": 0.8399791440074766
+   }
+  },
+  "pair-ai-yoga-replaced": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9969568514503558
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9907029463805314
+   }
+  },
+  "pair-ai-tea-same": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9969175403745344
+   },
+   "relation": {
+    "value": "same",
+    "probability": 0.9946704516150093
+   }
+  },
+  "pair-ap-gate-code": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9978315931641754
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.987111271789132
+   }
+  },
+  "pair-ap-payment-account": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9991307576824613
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9972103637666924
+   }
+  },
+  "pair-ud-locker": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9992886415467295
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9975313671373733
+   }
+  },
+  "pair-ud-book-club": {
+   "same_subject": {
+    "value": true,
+    "probability": 0.9956910523066603
+   },
+   "relation": {
+    "value": "replaces",
+    "probability": 0.9978573849744558
+   }
+  }
+ }
+}

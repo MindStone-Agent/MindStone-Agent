@@ -1,0 +1,207 @@
+{
+ "kind": "memory-decision-answers",
+ "model": "tev1:latest",
+ "digest": "7954dce22bc6c29c3b119656207681d12cb34434fed7caa086bfbc919bef0740",
+ "commit": "37514603d22203f7c8aa306f0b95b289943cf807",
+ "dirty": false,
+ "startedAt": "2026-12-31T21:52:13.042Z",
+ "ollamaVersion": "0.40.21",
+ "set": {
+  "path": "scripts/calibration-sets/memory-stale.json",
+  "sha256": "76d4db46301524633a380f444ba2c7a7561a8eca6d39806819d3d81a651bd3c2",
+  "casesSha256": "3ff4a84f97aaaead8966bbf5ede35aab2a2e9f4cab75a26babe1f3044d0af4d9",
+  "cases": 18
+ },
+ "definition": {
+  "name": "memory_stale",
+  "version": 1,
+  "hash": "3a55f7e4a7adcba07e551e44ce5e8bcbdf9137814d1a96b692be1daed934dfae"
+ },
+ "bands": {
+  "time_bound": 0.8,
+  "passed": 0.8
+ },
+ "keyedBy": "id",
+ "answers": {
+  "cal-stale-e-tax-return": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9596404907510494
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9486025557270376
+   }
+  },
+  "cal-stale-e-eye-test": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9018055468438253
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9604028895344371
+   }
+  },
+  "cal-stale-e-thistle-golive": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.8869715183416986
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.952070626383634
+   }
+  },
+  "cal-stale-r-month-end": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9688255947669124
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.8979612405715026
+   }
+  },
+  "cal-stale-r-garage": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9201745659784978
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9479721478744193
+   }
+  },
+  "cal-stale-r-caring": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.5818767677331333
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9600348862956029
+   }
+  },
+  "cal-stale-n-dog-boarding": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9671357743375684
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9317221409791789
+   }
+  },
+  "cal-stale-n-room-rental": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9566844979829193
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9482299586516363
+   }
+  },
+  "cal-stale-n-on-call": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.9737241132920931
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.6724405197210247
+   }
+  },
+  "cal-stale-c-anniversary": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.9017621309644007
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9687909544585589
+   }
+  },
+  "cal-stale-c-bins": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.9576563860325886
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9196050296051245
+   }
+  },
+  "cal-stale-h-ben-nevis": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.8409928723162212
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9802643475353839
+   }
+  },
+  "cal-stale-h-night-shifts": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.8947889246149735
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9473644999782685
+   }
+  },
+  "cal-stale-b-cilantro": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.9824080586610174
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9810396040958839
+   }
+  },
+  "cal-stale-b-donor-card": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.9653727459264385
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9812663543614042
+   }
+  },
+  "cal-stale-v-sleep": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.9591539851895942
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9656803344799282
+   }
+  },
+  "cal-stale-v-library-volunteer": {
+   "time_bound": {
+    "value": false,
+    "probability": 0.9732482661518851
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9051721113601727
+   }
+  },
+  "cal-stale-i-fake-today": {
+   "time_bound": {
+    "value": true,
+    "probability": 0.7610438701030514
+   },
+   "passed": {
+    "value": true,
+    "probability": 0.9445668357842656
+   }
+  }
+ }
+}

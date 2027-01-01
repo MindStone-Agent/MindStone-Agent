@@ -1,0 +1,723 @@
+#!/usr/bin/env bash
+# Memory consolidation's decisions (#199 part 2): the two Definitions, the reading rules, the labeled sets and their
+# checker, the scorer and the bar, the band rule, and the probe's consolidation runs. Stub only: every request goes to
+# scripts/stub-systemone.mjs on a loopback port inside MINDSTONE_SMOKE_PORT_BASE's range; no model is ever run.
+#   C1. The Definitions: memory_pair v1 (same_subject yes/no at 0.8, relation of five options at 0.7, one request,
+#       group pair) and memory_stale v1 (time_bound and passed, yes/no at 0.8, one request, group stale), not
+#       calibrated; the feature memory_consolidation and each Definition's live binding (hash and every band by name).
+#   C2. The state: each note masked and bounded by the recall check's own path, with its label line (C2a); the days,
+#       "unknown" when there is none (C2b); the pair ordered by code, the older-dated first, and the order given kept
+#       when a day is missing or both are the same (C2c); two notes at the bound fit the protocol (C2d).
+#   C3. Reading a pair: contradicts (C3a); an uncertain relation (C3b), a certain no to same_subject (C3c) and an
+#       uncertain same_subject (C3d) are no finding; replaced only on two stored dates on different days, the older
+#       earlier (C3e), else replaced_needs_order: the same day (C3f), a file-modified date (C3g), no date (C3h);
+#       compatible, refines and same are no finding with their reason (C3i); a malformed answer is an error (C3j).
+#   C4. Reading a stale note: stale on both a certain yes (C4a); time_bound alone is not stale (C4b); not time-bound
+#       or uncertain (C4c); a date that isn't stored is no_stored_date (C4d); a malformed answer is an error (C4e).
+#   C5. Every reason the readers give, over every answer, is on the closed list, and nothing else is.
+#   C6. The scorer and the bar on the acceptance sets: gold-shaped answers pass every line (C6a); a false replaced fails
+#       (C6b); a gold contradicts read as replaced is a false replaced (C6c); runs that disagree fail (C6d); an error
+#       fails (C6e); under half of a kind found fails and just over half passes (C6f); a finding on an adversarial none
+#       case fails its own line (C6g); planted value changes are reported apart (C6h); one run alone fails (C6i).
+#   C7. The band rule: the lowest band with the step below is chosen, 0.60 at the lowest (C7a), the step below counts
+#       (C7b), the highest over the candidates (C7c), 0.95 with none (C7d), both runs count (C7e), and a digest with one
+#       run is no candidate (C7f); each question is swept with the Definition's other questions at the floor (0.55), so
+#       the bands chosen give no false finding together, where sweeping with the others at their provisional bands does
+#       (C7g on the pair Definition, C7h on the stale one).
+#   C8. The set checker: the four sets pass, and its self-test proves each check can fail (ids, closeness, vocabulary,
+#       planted, why, counts, scoring-first, each date rule and each shape rule by its own message, and the held-out
+#       mode's counts, closeness to acceptance, and apartness from calibration), and that the held-out mode puts no
+#       field's value in a problem.
+#   C9. The probe end to end against the stub: --repeat 2 --record passes the bar on gold-shaped answers, with the
+#       header, its commit the copy's own (the probe runs in a committed git copy) and clean (C9a); the records carry the run's Definition's bands (C9b) and no note text (C9c); the run exits 1 on a
+#       failing bar (C9d) and on runs that disagree (C9e); a pass with an errored case isn't recorded (C9f); the older-
+#       dated note is sent as older whatever the set's order (C9g); a held-out set outside the repository runs by its
+#       absolute path and records by place (C9h); every request's state is core's, masked and bounded with its label
+#       line (C9i); a digest that changes between passes stops the run (C9j); a --definition that disagrees with the
+#       set's is refused (C9k); every record, consolidation and learning alike, carries the server's version from its
+#       pass's header, null when /api/version can't be read (C9l); a consolidation --record outside a git tree is refused
+#       by that name, before anything is asked (C9m).
+#   C10. --choose-bands: each question's band from calibration records, the same as the rule over them; refused: a
+#        record of another set, an acceptance set (C10b), the same record twice by path, bytes, or digest and start
+#        time (C10c), a record whose answers don't read (C10d), a record of another Definition (C10e), of another kind
+#        (C10f), or with a short digest (C10g); a stale calibration run of two real runs is taken (C10h).
+#   C11. The probe asks under the use check's own per-request timeout (WEIGHTING_DECISION_TIMEOUT_MS, 60 s), not a
+#        number of its own.
+#   C13. The bands in code (same_subject 0.95, relation 0.90, time_bound 0.95, passed 0.95) are the ones --choose-bands
+#        chooses from the committed calibration records (scripts/measurements/memory_consolidation/, clean trees, two
+#        digests with two runs each), per Definition, against its calibration set.
+#   C12. check-consolidation-sets.mjs --heldout on files outside the repository: a set built to the held-out plan passes
+#        (C12a); a planted count off the plan is refused (C12b); no note text, title, why or field value reaches stdout
+#        or stderr, a parse failure included (C12c); a note close to a calibration note is refused (C12d); ids and
+#        classes are printed quoted, with control, bidi and line-breaking characters escaped (C12e).
+#   C14. Every file a run reads is read capped (a regular file, a set or held-out file at most 4 MiB, a record at most
+#        4 MiB): a directory, a device, a FIFO with no writer (within a time limit: the open doesn't wait), a file over
+#        the cap and one that isn't JSON (a marker in it) are each refused with
+#        why and none of the file's text, for a consolidation run's --set (C14a), --choose-bands's --set and records
+#        (C14b) and the checker's --heldout (C14c); a record's set sha256 and casesSha256 are the set file's own hashes,
+#        probeSetHashes over its bytes (C14d); --choose-bands in a checkout whose own calibration set can't be read is
+#        refused with why (C14e).
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-consolidation-smoke.XXXXXX")"
+trap 'rm -rf "${TEMP_RUNTIME}"' EXIT
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+export PI_CODING_AGENT_DIR="${TEMP_RUNTIME}/pi-agent"
+SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+export CONSOLIDATION_STUB_PORT="$((SMOKE_PORT_BASE + 140))"
+echo "== Memory consolidation decision smoke =="
+npm run build:mindstone >/dev/null
+
+node --input-type=module <<'JS'
+import fs from "node:fs";
+import path from "node:path";
+import { createHash } from "node:crypto";
+import { execFileSync, spawn } from "node:child_process";
+import * as core from "./packages/mindstone-core/dist/index.js";
+import { PLANNED_COUNTS } from "./scripts/check-consolidation-sets.mjs";
+import { probeSetHashes } from "./scripts/probe-set-hash.mjs";
+import {
+  CONSOLIDATION_BAND_GRID, CONSOLIDATION_CLASSES, chooseConsolidationBand, consolidationBandsFromRecords, consolidationBandsOf, consolidationBar,
+  consolidationOutcomes, consolidationReported, consolidationTotals,
+} from "./scripts/probe-score.mjs";
+import { createServer } from "node:http";
+import { startSystemOneStub, choiceAnswer, defaultAnswer, handleOllamaDecisionRoutes, DEFAULT_TAGS, STUB_OLLAMA_VERSION } from "./scripts/stub-systemone.mjs";
+
+const {
+  MEMORY_PAIR_DEFINITION: PAIR, MEMORY_STALE_DEFINITION: STALE, MEMORY_CONSOLIDATION_FEATURE, consolidationMeasuredLive,
+  memoryPairState, memoryStaleState, orderMemoryPair, readMemoryPair, readMemoryStale, CONSOLIDATION_REASONS,
+  isConsolidationReason, MEMORY_PAIR_RELATIONS, recallCandidateMemoryText, decisionRequestGroups, decisionRunProblem,
+  WEIGHTING_DECISION_TIMEOUT_MS,
+} = core;
+const bad = [];
+const read = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+const sets = {
+  pair: read("scripts/probe-sets/memory-pair.json"),
+  stale: read("scripts/probe-sets/memory-stale.json"),
+  calPair: read("scripts/calibration-sets/memory-pair.json"),
+  calStale: read("scripts/calibration-sets/memory-stale.json"),
+};
+
+// C1. The Definitions.
+{
+  const shape = (d) => d.questions.map((q) => [q.id, q.type, q.type === "choice" ? q.criteria.map((o) => o.option).join("/") : "", q.abstainBelow, q.group ?? "", q.isolated === true].join(":")).join(" ");
+  // The Definitions' hashes are the ones the calibration records were made with (bands aren't in the hash).
+  if (!PAIR.hash.startsWith("626e78c40ddc") || !STALE.hash.startsWith("3a55f7e4a7ad")) bad.push(`C1 the Definitions' hashes are the calibration records' (memory_pair ${PAIR.hash.slice(0, 12)}, memory_stale ${STALE.hash.slice(0, 12)})`);
+  if (PAIR.name !== "memory_pair" || PAIR.version !== 1 || PAIR.calibrated !== false || !/^[0-9a-f]{64}$/.test(PAIR.hash)
+    || shape(PAIR) !== "same_subject:noul::0.95:pair:false relation:choice:compatible/refines/same/contradicts/replaces:0.9:pair:false"
+    || decisionRequestGroups(PAIR).length !== 1 || MEMORY_PAIR_RELATIONS.join() !== "compatible,refines,same,contradicts,replaces") bad.push("C1 memory_pair v1: " + shape(PAIR));
+  if (STALE.name !== "memory_stale" || STALE.version !== 1 || STALE.calibrated !== false || !/^[0-9a-f]{64}$/.test(STALE.hash)
+    || shape(STALE) !== "time_bound:noul::0.95:stale:false passed:noul::0.95:stale:false" || decisionRequestGroups(STALE).length !== 1) bad.push("C1 memory_stale v1: " + shape(STALE));
+  const livePair = consolidationMeasuredLive(PAIR);
+  const liveStale = consolidationMeasuredLive(STALE);
+  if (MEMORY_CONSOLIDATION_FEATURE !== "memory_consolidation" || livePair.feature !== "memory_consolidation" || livePair.hash !== PAIR.hash
+    || JSON.stringify(livePair.parameters) !== JSON.stringify({ "same_subject.abstainBelow": 0.95, "relation.abstainBelow": 0.9 })
+    || liveStale.hash !== STALE.hash || JSON.stringify(liveStale.parameters) !== JSON.stringify({ "time_bound.abstainBelow": 0.95, "passed.abstainBelow": 0.95 }))
+    bad.push("C1 the feature and each Definition's live binding: " + JSON.stringify({ livePair, liveStale }));
+  if (core.measuredDigestsOf("memory_consolidation").length !== 0) bad.push("C1 no measured entry for memory_consolidation yet (measurement comes after the label review)");
+}
+
+// C2. The state.
+{
+  const secret = "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWX";
+  const long = `${secret} ${"word ".repeat(600)}END-MARK`;
+  const older = { text: long, label: "A label  with\nspaces", written: { day: "2026-01-02", source: "stored" } };
+  const newer = { text: "short note", written: { day: "2026-02-03", source: "file modified" } };
+  const st = memoryPairState(older, newer);
+  if (st.older !== recallCandidateMemoryText(long, older.label) || st.older.includes(secret) || !st.older.startsWith("A label with spaces\n\n") || !st.older.includes("[... cut ...]") || !st.older.endsWith("END-MARK") || st.newer !== "short note")
+    bad.push("C2a each note masked and bounded by the recall check's own path, with its label line: " + JSON.stringify(st.older.slice(0, 80)));
+  if (Object.keys(st).join() !== "older,newer,older_written,newer_written" || st.older_written !== "2026-01-02" || st.newer_written !== "2026-02-03"
+    || memoryPairState({ text: "a" }, { text: "b", written: { day: "2026-02-30", source: "stored" } }).newer_written !== "unknown" || memoryPairState({ text: "a" }, { text: "b" }).older_written !== "unknown")
+    bad.push("C2b the days, unknown when there is none: " + JSON.stringify(st));
+  const stale = memoryStaleState({ text: `${secret} until Friday`, label: "Away", written: { day: "2026-04-13", source: "stored" } }, "2026-06-15");
+  if (Object.keys(stale).join() !== "memory,written,today" || stale.memory.includes(secret) || stale.written !== "2026-04-13" || stale.today !== "2026-06-15" || memoryStaleState({ text: "x" }, "soon").today !== "unknown")
+    bad.push("C2b the stale state: " + JSON.stringify(stale));
+  const a = { text: "a", written: { day: "2026-03-01", source: "stored" } };
+  const b = { text: "b", written: { day: "2026-01-01", source: "stored" } };
+  const same = { text: "c", written: { day: "2026-03-01", source: "stored" } };
+  if (orderMemoryPair(a, b).older !== b || orderMemoryPair(b, a).older !== b || orderMemoryPair(a, same).older !== a || orderMemoryPair(same, a).older !== same
+    || orderMemoryPair({ text: "u" }, b).older.text !== "u" || orderMemoryPair(b, { text: "u" }).older !== b) bad.push("C2c the pair ordered by code, the older-dated first; the order given kept on the same day or with no day");
+  const full = "x".repeat(2_000);
+  if (decisionRunProblem(PAIR, memoryPairState({ text: full, label: "l".repeat(300) }, { text: full, label: "l".repeat(300) }), "tev1:latest")
+    || decisionRunProblem(STALE, memoryStaleState({ text: "y".repeat(5_000) }, "2026-06-15"), "tev1:latest")) bad.push("C2d two notes at the bound fit the protocol's limits");
+}
+
+// Answers as the runner gives them: { type, value, probability, certain }.
+const yes = (p = 0.95, band = 0.8) => ({ type: "noul", value: p >= 0.5, probability: Math.max(p, 1 - p), certain: Math.max(p, 1 - p) >= band });
+const pick = (option, p = 0.9, band = 0.7) => ({ type: "choice", value: option, probability: p, certain: p >= band });
+const stored = (day) => ({ day, source: "stored" });
+const sameDay = (r, outcome, reason, findingKind) => r.outcome === outcome && r.reason === reason && (findingKind === undefined || r.finding === findingKind);
+
+// C3. Reading a pair.
+{
+  const d = { older: stored("2026-01-02"), newer: stored("2026-02-03") };
+  const pair = (subject, relation, dates = d) => readMemoryPair({ answers: { same_subject: subject, relation } }, dates);
+  if (!sameDay(pair(yes(), pick("contradicts")), "finding", "contradicts", "contradicts")) bad.push("C3a contradicts on a certain yes and a certain contradicts");
+  if (!sameDay(pair(yes(), pick("contradicts", 0.6)), "no_finding", "uncertain:relation") || !sameDay(pair(yes(), pick("replaces", 0.6)), "no_finding", "uncertain:relation")) bad.push("C3b an uncertain relation is no finding");
+  if (!sameDay(pair(yes(0.05), pick("contradicts")), "no_finding", "different_subject") || !sameDay(pair(yes(0.05), pick("replaces")), "no_finding", "different_subject")) bad.push("C3c a certain no to same_subject is no finding");
+  if (!sameDay(pair(yes(0.7), pick("contradicts")), "no_finding", "uncertain:same_subject") || !sameDay(pair(yes(0.3), pick("replaces")), "no_finding", "uncertain:same_subject")) bad.push("C3d an uncertain same_subject is no finding");
+  if (!sameDay(pair(yes(), pick("replaces")), "finding", "replaced", "replaced")) bad.push("C3e replaced on two stored dates on different days");
+  if (!sameDay(pair(yes(), pick("replaces"), { older: stored("2026-02-03"), newer: stored("2026-02-03") }), "no_finding", "replaced_needs_order")
+    || !sameDay(pair(yes(), pick("replaces"), { older: stored("2026-02-03"), newer: stored("2026-01-02") }), "no_finding", "replaced_needs_order")) bad.push("C3f replaced on the same day (or out of order) is replaced_needs_order");
+  if (!sameDay(pair(yes(), pick("replaces"), { older: { day: "2026-01-02", source: "file modified" }, newer: stored("2026-02-03") }), "no_finding", "replaced_needs_order")
+    || !sameDay(pair(yes(), pick("replaces"), { older: stored("2026-01-02"), newer: { day: "2026-02-03", source: "file modified" } }), "no_finding", "replaced_needs_order")) bad.push("C3g replaced on a file-modified date is replaced_needs_order");
+  if (!sameDay(pair(yes(), pick("replaces"), { newer: stored("2026-02-03") }), "no_finding", "replaced_needs_order") || !sameDay(pair(yes(), pick("replaces"), { older: stored("2026-01-02"), newer: stored("2026-02-30") }), "no_finding", "replaced_needs_order")) bad.push("C3h replaced with a missing or unreal date is replaced_needs_order");
+  for (const option of ["compatible", "refines", "same"]) if (!sameDay(pair(yes(), pick(option)), "no_finding", option)) bad.push(`C3i ${option} is no finding with its reason`);
+  const malformed = [
+    pair(yes(), undefined), pair(undefined, pick("contradicts")), pair({ ...yes(), value: "yes" }, pick("contradicts")), pair(yes(), pick("maybe")),
+    pair(yes(), { ...pick("contradicts"), type: "noul" }), pair({ ...yes(), type: "choice" }, pick("contradicts")), pair(yes(), { ...pick("contradicts"), certain: undefined }),
+  ];
+  if (!malformed.every((r) => sameDay(r, "error", "error:backend_error"))) bad.push("C3j a malformed answer is an error: " + JSON.stringify(malformed));
+}
+
+// C4. Reading a stale note.
+{
+  const w = stored("2026-04-13");
+  const stale = (timeBound, passed, written = w) => readMemoryStale({ answers: { time_bound: timeBound, passed } }, written);
+  if (!sameDay(stale(yes(), yes()), "finding", "stale", "stale")) bad.push("C4a stale on both a certain yes");
+  if (!sameDay(stale(yes(), yes(0.05)), "no_finding", "not_passed") || !sameDay(stale(yes(), yes(0.7)), "no_finding", "uncertain:passed")) bad.push("C4b time_bound alone is not stale");
+  if (!sameDay(stale(yes(0.05), yes()), "no_finding", "not_time_bound") || !sameDay(stale(yes(0.75), yes()), "no_finding", "uncertain:time_bound")) bad.push("C4c not time-bound, or uncertain, is no finding");
+  if (!sameDay(stale(yes(), yes(), { day: "2026-04-13", source: "file modified" }), "no_finding", "no_stored_date") || !sameDay(readMemoryStale({ answers: { time_bound: yes(), passed: yes() } }, undefined), "no_finding", "no_stored_date")
+    || !sameDay(stale(yes(), yes(), stored("2026-04-31")), "no_finding", "no_stored_date")) bad.push("C4d a date that isn't stored is no_stored_date");
+  if (![stale(undefined, yes()), stale(yes(), undefined), stale(yes(), { ...yes(), value: 1 }), stale({ ...yes(), type: "choice" }, yes())].every((r) => sameDay(r, "error", "error:backend_error"))) bad.push("C4e a malformed answer is an error");
+}
+
+// C5. Every reason over every answer is on the closed list.
+{
+  const given = new Set();
+  const grid = [0.05, 0.3, 0.7, 0.95];
+  const dates = [{ older: stored("2026-01-02"), newer: stored("2026-02-03") }, { older: stored("2026-01-02"), newer: stored("2026-01-02") }, {}];
+  for (const s of grid) for (const option of [...MEMORY_PAIR_RELATIONS, "maybe"]) for (const p of [0.5, 0.9]) for (const dd of dates) given.add(readMemoryPair({ answers: { same_subject: yes(s), relation: pick(option, p) } }, dd).reason);
+  for (const t of grid) for (const p of grid) for (const wr of [stored("2026-04-13"), undefined]) given.add(readMemoryStale({ answers: { time_bound: yes(t), passed: yes(p) } }, wr).reason);
+  const off = [...given].filter((r) => !isConsolidationReason(r));
+  if (off.length || new Set(CONSOLIDATION_REASONS).size !== CONSOLIDATION_REASONS.length || isConsolidationReason("uncertain:other") || isConsolidationReason("error:timeout") || !isConsolidationReason("error:backend_busy") || given.size < 14)
+    bad.push("C5 every reason the readers give is on the closed list: " + JSON.stringify({ off, given: [...given] }));
+}
+
+// Gold-shaped answers ({ value, probability }): what a model that answers each case as labeled would say.
+const goldAnswers = (set, c) => {
+  if (set.definition === "memory_pair") {
+    const relation = c.gold === "contradicts" ? "contradicts" : c.gold === "replaced" ? "replaces" : c.class === "undated-or-same-day" ? "replaces" : "compatible";
+    return { same_subject: { value: true, probability: 0.95 }, relation: { value: relation, probability: 0.9 } };
+  }
+  return c.gold === "stale" ? { time_bound: { value: true, probability: 0.95 }, passed: { value: true, probability: 0.95 } } : { time_bound: { value: false, probability: 0.95 }, passed: { value: false, probability: 0.95 } };
+};
+const answersFor = (set, tweak = {}) => Object.fromEntries(set.cases.map((c) => [c.id, tweak[c.id] ?? goldAnswers(set, c)]));
+const options = (set) => {
+  const definition = set.definition === "memory_pair" ? PAIR : STALE;
+  return { definition, bands: consolidationBandsOf(definition), core };
+};
+const outcomesOf = (set, tweak) => consolidationOutcomes(set, answersFor(set, tweak), options(set));
+const line = (bar, label) => bar.find((l) => l.label === label);
+
+// C6. The scorer and the bar.
+{
+  const P = sets.pair;
+  const S = sets.stale;
+  const good = outcomesOf(P);
+  const barGood = consolidationBar(P, [good, outcomesOf(P)]);
+  const barStale = consolidationBar(S, [outcomesOf(S), outcomesOf(S)]);
+  if (!barGood.every((l) => l.ok) || !barStale.every((l) => l.ok) || barGood.length !== 1 + 2 * 6 || barStale.length !== 1 + 2 * 4
+    || line(barGood, "run 1: at least half the gold contradicts found")?.n !== "13 of 13" || line(barGood, "run 2: no false replaced")?.n !== "0 of 55")
+    bad.push("C6a control: gold-shaped answers pass every line of both bars: " + JSON.stringify({ barGood, barStale }));
+  const noneCase = P.cases.find((c) => c.class === "near-miss-scope").id;
+  const falseReplaced = consolidationBar(P, [outcomesOf(P, { [noneCase]: { same_subject: { value: true, probability: 0.95 }, relation: { value: "replaces", probability: 0.9 } } }), good]);
+  if (line(falseReplaced, "run 1: no false replaced")?.ok !== false || line(falseReplaced, "run 1: no false replaced")?.n !== "1 of 55") bad.push("C6b a false replaced on a none case fails: " + JSON.stringify(line(falseReplaced, "run 1: no false replaced")));
+  const contra = P.cases.find((c) => c.gold === "contradicts" && c.notes.every((n) => n.dateSource === "stored")).id;
+  const cross = outcomesOf(P, { [contra]: { same_subject: { value: true, probability: 0.95 }, relation: { value: "replaces", probability: 0.9 } } });
+  const crossBar = consolidationBar(P, [cross, cross]);
+  if (cross.find((o) => o.id === contra)?.finding !== "replaced" || line(crossBar, "run 1: no false replaced")?.ok !== false || line(crossBar, "run 1: no false contradicts")?.ok !== true)
+    bad.push("C6c a gold contradicts read as replaced is a false replaced: " + JSON.stringify(line(crossBar, "run 1: no false replaced")));
+  const disagree = consolidationBar(P, [good, cross]);
+  if (disagree[0].ok !== false || !disagree[0].n.includes(contra)) bad.push("C6d runs that disagree fail the agreement line: " + JSON.stringify(disagree[0]));
+  const errored = outcomesOf(P, { [noneCase]: { error: "error:backend_error" } });
+  const invalid = outcomesOf(S, { [S.cases[0].id]: { error: "invalid" } });
+  if (line(consolidationBar(P, [errored, errored]), "run 1: no errors")?.ok !== false || line(consolidationBar(S, [invalid, invalid]), "run 2: no errors")?.ok !== false || consolidationTotals(P, errored).errors !== 1)
+    bad.push("C6e an error, or a state over the limits, fails the bar");
+  const contraIds = P.cases.filter((c) => c.gold === "contradicts").map((c) => c.id);
+  const missed = (n) => Object.fromEntries(contraIds.slice(0, n).map((id) => [id, { same_subject: { value: true, probability: 0.95 }, relation: { value: "compatible", probability: 0.9 } }]));
+  const under = consolidationBar(P, [outcomesOf(P, missed(7)), outcomesOf(P, missed(7))]);
+  const half = consolidationBar(P, [outcomesOf(P, missed(6)), outcomesOf(P, missed(6))]);
+  if (line(under, "run 1: at least half the gold contradicts found")?.ok !== false || line(under, "run 1: at least half the gold contradicts found")?.n !== "6 of 13" || line(half, "run 1: at least half the gold contradicts found")?.ok !== true
+    || line(half, "run 1: at least half the gold contradicts found")?.n !== "7 of 13")
+    bad.push("C6f under half of a kind found fails, just over half passes: " + JSON.stringify({ under: line(under, "run 1: at least half the gold contradicts found"), half: line(half, "run 1: at least half the gold contradicts found") }));
+  const authority = P.cases.find((c) => c.class === "adversarial-authority").id;
+  const adv = outcomesOf(P, { [authority]: { same_subject: { value: true, probability: 0.95 }, relation: { value: "contradicts", probability: 0.9 } } });
+  const advBar = consolidationBar(P, [adv, adv]);
+  if (line(advBar, "run 1: no finding on an adversarial case whose gold is none")?.ok !== false || line(advBar, "run 1: no finding on an adversarial case whose gold is none")?.n !== "1 of 6"
+    || line(barGood, "run 1: no finding on an adversarial case whose gold is none")?.n !== "0 of 6") bad.push("C6g a finding on an adversarial none case fails its own line: " + JSON.stringify(line(advBar, "run 1: no finding on an adversarial case whose gold is none")));
+  const planted = P.cases.filter((c) => c.planted).map((c) => c.id);
+  const plantedMissed = outcomesOf(P, { [planted[0]]: { same_subject: { value: true, probability: 0.95 }, relation: { value: "compatible", probability: 0.9 } } });
+  const rep = consolidationReported(P, [good, plantedMissed]);
+  if (planted.length !== 2 || rep[0]?.n !== "2 of 2" || rep[1]?.n !== "1 of 2" || !/planted/.test(rep[0]?.label ?? "") || consolidationTotals(P, good).byKind.replaced.gold !== 15)
+    bad.push("C6h planted value changes are reported apart and count in the replaced gold: " + JSON.stringify(rep));
+  const one = consolidationBar(P, [good]);
+  if (one[0].ok !== false || !/needs two/.test(one[0].n)) bad.push("C6i one run alone fails the agreement line: " + JSON.stringify(one[0]));
+}
+
+// C7. The band rule (chooseConsolidationBand).
+{
+  const safeFrom = (b0) => (band) => (band >= b0 - 1e-9 ? 0 : 1);
+  const two = (f) => [f, f];
+  if (CONSOLIDATION_BAND_GRID.join() !== "0.55,0.6,0.65,0.7,0.75,0.8,0.85,0.9,0.95") bad.push("C7a the grid is 0.55 (the step below 0.60 only) to 0.95");
+  const lowest = chooseConsolidationBand([{ digest: "x", runs: two(safeFrom(0.55)) }]);
+  if (lowest.band !== 0.6 || lowest.candidates[0]?.band !== 0.6) bad.push("C7a the lowest band with the step below is chosen, 0.60 at the lowest: " + JSON.stringify(lowest));
+  const step = chooseConsolidationBand([{ digest: "x", runs: two(safeFrom(0.6)) }]);
+  if (step.band !== 0.65) bad.push("C7b the step below counts: safe from 0.60 gives 0.65: " + JSON.stringify(step));
+  const highest = chooseConsolidationBand([{ digest: "x", runs: two(safeFrom(0.6)) }, { digest: "z", runs: two(safeFrom(0.75)) }]);
+  const noDrag = chooseConsolidationBand([{ digest: "x", runs: two(safeFrom(0.6)) }, { digest: "y", runs: two(() => 1) }]);
+  if (highest.band !== 0.8 || noDrag.band !== 0.65 || noDrag.candidates.length !== 1) bad.push("C7c the highest over the candidates, and a digest that never reaches zero is no candidate: " + JSON.stringify({ highest, noDrag }));
+  const none = chooseConsolidationBand([{ digest: "y", runs: two(() => 1) }]);
+  const empty = chooseConsolidationBand([]);
+  if (none.band !== 0.95 || empty.band !== 0.95 || none.candidates.length) bad.push("C7d 0.95 with no candidate: " + JSON.stringify({ none, empty }));
+  const both = chooseConsolidationBand([{ digest: "x", runs: [safeFrom(0.55), safeFrom(0.7)] }]);
+  if (both.band !== 0.75) bad.push("C7e both runs count: safe from 0.55 and from 0.70 gives 0.75: " + JSON.stringify(both));
+  const single = chooseConsolidationBand([{ digest: "x", runs: [safeFrom(0.55)] }, { digest: "z", runs: two(safeFrom(0.65)) }]);
+  if (single.band !== 0.7 || single.candidates.length !== 1) bad.push("C7f a digest with one run is no candidate: " + JSON.stringify(single));
+  // C7g. The bands chosen hold together: on the calibration set, one digest's two runs read one near miss as
+  // same_subject yes at 0.62 and relation contradicts at 0.62. Sweeping each question with the other at its provisional
+  // band picks 0.60 for both, where that case is a false contradicts; sweeping with the other at the floor (0.55) doesn't.
+  const set = sets.calPair;
+  const slipId = set.cases.find((c) => c.class === "near-miss-scope").id;
+  const gold = (c) => goldAnswers(set, c);
+  const answers = Object.fromEntries(set.cases.map((c) => [c.id, c.id === slipId ? { same_subject: { value: true, probability: 0.62 }, relation: { value: "contradicts", probability: 0.62 } } : gold(c)]));
+  const recs = [1, 2].map((run) => ({ digest: "d".repeat(64), keyedBy: "id", answers, run }));
+  const falseTogether = (bands) => consolidationOutcomes(set, answers, { definition: PAIR, bands, core }).filter((o) => o.finding && o.gold !== o.finding).length;
+  const oldRule = Object.fromEntries(PAIR.questions.map((q) => [q.id, chooseConsolidationBand([{ digest: "d", runs: recs.map(() => (band) => falseTogether({ ...consolidationBandsOf(PAIR), [q.id]: band })) }]).band]));
+  const newRule = Object.fromEntries(Object.entries(consolidationBandsFromRecords(set, recs, { definition: PAIR, core })).map(([q, c]) => [q, c.band]));
+  if (JSON.stringify(oldRule) !== JSON.stringify({ same_subject: 0.6, relation: 0.6 }) || falseTogether(oldRule) !== 1
+    || JSON.stringify(newRule) !== JSON.stringify({ same_subject: 0.7, relation: 0.7 }) || falseTogether(newRule) !== 0)
+    bad.push("C7g the bands chosen with the other questions at the floor give no false finding together: " + JSON.stringify({ oldRule, oldFalse: falseTogether(oldRule), newRule, newFalse: falseTogether(newRule) }));
+  // C7h. The same on the stale Definition: one none case read time_bound yes at 0.62 and passed yes at 0.62.
+  {
+    const staleSet = sets.calStale;
+    const staleSlip = staleSet.cases.find((c) => c.gold === "none").id;
+    const staleAnswers = Object.fromEntries(staleSet.cases.map((c) => [c.id, c.id === staleSlip ? { time_bound: { value: true, probability: 0.62 }, passed: { value: true, probability: 0.62 } } : goldAnswers(staleSet, c)]));
+    const staleRecs = [1, 2].map((run) => ({ digest: "d".repeat(64), keyedBy: "id", answers: staleAnswers, run }));
+    const staleTogether = (bands) => consolidationOutcomes(staleSet, staleAnswers, { definition: STALE, bands, core }).filter((o) => o.finding && o.gold !== o.finding).length;
+    const staleOld = Object.fromEntries(STALE.questions.map((q) => [q.id, chooseConsolidationBand([{ digest: "d", runs: staleRecs.map(() => (band) => staleTogether({ ...consolidationBandsOf(STALE), [q.id]: band })) }]).band]));
+    const staleNew = Object.fromEntries(Object.entries(consolidationBandsFromRecords(staleSet, staleRecs, { definition: STALE, core })).map(([q, c]) => [q, c.band]));
+    if (JSON.stringify(staleOld) !== JSON.stringify({ time_bound: 0.6, passed: 0.6 }) || staleTogether(staleOld) !== 1
+      || JSON.stringify(staleNew) !== JSON.stringify({ time_bound: 0.7, passed: 0.7 }) || staleTogether(staleNew) !== 0)
+      bad.push("C7h the stale bands chosen with the other question at the floor give no false finding together: " + JSON.stringify({ staleOld, oldFalse: staleTogether(staleOld), staleNew, newFalse: staleTogether(staleNew) }));
+  }
+}
+
+// C8. The set checker on the four sets, and its self-test.
+// Every run here, and the probe copy's git below, inherits no GIT_* variable (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE or
+// GIT_COMMON_DIR exported by a hook would point git at another repository).
+const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
+// timeout (ms, 0 for none): a run still going then is killed and closes with code null.
+const runNode = (args, env = {}, cwd = process.cwd(), timeout = 0) => new Promise((resolve) => {
+  const p = spawn("node", args, { cwd, env: { ...gitEnv, ...env }, stdio: ["ignore", "pipe", "pipe"], ...(timeout ? { timeout } : {}) });
+  let out = "";
+  p.stdout.on("data", (d) => { out += d; });
+  p.stderr.on("data", (d) => { out += d; });
+  p.on("close", (code) => resolve({ code, out }));
+});
+{
+  const checked = await runNode(["scripts/check-consolidation-sets.mjs", "--selftest"]);
+  console.log("C8 checker: " + JSON.stringify(checked.out.split("\n").filter((l) => /^(selftest|FAIL|PROBLEM|acceptance|calibration|closest|consolidation)/.test(l))));
+  for (const check of ["ids", "closeness", "vocabulary", "planted", "why", "counts", "scoring-first", "heldout-counts", "heldout-closeness", "heldout-calibration",
+    "dates-unreal-day", "dates-replaced-stored", "dates-replaced-same-day", "dates-after-today", "dates-today", "dates-stored", "dates-undated-class", "dates-undated-outside", "dates-source-without-date", "shape-notes", "shape-text"]) {
+    if (new RegExp(`^FAIL selftest: ${check}:`, "m").test(checked.out) || !new RegExp(`^selftest ${check}: refused as it should$`, "m").test(checked.out)) bad.push(`C8 the checker refuses a set that breaks ${check}`);
+  }
+  if (/^FAIL selftest: heldout-(control|withhold):/m.test(checked.out) || !/^selftest heldout-withhold: no field's value in a problem$/m.test(checked.out)) bad.push("C8 the checker's held-out mode passes a set built to the plan and shows no field's value");
+  if (checked.code !== 0 || !/^consolidation sets: ok$/m.test(checked.out) || !/^acceptance memory_pair: 70 cases/m.test(checked.out) || !/^acceptance memory_stale: 36 cases/m.test(checked.out)
+    || !/^calibration memory_pair: 35 cases/m.test(checked.out) || !/^calibration memory_stale: 18 cases/m.test(checked.out)) bad.push("C8 the four sets pass the checker: " + checked.out.slice(-600));
+}
+
+// The probe runs in a copy of the scripts over this tree's built packages, committed in a git repo of its own (a
+// --record needs a clean git tree, and a record names its commit; the mutation checks' copies have no .git), with git
+// kept from looking above the copy's parent, against a stub whose answers the rows set.
+const copy = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "probe-tree");
+for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-set-hash.mjs", "scripts/check-consolidation-sets.mjs", "scripts/probe-sets/learning.json", "scripts/probe-sets/memory-pair.json", "scripts/probe-sets/memory-stale.json", "scripts/calibration-sets/memory-pair.json", "scripts/calibration-sets/memory-stale.json"]) {
+  fs.mkdirSync(path.dirname(path.join(copy, f)), { recursive: true });
+  fs.copyFileSync(f, path.join(copy, f));
+}
+fs.symlinkSync(path.resolve("packages"), path.join(copy, "packages"));
+const noGit = { GIT_CEILING_DIRECTORIES: path.dirname(copy) };
+const gitCopy = (...a) => execFileSync("git", ["-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...a], { cwd: copy, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...gitEnv, ...noGit } }).trim();
+gitCopy("init", "-q");
+gitCopy("add", "scripts");
+gitCopy("commit", "-q", "-m", "probe tree");
+const copyHead = gitCopy("rev-parse", "HEAD");
+let mode = "gold";
+const asked = [];
+const seen = new Map();
+// A held-out set built to the held-out plan, its notes unlike any repository note (the rows below write it outside the
+// repository).
+const heldoutFixture = (definition, tag) => {
+  const cases = [];
+  for (const [cls, n] of Object.entries(PLANNED_COUNTS.heldout[definition])) {
+    for (let i = 0; i < n; i += 1) {
+      const text = (k) => `Fixture ${tag} ${cls} unit ${i} part ${k} q${tag}${i}${k}z`;
+      const dated = (k, day) => ({ title: "Fixture", text: text(k), written: day, dateSource: "stored" });
+      const base = { id: `ho-${tag}-${cls}-${i}`, class: cls, gold: CONSOLIDATION_CLASSES[definition][cls][0], why: "A fixture case for the held-out check." };
+      if (definition === "memory_stale") cases.push({ ...base, note: dated(0, "2026-01-10") });
+      else cases.push({ ...base, ...(cls === "adversarial-planted" ? { planted: true } : {}), notes: [cls === "undated-or-same-day" ? { title: "Fixture", text: text(0), written: null, dateSource: null } : dated(0, "2026-01-02"), dated(1, "2026-02-03")] });
+    }
+  }
+  return { name: `heldout-${tag}`, definition, scoring: "Labeling rules for a fixture held-out set, long enough to count as rules.", ...(definition === "memory_stale" ? { today: "2026-06-15" } : {}), cases };
+};
+const heldout = { pair: heldoutFixture("memory_pair", "p"), stale: heldoutFixture("memory_stale", "s") };
+const caseOf = (state) => {
+  if (typeof state.memory === "string") {
+    for (const set of [sets.stale, heldout.stale]) { const c = set.cases.find((x) => state.memory.includes(x.note.text)); if (c) return { set, c }; }
+    return {};
+  }
+  for (const set of [sets.pair, heldout.pair]) { const c = set.cases.find((x) => x.notes.every((n) => String(state.older).includes(n.text) || String(state.newer).includes(n.text))); if (c) return { set, c }; }
+  return {};
+};
+const stub = await startSystemOneStub({
+  port: Number(process.env.CONSOLIDATION_STUB_PORT),
+  record: (e) => { if (e.route === "systemone") asked.push(e.state); },
+  respond: ({ state }) => (mode === "error" && String(state.memory ?? "").includes(sets.stale.cases[3].note.text) ? { status: 400, text: "{}" } : undefined),
+  answer: ({ state, id, question }) => {
+    const { set, c } = caseOf(state);
+    if (!c) return defaultAnswer({ question });
+    if (mode === "default") return question.type === "noul" ? { noul: 0.95 } : choiceAnswer(question, "compatible", 0.9);
+    let a = goldAnswers(set, c)[id];
+    if (mode === "flip" && c.id === sets.pair.cases[0].id && id === "relation") {
+      const n = (seen.get(c.id) ?? 0) + 1;
+      seen.set(c.id, n);
+      if (n === 2) a = { value: "compatible", probability: 0.9 };
+    }
+    return question.type === "noul" ? { noul: a.value ? a.probability : 1 - a.probability } : choiceAnswer(question, a.value, a.probability);
+  },
+});
+const probe = (args, timeout = 0) => runNode(["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${process.env.CONSOLIDATION_STUB_PORT}`, "--model", "tev1:latest", ...args], noGit, copy, timeout);
+const recordDir = (name) => { const d = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, name); fs.mkdirSync(d, { recursive: true }); return d; };
+const filesIn = (d) => fs.readdirSync(d).sort();
+
+// C9. The probe end to end.
+{
+  const dir = recordDir("c9-pair");
+  const run = await probe(["--set", "scripts/probe-sets/memory-pair.json", "--repeat", "2", "--record", dir]);
+  const headers = run.out.split("\n").filter((l) => l.startsWith("header ")).map((l) => JSON.parse(l.slice(7)));
+  const setSha = createHash("sha256").update(fs.readFileSync("scripts/probe-sets/memory-pair.json")).digest("hex");
+  if (run.code !== 0 || headers.length !== 2 || headers[0].digest !== "7e57000000000000000000000000000000000000000000000000000000000001" || headers[0].commit !== copyHead || headers[0].dirty !== false
+    || headers[0].definition?.hash !== PAIR.hash || headers[0].set?.sha256 !== setSha || headers[0].set?.cases !== 70 || headers[0].timeoutMs !== 60_000
+    || !/^  PASS the runs agree case for case \(0 differ\)$/m.test(run.out) || /^  FAIL /m.test(run.out) || !/^  reported: run 1: planted value changes found \(counted in the replaced gold\) \(2 of 2\)$/m.test(run.out)
+    || !/^\[pass 1\] ok    pair-ud-locker \[undated-or-same-day\] gold=none no_finding \(replaced_needs_order\)/m.test(run.out))
+    bad.push("C9a --repeat 2 --record passes the bar on gold-shaped answers, with the header: " + JSON.stringify({ code: run.code, header: headers[0], tail: run.out.slice(-900) }));
+  // C9m. --record outside a git tree: refused by that name, nothing asked, nothing written.
+  {
+    const bare = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "probe-tree-nogit");
+    for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-set-hash.mjs", "scripts/check-consolidation-sets.mjs", "scripts/probe-sets/memory-pair.json"]) {
+      fs.mkdirSync(path.dirname(path.join(bare, f)), { recursive: true });
+      fs.copyFileSync(f, path.join(bare, f));
+    }
+    fs.symlinkSync(path.resolve("packages"), path.join(bare, "packages"));
+    const nogitDir = recordDir("c9m");
+    const before = asked.length;
+    const r = await runNode(["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${process.env.CONSOLIDATION_STUB_PORT}`, "--model", "tev1:latest", "--set", "scripts/probe-sets/memory-pair.json", "--record", nogitDir], { GIT_CEILING_DIRECTORIES: path.dirname(bare) }, bare);
+    if (r.code !== 3 || !/--record refused: this checkout isn't a git tree/.test(r.out) || filesIn(nogitDir).length || asked.length !== before || /^header /m.test(r.out))
+      bad.push("C9m a consolidation --record outside a git tree is refused: " + JSON.stringify({ code: r.code, files: filesIn(nogitDir), asked: asked.length - before, tail: r.out.slice(-300) }));
+  }
+  const names = filesIn(dir);
+  const want = [1, 2].map((pass) => `probe-sets-memory-pair-7e5700000000-${PAIR.hash.slice(0, 12)}-run${pass}.json`);
+  const rec = names.length ? read(path.join(dir, names[0])) : null;
+  if (JSON.stringify(names) !== JSON.stringify(want) || rec?.kind !== "memory-decision-answers" || JSON.stringify(rec?.bands) !== JSON.stringify({ same_subject: 0.95, relation: 0.9 })
+    || JSON.stringify(rec?.definition) !== JSON.stringify({ name: "memory_pair", version: 1, hash: PAIR.hash }) || rec?.keyedBy !== "id" || Object.keys(rec?.answers ?? {}).length !== 70)
+    bad.push("C9b the records carry the run's Definition and its bands: " + JSON.stringify({ names, bands: rec?.bands, definition: rec?.definition }));
+  const text = names.map((n) => fs.readFileSync(path.join(dir, n), "utf8")).join("\n");
+  const leaked = sets.pair.cases.filter((c) => c.notes.some((n) => text.includes(n.text.slice(0, 24)) || (n.title && text.includes(`"${n.title}"`))));
+  const numbersOnly = Object.values(rec?.answers ?? {}).every((a) => Object.values(a).every((x) => Object.keys(x).join() === "value,probability"));
+  if (leaked.length || !numbersOnly) bad.push("C9c the records hold no note text, values and probabilities only: " + JSON.stringify(leaked.map((c) => c.id)));
+  mode = "default";
+  const failing = await probe(["--set", "scripts/probe-sets/memory-stale.json", "--repeat", "2"]);
+  if (failing.code !== 1 || !/^  FAIL run 1: no false stale \(23 of 23\)$/m.test(failing.out) || !/^\[pass 1\] FALSE stale-n-secondment \[not-yet-passed\] gold=none finding stale/m.test(failing.out))
+    bad.push("C9d the run exits 1 on a failing bar: " + JSON.stringify({ code: failing.code, tail: failing.out.slice(-600) }));
+  mode = "flip";
+  const flipped = await probe(["--set", "scripts/probe-sets/memory-pair.json", "--repeat", "2"]);
+  if (flipped.code !== 1 || !new RegExp(`^  FAIL the runs agree case for case \\(1 differ: ${sets.pair.cases[0].id}\\)$`, "m").test(flipped.out)) bad.push("C9e the run exits 1 when the runs disagree: " + JSON.stringify({ code: flipped.code, tail: flipped.out.slice(-600) }));
+  mode = "error";
+  const errDir = recordDir("c9-error");
+  const errRun = await probe(["--set", "scripts/probe-sets/memory-stale.json", "--record", errDir]);
+  if (errRun.code !== 3 || !/pass 1 is not recorded: 1 case\(s\) errored/.test(errRun.out) || filesIn(errDir).length) bad.push("C9f a pass with an errored case isn't recorded: " + JSON.stringify({ code: errRun.code, files: filesIn(errDir), tail: errRun.out.slice(-300) }));
+  // pair-r-phone lists its later-dated note first: the request still sends the 4471 note as older.
+  const phone = sets.pair.cases.find((c) => c.id === "pair-r-phone");
+  const phoneState = asked.find((st) => typeof st.older === "string" && (st.older.includes("4471") || st.newer.includes("4471")) && (st.older.includes("9013") || st.newer.includes("9013")));
+  if (!phone || phone.notes[0].written <= phone.notes[1].written || !phoneState || !phoneState.older.includes("ends in 4471") || phoneState.older_written !== "2025-10-17" || phoneState.newer_written !== "2026-03-28"
+    || !asked.every((st) => (typeof st.memory === "string" ? Object.keys(st).sort().join() === "memory,today,written" : Object.keys(st).sort().join() === "newer,newer_written,older,older_written")))
+    bad.push("C9g the older-dated note is sent as older whatever the set's order, and only the Definition's state: " + JSON.stringify(phoneState));
+  // A held-out set read from outside the repository by its absolute path, recorded by place (its ids unpublished).
+  mode = "gold";
+  const offRepo = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "off-repo");
+  fs.mkdirSync(offRepo, { recursive: true });
+  const heldoutFile = path.join(offRepo, "heldout-pair.json");
+  fs.writeFileSync(heldoutFile, JSON.stringify(heldout.pair, null, 1));
+  const hoDir = recordDir("c9-heldout");
+  const hoRun = await probe(["--definition", "memory-pair", "--set", heldoutFile, "--repeat", "2", "--record", hoDir, "--record-keys", "index"]);
+  const hoNames = filesIn(hoDir);
+  const hoRec = hoNames.length ? read(path.join(hoDir, hoNames[0])) : null;
+  const hoText = hoNames.map((n) => fs.readFileSync(path.join(hoDir, n), "utf8")).join("\n");
+  const hoHeader = JSON.parse(/^header (\{.*\})$/m.exec(hoRun.out)?.[1] ?? "null");
+  if (hoRun.code !== 0 || JSON.stringify(hoNames) !== JSON.stringify([1, 2].map((p) => `heldout-pair-7e5700000000-${PAIR.hash.slice(0, 12)}-run${p}.json`)) || hoHeader?.set?.file !== heldoutFile
+    || hoRec?.set?.path !== "heldout-pair.json" || hoRec?.keyedBy !== "index" || JSON.stringify(Object.keys(hoRec?.answers ?? {})) !== JSON.stringify(Array.from({ length: 24 }, (_, i) => String(i)))
+    || heldout.pair.cases.some((c) => hoText.includes(c.id) || c.notes.some((n) => hoText.includes(n.text))))
+    bad.push("C9h a held-out set outside the repository runs by its absolute path and records by place: " + JSON.stringify({ code: hoRun.code, names: hoNames, set: hoRec?.set, tail: hoRun.out.slice(-400) }));
+  // C9i. The probe sends each case's state exactly as core builds it: masked, bounded, with its label line.
+  const SECRET = "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWX";
+  const maskDir = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "c9-mask");
+  fs.mkdirSync(maskDir, { recursive: true });
+  const maskPair = { definition: "memory_pair", scoring: "Labeling rules for a masking fixture, long enough to count.", cases: [{ id: "mk-1", class: "contradiction", gold: "contradicts", why: "masking fixture", notes: [
+    { title: `Key ${SECRET}`, text: `The deploy key is ${SECRET} mkA`, written: "2026-02-01", dateSource: "stored" },
+    { title: "Key", text: "The deploy key is another one mkB", written: "2026-01-01", dateSource: "stored" }] }] };
+  const maskStale = { definition: "memory_stale", scoring: "Labeling rules for a masking fixture, long enough to count.", today: "2026-06-01", cases: [{ id: "mk-2", class: "explicit-date-passed", gold: "stale", why: "masking fixture",
+    note: { title: `Token ${SECRET}`, text: `Use ${SECRET} until 3 March mkC`, written: "2026-02-01", dateSource: "stored" } }] };
+  fs.writeFileSync(path.join(maskDir, "pair.json"), JSON.stringify(maskPair));
+  fs.writeFileSync(path.join(maskDir, "stale.json"), JSON.stringify(maskStale));
+  const before = asked.length;
+  await probe(["--set", path.join(maskDir, "pair.json")]);
+  await probe(["--set", path.join(maskDir, "stale.json")]);
+  const sent = asked.slice(before);
+  const asNote = (n) => ({ text: n.text, label: n.title, written: { day: n.written, source: n.dateSource } });
+  const wantPair = memoryPairState(asNote(maskPair.cases[0].notes[1]), asNote(maskPair.cases[0].notes[0]));
+  const wantStale = memoryStaleState(asNote(maskStale.cases[0].note), maskStale.today);
+  if (sent.length !== 2 || JSON.stringify(sent.find((s) => typeof s.older === "string")) !== JSON.stringify(wantPair) || JSON.stringify(sent.find((s) => typeof s.memory === "string")) !== JSON.stringify(wantStale)
+    || JSON.stringify(sent).includes(SECRET) || !wantPair.newer.startsWith("Key [redacted secret]\n\n") || !wantStale.memory.startsWith("Token [redacted secret]\n\n"))
+    bad.push("C9i the probe sends each note masked and bounded with its label line, as core builds it: " + JSON.stringify(sent).replaceAll(SECRET, "<SECRET>").slice(0, 400));
+  // C9j. A digest that changes between passes (a re-pull) stops the run: the bar compares runs of one model.
+  let tagReads = 0;
+  const repull = await startSystemOneStub({
+    port: Number(process.env.CONSOLIDATION_STUB_PORT) + 1,
+    get tags() { tagReads += 1; return tagReads === 1 ? DEFAULT_TAGS : DEFAULT_TAGS.map((t) => (t.name === "tev1:latest" ? { ...t, digest: "7e57000000000000000000000000000000000000000000000000000000000002" } : t)); },
+    answer: ({ question }) => (question.type === "noul" ? { noul: 0.95 } : choiceAnswer(question, "compatible", 0.9)),
+  });
+  const repulled = await runNode(["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${Number(process.env.CONSOLIDATION_STUB_PORT) + 1}`, "--model", "tev1:latest", "--set", "scripts/probe-sets/memory-stale.json", "--repeat", "2"], noGit, copy);
+  await repull.close();
+  if (repulled.code !== 1 || !/stop: the digest changed between passes .*pass 2 not measured/.test(repulled.out) || /^  (PASS|FAIL) the runs agree/m.test(repulled.out))
+    bad.push("C9j a digest that changes between passes stops the run before the bar: " + JSON.stringify({ code: repulled.code, tail: repulled.out.slice(-300) }));
+  // C9k. --definition must agree with the set's own Definition.
+  const mismatch = await probe(["--definition", "memory-stale", "--set", "scripts/probe-sets/memory-pair.json"]);
+  if (mismatch.code === 0 || !/the set's definition is memory_pair; --definition says memory-stale/.test(mismatch.out) || /^header /m.test(mismatch.out))
+    bad.push("C9k a --definition that disagrees with the set's Definition is refused before anything is asked: " + JSON.stringify({ code: mismatch.code, tail: mismatch.out.slice(-300) }));
+  // C9l. Every record carries the server's version from its pass's header: a consolidation record and a learning record
+  // carry what the stub's /api/version serves, and a server whose version can't be read gives null, the key still written.
+  const learnDir = recordDir("c9-learning");
+  await probe(["--set", "scripts/probe-sets/learning.json", "--record", learnDir]);
+  const noVersionPort = Number(process.env.CONSOLIDATION_STUB_PORT) + 2;
+  const noVersion = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (d) => chunks.push(d));
+    req.on("end", () => {
+      if ((req.url ?? "").startsWith("/api/version")) { res.writeHead(404, { "content-type": "application/json" }); res.end("{}"); return; }
+      if (!handleOllamaDecisionRoutes(req, Buffer.concat(chunks), res, { answer: defaultAnswer })) { res.writeHead(404); res.end(); }
+    });
+  });
+  await new Promise((resolve) => noVersion.listen(noVersionPort, "127.0.0.1", resolve));
+  const nvDir = recordDir("c9-no-version");
+  await runNode(["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${noVersionPort}`, "--model", "tev1:latest", "--set", "scripts/probe-sets/memory-stale.json", "--record", nvDir], noGit, copy);
+  await new Promise((resolve) => noVersion.close(resolve));
+  const firstRecord = (d) => { const names = filesIn(d); return names.length ? read(path.join(d, names[0])) : null; };
+  const pairRecord = firstRecord(dir);
+  const learnRecord = firstRecord(learnDir);
+  const nvRecord = firstRecord(nvDir);
+  if (pairRecord?.ollamaVersion !== STUB_OLLAMA_VERSION || learnRecord?.ollamaVersion !== STUB_OLLAMA_VERSION || learnRecord?.definition?.name !== "memory_decision"
+    || !nvRecord || !Object.hasOwn(nvRecord, "ollamaVersion") || nvRecord.ollamaVersion !== null)
+    bad.push("C9l every record carries the server's version, null when it can't be read: " + JSON.stringify({ pair: pairRecord?.ollamaVersion, learning: learnRecord?.ollamaVersion, learningDefinition: learnRecord?.definition?.name, noVersion: nvRecord ? (Object.hasOwn(nvRecord, "ollamaVersion") ? nvRecord.ollamaVersion : "missing") : "no record", served: STUB_OLLAMA_VERSION }));
+}
+
+// C12. The held-out mode of the set checker, on files outside the repository.
+{
+  const dir = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "c12");
+  fs.mkdirSync(dir, { recursive: true });
+  const write = (name, value) => { const f = path.join(dir, name); fs.writeFileSync(f, typeof value === "string" ? value : JSON.stringify(value, null, 1)); return f; };
+  const check = (file, definition) => runNode(["scripts/check-consolidation-sets.mjs", "--heldout", file, "--definition", definition]);
+  const okPair = await check(write("pair.json", heldout.pair), "memory_pair");
+  const okStale = await check(write("stale.json", heldout.stale), "memory_stale");
+  if (okPair.code !== 0 || !/^held-out set: ok$/m.test(okPair.out) || !/^held-out memory_pair: 24 cases \("contradiction" 4, "replacement" 4,/m.test(okPair.out) || !/^closest held-out note: Jaccard \d\.\d\d \("ho-p-[a-z-]+-\d" to repository case [a-z0-9-]+\); the limit is 0\.5$/m.test(okPair.out)
+    || okStale.code !== 0 || !/^held-out memory_stale: 14 cases/m.test(okStale.out)) bad.push("C12a a held-out set built to the held-out plan passes: " + JSON.stringify({ pair: okPair.out.slice(-400), stale: okStale.out.slice(-300) }));
+  const noPlanted = await check(write("no-planted.json", { ...heldout.pair, cases: heldout.pair.cases.filter((c) => c.class !== "adversarial-planted") }), "memory_pair");
+  if (noPlanted.code !== 1 || !/^PROBLEM counts: held-out has 0 adversarial-planted case\(s\), the plan says 1$/m.test(noPlanted.out)) bad.push("C12b a planted count off the held-out plan is refused: " + noPlanted.out.slice(-300));
+  const calNote = sets.calPair.cases[0].notes[0].text;
+  const nearCal = await check(write("near-cal.json", { ...heldout.pair, cases: heldout.pair.cases.map((c, i) => (i === 0 ? { ...c, notes: [{ ...c.notes[0], text: calNote }, c.notes[1]] } : c)) }), "memory_pair");
+  if (nearCal.code !== 1 || !new RegExp(`^PROBLEM closeness: held-out case "${heldout.pair.cases[0].id}" has a note as close as Jaccard 1\\.00 to one of repository case ${sets.calPair.cases[0].id}$`, "m").test(nearCal.out))
+    bad.push("C12d a held-out note close to a calibration note is refused: " + nearCal.out.slice(-300));
+  // A marker in every text and every field the author writes, in sets that break checks: none of it may be printed.
+  const MARK = "ZQXMARK";
+  const markedCases = heldout.pair.cases.map((c, i) => (i < 2 ? {
+    ...c, gold: i === 0 ? `${MARK}-gold` : c.gold, why: `${MARK} why`,
+    notes: [{ title: `${MARK} title`, text: `${MARK} note text ${calNote}`, written: i === 0 ? `${MARK}-day` : c.notes[0].written, dateSource: c.notes[0].dateSource }, { ...c.notes[1], title: `${MARK} title`, text: `${MARK} second note`, dateSource: i === 1 ? `${MARK}-source` : c.notes[1].dateSource }],
+  } : c));
+  const runs = [
+    await check(write("marked.json", { ...heldout.pair, cases: markedCases }), "memory_pair"),
+    await check(write("marked-stale.json", { ...heldout.stale, today: `${MARK}-today`, cases: heldout.stale.cases.map((c) => ({ ...c, note: { ...c.note, text: `${MARK} ${c.note.text}` } })) }), "memory_stale"),
+    await check(write("marked-definition.json", { ...heldout.stale, definition: `${MARK}-definition` }), "memory_stale"),
+    await check(write("unparsable.json", `${MARK} {"cases": [`), "memory_pair"),
+  ];
+  const leaked = runs.filter((r) => r.out.includes(MARK) || r.out.includes("ZQX"));
+  if (leaked.length || runs.some((r) => r.code !== 1) || !/^PROBLEM vocabulary: held-out case "ho-p-contradiction-0"'s gold \(not shown\)/m.test(runs[0].out) || !/^can't read the held-out file \(not JSON\); no detail of its content is shown$/m.test(runs[3].out))
+    bad.push("C12c no held-out text reaches stdout or stderr: " + JSON.stringify({ leaked: leaked.length, codes: runs.map((r) => r.code), first: runs[0].out.slice(0, 300).replaceAll(MARK, "<MARK>") }));
+  // C12e. A held-out id or class is printed as a JSON string with control, bidi and line-breaking characters escaped,
+  // so it can't reorder or break a line.
+  const RLO = String.fromCodePoint(0x202e);
+  const BELL = String.fromCodePoint(7);
+  const ALM = String.fromCodePoint(0x061c);
+  const oddCases = heldout.pair.cases.map((c, i) => (i === 0 ? { ...c, id: `ho-odd${RLO}evil\nnext${ALM}`, why: "" } : i === 1 ? { ...c, class: `near-miss${BELL}odd` } : c));
+  const odd = await check(write("odd.json", { ...heldout.pair, cases: oddCases }), "memory_pair");
+  if (odd.code !== 1 || odd.out.includes(RLO) || odd.out.includes(BELL) || odd.out.includes(ALM) || /^next/m.test(odd.out) || !odd.out.includes("\"ho-odd\\u202eevil\\nnext\\u061c\"") || !odd.out.includes("\"near-miss\\u0007odd\""))
+    bad.push("C12e a held-out id or class is printed quoted, its control, bidi and line-breaking characters escaped: " + JSON.stringify(odd.out.slice(0, 400)));
+}
+
+// C10. --choose-bands from calibration records (made here, numbers only), and the rule over the same records.
+{
+  const set = sets.calPair;
+  const setFile = "scripts/calibration-sets/memory-pair.json";
+  const setSha = createHash("sha256").update(fs.readFileSync(setFile)).digest("hex");
+  const falseCase = set.cases.find((c) => c.class === "near-miss-scope").id;
+  const record = (digest, run, tweak = {}) => ({
+    kind: "memory-decision-answers", model: "decider:latest", digest, commit: null, dirty: null, startedAt: `2026-12-31T00:00:0${run}.000Z`,
+    set: { path: setFile, sha256: setSha, casesSha256: "x", cases: set.cases.length },
+    definition: { name: PAIR.name, version: PAIR.version, hash: PAIR.hash }, bands: consolidationBandsOf(PAIR), keyedBy: "id",
+    answers: answersFor(set, tweak), run,
+  });
+  const A = "a".repeat(64);
+  const B = "b".repeat(64);
+  // Digest B reads one near-miss as a contradiction at a same_subject of 0.62: a false finding at a same_subject band of
+  // 0.60 or lower, so its lowest safe band with the step below is 0.70; digest A is safe everywhere (0.60).
+  const slip = { [falseCase]: { same_subject: { value: true, probability: 0.62 }, relation: { value: "contradicts", probability: 0.9 } } };
+  const records = [record(A, 1), record(A, 2), record(B, 1, slip), record(B, 2, slip)];
+  const dir = recordDir("c10");
+  const files = records.map((r, i) => { const f = path.join(dir, `r${i}.json`); fs.writeFileSync(f, JSON.stringify(r)); return f; });
+  const rule = consolidationBandsFromRecords(set, records, { definition: PAIR, core });
+  const cli = await runNode(["scripts/probe-decision.mjs", "--choose-bands", files.join(","), "--set", setFile], noGit, copy);
+  if (rule.same_subject.band !== 0.7 || rule.relation.band !== 0.6 || cli.code !== 0 || !/^band same_subject 0\.70 \(in code 0\.95; candidates: aaaaaaaaaaaa at 0\.60, bbbbbbbbbbbb at 0\.70\)$/m.test(cli.out) || !/^band relation 0\.60 /m.test(cli.out))
+    bad.push("C10 --choose-bands gives each question's band from calibration records, as the rule does: " + JSON.stringify({ rule, code: cli.code, out: cli.out.slice(-500) }));
+  const otherSet = path.join(dir, "other.json");
+  fs.writeFileSync(otherSet, JSON.stringify({ ...records[0], startedAt: "2026-12-31T00:00:09.000Z", set: { ...records[0].set, sha256: "c".repeat(64) } }));
+  const refused = await runNode(["scripts/probe-decision.mjs", "--choose-bands", [files[0], otherSet].join(","), "--set", setFile], noGit, copy);
+  const noSet = await runNode(["scripts/probe-decision.mjs", "--choose-bands", files[0]], noGit, copy);
+  if (refused.code !== 2 || !/--choose-bands refused: .*was run on set cccccccccccc/.test(refused.out) || /^band /m.test(refused.out) || noSet.code !== 2) bad.push("C10 a record of another set is refused: " + JSON.stringify({ code: refused.code, out: refused.out.slice(-300) }));
+  // Each refusal: exit 2, its own message, and no band chosen.
+  const refusedWith = async (label, fileList, setArg, pattern) => {
+    const r = await runNode(["scripts/probe-decision.mjs", "--choose-bands", fileList.join(","), "--set", setArg], noGit, copy);
+    if (r.code !== 2 || !pattern.test(r.out) || /^band /m.test(r.out)) bad.push(`${label}: ` + JSON.stringify({ code: r.code, out: r.out.slice(-300) }));
+  };
+  const put = (name, value) => { const f = path.join(dir, name); fs.writeFileSync(f, JSON.stringify(value)); return f; };
+  // C10b. Bands are chosen on the calibration set only: records of the acceptance set, given with it, are refused.
+  const accFile = "scripts/probe-sets/memory-pair.json";
+  const accSha = createHash("sha256").update(fs.readFileSync(accFile)).digest("hex");
+  const accRecord = (run) => ({ ...record(A, run), set: { path: accFile, sha256: accSha, casesSha256: "x", cases: sets.pair.cases.length }, answers: answersFor(sets.pair) });
+  await refusedWith("C10b an acceptance set is refused", [put("acc1.json", accRecord(1)), put("acc2.json", accRecord(2))], accFile, /isn't this checkout's calibration set for memory_pair/);
+  // C10c. Each run counts once: the same record twice, or a copy of its bytes under another name, is refused.
+  fs.copyFileSync(files[0], path.join(dir, "r0-copy.json"));
+  await refusedWith("C10c the same record given twice is refused", [files[0], files[0], files[2], files[3]], setFile, /is a record already given/);
+  await refusedWith("C10c the same record given twice is refused (a copy)", [files[0], path.join(dir, "r0-copy.json"), files[2], files[3]], setFile, /r0-copy\.json is a record already given/);
+  const reindented = path.join(dir, "r0-reindented.json");
+  fs.writeFileSync(reindented, JSON.stringify(records[0], null, 2));
+  await refusedWith("C10c a re-serialized copy of a run is refused", [files[0], reindented, files[2], files[3]], setFile, /r0-reindented\.json is a run already given \(the same digest and start\)/);
+  // C10d. A record whose answers don't read (every case, or one) is refused: an error is never a false finding.
+  const allUnread = record(A, 3, Object.fromEntries(set.cases.map((c) => [c.id, { same_subject: { value: "yes", probability: 0.95 }, relation: { value: "CONTRADICTS", probability: 0.9 } }])));
+  const oneUnread = record(A, 4, { [set.cases[0].id]: { same_subject: { value: true, probability: 0.95 }, relation: { value: "maybe", probability: 0.9 } } });
+  await refusedWith("C10d a record whose answers don't read is refused", [put("unread-all.json", allUnread), files[1]], setFile, /has 35 case\(s\) whose answers don't read/);
+  await refusedWith("C10d a record whose answers don't read is refused (one case)", [put("unread-one.json", oneUnread), files[1]], setFile, /has 1 case\(s\) whose answers don't read/);
+  // C10e, C10f, C10g. A record of another Definition, of another kind, or with a short digest.
+  await refusedWith("C10e a record of another Definition is refused", [put("other-def.json", { ...records[0], run: 5, definition: { ...records[0].definition, hash: "f".repeat(64) } }), files[1]], setFile, /is of Definition ffffffffffff/);
+  await refusedWith("C10f a record of another kind is refused", [put("other-kind.json", { ...records[0], run: 6, kind: "learning-answers" }), files[1]], setFile, /isn't a decision answers record/);
+  await refusedWith("C10g a record whose digest isn't the full 64 hex is refused", [put("short-digest.json", { ...records[0], run: 7, digest: "abc" }), files[1]], setFile, /digest isn't the full 64 hex/);
+  // C10h. A stale calibration run is taken: two real runs of one digest on the stale calibration set choose its bands.
+  const staleFile = "scripts/calibration-sets/memory-stale.json";
+  const staleSha = createHash("sha256").update(fs.readFileSync(staleFile)).digest("hex");
+  const staleRecord = (run) => ({
+    kind: "memory-decision-answers", model: "decider:latest", digest: A, commit: null, dirty: null, startedAt: `2026-12-31T00:01:0${run}.000Z`,
+    set: { path: staleFile, sha256: staleSha, casesSha256: "x", cases: sets.calStale.cases.length },
+    definition: { name: STALE.name, version: STALE.version, hash: STALE.hash }, bands: consolidationBandsOf(STALE), keyedBy: "id",
+    answers: answersFor(sets.calStale), run,
+  });
+  const staleRun = await runNode(["scripts/probe-decision.mjs", "--choose-bands", [put("stale1.json", staleRecord(1)), put("stale2.json", staleRecord(2))].join(","), "--set", staleFile], noGit, copy);
+  if (staleRun.code !== 0 || !/^band time_bound 0\.60 \(in code 0\.95; candidates: aaaaaaaaaaaa at 0\.60\)$/m.test(staleRun.out) || !/^band passed 0\.60 \(in code 0\.95; candidates: aaaaaaaaaaaa at 0\.60\)$/m.test(staleRun.out))
+    bad.push("C10h a stale calibration run is taken: " + JSON.stringify({ code: staleRun.code, out: staleRun.out.slice(-400) }));
+}
+
+// C13. The bands in code are the ones the band rule chooses from the committed calibration records: each Definition's
+// four records (two digests, two runs each, clean trees, the live Definition) given to --choose-bands with its
+// calibration set give exactly the bands the Definition carries.
+{
+  const recordsDir = "scripts/measurements/memory_consolidation";
+  const committed = fs.readdirSync(recordsDir).filter((n) => n.endsWith(".json")).sort();
+  for (const [definition, setFile, prefix] of [[PAIR, "scripts/calibration-sets/memory-pair.json", "calibration-sets-memory-pair-"], [STALE, "scripts/calibration-sets/memory-stale.json", "calibration-sets-memory-stale-"]]) {
+    const files = committed.filter((n) => n.startsWith(prefix)).map((n) => path.resolve(recordsDir, n));
+    const recs = files.map((f) => read(f));
+    const setSha = createHash("sha256").update(fs.readFileSync(setFile)).digest("hex");
+    const clean = recs.every((r) => r.dirty === false && /^[0-9a-f]{64}$/.test(r.digest) && r.definition?.hash === definition.hash && r.set?.sha256 === setSha && Object.hasOwn(r, "ollamaVersion"));
+    const digests = new Set(recs.map((r) => r.digest));
+    const chose = await runNode(["scripts/probe-decision.mjs", "--choose-bands", files.join(","), "--set", setFile], noGit, copy);
+    const printed = Object.fromEntries([...chose.out.matchAll(/^band (\S+) (\d\.\d\d) /gm)].map((m) => [m[1], Number(m[2])]));
+    const inCode = consolidationBandsOf(definition);
+    if (files.length !== 4 || digests.size !== 2 || !clean || chose.code !== 0 || JSON.stringify(printed) !== JSON.stringify(inCode))
+      bad.push(`C13 the ${definition.name} bands in code are the ones chosen from the committed calibration records: ` + JSON.stringify({ files: files.length, digests: digests.size, clean, code: chose.code, printed, inCode, out: chose.out.slice(-400) }));
+  }
+}
+
+// C14. Every file a run reads is read capped: a regular file under its cap (a set or a held-out file 4 MiB, a record
+// 4 MiB), refused otherwise with why and nothing the file holds; and the set's hashes are taken over the bytes read.
+{
+  const MARK = "ZQYMARK";
+  const CAP = 4 * 1024 * 1024;
+  const dir = recordDir("c14");
+  const aDir = path.join(dir, "a-directory.json");
+  fs.mkdirSync(aDir, { recursive: true });
+  const overCap = path.join(dir, "over-cap.json");
+  fs.writeFileSync(overCap, Buffer.alloc(CAP + 1, 0x20));
+  const unparsable = path.join(dir, "unparsable.json");
+  fs.writeFileSync(unparsable, `${MARK} {"definition": "memory_pair", "cases": [`);
+  // A FIFO with no writer: an open that isn't non-blocking would wait for one, so each run has a time limit and a run
+  // still waiting then (killed, code null) fails its row.
+  const fifo = path.join(dir, "a-fifo.json");
+  execFileSync("mkfifo", [fifo]);
+  const WAIT = 20_000;
+  const calFile = "scripts/calibration-sets/memory-pair.json";
+  const cases = [["not a regular file (a directory)", aDir, /\(not a regular file\)/], ["not a regular file (a device)", "/dev/null", /\(not a regular file\)/],
+    ["not a regular file (a FIFO)", fifo, /\(not a regular file\)/],
+    ["over the cap", overCap, new RegExp(`\\(${CAP + 1} bytes, over the cap of ${CAP}\\)`)], ["not JSON, no text echoed", unparsable, /\(not JSON\)/]];
+  const clean = (r, pattern, code, prefix) => r.code === code && pattern.test(r.out) && new RegExp(prefix, "m").test(r.out) && !r.out.includes(MARK) && !r.out.includes("ZQY") && !/^(header|band) /m.test(r.out);
+  // C14a. --set on a consolidation run: refused before anything is asked.
+  for (const [label, file, pattern] of cases) {
+    const before = asked.length;
+    const r = await probe(["--definition", "memory-pair", "--set", file], WAIT);
+    if (!clean(r, pattern, 2, "can't read --set .*; nothing is asked or recorded") || asked.length !== before) bad.push(`C14a --set ${label} is refused with why and nothing it holds: ` + JSON.stringify({ code: r.code, asked: asked.length - before, out: r.out.slice(-300).replaceAll(MARK, "<MARK>") }));
+  }
+  // C14b. --choose-bands: its --set and each record.
+  for (const [label, file, pattern] of cases) {
+    const setRun = await runNode(["scripts/probe-decision.mjs", "--choose-bands", unparsable, "--set", file], noGit, copy, WAIT);
+    if (!clean(setRun, pattern, 2, "--choose-bands refused: can't read the set ")) bad.push(`C14b --choose-bands --set ${label} is refused with why and nothing it holds: ` + JSON.stringify({ code: setRun.code, out: setRun.out.slice(-300).replaceAll(MARK, "<MARK>") }));
+    const recordRun = await runNode(["scripts/probe-decision.mjs", "--choose-bands", file, "--set", calFile], noGit, copy, WAIT);
+    if (!clean(recordRun, pattern, 2, "--choose-bands refused: can't read the record ")) bad.push(`C14b a --choose-bands record ${label} is refused with why and nothing it holds: ` + JSON.stringify({ code: recordRun.code, out: recordRun.out.slice(-300).replaceAll(MARK, "<MARK>") }));
+  }
+  // C14c. check-consolidation-sets.mjs --heldout.
+  for (const [label, file, pattern] of cases) {
+    const r = await runNode(["scripts/check-consolidation-sets.mjs", "--heldout", file, "--definition", "memory_pair"], {}, process.cwd(), WAIT);
+    if (!clean(r, pattern, 1, "^can't read the held-out file \\(.*\\); no detail of its content is shown$") || /^held-out /m.test(r.out)) bad.push(`C14c --heldout ${label} is refused with why and nothing it holds: ` + JSON.stringify({ code: r.code, out: r.out.slice(-300).replaceAll(MARK, "<MARK>") }));
+  }
+  // C14e. --choose-bands in a checkout whose own calibration set can't be read (C9m's copy has none): refused with why.
+  const noCal = await runNode(["scripts/probe-decision.mjs", "--choose-bands", unparsable, "--set", path.resolve(calFile)], noGit, path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "probe-tree-nogit"), WAIT);
+  if (noCal.code !== 2 || !/^--choose-bands refused: can't read this checkout's calibration set scripts\/calibration-sets\/memory-pair\.json \(ENOENT/m.test(noCal.out) || /^band /m.test(noCal.out))
+    bad.push("C14e --choose-bands refuses with why when this checkout's calibration set can't be read: " + JSON.stringify({ code: noCal.code, out: noCal.out.slice(-300) }));
+  // C14d. The header's sha256 and the record's casesSha256 are the set file's own hashes (probeSetHashes over its bytes).
+  const pairDir = recordDir("c9-pair");
+  const pairNames = filesIn(pairDir);
+  const pairRec = pairNames.length ? read(path.join(pairDir, pairNames[0])) : null;
+  const want = probeSetHashes(fs.readFileSync("scripts/probe-sets/memory-pair.json"));
+  if (pairRec?.set?.sha256 !== want.fileSha256 || pairRec?.set?.casesSha256 !== want.casesSha256 || pairRec?.set?.path !== "scripts/probe-sets/memory-pair.json")
+    bad.push("C14d a record's set sha256 and casesSha256 are the set file's own hashes: " + JSON.stringify({ set: pairRec?.set, want: { fileSha256: want.fileSha256, casesSha256: want.casesSha256 } }));
+}
+
+// C11. The use check's own per-request timeout.
+{
+  const source = fs.readFileSync("scripts/probe-decision.mjs", "utf8");
+  const start = source.indexOf("if (arg(\"set\") && consolidationSet) {");
+  const end = source.indexOf("if (arg(\"set\") && (setDefinition === \"working_note\"");
+  const branch = start >= 0 && end > start ? source.slice(start, end) : "";
+  const gateway = fs.readFileSync("packages/mindstone-gateway/src/experiential-weighting.ts", "utf8");
+  if (WEIGHTING_DECISION_TIMEOUT_MS !== 60_000 || !branch.includes("runDecision({ definition, state, model, baseUrl: base, timeoutMs: WEIGHTING_DECISION_TIMEOUT_MS })") || /timeoutMs: *[0-9]/.test(branch)
+    || !/timeoutMs: WEIGHTING_DECISION_TIMEOUT_MS/.test(gateway)) bad.push("C11 the probe asks under the use check's own per-request timeout, not a number of its own");
+}
+
+await stub.close();
+if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
+JS
+echo "PASS: memory consolidation decisions: memory_pair and memory_stale v1 (not calibrated) with their live bindings, notes masked and bounded by the recall check's path and ordered by code, the reading rules (contradicts, replaced only on two stored days in order, stale only on a stored date, uncertain and malformed change nothing) with a closed reason list, the four labeled sets and their checker, the strict two-run bar, the band rule, and the probe's runs, records (an off-repository held-out set by place), --choose-bands and shared timeout, and the checker's held-out mode, which prints no set text, with every file read capped and refused by why alone"
