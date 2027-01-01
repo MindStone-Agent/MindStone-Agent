@@ -68,7 +68,7 @@
       "allOf": [{ "$ref": "#/$defs/idCall" }, { "type": "object", "properties": { "call": { "const": "disconnect" } } }]
     },
     "start": {
-      "description": "Start the container this guard created for the id. Contract version 3: refused project_not_allowed, with nothing sent to the engine, unless its project label, its mounts and the host folder in its variables are those the host approves now for this id (a container labeled none has only its kind's mounts and no host folder). A container with no project label, made before version 3, is refused too. And start starts only a container this guard created and hasn't started yet, within 60 seconds of its create (start_not_allowed otherwise): a stopped sandbox is created again, never restarted.",
+      "description": "Start the container this guard created for the id. Contract version 3: start starts only a container this guard process created and hasn't started yet, within 10 minutes of its create; anything else is refused start_not_allowed, with no start sent to the engine, so a stopped sandbox is created again, never restarted. As defense in depth it is also refused project_not_allowed unless its project label and the host folder in its variables are those the host approves now for this id (a container labeled none has no host folder); a container with no project label, made before version 3, is refused too.",
       "allOf": [{ "$ref": "#/$defs/idCall" }, { "type": "object", "properties": { "call": { "const": "start" } } }]
     },
     "remove": {

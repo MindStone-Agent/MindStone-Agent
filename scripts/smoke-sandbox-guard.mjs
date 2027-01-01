@@ -502,23 +502,29 @@ try {
     const from = env.stub.requests.length;
     const otherAnswer = await other.handle({ call: "start", id: CA });
     check("GU14", "a container another guard process created is refused (start_not_allowed), nothing sent", otherAnswer.error === "start_not_allowed" && mutating(env.stub, from).length === 0, JSON.stringify(otherAnswer));
-    clock += 30_000;
+    clock += 300_000;
     got = await startOf(CA);
-    check("GU14", "the guard that created it starts it within 60 seconds", got.answer.ok === true && got.acts.some((a) => a.endsWith("/start")), JSON.stringify(got));
-    await env.call({ call: "remove", id: CA });
+    check("GU14", "the guard that created it starts it within 10 minutes", got.answer.ok === true && got.acts.some((a) => a.endsWith("/start")), JSON.stringify(got));
+    const firstCa = [...env.stub.containers.values()].find((c) => c.name === name(CA))?.Id;
+    const removedCa = (await env.call({ call: "remove", id: CA })).answer;
     await env.call({ call: "createNetwork", id: CA });
     await env.call({ call: "connect", id: CA });
-    await env.call({ call: "createContainer", id: CA, spec: spec(CA_LIMITS) });
-    clock += 61_000;
+    const againCa = (await env.call({ call: "createContainer", id: CA, spec: spec(CA_LIMITS) })).answer;
+    check("GU14", "the container is removed and created again, as a new one", removedCa.removed === true && againCa.ok === true && againCa.containerId !== firstCa, `${JSON.stringify(removedCa)} ${JSON.stringify(againCa)}`);
+    clock += 601_000;
     got = await startOf(CA);
-    check("GU14", "a container created more than 60 seconds ago is refused (start_not_allowed), nothing sent", got.answer.error === "start_not_allowed" && got.acts.length === 0, JSON.stringify(got));
+    check("GU14", "a container created more than 10 minutes ago is refused (start_not_allowed), nothing sent", got.answer.error === "start_not_allowed" && got.acts.length === 0, JSON.stringify(got));
     await env.close();
   }
 
   // --- Contract version 3: start checks the project label and the bind's host folder against the approval now. ---
   {
     const env = await setup({ env: PROJECT_ENV });
-    await makeSandbox(env, PA, spec(PA_LIMITS, true));
+    await env.call({ call: "createNetwork", id: PA });
+    await env.call({ call: "connect", id: PA });
+    await env.call({ call: "createContainer", id: PA, spec: spec(PA_LIMITS, true) });
+    const paStarted = (await env.call({ call: "start", id: PA })).answer;
+    check("GU14", "the project agent's container this guard just created, for the approval it gives now, starts", paStarted.ok === true, JSON.stringify(paStarted));
     const pa = [...env.stub.containers.values()].find((c) => c.name === name(PA));
     const startPa = async () => { const from = env.stub.requests.length; const { answer } = await env.call({ call: "start", id: PA }); return { answer, acts: mutating(env.stub, from) }; };
     pa.State = "exited";
@@ -534,11 +540,6 @@ try {
     got = await startPa();
     pa.body.Env = realEnv;
     check("GU14", "start refuses a project container whose bind was made from another host folder", got.answer.error === "project_not_allowed" && got.acts.length === 0, JSON.stringify(got));
-    const realMounts = pa.body.HostConfig.Mounts;
-    pa.body.HostConfig.Mounts = realMounts.map((m) => (m.Target === "/workspace/project/.git" ? { ...m, Source: "/home/dev/old-game/.git" } : m));
-    got = await startPa();
-    pa.body.HostConfig.Mounts = realMounts;
-    check("GU14", "start refuses a project container whose mounts aren't the ones the approval gives now", got.answer.error === "project_not_allowed" && got.acts.length === 0, JSON.stringify(got));
     // The same folder approved for another agent: a guard started with MINDSTONE_PROJECT_AGENT=reviewer, same engine.
     const { config: movedConfig } = loadGuardConfig({ ...baseEnv(env.config.engineSocket), ...PROJECT_ENV, MINDSTONE_PROJECT_AGENT: "reviewer" });
     const moved = createGuard({ config: movedConfig, log: () => {} });

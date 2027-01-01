@@ -35,8 +35,9 @@ const EGRESS_PROXY = "http://egress:3128";
 // for another approval, or with none, from a current one.
 const PROJECT_LABEL = "com.mindstone.sandbox.project";
 // Contract version 3: start starts only a container this guard process created and hasn't started, within this
-// long of its create. Nothing restarts a stopped sandbox: the manager creates it again (R16).
-const START_WITHIN_MS = 60_000;
+// long of its create (wide enough for a busy guard's queue). Nothing restarts a stopped sandbox: the manager creates it
+// again (R16).
+const START_WITHIN_MS = 600_000;
 const TMP_MB = 512;
 const SHM_MB = 64;
 const EXEC_SERVER_MB = 256;
@@ -427,7 +428,7 @@ export function engineProblem(version, info) {
   return "";
 }
 
-export function createGuard({ config, engineSocket = config.engineSocket, log = (line) => process.stdout.write(`${line}\n`), onWrite, now = Date.now } = {}) {
+export function createGuard({ config, engineSocket = config.engineSocket, log = (line) => process.stdout.write(`${line}\n`), onWrite, now = () => performance.now() } = {}) {
   const known = { sandbox: new Set(), stack: new Set(), volume: new Set() };
   const listed = { container: new Set(), network: new Set(), volume: new Set() };
   const engineCall = createEngineCall({ config, socketPath: engineSocket, known, onWrite });
@@ -625,18 +626,11 @@ export function createGuard({ config, engineSocket = config.engineSocket, log = 
       const inspected = await inspectOwned("container", container.engineId, id);
       if (!inspected) throw new GuardError("not_found", `no container for ${id}`);
       // Contract version 3: a container starts only with the project folder the host approves now, for the agent it
-      // approves it for, or with none: by its label, its mounts (the engine binds their sources again by path, whatever
-      // is there now) and the host folder in its variables. A stopped container made for an approval since changed,
-      // moved to another agent or withdrawn, or made before the label existed, is never started.
+      // approves it for, or with none: by its label and the host folder in its variables (defense in depth: below, only
+      // a container this guard just created and checked under R4 is started at all).
       const label = inspected.Config?.Labels?.[PROJECT_LABEL];
       const hostDir = (inspected.Config?.Env ?? []).map(String).find((line) => line.startsWith("SANDBOX_PROJECT_HOST_DIR="))?.slice("SANDBOX_PROJECT_HOST_DIR=".length);
-      const mountKey = (m) => `${m?.Type}|${m?.Source}|${m?.Target}|${m?.ReadOnly === true}`;
-      const wantMounts = isUserAgent(id) ? [] : [
-        { Type: "volume", Source: `${config.project}_skill-files`, Target: "/skills", ReadOnly: true },
-        ...(label !== "none" ? projectMounts(config) : []),
-      ];
-      const mountsOk = deepEqual((inspected.HostConfig?.Mounts ?? []).map(mountKey).sort(), wantMounts.map(mountKey).sort());
-      const approved = mountsOk && (label === "none" ? hostDir === undefined : config.projectDir !== "" && id === config.projectAgentSandboxId && label === config.projectId && hostDir === config.projectDir);
+      const approved = label === "none" ? hostDir === undefined : config.projectDir !== "" && id === config.projectAgentSandboxId && label === config.projectId && hostDir === config.projectDir;
       if (!approved) throw new GuardError("project_not_allowed", "the container was made for a project folder the host doesn't approve now");
       // Only what this guard just created, once: a stopped sandbox is created again, never restarted.
       const createdAt = unstarted.get(container.engineId);
