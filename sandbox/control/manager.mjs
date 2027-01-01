@@ -15,9 +15,20 @@
 //   R17 (the manager's half)  the egress proxy's network map gets an address only when it is inside the network's
 //        subnet and no other sandbox has it; an address already mapped is refused, never overwritten
 // Every action on one id runs in that id's queue, in order. A failed create removes what this request made, and only
-// when every object for the id is one whose engine id this request got back. Capacity, leases, idle stop, `retain`
-// and the start-time rebuild of the network map are S2b's: here `retain` is validated and answered 501, and an
-// `ensure` at the cap answers all_busy without evicting anything.
+// when every object for the id is one whose engine id this request got back.
+// S2b (plan v1.2 2.10, 2.11.3; rule R12):
+//   - leases: an id is leased while an ensure named it in the last 3 minutes (from the moment it arrives), or the last
+//     retain listed it in `leased`; with no retain for 6 minutes the gateway counts as gone and its marks as ended;
+//   - the start-up hold: until the first retain (or 6 minutes without one) nothing is removed, and every running
+//     sandbox counts as leased, so an ensure at the cap answers all_busy;
+//   - capacity: at min(maxRunning, ceiling) the least recently used running sandbox that isn't leased at that moment
+//     is removed, in its own queue and re-checked there; the request then decides again; none: all_busy;
+//   - retain: a generation not above the last applied answers 409 stale and changes nothing; every sandbox of this
+//     install not in `ids` is removed, unless its ensure carried a generation at or above the retain's; it carries the
+//     idle times (`idle`, minutes, 0 for never), one for configured agents and one for Users' agents;
+//   - the sweep (at start and every 10 minutes): the network map rebuilt from the guard's list at start (added to
+//     afterwards), idle stop counted from an id's last release, sandboxes on another image removed, and networks with
+//     no container removed. Every removal the manager decides runs in that id's queue and is re-checked there.
 // One JSON line per request on stdout: action, id, outcome, reason, ms. Never a token, a credential or a hash.
 
 import { createServer, request as httpRequest } from "node:http";
@@ -43,9 +54,17 @@ const KEYS = {
   ensure: ["action", "id", "limits", "tokenSha256", "egressCredential", "project", "maxRunning", "generation"],
   stop: ["action", "id"],
   remove: ["action", "id"],
-  retain: ["action", "generation", "ids", "leased"],
+  retain: ["action", "generation", "ids", "leased", "idle"],
 };
 const RETAIN_IDS_MAX = 500;
+const IDLE_MAX_MINUTES = 10080;
+const MINUTE = 60_000;
+const MARK_MS = 3 * MINUTE;
+const GATEWAY_GONE_MS = 6 * MINUTE;
+const HOLD_MS = 6 * MINUTE;
+export const SWEEP_MS = 10 * MINUTE;
+// Before the first retain says otherwise (design 8.5): configured agents never idle out, Users' agents after 30 minutes.
+const DEFAULT_IDLE = { configured: 0, users: 30 };
 
 export class ManagerError extends Error {
   constructor(status, code, detail) {
@@ -127,7 +146,12 @@ export function checkRequest(config, body) {
     }
     const ids = new Set(body.ids);
     if (!body.leased.every((id) => ids.has(id))) throw invalid("retain: leased isn't a subset of ids");
-    return { action, generation: body.generation, ids: body.ids, leased: body.leased };
+    if (!isObject(body.idle)) throw invalid("retain: idle isn't an object");
+    exactKeys(body.idle, ["configured", "users"], "retain idle");
+    for (const kind of ["configured", "users"]) {
+      if (!Number.isSafeInteger(body.idle[kind]) || body.idle[kind] < 0 || body.idle[kind] > IDLE_MAX_MINUTES) throw invalid(`retain: idle.${kind} isn't a whole number of minutes from 0 to ${IDLE_MAX_MINUTES}`);
+    }
+    return { action, generation: body.generation, ids: body.ids, leased: body.leased, idle: { configured: body.idle.configured, users: body.idle.users } };
   }
   const id = checkId(body.id);
   if (action !== "ensure") return { action, id };
@@ -194,7 +218,7 @@ function guardRefusal(call, answer) {
 // --- The manager. ---
 
 // beforeRename: a test's hook, awaited between writing the network map's temporary file and renaming it into place.
-export function createManager({ config, guardCall = createGuardClient(config.guardSocket, config.guardTimeoutMs), beforeRename = async () => {} }) {
+export function createManager({ config, guardCall = createGuardClient(config.guardSocket, config.guardTimeoutMs), beforeRename = async () => {}, now = () => Date.now(), log = (line) => process.stdout.write(`${line}\n`) }) {
   // Every action on one id runs in that id's queue, in order (2.3.3 step 0).
   const queues = new Map();
   function inQueue(id, task) {
@@ -208,7 +232,24 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
   // One capacity decision at a time, across ids; a request that passes counts itself until its create is done.
   let capacity = Promise.resolve();
   const starting = new Set();
-  const created = new Map(); // id -> { generation }: the generation its ensure carried (S2b's retain reads it)
+  const created = new Map(); // id -> { generation }: the generation its ensure carried (a retain reads it)
+  // The lease table (2.10).
+  const startedAt = now();
+  const marks = new Map(); // id -> until when its last ensure leases it
+  const lastUsed = new Map(); // id -> when it was last ensured or listed as leased (the LRU order)
+  const retainReleased = new Map(); // id -> when a retain stopped listing it in leased, after one that did
+  let lastRetain = { generation: -1, at: -Infinity, ids: new Set(), leased: new Set(), idle: DEFAULT_IDLE };
+  const holding = (t) => lastRetain.generation < 0 && t - startedAt < HOLD_MS;
+  const gatewayGone = (t) => t - Math.max(lastRetain.at, startedAt) > GATEWAY_GONE_MS;
+  /** R12: leased now (the table as it stands, never a request's snapshot). */
+  function leased(id, t = now()) {
+    if (holding(t)) return true;
+    if (gatewayGone(t)) return false;
+    return (marks.get(id) ?? 0) > t || lastRetain.leased.has(id);
+  }
+  /** When the id last stopped being leased: its ensure mark running out, or a retain no longer listing it. */
+  const lastRelease = (id) => Math.max(marks.get(id) ?? 0, retainReleased.get(id) ?? 0, startedAt);
+  const idleMs = (id) => (id.startsWith("ca-") ? lastRetain.idle.configured : lastRetain.idle.users) * MINUTE;
   // The egress proxy's network map: the proxy's address on each sandbox network -> that sandbox's id. Every change is
   // made under one lock, on a copy of the map as it stands then, and written whole (a new temporary file each time,
   // flushed, then renamed over the map) before the map in memory takes it. A write that fails changes nothing.
@@ -352,23 +393,40 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
     // Anything else that exists is removed first, then created anew: a stopped container is never restarted.
     if (containers.length > 0 || networks.length > 0) await removeSandbox(id);
 
-    // Capacity (S2a): at min(maxRunning, ceiling) the request answers all_busy. Eviction and leases are S2b's.
+    // Capacity (2.3.3 step 5): at min(maxRunning, ceiling), the least recently used running sandbox that isn't leased
+    // in the table at this moment is removed in its own queue (re-checked there), with the lock released while it
+    // runs; then the count is taken again. None to remove, or the start-up hold: all_busy. Below the cap, the request
+    // counts itself as starting before it releases the lock.
     const cap = Math.min(maxRunning, config.maxRunning);
-    const gate = capacity;
-    let release;
-    capacity = new Promise((resolve) => { release = resolve; });
-    try {
-      await gate;
-      // Who is starting is read before the list, so one that finishes while the list is read is in one or the other.
-      const counted = new Set(starting);
-      const now = await guard({ call: "list" });
-      const running = new Set(now.containers.filter((c) => c.state === "running").map((c) => c.labels["com.mindstone.sandbox.id"]));
-      for (const other of counted) running.add(other);
-      running.delete(id);
-      if (running.size >= cap) throw new ManagerError(409, "all_busy", `every sandbox on this install is busy (${running.size} running, the most allowed is ${cap})`);
-      starting.add(id);
-    } finally {
-      release();
+    // A victim whose removal didn't happen (leased again in its queue, or the guard refused) isn't chosen twice.
+    const tried = new Set();
+    for (;;) {
+      const gate = capacity;
+      let release;
+      capacity = new Promise((resolve) => { release = resolve; });
+      let victim;
+      try {
+        await gate;
+        // Who is starting is read before the list, so one that finishes while the list is read is in one or the other.
+        const counted = new Set(starting);
+        const listing = await guard({ call: "list" });
+        const running = new Set(listing.containers.filter((c) => c.state === "running").map((c) => c.labels["com.mindstone.sandbox.id"]));
+        for (const other of counted) running.add(other);
+        running.delete(id);
+        if (running.size < cap) { starting.add(id); break; }
+        const t = now();
+        const unleased = [...running].filter((other) => !counted.has(other) && !tried.has(other) && !leased(other, t));
+        unleased.sort((a, b) => (lastUsed.get(a) ?? 0) - (lastUsed.get(b) ?? 0));
+        victim = unleased[0];
+        if (victim === undefined) {
+          marks.delete(id);
+          throw new ManagerError(409, "all_busy", `every sandbox on this install is busy (${running.size} running, the most allowed is ${cap})`);
+        }
+      } finally {
+        release();
+      }
+      tried.add(victim);
+      await removeDecided(victim, "evicted");
     }
 
     const made = new Set();
@@ -393,7 +451,12 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
 
   /** One checked request, in its id's queue. Resolves to [status, answer]. */
   async function act(request) {
-    if (request.action === "retain") throw new ManagerError(501, "not_implemented", "retain is the next slice's (S2b)");
+    if (request.action === "retain") return [200, { ok: true, removed: await retain(request) }];
+    // An ensure leases its id from the moment it arrives, so a removal decided meanwhile finds it leased in the queue.
+    if (request.action === "ensure") {
+      marks.set(request.id, now() + MARK_MS);
+      lastUsed.set(request.id, now());
+    }
     return inQueue(request.id, async () => {
       if (request.action === "ensure") {
         const result = await ensure(request);
@@ -404,7 +467,113 @@ export function createManager({ config, guardCall = createGuardClient(config.gua
     });
   }
 
-  return { act, clearMap, networkMap, created, queues };
+  /** A removal the manager decided: in the id's queue, and only if it is still removable there. */
+  function removeDecided(id, reason, stillRemovable = () => !leased(id)) {
+    return inQueue(id, async () => {
+      if (!stillRemovable()) {
+        log(JSON.stringify({ manager: reason, id, outcome: "kept", reason: "leased or wanted again before the removal ran" }));
+        return false;
+      }
+      try {
+        const removed = await removeSandbox(id);
+        log(JSON.stringify({ manager: reason, id, outcome: "ok" }));
+        return removed;
+      } catch (error) {
+        log(JSON.stringify({ manager: reason, id, outcome: error instanceof ManagerError ? error.code : "internal", reason: String(error.message ?? "").slice(0, 200) }));
+        return false;
+      }
+    });
+  }
+
+  /** The ids of this install's sandbox objects in a guard list. */
+  const idsIn = (listing) => new Set([...listing.containers, ...listing.networks].map((o) => o.labels?.["com.mindstone.sandbox.id"]).filter((id) => typeof id === "string"));
+
+  /** retain (2.10, 2.11.3): the lease table, the idle times, and every sandbox of this install it doesn't keep removed. */
+  async function retain(request) {
+    const t = now();
+    if (request.generation <= lastRetain.generation) throw new ManagerError(409, "stale", `retain ${request.generation} isn't above the last one applied (${lastRetain.generation}); nothing changed`);
+    const leasedNow = new Set(request.leased);
+    for (const id of lastRetain.leased) if (!leasedNow.has(id)) retainReleased.set(id, t);
+    for (const id of leasedNow) { retainReleased.delete(id); lastUsed.set(id, t); }
+    const generation = request.generation;
+    lastRetain = { generation, at: t, ids: new Set(request.ids), leased: leasedNow, idle: request.idle };
+    const listing = await guard({ call: "list" });
+    const removed = [];
+    await Promise.all([...idsIn(listing)].filter((id) => !lastRetain.ids.has(id)).map(async (id) => {
+      // Re-checked in the queue: still not kept by the latest retain, not asked for since this retain was built, not marked.
+      const gone = await removeDecided(id, "retain", () => !lastRetain.ids.has(id) && !((created.get(id)?.generation ?? -1) >= generation) && !((marks.get(id) ?? 0) > now()));
+      if (gone) removed.push(id);
+    }));
+    return removed.sort();
+  }
+
+  /** The network map from the guard's list: at start the whole map; afterwards only entries it lacks are added. */
+  async function rebuildMap(listing, whole) {
+    const found = new Map();
+    const taken = new Set();
+    for (const network of listing.networks) {
+      const id = network.labels?.["com.mindstone.sandbox.id"];
+      const address = network.egressAddress;
+      const subnet = network.networkSubnet;
+      if (typeof id !== "string" || address === undefined || subnet === undefined) continue;
+      if (!IPV4.test(address) || !IPV4_CIDR.test(subnet) || !inSubnet(address, subnet)) continue;
+      // An address two networks give is mapped to neither.
+      if (found.has(address)) { taken.add(address); continue; }
+      found.set(address, id);
+    }
+    for (const address of taken) found.delete(address);
+    return updateMap((next) => {
+      if (whole) next.clear();
+      for (const [address, id] of found) {
+        const owner = next.get(address);
+        if (owner === undefined || (whole && owner === id)) next.set(address, id);
+      }
+      return "";
+    });
+  }
+
+  /**
+   * The sweep (2.11.3), at start and every 10 minutes: idle stop from the last release, sandboxes on another image,
+   * networks with no container. Nothing is removed during the start-up hold.
+   */
+  async function sweep() {
+    let state;
+    let listing;
+    try {
+      state = await guard({ call: "state" });
+      listing = await guard({ call: "list" });
+    } catch (error) {
+      log(JSON.stringify({ manager: "sweep", outcome: error instanceof ManagerError ? error.code : "internal" }));
+      return [];
+    }
+    await rebuildMap(listing, false).catch(() => undefined);
+    const t = now();
+    if (holding(t)) return [];
+    const decided = [];
+    for (const id of idsIn(listing)) {
+      const containers = listing.containers.filter(mine(id));
+      const running = containers.some((c) => c.state === "running");
+      const unleased = () => !leased(id) && !starting.has(id);
+      if (running && containers.some((c) => typeof state.imageId === "string" && c.labels["com.mindstone.sandbox.image"] !== state.imageId)) {
+        decided.push(removeDecided(id, "image", unleased).then((gone) => (gone ? id : undefined)));
+      } else if (running && idleMs(id) > 0 && t - lastRelease(id) >= idleMs(id)) {
+        decided.push(removeDecided(id, "idle", () => unleased() && now() - lastRelease(id) >= idleMs(id)).then((gone) => (gone ? id : undefined)));
+      } else if (containers.length === 0) {
+        decided.push(removeDecided(id, "orphan", unleased).then((gone) => (gone ? id : undefined)));
+      }
+    }
+    return (await Promise.all(decided)).filter((id) => id !== undefined).sort();
+  }
+
+  /** At the manager's start: the network map rebuilt whole from the guard's list, or written empty when it can't be read. */
+  async function start() {
+    let listing;
+    try { listing = await guard({ call: "list" }); } catch { listing = undefined; }
+    await clearMap();
+    if (listing) await rebuildMap(listing, true);
+  }
+
+  return { act, clearMap, start, sweep, inQueue, leased, networkMap, created, queues };
 }
 
 // --- The server: one route, the token by hash, the body's size before it is read whole. ---
@@ -485,8 +654,10 @@ async function main() {
   if (problems.length > 0) throw new Error(`the manager's environment is incomplete: ${problems.join(", ")}`);
   if (typeof process.getuid === "function" && process.getuid() === 0) throw new Error("the manager doesn't run as root");
   const manager = createManager({ config });
-  await manager.clearMap();
+  await manager.start();
   const server = await serveManager(manager, config);
+  const sweeper = setInterval(() => { manager.sweep().catch(() => undefined); }, SWEEP_MS);
+  sweeper.unref();
   // Within Docker's default 10 seconds, so a request under way can finish.
   process.on("SIGTERM", () => {
     server.close(() => process.exit(0));

@@ -7,6 +7,15 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ## [Unreleased]
 
 ### Added
+- **The sandbox manager's capacity and cleanup (#396; not started by anything yet).**
+  - **Leases.** An `ensure` leases its sandbox for 3 minutes from the moment it arrives, and the gateway's `retain` leases the ids in its `leased` list. A leased sandbox is never stopped or evicted. With no `retain` for 6 minutes the gateway counts as gone, and its leases end.
+  - **The start-up hold.** After the manager starts, nothing is removed until the first `retain` (or 6 minutes without one), and an `ensure` at the cap answers `all_busy` instead of evicting.
+  - **At the cap,** the least recently used running sandbox that isn't leased at that moment is removed, then the request decides again; with none, `all_busy`.
+  - **`retain`** removes every sandbox of this install it doesn't keep, except one asked for after the `retain` was built. One whose generation isn't above the last applied answers `409 stale` and changes nothing. It carries the idle times (`idle`, in minutes: never for configured agents and 30 for Users' agents until the gateway sends its own).
+  - **The sweep** (at start and every 10 minutes) stops a sandbox unused for its idle time since it was last released, removes sandboxes made from another image than the guard's and networks left with no container, and the network map is rebuilt from the guard's list when the manager starts.
+  - Every removal the manager decides runs in that sandbox's own queue and is checked again there.
+
+  `npm run smoke:sandbox-manager` (CAP1 to CAP7, RC1 to RC8) and `npm run smoke:sandbox-manager-mutation` check it, and `npm run smoke:sandbox-manager-guard` runs the manager against the real engine guard.
 - **The egress proxy per agent (#396; nothing writes the version 2 file yet: the gateway's per-agent client supplies it in a later part).** In per-agent mode the gateway's allow-list file is version 2, one entry per sandbox with its credential's hash and its own list, and the sandbox manager's network map names the sandbox on each network.
   - **Which list.** The proxy picks a connection's sandbox by the network it arrives on (its address, an IPv4-mapped form made plain), then requires `Proxy-Authorization` with that sandbox's id as the user and its credential, then judges the target against that sandbox's list only.
   - **Refusals.** An address no sandbox has is refused (403). A missing or wrong credential, or a user that isn't the network's sandbox, is refused 407. The id alone never opens a list, and no connection is answered from another sandbox's list or the install list.
