@@ -129,7 +129,7 @@ export function sandboxLiveSet(config: MindStoneConfig, ceilingIn: number): Sand
   const sandboxes = configuredAgentIds(config).map(configuredAgentSandboxId).sort();
   // What the sweep keeps: those, and each `agents` key's own id too. An agent that became the default agent's alias is
   // still in the config, so its token, credential and egress approvals stay (unused) until the alias changes back
-  // (plan v2.2 2.22 point 7(ii), Hearth's ruling); its sandbox goes, since no retain lists it.
+  // (plan v2.2 2.22 point 7(ii), as ruled); its sandbox goes, since no retain lists it.
   const keep = [...new Set([...sandboxes, ...Object.keys(config.agents ?? {}).map(configuredAgentSandboxId)])].sort();
   const sandbox = config.sandbox ?? {};
   const configured = wholeIn(sandbox.idleMinutes, 0, IDLE_MAX_MINUTES) ? sandbox.idleMinutes : DEFAULT_IDLE_MINUTES;

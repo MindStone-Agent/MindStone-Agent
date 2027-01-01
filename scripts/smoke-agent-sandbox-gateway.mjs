@@ -937,7 +937,7 @@ try {
     });
     const sweptQueued = await queuedSweep;
     check("SW", "a sweep asked for while a config write holds the lock reads the config after that write: the agent it adds keeps its files", !sweptQueued.includes(CA_HELPER) && existsSync(join(TOKENS, CA_HELPER)) && existsSync(join(CREDENTIALS, CA_HELPER)) && Object.hasOwn(readLists().agents, CA_HELPER), JSON.stringify({ sweptQueued, token: existsSync(join(TOKENS, CA_HELPER)), entry: Object.hasOwn(readLists().agents, CA_HELPER) }));
-    // P7ii, the alias (Hearth's ruling on 2.22 point 7(ii)): an agent that becomes the default agent's alias is still in
+    // P7ii, the alias (as ruled on plan v2.2 2.22 point 7(ii)): an agent that becomes the default agent's alias is still in
     // the config, so the sweep keeps its token, credential and egress approvals; its sandbox goes, since the retain no
     // longer lists it (the manager removes it); setting the alias back finds them all. A sweep of alias ids deletes them.
     const CA_MAIN = gw.configuredAgentSandboxId("main");
