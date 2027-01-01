@@ -17,7 +17,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createStackFetch, sandboxProjectDoctorResult, systemSurroundings, type MindStoneConfig, type MindStoneDoctorCheck, type StackInterface, type StackSurroundings } from "@mindstone-agent/core";
 import { inboundAddresses } from "./inbound-rule.js";
-import { configuredAgentIds, configuredAgentSandboxId, sandboxLiveSet, sandboxManagerFromEnv } from "./sandbox-manager-client.js";
+import { configuredAgentIds, projectSandboxId, sandboxAgentName, sandboxCeiling, sandboxLiveSet, sandboxManagerFromEnv } from "./sandbox-manager-client.js";
 import type { SandboxEndpoint } from "./sandbox-tools.js";
 import { networkInterfaces } from "node:os";
 
@@ -44,9 +44,22 @@ export async function agentSandboxDoctor(input: {
 }): Promise<{ installed: false; reason: string } | { installed: true; checks: MindStoneDoctorCheck[] }> {
   const env = input.env ?? process.env;
   const manager = sandboxManagerFromEnv(env);
-  if ("reason" in manager) return { installed: false, reason: manager.reason };
   const checks: MindStoneDoctorCheck[] = [];
   const add = (severity: MindStoneDoctorCheck["severity"], id: string, title: string, detail?: string) => checks.push({ id, severity, title, ...(detail ? { detail } : {}) });
+  const inbound = (): void => {
+    const served = [...inboundAddresses((input.interfaces ?? systemInterfaceList)(), (input.surroundings ?? (() => systemSurroundings()))())];
+    if (served.length === 0) add("fail", "gateway.inbound", "No interface carries a default route: the gateway serves loopback only, so the Console can't reach it", "per-agent sandbox mode closes every other address (R28)");
+    else add("pass", "gateway.inbound", `The gateway serves loopback and ${served.join(", ")} only (per-agent sandbox mode)`);
+  };
+  if ("reason" in manager) {
+    // The manager's address is set but its token can't be used: per-agent mode is installed and broken, not absent.
+    if (env.MINDSTONE_SANDBOX_MANAGER_URL?.trim()) {
+      add("fail", "sandbox.manager", "Per-agent sandboxes are installed, but the sandbox manager's token can't be used: no agent's sandbox can start", manager.reason);
+      inbound();
+      return { installed: true, checks };
+    }
+    return { installed: false, reason: manager.reason };
+  }
 
   // DR1: reachable with its token.
   const doFetch = input.fetchImpl ?? createStackFetch({ label: "sandbox-manager", log: () => {} });
@@ -69,7 +82,7 @@ export async function agentSandboxDoctor(input: {
   let state: State = {};
   try { state = JSON.parse(readFileSync(join(input.runtimeDir, "sandbox-manager-state.json"), "utf8")) as State; } catch { /* nothing yet */ }
   const unsupported = Object.entries(state.lastEnsure ?? {}).find(([, entry]) => entry.outcome === "engine_unsupported");
-  const maxRunning = input.config ? sandboxLiveSet(input.config, Number(env.MINDSTONE_SANDBOX_MAX_RUNNING ?? "16")).maxRunning : undefined;
+  const maxRunning = input.config ? sandboxLiveSet(input.config, sandboxCeiling(env)).maxRunning : undefined;
   if (unsupported) add("fail", "sandbox.agents", "The engine guard says this engine can't run agents' sandboxes", `${unsupported[0]} at ${unsupported[1].at}: ${unsupported[1].detail ?? "engine_unsupported"}`);
   else if (state.overLimit) add("warn", "sandbox.agents", `${state.overLimit} agents' sandboxes, more than 500: the gateway sends no retain, so none is removed for idleness or because its agent is gone`, "remove agents to bring the count to 500 or fewer");
   else if (state.lastRetain?.outcome === "skipped") add("warn", "sandbox.agents", "The gateway's last retain was skipped", `${state.lastRetain.at}: ${state.lastRetain.detail ?? ""}`);
@@ -88,10 +101,12 @@ export async function agentSandboxDoctor(input: {
   const projectDir = (env.MINDSTONE_PROJECT_DIR || "").trim();
   const projectAgent = (env.MINDSTONE_PROJECT_AGENT || "").trim();
   if (projectDir && !projectAgent) add("warn", "sandbox.project", `A project folder is set (${projectDir}) but no agent is named for it: no agent works in it`, "the installer sets MINDSTONE_PROJECT_AGENT with the folder");
-  else if (projectAgent && input.config && !configuredAgentIds(input.config).includes(projectAgent)) add("warn", "sandbox.project", `MINDSTONE_PROJECT_AGENT names ${projectAgent}, which isn't a configured agent: no agent works in the project folder`, projectDir || undefined);
+  else if (projectAgent && input.config && !configuredAgentIds(input.config).includes(sandboxAgentName(input.config, projectAgent))) add("warn", "sandbox.project", `MINDSTONE_PROJECT_AGENT names ${projectAgent}, which isn't a configured agent: no agent works in the project folder`, projectDir || undefined);
   else if (projectDir && projectAgent) {
-    const id = configuredAgentSandboxId(projectAgent);
-    if (input.live) {
+    const id = projectSandboxId(env, input.config) as string;
+    if (input.live && input.config?.sandbox?.enabled !== true) {
+      add("info", "sandbox.project", `Shell tools aren't In the sandbox, so ${projectAgent}'s sandbox wasn't started to ask it`, "--sandbox-live asks only while shell tools are In the sandbox");
+    } else if (input.live) {
       try {
         const endpoint = await input.live.ensure(id);
         const result = await sandboxProjectDoctorResult({ MINDSTONE_SANDBOX_TOKEN_FILE: join(input.runtimeDir, "sandbox-tokens", id), MINDSTONE_SANDBOX_URL: endpoint.url }, { fetchImpl: input.fetchImpl });
@@ -109,8 +124,6 @@ export async function agentSandboxDoctor(input: {
   }
 
   // DR4: R28.
-  const served = [...inboundAddresses((input.interfaces ?? systemInterfaceList)(), (input.surroundings ?? (() => systemSurroundings()))())];
-  if (served.length === 0) add("fail", "gateway.inbound", "No interface carries a default route: the gateway serves loopback only, so the Console can't reach it", "per-agent sandbox mode closes every other address (R28)");
-  else add("pass", "gateway.inbound", `The gateway serves loopback and ${served.join(", ")} only (per-agent sandbox mode)`);
+  inbound();
   return { installed: true, checks };
 }

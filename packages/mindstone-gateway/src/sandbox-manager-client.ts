@@ -31,6 +31,8 @@ const SECRET = /^[A-Za-z0-9_-]{43}$/;
 export const RETAIN_EVERY_MS = 2 * 60_000;
 /** The manager's guard call has 120 s; the ensure has a little more. */
 export const ENSURE_DEADLINE_MS = 130_000;
+/** A retain may run while a config write holds the admin write lock, so it gets less. */
+export const RETAIN_DEADLINE_MS = 60_000;
 export const RETAIN_IDS_MAX = 500;
 export const IDLE_MAX_MINUTES = 10080;
 export const DEFAULT_MAX_RUNNING = 8;
@@ -87,9 +89,30 @@ export function configuredAgentLimits(env: NodeJS.ProcessEnv, project: boolean):
 
 const wholeIn = (value: unknown, min: number, max: number): value is number => Number.isSafeInteger(value) && (value as number) >= min && (value as number) <= max;
 
-/** The configured agents' ids: `default` and every key of `agents`. */
+/**
+ * The configured agent a turn's sandbox is for: `default` and `routing.defaultAgentId` name the same agent (a Console
+ * turn runs as `default`, a connector turn as routing.defaultAgentId; core config/agent-entry.ts), so both get one sandbox.
+ */
+export function sandboxAgentName(config: MindStoneConfig | undefined, agentId: string): string {
+  const alias = config?.routing?.defaultAgentId;
+  return typeof alias === "string" && alias !== "" && agentId === alias ? "default" : agentId;
+}
+
+/** The configured agents' ids: `default` and every key of `agents` (the default agent's alias counted as `default`). */
 export function configuredAgentIds(config: MindStoneConfig): string[] {
-  return [...new Set(["default", ...Object.keys(config.agents ?? {})])];
+  return [...new Set(["default", ...Object.keys(config.agents ?? {})].map((id) => sandboxAgentName(config, id)))];
+}
+
+/** The host's ceiling (`MINDSTONE_SANDBOX_MAX_RUNNING`); a value that isn't a whole number of 1 or more reads as 16. */
+export function sandboxCeiling(env: NodeJS.ProcessEnv): number {
+  const raw = Number(env.MINDSTONE_SANDBOX_MAX_RUNNING ?? "16");
+  return Number.isSafeInteger(raw) && raw >= 1 ? raw : 16;
+}
+
+/** The project agent's sandbox id (v1.2 2.4.5, R29): named in the environment, with a project folder; none otherwise. */
+export function projectSandboxId(env: NodeJS.ProcessEnv, config: MindStoneConfig | undefined): string | undefined {
+  const name = (env.MINDSTONE_PROJECT_AGENT ?? "").trim();
+  return name && (env.MINDSTONE_PROJECT_DIR ?? "").trim() ? configuredAgentSandboxId(sandboxAgentName(config, name)) : undefined;
 }
 
 /**
@@ -100,7 +123,8 @@ export function configuredAgentIds(config: MindStoneConfig): string[] {
  */
 export type SandboxLiveSet = { keep: string[]; retain: string[]; idle: { configured: number; users: number }; maxRunning: number };
 
-export function sandboxLiveSet(config: MindStoneConfig, ceiling: number): SandboxLiveSet {
+export function sandboxLiveSet(config: MindStoneConfig, ceilingIn: number): SandboxLiveSet {
+  const ceiling = Number.isSafeInteger(ceilingIn) && ceilingIn >= 1 ? ceilingIn : 16;
   const keep = configuredAgentIds(config).map(configuredAgentSandboxId).sort();
   const sandbox = config.sandbox ?? {};
   const configured = wholeIn(sandbox.idleMinutes, 0, IDLE_MAX_MINUTES) ? sandbox.idleMinutes : DEFAULT_IDLE_MINUTES;
@@ -131,6 +155,11 @@ export function createSandboxManagerClient(input: {
    * which is the gateway's view.
    */
   writeState?: boolean;
+  /**
+   * The generation counter's start. Doctor's client passes 0, so a sandbox it starts is never newer than the gateway's
+   * retains, which remove it when it isn't theirs to keep. The gateway's own client starts from the clock.
+   */
+  initialGeneration?: number;
   audit?: Audit;
   log?: (line: string) => void;
   now?: () => number;
@@ -140,18 +169,17 @@ export function createSandboxManagerClient(input: {
   const now = input.now ?? (() => Date.now());
   const doFetch = input.fetchImpl ?? createStackFetch({ label: "sandbox-manager" });
   const urlFor = input.urlFor ?? ((_id: string, address: string) => `http://${address}:8080`);
-  const audit: Audit = input.audit ?? (() => {});
-  // The host's ceiling; a value that isn't a whole number of 1 or more reads as the default.
-  const ceilingRaw = Number(env.MINDSTONE_SANDBOX_MAX_RUNNING ?? "16");
-  const ceiling = Number.isSafeInteger(ceilingRaw) && ceilingRaw >= 1 ? ceilingRaw : 16;
+  // An audit entry that can't be written (a full or read-only data volume) is logged, never thrown into a turn or a retain.
+  const audit: Audit = (event) => {
+    try { (input.audit ?? (() => {}))(event); } catch (error) { log(`[mindstone] a sandbox audit entry wasn't written (${(error as NodeJS.ErrnoException).code ?? "error"})`); }
+  };
+  const ceiling = sandboxCeiling(env);
   const tokensDir = join(input.runtimeDir, "sandbox-tokens");
   const credentialsDir = join(input.runtimeDir, "sandbox-credentials");
   const stateFile = join(input.runtimeDir, "sandbox-manager-state.json");
-  // The project agent (v1.2 2.4.5, R29): named in the gateway's own environment, with a project folder.
-  const projectAgentId = env.MINDSTONE_PROJECT_AGENT && env.MINDSTONE_PROJECT_DIR ? configuredAgentSandboxId(env.MINDSTONE_PROJECT_AGENT) : undefined;
 
   // The generation counter (2.3.1): started from the clock in microseconds, so it keeps rising across restarts.
-  let generation = Math.floor(now() * 1000);
+  let generation = input.initialGeneration ?? Math.floor(now() * 1000);
   const leases = new Map<string, number>();
   // The gateway's view of what runs: ids it ensured, less those a retain's answer reported removed.
   const running = new Set<string>();
@@ -167,8 +195,13 @@ export function createSandboxManagerClient(input: {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     chmodSync(dir, 0o700);
     const temporary = join(dir, `.${randomBytes(6).toString("hex")}.tmp`);
-    writeFileSync(temporary, body, { mode: 0o600 });
-    renameSync(temporary, join(dir, file));
+    try {
+      writeFileSync(temporary, body, { mode: 0o600 });
+      renameSync(temporary, join(dir, file));
+    } catch (error) {
+      rmSync(temporary, { force: true });
+      throw error;
+    }
   };
   const writeState = (): void => {
     if (input.writeState === false) return;
@@ -222,11 +255,13 @@ export function createSandboxManagerClient(input: {
   /** The id's sandbox, started by the manager if it isn't running; a refusal throws the sentence the tool call fails with. */
   async function ensure(id: string): Promise<SandboxEndpoint> {
     const loaded = input.loadConfig();
-    const project = id === projectAgentId;
+    const project = id === projectSandboxId(env, loaded.config);
     const maxRunning = loaded.config ? sandboxLiveSet(loaded.config, ceiling).maxRunning : Math.min(DEFAULT_MAX_RUNNING, ceiling);
     const secrets = secretsFor(id);
     // A new credential reaches the egress proxy's file before the sandbox's first command.
-    if (secrets.made) input.syncEgress?.();
+    if (secrets.made) {
+      try { input.syncEgress?.(); } catch (error) { log(`[mindstone] the egress lists couldn't be written for ${id}'s new credential (${error instanceof Error ? error.message.slice(0, 200) : "error"})`); }
+    }
     const record = (outcome: string, extra: { started?: boolean; detail?: string } = {}): void => {
       state.lastEnsure[id] = { at: new Date(now()).toISOString(), outcome, ...extra };
       writeState();
@@ -243,7 +278,7 @@ export function createSandboxManagerClient(input: {
       throw new Error("The agent's sandbox can't be reached right now (the sandbox manager didn't answer). Try again in a moment.");
     }
     const address = answer.json.address;
-    if (answer.status === 200 && answer.json.ok === true && typeof address === "string") {
+    if (answer.status === 200 && answer.json.ok === true && address === `sbx-${id}`) {
       running.add(id);
       record("ok", { started: answer.json.started === true });
       if (answer.json.started === true) audit({ action: "sandbox_started", id });
@@ -278,15 +313,23 @@ export function createSandboxManagerClient(input: {
 
   let retaining: Promise<void> | undefined;
   let again = false;
-  /** One retain at a time; one asked for while another runs goes after it. */
+  /**
+   * One retain at a time; one asked for while another runs goes after it, also when it is asked for after the last run
+   * and before the promise settles. A retain never rejects: a failure is logged, and the next trigger tries again.
+   */
   function retain(why: string): Promise<void> {
     if (retaining) { again = true; return retaining; }
-    retaining = (async () => {
+    const run = async (): Promise<void> => {
       do {
         again = false;
-        await retainOnce(why);
+        try { await retainOnce(why); } catch (error) { log(`[mindstone] sandbox retain (${why}) failed: ${error instanceof Error ? error.message.slice(0, 200) : "error"}`); }
       } while (again);
-    })().finally(() => { retaining = undefined; });
+    };
+    retaining = run().then(() => {
+      retaining = undefined;
+      if (again) return retain(why);
+      return undefined;
+    });
     return retaining;
   }
 
@@ -314,7 +357,7 @@ export function createSandboxManagerClient(input: {
     generation += 1;
     let answer: { status: number; json: Record<string, unknown> };
     try {
-      answer = await call({ action: "retain", generation, ids: live.retain, leased, idle: live.idle }, ENSURE_DEADLINE_MS);
+      answer = await call({ action: "retain", generation, ids: live.retain, leased, idle: live.idle }, RETAIN_DEADLINE_MS);
     } catch (error) {
       state.lastRetain = { at, generation, outcome: "unreachable", detail: error instanceof Error ? error.message.slice(0, 200) : "error" };
       writeState();
@@ -382,10 +425,14 @@ export function createSandboxManagerClient(input: {
     });
   }
 
+  /** The sweep, then a retain: at start and every 2 minutes, so a hand edit of the config is caught too (2.11.1). */
+  const sweepThenRetain = (why: string): void => {
+    void sweep().catch((error) => { log(`[mindstone] sandbox sweep failed: ${error instanceof Error ? error.message.slice(0, 200) : "error"}`); return []; }).then(() => retain(why));
+  };
   let timer: NodeJS.Timeout | undefined;
   function start(): void {
-    void retain("start");
-    timer = setInterval(() => { void retain("periodic"); }, RETAIN_EVERY_MS);
+    sweepThenRetain("start");
+    timer = setInterval(() => { sweepThenRetain("periodic"); }, RETAIN_EVERY_MS);
     timer.unref();
   }
   function stop(): void { if (timer) clearInterval(timer); }
@@ -395,5 +442,5 @@ export function createSandboxManagerClient(input: {
     return { installed: true, running: running.size, maxRunning: config ? sandboxLiveSet(config, ceiling).maxRunning : Math.min(DEFAULT_MAX_RUNNING, ceiling) };
   }
 
-  return { ensure, lease, retain, sweep, afterConfigWrite, perAgent, start, stop, view, projectAgentId, stateFile, currentGeneration: () => generation };
+  return { ensure, lease, retain, sweep, afterConfigWrite, perAgent, start, stop, view, projectIdFor: (config: MindStoneConfig | undefined) => projectSandboxId(env, config), stateFile, currentGeneration: () => generation };
 }

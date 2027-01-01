@@ -2434,8 +2434,11 @@ async function main(): Promise<void> {
           egressLists: { read: () => readSandboxEgress(paths.dataDir), write: () => { throw new Error("doctor never writes the egress lists"); }, lock: (fn) => fn() },
           // The state file is the gateway's view; doctor's live check only ensures and asks for the folder (no egress).
           writeState: false,
+          // Never newer than the gateway's retains, so a sandbox started here is removed by them when it isn't kept.
+          initialGeneration: 0,
         })
       : undefined;
+    if (hasOption(process.argv, "--sandbox-live") && !liveClient) console.log("--sandbox-live: per-agent sandboxes aren't installed here, so there is no project agent's sandbox to ask.");
     const agentSandbox = await agentSandboxDoctor({ runtimeDir: paths.runtimeDir, config: loaded.config, ...(liveClient ? { live: { ensure: (id: string) => liveClient.ensure(id) } } : {}) });
     // The project folder (#613): asked of the shared sandbox on a stack (in the gateway's container); nothing otherwise.
     const sandboxProjectResult = agentSandbox.installed ? undefined : await sandboxProjectDoctorResult(process.env);

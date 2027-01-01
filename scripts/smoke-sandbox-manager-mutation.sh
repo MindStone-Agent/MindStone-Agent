@@ -121,6 +121,7 @@ the sweep isn't scheduled|FAIL SW1 the manager schedules its sweep every 10 minu
 two sweeps overlap|FAIL SW1 a sweep asked for while one runs gets that one's answer (two sweeps never overlap)|sandbox/control/manager.mjs|    if (!sweeping) sweeping = sweepOnce().finally(() => { sweeping = undefined; });\n    return sweeping;|    return sweepOnce();
 the manager's own removals aren't reported|FAIL RC1 the next retain's answer reports the idle stop the manager decided (decided: UA, idle), and the one after reports nothing|sandbox/control/manager.mjs|decided: decidedSince.splice(0) }|decided: [] }
 the manager's own removals are reported again|FAIL RC1 the next retain's answer reports the idle stop the manager decided (decided: UA, idle), and the one after reports nothing|sandbox/control/manager.mjs|decided: decidedSince.splice(0) }|decided: [...decidedSince] }
+R8 the body is checked before the token|FAIL MG1 a wrong token with an empty body is refused 401, never 400 (the token is checked before the body)|sandbox/control/manager.mjs|    tokenOk(config, req.headers.authorization).then((ok) => {|    if (req.headers["content-length"] === "0") return refuse(400, "invalid_request", "the body is empty");\n    tokenOk(config, req.headers.authorization).then((ok) => {
 EOT
 
 killed=0

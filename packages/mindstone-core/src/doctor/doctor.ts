@@ -1043,7 +1043,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   // The project folder (#613), on a stack (the sandbox's token file is set): what the installer set
   // (MINDSTONE_PROJECT_DIR) against what the sandbox has mounted.
   const perAgentSandboxes = options.agentSandbox?.installed === true;
-  if (options.agentSandbox?.installed === false) check(checks, "info", "sandbox.agents", `Per-agent sandboxes: ${options.agentSandbox.reason}`, "the stack's shared sandbox serves the owner's turns");
+  if (options.agentSandbox?.installed === false) check(checks, "info", "sandbox.agents", `Per-agent sandboxes: ${options.agentSandbox.reason}`, "the owner's turns use the stack's shared sandbox, when the install has one");
   if (options.agentSandbox?.installed === true) checks.push(...options.agentSandbox.checks);
   if (env.MINDSTONE_SANDBOX_TOKEN_FILE && !perAgentSandboxes) {
     const projectDir = (env.MINDSTONE_PROJECT_DIR || "").trim();

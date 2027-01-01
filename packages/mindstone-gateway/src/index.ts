@@ -83,7 +83,7 @@ import { pipeline } from "node:stream";
 import { SANDBOX_SHARE_MAX_BYTES, SANDBOX_TOOL_NAMES, sandboxToolNames, type PiSessionSandboxOptions } from "./sandbox-tools.js";
 import { guardInbound } from "./inbound-rule.js";
 import { agentSandboxDoctor } from "./sandbox-doctor.js";
-import { configuredAgentIds, configuredAgentSandboxId, createSandboxManagerClient, sandboxManagerFromEnv, type SandboxManagerClient } from "./sandbox-manager-client.js";
+import { sandboxAgentName, configuredAgentIds, configuredAgentSandboxId, createSandboxManagerClient, sandboxManagerFromEnv, type SandboxManagerClient } from "./sandbox-manager-client.js";
 import { effectiveSandboxEgress as effectiveSandboxEgressFor, readSandboxEgress, writeSandboxEgress } from "@mindstone-agent/core";
 import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { GatewayRunManager } from "./run-manager.js";
@@ -224,7 +224,7 @@ export { openPiSessionManager, repairPiSessionTreeInMemory, reservePiSessionIds,
 export { PiSessionMindStoneProvider, buildPiSessionPromptParts, createPiSessionEventCapture, piSessionFileForKey, summarizePiSessionEvent } from "./pi-session-provider.js";
 export { PiSessionAgentRunner } from "./pi-session-runner.js";
 export { agentSandboxDoctor } from "./sandbox-doctor.js";
-export { CONFIGURED_COMMAND_TIMEOUT_SECONDS, NOT_INSTALLED, RETAIN_IDS_MAX, configuredAgentIds, configuredAgentLimits, configuredAgentSandboxId, createSandboxManagerClient, sandboxLiveSet, sandboxManagerFromEnv, type SandboxManagerClient } from "./sandbox-manager-client.js";
+export { CONFIGURED_COMMAND_TIMEOUT_SECONDS, NOT_INSTALLED, RETAIN_IDS_MAX, projectSandboxId, sandboxAgentName, sandboxCeiling, configuredAgentIds, configuredAgentLimits, configuredAgentSandboxId, createSandboxManagerClient, sandboxLiveSet, sandboxManagerFromEnv, type SandboxManagerClient } from "./sandbox-manager-client.js";
 export { guardInbound, inboundAddresses, inboundAllowed } from "./inbound-rule.js";
 export { SANDBOX_TOOL_NAMES, SANDBOX_WORKSPACE_ROOT, SANDBOX_PROJECT_ROOT, SANDBOX_SCRATCH_ROOT, assertSandboxTools, createSandboxOperations, createSandboxToolDefinitions, readSandboxToken, sandboxToolNames, sandboxWorkdirForSession, type PiSessionSandboxOptions } from "./sandbox-tools.js";
 export { GatewayRunManager } from "./run-manager.js";
@@ -1689,7 +1689,7 @@ export function gatewaySandboxOptions(config: MindStoneConfig | undefined, env: 
  */
 function perAgentSandboxOptions(client: SandboxManagerClient, config: MindStoneConfig | undefined, agentId: string, shared: PiSessionSandboxOptions): PiSessionSandboxOptions {
   const id = configuredAgentSandboxId(agentId);
-  const project = id === client.projectAgentId;
+  const project = id === client.projectIdFor(config);
   let release: (() => void) | undefined;
   const { project: _sharedProject, ...rest } = shared;
   let allow = shared.egress?.allow;
@@ -1767,9 +1767,14 @@ export function piSessionRunnerOptions(
   // Sandbox mode (#218): the owner's built-ins run in the sandbox; no other turn gets any.
   const sandbox = config?.sandbox?.enabled === true ? gatewaySandboxOptions(config) : undefined;
   if (sandbox) options.builtinTools = [];
-  if (audience === "owner" && sandbox) {
-    // Per-agent mode (#396): the turn's own agent's sandbox, by the resolved store's agent id only (R22).
-    const perAgent = activeSandboxManager ? perAgentSandboxOptions(activeSandboxManager, config, paths.agentId, sandbox) : undefined;
+  // Per-agent mode (#396): the turn's own configured agent's sandbox, by the resolved store's agent id only (R22), the
+  // default agent's alias counted as `default`. A turn on a User store, or for an id that isn't a configured agent, gets
+  // no sandbox tools: never the shared sandbox, and never a sandbox the live set doesn't keep.
+  const sandboxAgent = activeSandboxManager && config && paths.store !== "user" ? sandboxAgentName(config, paths.agentId) : undefined;
+  const perAgent = activeSandboxManager && sandbox && sandboxAgent && configuredAgentIds(config!).includes(sandboxAgent)
+    ? perAgentSandboxOptions(activeSandboxManager, config, sandboxAgent, sandbox)
+    : undefined;
+  if (audience === "owner" && sandbox && (!activeSandboxManager || perAgent)) {
     const base = perAgent ?? sandbox;
     // A scoped run can't propose a domain, so it isn't told how (#220); it still sees what it can reach.
     const egress = base.egress && turn?.scoped ? { ...base.egress, canPropose: false } : base.egress;
@@ -6006,7 +6011,10 @@ function adminAgentsWriteDeps(req: IncomingMessage, context: AdminAgentsContext)
       writeFileAtomic(target, `${JSON.stringify(next, null, 2)}\n`, fileMode(target, 0o600));
     },
     // Per-agent mode (#396, CL5): under the write lock the route already holds.
-    sandboxAfterRemoval: async () => { await activeSandboxManager?.afterConfigWrite({ locked: true }); },
+    sandboxAfterRemoval: async () => {
+      // The agent is removed: a cleanup that fails is logged, and the next periodic sweep and retain finish it.
+      try { await activeSandboxManager?.afterConfigWrite({ locked: true }); } catch (error) { console.warn(`[mindstone] sandbox cleanup after removing an agent failed: ${error instanceof Error ? error.message.slice(0, 200) : "error"}`); }
+    },
     advancedSettings: () => readAdminPermissions(context.paths.dataDir).advancedSettings,
     audit: (event) => appendAdminAudit(context.paths.dataDir, { userId: userId ?? null, target: "agents", ...event }),
     personaProblem: agentPersonaProblem,
@@ -9063,7 +9071,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // Per-agent mode (#396, CL6): a write that removes a configured agent runs the gateway's sweep and a retain before
       // it answers (under the lock this write already holds).
       if (activeSandboxManager && configuredAgentIds(current as MindStoneConfig).some((id) => !configuredAgentIds(next).includes(id))) {
-        await activeSandboxManager.afterConfigWrite({ locked: true });
+        // The config is written: a cleanup that fails is logged, and the next periodic sweep and retain finish it.
+        try { await activeSandboxManager.afterConfigWrite({ locked: true }); } catch (error) { console.warn(`[mindstone] sandbox cleanup after the config write failed: ${error instanceof Error ? error.message.slice(0, 200) : "error"}`); }
       }
       // A saved connector setting cancels its pending start retry (#486 review):
       // the settings apply at the next boot, so a connector waiting to start
@@ -14912,8 +14921,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   server.on("upgrade", (req, socket) => {
     handleGatewayUpgrade(req, socket as Socket);
   });
-  // Per-agent mode (#396, R28): the gateway's port is closed to sandboxes, from the first connection.
-  if ("url" in sandboxManagerFromEnv(process.env)) guardInbound(server);
+  // Per-agent mode (#396, R28): the gateway's port is closed to sandboxes, from the first connection. Keyed on the
+  // manager's address alone, so a token file that can't be read at start doesn't open the port.
+  if (process.env.MINDSTONE_SANDBOX_MANAGER_URL?.trim()) guardInbound(server);
   // The stored secret ownership rule's one-time upgrade step, before the first request: each stored secret in use and
   // not yet bound to an address is bound to the one it is sent to now (the doctor names them).
   await bindStoredSecretsInUseAtStart();
