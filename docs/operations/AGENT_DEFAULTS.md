@@ -21,7 +21,8 @@ The text is built in `packages/mindstone-gateway/src/pi-tools-statement-extensio
 | The turn has | The agent is told to |
 |---|---|
 | `write` and `share_file` (the Admin's chats with shell tools in the sandbox) | write one self-contained file (an interactive HTML page when it is meant to be clicked or filled in, with its CSS and script inside it and nothing loaded from outside), run what it can to check it, and give it to the user with `share_file` |
-| anything else: no `write`, or `write` without `share_file` (shell tools on the server, a User's agent, a conversation with no tools) | give one complete, self-contained HTML page in a single `html` code block in the reply, with one line on saving it as a `.html` file and opening it in a browser |
+| `write` without `share_file`, on the owner's own turn (shell tools on the server) | the same file, then tell the user where it saved it (the owner can reach the server's path) |
+| anything else: no `write`, or `write` without `share_file` on anyone else's turn (a User's agent, a conversation with no tools) | give one complete, self-contained HTML page in a single `html` code block in the reply, with one line on saving it as a `.html` file and opening it in a browser |
 
 Every Console turn is also told to:
 - leave details the user didn't give (names, sizes) editable in what it makes, instead of asking first;
@@ -45,7 +46,7 @@ An install whose own system prompt replaces Pi's keeps that prompt, and the stat
 
 ## Known limits
 
-- **A file needs both `write` and `share_file`.** A turn that can write but can't hand the file over (shell tools on the server, where there's no `share_file`) is told to put the page in its reply, not to leave a file the user can't reach.
+- **A file needs `write` and a way to reach it.** With `share_file` it is handed over. Without it, only the owner's own turn (shell tools on the server) is told to write the file and say where it is, because the owner can reach the server's path. Anyone else's turn that can write but can't share is told to put the page in its reply, not to leave a file they can't reach.
 - **Teams turns with tools don't get the file variant yet.** An agent with tools can share a file in Teams, but Teams file delivery isn't measured for this. A follow-up card covers it.
 
 ## Checking it

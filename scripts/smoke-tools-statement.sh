@@ -10,7 +10,8 @@
 #   - the statement is built from the session's real tool list
 #   - each known tool of the turn, and only those, gets a short when-to-use line (#342)
 #   - a Console turn is told to build the working thing when asked for something to use (#902): with write and
-#     share_file, one self-contained file it checks and shares; anything else, one page in the reply.
+#     share_file, one self-contained file it checks and shares; with write alone on the owner's turn, the file and its
+#     path; anything else (write without share_file on anyone else's turn included), one page in the reply.
 #     No other surface gets those lines (a connector such as Teams or email, the webchat page's REST turn, a request
 #     with no Console headers, the CLI): their statement is exactly what it was before
 # A stub OpenAI-compatible provider on base+50 records what the model is sent; the gateway is on base+49.
@@ -77,6 +78,7 @@ const buildCases = {
   "a turn with share_file but no write": [["read", "share_file"], {}],
   "the sandbox's tools": [["bash", "edit", "read", "share_file", "write"], {}],
   "write on the server, no share_file": [["read", "write"], {}],
+  "write without share_file, not the owner's": [["read", "write"], { owner: false }],
 };
 // A Console turn (build: true) gets the build lines; any other surface's statement is exactly what it was.
 const buildTurns = Object.fromEntries(Object.entries(buildCases).map(([who, [tools, options]]) => [who, toolsStatement(tools, { ...options, build: true })]));
@@ -96,11 +98,16 @@ for (const [who, text] of Object.entries(buildTurns)) {
   if (count(text, FILE) !== 1 || text.includes(INLINE)) bad.push("B2 a turn with write builds one self-contained file, not a page in the reply: the sandbox's tools: " + text);
   if (!text.includes(FILE + " Then give it to the user with share_file.")) bad.push("B2 with share_file, the file is shared with it: " + text);
 }
-// Write without share_file (tools on the server, or a User agent's write before it can share): a file would be out of
-// the user's reach, so the page goes in the reply (Hearth's ruling on #904).
+// Write without share_file (Hearth's ruling on #904): on the owner's own turn (tools on the server, which the owner
+// can reach) the file and its path; on anyone else's turn (a User agent before it can share, another person) a file
+// would be out of their reach, so the page goes in the reply.
 {
   const text = buildTurns["write on the server, no share_file"];
-  if (count(text, TRIGGER + " " + INLINE) !== 1 || text.includes(FILE) || /Then give it to the user with share_file|where you saved it/.test(text)) bad.push("B3 write without share_file gives the page in the reply, not a file the user can't reach: " + text);
+  if (count(text, FILE + " Then tell the user where you saved it.") !== 1 || text.includes(INLINE) || text.includes("Then give it to the user with share_file.")) bad.push("B3 the owner with write alone gets the file and its path: " + text);
+}
+{
+  const text = buildTurns["write without share_file, not the owner's"];
+  if (count(text, TRIGGER + " " + INLINE) !== 1 || text.includes(FILE) || /Then give it to the user with share_file|where you saved it/.test(text)) bad.push("B3b write without share_file on a turn that isn't the owner's gives the page in the reply: " + text);
 }
 for (const who of ["an owner with no tools", "a turn with no tools that isn't the owner's", "a User agent's turn (memory and todo, no file tools)", "a turn with share_file but no write"]) {
   const text = buildTurns[who];
@@ -307,13 +314,13 @@ if (!r.tools.some((name) => name.startsWith("mindstone_memory"))) bad.push("cont
 ' || fail "what an owner's turn with the adapter tells the model"
 set_pi additionalExtensionPaths '[]'
 
-# #902: an owner whose turn can write but not share (tools on the server, so no share_file) is told to put the page
-# in the reply: a file there would be out of the user's reach.
+# #902: an owner whose turn can write but not share (tools on the server, so no share_file) is told to build one file
+# and say where it is: the owner can reach the server's path.
 set_pi gatewayBuiltinTools '["read","write"]'
 [[ "$(turn admin smoke-admin conv-tools-write 'WRITE-TURN-MARK what can you do?')" == "200" ]] || { cat "${TEMP_RUNTIME}/reply.json"; fail "an admin's turn with write was not answered"; }
 sent WRITE-TURN-MARK "${OWNER_CHECKS}"'
 if (!r.tools.includes("write") || r.tools.includes("share_file")) bad.push("control: the turn was not given write without share_file: " + r.tools.join(","));
-if (r.system.includes("Write it as one self-contained file:") || !r.system.includes("in a single ```html block in your reply") || r.system.includes("Then give it to the user with share_file.")) bad.push("B3 live: an owner with write and no share_file is not told to put the page in the reply (#902)");
+if (!r.system.includes("Write it as one self-contained file:") || !r.system.includes("Then tell the user where you saved it.") || r.system.includes("in a single ```html block in your reply") || r.system.includes("Then give it to the user with share_file.")) bad.push("B3 live: an owner with write and no share_file is not told to build one file and say where it is (#902)");
 ' || fail "what an owner's turn with write tells the model"
 
 # #902: only a Console turn gets the build lines. The same owner, with the same tools (read and write), through three

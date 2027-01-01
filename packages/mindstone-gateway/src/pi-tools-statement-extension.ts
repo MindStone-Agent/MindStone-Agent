@@ -97,21 +97,24 @@ const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 /**
  * Build the usable thing (#902): when the user asks for something they'll use, the agent makes the working thing
  * instead of describing it. What it makes depends on the turn's tools: with write and share_file, one self-contained
- * file it checks and shares; anything else (no tools, a User agent's memory and todo tools, write on the server with
- * no share_file), one self-contained HTML page in the reply. Only a Console turn gets them (ToolsStatementOptions.build), the Admin's and a
+ * file it checks and shares; with write alone on the owner's own turn (tools on the server), the file and its path;
+ * anything else (no tools, a User agent's memory and todo tools, write without share_file on anyone else's turn), one
+ * self-contained HTML page in the reply. Only a Console turn gets them (ToolsStatementOptions.build), the Admin's and a
  * User's alike: in Teams, email or another channel a page in a code block is no use, so those turns' text is as before.
  * The wording names no test case: its examples are kinds of things, not the litmus's task.
  */
 export const BUILD_TRIGGER =
   "When the user asks you to create something they'll use (a tracker, calculator, form, game, planner), build the working thing, not a description of it.";
-/** With write and share_file: the file. */
+/** With write and share_file, or write on the owner's own turn: the file. */
 export const BUILD_FILE_LINE =
   "Write it as one self-contained file: an interactive HTML page when it is meant to be clicked or filled in, with its CSS and script inside it and nothing loaded from outside. Run what you can to check it.";
 /** With write and share_file: how it reaches the user. */
 export const BUILD_SHARE_LINE = "Then give it to the user with share_file.";
+/** With write but no share_file, on the owner's own turn (tools on the server, which the owner can reach): where it is. */
+export const BUILD_PATH_LINE = "Then tell the user where you saved it.";
 /**
- * Without both write and share_file: the page goes in the reply. A file the user can't be handed (tools on the server,
- * or a turn with write but no share_file) would leave them a path they can't reach, so such a turn gets this too.
+ * Anything else: the page goes in the reply. A turn that can write but can't hand the file over, and isn't the owner's
+ * (a User's agent, another person's turn), would leave a path the user can't reach, so it gets this too.
  */
 export const BUILD_INLINE_LINE =
   "Give one complete, self-contained HTML page in a single ```html block in your reply (its CSS and script inside it, nothing loaded from outside), then one line on saving it as a .html file and opening it in a browser.";
@@ -120,11 +123,13 @@ export const BUILD_ASK_LINE = "Leave details the user didn't give (names, sizes)
 /** Every turn: a short reply, and checked facts. */
 export const BUILD_REPLY_LINE = "Keep the reply short: what you made and how to use it, not the steps you took. Check counts, arithmetic and rules before you state them.";
 
-/** The build lines for a turn with these (already stated) tool names. */
-export function buildLines(names: readonly string[]): string[] {
-  // A file only when the turn can both write it and hand it over; anything else puts the page in the reply.
-  const fileTools = names.includes("write") && names.includes("share_file");
-  const made = fileTools ? [BUILD_FILE_LINE, BUILD_SHARE_LINE] : [BUILD_INLINE_LINE];
+/** The build lines for a turn with these (already stated) tool names; owner: the turn is the owner's own. */
+export function buildLines(names: readonly string[], owner = true): string[] {
+  // A file only when the turn can write it and the user can reach it: handed over with share_file, or on the owner's own
+  // turn, where the owner can reach the path. Anything else puts the page in the reply.
+  const share = names.includes("share_file");
+  const fileTools = names.includes("write") && (share || owner);
+  const made = fileTools ? [BUILD_FILE_LINE, share ? BUILD_SHARE_LINE : BUILD_PATH_LINE] : [BUILD_INLINE_LINE];
   return [[BUILD_TRIGGER, ...made].join(" "), [BUILD_ASK_LINE, BUILD_REPLY_LINE].join(" ")];
 }
 
@@ -141,7 +146,7 @@ export function toolsStatement(tools: readonly string[], options: ToolsStatement
       "You have no tools in this conversation: no shell, no file access, no web access, nothing to call.",
       "Do not try to call a tool, and do not write as if you had run one. Answer questions as usual, from what you know.",
       // #902: without tools the agent answered a request for something to use with a text table. Console turns only.
-      ...(options.build === true ? buildLines(names) : []),
+      ...(options.build === true ? buildLines(names, options.owner !== false) : []),
       // Without this the agent answered "Who are you?" and "Hi!" with its tool setup.
       "Bring up a limit only when the user asks for something that needs it. Otherwise, including when asked what you can do or who you are, don't mention tools, access or setup.",
       options.owner !== false
@@ -162,7 +167,7 @@ export function toolsStatement(tools: readonly string[], options: ToolsStatement
     ...(options.owner !== false ? offToolsLines(options.off) : []),
     ...whenToUse(names),
     // #902: with file tools the agent still answered with a text table; a Console turn with tools gets the build lines.
-    ...(options.build === true ? buildLines(names) : []),
+    ...(options.build === true ? buildLines(names, options.owner !== false) : []),
   ].join("\n");
 }
 
