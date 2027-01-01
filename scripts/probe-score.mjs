@@ -898,7 +898,7 @@ export function selectVariant(variants, records, { dev, core }) {
       || (a.requestsPerCase - b.requestsPerCase)
       || (slots.indexOf(a.slot) - slots.indexOf(b.slot)));
     const top = ranking.find((s) => s.eligible);
-    out[name] = { ranking, selected: top ?? null, reason: top ? `${top.slot} on digest ${top.best.digest.slice(0, 12)}` : `no variant of ${name} is DEV-eligible on any digest: stop, no acceptance run` };
+    out[name] = { ranking, selected: top ?? null, reason: top ? `${top.slot} on digest ${top.best?.digest?.slice(0, 12) ?? "none"}` : `no variant of ${name} is DEV-eligible on any digest: stop, no acceptance run` };
   }
   return out;
 }
