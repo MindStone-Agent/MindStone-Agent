@@ -1,0 +1,7 @@
+{
+  "description": "A configured agent's sandbox id is ca- plus the first 20 hex characters of SHA-256 of \"mindstone-configured-agent\\u0000\" + the configured id (#396). The gateway, the sandbox manager and the engine guard each compute it, and each asserts these values.",
+  "vectors": [
+    { "configuredId": "default", "sandboxId": "ca-8b7bf71d41eeef49e327" },
+    { "configuredId": "helper", "sandboxId": "ca-43649dd6642d69aa4a9d" }
+  ]
+}

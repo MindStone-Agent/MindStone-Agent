@@ -1,0 +1,252 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/MindStone-Agent/MindStone-Agent/sandbox/control/guard-rpc.schema.json",
+  "title": "Engine guard calls (#396), version 2",
+  "description": "The only calls the engine guard accepts from the sandbox manager. Transport: HTTP/1.1 over the guard's Unix socket, one call per request, POST /v1/call, Content-Type application/json, a body of at most 16384 bytes that is exactly one `call` object. Anything else is refused before any engine request. The answer is one `answer` object. Frozen: a change here is a design change (docs/refactor/MULTI_USER_AGENTS_DESIGN.md section 8.3) and is made in the same PR as the code that needs it. Only the keywords sandbox/control/contract.mjs implements may be used. Version 2 (#396, the contract PR after S1): the ok answer may carry egressAddress and networkSubnet (connect, and each listed network) and imageId (state).",
+  "type": "object",
+  "oneOf": [
+    { "$ref": "#/$defs/createNetwork" },
+    { "$ref": "#/$defs/connect" },
+    { "$ref": "#/$defs/disconnect" },
+    { "$ref": "#/$defs/createContainer" },
+    { "$ref": "#/$defs/start" },
+    { "$ref": "#/$defs/remove" },
+    { "$ref": "#/$defs/list" },
+    { "$ref": "#/$defs/removeOrphan" },
+    { "$ref": "#/$defs/state" }
+  ],
+  "$defs": {
+    "sandboxId": {
+      "description": "A User agent's id as it is (at most 40 characters), or a configured agent's ca- id: ca- plus the first 20 hex characters of SHA-256 of \"mindstone-configured-agent\\u0000\" + the configured id.",
+      "type": "string",
+      "pattern": "^(ua-[a-z0-9]{1,37}|ca-[0-9a-f]{20})$"
+    },
+    "limits": {
+      "description": "Each an integer. The guard refuses a value above the host's ceiling (MINDSTONE_SANDBOX_MEMORY, _CPUS, _PIDS, _WORKSPACE_SIZE; 1800 seconds for the command timeout) and a set that breaks the memory rule: every tmpfs (workspaceMb, /tmp 512, /dev/shm 64, and /scratch for the project agent) plus 256 must be at most memoryMb. The container's SANDBOX_MAX_TIMEOUT_SECONDS is commandTimeoutSeconds; its SANDBOX_DEFAULT_TIMEOUT_SECONDS is commandTimeoutSeconds for a ua- id and the smaller of 300 and commandTimeoutSeconds for a ca- id.",
+      "type": "object",
+      "required": ["memoryMb", "cpus", "pids", "workspaceMb", "commandTimeoutSeconds"],
+      "additionalProperties": false,
+      "properties": {
+        "memoryMb": { "type": "integer", "minimum": 1024, "maximum": 1048576 },
+        "cpus": { "type": "integer", "minimum": 1, "maximum": 256 },
+        "pids": { "type": "integer", "minimum": 32, "maximum": 65536 },
+        "workspaceMb": { "type": "integer", "minimum": 64, "maximum": 1048576 },
+        "commandTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 1800 }
+      }
+    },
+    "spec": {
+      "description": "What the manager supplies for one container. The guard checks every value again and builds the body from its own template (design 8.3). project is true only for the project agent's ca- id, which the guard computes from its own MINDSTONE_PROJECT_AGENT.",
+      "type": "object",
+      "required": ["limits", "tokenSha256", "egressCredential", "project"],
+      "additionalProperties": false,
+      "properties": {
+        "limits": { "$ref": "#/$defs/limits" },
+        "tokenSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "egressCredential": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
+        "project": { "type": "boolean" }
+      }
+    },
+    "idCall": {
+      "type": "object",
+      "required": ["call", "id"],
+      "additionalProperties": false,
+      "properties": {
+        "call": { "type": "string" },
+        "id": { "$ref": "#/$defs/sandboxId" }
+      }
+    },
+    "createNetwork": {
+      "description": "Create <project>-sbx-<id>: an internal bridge network, IPv6 off, labeled for this install and this id.",
+      "allOf": [{ "$ref": "#/$defs/idCall" }, { "type": "object", "properties": { "call": { "const": "createNetwork" } } }]
+    },
+    "connect": {
+      "description": "Connect this install's gateway (no alias) and egress (alias egress) to the id's network. Both are found by label before the call, never kept between calls.",
+      "allOf": [{ "$ref": "#/$defs/idCall" }, { "type": "object", "properties": { "call": { "const": "connect" } } }]
+    },
+    "disconnect": {
+      "description": "Disconnect this install's gateway and egress from the id's network, with Force.",
+      "allOf": [{ "$ref": "#/$defs/idCall" }, { "type": "object", "properties": { "call": { "const": "disconnect" } } }]
+    },
+    "start": {
+      "description": "Start the container this guard created for the id.",
+      "allOf": [{ "$ref": "#/$defs/idCall" }, { "type": "object", "properties": { "call": { "const": "start" } } }]
+    },
+    "remove": {
+      "description": "Stop the id's container, disconnect the gateway and egress from its network, delete the container with force, then delete the network. Idempotent.",
+      "allOf": [{ "$ref": "#/$defs/idCall" }, { "type": "object", "properties": { "call": { "const": "remove" } } }]
+    },
+    "createContainer": {
+      "type": "object",
+      "required": ["call", "id", "spec"],
+      "additionalProperties": false,
+      "properties": {
+        "call": { "const": "createContainer" },
+        "id": { "$ref": "#/$defs/sandboxId" },
+        "spec": { "$ref": "#/$defs/spec" }
+      }
+    },
+    "list": {
+      "description": "This install's labeled containers (all states), networks with their members, and volumes.",
+      "type": "object",
+      "required": ["call"],
+      "additionalProperties": false,
+      "properties": { "call": { "const": "list" } }
+    },
+    "state": {
+      "description": "Whether the guard serves, and why not when it doesn't.",
+      "type": "object",
+      "required": ["call"],
+      "additionalProperties": false,
+      "properties": { "call": { "const": "state" } }
+    },
+    "removeOrphan": {
+      "description": "Remove one labeled object of this install that the guard's own list returned; a network is disconnected first. A name the guard's last list didn't return is refused.",
+      "type": "object",
+      "required": ["call", "kind", "name"],
+      "additionalProperties": false,
+      "properties": {
+        "call": { "const": "removeOrphan" },
+        "kind": { "enum": ["container", "network", "volume"] },
+        "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$" }
+      }
+    },
+    "errorCode": {
+      "enum": [
+        "invalid_call",
+        "engine_unsupported",
+        "limits_not_enforced",
+        "limits_inconsistent",
+        "over_ceiling",
+        "project_not_allowed",
+        "stack_not_running",
+        "not_this_install",
+        "not_found",
+        "engine_error"
+      ]
+    },
+    "engineId": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "ipv4": {
+      "description": "A dotted IPv4 address with no prefix length.",
+      "type": "string",
+      "pattern": "^(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}$"
+    },
+    "ipv4Subnet": {
+      "description": "An IPv4 subnet in CIDR form.",
+      "type": "string",
+      "pattern": "^(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}/(3[0-2]|[12]?[0-9])$"
+    },
+    "labels": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "maxLength": 1024 }
+    },
+    "answer": {
+      "description": "The guard's answer to any call: ok with the call's result, or a refusal with a code. A refusal changes nothing the guard didn't already undo.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["ok"],
+          "additionalProperties": false,
+          "properties": {
+            "ok": { "const": true },
+            "networkId": { "$ref": "#/$defs/engineId" },
+            "containerId": { "$ref": "#/$defs/engineId" },
+            "removed": { "type": "boolean" },
+            "serving": { "type": "boolean" },
+            "egressAddress": {
+              "description": "Contract version 2 (#396): egress's IPv4 address on the sandbox's network, as the engine's network inspect gives it for that network's egress member, with no prefix length. Left out when egress has no IPv4 there, or the network has no single IPv4 subnet, or the address isn't inside it: never a guess. The manager maps it to the sandbox in the egress proxy's network map.",
+              "$ref": "#/$defs/ipv4"
+            },
+            "networkSubnet": { "description": "Contract version 2 (#396): the network's one IPv4 subnet, given with egressAddress.", "$ref": "#/$defs/ipv4Subnet" },
+            "imageId": { "description": "Contract version 2 (#396): the image id the guard pinned at its start, from state. Only ever compared, never pulled.", "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+            "reason": { "type": "string", "maxLength": 512 },
+            "containers": {
+              "type": "array",
+              "maxItems": 4096,
+              "items": {
+                "type": "object",
+                "required": ["engineId", "name", "state", "labels"],
+                "additionalProperties": false,
+                "properties": {
+                  "engineId": { "$ref": "#/$defs/engineId" },
+                  "name": { "type": "string", "maxLength": 255 },
+                  "state": { "enum": ["created", "running", "paused", "restarting", "removing", "exited", "dead"] },
+                  "labels": { "$ref": "#/$defs/labels" }
+                }
+              }
+            },
+            "networks": {
+              "type": "array",
+              "maxItems": 4096,
+              "items": {
+                "type": "object",
+                "required": ["engineId", "name", "labels", "members"],
+                "additionalProperties": false,
+                "properties": {
+                  "engineId": { "$ref": "#/$defs/engineId" },
+                  "name": { "type": "string", "maxLength": 255 },
+                  "labels": { "$ref": "#/$defs/labels" },
+                  "members": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/engineId" } },
+                  "egressAddress": { "$ref": "#/$defs/ipv4" },
+                  "networkSubnet": { "$ref": "#/$defs/ipv4Subnet" }
+                }
+              }
+            },
+            "volumes": {
+              "type": "array",
+              "maxItems": 4096,
+              "items": {
+                "type": "object",
+                "required": ["name", "labels"],
+                "additionalProperties": false,
+                "properties": {
+                  "name": { "type": "string", "maxLength": 255 },
+                  "labels": { "$ref": "#/$defs/labels" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["ok", "error"],
+          "additionalProperties": false,
+          "properties": {
+            "ok": { "const": false },
+            "error": { "$ref": "#/$defs/errorCode" },
+            "detail": { "type": "string", "maxLength": 512 }
+          }
+        }
+      ]
+    }
+  },
+  "examples": [
+    { "call": "createNetwork", "id": "ua-k3x9q2m8p1z7" },
+    { "call": "connect", "id": "ca-8b7bf71d41eeef49e327" },
+    { "call": "disconnect", "id": "ca-8b7bf71d41eeef49e327" },
+    {
+      "call": "createContainer",
+      "id": "ua-k3x9q2m8p1z7",
+      "spec": {
+        "limits": { "memoryMb": 2048, "cpus": 1, "pids": 256, "workspaceMb": 1024, "commandTimeoutSeconds": 300 },
+        "tokenSha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        "egressCredential": "q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6j7k8l9z0x1c",
+        "project": false
+      }
+    },
+    {
+      "call": "createContainer",
+      "id": "ca-8b7bf71d41eeef49e327",
+      "spec": {
+        "limits": { "memoryMb": 2048, "cpus": 2, "pids": 512, "workspaceMb": 64, "commandTimeoutSeconds": 1800 },
+        "tokenSha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+        "egressCredential": "Zx_9-Yw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0Fe9Dc8Ba7Zy",
+        "project": true
+      }
+    },
+    { "call": "start", "id": "ua-k3x9q2m8p1z7" },
+    { "call": "remove", "id": "ua-k3x9q2m8p1z7" },
+    { "call": "list" },
+    { "call": "removeOrphan", "kind": "volume", "name": "mindstone-sbx-orphan-test" },
+    { "call": "state" }
+  ]
+}
