@@ -325,10 +325,10 @@ run_mutant M42 "provider registration didn't refuse a stored secret linking to t
 mutate "${GATEWAY_INDEX}" "    } catch (error) {
       if (!(error instanceof McpRegistryError)) throw error;
     }
-    // The project folder (#613)" "    } catch (error) {
+    // Per-agent sandboxes (#396)" "    } catch (error) {
       throw error;
     }
-    // The project folder (#613)"
+    // Per-agent sandboxes (#396)"
 run_mutant M43 "the doctor doesn't answer when the MCP server list can't be read"
 if anchors_only; then anchors_finish provider-key-sources "exactly once"; fi
 
