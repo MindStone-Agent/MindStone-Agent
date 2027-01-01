@@ -51,7 +51,8 @@
 #        or stderr, a parse failure included (C12c); a note close to a calibration note is refused (C12d); ids and
 #        classes are printed quoted, with control, bidi and line-breaking characters escaped (C12e).
 #   C14. Every file a run reads is read capped (a regular file, a set or held-out file at most 4 MiB, a record at most
-#        4 MiB): a directory, a device, a file over the cap and one that isn't JSON (a marker in it) are each refused with
+#        4 MiB): a directory, a device, a FIFO with no writer (within a time limit: the open doesn't wait), a file over
+#        the cap and one that isn't JSON (a marker in it) are each refused with
 #        why and none of the file's text, for a consolidation run's --set (C14a), --choose-bands's --set and records
 #        (C14b) and the checker's --heldout (C14c); a record's set sha256 and casesSha256 are the set file's own hashes,
 #        probeSetHashes over its bytes (C14d).
@@ -303,8 +304,9 @@ const line = (bar, label) => bar.find((l) => l.label === label);
 }
 
 // C8. The set checker on the four sets, and its self-test.
-const runNode = (args, env = {}, cwd = process.cwd()) => new Promise((resolve) => {
-  const p = spawn("node", args, { cwd, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+// timeout (ms, 0 for none): a run still going then is killed and closes with code null.
+const runNode = (args, env = {}, cwd = process.cwd(), timeout = 0) => new Promise((resolve) => {
+  const p = spawn("node", args, { cwd, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"], ...(timeout ? { timeout } : {}) });
   let out = "";
   p.stdout.on("data", (d) => { out += d; });
   p.stderr.on("data", (d) => { out += d; });
@@ -381,7 +383,7 @@ const stub = await startSystemOneStub({
     return question.type === "noul" ? { noul: a.value ? a.probability : 1 - a.probability } : choiceAnswer(question, a.value, a.probability);
   },
 });
-const probe = (args) => runNode(["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${process.env.CONSOLIDATION_STUB_PORT}`, "--model", "tev1:latest", ...args], noGit, copy);
+const probe = (args, timeout = 0) => runNode(["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${process.env.CONSOLIDATION_STUB_PORT}`, "--model", "tev1:latest", ...args], noGit, copy, timeout);
 const recordDir = (name) => { const d = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, name); fs.mkdirSync(d, { recursive: true }); return d; };
 const filesIn = (d) => fs.readdirSync(d).sort();
 
@@ -659,26 +661,32 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   fs.writeFileSync(overCap, Buffer.alloc(CAP + 1, 0x20));
   const unparsable = path.join(dir, "unparsable.json");
   fs.writeFileSync(unparsable, `${MARK} {"definition": "memory_pair", "cases": [`);
+  // A FIFO with no writer: an open that isn't non-blocking would wait for one, so each run has a time limit and a run
+  // still waiting then (killed, code null) fails its row.
+  const fifo = path.join(dir, "a-fifo.json");
+  execFileSync("mkfifo", [fifo]);
+  const WAIT = 20_000;
   const calFile = "scripts/calibration-sets/memory-pair.json";
   const cases = [["not a regular file (a directory)", aDir, /\(not a regular file\)/], ["not a regular file (a device)", "/dev/null", /\(not a regular file\)/],
+    ["not a regular file (a FIFO)", fifo, /\(not a regular file\)/],
     ["over the cap", overCap, new RegExp(`\\(${CAP + 1} bytes, over the cap of ${CAP}\\)`)], ["not JSON, no text echoed", unparsable, /\(not JSON\)/]];
   const clean = (r, pattern, code, prefix) => r.code === code && pattern.test(r.out) && new RegExp(prefix, "m").test(r.out) && !r.out.includes(MARK) && !r.out.includes("ZQY") && !/^(header|band) /m.test(r.out);
   // C14a. --set on a consolidation run: refused before anything is asked.
   for (const [label, file, pattern] of cases) {
     const before = asked.length;
-    const r = await probe(["--definition", "memory-pair", "--set", file]);
+    const r = await probe(["--definition", "memory-pair", "--set", file], WAIT);
     if (!clean(r, pattern, 2, "can't read --set .*; nothing is asked or recorded") || asked.length !== before) bad.push(`C14a --set ${label} is refused with why and nothing it holds: ` + JSON.stringify({ code: r.code, asked: asked.length - before, out: r.out.slice(-300).replaceAll(MARK, "<MARK>") }));
   }
   // C14b. --choose-bands: its --set and each record.
   for (const [label, file, pattern] of cases) {
-    const setRun = await runNode(["scripts/probe-decision.mjs", "--choose-bands", unparsable, "--set", file], noGit, copy);
+    const setRun = await runNode(["scripts/probe-decision.mjs", "--choose-bands", unparsable, "--set", file], noGit, copy, WAIT);
     if (!clean(setRun, pattern, 2, "--choose-bands refused: can't read the set ")) bad.push(`C14b --choose-bands --set ${label} is refused with why and nothing it holds: ` + JSON.stringify({ code: setRun.code, out: setRun.out.slice(-300).replaceAll(MARK, "<MARK>") }));
-    const recordRun = await runNode(["scripts/probe-decision.mjs", "--choose-bands", file, "--set", calFile], noGit, copy);
+    const recordRun = await runNode(["scripts/probe-decision.mjs", "--choose-bands", file, "--set", calFile], noGit, copy, WAIT);
     if (!clean(recordRun, pattern, 2, "--choose-bands refused: can't read the record ")) bad.push(`C14b a --choose-bands record ${label} is refused with why and nothing it holds: ` + JSON.stringify({ code: recordRun.code, out: recordRun.out.slice(-300).replaceAll(MARK, "<MARK>") }));
   }
   // C14c. check-consolidation-sets.mjs --heldout.
   for (const [label, file, pattern] of cases) {
-    const r = await runNode(["scripts/check-consolidation-sets.mjs", "--heldout", file, "--definition", "memory_pair"]);
+    const r = await runNode(["scripts/check-consolidation-sets.mjs", "--heldout", file, "--definition", "memory_pair"], {}, process.cwd(), WAIT);
     if (!clean(r, pattern, 1, "^can't read the held-out file \\(.*\\); no detail of its content is shown$") || /^held-out /m.test(r.out)) bad.push(`C14c --heldout ${label} is refused with why and nothing it holds: ` + JSON.stringify({ code: r.code, out: r.out.slice(-300).replaceAll(MARK, "<MARK>") }));
   }
   // C14d. The header's sha256 and the record's casesSha256 are the set file's own hashes (probeSetHashes over its bytes).
