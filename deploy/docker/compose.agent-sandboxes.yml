@@ -1,0 +1,171 @@
+# Per-agent sandboxes (#396): each agent's shell tools run in a sandbox of its own, made on demand.
+# install-stack.sh --agent-sandboxes downloads this file and adds it to every docker compose command,
+# after compose.yml and compose.override.yml and before the project overlays.
+#
+#   sandbox-guard    the only service with the Docker socket. It takes a fixed set of calls on its
+#                    own socket (the guard-socket volume) and makes, starts, connects and removes
+#                    only this install's sandbox containers and networks. No network at all.
+#   sandbox-manager  takes the gateway's requests (ensure, stop, remove, retain) on sandbox-control,
+#                    with its own token, and asks the guard. It holds no Docker socket.
+#
+# The gateway asks the manager for an agent's sandbox on the agent's first tool call and reaches it
+# at sbx-<id> on that sandbox's own network, which the guard connects the gateway and egress to.
+# The static shared sandbox moves under the shared-sandbox profile, so it doesn't run.
+#
+# Don't edit this file: an update replaces it. Put your own changes in compose.override.yml.
+# No anchors, aliases, merge keys, extends or volumes_from here: the guard's compose check refuses them.
+
+services:
+  sandbox:
+    profiles: [shared-sandbox]
+
+  sandbox-guard:
+    build:
+      context: ${MINDSTONE_BUILD_CONTEXT:-https://github.com/MindStone-Agent/MindStone-Agent.git#${MINDSTONE_REF:-main}}
+      dockerfile: sandbox/control/Dockerfile.manager
+    # The control image's node, on the guard, with code generation from strings turned off.
+    entrypoint: ["node", "--disallow-code-generation-from-strings", "/app/control/guard.mjs"]
+    init: true
+    restart: unless-stopped
+    # Never root, never the manager's uid. Its groups: the Docker socket's (which may be 0) and the guard
+    # socket's, both numeric, both written to .env by the installer.
+    user: "65534:65534"
+    group_add:
+      - "${MINDSTONE_DOCKER_SOCKET_GID:?run install-stack.sh --agent-sandboxes}"
+      - "${MINDSTONE_GUARD_SOCKET_GID:?run install-stack.sh --agent-sandboxes}"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 128m
+    cpus: 0.5
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    environment:
+      MINDSTONE_INSTALL_ID: ${MINDSTONE_INSTALL_ID:?run install-stack.sh --agent-sandboxes}
+      MINDSTONE_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME:-mindstone-stack}
+      MINDSTONE_SANDBOX_IMAGE: ${MINDSTONE_SANDBOX_IMAGE:?run install-stack.sh --agent-sandboxes}
+      MINDSTONE_DOCKER_SOCKET_PATH: /var/run/docker.sock
+      MINDSTONE_GUARD_SOCKET: /run/mindstone-guard/guard.sock
+      MINDSTONE_GUARD_SOCKET_GID: ${MINDSTONE_GUARD_SOCKET_GID:?run install-stack.sh --agent-sandboxes}
+      MINDSTONE_SANDBOX_MEMORY: ${MINDSTONE_SANDBOX_MEMORY:-2g}
+      MINDSTONE_SANDBOX_CPUS: ${MINDSTONE_SANDBOX_CPUS:-2}
+      MINDSTONE_SANDBOX_PIDS: ${MINDSTONE_SANDBOX_PIDS:-512}
+      MINDSTONE_SANDBOX_WORKSPACE_SIZE: ${MINDSTONE_SANDBOX_WORKSPACE_SIZE:-1g}
+      MINDSTONE_SANDBOX_SCRATCH_SIZE: ${MINDSTONE_SANDBOX_SCRATCH_SIZE:-1g}
+      MINDSTONE_SANDBOX_MAX_RUNNING: ${MINDSTONE_SANDBOX_MAX_RUNNING:-16}
+      MINDSTONE_SANDBOX_RUNTIME: ${MINDSTONE_SANDBOX_RUNTIME:-}
+      MINDSTONE_SANDBOX_BRIDGE_INHIBIT_IPV4: ${MINDSTONE_SANDBOX_BRIDGE_INHIBIT_IPV4:-}
+      MINDSTONE_SANDBOX_UID: ${MINDSTONE_SANDBOX_UID:-1000}
+      MINDSTONE_SANDBOX_GID: ${MINDSTONE_SANDBOX_GID:-1000}
+      MINDSTONE_PROJECT_DIR: ${MINDSTONE_PROJECT_DIR:-}
+      MINDSTONE_PROJECT_ID: ${MINDSTONE_PROJECT_ID:-}
+      MINDSTONE_PROJECT_CASELESS: ${MINDSTONE_PROJECT_CASELESS:-}
+      MINDSTONE_PROJECT_AGENT: ${MINDSTONE_PROJECT_AGENT:-}
+    volumes:
+      - ${MINDSTONE_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
+      - guard-socket:/run/mindstone-guard
+
+  sandbox-manager:
+    build:
+      context: ${MINDSTONE_BUILD_CONTEXT:-https://github.com/MindStone-Agent/MindStone-Agent.git#${MINDSTONE_REF:-main}}
+      dockerfile: sandbox/control/Dockerfile.manager
+    init: true
+    restart: unless-stopped
+    # After the guard (which makes the socket folder as its own) and the gateway (which writes the token): a volume
+    # mounted here first, with nocopy, would be left as root's.
+    depends_on:
+      sandbox-guard:
+        condition: service_started
+      gateway:
+        condition: service_started
+    # The image's user (10402). Its groups: the guard socket's (to connect) and the gateway's 1000 (to read
+    # its token, 0640). It mounts nothing else those groups could reach.
+    user: "10402:10402"
+    group_add:
+      - "${MINDSTONE_GUARD_SOCKET_GID:?run install-stack.sh --agent-sandboxes}"
+      - "1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 0.5
+    environment:
+      MINDSTONE_MANAGER_HOST: 0.0.0.0
+      MINDSTONE_MANAGER_PORT: "8091"
+      MINDSTONE_MANAGER_TOKEN_FILE: /run/mindstone-manager/token
+      MINDSTONE_GUARD_SOCKET: /run/mindstone-guard/guard.sock
+      MINDSTONE_EGRESS_NETWORK_MAP: /run/mindstone-egress-map/networks.json
+      MINDSTONE_SANDBOX_MEMORY: ${MINDSTONE_SANDBOX_MEMORY:-2g}
+      MINDSTONE_SANDBOX_CPUS: ${MINDSTONE_SANDBOX_CPUS:-2}
+      MINDSTONE_SANDBOX_PIDS: ${MINDSTONE_SANDBOX_PIDS:-512}
+      MINDSTONE_SANDBOX_WORKSPACE_SIZE: ${MINDSTONE_SANDBOX_WORKSPACE_SIZE:-1g}
+      MINDSTONE_SANDBOX_SCRATCH_SIZE: ${MINDSTONE_SANDBOX_SCRATCH_SIZE:-1g}
+      MINDSTONE_SANDBOX_MAX_RUNNING: ${MINDSTONE_SANDBOX_MAX_RUNNING:-16}
+      # Set by the installer only when the host approved a project folder (with MINDSTONE_PROJECT_DIR).
+      MINDSTONE_PROJECT_AGENT: ${MINDSTONE_PROJECT_AGENT:-}
+    networks: [sandbox-control]
+    volumes:
+      # Read-only, and never copied into: it can connect to the guard's socket, not replace or link in it.
+      - type: volume
+        source: guard-socket
+        target: /run/mindstone-guard
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: manager-token
+        target: /run/mindstone-manager
+        read_only: true
+        volume:
+          nocopy: true
+      - egress-networks:/run/mindstone-egress-map
+
+  gateway:
+    labels:
+      com.mindstone.stack: ${MINDSTONE_INSTALL_ID:?run install-stack.sh --agent-sandboxes}
+      com.mindstone.stack.role: gateway
+    environment:
+      MINDSTONE_SANDBOX_MANAGER_URL: http://sandbox-manager:8091
+      MINDSTONE_SANDBOX_MANAGER_TOKEN_FILE: /run/mindstone-manager/token
+      MINDSTONE_EGRESS_NETWORK_MAP: /run/mindstone-egress-map/networks.json
+      MINDSTONE_SANDBOX_MEMORY: ${MINDSTONE_SANDBOX_MEMORY:-2g}
+      MINDSTONE_SANDBOX_CPUS: ${MINDSTONE_SANDBOX_CPUS:-2}
+      MINDSTONE_SANDBOX_PIDS: ${MINDSTONE_SANDBOX_PIDS:-512}
+      MINDSTONE_SANDBOX_WORKSPACE_SIZE: ${MINDSTONE_SANDBOX_WORKSPACE_SIZE:-1g}
+      MINDSTONE_SANDBOX_MAX_RUNNING: ${MINDSTONE_SANDBOX_MAX_RUNNING:-16}
+      MINDSTONE_PROJECT_AGENT: ${MINDSTONE_PROJECT_AGENT:-}
+    networks: [app, sandbox-control]
+    volumes:
+      # The manager's token: written here by the entrypoint (0640, group 1000), read-only in the manager.
+      - manager-token:/run/mindstone-manager
+      # The network map, for doctor's check: read-only here, written by the manager. Every image makes this folder as
+      # the manager's (10402), so whichever service mounts the volume first leaves it writable by the manager.
+      - egress-networks:/run/mindstone-egress-map:ro
+
+  egress:
+    labels:
+      com.mindstone.stack: ${MINDSTONE_INSTALL_ID:?run install-stack.sh --agent-sandboxes}
+      com.mindstone.stack.role: egress
+    environment:
+      MINDSTONE_EGRESS_NETWORK_MAP: /run/mindstone-egress-map/networks.json
+    # The guard connects it to each sandbox's own network. An overlay can't take a service off compose.yml's networks, so
+    # it stays on `sandbox` too, where nothing else runs now (the proxy refuses a network its map doesn't list, R17).
+    networks: [outbound]
+    volumes:
+      - egress-networks:/run/mindstone-egress-map:ro
+
+networks:
+  # The gateway and the manager only. Internal: no route out.
+  sandbox-control:
+    internal: true
+
+volumes:
+  # The guard's socket. No labels: the guard's orphan sweep removes any volume labeled for this install.
+  guard-socket:
+  manager-token:
+  egress-networks:

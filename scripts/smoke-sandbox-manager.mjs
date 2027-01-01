@@ -804,7 +804,10 @@ try {
   check("G8", "its entrypoint is node on the manager, in exec form (no shell), with no CMD", /^ENTRYPOINT \["node", "--disallow-code-generation-from-strings", "\/app\/control\/manager\.mjs"\]\s*$/m.test(dockerfile) && !/^CMD\b/m.test(dockerfile), (dockerfile.match(/^(ENTRYPOINT|CMD).*$/gm) ?? []).join(" | "));
   const copies = (dockerfile.match(/^COPY .*$/gm) ?? []).join(" | ");
   check("G8", "it copies only the manager, the guard's helpers, the contract and its schemas", /^COPY sandbox\/control\/manager\.mjs sandbox\/control\/guard\.mjs sandbox\/control\/contract\.mjs sandbox\/control\/guard-rpc\.schema\.json sandbox\/control\/engine-requests\.schema\.json \/app\/control\/\s*$/.test(copies), copies);
-  check("G8", "it installs nothing and exposes no engine socket", !/^RUN\b/m.test(dockerfile) && !/docker\.sock/.test(dockerfile), "");
+  // Its one RUN only makes the stack's volume roots (S5a): every command in it is `install -d`, so nothing is installed.
+  const runs = dockerfile.replace(/\\\n/g, " ").match(/^RUN .*$/gm) ?? [];
+  const onlyFolders = runs.every((line) => line.replace(/^RUN\s+/, "").split("&&").every((command) => /^\s*install -d( -[ogm] \S+)* \/run\/mindstone-[a-z-]+\s*$/.test(command)));
+  check("G8", "it installs nothing and exposes no engine socket (its only RUN makes the stack's volume roots with install -d)", runs.length <= 1 && onlyFolders && !/docker\.sock/.test(dockerfile), runs.join(" | "));
 } catch (error) {
   fail("MG", "the smoke stopped on an error", error.stack);
 } finally {

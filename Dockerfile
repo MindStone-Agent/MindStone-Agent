@@ -31,7 +31,9 @@ ENV PI_CODING_AGENT_DIR=/home/node/.pi/agent \
 RUN mkdir -p /home/node/.pi/agent /home/node/.pi-sessions /home/node/.mindstone-agent /home/node/.mindstone-sandbox /home/node/.mindstone-egress /home/node/.mindstone-skill-files \
   && chown -R node:node /workspace/MindStone-Agent /home/node/.pi /home/node/.pi-sessions /home/node/.mindstone-agent /home/node/.mindstone-sandbox /home/node/.mindstone-egress /home/node/.mindstone-skill-files \
   && chmod 700 /home/node/.mindstone-sandbox \
-  && chmod 755 /home/node/.mindstone-egress /home/node/.mindstone-skill-files
+  && chmod 755 /home/node/.mindstone-egress /home/node/.mindstone-skill-files \
+  && install -d -o node -g node -m 0750 /run/mindstone-manager \
+  && install -d -o 10402 -g 10402 -m 0755 /run/mindstone-egress-map
 USER node
 
 RUN cd vendor/pi && npm install && npm run build

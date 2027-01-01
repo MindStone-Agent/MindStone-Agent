@@ -145,6 +145,31 @@ if (sandboxTokenFile) {
   }
 }
 
+// The sandbox manager's token (#396, per-agent sandboxes), generated once into the volume the manager mounts read-only.
+// Set only by compose.agent-sandboxes.yml. The manager reads it through the gateway's group (its group_add), so on every
+// start the file is 640 and its folder 750, group the gateway's. Without it the gateway stays out of per-agent mode
+// and doctor says why.
+const managerTokenFile = (process.env.MINDSTONE_SANDBOX_MANAGER_TOKEN_FILE || "").trim();
+if (managerTokenFile) {
+  try {
+    let existing;
+    try { existing = fs.readFileSync(managerTokenFile, "utf8").trim(); } catch { existing = undefined; }
+    const tokenDir = path.dirname(managerTokenFile);
+    if (!existing || existing.length < 32) {
+      fs.mkdirSync(tokenDir, { recursive: true, mode: 0o750 });
+      writeAtomic(managerTokenFile, `${crypto.randomBytes(32).toString("hex")}\n`, 0o640);
+      console.log("[docker-gateway-entrypoint] generated the sandbox manager's token.");
+    }
+    const gid = process.getgid();
+    for (const [target, mode] of [[tokenDir, 0o750], [managerTokenFile, 0o640]]) {
+      if (fs.statSync(target).gid !== gid) fs.chownSync(target, -1, gid);
+      fs.chmodSync(target, mode);
+    }
+  } catch (error) {
+    console.error(`[docker-gateway-entrypoint] could not prepare the sandbox manager's token at ${managerTokenFile} (${error.message}); agents' sandboxes won't start until it can be written.`);
+  }
+}
+
 const before = JSON.stringify(config);
 const gateway = object(config.gateway);
 const http = object(gateway.http);

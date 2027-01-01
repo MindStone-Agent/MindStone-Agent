@@ -8,6 +8,13 @@
 FROM node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20
 WORKDIR /app/control
 COPY sandbox/control/manager.mjs sandbox/control/guard.mjs sandbox/control/contract.mjs sandbox/control/guard-rpc.schema.json sandbox/control/engine-requests.schema.json /app/control/
+# The volume roots the stack mounts here (#396 S5a). A named volume takes its first mounter's folder, so each is made
+# with its owner: the guard's socket folder (the guard's uid 65534, 0711: the manager, in the socket's group, can reach
+# the socket but never list, replace or link in the folder, G5), the network map (the manager's), and the manager
+# token's mount point (filled by the gateway). It only makes folders: nothing is installed.
+RUN install -d -o 65534 -g 65534 -m 0711 /run/mindstone-guard \
+  && install -d -o 10402 -g 10402 -m 0755 /run/mindstone-egress-map \
+  && install -d -m 0755 /run/mindstone-manager
 USER 10402:10402
 EXPOSE 8091
 ENTRYPOINT ["node", "--disallow-code-generation-from-strings", "/app/control/manager.mjs"]
