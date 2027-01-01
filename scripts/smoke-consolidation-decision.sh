@@ -74,7 +74,8 @@
 #        committed round2/ calibration records of its Definition, with its attempt marked (C17a); refused when they give
 #        another band (C17b), with no such records or one run of its digest (C17c), with records that aren't committed
 #        (C17d), and with a calibration run given twice (C17f); a file at the calibration path exempts nothing unless its
-#        sha256 is pinned and it is committed (C17e).
+#        sha256 is pinned and it is committed (C17e), and a committed, clean file there whose sha256 isn't pinned
+#        exempts nothing either (C17g).
 #   C18. A measured set runs once: a second run is refused, naming no case (C18a); an errored pass leaves no record but
 #        its attempt marker, so the rerun is refused (C18b); a held-out set outside the repository too, by case place
 #        (C18c); a reformatted, renamed copy of a set is the same set (C18d); a marker anywhere under
@@ -711,6 +712,18 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   const twiceTree = probeTree("probe-tree-run-twice", { records: [...bandRecords.pair, bandRecords.stale[0], { ...bandRecords.stale[0] }] });
   const twice = await measuredRun(["--set", CANONICAL_ACC.stale, "--record", ROUND2], twiceTree);
   if (!refusedBefore(twice) || !/bands-not-from-calibration: .* repeats a run already counted/.test(twice.out)) bad.push("C17f a calibration run given twice is refused: " + JSON.stringify({ code: twice.code, tail: twice.out.slice(-300) }));
+  // C17g. A file committed, clean, at the calibration path whose sha256 isn't pinned exempts nothing: it is a measured
+  // run, refused with no --record, and leaves no record or marker.
+  const committedTree = probeTree("probe-tree-committed-unpinned", { calibration: false });
+  fs.mkdirSync(path.join(committedTree, "scripts/calibration-sets"), { recursive: true });
+  fs.writeFileSync(path.join(committedTree, CANONICAL_CAL.pair), JSON.stringify(accepted.pair, null, 1));
+  gitIn(committedTree, "add", "scripts");
+  gitIn(committedTree, "commit", "-q", "-m", "unpinned calibration");
+  const committedClean = gitIn(committedTree, "status", "--porcelain", "--", "scripts") === "";
+  const committedRun = await measuredRun(["--set", CANONICAL_CAL.pair], committedTree);
+  const committedLeft = filesIn(path.join(committedTree, ROUND2)).filter((n) => !n.startsWith("calibration-") && n !== "README.md");
+  if (!committedClean || !refusedBefore(committedRun) || !/records with --record scripts\/measurements\/memory_consolidation\/round2/.test(committedRun.out) || committedLeft.length)
+    bad.push("C17g a committed, clean, unpinned file at the calibration path is a measured run: " + JSON.stringify({ committedClean, code: committedRun.code, tail: committedRun.out.slice(-300), committedLeft }));
 }
 
 // C12. The held-out mode of the set checker, on files outside the repository.
@@ -950,7 +963,7 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   expect("C15s due with no date, or in a recurrence, gives no end", [["The rent is due soon.", "2026-04-20", undefined], ["The rent is due on payday.", "2026-04-20", undefined],
     ["Rent is due on the 1st of every month.", "2026-04-20", undefined], ["The report is due on Friday each week.", "2026-04-20", undefined], ["Dues are paid monthly, due on 1 May 2026.", "2026-04-20", undefined],
     ["Yoga runs from Monday to Friday every week.", "2026-04-20", undefined], ["Closed this month and every August.", "2026-04-20", undefined], ["Due on arrival.", "2026-02-01", undefined], ["Due on the 3rd.", "2026-02-01", undefined],
-    ["Away from Monday to Friday.", "2026-04-20", undefined]]); // two weekday names mark a recurrence
+    ["Away from Monday to Friday.", "2026-04-20", undefined], ["Away from Monday until Friday.", "2026-06-01", undefined]]); // two weekday names mark a recurrence
   expect("C15d today and tomorrow after a marker", [["Off sick until tomorrow.", "2026-06-12", "2026-06-13"], ["In the office until today.", "2026-06-12", "2026-06-12"], ["Off until tomorrow.", "2026-12-31", "2027-01-01"]]);
   // Rule: ""this week" is the week of the written day ... weeks start on Monday"; next week is the week after it.
   expect("C15e this week and next week end on the Sunday of a Monday-based week", [["Working from home through this week.", "2026-06-15", "2026-06-21"], ["Working from home through this week.", "2026-06-17", "2026-06-21"], ["Working from home through this week.", "2026-06-21", "2026-06-21"],
@@ -982,17 +995,17 @@ const filesIn = (d) => fs.readdirSync(d).sort();
     ["Staying for the next ten days.", "2026-03-01", undefined], ["At the garage for the next 3 days.", "2026-09-04", undefined], ["House-sitting for the next three weeks.", "2026-06-08", undefined], ["On leave for the next three months.", "2026-01-05", undefined],
     ["The desk is booked for 3 days.", "2026-06-08", undefined], ["The desk is booked for 2 weeks.", "2026-06-08", undefined], ["The owner has been vegetarian for three months.", "2026-01-05", undefined], ["The owner lived in Lisbon for 5 months.", "2026-01-05", undefined],
     ["The owner was ill for 2 weeks in March.", "2026-05-05", undefined], ["The owner has worked at Heron for 12 months.", "2026-01-05", undefined], ["The owner took leave for 3 days last month.", "2026-05-05", undefined], ["The owner trains for 5 days a week.", "2026-01-05", undefined],
-    ["The owner stayed for 3 nights.", "2026-01-05", undefined],
+    ["The owner stayed for 3 nights.", "2026-01-05", undefined], ["On leave for the next 2 months.", "2026-12-31", undefined],
   ]);
   // A bare relative period, with no end marker before it, gives no end.
   expect("C15w a bare period with no end marker gives no end", [
-    ["Closed this week.", "2026-06-01", undefined], ["Closed this month.", "2026-02-09", undefined], ["Back tomorrow.", "2026-06-12", undefined], ["Working from home this week.", "2026-06-15", undefined], ["Away next week.", "2026-06-15", undefined],
+    ["Closed this week.", "2026-06-01", undefined], ["Closed this month.", "2026-02-09", undefined], ["Back tomorrow.", "2026-06-01", undefined], ["Working from home this week.", "2026-06-15", undefined], ["Away next week.", "2026-06-15", undefined],
     ["Tomorrow the owner flies to Oslo.", "2026-06-01", undefined], ["This week the owner works from home.", "2026-06-01", undefined], ["This month the office is closed.", "2026-02-09", undefined],
     ["The owner joined the gym this month.", "2026-02-09", undefined], ["The owner has had a cold this week.", "2026-06-01", undefined], ["The owner sends this month's report to finance.", "2026-02-09", undefined],
   ]);
   // A marker followed by anything but a date token gives no end.
   expect("C15x a marker followed by no date token gives no end", [
-    ["Out until next Friday.", "2026-06-12", undefined], ["On call until next Monday.", "2026-09-08", undefined], ["Staying until the end of the month.", "2026-08-10", undefined], ["Closed until the end of this month.", "2028-02-03", undefined],
+    ["Out until next Friday.", "2026-06-12", undefined], ["On call until next Monday.", "2026-09-08", undefined], ["Staying until the end of the month.", "2026-08-10", undefined], ["Closed until the end of this month.", "2028-02-03", undefined], ["Closed until the end of this month.", "2026-12-10", undefined],
     ["Busy until 9:30.", "2026-02-01", undefined], ["Away until further notice.", "2026-02-01", undefined],
   ]);
   // A date or weekday with no end marker right before it gives no end (an event's date among them).
