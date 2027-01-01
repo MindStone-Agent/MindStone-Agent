@@ -741,7 +741,7 @@ source_mutant G4 confinement "(G3) the tools are told the folder is the develope
 source_mutant E1 stack "640" scripts/docker-gateway-entrypoint.sh '    for (const [target, mode] of [[tokenDir, 0o750], [sandboxTokenFile, 0o640]]) {' '    for (const [target, mode] of [[tokenDir, 0o700], [sandboxTokenFile, 0o600]]) {'
 # Only where this user has a second group to put the token in.
 if [[ "$(id -G | wc -w | tr -d ' ')" -gt 1 ]]; then
-  source_mutant E2 stack "gateway's group again" scripts/docker-gateway-entrypoint.sh '      if (fs.statSync(target).gid !== gid) fs.chownSync(target, -1, gid);' '      void gid;'
+  source_mutant E2 stack "gateway's group again" scripts/docker-gateway-entrypoint.sh $'    for (const [target, mode] of [[tokenDir, 0o750], [sandboxTokenFile, 0o640]]) {\n      if (fs.statSync(target).gid !== gid) fs.chownSync(target, -1, gid);' $'    for (const [target, mode] of [[tokenDir, 0o750], [sandboxTokenFile, 0o640]]) {\n      void gid;'
 fi
 
 # === The doctor: the project lines' severity ==========================================================================
