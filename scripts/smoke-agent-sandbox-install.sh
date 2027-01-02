@@ -536,7 +536,7 @@ nothing_built() { ! grep -qE "^docker compose .* (build|up)( |$)" "${CALLS}"; }
 # among them) and the gateway's build from the stack's own files, each without compose.override.yml on purpose (their
 # own rows: G11BASE, G11ORDER), and the build rollback's two image-name reads (one of them without it, for that build).
 files_order() { grep "^docker compose --project-directory " "${CALLS}" | grep -v -- " --profile ollama .*config --format json" | grep -vE -- " (build gateway|config --format json --no-env-resolution) [|] shell:" | sed 's/ | shell:.*//' | while IFS= read -r line; do
-  printf '%s\n' "$(grep -o -- "-f [^ ]*" <<<"${line}" | sed 's/^-f //' | xargs -n1 basename | tr '\n' ' ')"; done | sort -u; }
+  printf '%s\n' "$(grep -o -- "-f [^ ]*" <<<"${line}" | sed 's/^-f //' | xargs -n1 basename | tr '\n' ' ')"; done | sort -u || true; }
 # The project folder's refusals (#618's project_refuse texts): per-agent sandboxes have their own words.
 no_project_words() { [[ "${out}" != *"Refusing "* && "${out}" != *"the folder's ownership can't be set safely"* && "${out}" != *"the sandbox needs Linux containers"* && "${out}" != *"with a project folder"* && "${out}" != *"where this path isn't this folder"* ]]; }
 has_obj() { grep -q "^$1 $2 " "${OBJS}"; }
@@ -709,7 +709,7 @@ STUB_RM_FAIL=sbxp run "${PA}" --project-agent tester
 d4p_rc="${rc}"; d4p_mark="$(value "${PA}" MINDSTONE_AGENT_PROJECT_RESET_PENDING)"; d4p_agent="$(value "${PA}" MINDSTONE_PROJECT_AGENT)"
 check D4 "a reset whose docker rm fails: the run fails, and .env keeps the new approval with the mark" '[[ "${d4p_rc}" != 0 && "${d4p_mark}" == 1 && "${d4p_agent}" == tester ]] && has_obj container sbxp'
 run "${PA}"
-DIAG="rc ${rc}; $(grep -E "^docker (rm|network rm|stop)|stop sandbox-manager" "${CALLS}" | head -n 8)"
+DIAG="rc ${rc}; $(grep -E "^docker (rm|network rm|stop)|stop sandbox-manager" "${CALLS}" | head -n 8 || true)"
 check D4 "a plain re-run after a failed reset removes the old project sandbox, then drops the mark" '[[ "${rc}" == 0 ]] && in_order "${RX_STOPCTL}" "^docker rm -f sbxp$" "${RX_UP}" && ! has_obj container sbxp && ! has_key "${PA}" MINDSTONE_AGENT_PROJECT_RESET_PENDING && has_obj container sbxn'
 DIAG=""
 
@@ -750,7 +750,7 @@ echo "== (OVR) a compose.override.yml on a per-agent install: refused =="
 ovr_before="$(file_sha "${PA}/.env")"
 printf 'services:\n  console:\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n' >"${PA}/compose.override.yml" 2>/dev/null || true
 run "${PA}"
-DIAG="rc ${rc}; $(grep -F "compose.override.yml" <<<"${out}" | head -n 3)"$'\n'"override reads: $(grep -E "^docker compose .*/compose\.override\.yml" "${CALLS}" | sed 's/ | shell:.*//' | head -n 3)"
+DIAG="rc ${rc}; $(grep -F "compose.override.yml" <<<"${out}" | head -n 3 || true)"$'\n'"override reads: $(grep -E "^docker compose .*/compose\.override\.yml" "${CALLS}" | sed 's/ | shell:.*//' | head -n 3 || true)"
 check OVR "a per-agent re-run (the stored key) with a compose.override.yml: refused with the exact text, rc non-zero, .env byte for byte, nothing built, and no docker compose call reads the override" '[[ "${rc}" != 0 && "${out}" == *"${T_OVR}"* && "$(file_sha "${PA}/.env")" == "${ovr_before}" && -f "${PA}/compose.override.yml" ]] && nothing_built && no_override_read'
 DIAG=""
 rm -f "${PA}/compose.override.yml"
@@ -768,7 +768,7 @@ echo "== (G11) the compose files' check refuses, and fails closed =="
 env_put "${PA}" MINDSTONE_MONGO_DATA /var/lib/docker
 g11_before="$(file_sha "${PA}/.env")"
 run "${PA}"
-DIAG="rc ${rc}; $(grep -F "G11" <<<"${out}" | head -n 3)"
+DIAG="rc ${rc}; $(grep -F "G11" <<<"${out}" | head -n 3 || true)"
 check G11 "a .env value that binds the engine's data (MINDSTONE_MONGO_DATA=/var/lib/docker): refused before the stack's build and up, naming the rule, the service and the path" '[[ "${rc}" != 0 && "${out}" == *"the stack'"'"'s compose files break the engine guard'"'"'s boundary, so the stack wasn'"'"'t built or started (G11): "* && "${out}" == *"G9, nothing else reaches the engine, the host or the guard'"'"'s and the manager'"'"'s namespaces: mongodb binds /var/lib/docker."* ]] && called "${RX_G11}" && ! called "${RX_BUILD}" && ! called "${RX_UP}"'
 DIAG=""
 check G11 "and .env is put back byte for byte" '[[ "$(file_sha "${PA}/.env")" == "${g11_before}" ]]'
@@ -837,7 +837,7 @@ check G11 "a shared install: G11's checker doesn't run" '[[ "${rc}" == 0 ]] && !
 # (OVR) The same override in shared mode still works: a plain re-run of the shared install uses it.
 printf '%s' "${OVR_HARMLESS}" >"${SH}/compose.override.yml"
 run "${SH}"
-DIAG="rc ${rc}; $(grep -E " build [|]| up -d --remove-orphans [|]" "${CALLS}" | sed 's/ | shell:.*//' | head -n 3)"
+DIAG="rc ${rc}; $(grep -E " build [|]| up -d --remove-orphans [|]" "${CALLS}" | sed 's/ | shell:.*//' | head -n 3 || true)"
 check OVR "a shared install's re-run with a compose.override.yml: rc 0, the stack's build and up read the override, no overlay, no refusal" '[[ "${rc}" == 0 && "${out}" != *"${T_OVR}"* && "${out}" != *"${T_FALL}"* ]] && override_in_build_up && ! called "compose.agent-sandboxes.yml" && ! has_key "${SH}" MINDSTONE_AGENT_SANDBOXES'
 DIAG=""
 rm -f "${SH}/compose.override.yml"
@@ -951,7 +951,7 @@ check IN8 "without a project folder: refused, changing nothing" '[[ "${rc}" != 0
 # rollback is armed, so a run that then fails (its build) says so instead of "as they were".
 seed "${PB}" "${PB_ID}"
 STUB_BUILD_FAILS=1 run "${PB}" --no-agent-sandboxes
-DIAG="rc ${rc}; $(grep -E "as they were" <<<"${out}" | head -n 2)"
+DIAG="rc ${rc}; $(grep -E "as they were" <<<"${out}" | head -n 2 || true)"
 check IN6 "--no-agent-sandboxes on a per-agent install whose build fails: the rollback says the sweep already removed the sandboxes and stopped the guard and the manager" '[[ "${rc}" != 0 && "${out}" == *"Nothing was stopped or started: the stack'"'"'s images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run, except that --no-agent-sandboxes already removed this install'"'"'s sandboxes and stopped the engine guard and the sandbox manager; run this again to finish."* && "$(value "${PB}" MINDSTONE_AGENT_SANDBOXES)" == 1 ]] && ! has_obj container sbxp'
 DIAG=""
 guard_gid_pb="$(value "${PB}" MINDSTONE_GUARD_SOCKET_GID)"; socket_gid_pb="$(value "${PB}" MINDSTONE_DOCKER_SOCKET_GID)"
@@ -1000,7 +1000,7 @@ out_pc="${out}"
 # mode only, the three that say compose.override.yml isn't used.
 T_CUSTOMISE="  Customise:  put your changes in ${PC}/compose.override.yml (never overwritten)"
 T_CUSTOMISE_PA="  Customise:  with per-agent sandboxes, compose.override.yml isn't used: the installer refuses"$'\n'"              to run while one exists. Change settings with the installer's options, or keep"$'\n'"              an override with the shared sandbox (--no-agent-sandboxes)."
-DIAG="$(grep -A3 -F "Customise:" <<<"${out}")"
+DIAG="$(grep -A3 -F "Customise:" <<<"${out}" || true)"
 check C3 "the per-agent summary's Customise lines say compose.override.yml isn't used with per-agent sandboxes, word for word" '[[ "${rc}" == 0 && "${out##*MindStone is running.}" == *"${T_CUSTOMISE_PA}"* ]]'
 DIAG=""
 # resolved CMD: CMD as printed, its docker compose action replaced by config --format json, run through the real docker
@@ -1121,7 +1121,7 @@ echo "== (OVR) (IN5) (C3) a compose.override.yml already in a fresh folder (FO, 
 FO="${S}/fo"
 fresh_override "${FO}"
 run "${FO}"
-DIAG="rc ${rc}; $(grep -F "Per-agent sandboxes" <<<"${out}" | head -n 3)"$'\n'"files: $(files_order)"
+DIAG="rc ${rc}; $(grep -F "Per-agent sandboxes" <<<"${out}" | head -n 3 || true)"$'\n'"files: $(files_order)"
 check OVR "a fresh install's default with a compose.override.yml already there: the shared sandbox, with the exact warning, the override in every compose call, MINDSTONE_AGENT_SANDBOXES not written" '[[ "${rc}" == 0 && "${out}" == *"${T_FALL}${T_OVR_REASON} (${T_NATIVE_SHOWN})."* && "${out}" != *"${T_OVR}"* && "$(files_order)" == "compose.yml compose.override.yml " && ! -e "${FO}/compose.agent-sandboxes.yml" ]] && ! has_key "${FO}" MINDSTONE_AGENT_SANDBOXES && ! has_key "${FO}" MINDSTONE_AGENT_SANDBOXES_FRESH && ! called "compose.agent-sandboxes.yml" && override_in_build_up && verdict_is "${FO}" accepted'
 DIAG=""
 # --no-agent-sandboxes with an override on a fresh folder: compose.yml then the override in every compose call.
@@ -1132,7 +1132,7 @@ out_pd="${out}"
 DIAG="rc ${rc}; files: $(files_order)"
 check IN5 "shared mode (--no-agent-sandboxes) with compose.override.yml: every compose call reads compose.yml then the override, and no overlay" '[[ "${rc}" == 0 && "$(files_order)" == "compose.yml compose.override.yml " && ! -e "${PD}/compose.agent-sandboxes.yml" ]] && ! called "compose.agent-sandboxes.yml" && override_in_build_up'
 T_CUSTOMISE_SHARED="  Customise:  put your changes in ${PD}/compose.override.yml (never overwritten)"$'\n'
-DIAG="$(grep -A3 -F "Customise:" <<<"${out_pd}")"
+DIAG="$(grep -A3 -F "Customise:" <<<"${out_pd}" || true)"
 check C3 "the shared summary's Customise line, word for word, without the per-agent lines" '[[ "${out_pd##*MindStone is running.}" == *"${T_CUSTOMISE_SHARED}"* && "${out_pd}" != *"With per-agent sandboxes, compose.override.yml isn'"'"'t used"* ]]'
 DIAG=""
 
@@ -1143,7 +1143,7 @@ out_c4a="${out}"
 check C4 "a fresh per-agent run stopped after the build (the Users' agents step failed): .env is put back with the decision recorded, per-agent" '[[ "${rc}" != 0 && "$(value "${C4A}" MINDSTONE_AGENT_SANDBOXES_FRESH)" == per-agent ]] && ! has_key "${C4A}" MINDSTONE_AGENT_SANDBOXES'
 check C4 "and the gateway's volume now holds a config" '[[ -f "${VOLROOT}/ms-c4a_gateway-runtime/data/config.json" ]]'
 # That stop is after the build, so the images' rollback (rollback_refused_build) runs and says so, with the kept record.
-DIAG="$(grep -E "as they were|couldn't be (put back|taken off)" <<<"${out_c4a}" | head -n 4)"
+DIAG="$(grep -E "as they were|couldn't be (put back|taken off)" <<<"${out_c4a}" | head -n 4 || true)"
 check C4 "the failed run's message says .env is as it was except the kept per-agent decision" '[[ "${out_c4a}" == *"Nothing was stopped or started: the stack'"'"'s images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run (except MINDSTONE_AGENT_SANDBOXES_FRESH=per-agent, kept in .env so the next run sets up the same)."* ]]'
 DIAG=""
 run "${C4A}"
@@ -1152,7 +1152,7 @@ check C4 "and the record is removed once the install completes" '! has_key "${C4
 # The explicit --no-agent-sandboxes on a fresh install is a decision too (the review's C4 finding): recorded as shared.
 C4N="${S}/c4n"
 STUB_APPLY_FAILS=1 run "${C4N}" --no-agent-sandboxes --users-agents on
-DIAG="$(grep -E "as they were" <<<"${out}" | head -n 2)"
+DIAG="$(grep -E "as they were" <<<"${out}" | head -n 2 || true)"
 check C4 "a fresh run that stops with --no-agent-sandboxes records shared, the flag's decision, and says so" '[[ "${rc}" != 0 && "$(value "${C4N}" MINDSTONE_AGENT_SANDBOXES_FRESH)" == shared && "${out}" == *"as they were before this run (except MINDSTONE_AGENT_SANDBOXES_FRESH=shared, kept in .env so the next run sets up the same)."* ]]'
 DIAG=""
 C4S="${S}/c4s"
@@ -1189,7 +1189,7 @@ check C4 "an unknown fresh state (a volume and no gateway image to read it with)
 C4K="${S}/c4k"
 mkdir -p "${VOLROOT}/ms-c4k_gateway-runtime/data"; echo '{}' >"${VOLROOT}/ms-c4k_gateway-runtime/data/config.json"
 STUB_BUILD_FAILS=1 run "${C4K}" --no-agent-sandboxes
-DIAG="rc ${rc}; record $(value "${C4K}" MINDSTONE_AGENT_SANDBOXES_FRESH); $(grep -E "as they were" <<<"${out}" | head -n 2)"
+DIAG="rc ${rc}; record $(value "${C4K}" MINDSTONE_AGENT_SANDBOXES_FRESH); $(grep -E "as they were" <<<"${out}" | head -n 2 || true)"
 check C4 "an unknown fresh state with --no-agent-sandboxes, a run that fails at the build: the flag's decision is recorded as shared, and said" '[[ "${rc}" != 0 && "$(value "${C4K}" MINDSTONE_AGENT_SANDBOXES_FRESH)" == shared && "${out}" == *"(except MINDSTONE_AGENT_SANDBOXES_FRESH=shared, kept in .env so the next run sets up the same)."* ]]'
 DIAG=""
 

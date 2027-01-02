@@ -18,6 +18,9 @@
 # (the smoke binds no port, and each run has its own folders).
 # MUTATION_ANCHORS_ONLY=1 (npm run check:mutation-anchors): runs no smoke; only the anchor check.
 set -euo pipefail
+# first_fail LOG: the log's first FAIL line, or, when a smoke stopped without one, its last lines (under pipefail a grep
+# that finds nothing would otherwise end this check without a word).
+first_fail() { grep -m1 -E '^FAIL' "$1" | cut -c1-160 || { printf 'no FAIL line; it ends: '; tail -n 3 "$1" | tr '\n' ' ' | cut -c1-300; }; }
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-sandbox-install-mutation.XXXXXX")"
@@ -316,7 +319,7 @@ run_smoke() { local log="$1" rc=0; shift; env "$@" bash "${SMOKE}" </dev/null >"
 base_rc="$(run_smoke "${WORK}/base.log")"
 if [[ "${base_rc}" == 2 ]]; then echo "Agent sandbox install mutation check can't run here: $(grep -m1 '^SKIP' "${WORK}/base.log" || tail -n 1 "${WORK}/base.log")"; exit 2; fi
 if [[ "${base_rc}" != 0 ]] || ! grep -qF "${FINAL}" "${WORK}/base.log"; then
-  echo "the unmutated files fail the smoke (exit ${base_rc}):"; grep -E '^FAIL' "${WORK}/base.log" | head -20; tail -5 "${WORK}/base.log"; exit 1
+  echo "the unmutated files fail the smoke (exit ${base_rc}):"; grep -E '^FAIL' "${WORK}/base.log" | head -20 || true; tail -5 "${WORK}/base.log"; exit 1
 fi
 echo "unmutated files: the smoke passes ($(grep -F "${FINAL}" "${WORK}/base.log"))"
 if grep -q '^skip ' "${WORK}/base.log"; then
@@ -336,7 +339,7 @@ mutate() {
   if [[ "${rc}" == 0 ]]; then echo "SURVIVED" >"${WORK}/verdict-$1"
   elif ! grep -qF "check(s) failed," "${log}"; then echo "NOT KILLED: the smoke stopped before its end (exit ${rc}): $(tail -n 2 "${log}" | tr '\n' ' ' | cut -c1-200)" >"${WORK}/verdict-$1"
   elif grep -qF -- "${M_EXPECT[$1]}" "${log}"; then echo "killed" >"${WORK}/verdict-$1"
-  else echo "NOT KILLED BY NAME: wanted \"${M_EXPECT[$1]}\", first failure: $(grep -m1 -E '^FAIL' "${log}" | cut -c1-160)" >"${WORK}/verdict-$1"
+  else echo "NOT KILLED BY NAME: wanted \"${M_EXPECT[$1]}\", first failure: $(first_fail "${log}")" >"${WORK}/verdict-$1"
   fi
 }
 

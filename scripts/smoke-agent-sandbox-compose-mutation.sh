@@ -12,6 +12,9 @@
 # that kills fewer; a run of none, or one that kills none, fails.
 # MUTATION_ANCHORS_ONLY=1 (npm run check:mutation-anchors): runs no smoke; only the anchor check.
 set -euo pipefail
+# first_fail LOG: the log's first FAIL line, or, when a smoke stopped without one, its last lines (under pipefail a grep
+# that finds nothing would otherwise end this check without a word).
+first_fail() { grep -m1 -E '^FAIL' "$1" | cut -c1-160 || { printf 'no FAIL line; it ends: '; tail -n 3 "$1" | tr '\n' ' ' | cut -c1-300; }; }
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-sandbox-compose-mutation.XXXXXX")"
@@ -192,7 +195,7 @@ run_smoke() {
 copy_tree
 if ! run_smoke; then
   if [[ ${smoke_rc} -eq 2 ]]; then echo "Agent sandbox compose mutation check can't run here: $(head -3 "${WORK}/smoke.log" | tr '\n' ' ')"; exit 2; fi
-  echo "the unmutated copy fails the smoke (exit ${smoke_rc}):"; grep -E '^FAIL' "${WORK}/smoke.log" | head -20; tail -5 "${WORK}/smoke.log"; exit 1
+  echo "the unmutated copy fails the smoke (exit ${smoke_rc}):"; grep -E '^FAIL' "${WORK}/smoke.log" | head -20 || true; tail -5 "${WORK}/smoke.log"; exit 1
 fi
 echo "unmutated copy: the smoke passes"
 
@@ -216,8 +219,8 @@ while IFS='|' read -r name expect file find replace; do
     killed=$((killed + 1))
     echo "killed: ${name} [${expect}]"
   else
-    wrong+=("${name}: wanted \"${expect}\", first failure: $(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160)")
-    echo "NOT KILLED BY NAME: ${name} (first failure: $(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-160); exit ${smoke_rc})"
+    wrong+=("${name}: wanted \"${expect}\", first failure: $(first_fail "${WORK}/smoke.log")")
+    echo "NOT KILLED BY NAME: ${name} (first failure: $(first_fail "${WORK}/smoke.log"); exit ${smoke_rc})"
   fi
 done <<<"${MUTANTS}"
 
