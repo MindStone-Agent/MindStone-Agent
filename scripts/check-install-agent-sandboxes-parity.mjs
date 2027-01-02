@@ -150,7 +150,9 @@ function checks(sh, ps, doc = DOC) {
   // The main body's first use of docker of either kind: looking it up, or running it through Invoke-Native (the helper
   // functions above the main body run docker too, so the search starts at the body's first statement).
   const bodyAt = ps.indexOf("        if ($Help) {");
-  const dockerAt = bodyAt < 0 ? -1 : Math.min(...["Get-Command docker", "Invoke-Native -FilePath $S.Docker"].map((n) => ps.indexOf(n, bodyAt)).filter((i) => i >= 0));
+  // No docker use found in the main body fails the row (-1), as the old needle did: Math.min() of nothing is Infinity.
+  const dockerHits = bodyAt < 0 ? [] : ["Get-Command docker", "Invoke-Native -FilePath $S.Docker"].map((n) => ps.indexOf(n, bodyAt)).filter((i) => i >= 0);
+  const dockerAt = dockerHits.length ? Math.min(...dockerHits) : -1;
   add("A6: C8b's check comes once .env can be read, before the stored-project refusal and before docker is first looked up", count(ps, C8B_CHECK) === 1 && envAt >= 0 && envAt < c8bAt && c8bAt < storedAt && c8bAt < dockerAt);
 
   // The flags (A4, A5).
@@ -215,6 +217,7 @@ if (process.argv.includes("--selftest")) {
     ["ps", "C8b after the stored-project refusal", (s) => s.replace(C8B_CHECK, "").replace("run with -NoProject to remove it.\"\n        }\n", `run with -NoProject to remove it."\n        }\n${C8B_CHECK}`), "A6: C8b's check comes once .env can be read"],
     ["ps", "C8b after docker", (s) => s.replace(C8B_CHECK, "").replace("        if ($WithUpdater) {\n", `${C8B_CHECK}        if ($WithUpdater) {\n`), "A6: C8b's check comes once .env can be read"],
     ["ps", "-AgentSandboxes refused after docker", (s) => s.replace("        if ($AgentSandboxes) { Exit-Install (Get-AgentSandboxesRefusal '-AgentSandboxes') }\n", "").replace("        if ($WithUpdater) {\n", "        if ($AgentSandboxes) { Exit-Install (Get-AgentSandboxesRefusal '-AgentSandboxes') }\n        if ($WithUpdater) {\n"), "A4: the ps1 declares"],
+    ["ps", "no docker use found in the main body", (s) => s.replaceAll("Get-Command docker", "Get-Command -Name docker").replaceAll("Invoke-Native -FilePath $S.Docker", "Invoke-Native -FilePath ($S.Docker)"), "A6: C8b's check comes once .env can be read"],
     ["ps", "docker run before C8b", (s) => s.replace(C8B_CHECK, `        $null = Invoke-Native -FilePath $S.Docker -ArgumentList @('info') -Capture\n${C8B_CHECK}`), "A6: C8b's check comes once .env can be read"],
     ["ps", "an environment form through Test-TruthyEnv", (s) => s.replace(C8B_CHECK, `${C8B_CHECK}        if (Test-TruthyEnv 'MINDSTONE_NO_AGENT_SANDBOXES') { $NoAgentSandboxes = $true }\n`), "A4: the ps1 declares"],
     ["ps", "C8b's text reassigned later", (s) => s.replace(C8B_CHECK, `        $AgentSandboxesStored = 'This folder is install-stack.sh''s.'\n${C8B_CHECK}`), "C8b: the ps1's $AgentSandboxesStored"],
