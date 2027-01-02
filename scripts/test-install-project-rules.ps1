@@ -219,7 +219,7 @@ $Utf8NoBom = New-Object System.Text.UTF8Encoding $false
 $untested = "per-agent sandboxes haven't been tested on this engine yet"
 $ps1NotHere = "install-stack.ps1 doesn't set up per-agent sandboxes; on macOS and Linux install-stack.sh does"
 $storedText = 'This folder was set up with per-agent sandboxes by install-stack.sh. Manage it with install-stack.sh, or remove them with install-stack.sh --no-agent-sandboxes.'
-$comboText = "-Uninstall can't be combined with -AgentSandboxes, -NoAgentSandboxes or -ProjectAgent (this installer never sets up per-agent sandboxes)."
+$comboText = "-Uninstall (or MINDSTONE_UNINSTALL=1) can't be combined with -AgentSandboxes, -NoAgentSandboxes or -ProjectAgent (this installer never sets up per-agent sandboxes)."
 $nothingText = "[MindStone] -NoAgentSandboxes: per-agent sandboxes aren't set up here, so there is nothing to remove."
 $hostReason = $ps1NotHere
 if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $hostReason = $untested }

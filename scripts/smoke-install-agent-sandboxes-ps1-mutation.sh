@@ -247,7 +247,7 @@ for i in "${!M_NAMES[@]}"; do
     result="BROKEN: the edit changed nothing"
   else
     rc="$(run_test "${WORK}/test-${i}.log" "${copy}")"
-    if [[ "${rc}" == 0 ]]; then result="SURVIVED"; else result="$(verdict "${WORK}/test-${i}.log" "${M_EXPECT[i]}")"; fi
+    if [[ "${rc}" == 0 ]]; then result="SURVIVED"; else result="$(verdict "${WORK}/test-${i}.log" "${M_EXPECT[i]}")" || result="NOT KILLED: the verdict couldn't be read from the test's log"; fi
   fi
   if [[ "${result}" == killed ]]; then
     killed=$((killed + 1)); echo "killed: ${M_NAMES[i]} [FAIL: ${M_EXPECT[i]}]"

@@ -218,8 +218,9 @@ Options:
   -AgentSandboxes     Per-agent sandboxes (#396). Not available here: this installer never
                       sets them up (on macOS and Linux, install-stack.sh does). Refused,
                       and the install keeps the shared sandbox
-  -NoAgentSandboxes   Accepted; there is nothing to remove. A folder install-stack.sh set up
-                      with per-agent sandboxes is refused: manage it with install-stack.sh
+  -NoAgentSandboxes   Accepted; there is nothing to remove. Refused with -Uninstall, and a
+                      folder install-stack.sh set up with per-agent sandboxes is refused:
+                      manage it with install-stack.sh
   -ProjectAgent ID    The agent that gets the project folder with per-agent sandboxes:
                       refused, as -AgentSandboxes is
   -Uninstall          Stop and remove the stack's containers. Data is kept; a project
@@ -1737,7 +1738,7 @@ try {
         # the install folder or docker. Each with -Uninstall (or MINDSTONE_UNINSTALL=1) is refused first; then -AgentSandboxes
         # and -ProjectAgent, with this host's reason. -NoAgentSandboxes is settled once .env can be read, below.
         if (($Uninstall -or (Test-TruthyEnv 'MINDSTONE_UNINSTALL')) -and ($AgentSandboxes -or $NoAgentSandboxes -or $PSBoundParameters.ContainsKey('ProjectAgent'))) {
-            Exit-Install "-Uninstall can't be combined with -AgentSandboxes, -NoAgentSandboxes or -ProjectAgent (this installer never sets up per-agent sandboxes)."
+            Exit-Install "-Uninstall (or MINDSTONE_UNINSTALL=1) can't be combined with -AgentSandboxes, -NoAgentSandboxes or -ProjectAgent (this installer never sets up per-agent sandboxes)."
         }
         if ($AgentSandboxes) { Exit-Install (Get-AgentSandboxesRefusal '-AgentSandboxes') }
         if ($PSBoundParameters.ContainsKey('ProjectAgent')) { Exit-Install (Get-AgentSandboxesRefusal '-ProjectAgent') }

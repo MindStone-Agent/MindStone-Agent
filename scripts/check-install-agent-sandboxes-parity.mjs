@@ -24,7 +24,19 @@ const C8B = "This folder was set up with per-agent sandboxes by install-stack.sh
 // The verdict keys the ps1 writes; it clears the sh's other five.
 const WRITTEN = ["MINDSTONE_ENGINE_CLASS", "MINDSTONE_ENGINE_VERDICT", "MINDSTONE_ENGINE_RECORDED_AT"];
 const FALLBACK = "Per-agent sandboxes aren't set up, so this install uses the shared sandbox: ";
-const C8B_CHECK = "        if (Test-AgentSandboxesStored $S.EnvFile) { Exit-Install $AgentSandboxesStored }\n";
+// The comparisons that read both installers (by the start of their names): each needs a selftest break on each side.
+const READS_BOTH = [
+  "E: ",
+  "A7: ",
+  "A2: AGENT_ENGINE_UNTESTED",
+  "C5: ",
+  "A1: the ps1 writes class unknown",
+  "C6: the ps1's -Uninstall",
+  "C6: the ps1's -NoProject",
+  "A3: ",
+  "A2: the ps1's fallback line",
+];
+const C8B_CHECK ="        if (Test-AgentSandboxesStored $S.EnvFile) { Exit-Install $AgentSandboxesStored }\n";
 
 const order = (text, needles) => {
   let at = -1;
@@ -60,6 +72,8 @@ function psPatternNames(ps) {
 // NAME="value" in the sh; $Name = "value" or 'value' in the ps1 (a single-quoted '' is one ').
 const shConst = (sh, name) => new RegExp(`^${escape(name)}="([^"$]*)"$`, "m").exec(sh)?.[1] ?? null;
 function psConst(ps, name) {
+  // Assigned exactly once: a later reassignment would change what the installer says without this check seeing it.
+  if ((ps.match(new RegExp(`^ *\\$${escape(name)} = `, "gm")) ?? []).length !== 1) return null;
   const m = new RegExp(`^ *\\$${escape(name)} = (?:"([^"$\`]*)"|'((?:[^']|'')*)')$`, "m").exec(ps);
   if (!m) return null;
   return m[1] ?? m[2].replaceAll("''", "'");
@@ -133,7 +147,10 @@ function checks(sh, ps, doc = DOC) {
   const envAt = ps.indexOf("$S.EnvFile = [IO.Path]::Combine($S.InstallDir, '.env')");
   const c8bAt = ps.indexOf(C8B_CHECK);
   const storedAt = ps.indexOf("Exit-Install \"$ProjectNotYet MINDSTONE_PROJECT_DIR is set in");
-  const dockerAt = ps.indexOf("Get-Command docker");
+  // The main body's first use of docker of either kind: looking it up, or running it through Invoke-Native (the helper
+  // functions above the main body run docker too, so the search starts at the body's first statement).
+  const bodyAt = ps.indexOf("        if ($Help) {");
+  const dockerAt = bodyAt < 0 ? -1 : Math.min(...["Get-Command docker", "Invoke-Native -FilePath $S.Docker"].map((n) => ps.indexOf(n, bodyAt)).filter((i) => i >= 0));
   add("A6: C8b's check comes once .env can be read, before the stored-project refusal and before docker is first looked up", count(ps, C8B_CHECK) === 1 && envAt >= 0 && envAt < c8bAt && c8bAt < storedAt && c8bAt < dockerAt);
 
   // The flags (A4, A5).
@@ -143,7 +160,7 @@ function checks(sh, ps, doc = DOC) {
     ps.includes("        [switch]$AgentSandboxes,\n        [switch]$NoAgentSandboxes,\n        [string]$ProjectAgent,\n") &&
       ["\n  -AgentSandboxes ", "\n  -NoAgentSandboxes ", "\n  -ProjectAgent ID "].every((line) => block(ps, "function Show-Usage {", "\"@").includes(line)) &&
       order(ps, [combo, "        if ($AgentSandboxes) { Exit-Install (Get-AgentSandboxesRefusal '-AgentSandboxes') }", "        if ($PSBoundParameters.ContainsKey('ProjectAgent')) { Exit-Install (Get-AgentSandboxesRefusal '-ProjectAgent') }", C8B_CHECK, "        if ($NoAgentSandboxes) { Write-InstallLog '-NoAgentSandboxes:", "Get-Command docker"]) &&
-      ps.indexOf(combo) > ps.indexOf("        if ($Help) {") && !/\$env:MINDSTONE_(AGENT_SANDBOXES|PROJECT_AGENT)/.test(ps),
+      ps.indexOf(combo) > ps.indexOf("        if ($Help) {") && !/\$env:MINDSTONE_(NO_)?(AGENT_SANDBOXES|PROJECT_AGENT)|Test-TruthyEnv '?MINDSTONE_(NO_)?(AGENT_SANDBOXES|PROJECT_AGENT)|GetEnvironmentVariable\(['"]MINDSTONE_(NO_)?(AGENT_SANDBOXES|PROJECT_AGENT)/.test(ps),
   );
   // The fallback line (A2): the sh's sentence, on a fresh install only, before .env is written.
   const fallback = block(ps, "function Show-AgentSandboxesFallback(", "\n    }\n");
@@ -187,8 +204,10 @@ if (process.argv.includes("--selftest")) {
     ["sh", "the sh's time format changed", (s) => s.replace("MINDSTONE_ENGINE_RECORDED_AT <<<\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"", "MINDSTONE_ENGINE_RECORDED_AT <<<\"$(date -u +%s)\""), "A1: the ps1 writes class unknown"],
     ["sh", "the sh's env_safe changed", (s) => s.replace("tr -c \"A-Za-z0-9 ._:,;()/+=@'-\" '_'", "tr -c \"A-Za-z0-9 ._:,;()/+=@-\" '_'"), "A1: the ps1 writes class unknown"],
     ["ps", "the verdict written only sometimes", (s) => s.replace("\n        Write-EngineVerdict $S.EnvFile\n", "\n        if ($false) { Write-EngineVerdict $S.EnvFile }\n"), "A1: the ps1 writes the verdict on every run"],
+    ["ps", "the verdict call removed", (s) => s.replace("\n        Write-EngineVerdict $S.EnvFile\n", "\n"), "A1: the ps1 writes the verdict on every run"],
     ["ps", "-Uninstall keeps MINDSTONE_PROJECT_AGENT", (s) => s.replace("'MINDSTONE_PROJECT_ID', 'MINDSTONE_PROJECT_AGENT')) { Clear-EnvValue $S.EnvFile $key }\n            # The engine verdict", "'MINDSTONE_PROJECT_ID')) { Clear-EnvValue $S.EnvFile $key }\n            # The engine verdict"), "C6: the ps1's -Uninstall"],
     ["ps", "-Uninstall keeps the verdict keys", (s) => s.replace("            foreach ($key in $EngineVerdictKeys) { Clear-EnvValue $S.EnvFile $key }\n", ""), "C6: the ps1's -Uninstall"],
+    ["sh", "the sh's approval keys without MINDSTONE_PROJECT_AGENT", (s) => s.replace("MINDSTONE_SANDBOX_GID MINDSTONE_PROJECT_AGENT)", "MINDSTONE_SANDBOX_GID)"), "C6: the ps1's -Uninstall"],
     ["sh", "an approval key added in the sh", (s) => s.replace("AGENT_APPROVAL_KEYS=(MINDSTONE_PROJECT_DIR ", "AGENT_APPROVAL_KEYS=(MINDSTONE_PROJECT_EXTRA MINDSTONE_PROJECT_DIR "), "C6: the ps1's -NoProject"],
     ["ps", "-NoProject keeps MINDSTONE_PROJECT_AGENT", (s) => s.replace("'MINDSTONE_PROJECT_ID', 'MINDSTONE_PROJECT_AGENT')) { Clear-EnvValue $S.EnvFile $key }\n        }", "'MINDSTONE_PROJECT_ID')) { Clear-EnvValue $S.EnvFile $key }\n        }"), "C6: the ps1's -NoProject"],
     ["sh", "the sh's fresh record renamed", (s) => s.replace('AGENT_SANDBOXES_FRESH_KEY="MINDSTONE_AGENT_SANDBOXES_FRESH"', 'AGENT_SANDBOXES_FRESH_KEY="MINDSTONE_AGENT_FRESH"'), "A3: C8b's triggers"],
@@ -196,6 +215,9 @@ if (process.argv.includes("--selftest")) {
     ["ps", "C8b after the stored-project refusal", (s) => s.replace(C8B_CHECK, "").replace("run with -NoProject to remove it.\"\n        }\n", `run with -NoProject to remove it."\n        }\n${C8B_CHECK}`), "A6: C8b's check comes once .env can be read"],
     ["ps", "C8b after docker", (s) => s.replace(C8B_CHECK, "").replace("        if ($WithUpdater) {\n", `${C8B_CHECK}        if ($WithUpdater) {\n`), "A6: C8b's check comes once .env can be read"],
     ["ps", "-AgentSandboxes refused after docker", (s) => s.replace("        if ($AgentSandboxes) { Exit-Install (Get-AgentSandboxesRefusal '-AgentSandboxes') }\n", "").replace("        if ($WithUpdater) {\n", "        if ($AgentSandboxes) { Exit-Install (Get-AgentSandboxesRefusal '-AgentSandboxes') }\n        if ($WithUpdater) {\n"), "A4: the ps1 declares"],
+    ["ps", "docker run before C8b", (s) => s.replace(C8B_CHECK, `        $null = Invoke-Native -FilePath $S.Docker -ArgumentList @('info') -Capture\n${C8B_CHECK}`), "A6: C8b's check comes once .env can be read"],
+    ["ps", "an environment form through Test-TruthyEnv", (s) => s.replace(C8B_CHECK, `${C8B_CHECK}        if (Test-TruthyEnv 'MINDSTONE_NO_AGENT_SANDBOXES') { $NoAgentSandboxes = $true }\n`), "A4: the ps1 declares"],
+    ["ps", "C8b's text reassigned later", (s) => s.replace(C8B_CHECK, `        $AgentSandboxesStored = 'This folder is install-stack.sh''s.'\n${C8B_CHECK}`), "C8b: the ps1's $AgentSandboxesStored"],
     ["ps", "-NoAgentSandboxes not declared", (s) => s.replace("        [switch]$NoAgentSandboxes,\n", ""), "A4: the ps1 declares"],
     ["ps", "-Uninstall with the flags not refused", (s) => s.replace("        if (($Uninstall -or (Test-TruthyEnv 'MINDSTONE_UNINSTALL')) -and (", "        if (($Uninstall) -and ("), "A4: the ps1 declares"],
     ["sh", "the sh's fallback sentence reworded", (s) => s.replace(`warn "${FALLBACK}\${agent_note}."`, 'warn "Per-agent sandboxes aren\'t set up; this install uses the shared sandbox: ${agent_note}."'), "A2: the ps1's fallback line"],
@@ -224,6 +246,15 @@ if (process.argv.includes("--selftest")) {
   const sides = ["sh", "ps"].every((side) => breaks.some(([which]) => which === side));
   console.log(`${sides ? "ok" : "FAIL"} selftest: at least one break on each installer`);
   if (!sides) failed += 1;
+  // Each comparison that reads both installers has a break of its own on each side (round 1's finding: one sh break
+  // somewhere in the list isn't enough). Each entry here must name exactly one comparison, so the list can't go stale.
+  for (const row of READS_BOTH) {
+    const matched = names.filter((name) => name.startsWith(row));
+    const bySide = ["sh", "ps"].filter((side) => !breaks.some(([which, , , expected]) => which === side && matched.length === 1 && matched[0].startsWith(expected)));
+    const ok = matched.length === 1 && bySide.length === 0;
+    console.log(`${ok ? "ok" : "FAIL"} selftest: "${row}" has a break of its own on the sh and on the ps1${matched.length !== 1 ? ` (it names ${matched.length} comparisons)` : bySide.length ? `; none on: ${bySide.join(", ")}` : ""}`);
+    if (!ok) failed += 1;
+  }
 }
 
 // Drain stdout before the exit code is read (a piped stdout can drop rows still queued when process.exit() runs).
