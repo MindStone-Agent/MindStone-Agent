@@ -195,6 +195,8 @@
     "smoke:consolidation-probes": "./scripts/smoke-consolidation-probes.sh",
     "smoke:consolidation-probes-mutation": "./scripts/smoke-consolidation-probes-mutation.sh",
     "check:probe-files": "node scripts/check-probe-files.mjs --selftest",
+    "smoke:consolidation-variants": "./scripts/smoke-consolidation-variants.sh",
+    "smoke:consolidation-variants-mutation": "./scripts/smoke-consolidation-variants-mutation.sh",
     "smoke:recall-relevance": "./scripts/smoke-recall-relevance.sh",
     "smoke:reset": "./scripts/smoke-reset.sh",
     "smoke:auto-recall": "./scripts/smoke-auto-recall.sh",

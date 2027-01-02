@@ -356,7 +356,11 @@ const MET = [0.75, 0.9, 0.8];
   const selectIn = (cwd, list) => runNode(["scripts/probe-decision.mjs", "--select-variant", list.join(",")], noGit, cwd);
   const ok = await selectIn(dir, files);
   const refused = await selectIn(dir, [...files, offDev]);
-  const empty = await selectIn(process.cwd(), [files[0]]);
+  // A copy whose variant list is empty.
+  const emptyDir = path.join(RUNTIME, "select-tree-empty");
+  fs.cpSync(dir, emptyDir, { recursive: true, verbatimSymlinks: true });
+  fs.writeFileSync(path.join(emptyDir, "scripts/consolidation-variants.mjs"), "export { VARIANT_SLOTS } from \"./probe-score.mjs\";\nexport const CONSOLIDATION_VARIANTS = Object.freeze([]);\n");
+  const empty = await selectIn(emptyDir, [files[0]]);
   if (!/isn't of a DEV set: selection reads DEV sets only/.test(thrown) || refused.code !== 2 || !/--select-variant refused: a record of set [0-9a-f]{12} isn't of a DEV set/.test(refused.out) || /selected:/.test(refused.out))
     bad.push("P7c a record of a set outside the DEV sets is refused: " + JSON.stringify({ thrown, code: refused.code, out: refused.out.slice(-300) }));
   if (ok.code !== 0 || !/^  selected: P2 on digest aaaaaaaaaaaa$/m.test(ok.out) || !/^  selected: S2 on digest aaaaaaaaaaaa$/m.test(ok.out) || empty.code !== 2 || !/no variants registered/.test(empty.out))
