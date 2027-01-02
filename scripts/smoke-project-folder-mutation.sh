@@ -761,10 +761,10 @@ if anchors_only; then anchors_finish project-folder "exactly once"; fi
 drain
 expect="${MUTATION_EXPECT:-}"
 [[ -n "${expect}" || -n "${ONLY:-}" ]] || expect="${total}"
-# Every mutant written above that this machine runs: 282 everywhere; on a case-insensitive disk the 9 that only it can
+# Every mutant written above that this machine runs: 283 everywhere (I155, #396, the 283rd); on a case-insensitive disk the 9 that only it can
 # tell apart (I56-I58, I62-I64, I115, I128, S72), on a case-sensitive one S31, S87 and S89; and E2 where this user has
 # a second group.
-all=282
+all=283
 if [[ -n "${CASELESS_HERE}" ]]; then all=$((all + 9)); else all=$((all + 3)); fi
 [[ "$(id -G | wc -w | tr -d ' ')" -le 1 ]] || all=$((all + 1))
 # The mutants not applicable on this git (above) are out of every count: the machine's total and a given expectation.
