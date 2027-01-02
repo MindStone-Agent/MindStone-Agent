@@ -383,15 +383,17 @@ installer_mutant K22 lockout '  [[ "${console_signs}" != "no" ]] || refuse_conso
     dc --profile ollama rm --stop --force ollama >/dev/null 2>&1 || true
   fi
 ' '' '  ROLLBACK_ARMED=1
-  dc build || fail "docker compose build failed (see above). Run this again."
+  if agent_sandboxes_on; then
 ' '  if [[ -z "${profiles}" ]]; then
     dc --profile ollama rm --stop --force ollama >/dev/null 2>&1 || true
   fi
   ROLLBACK_ARMED=1
-  dc build || fail "docker compose build failed (see above). Run this again."
+  if agent_sandboxes_on; then
 '
 installer_mutant RB3 stop '  ROLLBACK_ARMED=1
-  dc build || fail "docker compose build failed (see above). Run this again."
+  if agent_sandboxes_on; then
+' '  if agent_sandboxes_on; then
+' '  dc build || fail "docker compose build failed (see above). Run this again."
 ' '  dc build || fail "docker compose build failed (see above). Run this again."
   ROLLBACK_ARMED=1
 '

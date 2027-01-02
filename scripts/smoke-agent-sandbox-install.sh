@@ -11,7 +11,7 @@
 #         (exit non-zero, .env byte-equal, nothing built), and a fresh default falls back to the shared sandbox saying
 #         why; never in the project folder's words. The accepted edges (each floor, API 1.47 at both ends, seccomp
 #         "default") set per-agent sandboxes up. A per-agent install whose engine became one of them refuses its re-run.
-#         WSL (WSL_DISTRO_NAME) on an engine that would otherwise pass is refused as untested.
+#         WSL (WSL_DISTRO_NAME) on an engine that would otherwise pass is refused as untested, its class wsl2.
 #   (C1)  a non-local endpoint (DOCKER_HOST tcp:// and ssh://, a context elsewhere, a context at another socket), both ways
 #   (IN4) the socket and its group come from stat of the endpoint's own socket
 #   (IN5) every compose call: compose.yml, compose.override.yml, the overlay, compose.project.yml,
@@ -24,31 +24,37 @@
 #         shared-sandbox profile; turning per-agent on for an existing install removes the shared sandbox
 #   (IN8) --project-agent: the id rule, stored, default "default", refused with --no-project, without a project, in
 #         shared mode and with --uninstall; the default agent's alias is kept as default, with its log line (A1)
-#   (C2)  G11's checker, fed by the real docker compose config (STUB_REAL_CONFIG; skipped and counted without it):
+#   (C2)  G11's checker, fed by the real docker compose config (STUB_REAL_CONFIG; without it these rows fail, unless
+#         SMOKE_ALLOW_NO_COMPOSE=1 skips them, counted):
 #         gateway.env's and console.env's values never reach its stdin; an interpolated .env value reaches only its
 #         stdin (never its output, the installer's output, or a file in the install folder or TMPDIR); its docker run is
 #         exactly the ruled argv
-#   (G11) an override that adds a host path refuses before up, naming the service and G9A; the stack is read twice,
-#         with and without compose.override.yml; a checker with no answer, or one that exits non-zero, fails closed,
-#         naming only its exit code; only in per-agent mode
+#   (G11) an override that changes a key G9K doesn't allow refuses before the stack's build and up, naming G9K, the
+#         service and the key; a port published on every address passes with the checker's warning printed; the stack
+#         is read twice, with and without compose.override.yml; a checker with no answer, or one that exits non-zero,
+#         fails closed, naming only its exit code; only in per-agent mode. (G11ORDER) the gateway's build without the
+#         override, G11's reads and checker, and only then a compose call with the override that builds or starts
+#         anything
 #   (G5)  the guard socket's folder owned by another uid, or with another mode, or unreadable, fails the run and stops
 #         the guard and the manager; 65534 with 0711 or 0750 passes
 #   (D4)  option (b): a change of any approval key stops the manager and the guard, disconnects the gateway and egress
 #         from the old project sandbox's network, removes the sandbox then its network, then up; a "none" sandbox and
 #         another install's stay; no change, no removal; a reset that fails is finished by the next plain run
 #   (C3)  the printed Manage commands (and --uninstall's "Start it again"), run as printed with `config --format json`
-#         through the real docker compose; the summary says a later compose.override.yml counts from the next run
+#         through the real docker compose (failing without it, unless SMOKE_ALLOW_NO_COMPOSE=1); the summary says a later
+#         compose.override.yml counts from the next run
 #   (C4)  a fresh per-agent run stopped after its decision is recorded runs per-agent again; a fresh
 #         --no-agent-sandboxes run that stops records shared and stays shared; a fallback records nothing and clears an
-#         earlier record; an unknown fresh state is shared, saying why; the record goes once an install completes
+#         earlier record; an unknown fresh state is shared, saying why, and records shared with the flag; the record goes
+#         once an install completes. (IN6, S2-3) --no-agent-sandboxes whose build then fails says the sweep is done
 #   (C5)  the engine verdict in both modes; --no-agent-sandboxes removes it and the next run writes it again
 #   (E)   the stack's variables exported in the shell never reach docker compose
 #   (UP3) the notice: what changes, the engine, Users with agents, shell tools and Users' agents; no --users-sandbox
 #   (D6)  the bash copy of the version floor equals sandbox/control/guard.mjs's MIN_VERSIONS
 #   (UPD) the installer run as the host updater runs it keeps per-agent mode; the updater's backup copies the overlay
 # The engine's socket must exist here (/var/run/docker.sock or /run/docker.sock: the installer tests it with -S); its
-# group is stat's stand-in answer. C3 needs the real docker compose (no daemon): without it its rows are printed as
-# skipped and counted. INSTALLER and UPDATER run other copies (the mutation check does). The folders are under
+# group is stat's stand-in answer. C2 and C3 need the real docker compose (no daemon): without it their rows fail, or,
+# with SMOKE_ALLOW_NO_COMPOSE=1, are printed as skipped and counted. INSTALLER and UPDATER run other copies (the mutation check does). The folders are under
 # SMOKE_PROJECT_PARENT (default: your home folder), removed at the end. Ports: base+176 and base+177 (only checked free).
 # Exit 0: passed. Exit 2: SKIP (a port in use, no socket, no node). Anything else: a check failed.
 # shellcheck disable=SC2016
@@ -83,10 +89,17 @@ check() {
   if eval "$3"; then echo "ok $1 $2"; PASSED=$((PASSED + 1)); return 0; fi
   echo "FAIL $1 $2"
   FAILED=$((FAILED + 1))
-  if [[ -n "${DIAG:-}" ]]; then printf '%s\n' "${DIAG}" | head -n 20 | sed 's/^/    | /'; fi
+  if [[ -n "${DIAG:-}" ]]; then printf '%s\n' "${DIAG}" | head -n 30 | sed 's/^/    | /'; fi
   if [[ -n "${SMOKE_DEBUG:-}" ]]; then printf '%s\n' "${out:-}" | tail -n 8; fi
 }
 skip() { echo "skip $1 $2 ($3)"; SKIPPED=$((SKIPPED + 1)); }
+# no_compose ROW NAME: a ruled row that needs the real docker compose, which isn't here: it fails, unless
+# SMOKE_ALLOW_NO_COMPOSE=1 says to skip it (counted).
+no_compose() {
+  if [[ -n "${SMOKE_ALLOW_NO_COMPOSE:-}" ]]; then skip "$1" "$2" "no real docker compose on PATH; SMOKE_ALLOW_NO_COMPOSE=1"; return 0; fi
+  echo "FAIL $1 $2 (no real docker compose: $1's ruled row can't run)"
+  FAILED=$((FAILED + 1))
+}
 in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 BASE="${MINDSTONE_SMOKE_PORT_BASE:-45800}"
 CPORT=$((BASE + 176)); GPORT=$((BASE + 177))
@@ -274,10 +287,15 @@ config_json() { # DIR PROJECT RESOLVE OVERLAY OVERRIDE
   if [[ "$5" == 1 ]] && grep -q '/var/run/docker.sock' "${dir}/compose.override.yml"; then
     volc='{"type": "bind", "source": "/var/run/docker.sock", "target": "/var/run/docker.sock"}'
   fi
+  # An override that publishes the console's port 18081 on every address: the port as compose prints it.
+  local portc=""
+  if [[ "$5" == 1 ]] && grep -q '0.0.0.0:18081:3080' "${dir}/compose.override.yml"; then
+    portc=',\n      "ports": [{"mode": "ingress", "host_ip": "0.0.0.0", "target": 3080, "published": "18081", "protocol": "tcp"}]'
+  fi
   sock="$(env_value "${dir}/.env" MINDSTONE_DOCKER_SOCKET)"; sock="${sock:-/var/run/docker.sock}"
   up="$(env_value "${dir}/.env" MINDSTONE_EGRESS_UPSTREAM)"
   printf '{\n  "name": "%s",\n  "services": {\n' "$(jesc "${p}")"
-  printf '    "console": {\n      "environment": %s,\n      "volumes": [%s]\n    },\n' "${envc}" "${volc}"
+  printf '    "console": {\n      "environment": %s,\n      "volumes": [%s]%b\n    },\n' "${envc}" "${volc}" "${portc}"
   printf '    "egress": {\n      "environment": {"MINDSTONE_EGRESS_UPSTREAM": "%s"}\n    },\n' "$(jesc "${up}")"
   printf '    "gateway": {\n      "environment": %s\n    }' "${envg}"
   if [[ "$4" == 1 ]]; then
@@ -374,7 +392,7 @@ case "$*" in
   *" config --profiles") printf 'ollama\nshared-sandbox\n' ;;
   *" config --images "*) case "${!#}" in sandbox-guard | sandbox-manager) echo "${project}-sandbox-control" ;; *) echo "${project}-${!#}" ;; esac ;;
   *" config "*) config_json "${dir}" "${project}" "${resolve}" "${overlay}" "${override}" ;;
-  *" build" | *" build sandbox")
+  *" build" | *" build sandbox" | *" build gateway")
     # STUB_BUILD_FAILS=1: the stack's build fails, before any image is made.
     [[ -z "${STUB_BUILD_FAILS:-}" ]] || { echo "stub: build failed" >&2; exit 1; }
     for n in gateway sandbox egress console sandbox-control; do printf 'sha256:%s-%s%s' "${n}" "${RANDOM}" "${RANDOM}" >"$(img "${project}-${n}")"; done ;;
@@ -508,9 +526,10 @@ fresh() {
 in_order() { RES="$(printf '%s\n' "$@")" awk 'BEGIN { n = split(ENVIRON["RES"], re, "\n"); k = 1 } k <= n && $0 ~ re[k] { k++ } END { exit k > n ? 0 : 1 }' "${CALLS}"; }
 called() { grep -qE -- "$1" "${CALLS}"; }
 nothing_built() { ! grep -qE "^docker compose .* (build|up)( |$)" "${CALLS}"; }
-# The -f files of every compose call, one line per distinct order; G11's two reads (every profile on, ollama's among
-# them), one of them without compose.override.yml on purpose, have their own row (G11BASE).
-files_order() { grep "^docker compose --project-directory " "${CALLS}" | grep -v -- " --profile ollama .*config --format json" | sed 's/ | shell:.*//' | while IFS= read -r line; do
+# The -f files of every compose call, one line per distinct order. Left out: G11's two reads (every profile on, ollama's
+# among them) and the gateway's build from the stack's own files, each without compose.override.yml on purpose (their
+# own rows: G11BASE, G11ORDER), and the build rollback's two image-name reads (one of them without it, for that build).
+files_order() { grep "^docker compose --project-directory " "${CALLS}" | grep -v -- " --profile ollama .*config --format json" | grep -vE -- " (build gateway|config --format json --no-env-resolution) [|] shell:" | sed 's/ | shell:.*//' | while IFS= read -r line; do
   printf '%s\n' "$(grep -o -- "-f [^ ]*" <<<"${line}" | sed 's/^-f //' | xargs -n1 basename | tr '\n' ' ')"; done | sort -u; }
 # The project folder's refusals (#618's project_refuse texts): per-agent sandboxes have their own words.
 no_project_words() { [[ "${out}" != *"Refusing "* && "${out}" != *"the folder's ownership can't be set safely"* && "${out}" != *"the sandbox needs Linux containers"* && "${out}" != *"with a project folder"* && "${out}" != *"where this path isn't this folder"* ]]; }
@@ -551,6 +570,7 @@ RX_UP=' up -d --remove-orphans [|] shell:'
 RX_RECREATE=' up -d --no-deps --force-recreate sandbox-guard sandbox-manager [|] shell:'
 RX_BUILD=' build [|] shell:'
 RX_SBUILD=' --profile shared-sandbox build sandbox [|] shell:'
+RX_GWBUILD=' build gateway [|] shell:'
 RX_SRM=' --profile shared-sandbox rm --stop --force sandbox [|] shell:'
 RX_STOPCTL=' stop sandbox-manager sandbox-guard [|] shell:'
 RX_DOWN=' down --remove-orphans [|] shell:'
@@ -564,6 +584,11 @@ echo "== (D6) the version floor, in bash and in the guard =="
 BASH_FLOOR="$(sed -n 's/^AGENT_ENGINE_MIN_VERSIONS="\(.*\)"$/\1/p' "${INSTALLER}")"
 GUARD_FLOOR="$(sed -n 's/^const MIN_VERSIONS = \[\(.*\)\];$/\1/p' "${ROOT}/sandbox/control/guard.mjs" | sed 's/\], *\[/ /g; s/[][]//g; s/, */./g')"
 check D6 "the bash copy of the version floor (AGENT_ENGINE_MIN_VERSIONS) equals sandbox/control/guard.mjs's MIN_VERSIONS" '[[ -n "${BASH_FLOOR}" && "${BASH_FLOOR}" == "${GUARD_FLOOR}" ]]'
+# Option (b)'s mark before the approval keys (round 2's nit 2): a signal between two .env writes can't be sent from the
+# stand-ins, so the order is read from the installer's text: the mark's write comes before the first approval key's.
+PEND_AT="$(grep -nF 'env_set "${ENV_FILE}" "${AGENT_RESET_PENDING_KEY}" <<<"1"' "${INSTALLER}" | head -n 1 | cut -d: -f1)"
+KEYS_AT="$(grep -nF 'env_set "${ENV_FILE}" MINDSTONE_PROJECT_DIR <<<"${PROJECT_DIR}"' "${INSTALLER}" | head -n 1 | cut -d: -f1)"
+check D4 "option (b)'s mark is written before the first approval key, so a signal between them can't leave a new approval unmarked" '[[ -n "${PEND_AT}" && -n "${KEYS_AT}" && "${PEND_AT}" -lt "${KEYS_AT}" ]]'
 
 echo "== a fresh per-agent install with a project folder (PA) =="
 PA="${S}/pa"
@@ -580,7 +605,7 @@ check IN5 "every compose call: compose.yml, the overlay, then compose.project.ym
 check IN5 "COMPOSE_FILE in .env lists the same files in the same order" '[[ "$(value "${PA}" COMPOSE_FILE)" == "compose.yml:compose.agent-sandboxes.yml:compose.project.yml" ]]'
 check IN7 "the sandbox image is built with the shared-sandbox profile, after the stack's build and before up" 'in_order "${RX_BUILD}" "${RX_SBUILD}" "${RX_UP}"'
 check IN7 "after up, the guard and the manager are force-recreated, then G5 reads the guard socket's folder" 'in_order "${RX_BUILD}" "${RX_UP}" "${RX_RECREATE}" "${RX_G5}"'
-check G11 "the compose files are checked (G11) after the sandbox image's build and before up" 'in_order "${RX_SBUILD}" "${RX_G11}" "${RX_UP}" && [[ "${out}" == *"keep the engine guard'"'"'s boundary (G11)"* ]]'
+check G11 "the compose files are checked (G11) after the gateway's build from the stack's own files, and before the stack's build, the sandbox image's build and up" 'in_order "${RX_GWBUILD}" "${RX_G11}" "${RX_BUILD}" "${RX_SBUILD}" "${RX_UP}" && ! in_order "${RX_BUILD}" "${RX_G11}" && [[ "${out}" == *"keep the engine guard'"'"'s boundary (G11)"* ]]'
 # The checker's docker run, word for word: nothing more (no mount, env file, -e, network or privilege) and nothing less.
 # The image is the gateway's in the resolved config, else Compose's own name (the stand-in config names none).
 G11_ARGV="run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint node ms-pa-gateway scripts/agent-sandbox-compose-rules.mjs"
@@ -626,7 +651,7 @@ if [[ -n "${REAL_COMPOSE}" ]]; then
 else
   for what in "G11's two reads through the real docker compose" "gateway.env's and console.env's values never reach the checker's stdin" "an interpolated .env value reaches the checker's stdin" \
     "and never the checker's output or the installer's output" "nor any file in the install folder or the installer's TMPDIR"; do
-    skip C2 "the real docker compose config: ${what}" "no real docker compose on PATH"
+    no_compose C2 "the real docker compose config: ${what}"
   done
 fi
 check D4 "no change of the approval: the manager and the guard aren't stopped and no sandbox is removed" '[[ "${rc}" == 0 ]] && ! called "${RX_STOPCTL}" && ! called "^docker rm " && ! called "^docker network rm " && has_obj container sbxp && has_obj network netp'
@@ -697,17 +722,29 @@ g11_before="$(file_sha "${PA}/.env")"
 printf 'services:\n  console:\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n' >"${PA}/compose.override.yml" 2>/dev/null || true
 run "${PA}"
 DIAG="rc ${rc}; $(grep -F "G11" <<<"${out}" | head -n 3)"
-check G11 "an override that binds the Docker socket on another service: refused before up, naming the service and the rule" '[[ "${rc}" != 0 && "${out}" == *"the stack'"'"'s compose files break the engine guard'"'"'s boundary, so the stack wasn'"'"'t started (G11): "* && "${out}" == *"G9A, console gets the host path /var/run/docker.sock at /var/run/docker.sock, which only compose.override.yml adds: in per-agent mode an override can'"'"'t add a host path"* ]] && ! called "${RX_UP}"'
+check G11 "an override that binds the Docker socket on another service: refused before the stack's build and up, naming G9K, the service and the key" '[[ "${rc}" != 0 && "${out}" == *"the stack'"'"'s compose files break the engine guard'"'"'s boundary, so nothing that reads compose.override.yml was built or started (G11): "* && "${out}" == *"G9K, an override changes only the allowed keys: console'"'"'s volumes differs from the stack without compose.override.yml, and an override can'"'"'t change it"* ]] && ! called "${RX_BUILD}" && ! called "${RX_UP}"'
 DIAG=""
 check G11 "and .env is put back byte for byte" '[[ "$(file_sha "${PA}/.env")" == "${g11_before}" ]]'
 rm -f "${PA}/compose.override.yml"
+# The exit code the message must name is kept in want_rc: check evals its condition in its own frame, where $3 is the
+# condition itself (this was the rows' failure at e30b8aa6: $3 never named the checker's exit code).
 g11_closed() { # LABEL STUB_G11 RC
+  want_rc="$3"
   STUB_G11="$2" run "${PA}"
-  check G11 "$1: fails closed, before up, naming only the exit code (none of the checker's other output)" '[[ "${rc}" != 0 && "${out}" == *"the engine guard'"'"'s boundary couldn'"'"'t be checked in the MindStone-Agent image just built (G11: scripts/agent-sandbox-compose-rules.mjs exited $3 without G11_OK)"* && "${out}" != *"junk-stdout-line"* && "${out}" != *"node: internal error"* ]] && ! called "${RX_UP}"'
+  DIAG="rc ${rc}"$'\n'"checker calls: $(grep -E "agent-sandbox-compose-rules|--profile ollama .*config --format json| build gateway " "${CALLS}" | sed 's/ | shell:.*//' | cut -c1-160)"$'\n'"output: $(tail -n 15 <<<"${out}")"
+  check G11 "$1: fails closed, before the stack's build and up, naming only the exit code (none of the checker's other output)" '[[ "${rc}" != 0 && "${out}" == *"the engine guard'"'"'s boundary couldn'"'"'t be checked in the MindStone-Agent image just built (G11: scripts/agent-sandbox-compose-rules.mjs exited ${want_rc} without G11_OK)"* && "${out}" != *"junk-stdout-line"* && "${out}" != *"node: internal error"* ]] && called "${RX_G11}" && ! called "${RX_BUILD}" && ! called "${RX_UP}"'
+  DIAG=""
 }
 g11_closed "a checker that prints nothing and exits 0" empty 0
 g11_closed "a checker that exits 1 without G11_OK" junk 1
 g11_closed "a checker that prints G11_OK but exits 3" ok-rc3 3
+# (7) A port an override publishes on every address: G11 passes, and the installer prints the checker's warning.
+printf 'services:\n  console:\n    ports:\n      - "0.0.0.0:18081:3080"\n' >"${PA}/compose.override.yml" 2>/dev/null || true
+run "${PA}"
+DIAG="rc ${rc}; $(grep -F "publishes" <<<"${out}" | head -n 3)"
+check G11 "an override that publishes the console's port on 0.0.0.0: the installer prints G11's warning and goes on" '[[ "${rc}" == 0 && "${out}" == *"Per-agent sandboxes: compose.override.yml publishes console'"'"'s port 18081 on every address (0.0.0.0): anyone who can reach this machine can reach it."* ]] && called "${RX_UP}"'
+DIAG=""
+rm -f "${PA}/compose.override.yml"
 
 echo "== (IN7) the shared sandbox that can't be removed in per-agent mode =="
 STUB_SRM_FAILS=1 run "${PA}"
@@ -782,6 +819,10 @@ both_ways IN3 userns userns "Docker remaps user ids (userns-remap), which per-ag
 # WSL2's Docker Engine: the WSL VM's own kernel and name, so it would pass as native rootful Linux but for the WSL check.
 CASE_WSL=Ubuntu
 both_ways IN3 wsl native "${R_UNTESTED}" refused
+# Round 2's nit 3: under WSL the engine's class is wsl2, in the refusal and in the recorded verdict.
+WSL_DISTRO_NAME=Ubuntu run "${SH}" --agent-sandboxes
+check IN3 "wsl: the refusal shows the engine's class as wsl2" '[[ "${rc}" != 0 && "${out}" == *"${T_REFUSE}${R_UNTESTED} (wsl2 engine, Ubuntu 24.04.1 LTS, Docker 27.3.1). Nothing was changed."* ]]'
+check IN3 "wsl: the fresh default's fallback records MINDSTONE_ENGINE_CLASS=wsl2" '[[ "$(value "${S}/f-wsl" MINDSTONE_ENGINE_CLASS)" == wsl2 ]]'
 CASE_WSL=""
 both_ways IN3 windows windows "Docker is running windows containers (Windows containers?), and per-agent sandboxes need Linux containers" refused
 both_ways IN3 unreadable unreadable "Docker's engine couldn't be described (docker info --format failed), so it can't be identified" refused
@@ -821,7 +862,17 @@ run "${SH}" --project "${GAME}" --project-agent coder
 check IN8 "in shared mode: refused, changing nothing" '[[ "${rc}" != 0 && "${out}" == *"--project-agent coder: it names the one agent that gets the project folder with per-agent sandboxes, and this install uses the shared sandbox"* && "$(file_sha "${SH}/.env")" == "${before}" ]] && nothing_built'
 
 echo "== (IN7) (UP3) --agent-sandboxes on the existing shared install =="
+# A harmless compose.override.yml on this run: the reads before G11 (the fresh-install state, the notice's) use the
+# gateway image the stack's own files name, never one the override names (G9K rule 6).
+printf 'services:\n  console:\n    environment:\n      SMOKE_FIXTURE_OVERRIDE: "1"\n' >"${SH}/compose.override.yml"
 run "${SH}" --agent-sandboxes
+pre_g11_override_reads() {
+  awk '/^docker run .* scripts\/agent-sandbox-compose-rules\.mjs$/ { exit } /compose\.override\.yml/ && / images -q gateway/ { print }' "${CALLS}"
+}
+DIAG="$(pre_g11_override_reads)"
+check G11ORDER "before G11, the gateway image the reads run is never named by compose.override.yml: no images -q gateway read with the override" '[[ "${rc}" == 0 && -z "$(pre_g11_override_reads)" ]] && grep -q " images -q gateway" "${CALLS}"'
+DIAG=""
+rm -f "${SH}/compose.override.yml"
 check IN7 "per-agent sandboxes turn on for the existing install" '[[ "${rc}" == 0 && "$(value "${SH}" MINDSTONE_AGENT_SANDBOXES)" == 1 ]]'
 check IN7 "the shared sandbox container is stopped and removed before up" 'in_order "${RX_SRM}" "${RX_UP}"'
 check UP3 "the notice names --agent-sandboxes, the engine, shell tools, Users' agents and how many Users have agents (the gateway's read)" '[[ "${out}" == *"What per-agent sandboxes change for your own agents (--agent-sandboxes):"* && "${out}" == *"Engine: native-linux engine"* && "${out}" == *"Shell tools: In the sandbox. Users'"'"' agents: on. Users with agents: 3."* ]]'
@@ -835,6 +886,13 @@ check IN2 "a fresh default without a project folder: per-agent, COMPOSE_FILE is 
 before="$(file_sha "${PB}/.env")"
 run "${PB}" --project-agent coder
 check IN8 "without a project folder: refused, changing nothing" '[[ "${rc}" != 0 && "${out}" == *"--project-agent coder: there is no project folder here, so no agent can get one."* && "$(file_sha "${PB}/.env")" == "${before}" ]] && nothing_built'
+# Round 2's S2-3: --no-agent-sandboxes's early sweep removes the sandboxes and stops the guard and the manager before the
+# rollback is armed, so a run that then fails (its build) says so instead of "as they were".
+seed "${PB}" "${PB_ID}"
+STUB_BUILD_FAILS=1 run "${PB}" --no-agent-sandboxes
+DIAG="rc ${rc}; $(grep -E "as they were" <<<"${out}" | head -n 2)"
+check IN6 "--no-agent-sandboxes on a per-agent install whose build fails: the rollback says the sweep already removed the sandboxes and stopped the guard and the manager" '[[ "${rc}" != 0 && "${out}" == *"Nothing was stopped or started: the stack'"'"'s images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run, except that --no-agent-sandboxes already removed this install'"'"'s sandboxes and stopped the engine guard and the sandbox manager; run this again to finish."* && "$(value "${PB}" MINDSTONE_AGENT_SANDBOXES)" == 1 ]] && ! has_obj container sbxp'
+DIAG=""
 guard_gid_pb="$(value "${PB}" MINDSTONE_GUARD_SOCKET_GID)"; socket_gid_pb="$(value "${PB}" MINDSTONE_DOCKER_SOCKET_GID)"
 seed "${PB}" "${PB_ID}"
 STUB_WATCH_DIR="${PB}" run "${PB}" --no-agent-sandboxes
@@ -923,7 +981,7 @@ if [[ -n "${REAL_COMPOSE}" ]]; then
     DIAG=""
   done <<<"${MANAGE}"
 else
-  skip C3 "the printed Manage commands, run through docker compose config" "no real docker compose on PATH"
+  no_compose C3 "the printed Manage commands, run through docker compose config"
 fi
 START="$(sed -nE 's/^  Start: +//p' <<<"${out_pc}" | head -n 1)"
 printf 'services:\n  gateway:\n    labels:\n      com.example.smoke: override-c3\n' >"${PC}/compose.override.yml" 2>/dev/null || true
@@ -933,10 +991,24 @@ if [[ -n "${REAL_COMPOSE}" ]]; then
   check C3 "a compose.override.yml added after the install isn't read by the printed Start command yet" '[[ "${crc}" == 0 && "${cfg}" != *"override-c3"* ]]'
   DIAG=""
 else
-  skip C3 "a compose.override.yml added later, before the next run" "no real docker compose on PATH"
+  no_compose C3 "a compose.override.yml added later, before the next run"
 fi
 run "${PC}"
 check IN5 "with compose.override.yml: compose.yml, the override, then the overlay" '[[ "${rc}" == 0 && "$(files_order)" == "compose.yml compose.override.yml compose.agent-sandboxes.yml " && "$(value "${PC}" COMPOSE_FILE)" == "compose.yml:compose.override.yml:compose.agent-sandboxes.yml" ]]'
+# (6) Nothing that reads compose.override.yml builds, pulls or runs before G11 passes: the gateway's build from the
+# stack's own files (compose.yml then the overlay, no override), G11's two reads, the checker, and only then the first
+# compose call with the override that builds, pulls, creates, starts, runs or brings the stack up.
+g11_order() {
+  awk '
+    !gw && /compose\.yml -f [^ ]*\/compose\.agent-sandboxes\.yml build gateway [|]/ { gw = NR }
+    / --profile ollama .*config --format json --no-env-resolution/ { if (!r1) r1 = NR; else if (!r2) r2 = NR }
+    !chk && /^docker run .* scripts\/agent-sandbox-compose-rules\.mjs$/ { chk = NR }
+    !first && /^docker compose .*compose\.override\.yml .* (build|pull|create|start|run|up)( |$)/ { first = NR }
+    END { printf "gateway build %d, reads %d and %d, checker %d, first override build/up/run %d\n", gw, r1, r2, chk, first; exit !(gw && r1 && r2 && chk && first && gw < r1 && r1 < r2 && r2 < chk && chk < first) }' "${CALLS}"
+}
+DIAG="$(g11_order)"
+check G11ORDER "with compose.override.yml: the gateway's build without it, G11's two reads, the checker, then the first compose call with it that builds or starts anything" 'g11_order >/dev/null'
+DIAG=""
 G11_READS="$(grep -- " --profile ollama .*config --format json --no-env-resolution" "${CALLS}" | sed 's/ | shell:.*//')"
 DIAG="${G11_READS}"
 check G11BASE "G11 reads the stack twice, the full stack (compose.override.yml with the overlay) then the base (the overlay without compose.override.yml)" '[[ "$(grep -c . <<<"${G11_READS}")" == 2 ]] && sed -n 1p <<<"${G11_READS}" | grep -q "/compose.override.yml -f [^ ]*/compose.agent-sandboxes.yml " && sed -n 2p <<<"${G11_READS}" | grep -q "/compose.agent-sandboxes.yml " && ! sed -n 2p <<<"${G11_READS}" | grep -q "compose.override.yml"'
@@ -948,7 +1020,7 @@ if [[ -n "${REAL_COMPOSE}" ]]; then
   check C3 "after the installer's next run, the printed Start command reads the override too, with the per-agent services" '[[ "${cfg}" == *"override-c3"* ]] && per_agent_config'
   DIAG=""
 else
-  skip C3 "the override read after the next run" "no real docker compose on PATH"
+  no_compose C3 "the override read after the next run"
 fi
 run "${PC}" --uninstall
 AGAIN="$(sed -nE 's/^Start it again: +//p' <<<"${out}" | head -n 1)"
@@ -959,7 +1031,7 @@ if [[ -n "${REAL_COMPOSE}" ]]; then
   check C3 "after --uninstall, Start it again starts the shared stack: an active sandbox, no sandbox-guard" '[[ "${crc}" == 0 && -z "$(stack_why shared)" ]]'
   DIAG=""
 else
-  skip C3 "Start it again after --uninstall" "no real docker compose on PATH"
+  no_compose C3 "Start it again after --uninstall"
 fi
 
 echo "== (C4) a fresh install's recorded decision =="
@@ -1010,6 +1082,14 @@ C4U="${S}/c4u"
 mkdir -p "${VOLROOT}/ms-c4u_gateway-runtime/data"; echo '{}' >"${VOLROOT}/ms-c4u_gateway-runtime/data/config.json"
 run "${C4U}"
 check C4 "an unknown fresh state (a volume and no gateway image to read it with): shared, with the reason printed" '[[ "${rc}" == 0 && "${out}" == *"${T_FALL}whether this is a fresh install couldn'"'"'t be read from the gateway'"'"'s volume (ms-c4u_gateway-runtime"* ]] && ! has_key "${C4U}" MINDSTONE_AGENT_SANDBOXES && ! has_key "${C4U}" MINDSTONE_AGENT_SANDBOXES_FRESH'
+
+# Round 2's nit 1: --no-agent-sandboxes on an unknown fresh state is the flag's decision too, recorded as shared.
+C4K="${S}/c4k"
+mkdir -p "${VOLROOT}/ms-c4k_gateway-runtime/data"; echo '{}' >"${VOLROOT}/ms-c4k_gateway-runtime/data/config.json"
+STUB_BUILD_FAILS=1 run "${C4K}" --no-agent-sandboxes
+DIAG="rc ${rc}; record $(value "${C4K}" MINDSTONE_AGENT_SANDBOXES_FRESH); $(grep -E "as they were" <<<"${out}" | head -n 2)"
+check C4 "an unknown fresh state with --no-agent-sandboxes, a run that fails at the build: the flag's decision is recorded as shared, and said" '[[ "${rc}" != 0 && "$(value "${C4K}" MINDSTONE_AGENT_SANDBOXES_FRESH)" == shared && "${out}" == *"(except MINDSTONE_AGENT_SANDBOXES_FRESH=shared, kept in .env so the next run sets up the same)."* ]]'
+DIAG=""
 
 echo "== (IN4) the endpoint's other socket path =="
 if [[ -n "${ALT_SOCK}" ]]; then

@@ -187,7 +187,7 @@ rollback_refused_build() {
     fi
   done <<<"${ROLLBACK_IMAGES}"
   if put_back_files && [[ -z "${images_failed}" ]]; then
-    printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was stopped or started: the stack's images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run${AGENT_FRESH_KEPT}." >&2
+    printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was stopped or started: the stack's images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run${AGENT_FRESH_KEPT}${AGENT_SWEPT}." >&2
   fi
 }
 # A run that stops after the stack's files are fetched and before the build (#590): the files only. Nothing was built.
@@ -195,7 +195,7 @@ rollback_refused_build() {
 rollback_fetched_files() {
   ROLLBACK_FILES_ARMED=""
   if put_back_files; then
-    printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was built, stopped or started: .env, compose.yml, librechat.yaml and console.env.example are as they were before this run${AGENT_FRESH_KEPT}." >&2
+    printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was built, stopped or started: .env, compose.yml, librechat.yaml and console.env.example are as they were before this run${AGENT_FRESH_KEPT}${AGENT_SWEPT}." >&2
   fi
 }
 # .env and the files the run downloaded, from the copies main saved (byte for byte, with their modes, whatever the
@@ -1936,6 +1936,10 @@ AGENT_SANDBOXES_FRESH_KEY="MINDSTONE_AGENT_SANDBOXES_FRESH"
 # it; no compose file does, so dc() needn't unset it.
 AGENT_RESET_PENDING_KEY="MINDSTONE_AGENT_PROJECT_RESET_PENDING"
 AGENT_FRESH_KEPT=""
+# Set once --no-agent-sandboxes's early sweep has run (it stops the guard and the manager and removes this install's
+# sandboxes before the rollback is armed), to what a rollback then adds, since it can't put those back.
+AGENT_SWEPT=""
+AGENT_SWEPT_TEXT=", except that --no-agent-sandboxes already removed this install's sandboxes and stopped the engine guard and the sandbox manager; run this again to finish"
 # The engine verdict (2.24 C5): written on every run, in both modes, and passed to the gateway, whose doctor shows it
 # "as recorded at install".
 ENGINE_VERDICT_KEYS=(MINDSTONE_ENGINE_CLASS MINDSTONE_ENGINE_VERDICT MINDSTONE_ENGINE_VERSION MINDSTONE_ENGINE_API MINDSTONE_ENGINE_LIMITS MINDSTONE_ENGINE_SECCOMP MINDSTONE_ENGINE_LSM MINDSTONE_ENGINE_RECORDED_AT)
@@ -2056,6 +2060,8 @@ agent_engine_check() {
   else
     AGENT_ENGINE_CLASS=native-linux
   fi
+  # WSL2's Docker Engine runs in the WSL VM's own kernel, which uname here reports: its class is its own, wsl2.
+  ! in_wsl || AGENT_ENGINE_CLASS=wsl2
   AGENT_ENGINE_VERSION="${version}"
   AGENT_ENGINE_LIMITS="memory=${memlimit},pids=${pidslimit},cpu=${cpuquota},swap=${swaplimit}"
   seccomp="$(grep -oE '"name=seccomp[^"]*"' <<<"${secopts}" | head -n 1 | tr -d '"')" || seccomp=""
@@ -2198,7 +2204,8 @@ agent_stack_state() {
   local volume="${COMPOSE_PROJECT_NAME}_gateway-runtime" image out
   AGENT_STACK_ALIAS=""; AGENT_STACK_SHELL=off; AGENT_STACK_USERS_AGENTS=off; AGENT_STACK_USERS=0; AGENT_STACK_WHY=""
   docker volume inspect "${volume}" >/dev/null 2>&1 </dev/null || return 0
-  image="$(gateway_read_image)"
+  # The stack's own gateway image, never the override's (G9K rule 6: nothing the override names runs before G11).
+  image="$(DC_NO_OVERRIDE=1 gateway_read_image)"
   [[ -n "${image}" ]] || { AGENT_STACK_WHY="there is no gateway image to read it with"; return 1; }
   out="$(docker run --rm -i --network none --entrypoint node -v "${volume}:/v:ro" "${image}" - <<<"${AGENT_STACK_JS}" 2>/dev/null)" || out=""
   if grep -q '^UNKNOWN ' <<<"${out}"; then AGENT_STACK_WHY="$(sed -n 's/^UNKNOWN //p' <<<"${out}" | head -n 1)"; return 1; fi
@@ -2310,21 +2317,25 @@ agent_project_reset() {
   done <<<"${sandboxes}"
 }
 
-# G11 (plan v2.2 2.20, 2.23 ruling 14, 2.24 C2 and the allowlist ruling): on every per-agent run, the stack is resolved
-# twice, both with every profile on and env files not resolved (--no-env-resolution): FULL, dc's files with
+# G11 (plan v2.2 2.20, 2.23 ruling 14, 2.24 C2, and G9K, the key allowlist ruled after the second review): on every
+# per-agent run, before anything that reads compose.override.yml is built, pulled or run, the stack is resolved twice,
+# both with every profile on and env files not resolved (--no-env-resolution): FULL, dc's files with
 # compose.override.yml; BASE, the same files without it (DC_NO_OVERRIDE; never without the overlay or the project
-# folder's files). scripts/agent-sandbox-compose-rules.mjs, run with node in the gateway image just built, reads
-# {"full":FULL,"base":BASE} and checks G1 (only sandbox-guard and sandbox-manager mount the guard's socket), G7 (the
-# guard's mounts, exactly), G9 (no service gets the host's or the guard's and the manager's namespaces, privileges,
-# devices or the guard socket's volume by another name) and G9A, an allowlist: every host path a service gets in FULL (a
-# bind, a bind-backed volume, a file secret or config, a build context) must be the same in BASE, so
-# compose.override.yml can't add one. gateway.env's and console.env's values never reach what it reads. A .env value a
-# compose file interpolates does (an Admin's MINDSTONE_EGRESS_UPSTREAM can carry a proxy's user and password): it
-# reaches only the checker's stdin, in a container with no network, no mounts and no env file, never its output, this
-# installer's output or a file. It refuses to start, naming the service and the rule, and when the check can't run
-# (fail closed). Of the checker's output, only its G11_REFUSED lines and its exit code are ever shown.
+# folder's files). scripts/agent-sandbox-compose-rules.mjs, run with node in the gateway image built from the stack's
+# own files (DC_NO_OVERRIDE=1 dc build gateway, just before: BASE's gateway image), reads {"full":FULL,"base":BASE} and
+# checks G1 (only sandbox-guard and sandbox-manager mount the guard's socket), G7 (the guard's mounts, exactly), G9 (no
+# service gets the host's or the guard's and the manager's namespaces, privileges, devices or the guard socket's volume
+# by another name), the engine containment (no service's bind or bind-backed volume reaches the engine but the guard's
+# socket bind, the stack's own files' included) and G9K: compose.override.yml is untrusted input, so FULL must equal
+# BASE key by key but a short positive list (docs/operations/SANDBOX.md, Per-agent sandboxes), and nothing of the guard
+# or the manager may differ. gateway.env's and console.env's values never reach what it reads. A .env value a compose
+# file interpolates does (an Admin's MINDSTONE_EGRESS_UPSTREAM can carry a proxy's user and password): it reaches only
+# the checker's stdin, in a container with no network, no mounts and no env file, never its output, this installer's
+# output or a file. It refuses to go on, naming the service, the key and the rule, and when the check can't run (fail
+# closed). Of the checker's output, only its G11_REFUSED and G11_WARN lines and its exit code are ever shown: a
+# G11_WARN (a port an override publishes on every address) is printed as a warning, and the run goes on.
 agent_compose_check() {
-  local profiles=(--profile shared-sandbox --profile ollama) p full base errfile out rc=0 line refused="" image
+  local profiles=(--profile shared-sandbox --profile ollama) p full base errfile out rc=0 line refused="" image warnings=()
   # Every profile the files define (an override's own too); the stack's two always, whatever config --profiles says.
   while IFS= read -r p; do [[ -z "${p}" ]] || profiles+=(--profile "${p}"); done <<<"$(dc config --profiles 2>/dev/null </dev/null)"
   errfile="$(mktemp "${TMPDIR:-/tmp}/mindstone-g11.XXXXXX")"
@@ -2334,20 +2345,25 @@ agent_compose_check() {
     fail "Per-agent sandboxes: the stack's compose config couldn't be read to check the engine guard's boundary (G11: docker compose config failed: ${out}). Nothing was started; fix compose.override.yml (or what the message names) and run this again."
   fi
   rm -f "${errfile}"
-  # The checker needs node and stdin only: the gateway image just built (its image: in the resolved config, else
-  # Compose's own name), run with plain docker (never dc run, which would give it the gateway's volumes, networks and
-  # env file), with no network, no mounts, no capabilities and a read-only root.
-  image="$(service_image gateway <<<"${full}")"
+  # The checker needs node and stdin only: the gateway image built from the stack's own files (its image: in BASE, never
+  # FULL's, which the override could name; else Compose's own name), run with plain docker (never dc run, which would
+  # give it the gateway's volumes, networks and env file), with no network, no mounts, no capabilities and a read-only
+  # root.
+  image="$(service_image gateway <<<"${base}")"
   [[ -n "${image}" ]] || image="${COMPOSE_PROJECT_NAME}-gateway"
   out="$(printf '{"full":%s,"base":%s}\n' "${full}" "${base}" | docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint node "${image}" scripts/agent-sandbox-compose-rules.mjs 2>/dev/null)" || rc=$?
   while IFS= read -r line; do
-    case "${line}" in "G11_REFUSED "*) refused+="${refused:+; }${line#G11_REFUSED }" ;; esac
+    case "${line}" in
+      "G11_REFUSED "*) refused+="${refused:+; }${line#G11_REFUSED }" ;;
+      "G11_WARN "*) warnings+=("${line#G11_WARN }") ;;
+    esac
   done <<<"${out}"
   if [[ -n "${refused}" ]]; then
-    fail "Per-agent sandboxes: the stack's compose files break the engine guard's boundary, so the stack wasn't started (G11): ${refused}. Take that out of compose.override.yml (or the file that adds it) and run this again."
+    fail "Per-agent sandboxes: the stack's compose files break the engine guard's boundary, so nothing that reads compose.override.yml was built or started (G11): ${refused}. Take that out of compose.override.yml (or the file that adds it) and run this again; anything else needs --no-agent-sandboxes."
   fi
   [[ "${rc}" == 0 ]] && grep -qx "G11_OK" <<<"${out}" ||
     fail "Per-agent sandboxes: the engine guard's boundary couldn't be checked in the MindStone-Agent image just built (G11: scripts/agent-sandbox-compose-rules.mjs exited ${rc} without G11_OK), so the stack wasn't started. Run this again; if the image is older than per-agent sandboxes, install a newer release or run with --no-agent-sandboxes."
+  for line in ${warnings[@]+"${warnings[@]}"}; do warn "Per-agent sandboxes: ${line}."; done
   log "Per-agent sandboxes: the stack's compose files keep the engine guard's boundary (G11)."
 }
 
@@ -2618,7 +2634,9 @@ MSG
   agent_fresh_prev="$(env_get "${ENV_FILE}" "${AGENT_SANDBOXES_FRESH_KEY}")"
   [[ "${agent_fresh_prev}" == per-agent || "${agent_fresh_prev}" == shared ]] || agent_fresh_prev=""
   # Whether this is a fresh install, asked only when nothing recorded says: absent, present or unknown.
-  [[ "${agent_stored}" == 1 || -n "${agent_fresh_prev}" ]] || agent_state="$(gateway_config_state)"
+  # Read with the gateway image the stack's own files name, never one compose.override.yml names: nothing the override
+  # names runs before G11 has checked it (2.24 C2, G9K rule 6).
+  [[ "${agent_stored}" == 1 || -n "${agent_fresh_prev}" ]] || agent_state="$(DC_NO_OVERRIDE=1 gateway_config_state)"
   [[ -z "${agent_fresh_prev}" && "${agent_state}" != absent && "${agent_state}" != unknown ]] || agent_fresh=1
   if [[ "${agent_off_flag}" == 1 ]]; then
     agent_mode=shared
@@ -2672,14 +2690,15 @@ MSG
   fi
   [[ -z "${agent_note}" ]] || warn "Per-agent sandboxes aren't set up, so this install uses the shared sandbox: ${agent_note}."
   # The fresh install's decision, kept in .env until the install completes once (2.24 C4): per-agent whenever that is this
-  # fresh run's mode; shared only when it came from the explicit --no-agent-sandboxes on a fresh install (no gateway
-  # volume, or an earlier record), or from an earlier shared record (which only that flag writes). A fallback (an engine
-  # or a check that fails) and an unknown fresh state record nothing, and a run that records nothing clears an earlier
-  # record, so the next run decides again (an existing install stays as it is, and unknown is shared).
+  # fresh run's mode; shared only when it came from the explicit --no-agent-sandboxes on any fresh state (no gateway
+  # volume, one that can't be read, or an earlier record), or from an earlier shared record (which only that flag
+  # writes). A fallback (an engine or a check that fails) and an unknown fresh state without the flag record nothing,
+  # and a run that records nothing clears an earlier record, so the next run decides again (an existing install stays as
+  # it is, and unknown is shared).
   if [[ -n "${agent_fresh}" && "${agent_mode}" == per-agent ]]; then
     agent_fresh_record=per-agent
   elif [[ -n "${agent_fresh}" && "${agent_mode}" == shared && -z "${agent_note}" ]] &&
-    [[ ( "${agent_off_flag}" == 1 && ( "${agent_state}" == absent || -n "${agent_fresh_prev}" ) ) || ( "${agent_on_flag}" == 0 && "${agent_fresh_prev}" == shared ) ]]; then
+    [[ "${agent_off_flag}" == 1 || ( "${agent_on_flag}" == 0 && "${agent_fresh_prev}" == shared ) ]]; then
     agent_fresh_record=shared
   fi
   # --project-agent (2.24 A1, D5): with a project folder and per-agent sandboxes; an id .env can carry; the default agent's
@@ -3003,6 +3022,7 @@ MSG
   # before up) still runs, for a run that stops between the two.
   if [[ "${agent_off_flag}" == 1 && -n "$(env_get "${ENV_FILE}" MINDSTONE_INSTALL_ID)" ]]; then
     agent_sandbox_sweep "$(env_get "${ENV_FILE}" MINDSTONE_INSTALL_ID)"
+    AGENT_SWEPT="${AGENT_SWEPT_TEXT}"
   fi
   # A fresh install's decision (#396, 2.24 C4), before .env is copied for a rollback below: a run that stops puts .env
   # back with it, so the next run decides the same way.
@@ -3079,6 +3099,13 @@ MSG
   else
     env_unset "${ENV_FILE}" COMPOSE_PROFILES
   fi
+  # Option (b) (#396, 2.24 D4): the mark is written before the approval keys, so a signal between them can't leave a new
+  # approval without it; it is dropped below when the approval turns out unchanged (and no earlier run left it).
+  local agent_pending_before
+  agent_pending_before="$(env_get "${ENV_FILE}" "${AGENT_RESET_PENDING_KEY}")"
+  if [[ "${agent_mode}" == per-agent ]]; then
+    env_set "${ENV_FILE}" "${AGENT_RESET_PENDING_KEY}" <<<"1"
+  fi
   # The project folder (#613): its resolved path and its owner's ids, which compose.yml gives the sandbox.
   if [[ -n "${PROJECT_DIR}" ]]; then
     env_set "${ENV_FILE}" MINDSTONE_PROJECT_DIR <<<"${PROJECT_DIR}"
@@ -3096,12 +3123,12 @@ MSG
     env_unset "${ENV_FILE}" MINDSTONE_PROJECT_ID
     env_unset "${ENV_FILE}" MINDSTONE_PROJECT_AGENT
   fi
-  # Option (b) (#396, 2.24 D4): a changed approval is marked in .env until the old project sandbox is removed (at the
+  # Option (b) (#396, 2.24 D4): a changed approval stays marked in .env until the old project sandbox is removed (at the
   # start, below). A run that stops before then puts .env back, the approval and the mark with it; one that stops in the
   # removal (a docker call that fails, a signal) keeps both, so the next run removes it though the approval it compares
-  # no longer changes.
-  if [[ "${agent_mode}" == per-agent && "$(agent_approval "${ENV_FILE}")" != "${agent_approval_before}" ]]; then
-    env_set "${ENV_FILE}" "${AGENT_RESET_PENDING_KEY}" <<<"1"
+  # no longer changes. An unchanged approval drops the mark written above, unless an earlier run left it.
+  if [[ "${agent_mode}" == per-agent && "${agent_pending_before}" != 1 && "$(agent_approval "${ENV_FILE}")" == "${agent_approval_before}" ]]; then
+    env_unset "${ENV_FILE}" "${AGENT_RESET_PENDING_KEY}"
   fi
   # Per-agent sandboxes (#396): the keys the overlay reads, all written before the first docker compose call that uses it
   # (2.24 C1: its required keys make every call fail until they are here), then the key that turns it on.
@@ -3344,15 +3371,32 @@ MSG
       fail "The stack's images couldn't be read (docker image inspect ${image_name}, the engine guard's and the sandbox manager's image, failed with an error other than No such image): is the Docker daemon answering? Nothing was built; run this again once it is."
     fi
     ROLLBACK_IMAGES+="${image_name} ${image_id_before}"$'\n'
+    # G11's checker runs in the gateway image built from the stack's own files, whose name is BASE's: when it isn't the
+    # one above (an override that renames the gateway, which G11 then refuses), it is put back too.
+    config_json="$(DC_NO_OVERRIDE=1; dc config --format json --no-env-resolution </dev/null 2>/dev/null)" || config_json=""
+    image_name="$(service_image gateway <<<"${config_json}")"
+    image_name="${image_name:-${COMPOSE_PROJECT_NAME}-gateway}"
+    if ! N="${image_name}" awk '$1 == ENVIRON["N"] { found = 1 } END { exit !found }' <<<"${ROLLBACK_IMAGES}"; then
+      if ! image_id_before="$(image_id "${image_name}")"; then
+        fail "The stack's images couldn't be read (docker image inspect ${image_name}, the gateway image built from the stack's own files, failed with an error other than No such image): is the Docker daemon answering? Nothing was built; run this again once it is."
+      fi
+      ROLLBACK_IMAGES+="${image_name} ${image_id_before}"$'\n'
+    fi
   fi
   ROLLBACK_ARMED=1
+  if agent_sandboxes_on; then
+    # G11 (#396, G9K): compose.override.yml is untrusted input in per-agent mode, so nothing that reads it is built,
+    # pulled or run before G11 passes. The gateway image G11's checker runs in is built from the stack's own files first
+    # (BASE: every file but compose.override.yml); then the check; then the full build, which reuses that image (G9K
+    # refuses any difference in the gateway's build).
+    DC_NO_OVERRIDE=1 dc build gateway || fail "docker compose build of the gateway image from the stack's own files (without compose.override.yml, for G11's check) failed (see above). Run this again."
+    agent_compose_check
+  fi
   dc build || fail "docker compose build failed (see above). Run this again."
   if agent_sandboxes_on; then
     # The shared sandbox's image is the one every agent's sandbox runs, and its service is under the shared-sandbox
     # profile, which up and build leave out: it is built here (plan v1.2 2.12.1). The guard pins it when it starts.
     dc --profile shared-sandbox build sandbox || fail "docker compose build of the sandbox image (the one each agent's sandbox runs) failed (see above). Run this again."
-    # G11: the compose files keep the guard's boundary, or nothing starts.
-    agent_compose_check
   fi
   # The MindStone-Agent image just built (#394): whether it carries the gateway's verifier. Without it, and with
   # Users' agents on (or unreadable), refused here, before anything stops or starts.
@@ -3685,7 +3729,8 @@ MSG
   # once the installer lists it in COMPOSE_FILE.
   [[ "${agent_mode}" != per-agent ]] || cat <<MSG
               With per-agent sandboxes, run this installer again after you change it, not a bare
-              docker compose up: only the installer checks it (it can't add a host path) and lists it in COMPOSE_FILE.
+              docker compose up: only the installer checks it (it may change only the keys docs/operations/SANDBOX.md
+              lists, and nothing of the guard or the manager) and lists it in COMPOSE_FILE.
 MSG
   if [[ -n "${MINDSTONE_SOURCE}${CONSOLE_SOURCE}" ]]; then
     cat <<MSG

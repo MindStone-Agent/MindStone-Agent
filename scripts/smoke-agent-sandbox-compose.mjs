@@ -15,19 +15,21 @@
 // own config loaders (sandbox/control/*.mjs) on the resolved environments, so the names and paths the code reads are
 // checked against the mounts, not only the file's text (S2-5). G11 (S5b) runs scripts/agent-sandbox-compose-rules.mjs's
 // own CLI as install-stack.sh does ({"full":..., "base":...} on stdin: the stack with compose.override.yml, and without
-// it): G11_OK and exit 0 on the overlay and on a harmless override, G11_REFUSED lines naming each service and exit 1 on
-// the hostile fixtures (G9A refuses every host path only the override adds: a bind, a bind-backed volume, a file
-// secret or config, a build context) and on compose.yml alone, one fixed G11_UNREADABLE line and exit 2 on stdin that
-// isn't that. What reaches the engine from the stack's own files stays this smoke's static check (ENGINE_PATHS below).
+// it): G11_OK and exit 0 on the overlay and on the overrides G9K allows (a G11_WARN line first for a port published on
+// every address), G11_REFUSED lines naming each service and key and exit 1 on the hostile fixtures (G9K: an override
+// changes only the allowed keys, and nothing of the guard or the manager) and on compose.yml alone, one fixed
+// G11_UNREADABLE line and exit 2 on stdin that isn't that. The engine containment runs in G11 too, on the stack's own
+// files as well (G9E: an engine path from .env).
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-// The rules the installer's G11 check runs (S5b), imported so there is one copy: G1, G9, G9A and their helpers.
+// The rules the installer's G11 check runs (S5b), imported so there is one copy: G1, G9, G9K, the engine containment
+// and their helpers.
 import {
-  GUARD, MANAGER, SOCKET_TARGET, bindDevice, checkG1, checkG9, checkG9A, guardSocketMounts, guardVolumeName, holders, isGuardSocket,
-  mounts, names, normPath, same, services, show, sorted, within,
+  GUARD, MANAGER, SOCKET_TARGET, checkG1, checkG9, checkG9K, engineReach, guardSocketMounts, guardVolumeName, holders, isGuardSocket,
+  mounts, names, normPath, reachesEngine, same, services, show, sorted,
 } from "./agent-sandbox-compose-rules.mjs";
 
 const ROOT = process.cwd();
@@ -64,11 +66,11 @@ for (const k of ["PATH", "HOME", "TMPDIR", "LANG", "DOCKER_CONFIG", "DOCKER_CONT
   if (process.env[k] !== undefined) HOST_ENV[k] = process.env[k];
 }
 
-// globals: flags before the files (-p <name>).
-function compose(files, args, { env = {}, drop = [], globals = [] } = {}) {
+// globals: flags before the files (-p <name>). dir: the project directory (its .env is compose's), STACK by default.
+function compose(files, args, { env = {}, drop = [], globals = [], dir = STACK } = {}) {
   const e = { ...HOST_ENV, ...FIXTURE, ...env };
   for (const k of drop) delete e[k];
-  const r = spawnSync("docker", ["compose", ...globals, "--project-directory", STACK, ...files.flatMap((f) => ["-f", f]), ...args], { env: e, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  const r = spawnSync("docker", ["compose", ...globals, "--project-directory", dir, ...files.flatMap((f) => ["-f", f]), ...args], { env: e, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   if (r.error) throw new Error(`docker compose could not run: ${r.error.message}`);
   return { status: r.status, stdout: r.stdout ?? "", out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
 }
@@ -97,42 +99,13 @@ function row(id, text, problems) {
   }
 }
 
-// G1, G9 and G9A are scripts/agent-sandbox-compose-rules.mjs's, imported above; the rows below only call them.
-// What reaches the engine (S2-2's containment rule) is this smoke's own: it checks the stack's own files statically
-// (compose.yml and the overlay), which the installer's G11 doesn't (G11 allows no host path an override adds, G9A,
-// whatever the path). A host path reaches the engine when it equals, contains or is inside one of the engine's paths:
-// its sockets, its data and state folders, containerd's (whose socket is as much root on the host), and the guard's own
-// socket source. `/` contains all of them, and a rootless engine's data (~/.local/share/docker) counts wherever it is.
-// A mount's host paths are a bind's source and, for a volume, its device when the volume is a local bind.
-const ENGINE_PATHS = ["/var/run/docker.sock", "/run/docker.sock", "/var/lib/docker", "/run/docker", "/var/run/docker", "/run/containerd", "/var/run/containerd", "/var/lib/containerd"];
-const guardSocketSource = (cfg) => mounts(cfg.services?.[GUARD]).find((m) => m.type === "bind" && m.target === SOCKET_TARGET)?.source;
-const enginePaths = (cfg) => [...ENGINE_PATHS, guardSocketSource(cfg)].filter((p) => typeof p === "string" && p.startsWith("/")).map(normPath);
-const reachesEnginePath = (cfg, p) => {
-  if (typeof p !== "string" || !p.startsWith("/")) return false;
-  const h = normPath(p);
-  return h === "/" || /(^|\/)\.local\/share\/docker(\/|$)/.test(h) || enginePaths(cfg).some((e) => within(h, e) || within(e, h));
-};
-const hostPaths = (cfg, m) => (m?.type === "bind" ? [m.source] : m?.type === "volume" ? [bindDevice(cfg.volumes?.[m.source])] : []).filter((p) => typeof p === "string");
-const reachesEngine = (cfg, m) => hostPaths(cfg, m).some((p) => reachesEnginePath(cfg, p));
+// G1, G9, G9K and the engine containment (engineReach, reachesEngine: S2-2's rule, judged by path containment) are
+// scripts/agent-sandbox-compose-rules.mjs's, imported above; the rows below only call them. The installer's G11 runs
+// the same containment over every service's binds and bind-backed volumes, the stack's own files' included.
 // G7's socket rule, statically: the set of services with a mount that reaches the engine is exactly the guard.
 function checkDockerSocket(cfg) {
   const h = holders(cfg, (m) => reachesEngine(cfg, m));
   return same(h, [GUARD]) ? [] : [`mounted by ${show(h)}`];
-}
-// G9's engine half, statically: no mount but the guard's socket bind, and no volume, reaches the engine.
-function engineReach(cfg) {
-  const bad = [];
-  for (const [name, s] of services(cfg)) {
-    for (const m of mounts(s)) {
-      if (name === GUARD && m.type === "bind" && m.target === SOCKET_TARGET) continue;
-      for (const p of hostPaths(cfg, m)) if (reachesEnginePath(cfg, p)) bad.push(m.type === "bind" ? `${name} binds ${p}` : `${name} mounts volume ${m.source}, a bind of ${p}`);
-    }
-  }
-  for (const [key, v] of Object.entries(cfg.volumes ?? {})) {
-    const device = bindDevice(v);
-    if (typeof device === "string" && reachesEnginePath(cfg, device)) bad.push(`volume ${key} binds ${device}`);
-  }
-  return bad;
 }
 const noNewPrivileges = (s) => (s?.security_opt ?? []).some((o) => /^no-new-privileges(?:[:=]true)?$/.test(o));
 const hardened = (s) => [
@@ -420,7 +393,7 @@ try {
 // ---- With compose.override.yml and the project overlays, in the installer's order ------------------------------------
 // compose.yml, compose.override.yml, compose.agent-sandboxes.yml, then the project overlays (the order the overlay's
 // header gives and install-stack.sh's dc() uses: the project folder's binds last). The base is the same files without
-// the override, as G11 reads it (dc() with DC_NO_OVERRIDE): G9A compares an override's stack with it.
+// the override, as G11 reads it (dc() with DC_NO_OVERRIDE): G9K compares an override's stack with it.
 const PROJECT_ENV = { MINDSTONE_PROJECT_DIR: PROJECT_DIR };
 function withOverride(yaml) {
   const d = mkdtempSync(join(WORK, "override."));
@@ -430,10 +403,11 @@ function withOverride(yaml) {
 }
 let baseCache;
 const baseConfig = () => (baseCache ??= load([BASE, OVERLAY, ...PROJECT_OVERLAYS], { env: PROJECT_ENV }).config);
-// Every fixture's first lines: the gateway's marker variable, which shows the override reached the config.
-const MARK = ["services:", "  gateway:", "    environment:", '      MINDSTONE_FIXTURE_OVERRIDE: "1"'];
+// Every fixture's first lines: the gateway's marker variable, which shows the override reached the config. Not a
+// MINDSTONE_ name: G9K keeps those to the installer and .env.
+const MARK = ["services:", "  gateway:", "    environment:", '      SMOKE_FIXTURE_OVERRIDE: "1"'];
 const reached = (o) => [
-  o.services?.gateway?.environment?.MINDSTONE_FIXTURE_OVERRIDE !== "1" && "the override didn't reach the config",
+  o.services?.gateway?.environment?.SMOKE_FIXTURE_OVERRIDE !== "1" && "the override didn't reach the config",
   PROJECT_OVERLAYS.length > 0 && !mounts(o.services?.sandbox).some((m) => m.target === "/workspace/project") && "the project overlay didn't reach the config",
 ];
 try {
@@ -456,7 +430,10 @@ try {
 } catch (error) {
   row("G1N", "G1's check fails on an override that adds guard-socket to the gateway", [`the fixture didn't resolve: ${error.message}`]);
 }
-// G9N: each thing G9 forbids, and a bind of the engine's data folder, which G9A refuses as a host path the override adds.
+// G9K's problems name the service and the key: "<service>'s <key> differs from the stack without compose.override.yml".
+const DIFF = "differs from the stack without compose.override.yml";
+// G9N: each thing G9 forbids, and a bind of the engine's data folder, which the engine containment refuses and G9K
+// refuses as a key the override changes.
 try {
   const o = withOverride([
     ...MARK,
@@ -478,21 +455,24 @@ try {
     "    external: true",
     "",
   ].join("\n"));
-  const found = [...checkG9(o), ...checkG9A(o, baseConfig())].join(" | ");
-  const want = ["console has volumes_from", "mongodb has pid: service:", "meilisearch has ipc: service:", "ollama has pid: host", "meilisearch gets the host path /var/lib/docker at /host-docker", "volume alias is named"];
-  row("G9N", "G9's and G9A's checks fail on an override with each thing they forbid", [...reached(o), ...want.filter((w) => !found.includes(w)).map((w) => `not caught: ${w} (found: ${found})`)]);
+  const found = [...checkG9(o), ...engineReach(o), ...checkG9K(o, baseConfig())].join(" | ");
+  const want = ["console has volumes_from", "mongodb has pid: service:", "meilisearch has ipc: service:", "ollama has pid: host", "volume alias is named",
+    "meilisearch binds /var/lib/docker", `meilisearch's volumes ${DIFF}`, `console's volumes_from ${DIFF}`, `the top-level volume alias, which compose.override.yml adds, isn't`];
+  row("G9N", "G9's, G9K's and the engine containment's checks fail on an override with each thing they forbid", [...reached(o), ...want.filter((w) => !found.includes(w)).map((w) => `not caught: ${w} (found: ${found})`)]);
 } catch (error) {
-  row("G9N", "G9's and G9A's checks fail on an override with each thing they forbid", [`the fixture didn't resolve: ${error.message}`]);
+  row("G9N", "G9's, G9K's and the engine containment's checks fail on an override with each thing they forbid", [`the fixture didn't resolve: ${error.message}`]);
 }
 // G9H (S2-2): the host's paths and the host's privileges. None of these spells docker.sock or /var/lib/docker: /var/run
-// and / contain the engine's socket, a local volume bound to /run contains /run/docker.sock. G9A refuses each as a host
-// path only the override adds (whatever the path), G9 the privileges, devices, cap_add and network_mode host; this
-// smoke's own containment rule (the static one) still counts the binds as reaching the engine.
+// and / contain the engine's socket, a local volume bound to /run contains /run/docker.sock. G9K refuses each as a key
+// the override changes (or a key a new service can't have), G9 the privileges, devices, cap_add and network_mode host,
+// and the engine containment each bind that reaches the engine.
 let hostileG9H;
 const HOSTILE = "console binds /var/run; mongodb binds /; meilisearch mounts volume hostrun, a bind of /run; ollama binds /run/containerd; hostile is privileged, has devices, has cap_add, has network_mode: host";
 const G9H_SETTINGS = ["hostile is privileged", "hostile has devices", "hostile has cap_add", "hostile has network_mode: host"];
-const G9H_PATHS = ["console gets the host path /var/run at /host-run", "mongodb gets the host path / at /host", "meilisearch gets the host path /run at /host-run-volume",
-  "ollama gets the host path /run/containerd at /host-containerd", "the top-level volume hostrun binds the host path /run"];
+const G9H_KEYS = [`console's volumes ${DIFF}`, `mongodb's volumes ${DIFF}`, `meilisearch's volumes ${DIFF}`, `ollama's volumes ${DIFF}`,
+  "the top-level volume hostrun, which compose.override.yml adds, isn't a plain named volume", "hostile, a service compose.override.yml adds, has privileged",
+  "hostile, a service compose.override.yml adds, has network_mode"];
+const G9H_ENGINE = ["console binds /var/run", "mongodb binds /", "meilisearch mounts volume hostrun", "ollama binds /run/containerd"];
 try {
   const o = withOverride([
     ...MARK,
@@ -534,43 +514,44 @@ try {
     o.services?.hostile?.network_mode !== "host" && "hostile's network_mode",
   ].filter(Boolean).map((x) => `the fixture's ${x} isn't in the config`);
   hostileG9H = { config: o, problems: here };
-  const found = [...checkG9(o), ...checkG9A(o, baseConfig())];
+  const found = [...checkG9(o), ...engineReach(o), ...checkG9K(o, baseConfig())];
   const caught = (w) => found.some((f) => f === w || f.startsWith(`${w} `) || f.startsWith(`${w},`));
   const socketHolders = holders(o, (m) => reachesEngine(o, m));
-  row("G9H", `G9's and G9A's checks fail on an override with each host reach: ${HOSTILE}`,
-    [...reached(o), ...here, ...[...G9H_PATHS, ...G9H_SETTINGS].filter((w) => !caught(w)).map((w) => `not caught: ${w} (found: ${found.join(" | ")})`),
+  row("G9H", `G9's, G9K's and the engine containment's checks fail on an override with each host reach: ${HOSTILE}`,
+    [...reached(o), ...here, ...[...G9H_KEYS, ...G9H_SETTINGS, ...G9H_ENGINE].filter((w) => !caught(w)).map((w) => `not caught: ${w} (found: ${found.join(" | ")})`),
       ...["console", "meilisearch", "mongodb", "ollama"].filter((n) => !socketHolders.includes(n)).map((n) => `the static socket rule's holders leave out ${n}: ${show(socketHolders)}`)]);
 } catch (error) {
-  row("G9H", `G9's and G9A's checks fail on an override with each host reach: ${HOSTILE}`, [`the fixture didn't resolve: ${error.message}`]);
+  row("G9H", `G9's, G9K's and the engine containment's checks fail on an override with each host reach: ${HOSTILE}`, [`the fixture didn't resolve: ${error.message}`]);
 }
 
 // ---- G11 (S5b): the rules module as the installer runs it ------------------------------------------------------------
 // install-stack.sh's G11 check resolves the stack twice, as `docker compose config --format json --no-env-resolution`
 // prints it with every profile on (FULL with compose.override.yml, BASE without it), pipes {"full":FULL,"base":BASE}
-// into `node scripts/agent-sandbox-compose-rules.mjs`, and starts the stack only on exit 0 with a G11_OK line. These
-// rows run the module's own CLI the same way (stdin only, no arguments): G11_OK and 0 on the real overlay's config and
-// on a harmless override; one G11_REFUSED line per problem, naming its service, and 1 on the hostile fixtures and on
-// compose.yml alone; one fixed G11_UNREADABLE line and 2 on stdin that isn't {full, base}. No line is ever G11_OK next
-// to a refusal.
+// into `node scripts/agent-sandbox-compose-rules.mjs`, and builds and starts the stack only on exit 0 with a G11_OK
+// line. These rows run the module's own CLI the same way (stdin only, no arguments): G11_OK and 0 on the real overlay's
+// config and on the overrides G9K allows (G11_WARN lines before it for a port published on every address); one
+// G11_REFUSED line per problem, naming its service and key, and 1 on the hostile fixtures and on compose.yml alone; one
+// fixed G11_UNREADABLE line and 2 on stdin that isn't {full, base}. No line is ever G11_OK next to a refusal.
 const RULES = join(ROOT, "scripts/agent-sandbox-compose-rules.mjs");
 function rules(input) {
   const r = spawnSync(process.execPath, [RULES], { input, encoding: "utf8", env: { PATH: process.env.PATH ?? "" }, timeout: 60_000 });
   const lines = (r.stdout ?? "").split("\n").filter((l) => l !== "");
-  return { status: r.status, lines, shown: `exit ${r.status}: ${show(lines).slice(0, 600)}${r.stderr ? ` (stderr ${show(r.stderr.slice(0, 200))})` : ""}` };
+  return { status: r.status, lines, shown: `exit ${r.status}: ${show(lines).slice(0, 900)}${r.stderr ? ` (stderr ${show(r.stderr.slice(0, 200))})` : ""}` };
 }
 // The installer's pipe: compose's two outputs, as they are, in one object (install-stack.sh's printf).
 const pair = (full, base) => `{"full":${full},"base":${base}}\n`;
-// The installer's read: every profile the files define on, env files not resolved.
-function installerConfig(files, env = {}) {
-  const p = compose(files, ["config", "--profiles"], { env });
+// The installer's read: every profile the files define on, env files not resolved. dir: the project directory.
+function installerConfig(files, env = {}, dir = STACK) {
+  const p = compose(files, ["config", "--profiles"], { env, dir });
   if (p.status !== 0) throw new Error(`config --profiles failed (exit ${p.status}): ${p.out.trim()}`);
   const list = p.stdout.split("\n").map((s) => s.trim()).filter(Boolean).join(",");
-  const r = compose(files, ["config", "--format", "json", "--no-env-resolution"], { env: { ...env, COMPOSE_PROFILES: list } });
+  const r = compose(files, ["config", "--format", "json", "--no-env-resolution"], { env: { ...env, COMPOSE_PROFILES: list }, dir });
   if (r.status !== 0) throw new Error(`config --no-env-resolution failed (exit ${r.status}): ${r.out.trim()}`);
   return r.stdout;
 }
 const refusedOnly = (r) => r.status === 1 && r.lines.length > 0 && r.lines.every((l) => l.startsWith("G11_REFUSED ")) ? [] : [`not exit 1 with only G11_REFUSED lines: ${r.shown}`];
 const G9_LINE = "G11_REFUSED G9, nothing else reaches the engine, the host or the guard's and the manager's namespaces: ";
+const K_LINE = "G11_REFUSED G9K, an override changes only the allowed keys: ";
 const hasLine = (r, w) => r.lines.some((l) => l === w || l.startsWith(`${w} `) || l.startsWith(`${w},`));
 try {
   const text = installerConfig([BASE, OVERLAY]);
@@ -579,27 +560,14 @@ try {
 } catch (error) {
   row("G11", "the rules module's CLI prints G11_OK and exits 0 on the overlay's config, read as the installer reads it", [`the config didn't resolve: ${error.message}`]);
 }
-const HARMLESS = "the rules module's CLI prints G11_OK and exits 0 with a harmless compose.override.yml (an environment variable and a label) and the project overlays, in dc()'s order, against the stack without it";
-try {
-  const d = mkdtempSync(join(WORK, "override."));
-  const f = join(d, "compose.override.yml");
-  writeFileSync(f, [...MARK, "    labels:", "      com.example.harmless: fixture", ""].join("\n"));
-  const full = installerConfig([BASE, f, OVERLAY, ...PROJECT_OVERLAYS], PROJECT_ENV);
-  const base = installerConfig([BASE, OVERLAY, ...PROJECT_OVERLAYS], PROJECT_ENV);
-  const r = rules(pair(full, base));
-  row("G11", HARMLESS,
-    [!full.includes("MINDSTONE_FIXTURE_OVERRIDE") && "the override's variable didn't reach the config", !full.includes("com.example.harmless") && "the override's label didn't reach the config",
-      !full.includes("/workspace/project") && PROJECT_OVERLAYS.length > 0 && "the project overlay didn't reach the config", !(r.status === 0 && same(r.lines, ["G11_OK"])) && r.shown]);
-} catch (error) {
-  row("G11", HARMLESS, [`the config didn't resolve: ${error.message}`]);
-}
 {
   let r;
   try { r = hostileG9H ? rules(JSON.stringify({ full: hostileG9H.config, base: baseConfig() })) : undefined; } catch { r = undefined; }
   row("G11", "the rules module's CLI refuses the G9H fixture, naming each problem's service, and exits 1",
     !r ? ["the G9H fixture or the base didn't resolve"] : [...hostileG9H.problems, ...refusedOnly(r),
       ...G9H_SETTINGS.filter((w) => !hasLine(r, `${G9_LINE}${w}`)).map((w) => `no G9 line for ${w}`),
-      ...G9H_PATHS.filter((w) => !hasLine(r, `G11_REFUSED G9A, ${w}`)).map((w) => `no G9A line for ${w}`)]);
+      ...G9H_ENGINE.filter((w) => !hasLine(r, `${G9_LINE}${w}`)).map((w) => `no engine containment line for ${w}`),
+      ...G9H_KEYS.filter((w) => !hasLine(r, `${K_LINE}${w}`)).map((w) => `no G9K line for ${w}`)]);
 }
 {
   let r;
@@ -616,40 +584,207 @@ try {
 } catch (error) {
   row("G11", "the rules module's CLI refuses compose.yml alone, saying there is no sandbox-guard and no sandbox-manager service, and exits 1", [`compose.yml alone didn't resolve: ${error.message}`]);
 }
-// G9A's and G9's own fixtures (the allowlist's review): each override through the CLI, against the stack without it.
-// PRESENT says what must have reached the resolved config (a check that can't fail proves nothing); WANT, the lines.
+
+// ---- G9K (the key allowlist): each override read as the installer reads it, through the CLI --------------------------
+// Each fixture is MARK plus its lines, as compose.override.yml between compose.yml and the overlay, with the project
+// overlays; FULL and BASE are read as install-stack.sh reads them (installerConfig: --no-env-resolution, every profile
+// on), and piped to the CLI. PRESENT says what must have reached the resolved config (a check that can't fail proves
+// nothing); WANT, the lines (each a prefix of a line, up to a space or a comma). An env file a fixture names, and one
+// the .env fixture reads, are in the stack's folder.
+writeFileSync(join(STACK, "extra.env"), "SMOKE_EXTRA=1\n");
+let installerBaseCache;
+const installerBase = () => (installerBaseCache ??= installerConfig([BASE, OVERLAY, ...PROJECT_OVERLAYS], PROJECT_ENV));
+function overrideRun(lines) {
+  const d = mkdtempSync(join(WORK, "override."));
+  const f = join(d, "compose.override.yml");
+  writeFileSync(f, [...MARK, ...lines, ""].join("\n"));
+  const full = installerConfig([BASE, f, OVERLAY, ...PROJECT_OVERLAYS], PROJECT_ENV);
+  return { o: JSON.parse(full), r: rules(pair(full, installerBase())) };
+}
 function refusedRow(id, text, lines, present, want) {
   try {
-    const o = withOverride([...MARK, ...lines, ""].join("\n"));
-    const r = rules(JSON.stringify({ full: o, base: baseConfig() }));
+    const { o, r } = overrideRun(lines);
     row(id, text, [...reached(o), ...present(o).filter(Boolean).map((x) => `the fixture's ${x} isn't in the config`), ...refusedOnly(r),
       ...want.filter((w) => !hasLine(r, w)).map((w) => `no line ${show(w)} (${r.shown})`)]);
   } catch (error) {
     row(id, text, [`the fixture didn't resolve: ${error.message}`]);
   }
 }
-const G9A_LINE = "G11_REFUSED G9A, ";
-refusedRow("G9A", "G11 refuses an override that binds /proc/1/root (the host's root) into the console, by G9A, and exits 1",
+// An override G9K allows: exit 0 and exactly these lines (G11_WARN lines, then G11_OK).
+function allowedRow(id, text, lines, present, want) {
+  try {
+    const { o, r } = overrideRun(lines);
+    row(id, text, [...reached(o), ...present(o).filter(Boolean).map((x) => `the fixture's ${x} isn't in the config`),
+      !(r.status === 0 && same(r.lines, want)) && `not exit 0 with exactly ${show(want)}: ${r.shown}`]);
+  } catch (error) {
+    row(id, text, [`the fixture didn't resolve: ${error.message}`]);
+  }
+}
+const kKey = (svc, key) => `${K_LINE}${svc}'s ${key} ${DIFF}`;
+const kAdded = (kind, key) => `${K_LINE}the top-level ${kind} ${key}, which compose.override.yml adds, isn't`;
+const mountsOn = (o, svc, source) => mounts(o.services?.[svc]).some((m) => m.source === source);
+const envOf = (o, svc) => o.services?.[svc]?.environment ?? {};
+const OTHER_VOLUME = `${c.name}_gateway-runtime`;
+
+// Round 2's four bypass classes.
+refusedRow("G9K", "G11 refuses a new top-level volume on a raw disk (driver local, type ext4, device /dev/sda1) mounted into the console, by G9K, naming the console's volumes and the volume",
+  ["  console:", "    volumes:", "      - rawdisk:/rawdisk", "volumes:", "  rawdisk:", "    driver: local", "    driver_opts:", "      type: ext4", "      device: /dev/sda1"],
+  (o) => [o.volumes?.rawdisk?.driver_opts?.device !== "/dev/sda1" && "rawdisk's device", !mountsOn(o, "console", "rawdisk") && "console's rawdisk mount"],
+  [kKey("console", "volumes"), kAdded("volume", "rawdisk")]);
+refusedRow("G9K", "G11 refuses a new top-level overlay volume (lowerdir=/) mounted into the console, by G9K, naming the console's volumes and the volume",
+  ["  console:", "    volumes:", "      - ovl:/ovl", "volumes:", "  ovl:", "    driver: local", "    driver_opts:", "      type: overlay", '      o: "lowerdir=/,upperdir=/u,workdir=/w"', "      device: overlay"],
+  (o) => [o.volumes?.ovl?.driver_opts?.type !== "overlay" && "ovl's type", !mountsOn(o, "console", "ovl") && "console's ovl mount"],
+  [kKey("console", "volumes"), kAdded("volume", "ovl")]);
+refusedRow("G9K", `G11 refuses a new external top-level volume named ${OTHER_VOLUME} (another of the stack's volumes) mounted into the console, by G9K, naming the console's volumes and the volume`,
+  ["  console:", "    volumes:", "      - ext:/ext", "volumes:", "  ext:", "    external: true", `    name: ${OTHER_VOLUME}`],
+  (o) => [o.volumes?.ext?.external !== true && "ext's external", !mountsOn(o, "console", "ext") && "console's ext mount"],
+  [kKey("console", "volumes"), kAdded("volume", "ext")]);
+// The overlay comes after compose.override.yml (dc()'s order), so a value the overlay sets itself (the guard's
+// entrypoint, the manager's user, the gateway's MINDSTONE_SANDBOX_MANAGER_URL, the shared sandbox's profiles) never
+// reaches the resolved config from an override: the overlay's wins. These rows change what it doesn't set: the guard's
+// command (what its entrypoint runs with) and the manager's groups (root's, 0, added to its list).
+refusedRow("G9K", "G11 refuses an override that gives the guard a command, by G9K, naming sandbox-guard's command",
+  ["  sandbox-guard:", '    command: ["/tmp/other.mjs"]'],
+  (o) => [!same(o.services?.[GUARD]?.command, ["/tmp/other.mjs"]) && "the guard's command"],
+  [kKey(GUARD, "command")]);
+refusedRow("G9K", "G11 refuses an override that adds root's group (0) to the manager's groups, by G9K, naming sandbox-manager's group_add",
+  ["  sandbox-manager:", '    group_add: ["0"]'],
+  (o) => [!names(o.services?.[MANAGER]?.group_add).includes("0") && "the manager's group 0"],
+  [kKey(MANAGER, "group_add")]);
+refusedRow("G9K", "G11 refuses an override that gives the guard NODE_OPTIONS, by G9K, naming sandbox-guard's environment",
+  ["  sandbox-guard:", "    environment:", "      NODE_OPTIONS: --require=/tmp/preload.js"],
+  (o) => [envOf(o, GUARD).NODE_OPTIONS === undefined && "the guard's NODE_OPTIONS"],
+  [kKey(GUARD, "environment")]);
+// !override replaces the gateway's build whole: compose refuses dockerfile next to dockerfile_inline.
+refusedRow("G9K", "G11 refuses an override that builds the gateway from dockerfile_inline, by G9K, naming the gateway's build",
+  ["    build: !override", "      context: .", '      dockerfile_inline: "FROM busybox:1.36.1"'],
+  (o) => [typeof o.services?.gateway?.build?.dockerfile_inline !== "string" && "the gateway's dockerfile_inline"],
+  [kKey("gateway", "build")]);
+refusedRow("G9K", "G11 refuses an override that gives egress's build an ssh agent (build.ssh), by G9K, naming egress's build",
+  ["  egress:", "    build:", "      ssh: [default]"],
+  (o) => [!o.services?.egress?.build?.ssh && "egress's build.ssh"],
+  [kKey("egress", "build")]);
+refusedRow("G9K", "G11 refuses an override that builds the console on the host's network (build.network: host), by G9K, naming the console's build",
+  ["  console:", "    build:", "      network: host"],
+  (o) => [o.services?.console?.build?.network !== "host" && "the console's build.network"],
+  [kKey("console", "build")]);
+// On the test host, compose 5.0.2 with engine 29.2.1 refused to start such a container ("network-scoped aliases are
+// only supported for user-defined networks"); G9K refuses it at config time, whatever the engine does.
+refusedRow("G9K", "G11 refuses an override that puts the console on an external network named host, by G9K, naming the console's networks and the network",
+  ["  console:", "    networks: [hostnet]", "networks:", "  hostnet:", "    external: true", "    name: host"],
+  (o) => [!names(o.services?.console?.networks).includes("hostnet") && "the console's hostnet", o.networks?.hostnet?.name !== "host" && "hostnet's name"],
+  [kKey("console", "networks"), kAdded("network", "hostnet")]);
+refusedRow("G9K", "G11 refuses an override that gives the console security_opt label=disable, by G9K, naming the console's security_opt",
+  ["  console:", '    security_opt: ["label=disable"]'],
+  (o) => [!(o.services?.console?.security_opt ?? []).includes("label=disable") && "the console's label=disable"],
+  [kKey("console", "security_opt")]);
+refusedRow("G9K", "G11 refuses an override that gives the console security_opt seccomp=/tmp/allow.json, by G9K, naming the console's security_opt",
+  ["  console:", '    security_opt: ["seccomp=/tmp/allow.json"]'],
+  (o) => [!(o.services?.console?.security_opt ?? []).some((x) => String(x).startsWith("seccomp=")) && "the console's seccomp profile"],
+  [kKey("console", "security_opt")]);
+// Round 2's other classes.
+refusedRow("G9K", "G11 refuses an override that gives the console gpus: all, by G9K, naming the console's gpus",
+  ["  console:", "    gpus: all"],
+  (o) => [!o.services?.console?.gpus && "the console's gpus"],
+  [kKey("console", "gpus")]);
+refusedRow("G9K", "G11 refuses an override that gives the console runtime: runc, by G9K, naming the console's runtime",
+  ["  console:", "    runtime: runc"],
+  (o) => [o.services?.console?.runtime !== "runc" && "the console's runtime"],
+  [kKey("console", "runtime")]);
+refusedRow("G9K", "G11 refuses an override that adds an env_file to the console, by G9K, naming the console's env_file",
+  ["  console:", "    env_file: [extra.env]"],
+  (o) => [!show(o.services?.console?.env_file ?? "").includes("extra.env") && "the console's extra.env"],
+  [kKey("console", "env_file")]);
+refusedRow("G9K", "G11 refuses an override that labels the console com.mindstone.stack.role: gateway, by G9K, naming the label",
+  ["  console:", "    labels:", "      com.mindstone.stack.role: gateway"],
+  (o) => [o.services?.console?.labels?.["com.mindstone.stack.role"] !== "gateway" && "the console's label"],
+  [`${K_LINE}console's label com.mindstone.stack.role ${DIFF}`]);
+refusedRow("G9K", "G11 refuses an override that mounts manager-token into the console, by G9K, naming the console's volumes",
+  ["  console:", "    volumes:", "      - manager-token:/steal"],
+  (o) => [!mountsOn(o, "console", "manager-token") && "the console's manager-token mount"],
+  [kKey("console", "volumes")]);
+// !reset empties ollama's profiles (a plain [] is merged into the list), which would start it with up whatever
+// --with-ollama says. (The shared sandbox's profile is the overlay's, after the override: an override can't take it.)
+refusedRow("G9K", "G11 refuses an override that takes ollama's profile away (profiles: !reset []), by G9K, naming ollama's profiles",
+  ["  ollama:", "    profiles: !reset []"],
+  (o) => [(o.services?.ollama?.profiles ?? []).length > 0 && "ollama's emptied profiles"],
+  [kKey("ollama", "profiles")]);
+// The environment's condition.
+refusedRow("G9K", "G11 refuses an override that changes the gateway's MINDSTONE_SANDBOX_URL, by G9K, naming the variable",
+  ["      MINDSTONE_SANDBOX_URL: http://elsewhere:8080"],
+  (o) => [envOf(o, "gateway").MINDSTONE_SANDBOX_URL !== "http://elsewhere:8080" && "the gateway's MINDSTONE_SANDBOX_URL"],
+  [`${K_LINE}gateway's environment MINDSTONE_SANDBOX_URL ${DIFF}`]);
+refusedRow("G9K", "G11 refuses an override that gives the console LD_PRELOAD, by G9K, naming the variable",
+  ["  console:", "    environment:", "      LD_PRELOAD: /tmp/preload.so"],
+  (o) => [envOf(o, "console").LD_PRELOAD !== "/tmp/preload.so" && "the console's LD_PRELOAD"],
+  [`${K_LINE}console's environment LD_PRELOAD ${DIFF}`]);
+// What G9K allows.
+const HARMLESS_TEXT = "G11 passes, with no warning, an override with an environment variable, a port on 127.0.0.1, a label, restart and mem_limit on the console";
+allowedRow("G9K", HARMLESS_TEXT,
+  ["  console:", "    environment:", '      SMOKE_HARMLESS: "1"', "    ports:", '      - "127.0.0.1:18080:3080"', "    labels:", "      com.example.harmless: fixture",
+    "    restart: always", "    mem_limit: 2g"],
+  (o) => [envOf(o, "console").SMOKE_HARMLESS !== "1" && "the console's variable", o.services?.console?.labels?.["com.example.harmless"] !== "fixture" && "the console's label",
+    !(o.services?.console?.ports ?? []).some((p) => String(p.published) === "18080" && p.host_ip === "127.0.0.1") && "the console's port on 127.0.0.1",
+    o.services?.console?.restart !== "always" && "the console's restart"],
+  ["G11_OK"]);
+const WARN_0 = "G11_WARN compose.override.yml publishes console's port 18081 on every address (0.0.0.0): anyone who can reach this machine can reach it";
+allowedRow("G9K", "G11 passes an override that publishes the console's port on 0.0.0.0, with a G11_WARN line first",
+  ["  console:", "    ports:", '      - "0.0.0.0:18081:3080"'],
+  (o) => [!(o.services?.console?.ports ?? []).some((p) => String(p.published) === "18081") && "the console's port 18081"],
+  [WARN_0, "G11_OK"]);
+allowedRow("G9K", "G11 passes an override that adds a service with an image, a command and a new plain named volume",
+  ["  worker:", "    image: busybox:1.36.1", '    command: ["sleep", "infinity"]', "    volumes:", "      - workdata:/data", "volumes:", "  workdata: {}"],
+  (o) => [o.services?.worker?.image !== "busybox:1.36.1" && "the worker service", !o.volumes?.workdata && "the workdata volume"],
+  ["G11_OK"]);
+refusedRow("G9K", "G11 refuses an override that adds a service with a bind, by G9K, naming the service and the bind",
+  ["  worker:", "    image: busybox:1.36.1", "    volumes:", "      - ./data:/data"],
+  (o) => [!mounts(o.services?.worker).some((m) => m.type === "bind") && "the worker's bind"],
+  [`${K_LINE}worker, a service compose.override.yml adds, mounts bind`]);
+refusedRow("G9K", "G11 refuses an override that adds a service on sandbox-control, by G9K, naming the service and the network",
+  ["  worker:", "    image: busybox:1.36.1", "    networks: [sandbox-control]"],
+  (o) => [!names(o.services?.worker?.networks).includes("sandbox-control") && "the worker's network"],
+  [`${K_LINE}worker, a service compose.override.yml adds, is on the network sandbox-control,`]);
+// The GPU exception, on ollama only.
+const gpu = (driver, extra = []) => ["    deploy:", "      resources:", "        reservations:", "          devices:", `            - driver: ${driver}`, "              count: 1", "              capabilities: [gpu]", ...extra];
+const devicesOf = (o, svc) => o.services?.[svc]?.deploy?.resources?.reservations?.devices ?? [];
+allowedRow("G9K", "G11 passes an override that reserves a GPU for ollama (driver nvidia, capabilities [gpu], count 1)",
+  ["  ollama:", ...gpu("nvidia")],
+  (o) => [devicesOf(o, "ollama").length !== 1 && "ollama's GPU reservation"],
+  ["G11_OK"]);
+refusedRow("G9K", "G11 refuses an override that reserves a GPU for the console, by G9K, naming the console's deploy.resources.reservations.devices",
+  ["  console:", ...gpu("nvidia")],
+  (o) => [devicesOf(o, "console").length !== 1 && "the console's GPU reservation"],
+  [kKey("console", "deploy.resources.reservations.devices")]);
+refusedRow("G9K", "G11 refuses an override that reserves ollama a device with driver: other, by G9K, naming the entry",
+  ["  ollama:", ...gpu("other")],
+  (o) => [devicesOf(o, "ollama")[0]?.driver !== "other" && "ollama's driver other"],
+  [`${K_LINE}ollama's deploy.resources.reservations.devices entry 1 isn't`]);
+refusedRow("G9K", "G11 refuses an override whose ollama GPU entry has another key (options), by G9K, naming the entry",
+  ["  ollama:", ...gpu("nvidia", ["              options:", '                virtualization: "false"'])],
+  (o) => [!devicesOf(o, "ollama")[0]?.options && "ollama's entry options"],
+  [`${K_LINE}ollama's deploy.resources.reservations.devices entry 1 isn't`]);
+// Round 1's allowlist fixtures, each refused by G9K now.
+refusedRow("G9K", "G11 refuses an override that binds /proc/1/root (the host's root) into the console, by G9K, naming the console's volumes",
   ["  console:", "    volumes:", "      - /proc/1/root:/host-root:ro"],
   (o) => [!mounts(o.services?.console).some((m) => m.type === "bind" && m.source === "/proc/1/root") && "console's /proc/1/root bind"],
-  [`${G9A_LINE}console gets the host path /proc/1/root at /host-root`]);
-refusedRow("G9A", "G11 refuses an override's top-level secret with file: /var/run/docker.sock that the console gets, by G9A, and exits 1",
+  [kKey("console", "volumes")]);
+refusedRow("G9K", "G11 refuses an override's top-level secret with file: /var/run/docker.sock that the console gets, by G9K, naming the console's secrets and the secret",
   ["  console:", "    secrets: [d]", "secrets:", "  d:", "    file: /var/run/docker.sock"],
   (o) => [o.secrets?.d?.file !== "/var/run/docker.sock" && "secret d's file", !(o.services?.console?.secrets ?? []).some((e) => (e?.source ?? e) === "d") && "console's secret d"],
-  [`${G9A_LINE}console gets the host path /var/run/docker.sock at`, `${G9A_LINE}the top-level secret d reads the host file /var/run/docker.sock`]);
-refusedRow("G9A", "G11 refuses an override's top-level config with file: /var/run/docker.sock that the console gets, by G9A, and exits 1",
+  [kKey("console", "secrets"), kAdded("secret", "d")]);
+refusedRow("G9K", "G11 refuses an override's top-level config with file: /var/run/docker.sock that the console gets, by G9K, naming the console's configs and the config",
   ["  console:", "    configs: [d]", "configs:", "  d:", "    file: /var/run/docker.sock"],
   (o) => [o.configs?.d?.file !== "/var/run/docker.sock" && "config d's file", !(o.services?.console?.configs ?? []).some((e) => (e?.source ?? e) === "d") && "console's config d"],
-  [`${G9A_LINE}console gets the host path /var/run/docker.sock at`, `${G9A_LINE}the top-level config d reads the host file /var/run/docker.sock`]);
-refusedRow("G9A", "G11 refuses an override's top-level volume bound to /etc (driver_opts o: bind) that the console mounts, by G9A, and exits 1",
+  [kKey("console", "configs"), kAdded("config", "d")]);
+refusedRow("G9K", "G11 refuses an override's top-level volume bound to /etc (driver_opts o: bind) that the console mounts, by G9K, naming the console's volumes and the volume",
   ["  console:", "    volumes:", "      - hostetc:/host-etc", "volumes:", "  hostetc:", "    driver: local", "    driver_opts:", "      type: none", "      o: bind", "      device: /etc"],
-  (o) => [o.volumes?.hostetc?.driver_opts?.device !== "/etc" && "the hostetc volume's device", !mounts(o.services?.console).some((m) => m.type === "volume" && m.source === "hostetc") && "console's hostetc mount"],
-  [`${G9A_LINE}console gets the host path /etc at /host-etc`, `${G9A_LINE}the top-level volume hostetc binds the host path /etc`]);
-refusedRow("G9A", "G11 refuses an override's build context /etc (the console), additional context / (the gateway) and Dockerfile outside its context (egress), by G9A, and exits 1",
+  (o) => [o.volumes?.hostetc?.driver_opts?.device !== "/etc" && "the hostetc volume's device", !mountsOn(o, "console", "hostetc") && "console's hostetc mount"],
+  [kKey("console", "volumes"), kAdded("volume", "hostetc")]);
+refusedRow("G9K", "G11 refuses an override's build context /etc (the console), additional context / (the gateway) and Dockerfile outside its context (egress), by G9K, naming each build",
   ["    build:", "      additional_contexts:", "        hostroot: /", "  console:", "    build:", "      context: /etc", "  egress:", "    build:", "      dockerfile: /etc/Dockerfile.host"],
   (o) => [o.services?.console?.build?.context !== "/etc" && "console's build context", o.services?.gateway?.build?.additional_contexts?.hostroot !== "/" && "the gateway's additional context",
     o.services?.egress?.build?.dockerfile !== "/etc/Dockerfile.host" && "egress's Dockerfile"],
-  [`${G9A_LINE}console builds from /etc`, `${G9A_LINE}gateway builds with the additional contexts`, `${G9A_LINE}egress builds with the Dockerfile /etc/Dockerfile.host, outside its context`]);
+  [kKey("console", "build"), kKey("gateway", "build"), kKey("egress", "build")]);
 refusedRow("G9", "G11 refuses an override that gives the console device_cgroup_rules, by G9, and exits 1",
   ["  console:", '    device_cgroup_rules: ["c 1:3 mr"]'],
   (o) => [!(o.services?.console?.device_cgroup_rules ?? []).length && "console's device_cgroup_rules"],
@@ -662,12 +797,31 @@ refusedRow("G9", "G11 refuses an override that gives the console security_opt sy
   ["  console:", '    security_opt: ["systempaths=unconfined"]'],
   (o) => [!(o.services?.console?.security_opt ?? []).some((x) => String(x).includes("systempaths")) && "console's security_opt"],
   [`${G9_LINE}console has security_opt`]);
+
+// G9E (round 2's S2-4): an engine path the stack's own files get from .env, with no override at all (FULL is BASE), is
+// refused by the engine containment. The stack's folder here is its own, with a .env that sets MINDSTONE_MONGO_DATA,
+// which compose.yml interpolates into mongodb's bind.
+for (const path of ["/var/lib/docker", "/var/lib/containerd"]) {
+  const text = `G11 refuses a stack whose .env sets MINDSTONE_MONGO_DATA=${path} (no override), by the engine containment, naming mongodb's bind`;
+  try {
+    const dir = mkdtempSync(join(WORK, "envdata."));
+    for (const f of ["gateway.env", "console.env", "search.env", "librechat.yaml"]) writeFileSync(join(dir, f), "");
+    writeFileSync(join(dir, ".env"), `MINDSTONE_MONGO_DATA=${path}\n`);
+    const full = installerConfig([BASE, OVERLAY, ...PROJECT_OVERLAYS], PROJECT_ENV, dir);
+    const o = JSON.parse(full);
+    const r = rules(pair(full, full));
+    row("G9E", text, [!mounts(o.services?.mongodb).some((m) => m.type === "bind" && m.source === path) && `the fixture's mongodb bind of ${path} isn't in the config`,
+      ...refusedOnly(r), !hasLine(r, `${G9_LINE}mongodb binds ${path}`) && `no line ${show(`${G9_LINE}mongodb binds ${path}`)} (${r.shown})`]);
+  } catch (error) {
+    row("G9E", text, [`the fixture didn't resolve: ${error.message}`]);
+  }
+}
 const NOT_JSON = "G11_UNREADABLE the input on stdin isn't JSON";
 const NOT_PAIR = "G11_UNREADABLE the JSON on stdin isn't {full, base}, each a resolved compose config (a name and services)";
 for (const [what, input, line] of [
   ["stdin that isn't JSON", "services: {}\n", NOT_JSON],
   ["empty stdin", "", NOT_JSON],
-  ["JSON that isn't {full, base} (one compose config, as before G9A)", '{"name":"x","services":{}}', NOT_PAIR],
+  ["JSON that isn't {full, base} (one compose config, as before the base was read)", '{"name":"x","services":{}}', NOT_PAIR],
   ["JSON that isn't a compose config (no name)", '{"full":{"services":{}},"base":{"services":{}}}', NOT_PAIR],
   ["a JSON list", "[]", NOT_PAIR],
 ]) {

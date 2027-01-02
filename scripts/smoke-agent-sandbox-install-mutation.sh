@@ -48,7 +48,12 @@ mutant "the socket path not from the endpoint" "FAIL IN4 an endpoint at /run/doc
 mutant "stat without -L (a symlinked socket's own group)" "FAIL IN4 the engine socket's gid in .env is stat's answer for it, read through a symlinked socket too (stat -L)" "${I}" \
   "stat -L -c '%g' \"\${socket}\"" "stat -c '%g' \"\${socket}\""
 mutant "the WSL check removed" "FAIL IN3 wsl: a fresh default falls back to the shared sandbox, saying why" "${I}" \
-  '  elif in_wsl; then' '  elif false; then'
+  '  elif in_wsl; then' '  elif false; then' \
+  $'  ! in_wsl || AGENT_ENGINE_CLASS=wsl2\n' ''
+mutant "WSL's class not wsl2" "FAIL IN3 wsl: the refusal shows the engine's class as wsl2" "${I}" \
+  $'  ! in_wsl || AGENT_ENGINE_CLASS=wsl2\n' ''
+mutant "WSL's class recorded as native-linux" "FAIL IN3 wsl: the fresh default's fallback records MINDSTONE_ENGINE_CLASS=wsl2" "${I}" \
+  '  ! in_wsl || AGENT_ENGINE_CLASS=wsl2' '  ! in_wsl || AGENT_ENGINE_CLASS=native-linux'
 mutant "an untested (VM) engine accepted" "FAIL IN3 vm-kernel: a fresh default falls back to the shared sandbox, saying why" "${I}" \
   $'  elif [[ "${AGENT_ENGINE_CLASS}" != "native-linux" ]]; then\n    AGENT_ENGINE_REASON="${AGENT_ENGINE_UNTESTED}"\n' ''
 mutant "rootless not named" "FAIL IN3 rootless: --agent-sandboxes refuses with its own reason, changing nothing" "${I}" \
@@ -91,11 +96,17 @@ mutant "the flag's decision not recorded" "FAIL C4 a fresh --no-agent-sandboxes 
   $'    agent_fresh_record=shared\n' $'    :\n'
 mutant "the fallback recorded" "FAIL C4 a fresh run that falls back (an untested engine) and fails at the build records nothing, so the next run on an accepted engine is per-agent" "${I}" \
   '  elif [[ -n "${agent_fresh}" && "${agent_mode}" == shared && -z "${agent_note}" ]] &&' '  elif [[ -n "${agent_fresh}" && "${agent_mode}" == shared ]] &&' \
-  '    [[ ( "${agent_off_flag}" == 1 && ( "${agent_state}" == absent || -n "${agent_fresh_prev}" ) ) || ( "${agent_on_flag}" == 0 && "${agent_fresh_prev}" == shared ) ]]; then' '    true; then'
+  '    [[ "${agent_off_flag}" == 1 || ( "${agent_on_flag}" == 0 && "${agent_fresh_prev}" == shared ) ]]; then' '    true; then'
+mutant "the flag's decision not recorded on an unknown fresh state" "FAIL C4 an unknown fresh state with --no-agent-sandboxes, a run that fails at the build: the flag's decision is recorded as shared, and said" "${I}" \
+  '    [[ "${agent_off_flag}" == 1 || ( "${agent_on_flag}" == 0 && "${agent_fresh_prev}" == shared ) ]]; then' '    [[ ( "${agent_off_flag}" == 1 && ( "${agent_state}" == absent || -n "${agent_fresh_prev}" ) ) || ( "${agent_on_flag}" == 0 && "${agent_fresh_prev}" == shared ) ]]; then'
 mutant "a shared run keeps an earlier per-agent record" "FAIL C4 a fresh run that falls back (an untested engine) clears an earlier per-agent record, even when it stops and .env is put back, and the next run isn't per-agent" "${I}" \
   $'  elif [[ -n "${agent_fresh_prev}" ]]; then\n    env_unset "${ENV_FILE}" "${AGENT_SANDBOXES_FRESH_KEY}"' $'  elif [[ -n "${agent_fresh_prev}" ]]; then\n    :'
 mutant "the rollback message hides the kept record" "FAIL C4 the failed run's message says .env is as it was except the kept per-agent decision" "${I}" \
-  "the stack's images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run\${AGENT_FRESH_KEPT}." "the stack's images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run."
+  "the stack's images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run\${AGENT_FRESH_KEPT}" "the stack's images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run"
+mutant "the fresh-state read names the override's gateway image" "FAIL G11ORDER before G11, the gateway image the reads run is never named by compose.override.yml: no images -q gateway read with the override" "${I}" \
+  '|| agent_state="$(DC_NO_OVERRIDE=1 gateway_config_state)"' '|| agent_state="$(gateway_config_state)"'
+mutant "the notice's read names the override's gateway image" "FAIL G11ORDER before G11, the gateway image the reads run is never named by compose.override.yml: no images -q gateway read with the override" "${I}" \
+  '  image="$(DC_NO_OVERRIDE=1 gateway_read_image)"' '  image="$(gateway_read_image)"'
 mutant "the recorded decision not read" "FAIL C4 the re-run is per-agent, not shared, though the volume now exists" "${I}" \
   $'  elif [[ -n "${agent_fresh_prev}" ]]; then\n    agent_mode="${agent_fresh_prev}"' $'  elif false; then\n    agent_mode="${agent_fresh_prev}"'
 mutant "the record kept after the install completes" "FAIL C4 the fresh install's recorded decision is gone once the install completes" "${I}" \
@@ -115,8 +126,10 @@ mutant "the sweep doesn't stop the manager and the guard" "FAIL IN6 --uninstall:
   '  for service in sandbox-manager sandbox-guard; do' '  for service in; do'
 mutant "a shared run with an install id doesn't sweep" "FAIL IN6 a shared run with an install id: only this install's labeled containers and networks go" "${I}" \
   '  elif [[ -n "${agent_install_id_now}" ]]; then' '  elif false; then'
+mutant "the early sweep not said in the rollback" "FAIL IN6 --no-agent-sandboxes on a per-agent install whose build fails: the rollback says the sweep already removed the sandboxes and stopped the guard and the manager" "${I}" \
+  '    AGENT_SWEPT="${AGENT_SWEPT_TEXT}"' '    :'
 mutant "--no-agent-sandboxes sweeps only after file setup" "FAIL IN6 --no-agent-sandboxes: the sweep runs before anything is removed (the overlay and MINDSTONE_AGENT_SANDBOXES=1 still there)" "${I}" \
-  $'  if [[ "${agent_off_flag}" == 1 && -n "$(env_get "${ENV_FILE}" MINDSTONE_INSTALL_ID)" ]]; then\n    agent_sandbox_sweep "$(env_get "${ENV_FILE}" MINDSTONE_INSTALL_ID)"\n  fi\n' ''
+  $'  if [[ "${agent_off_flag}" == 1 && -n "$(env_get "${ENV_FILE}" MINDSTONE_INSTALL_ID)" ]]; then\n    agent_sandbox_sweep "$(env_get "${ENV_FILE}" MINDSTONE_INSTALL_ID)"\n    AGENT_SWEPT="${AGENT_SWEPT_TEXT}"\n  fi\n' ''
 mutant "a non-hex install id swept as none" "FAIL IN6 an install id that isn't 32 lower-case hex: --uninstall fails naming MINDSTONE_INSTALL_ID, before anything is stopped or removed" "${I}" \
   $'  [[ "${id}" =~ ^[0-9a-f]{32}$ ]] ||\n    fail "Per-agent sandboxes: MINDSTONE_INSTALL_ID' $'  [[ "${id}" =~ ^[0-9a-f]{32}$ ]] || return 0\n  true ||\n    fail "Per-agent sandboxes: MINDSTONE_INSTALL_ID'
 mutant "a failed re-list reads as clean" "FAIL IN6 the sweep's re-list of this install's containers fails: --uninstall fails, saying they couldn't be listed again, before the stack is taken down" "${I}" \
@@ -133,6 +146,13 @@ mutant "option (b) never triggered" "FAIL D4 the project agent: the manager and 
   '    if [[ "$(env_get "${ENV_FILE}" "${AGENT_RESET_PENDING_KEY}")" == 1 || "$(agent_approval "${ENV_FILE}")" != "${agent_approval_before}" ]]; then' '    if false; then'
 mutant "option (b)'s mark not read" "FAIL D4 a plain re-run after a failed reset removes the old project sandbox, then drops the mark" "${I}" \
   '"$(env_get "${ENV_FILE}" "${AGENT_RESET_PENDING_KEY}")" == 1 || ' ''
+mutant "the mark never written" "FAIL D4 a reset whose docker rm fails: the run fails, and .env keeps the new approval with the mark" "${I}" \
+  $'  if [[ "${agent_mode}" == per-agent ]]; then\n    env_set "${ENV_FILE}" "${AGENT_RESET_PENDING_KEY}" <<<"1"\n  fi\n' ''
+mutant "the mark cleared before the reset" "FAIL D4 a reset whose docker rm fails: the run fails, and .env keeps the new approval with the mark" "${I}" \
+  $'      agent_project_reset "${agent_install_id_now}"\n      env_unset "${ENV_FILE}" "${AGENT_RESET_PENDING_KEY}"\n' $'      env_unset "${ENV_FILE}" "${AGENT_RESET_PENDING_KEY}"\n      agent_project_reset "${agent_install_id_now}"\n'
+mutant "the mark written after the approval keys" "FAIL D4 option (b)'s mark is written before the first approval key, so a signal between them can't leave a new approval unmarked" "${I}" \
+  $'  if [[ "${agent_mode}" == per-agent ]]; then\n    env_set "${ENV_FILE}" "${AGENT_RESET_PENDING_KEY}" <<<"1"\n  fi\n' '' \
+  $'  # Per-agent sandboxes (#396): the keys the overlay reads, all written' $'  [[ "${agent_mode}" != per-agent || "$(agent_approval "${ENV_FILE}")" == "${agent_approval_before}" ]] || env_set "${ENV_FILE}" "${AGENT_RESET_PENDING_KEY}" <<<"1"\n  # Per-agent sandboxes (#396): the keys the overlay reads, all written'
 mutant "the project agent not an approval key" "FAIL D4 the project agent: the manager and the guard stop, the gateway and egress leave the old project sandbox's network, the sandbox then its network are removed, then up" "${I}" \
   'AGENT_APPROVAL_KEYS=(MINDSTONE_PROJECT_DIR MINDSTONE_PROJECT_ID MINDSTONE_PROJECT_CASELESS MINDSTONE_SANDBOX_UID MINDSTONE_SANDBOX_GID MINDSTONE_PROJECT_AGENT)' \
   'AGENT_APPROVAL_KEYS=(MINDSTONE_PROJECT_DIR MINDSTONE_PROJECT_ID MINDSTONE_PROJECT_CASELESS MINDSTONE_SANDBOX_UID MINDSTONE_SANDBOX_GID)'
@@ -145,14 +165,20 @@ mutant "option (b) removes the sandbox before disconnecting the gateway and egre
   $'    for net in ${nets}; do\n      for member in ${members}; do docker network disconnect -f "${net}" "${member}" >/dev/null 2>&1 </dev/null || true; done\n    done\n' ''
 
 # --- G11 and G5 -------------------------------------------------------------------------------------------------------
-mutant "G11 passes a checker that says nothing" "FAIL G11 a checker that prints nothing and exits 0: fails closed, before up, naming only the exit code (none of the checker's other output)" "${I}" \
+mutant "G11 passes a checker that says nothing" "FAIL G11 a checker that prints nothing and exits 0: fails closed, before the stack's build and up, naming only the exit code (none of the checker's other output)" "${I}" \
   '  [[ "${rc}" == 0 ]] && grep -qx "G11_OK" <<<"${out}" ||' '  [[ "${rc}" == 0 ]] ||'
-mutant "G11 ignores the checker's exit code" "FAIL G11 a checker that prints G11_OK but exits 3: fails closed, before up, naming only the exit code (none of the checker's other output)" "${I}" \
+mutant "G11 ignores the checker's exit code" "FAIL G11 a checker that prints G11_OK but exits 3: fails closed, before the stack's build and up, naming only the exit code (none of the checker's other output)" "${I}" \
   '  [[ "${rc}" == 0 ]] && grep -qx "G11_OK" <<<"${out}" ||' '  grep -qx "G11_OK" <<<"${out}" ||'
-mutant "G11's refusals not named" "FAIL G11 an override that binds the Docker socket on another service: refused before up, naming the service and the rule" "${I}" \
-  '    case "${line}" in "G11_REFUSED "*) refused+="${refused:+; }${line#G11_REFUSED }" ;; esac' '    :'
-mutant "G11 not run" "FAIL G11 an override that binds the Docker socket on another service: refused before up, naming the service and the rule" "${I}" \
+mutant "G11's refusals not named" "FAIL G11 an override that binds the Docker socket on another service: refused before the stack's build and up, naming G9K, the service and the key" "${I}" \
+  '      "G11_REFUSED "*) refused+="${refused:+; }${line#G11_REFUSED }" ;;' '      "G11_REFUSED "*) : ;;'
+mutant "G11 not run" "FAIL G11 an override that binds the Docker socket on another service: refused before the stack's build and up, naming G9K, the service and the key" "${I}" \
   $'    agent_compose_check\n' ''
+mutant "G11 after the stack's build" "FAIL G11 the compose files are checked (G11) after the gateway's build from the stack's own files, and before the stack's build, the sandbox image's build and up" "${I}" \
+  $'    agent_compose_check\n  fi\n  dc build || fail "docker compose build failed (see above). Run this again."\n' $'  fi\n  dc build || fail "docker compose build failed (see above). Run this again."\n  ! agent_sandboxes_on || agent_compose_check\n'
+mutant "the gateway for G11 built with the override" "FAIL G11ORDER with compose.override.yml: the gateway's build without it, G11's two reads, the checker, then the first compose call with it that builds or starts anything" "${I}" \
+  '    DC_NO_OVERRIDE=1 dc build gateway ||' '    dc build gateway ||'
+mutant "G11's warnings not printed" "FAIL G11 an override that publishes the console's port on 0.0.0.0: the installer prints G11's warning and goes on" "${I}" \
+  $'  for line in ${warnings[@]+"${warnings[@]}"}; do warn "Per-agent sandboxes: ${line}."; done\n' ''
 mutant "G11 resolves the env files" "FAIL C2 the real docker compose config: gateway.env's and console.env's values never reach the checker's stdin" "${I}" \
   '  if ! full="$(dc "${profiles[@]}" config --format json --no-env-resolution </dev/null 2>"${errfile}")" ||' '  if ! full="$(dc "${profiles[@]}" config --format json </dev/null 2>"${errfile}")" ||'
 mutant "G11's base read keeps the override" "FAIL G11BASE G11 reads the stack twice, the full stack (compose.override.yml with the overlay) then the base (the overlay without compose.override.yml)" "${I}" \
@@ -169,7 +195,7 @@ mutant "the checker privileged" "FAIL C2 the checker's docker run is exactly run
   '--security-opt no-new-privileges --entrypoint node "${image}" scripts/agent-sandbox-compose-rules.mjs' '--security-opt no-new-privileges --privileged --entrypoint node "${image}" scripts/agent-sandbox-compose-rules.mjs'
 mutant "the resolved config in the installer's output" "FAIL C2 the real docker compose config: and never the checker's output or the installer's output" "${I}" \
   $'  rm -f "${errfile}"\n  # The checker needs node and stdin only' $'  rm -f "${errfile}"\n  log "G11 reads: ${full}"\n  # The checker needs node and stdin only'
-mutant "the checker's output in the failure" "FAIL G11 a checker that exits 1 without G11_OK: fails closed, before up, naming only the exit code (none of the checker's other output)" "${I}" \
+mutant "the checker's output in the failure" "FAIL G11 a checker that exits 1 without G11_OK: fails closed, before the stack's build and up, naming only the exit code (none of the checker's other output)" "${I}" \
   'exited ${rc} without G11_OK), so the stack' $'exited ${rc} without G11_OK: $(tail -n 3 <<<"${out}" | tr \'\\n\' \' \')), so the stack'
 mutant "G5 takes any owner" "FAIL G5 owned by root: the run fails naming the owner and mode, and stops the guard and the manager" "${I}" \
   '&& "${owner}" == "${AGENT_GUARD_UID}" &&' '&&'
