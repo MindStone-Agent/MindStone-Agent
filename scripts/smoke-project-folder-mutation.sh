@@ -363,8 +363,10 @@ installer_mutant I39 "(P7) --no-project removes" '  else
     :
   fi'
 installer_mutant I40 "(P3) every docker compose call" '  [[ -f "${INSTALL_DIR}/compose.project.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.project.yml")' '  :'
+# compose.override.yml after the project folder's file (per-agent sandboxes' overlay, #396, stays between them in dc()):
+# the override's binds would then win.
 installer_mutant I41 "(P3) with compose.override.yml" '  [[ -f "${INSTALL_DIR}/compose.override.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.override.yml")
-  # The project folder (#613) last, so its binds win over a same-target entry in compose.override.yml.
+  # Per-agent sandboxes (#396)' '  # Per-agent sandboxes (#396)' '  # The project folder (#613) last, so its binds win over a same-target entry in compose.override.yml.
   [[ -f "${INSTALL_DIR}/compose.project.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.project.yml")' '  [[ -f "${INSTALL_DIR}/compose.project.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.project.yml")
   [[ -f "${INSTALL_DIR}/compose.override.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.override.yml")'
 installer_mutant I42 "(P3) the new keys exported" 'MINDSTONE_PROJECT_DIR | MINDSTONE_SANDBOX_UID | MINDSTONE_SANDBOX_GID |' 'MINDSTONE_PROJECT_DIR | MINDSTONE_SANDBOX_GID |'
@@ -532,7 +534,7 @@ installer_mutant I48 "(P1) .env holds the resolved folder" '  dir="$(cd -P "${gi
 installer_mutant I49 "(P13) MINDSTONE_PROJECT_DIR in the shell" '  [[ -z "${arg_project}" || "${no_project}" == 0 ]] || fail' '  [[ -n "${arg_project}" || "${no_project}" == 1 ]] || arg_project="${MINDSTONE_PROJECT_DIR:-}"
   [[ -z "${arg_project}" || "${no_project}" == 0 ]] || fail'
 # A stop after the fetch and before the build (#612's put-back) brings the project files back too.
-installer_mutant I150 "(P16) no folder: .env" 'ROLLBACK_FILES=(compose.yml librechat.yaml console.env.example compose.project.yml compose.project-caseless.yml)' 'ROLLBACK_FILES=(compose.yml librechat.yaml console.env.example)'
+installer_mutant I150 "(P16) no folder: .env" 'ROLLBACK_FILES=(compose.yml librechat.yaml console.env.example compose.project.yml compose.project-caseless.yml compose.agent-sandboxes.yml)' 'ROLLBACK_FILES=(compose.yml librechat.yaml console.env.example compose.agent-sandboxes.yml)'
 # --no-project leaves the stored folder as it was (P7): a copy that writes into it must fail the row.
 installer_mutant I153 "(P7) --no-project never touches the folder" '  if [[ "${no_project}" == "1" ]]; then
     PROJECT_DIR=""' '  if [[ "${no_project}" == "1" ]]; then

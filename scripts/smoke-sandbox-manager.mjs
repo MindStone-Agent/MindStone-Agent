@@ -282,6 +282,8 @@ try {
   check("MG8", "project for a ua- id is refused (422 project_not_allowed)", r.status === 422 && r.json?.error === "project_not_allowed", JSON.stringify(r.json));
   r = await post(ensureBody(CA, { project: true, limits: clone(PA_LIMITS) }));
   check("MG8", "project for a second ca- id is refused (422 project_not_allowed)", r.status === 422 && r.json?.error === "project_not_allowed", JSON.stringify(r.json));
+  // A1 (#396 S5b): the refusal says what to do when the approved agent is the default agent by another name.
+  check("MG8", "the project_not_allowed refusal says to re-run the installer with --project-agent default", r.json?.detail === "the project folder is mounted only for the agent the host approved (MINDSTONE_PROJECT_AGENT); if that agent is the default agent by another name, re-run the installer with --project-agent default", JSON.stringify(r.json));
   check("MG8", "neither reached the guard", guardCalls() === 0, `${guardCalls()} calls`);
   noProject.stub.reset();
   r = await noProject.post(ensureBody(PA, { project: true, limits: clone(PA_LIMITS) }));

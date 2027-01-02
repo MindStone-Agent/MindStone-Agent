@@ -249,13 +249,15 @@ REAL_UNAME="$(command -v uname)"
 printf '#!/usr/bin/env bash\nif [[ "$1" == "-s" ]]; then echo "${UNAME_S:-Darwin}"; else exec "%s" "$@"; fi\n' "${REAL_UNAME}" >"${STUB}/uname"
 chmod +x "${STUB}/curl" "${STUB}/docker" "${STUB}/git" "${STUB}/launchctl" "${STUB}/systemctl" "${STUB}/loginctl" "${STUB}/uname"
 
+# Every run here passes --no-agent-sandboxes (#396, plan v2.2 2.24): this smoke is about the installer on the shared
+# stack, and per-agent sandboxes have their own smoke (smoke-agent-sandbox-install.sh). --uninstall takes no such flag.
 # The calling shell's generic variables must not be adopted (#173 review, 5).
 run_installer() {
   local dir="$1"
   shift
   PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 \
     COMPOSE_PROJECT_NAME=other-project COMPOSE_PROFILES=ollama OLLAMA_BASE_URL=http://localhost:11434 \
-    MINDSTONE_PROJECT=smoketest bash ./install-stack.sh --dir "${dir}" "$@" </dev/null
+    MINDSTONE_PROJECT=smoketest bash ./install-stack.sh --dir "${dir}" --no-agent-sandboxes "$@" </dev/null
 }
 INSTALL="${TMP_DIR}/install"
 value() { awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); print }' "${INSTALL}/$1"; }
@@ -362,7 +364,7 @@ run_installer "${INSTALL}" --ref main --console-ref "${MAIN_SHA}" >/dev/null 2>&
 # A first install that stopped early (a Console commit GitHub doesn't have) leaves a .env but never started the
 # stack: the next run is a first install too, not an upgrade (#453 review 2).
 FRESH="${TMP_DIR}/fresh-after-fail"
-fresh_install() { PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 MINDSTONE_PROJECT=freshproj bash ./install-stack.sh --dir "${FRESH}" "$@" </dev/null; }
+fresh_install() { PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 MINDSTONE_PROJECT=freshproj bash ./install-stack.sh --dir "${FRESH}" --no-agent-sandboxes "$@" </dev/null; }
 fresh_install --console-ref 0123456789abcdef0123456789abcdef01234567 >/dev/null 2>&1 || true
 fresh_out="$(fresh_install 2>&1)"
 check "a run after a first install that stopped early doesn't claim an upgrade (#453 review 2)" '[[ -s "${FRESH}/.env" && "${fresh_out}" != *"Upgrading turned on"* ]]'
@@ -371,18 +373,18 @@ check "a run after a first install that stopped early doesn't claim an upgrade (
 EXPL="${TMP_DIR}/explicit-fail"
 expl_rc=0
 PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 MINDSTONE_PROJECT=explproj LAUNCHCTL_FAIL=1 \
-  bash ./install-stack.sh --dir "${EXPL}" --with-updater --admin-email explicit-fail@example.com </dev/null >/dev/null 2>&1 || expl_rc=$?
+  bash ./install-stack.sh --dir "${EXPL}" --no-agent-sandboxes --with-updater --admin-email explicit-fail@example.com </dev/null >/dev/null 2>&1 || expl_rc=$?
 check "an explicit --with-updater that won't load fails, after the stack started (#453 review 4)" '[[ "${expl_rc}" != 0 && -e "${TMP_DIR}/started-explproj" ]]'
 check "and what it leaves in effect is unavailable, the choice kept and no plist left (#453 review 5)" '[[ "$(sed -n "s/^MINDSTONE_UPDATER=//p" "${EXPL}/.env")" == unavailable && "$(sed -n "s/^MINDSTONE_UPDATER_CHOSEN=//p" "${EXPL}/.env")" == on && ! -e "${HOME}/Library/LaunchAgents/com.mindstone.mindstone-updater-explproj.plist" ]]'
 expl_again="$(PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 MINDSTONE_PROJECT=explproj \
-  bash ./install-stack.sh --dir "${EXPL}" --with-updater --admin-email explicit-fail@example.com </dev/null 2>&1)"
+  bash ./install-stack.sh --dir "${EXPL}" --no-agent-sandboxes --with-updater --admin-email explicit-fail@example.com </dev/null 2>&1)"
 check "and running it again once launchd can load it finishes the install, admin and password pointer included (#453 review 4)" '[[ -f "${EXPL}/.admin-created" && "${expl_again}" == *"${EXPL}/admin-password"* && "$(sed -n "s/^MINDSTONE_UPDATER=//p" "${EXPL}/.env")" == on ]]'
 # The same failure, then a run again without the flag that still can't load it: never taken for one that was on.
 EXPL2="${TMP_DIR}/explicit-fail-noflag"
 PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 MINDSTONE_PROJECT=explproj2 LAUNCHCTL_FAIL=1 \
-  bash ./install-stack.sh --dir "${EXPL2}" --with-updater --admin-email explicit-fail2@example.com </dev/null >/dev/null 2>&1 || true
+  bash ./install-stack.sh --dir "${EXPL2}" --no-agent-sandboxes --with-updater --admin-email explicit-fail2@example.com </dev/null >/dev/null 2>&1 || true
 expl_noflag="$(PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 MINDSTONE_PROJECT=explproj2 LAUNCHCTL_FAIL=1 \
-  bash ./install-stack.sh --dir "${EXPL2}" --admin-email explicit-fail2@example.com </dev/null 2>&1)" || true
+  bash ./install-stack.sh --dir "${EXPL2}" --no-agent-sandboxes --admin-email explicit-fail2@example.com </dev/null 2>&1)" || true
 check "a run again without the flag, still unable to load it, doesn't call it left as it was: unavailable (#453 review 5)" '[[ "$(sed -n "s/^MINDSTONE_UPDATER=//p" "${EXPL2}/.env")" == unavailable && "${expl_noflag}" != *"left as it was"* && "${expl_noflag}" == *"launchd or systemd didn'"'"'t load it"* && -f "${EXPL2}/.admin-created" ]]'
 # --- #453: the host updater is on by default. MINDSTONE_UPDATER_CHOSEN is the choice (on/off), MINDSTONE_UPDATER
 # what is in effect (on/off/unavailable). Never chose: on; an old off or no key, upgraded: on, and the summary says so.
@@ -486,7 +488,7 @@ check "an old clone that can't be replaced fails the run, and the commit isn't c
 # git that is only the macOS stub: a clear message, and --console-source needs no git.
 STUB_NOGIT="${TMP_DIR}/bin-nogit"; mkdir -p "${STUB_NOGIT}"
 printf '#!/usr/bin/env bash\necho "xcode-select: note: No developer tools were found" >&2\nexit 1\n' >"${STUB_NOGIT}/git"; chmod +x "${STUB_NOGIT}/git"
-nogit_out="$(PATH="${STUB_NOGIT}:${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 MINDSTONE_PROJECT=smoketest bash ./install-stack.sh --dir "${INSTALL}" --console-ref main </dev/null 2>&1 || true)"
+nogit_out="$(PATH="${STUB_NOGIT}:${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 MINDSTONE_PROJECT=smoketest bash ./install-stack.sh --dir "${INSTALL}" --no-agent-sandboxes --console-ref main </dev/null 2>&1 || true)"
 check "without a working git, the install says git is required (and how to get it on macOS)" '[[ "${nogit_out}" == *"git is required"*"xcode-select --install"* ]]'
 # An install folder whose path Compose would misread (" #", "$") is refused when the Console is cloned there.
 hash_out="$(run_installer "${TMP_DIR}/ms #2" --admin-email owner@example.com 2>&1 || true)"
@@ -542,7 +544,7 @@ cp "${ROOT}/deploy/docker/compose.yml" "${ONE}/deploy/docker/compose.yml"
 cp "${SRC_CONSOLE}/mindstone/librechat.yaml" "${SRC_CONSOLE}/mindstone/.env.example" "${ONE}/console/mindstone/"
 phys_one="$(cd -P "${ONE}" && pwd -P)"
 (cd "${ONE}" && PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 \
-  MINDSTONE_PROJECT=smoketest bash "${ROOT}/install-stack.sh" --dir "${INSTALL}" --source . --console-source ./console </dev/null >/dev/null 2>&1) && one_rc=0 || one_rc=$?
+  MINDSTONE_PROJECT=smoketest bash "${ROOT}/install-stack.sh" --dir "${INSTALL}" --no-agent-sandboxes --source . --console-source ./console </dev/null >/dev/null 2>&1) && one_rc=0 || one_rc=$?
 check "an install from local checkouts leaves the host updater off by default, with no choice recorded (#453)" '[[ "$(value .env MINDSTONE_UPDATER)" == off ]] && ! grep -q "^MINDSTONE_UPDATER_CHOSEN=" "${INSTALL}/.env"'
 check "and that install succeeds (#453)" '[[ "${one_rc}" == 0 ]]'
 check "one repository with the Console in console/ builds both from it, local on both halves" '[[ "$(value .env MINDSTONE_BUILD_CONTEXT)" == "${phys_one}" && "$(value .env CONSOLE_BUILD_CONTEXT)" == "${phys_one}/console" && "$(value .env MINDSTONE_LOCAL_SOURCE)" == "both" ]]'
@@ -690,16 +692,16 @@ node -e 'require("net").createServer().listen(27993, "127.0.0.1", () => setTimeo
 listener=$!
 disown "${listener}" 2>/dev/null || true
 for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/27993) 2>/dev/null && break; sleep 0.1; done
-out="$(CONSOLE_PORT=27993 PATH="${STUB}:${PATH}" MINDSTONE_GATEWAY_PORT=27991 bash ./install-stack.sh --dir "${TMP_DIR}/a" 2>&1 || true)"
+out="$(CONSOLE_PORT=27993 PATH="${STUB}:${PATH}" MINDSTONE_GATEWAY_PORT=27991 bash ./install-stack.sh --dir "${TMP_DIR}/a" --no-agent-sandboxes 2>&1 || true)"
 kill "${listener}" 2>/dev/null || true
 check "a taken port stops the install with its name" '[[ "${out}" == *"Port 27993 on 127.0.0.1 is already in use (CONSOLE_PORT)"* && "${out}" != *"Building"* ]]'
 head -n "$(( $(wc -l <install-stack.sh) - 1 ))" install-stack.sh >"${TMP_DIR}/truncated.sh"
 PATH="${STUB}:${PATH}" bash "${TMP_DIR}/truncated.sh" --dir "${TMP_DIR}/cut" --admin-email owner@example.com >/dev/null 2>&1 || true
 check "a download cut before its last line runs nothing" '[[ ! -e "${TMP_DIR}/cut" ]]'
 # Docker Desktop ships Compose 5.x (#182): any major version from 2 up passes the check; 1.x doesn't.
-out="$(STUB_COMPOSE_VERSION=5.3.1 PATH="${STUB}:${PATH}" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 bash ./install-stack.sh --dir "${TMP_DIR}/c5" --admin-email owner@example.com 2>&1 || true)"
+out="$(STUB_COMPOSE_VERSION=5.3.1 PATH="${STUB}:${PATH}" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 bash ./install-stack.sh --dir "${TMP_DIR}/c5" --no-agent-sandboxes --admin-email owner@example.com 2>&1 || true)"
 check "Compose 5.3.1 passes the version check" '[[ "${out}" != *"Docker Compose v2 or newer is required"* && "${out}" == *"Open http://localhost:27990"* ]]'
-out="$(STUB_COMPOSE_VERSION=1.29.2 PATH="${STUB}:${PATH}" bash ./install-stack.sh --dir "${TMP_DIR}/c1" --admin-email owner@example.com 2>&1 || true)"
+out="$(STUB_COMPOSE_VERSION=1.29.2 PATH="${STUB}:${PATH}" bash ./install-stack.sh --dir "${TMP_DIR}/c1" --no-agent-sandboxes --admin-email owner@example.com 2>&1 || true)"
 check "Compose 1.29.2 is refused, and nothing is made" '[[ "${out}" == *"Docker Compose v2 or newer is required"*"found: 1.29.2"* && ! -e "${TMP_DIR}/c1" ]]'
 
 # The gateway's and the egress proxy's DNS search domains are pinned (#267, #308): read from the file itself, so this

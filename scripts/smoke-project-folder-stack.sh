@@ -71,9 +71,11 @@ GITCONFIG_SUM="$(as_u sha256sum "${GAME}/.git/config" | cut -d' ' -f1)"
 
 console_args=(--console-ref "${SMOKE_CONSOLE_REF:-main}")
 [[ -z "${SMOKE_CONSOLE_SOURCE:-}" ]] || console_args=(--console-source "${SMOKE_CONSOLE_SOURCE}")
+# --no-agent-sandboxes (#396, plan v2.2 2.24 D8): this smoke checks the shared sandbox's project folder (S2 reads the
+# shared sandbox and finds no docker.sock in the config), so per-agent sandboxes are never set up here, on any engine.
 install() { # install ARGS...: the real installer from STACK_SOURCE; sets out and rc
   rc=0
-  out="$(env -u MINDSTONE_PROJECT_DIR MINDSTONE_PROJECT="${NAME}" bash "${STACK_SOURCE}/install-stack.sh" --dir "${INSTALL}" --source "${STACK_SOURCE}" "${console_args[@]}" --without-updater --admin-email smoke@example.com --console-port "${CPORT}" --gateway-port "${GPORT}" "$@" </dev/null 2>&1)" || rc=$?
+  out="$(env -u MINDSTONE_PROJECT_DIR MINDSTONE_PROJECT="${NAME}" bash "${STACK_SOURCE}/install-stack.sh" --dir "${INSTALL}" --source "${STACK_SOURCE}" "${console_args[@]}" --without-updater --admin-email smoke@example.com --console-port "${CPORT}" --gateway-port "${GPORT}" --no-agent-sandboxes "$@" </dev/null 2>&1)" || rc=$?
 }
 files() { local f a=(-f "${INSTALL}/compose.yml"); for f in compose.override.yml compose.project.yml compose.project-caseless.yml; do [[ ! -f "${INSTALL}/${f}" ]] || a+=(-f "${INSTALL}/${f}"); done; printf '%s\n' "${a[@]}"; }
 dc() { local a=(); while IFS= read -r line; do a+=("${line}"); done < <(files); (cd "${INSTALL}" && docker compose --project-directory "${INSTALL}" "${a[@]}" "$@"); }
@@ -203,7 +205,7 @@ r="$(sbx /v1/write '{"path":"/workspace/project/src/after-sub.py","content":"x"}
 check "(S12) with a submodule in the folder, a write is refused, naming it" '[[ "${r}" == "503 "*"the project has a submodule"* && ! -e "${GAME2}/src/after-sub.py" ]]'
 r="$(sbx /v1/exec '{"command":"touch ran-here","cwd":"/workspace/project"}')"
 check "(S12) and so is a command" '[[ "${r}" == "503 "* && ! -e "${GAME2}/ran-here" ]]'
-rc=0; out="$(env -u MINDSTONE_PROJECT_DIR MINDSTONE_PROJECT="${NAME}" bash "${STACK_SOURCE}/install-stack.sh" --dir "${INSTALL}" --source "${STACK_SOURCE}" "${console_args[@]}" --without-updater --admin-email smoke@example.com --console-port "${CPORT}" --gateway-port "${GPORT}" </dev/null 2>&1)" || rc=$?
+rc=0; out="$(env -u MINDSTONE_PROJECT_DIR MINDSTONE_PROJECT="${NAME}" bash "${STACK_SOURCE}/install-stack.sh" --dir "${INSTALL}" --source "${STACK_SOURCE}" "${console_args[@]}" --without-updater --admin-email smoke@example.com --console-port "${CPORT}" --gateway-port "${GPORT}" --no-agent-sandboxes </dev/null 2>&1)" || rc=$?
 check "(S12) a re-run of the installer refuses the folder now" '[[ "${rc}" != 0 && "${out}" == *"this repository has submodules, which a project folder doesn'"'"'t support yet"* ]]'
 
 if [[ "${FAILED}" -gt 0 ]]; then echo "${FAILED} check(s) failed."; completed=1; exit 1; fi

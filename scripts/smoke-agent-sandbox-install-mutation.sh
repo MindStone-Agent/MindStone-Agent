@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+# Mutation check for install-stack.sh's per-agent sandboxes (#396, S5b1): each mutant breaks one rule a security or
+# correctness property rests on (an engine refusal or fallback, the memory rule, D7, the fresh install's record, the
+# stored key, the sweep's label filters and order, option (b)'s trigger and its "none" exclusion, G11's fail-closed
+# answer and its checker's run flags, G5's owner and modes, the unset list, the project agent's id rule and its alias,
+# the compose files' order, the recreate, the verdict, the updater's backup), in a copy of the file, and
+# scripts/smoke-agent-sandbox-install.sh, run on that copy (INSTALLER, or UPDATER for the updater), must fail the row
+# named for it: its "FAIL <row> <text>" anywhere in the smoke's output, with the smoke run to its end ("check(s)
+# failed."). A failure of some other row only is not a kill. The working tree is never changed. No port is bound.
+#
+# Each mutant: its name, the row that must fail, the file, then pairs of a text to find (exactly once, each edit seeing
+# the ones before it) and its replacement. Before anything runs every mutant's anchors are checked, and the unmutated
+# files must pass the smoke first.
+# MUTANT_FILTER=<regex>: only the mutants whose names match. MUTATION_EXPECT=<n> (default: every mutant run) fails a run
+# that kills fewer; a run of none, or one that kills none, fails. MUTATION_JOBS=<n> (default 1): mutants run n at a time
+# (the smoke binds no port, and each run has its own folders).
+# MUTATION_ANCHORS_ONLY=1 (npm run check:mutation-anchors): runs no smoke; only the anchor check.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-sandbox-install-mutation.XXXXXX")"
+trap 'rm -rf "${WORK}"' EXIT
+cd "${PROJECT_ROOT}"
+source "${SCRIPT_DIR}/lib/mutation-anchors.sh"
+echo "== Agent sandbox install mutation check =="
+
+M_NAMES=(); M_EXPECT=(); M_FILE=()
+# mutant NAME EXPECT FILE FIND REPLACE [FIND REPLACE...]
+mutant() {
+  local name="$1" expect="$2" file="$3" idx
+  shift 3
+  if anchors_only; then
+    while (( $# >= 2 )); do anchors_edit "${file}" "$1" "$2"; shift 2; done
+    anchors_mutant "${name}"
+    return 0
+  fi
+  idx=${#M_NAMES[@]}
+  M_NAMES+=("${name}"); M_EXPECT+=("${expect}"); M_FILE+=("${file}")
+  printf '%s\0' "$@" >"${WORK}/edits-${idx}"
+}
+I=install-stack.sh
+
+# --- The engine -------------------------------------------------------------------------------------------------------
+mutant "the socket's group not from stat" "FAIL IN4 the engine socket's gid in .env is stat's answer for it" "${I}" \
+  $')" || gid=""\n' $')" || gid=""\n    gid=999\n'
+mutant "the socket path not from the endpoint" "FAIL IN4 an endpoint at /run/docker.sock: .env has that socket and stat's gid for it" "${I}" \
+  '    socket="${endpoint#unix://}"' '    socket=/var/run/docker.sock'
+mutant "an untested (VM) engine accepted" "FAIL IN3 vm-kernel: a fresh default falls back to the shared sandbox, saying why" "${I}" \
+  $'  elif [[ "${AGENT_ENGINE_CLASS}" != "native-linux" ]]; then\n    AGENT_ENGINE_REASON="${AGENT_ENGINE_UNTESTED}"\n' ''
+mutant "rootless not named" "FAIL IN3 rootless: --agent-sandboxes refuses with its own reason, changing nothing" "${I}" \
+  $'  elif [[ "${secopts}" == *\'name=rootless\'* ]]; then' '  elif false; then'
+mutant "userns accepted" "FAIL IN3 userns: a fresh default falls back to the shared sandbox, saying why" "${I}" \
+  $'  elif [[ "${secopts}" == *\'name=userns\'* ]]; then' '  elif false; then'
+mutant "a remote endpoint not named" "FAIL C1 c1-tcp: --agent-sandboxes refuses with its own reason, changing nothing" "${I}" \
+  '  elif [[ "${endpoint}" != unix://* ]]; then' '  elif false; then'
+mutant "DOCKER_HOST not read" "FAIL C1 c1-tcp: a fresh default falls back to the shared sandbox, saying why" "${I}" \
+  '  endpoint="${DOCKER_HOST:-}"' '  endpoint=""'
+mutant "another socket not named" "FAIL C1 c1-other-socket: --agent-sandboxes refuses with its own reason, changing nothing" "${I}" \
+  '  elif [[ "${endpoint}" != "unix:///var/run/docker.sock" && "${endpoint}" != "unix:///run/docker.sock" ]]; then' '  elif false; then'
+mutant "the bash floor lowered" "FAIL D6 the bash copy of the version floor (AGENT_ENGINE_MIN_VERSIONS) equals sandbox/control/guard.mjs's MIN_VERSIONS" "${I}" \
+  'AGENT_ENGINE_MIN_VERSIONS="26.0.0 25.0.5 23.0.11"' 'AGENT_ENGINE_MIN_VERSIONS="26.0.0 25.0.4 23.0.11"'
+mutant "a series without a floor accepted" "FAIL IN3 v24: a fresh default falls back to the shared sandbox, saying why" "${I}" \
+  $'    (( mi > fmi || ( mi == fmi && pa >= fpa ) ))\n    return\n  done\n  return 1\n}' $'    (( mi > fmi || ( mi == fmi && pa >= fpa ) ))\n    return\n  done\n  return 0\n}'
+mutant "the API window's lower end not checked" "FAIL IN3 api-high: a fresh default falls back to the shared sandbox, saying why" "${I}" \
+  '  elif (( $(api_number "${min_api}") > 10047 || $(api_number "${api}") < 10047 )); then' '  elif (( $(api_number "${api}") < 10047 )); then'
+mutant "the pids and CPU limits not checked" "FAIL IN3 no-pids: a fresh default falls back to the shared sandbox, saying why" "${I}" \
+  '  elif [[ "${memlimit}" != true || "${pidslimit}" != true || "${cpuquota}" != true ]]; then' '  elif [[ "${memlimit}" != true ]]; then'
+mutant "swap accounting not checked" "FAIL IN3 no-swap: a fresh default falls back to the shared sandbox, saying why" "${I}" \
+  '  elif [[ "${swaplimit}" != true ]]; then' '  elif false; then'
+mutant "the seccomp profile not checked" "FAIL IN3 seccomp-unconfined: a fresh default falls back to the shared sandbox, saying why" "${I}" \
+  '  elif [[ "${profile}" != builtin && "${profile}" != default ]]; then' '  elif false; then'
+
+# --- The mode ---------------------------------------------------------------------------------------------------------
+mutant "the memory rule not checked" "FAIL IN3 memory: a fresh default falls back to the shared sandbox, saying why" "${I}" \
+  '    [[ -n "${agent_problem}" ]] || agent_problem="$(agent_memory_problem "${PROJECT_DIR}")"' '    :'
+mutant "the project agent's memory rule not checked" "FAIL IN3 memory-project: a fresh default falls back to the shared sandbox, saying why" "${I}" \
+  $'  [[ -n "$1" ]] || return 0\n  sum=$(( 64 + 512 + 64 + scratch + 256 ))' $'  return 0\n  sum=$(( 64 + 512 + 64 + scratch + 256 ))'
+mutant "a project name over 63 characters accepted" "FAIL IN3 d7: a fresh default falls back to the shared sandbox, saying why" "${I}" \
+  '    if [[ -z "${agent_problem}" && ! "${COMPOSE_PROJECT_NAME}" =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]]; then' '    if [[ -z "${agent_problem}" && ! "${COMPOSE_PROJECT_NAME}" =~ ^[a-z0-9][a-z0-9_-]{0,99}$ ]]; then'
+mutant "--agent-sandboxes falls back instead of refusing" "FAIL IN3 desktop-mac: --agent-sandboxes refuses with its own reason, changing nothing" "${I}" \
+  $'      if [[ -n "${agent_required}" ]]; then\n        if [[ "${agent_required}" == "--agent-sandboxes" ]]; then' $'      if false; then\n        if [[ "${agent_required}" == "--agent-sandboxes" ]]; then'
+mutant "a fallback that doesn't say why" "FAIL IN3 desktop-mac: a fresh default falls back to the shared sandbox, saying why" "${I}" \
+  $'  [[ -z "${agent_note}" ]] || warn "Per-agent sandboxes aren\'t set up, so this install uses the shared sandbox: ${agent_note}."' '  :'
+mutant "the fresh install's decision not recorded" "FAIL C4 a fresh per-agent run stopped after the build (the Users' agents step failed): .env is put back with the decision recorded, per-agent" "${I}" \
+  '    env_set "${ENV_FILE}" "${AGENT_SANDBOXES_FRESH_KEY}" <<<"${agent_fresh_record}"' '    :'
+mutant "a shared decision recorded too" "FAIL C4 a fresh run that stops with --no-agent-sandboxes records nothing: only a per-agent decision is kept" "${I}" \
+  '  [[ -z "${agent_fresh}" || "${agent_mode}" != per-agent ]] || agent_fresh_record=per-agent' '  [[ -z "${agent_fresh}" ]] || agent_fresh_record="${agent_mode}"'
+mutant "a shared run keeps an earlier per-agent record" "FAIL C4 a shared run clears an earlier per-agent record, even when it stops and .env is put back, so the next run isn't per-agent again" "${I}" \
+  $'  elif [[ -n "${agent_fresh_prev}" ]]; then\n    env_unset "${ENV_FILE}" "${AGENT_SANDBOXES_FRESH_KEY}"' $'  elif [[ -n "${agent_fresh_prev}" ]]; then\n    :'
+mutant "the rollback message hides the kept record" "FAIL C4 the failed run's message says .env is as it was except the kept per-agent decision" "${I}" \
+  "the stack's images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run\${AGENT_FRESH_KEPT}." "the stack's images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run."
+mutant "the recorded decision not read" "FAIL C4 the re-run is per-agent, not shared, though the volume now exists" "${I}" \
+  $'  elif [[ -n "${agent_fresh_prev}" ]]; then\n    agent_mode="${agent_fresh_prev}"' $'  elif false; then\n    agent_mode="${agent_fresh_prev}"'
+mutant "the record kept after the install completes" "FAIL C4 the fresh install's recorded decision is gone once the install completes" "${I}" \
+  $'  # install\'s per-agent decision (2.24 C4).\n  env_unset "${ENV_FILE}" "${AGENT_SANDBOXES_FRESH_KEY}"' $'  # install\'s per-agent decision (2.24 C4).\n  :'
+mutant "the stored key taken for shared" "FAIL UPD the installer run as the updater runs it (--dir, --ref, --console-ref) keeps per-agent mode: the stored key, the overlay, G11, the recreate" "${I}" \
+  '    agent_mode=per-agent; agent_required="MINDSTONE_AGENT_SANDBOXES=1 in ${ENV_FILE}, from an earlier run"' '    agent_mode=shared; agent_required=""'
+
+# --- The labeled sweep ------------------------------------------------------------------------------------------------
+mutant "the sweep removes every sandbox container" "FAIL IN6 --uninstall: only containers and networks labeled with this install's id go; another install's stay" "${I}" \
+  '  containers="$(docker ps -aq --filter "label=com.mindstone.install=${id}" 2>/dev/null </dev/null)" &&' '  containers="$(docker ps -aq --filter "label=com.mindstone.sandbox=1" 2>/dev/null </dev/null)" &&'
+mutant "the sweep removes every sandbox network" "FAIL IN6 --uninstall: only containers and networks labeled with this install's id go; another install's stay" "${I}" \
+  '    networks="$(docker network ls -q --filter "label=com.mindstone.install=${id}" 2>/dev/null </dev/null)" ||' '    networks="$(docker network ls -q --filter "label=com.mindstone.sandbox.id" 2>/dev/null </dev/null)" ||'
+mutant "--uninstall sweeps after taking the stack down" "FAIL IN6 --uninstall: the manager and the guard are stopped, then this install's containers and networks are removed, before the stack is taken down" "${I}" \
+  $'    [[ -z "${agent_install_id}" ]] || agent_sandbox_sweep "${agent_install_id}"\n' '' \
+  $'    dc --profile ollama down --remove-orphans\n' $'    dc --profile ollama down --remove-orphans\n    [[ -z "${agent_install_id}" ]] || agent_sandbox_sweep "${agent_install_id}"\n'
+mutant "the sweep doesn't stop the manager and the guard" "FAIL IN6 --uninstall: the manager and the guard are stopped, then this install's containers and networks are removed, before the stack is taken down" "${I}" \
+  '  for service in sandbox-manager sandbox-guard; do' '  for service in; do'
+mutant "a shared run with an install id doesn't sweep" "FAIL IN6 a shared run with an install id: only this install's labeled containers and networks go" "${I}" \
+  '  elif [[ -n "${agent_install_id_now}" ]]; then' '  elif false; then'
+mutant "--no-agent-sandboxes keeps COMPOSE_FILE" "FAIL C6 --no-agent-sandboxes: .env drops the mode, COMPOSE_FILE and the verdict, keeps the install id and both groups" "${I}" \
+  $'    env_unset "${ENV_FILE}" MINDSTONE_AGENT_SANDBOXES\n    [[ "$(env_get "${ENV_FILE}" COMPOSE_FILE)" != *"${AGENT_SANDBOX_OVERLAY}"* ]] || env_unset "${ENV_FILE}" COMPOSE_FILE\n  fi\n' \
+  $'    env_unset "${ENV_FILE}" MINDSTONE_AGENT_SANDBOXES\n  fi\n'
+mutant "--no-agent-sandboxes drops the install id" "FAIL C6 --no-agent-sandboxes: .env drops the mode, COMPOSE_FILE and the verdict, keeps the install id and both groups" "${I}" \
+  $'    env_unset "${ENV_FILE}" MINDSTONE_AGENT_SANDBOXES\n    [[ "$(env_get "${ENV_FILE}" COMPOSE_FILE)" != *"${AGENT_SANDBOX_OVERLAY}"* ]] || env_unset "${ENV_FILE}" COMPOSE_FILE\n  fi\n' \
+  $'    env_unset "${ENV_FILE}" MINDSTONE_AGENT_SANDBOXES\n    env_unset "${ENV_FILE}" MINDSTONE_INSTALL_ID\n    [[ "$(env_get "${ENV_FILE}" COMPOSE_FILE)" != *"${AGENT_SANDBOX_OVERLAY}"* ]] || env_unset "${ENV_FILE}" COMPOSE_FILE\n  fi\n'
+
+# --- Option (b) -------------------------------------------------------------------------------------------------------
+mutant "option (b) never triggered" "FAIL D4 the project agent: the manager and the guard stop, the gateway and egress leave the old project sandbox's network, the sandbox then its network are removed, then up" "${I}" \
+  '    [[ "$(agent_approval "${ENV_FILE}")" == "${agent_approval_before}" ]] || agent_project_reset "${agent_install_id_now}"' '    :'
+mutant "the project agent not an approval key" "FAIL D4 the project agent: the manager and the guard stop, the gateway and egress leave the old project sandbox's network, the sandbox then its network are removed, then up" "${I}" \
+  'AGENT_APPROVAL_KEYS=(MINDSTONE_PROJECT_DIR MINDSTONE_PROJECT_ID MINDSTONE_PROJECT_CASELESS MINDSTONE_SANDBOX_UID MINDSTONE_SANDBOX_GID MINDSTONE_PROJECT_AGENT)' \
+  'AGENT_APPROVAL_KEYS=(MINDSTONE_PROJECT_DIR MINDSTONE_PROJECT_ID MINDSTONE_PROJECT_CASELESS MINDSTONE_SANDBOX_UID MINDSTONE_SANDBOX_GID)'
+mutant "the folder's id not an approval key" "FAIL D4 the folder's id: the manager and the guard stop, the gateway and egress leave the old project sandbox's network, the sandbox then its network are removed, then up" "${I}" \
+  'AGENT_APPROVAL_KEYS=(MINDSTONE_PROJECT_DIR MINDSTONE_PROJECT_ID MINDSTONE_PROJECT_CASELESS MINDSTONE_SANDBOX_UID MINDSTONE_SANDBOX_GID MINDSTONE_PROJECT_AGENT)' \
+  'AGENT_APPROVAL_KEYS=(MINDSTONE_PROJECT_DIR MINDSTONE_PROJECT_CASELESS MINDSTONE_SANDBOX_UID MINDSTONE_SANDBOX_GID MINDSTONE_PROJECT_AGENT)'
+mutant "option (b) removes the none sandbox too" "FAIL D4 the project agent: the none sandbox and its network stay, and so do another install's" "${I}" \
+  '    [[ -n "${cid}" && "${label}" != none ]] || continue' '    [[ -n "${cid}" ]] || continue'
+mutant "option (b) removes the sandbox before disconnecting the gateway and egress" "FAIL D4 the project agent: the manager and the guard stop, the gateway and egress leave the old project sandbox's network, the sandbox then its network are removed, then up" "${I}" \
+  $'    for net in ${nets}; do\n      for member in ${members}; do docker network disconnect -f "${net}" "${member}" >/dev/null 2>&1 </dev/null || true; done\n    done\n' ''
+
+# --- G11 and G5 -------------------------------------------------------------------------------------------------------
+mutant "G11 passes a checker that says nothing" "FAIL G11 a checker that prints nothing and exits 0: fails closed, before up" "${I}" \
+  '  [[ "${rc}" == 0 ]] && grep -qx "G11_OK" <<<"${out}" ||' '  [[ "${rc}" == 0 ]] ||'
+mutant "G11 ignores the checker's exit code" "FAIL G11 a checker that prints G11_OK but exits 3: fails closed, before up" "${I}" \
+  '  [[ "${rc}" == 0 ]] && grep -qx "G11_OK" <<<"${out}" ||' '  grep -qx "G11_OK" <<<"${out}" ||'
+mutant "G11's refusals not named" "FAIL G11 an override that binds the Docker socket on another service: refused before up, naming the service and the rule" "${I}" \
+  '    case "${line}" in "G11_REFUSED "*) refused+="${refused:+; }${line#G11_REFUSED }" ;; esac' '    :'
+mutant "G11 not run" "FAIL G11 an override that binds the Docker socket on another service: refused before up, naming the service and the rule" "${I}" \
+  $'    agent_compose_check\n' ''
+mutant "G11 resolves the env files" "FAIL C2 gateway.env's and console.env's values never reach the checker's stdin" "${I}" \
+  '  if ! config="$(dc "${profiles[@]}" config --format json --no-env-resolution </dev/null 2>"${errfile}")"; then' '  if ! config="$(dc "${profiles[@]}" config --format json </dev/null 2>"${errfile}")"; then'
+mutant "the checker mounts the install folder" "FAIL C2 the checker runs as docker run --rm -i, --network none, --read-only, with no mount, env file or -e" "${I}" \
+  '  out="$(docker run --rm -i --network none --read-only --cap-drop ALL' '  out="$(docker run --rm -i -v "${INSTALL_DIR}:/install:ro" --network none --read-only --cap-drop ALL'
+mutant "the checker on a network" "FAIL C2 the checker runs as docker run --rm -i, --network none, --read-only, with no mount, env file or -e" "${I}" \
+  '--rm -i --network none --read-only --cap-drop ALL' '--rm -i --read-only --cap-drop ALL'
+mutant "the resolved config in the installer's output" "FAIL C2 and never the checker's output or the installer's output" "${I}" \
+  $'  rm -f "${errfile}"\n  # The checker needs node and stdin only' $'  rm -f "${errfile}"\n  log "G11 reads: ${config}"\n  # The checker needs node and stdin only'
+mutant "G5 takes any owner" "FAIL G5 owned by root: the run fails naming the owner and mode, and stops the guard and the manager" "${I}" \
+  '&& "${owner}" == "${AGENT_GUARD_UID}" &&' '&&'
+mutant "G5 takes mode 0755" "FAIL G5 mode 0755: the run fails naming the owner and mode, and stops the guard and the manager" "${I}" \
+  '( "${mode}" == 711 || "${mode}" == 750 )' '( "${mode}" == 711 || "${mode}" == 750 || "${mode}" == 755 )'
+mutant "G5 leaves the guard and the manager running" "FAIL G5 owned by root: the run fails naming the owner and mode, and stops the guard and the manager" "${I}" \
+  $'  dc stop sandbox-manager sandbox-guard >/dev/null 2>&1 </dev/null || true\n' ''
+
+# --- E, --project-agent, the compose files ----------------------------------------------------------------------------
+mutant "MINDSTONE_SANDBOX_MEMORY from the shell" "FAIL E the stack's variables exported in the shell never reach docker compose (dc unsets each)" "${I}" \
+  '        MINDSTONE_SANDBOX_MEMORY | MINDSTONE_SANDBOX_CPUS |' '        MINDSTONE_SANDBOX_CPUS |'
+mutant "the engine verdict keys from the shell" "FAIL E the stack's variables exported in the shell never reach docker compose (dc unsets each)" "${I}" \
+  'MINDSTONE_PROJECT_AGENT | MINDSTONE_ENGINE_*) unset+=' 'MINDSTONE_PROJECT_AGENT) unset+='
+mutant "a project agent id of 65 characters" "FAIL IN8 an id of 65 characters: refused, changing nothing" "${I}" \
+  '[[ "${arg_project_agent}" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]]' '[[ "${arg_project_agent}" =~ ^[a-z0-9][a-z0-9_-]{0,99}$ ]]'
+mutant "a project agent id with upper case" "FAIL IN8 an id with upper case (Coder): refused, changing nothing" "${I}" \
+  '[[ "${arg_project_agent}" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]]' '[[ "${arg_project_agent}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]]'
+mutant "the default agent's alias kept as its name" "FAIL IN8 the default agent's alias (routing.defaultAgentId) is kept as default, with its log line" "${I}" \
+  $'the name its sandbox has."\n        agent_project_agent=default' $'the name its sandbox has."\n        :'
+mutant "--project-agent in shared mode" "FAIL IN8 in shared mode: refused, changing nothing" "${I}" \
+  '    [[ "${agent_mode}" == per-agent ]] || fail "--project-agent ${arg_project_agent}: it names' '    true || fail "--project-agent ${arg_project_agent}: it names'
+mutant "the overlay after the project files" "FAIL IN5 every compose call: compose.yml, the overlay, then compose.project.yml" "${I}" \
+  $'  agent_sandboxes_on && files+=(-f "${INSTALL_DIR}/${AGENT_SANDBOX_OVERLAY}")\n' '' \
+  $'  [[ -f "${INSTALL_DIR}/compose.project-caseless.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.project-caseless.yml")\n' \
+  $'  [[ -f "${INSTALL_DIR}/compose.project-caseless.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.project-caseless.yml")\n  agent_sandboxes_on && files+=(-f "${INSTALL_DIR}/${AGENT_SANDBOX_OVERLAY}")\n'
+mutant "COMPOSE_FILE in another order" "FAIL IN5 COMPOSE_FILE in .env lists the same files in the same order" "${I}" \
+  $'    compose_files+=":${AGENT_SANDBOX_OVERLAY}"\n    [[ -z "${PROJECT_DIR}" ]] || compose_files+=":compose.project.yml"\n' \
+  $'    [[ -z "${PROJECT_DIR}" ]] || compose_files+=":compose.project.yml"\n    compose_files+=":${AGENT_SANDBOX_OVERLAY}"\n'
+mutant "no force-recreate of the guard and the manager" "FAIL IN7 after up, the guard and the manager are force-recreated, then G5 reads the guard socket's folder" "${I}" \
+  '    dc up -d --no-deps --force-recreate sandbox-guard sandbox-manager || fail' '    true || fail'
+mutant "the sandbox image not built" "FAIL IN7 the sandbox image is built with the shared-sandbox profile, after the stack's build and before up" "${I}" \
+  '    dc --profile shared-sandbox build sandbox || fail' '    true || fail'
+mutant "the shared sandbox left running" "FAIL IN7 the shared sandbox container is stopped and removed before up" "${I}" \
+  '    dc --profile shared-sandbox rm --stop --force sandbox >/dev/null 2>&1 || warn' '    true || warn'
+mutant "the summary's override line dropped" "FAIL C3 the summary says a compose.override.yml added later counts from the installer's next run" "${I}" \
+  $': a compose.override.yml you add later counts from the installer\'s next run"' '."'
+mutant "the verdict never written" "FAIL C5 the next run of the shared install records the engine verdict (accepted)" "${I}" \
+  $'  if [[ "${agent_off_flag}" == 1 ]]; then\n    for agent_key in "${ENGINE_VERDICT_KEYS[@]}"; do env_unset' $'  if true; then\n    for agent_key in "${ENGINE_VERDICT_KEYS[@]}"; do env_unset'
+
+# --- The host updater -------------------------------------------------------------------------------------------------
+mutant "the updater's backup leaves out the overlay" "FAIL UPD the updater's backup (its own loop, run on this install) copies compose.agent-sandboxes.yml with .env" deploy/updater/mindstone-updater.sh \
+  ' compose.project-caseless.yml compose.agent-sandboxes.yml librechat.yaml' ' compose.project-caseless.yml librechat.yaml'
+
+if anchors_only; then anchors_finish agent-sandbox-install "exactly once"; fi
+
+total=${#M_NAMES[@]}
+if [[ ${total} -eq 0 ]]; then echo "Agent sandbox install mutation check failed: no mutant is listed."; exit 1; fi
+# apply SRC DST EDITS: DST is SRC with each FIND replaced (exactly once, in order); exit 3 when a FIND isn't there once.
+apply() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import sys
+src, dst, edits = sys.argv[1:]
+parts = open(edits, "rb").read().decode().split("\0")[:-1]
+if len(parts) == 0 or len(parts) % 2:
+    print(f"{len(parts)} texts: each text to find needs its replacement")
+    sys.exit(3)
+try:
+    text = open(src).read()
+except OSError as error:
+    print(f"no file {src}: {error}")
+    sys.exit(3)
+for find, replace in zip(parts[0::2], parts[1::2]):
+    if not find or text.count(find) != 1:
+        print(f"found {text.count(find) if find else 0} times, wanted exactly 1: {find.splitlines()[0][:100] if find else ''!r}")
+        sys.exit(3)
+    text = text.replace(find, replace, 1)
+open(dst, "w").write(text)
+PY
+}
+# Every anchor, checked first, against the file as it is in the working tree (a copy is written, never the tree).
+stale=0
+mkdir -p "${WORK}/anchors"
+for i in "${!M_NAMES[@]}"; do
+  if ! why="$(apply "${PROJECT_ROOT}/${M_FILE[i]}" "${WORK}/anchors/check" "${WORK}/edits-${i}" 2>&1)"; then
+    stale=$((stale + 1)); echo "STALE ANCHOR: ${M_NAMES[i]}: ${why}"
+  fi
+done
+if [[ ${stale} -gt 0 ]]; then echo "Agent sandbox install mutation check failed: ${stale} of ${total} mutants have a stale anchor (nothing was run)."; exit 1; fi
+echo "anchors: all ${total} mutants match exactly once"
+# Full mode runs only inside a test lane on the test host, which sets MINDSTONE_TEST_LANE. Anchors-only mode (above)
+# runs anywhere.
+if [[ -z "${MINDSTONE_TEST_LANE:-}" ]]; then
+  echo "Agent sandbox install mutation check refused: full mode runs only inside a test lane on the test host (which sets MINDSTONE_TEST_LANE). Elsewhere, run it with MUTATION_ANCHORS_ONLY=1."
+  exit 2
+fi
+
+SMOKE="${PROJECT_ROOT}/scripts/smoke-agent-sandbox-install.sh"
+FINAL="Agent sandbox install smoke passed:"
+# run_smoke LOG [VAR=VALUE...]: the smoke, whole, with its output in LOG; prints its exit code.
+run_smoke() { local log="$1" rc=0; shift; env "$@" bash "${SMOKE}" </dev/null >"${log}" 2>&1 || rc=$?; printf '%s' "${rc}"; }
+base_rc="$(run_smoke "${WORK}/base.log")"
+if [[ "${base_rc}" == 2 ]]; then echo "Agent sandbox install mutation check can't run here: $(grep -m1 '^SKIP' "${WORK}/base.log" || tail -n 1 "${WORK}/base.log")"; exit 2; fi
+if [[ "${base_rc}" != 0 ]] || ! grep -qF "${FINAL}" "${WORK}/base.log"; then
+  echo "the unmutated files fail the smoke (exit ${base_rc}):"; grep -E '^FAIL' "${WORK}/base.log" | head -20; tail -5 "${WORK}/base.log"; exit 1
+fi
+echo "unmutated files: the smoke passes ($(grep -F "${FINAL}" "${WORK}/base.log"))"
+if grep -q '^skip ' "${WORK}/base.log"; then
+  echo "note: the base run skipped rows (their mutants can't be killed here):"; grep '^skip ' "${WORK}/base.log"
+fi
+
+# mutate I: the mutant's copy, its smoke run, and its verdict in WORK/verdict-I (killed, SURVIVED, BROKEN or NOT KILLED).
+mutate() {
+  local i="$1" file="${M_FILE[$1]}" copy var rc log="${WORK}/smoke-$1.log"
+  copy="${WORK}/m-$1/$(basename "${file}")"
+  mkdir -p "${WORK}/m-$1"
+  if ! why="$(apply "${PROJECT_ROOT}/${file}" "${copy}" "${WORK}/edits-$1" 2>&1)"; then echo "BROKEN: ${why}" >"${WORK}/verdict-$1"; return 0; fi
+  if cmp -s "${PROJECT_ROOT}/${file}" "${copy}"; then echo "BROKEN: the edit changed nothing" >"${WORK}/verdict-$1"; return 0; fi
+  if ! bash -n "${copy}" 2>"${WORK}/parse-$1"; then echo "BROKEN: it doesn't parse: $(head -n 2 "${WORK}/parse-$1" | tr '\n' ' ')" >"${WORK}/verdict-$1"; return 0; fi
+  case "${file}" in install-stack.sh) var=INSTALLER ;; *) var=UPDATER ;; esac
+  rc="$(run_smoke "${log}" "${var}=${copy}")"
+  if [[ "${rc}" == 0 ]]; then echo "SURVIVED" >"${WORK}/verdict-$1"
+  elif ! grep -qF "check(s) failed," "${log}"; then echo "NOT KILLED: the smoke stopped before its end (exit ${rc}): $(tail -n 2 "${log}" | tr '\n' ' ' | cut -c1-200)" >"${WORK}/verdict-$1"
+  elif grep -qF -- "${M_EXPECT[$1]}" "${log}"; then echo "killed" >"${WORK}/verdict-$1"
+  else echo "NOT KILLED BY NAME: wanted \"${M_EXPECT[$1]}\", first failure: $(grep -m1 -E '^FAIL' "${log}" | cut -c1-160)" >"${WORK}/verdict-$1"
+  fi
+}
+
+JOBS="${MUTATION_JOBS:-1}"
+ran=(); filtered=0; pids=()
+for i in "${!M_NAMES[@]}"; do
+  if [[ -n "${MUTANT_FILTER:-}" && ! "${M_NAMES[i]}" =~ ${MUTANT_FILTER} ]]; then filtered=$((filtered + 1)); continue; fi
+  ran+=("${i}")
+  mutate "${i}" &
+  pids+=("$!")
+  if [[ ${#pids[@]} -ge ${JOBS} ]]; then wait "${pids[@]}" || true; pids=(); fi
+done
+[[ ${#pids[@]} -eq 0 ]] || wait "${pids[@]}" || true
+
+killed=0; bad=()
+for i in ${ran[@]+"${ran[@]}"}; do
+  verdict="$(cat "${WORK}/verdict-${i}" 2>/dev/null || echo "NOT KILLED: no verdict (the run didn't finish)")"
+  if [[ "${verdict}" == killed ]]; then killed=$((killed + 1)); echo "killed: ${M_NAMES[i]} [${M_EXPECT[i]}]"
+  else bad+=("${M_NAMES[i]}: ${verdict}"); echo "${verdict%%:*}: ${M_NAMES[i]}"; fi
+done
+not_run_text="$((total - ${#ran[@]})) of ${total} listed mutants not run (${filtered} left out by MUTANT_FILTER)"
+if [[ ${#ran[@]} -eq 0 ]]; then echo "Agent sandbox install mutation check failed: no mutant ran (check MUTANT_FILTER)."; exit 1; fi
+if [[ ${killed} -eq 0 ]]; then echo "Agent sandbox install mutation check failed: no mutant was killed."; exit 1; fi
+expect_kills="${MUTATION_EXPECT:-${#ran[@]}}"
+if [[ ${#bad[@]} -gt 0 || ${killed} -lt ${expect_kills} ]]; then
+  printf 'NOT A KILL: %s\n' "${bad[@]}"
+  echo "Agent sandbox install mutation check failed: ${killed} of ${#ran[@]} killed by name (${expect_kills} expected); ${not_run_text}."
+  exit 1
+fi
+echo "Agent sandbox install mutation check passed: all ${killed} mutants run were killed by the row named for them; ${not_run_text}."

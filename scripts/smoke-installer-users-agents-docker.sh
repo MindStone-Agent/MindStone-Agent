@@ -116,11 +116,13 @@ FIRST_OFF="$(sed -n '/^  turnOff: \[$/{n;s/^    "\(.*\)",$/\1/p;}' "${ROOT}/pack
 # all before it said the change was made.
 said() { node -e 'const t = require("fs").readFileSync(0, "utf8"); let at = t.indexOf(`What --users-agents ${process.argv[1]} changes:`); const h = at; for (const s of process.argv[2].split("\n")) { const i = t.indexOf(s, at + 1); if (i <= at) process.exit(1); at = i; } const d = t.indexOf(`Users\x27 agents: ${process.argv[1]} (--users-agents`); process.exit(h >= 0 && d > at ? 0 : 1)' "$1" "$2" <<<"${out}"; }
 # install PROJECT CONSOLE_TREE PORT_OFFSET ARGS...: the installer from this checkout into WORK/PROJECT; sets out, rc.
+# --no-agent-sandboxes (#396, plan v2.2 2.24 D8): Users' agents on the shared stack are what this smoke checks (dcp reads
+# compose.yml alone), so per-agent sandboxes are never set up here, on any engine.
 install() {
   local project="$1" console="$2" offset="$3"; shift 3
   PROJECTS+=("${project}")
   out="$(MINDSTONE_PROJECT="${project}" bash "${ROOT}/install-stack.sh" --dir "${WORK}/${project}" --source "${ROOT}" --console-source "${console}" \
-    --without-updater --admin-email qa@example.com --console-port "$((BASE + offset))" --gateway-port "$((BASE + offset + 1))" "$@" 2>&1 </dev/null)" && rc=0 || rc=$?
+    --without-updater --admin-email qa@example.com --console-port "$((BASE + offset))" --gateway-port "$((BASE + offset + 1))" --no-agent-sandboxes "$@" 2>&1 </dev/null)" && rc=0 || rc=$?
   printf '%s\n' "${out}" >"${WORK}/${project}.log"
 }
 dcp() { local project="$1"; shift; docker compose --project-directory "${WORK}/${project}" -p "${project}" -f "${WORK}/${project}/compose.yml" "$@"; }

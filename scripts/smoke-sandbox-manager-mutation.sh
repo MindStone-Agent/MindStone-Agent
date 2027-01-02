@@ -126,6 +126,7 @@ two sweeps overlap|FAIL SW1 a sweep asked for while one runs gets that one's ans
 the manager's own removals aren't reported|FAIL RC1 the next retain's answer reports the idle stop the manager decided (decided: UA, idle), and the one after reports nothing|sandbox/control/manager.mjs|decided: decidedSince.splice(0) }|decided: [] }
 the manager's own removals are reported again|FAIL RC1 the next retain's answer reports the idle stop the manager decided (decided: UA, idle), and the one after reports nothing|sandbox/control/manager.mjs|decided: decidedSince.splice(0) }|decided: [...decidedSince] }
 R8 the body is checked before the token|FAIL MG1 a wrong token with an empty body is refused 401, never 400 (the token is checked before the body)|sandbox/control/manager.mjs|    tokenOk(config, req.headers.authorization).then((ok) => {|    if (req.headers["content-length"] === "0") return refuse(400, "invalid_request", "the body is empty");\n    tokenOk(config, req.headers.authorization).then((ok) => {
+A1 the project_not_allowed text without --project-agent default|FAIL MG8 the project_not_allowed refusal says to re-run the installer with --project-agent default|sandbox/control/manager.mjs|"the project folder is mounted only for the agent the host approved (MINDSTONE_PROJECT_AGENT); if that agent is the default agent by another name, re-run the installer with --project-agent default"|"the project folder is mounted only for the agent the host approved"
 EOT
 
 killed=0

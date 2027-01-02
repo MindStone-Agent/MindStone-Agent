@@ -13,7 +13,10 @@
 // fail proves nothing. The config is read with every profile on, so a service under a profile is checked too. What
 // reaches the engine is judged by path containment, not by path text (S2-2). LOAD runs the guard's and the manager's
 // own config loaders (sandbox/control/*.mjs) on the resolved environments, so the names and paths the code reads are
-// checked against the mounts, not only the file's text (S2-5).
+// checked against the mounts, not only the file's text (S2-5). G11 (S5b) runs scripts/agent-sandbox-compose-rules.mjs's
+// own CLI as install-stack.sh does (the config on stdin): G11_OK and exit 0 on the overlay, G11_REFUSED lines naming
+// each service and exit 1 on the hostile fixtures and on compose.yml alone, G11_UNREADABLE and exit 2 on stdin that
+// isn't a compose config.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -400,8 +403,10 @@ try {
 } catch (error) {
   row("OV", "compose.yml, compose.override.yml, the overlay and the project overlays resolve", [error.message]);
 }
+let hostileG1;
 try {
   const o = withOverride('services:\n  gateway:\n    environment:\n      MINDSTONE_FIXTURE_OVERRIDE: "1"\n    volumes:\n      - guard-socket:/run/mindstone-guard\n');
+  hostileG1 = o;
   const found = checkG1(o);
   row("G1N", "G1's check fails on an override that adds guard-socket to the gateway",
     [...reached(o), !mounts(o.services?.gateway).some((m) => isGuardSocket(o, m)) && "the fixture's mount isn't in the config",
@@ -443,6 +448,7 @@ try {
 // /var/lib/docker, so the old text test passed every one: /var/run and / contain the engine's socket, a local volume
 // bound to /run contains /run/docker.sock, and privileged, devices, cap_add and network_mode host reach the host
 // directly. Each must be in checkG9's list by name, and the bind-reaching ones must also make G7's holder list.
+let hostileG9H;
 const HOSTILE = "console binds /var/run; mongodb binds /; meilisearch mounts volume hostrun, a bind of /run; volume hostrun binds /run; ollama binds /run/containerd; hostile is privileged, has devices, has cap_add, has network_mode: host";
 try {
   const o = withOverride([
@@ -487,6 +493,7 @@ try {
     o.services?.hostile?.privileged !== true && "hostile's privileged",
     o.services?.hostile?.network_mode !== "host" && "hostile's network_mode",
   ].filter(Boolean).map((x) => `the fixture's ${x} isn't in the config`);
+  hostileG9H = { config: o, problems: here };
   const found = checkG9(o);
   const caught = (w) => found.some((f) => f === w || f.startsWith(`${w} `));
   const want = ["console binds /var/run", "mongodb binds /", "meilisearch mounts volume hostrun, a bind of /run", "volume hostrun binds /run",
@@ -497,6 +504,80 @@ try {
       ...["console", "meilisearch", "mongodb", "ollama"].filter((n) => !socketHolders.includes(n)).map((n) => `G7's socket holders leave out ${n}: ${show(socketHolders)}`)]);
 } catch (error) {
   row("G9H", `G9's check fails on an override with each host reach: ${HOSTILE}`, [`the fixture didn't resolve: ${error.message}`]);
+}
+
+// ---- G11 (S5b): the rules module as the installer runs it ------------------------------------------------------------
+// install-stack.sh's G11 check pipes the stack's config, as `docker compose config --format json --no-env-resolution`
+// prints it with every profile on, into `node scripts/agent-sandbox-compose-rules.mjs` and starts the stack only on
+// exit 0 with a G11_OK line. These rows run the module's own CLI the same way (stdin only, no arguments): G11_OK and 0 on
+// the real overlay's config; one G11_REFUSED line per problem, naming its service, and 1 on the hostile fixtures above
+// and on compose.yml alone; G11_UNREADABLE and 2 on stdin that isn't a compose config. No line is ever G11_OK next to a
+// refusal.
+const RULES = join(ROOT, "scripts/agent-sandbox-compose-rules.mjs");
+function rules(input) {
+  const r = spawnSync(process.execPath, [RULES], { input, encoding: "utf8", env: { PATH: process.env.PATH ?? "" }, timeout: 60_000 });
+  const lines = (r.stdout ?? "").split("\n").filter((l) => l !== "");
+  return { status: r.status, lines, shown: `exit ${r.status}: ${show(lines).slice(0, 600)}${r.stderr ? ` (stderr ${show(r.stderr.slice(0, 200))})` : ""}` };
+}
+// The installer's read: every profile the files define on, env files not resolved.
+function installerConfig(files, env = {}) {
+  const p = compose(files, ["config", "--profiles"], { env });
+  if (p.status !== 0) throw new Error(`config --profiles failed (exit ${p.status}): ${p.out.trim()}`);
+  const list = p.stdout.split("\n").map((s) => s.trim()).filter(Boolean).join(",");
+  const r = compose(files, ["config", "--format", "json", "--no-env-resolution"], { env: { ...env, COMPOSE_PROFILES: list } });
+  if (r.status !== 0) throw new Error(`config --no-env-resolution failed (exit ${r.status}): ${r.out.trim()}`);
+  return r.stdout;
+}
+const refusedOnly = (r) => r.status === 1 && r.lines.length > 0 && r.lines.every((l) => l.startsWith("G11_REFUSED ")) ? [] : [`not exit 1 with only G11_REFUSED lines: ${r.shown}`];
+try {
+  const r = rules(installerConfig([BASE, OVERLAY]));
+  row("G11", "the rules module's CLI prints G11_OK and exits 0 on the overlay's config, read as the installer reads it", r.status === 0 && same(r.lines, ["G11_OK"]) ? [] : [r.shown]);
+} catch (error) {
+  row("G11", "the rules module's CLI prints G11_OK and exits 0 on the overlay's config, read as the installer reads it", [`the config didn't resolve: ${error.message}`]);
+}
+try {
+  const d = mkdtempSync(join(WORK, "override."));
+  const f = join(d, "compose.override.yml");
+  writeFileSync(f, 'services:\n  gateway:\n    environment:\n      MINDSTONE_FIXTURE_OVERRIDE: "1"\n');
+  const text = installerConfig([BASE, f, OVERLAY, ...PROJECT_OVERLAYS], { MINDSTONE_PROJECT_DIR: PROJECT_DIR });
+  const r = rules(text);
+  row("G11", "the rules module's CLI prints G11_OK and exits 0 with a harmless compose.override.yml and the project overlays, in dc()'s order",
+    [!text.includes("MINDSTONE_FIXTURE_OVERRIDE") && "the override didn't reach the config", !(r.status === 0 && same(r.lines, ["G11_OK"])) && r.shown]);
+} catch (error) {
+  row("G11", "the rules module's CLI prints G11_OK and exits 0 with a harmless compose.override.yml and the project overlays, in dc()'s order", [`the config didn't resolve: ${error.message}`]);
+}
+{
+  const G9_LINE = "G11_REFUSED G9, nothing else reaches the engine, the host or the guard's and the manager's namespaces: ";
+  const want = ["console binds /var/run", "mongodb binds /", "meilisearch mounts volume hostrun, a bind of /run", "volume hostrun binds /run",
+    "ollama binds /run/containerd", "hostile is privileged", "hostile has devices", "hostile has cap_add", "hostile has network_mode: host"];
+  const r = hostileG9H ? rules(JSON.stringify(hostileG9H.config)) : undefined;
+  const g7 = r?.lines.find((l) => l.startsWith("G11_REFUSED G7, only sandbox-guard mounts the Docker socket or reaches the engine: it is mounted by "));
+  row("G11", "the rules module's CLI refuses the G9H fixture, naming each problem's service, and exits 1",
+    !r ? ["the G9H fixture didn't resolve"] : [...hostileG9H.problems, ...refusedOnly(r),
+      ...want.filter((w) => !r.lines.some((l) => l === `${G9_LINE}${w}` || l.startsWith(`${G9_LINE}${w} `))).map((w) => `no line for ${w}`),
+      !(g7 && ["console", "meilisearch", "mongodb", "ollama"].every((n) => g7.includes(`"${n}"`))) && `G7's line ${show(g7)} doesn't name console, meilisearch, mongodb and ollama`]);
+}
+{
+  const r = hostileG1 ? rules(JSON.stringify(hostileG1)) : undefined;
+  row("G11", "the rules module's CLI refuses an override that gives the gateway guard-socket, naming the gateway, and exits 1",
+    !r ? ["the G1N fixture didn't resolve"] : [...refusedOnly(r),
+      !r.lines.includes('G11_REFUSED G1, only sandbox-guard and sandbox-manager mount the guard-socket volume: it is mounted by ["gateway","sandbox-guard","sandbox-manager"]') && "no G1 line naming the gateway"]);
+}
+try {
+  const r = rules(JSON.stringify(load([BASE]).config));
+  row("G11", "the rules module's CLI refuses compose.yml alone, saying there is no sandbox-guard and no sandbox-manager service, and exits 1",
+    [...refusedOnly(r), ...[GUARD, MANAGER].filter((s) => !r.lines.includes(`G11_REFUSED the stack: there is no ${s} service (compose.agent-sandboxes.yml isn't among the files)`)).map((s) => `no line for ${s}`)]);
+} catch (error) {
+  row("G11", "the rules module's CLI refuses compose.yml alone, saying there is no sandbox-guard and no sandbox-manager service, and exits 1", [`compose.yml alone didn't resolve: ${error.message}`]);
+}
+for (const [what, input, line] of [
+  ["stdin that isn't JSON", "services: {}\n", /^G11_UNREADABLE the compose config on stdin isn't JSON \(.+\)$/],
+  ["empty stdin", "", /^G11_UNREADABLE the compose config on stdin isn't JSON \(.+\)$/],
+  ["JSON that isn't a compose config (no name)", '{"services":{}}', /^G11_UNREADABLE the JSON on stdin isn't a resolved compose config \(no name or services\)$/],
+  ["a JSON list", "[]", /^G11_UNREADABLE the JSON on stdin isn't a resolved compose config \(no name or services\)$/],
+]) {
+  const r = rules(input);
+  row("G11", `the rules module's CLI answers G11_UNREADABLE and exits 2 on ${what}`, r.status === 2 && r.lines.length === 1 && line.test(r.lines[0]) ? [] : [r.shown]);
 }
 
 // ---- The images: the volume roots (text checks of the Dockerfiles' RUN lines) ---------------------------------------

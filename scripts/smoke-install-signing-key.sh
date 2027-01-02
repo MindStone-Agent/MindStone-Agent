@@ -211,6 +211,10 @@ if [[ "$1" == "run" ]]; then
   [[ "$*" == *" --network none "* && "$*" == *" --entrypoint node "* && "$*" == *":/v:ro "* && "${@: -1}" == "-" ]] || { echo "stub: unexpected docker run: $*" >&2; exit 1; }
   vol=""; for a in "$@"; do case "${a}" in *:/v:ro) vol="${a%%:/v:ro}" ;; esac; done
   script="$(cat)"
+  # The same docker run also reads whether the volume holds a config (#396: install-stack.sh's fresh-install check, on
+  # every run that has no per-agent record), so the read of multiUser.enabled (USERS_AGENTS_JS, the only script that
+  # answers "off" for a missing config.json) is logged on its own line too, for the (flag) and (guard) rows.
+  [[ "${script}" != *'=== "ENOENT" ? "off"'* ]] || echo "users-agents read: docker $*" >>"${CALLS}"
   script="${script//\/v\//${VOLROOT}/${vol}/}"
   exec env -i PATH="${PATH}" node -e "${script}"
 fi
@@ -473,14 +477,17 @@ git show v0.3.9-beta:install-stack.sh >"${OLD_INSTALLER}"
 
 # --- Drivers ---------------------------------------------------------------------------------------------------------
 # run DIR PROJECT [ARGS...]: the installer with the stubs and no terminal; sets out and rc. EXTRA_PATH goes first.
+# This checkout's installer (and the copies made from it) gets --no-agent-sandboxes (#396, plan v2.2 2.24): signed
+# identity is what this smoke checks, on the shared stack. v0.3.9-beta's installer doesn't know the flag.
 run() {
-  local dir="$1" project="$2"; shift 2
+  local dir="$1" project="$2" agent_flag=(--no-agent-sandboxes); shift 2
+  [[ "${RUN_INSTALLER:-${INSTALLER}}" != "${OLD_INSTALLER}" ]] || agent_flag=()
   : >"${CALLS}"; : >"${USERS_DB}"
   rc=0
   : >"${INSTALLER_PID_FILE}"
   # Through launch.py: the installer with SIGINT at its default (not ignored, as a background job's is) and SIGHUP too
   # (not ignored, as under nohup), and its pid in INSTALLER_PID_FILE, so a stub can interrupt it.
-  out="$(PATH="${EXTRA_PATH:-}${EXTRA_PATH:+:}${STUB}:${PATH}" MINDSTONE_PROJECT="${project}" python3 "${TMP_DIR}/launch.py" bash "${RUN_INSTALLER:-${INSTALLER}}" --dir "${dir}" --without-updater --admin-email owner@example.com --console-port "${CPORT}" --gateway-port "${GPORT}" "$@" 2>&1 </dev/null)" || rc=$?
+  out="$(PATH="${EXTRA_PATH:-}${EXTRA_PATH:+:}${STUB}:${PATH}" MINDSTONE_PROJECT="${project}" python3 "${TMP_DIR}/launch.py" bash "${RUN_INSTALLER:-${INSTALLER}}" --dir "${dir}" --without-updater --admin-email owner@example.com --console-port "${CPORT}" --gateway-port "${GPORT}" ${agent_flag[@]+"${agent_flag[@]}"} "$@" 2>&1 </dev/null)" || rc=$?
   if [[ -n "${SMOKE_DEBUG:-}" ]]; then echo "--- run rc=${rc}"; printf '%s\n' "${out}" | tail -n 15; fi
 }
 cat >"${TMP_DIR}/launch.py" <<'PY'
@@ -891,9 +898,14 @@ touch "${GATEWAY_CHECK_FAIL}"
 run "${GW}" gwimgproj "${GW_ARGS[@]}"
 check "(unchecked) the gateway image check can't run, Users' agents on: refused, nothing stopped or started, all put back" '[[ "${rc}" != 0 && "${out}" == *"The MindStone-Agent image just built couldn'"'"'t be checked for signed identity (docker compose run gateway failed; see above), which Users'"'"' agents need."* && "${out}" != *"Signed identity: the gateway verifies"* ]] && no_stop_or_start && [[ "$(state_of "${GW}" gwimgproj)" == "${state_before}" ]]'
 # A first run into a new folder (no .env before it) whose stack volume exists: .env is put back empty (X13).
+# The stack's gateway image, by Compose's own name (the folder has no compose.yml yet to ask), is there too, so the
+# installer reads the volume's config and knows the install isn't a fresh one (#396, plan v2.2 2.24 C4): a fresh one
+# (no volume, or one it can't read) gets its per-agent record in .env before the copy a stop puts back.
 XE="${TMP_DIR}/empty-env-first"
 imgs_before="$(images_of gwimgproj)"
+cp "${IMAGES}" "${TMP_DIR}/images-before-xe"; echo gwimgproj-gateway >>"${IMAGES}"
 run "${XE}" gwimgproj --ref "${NEW_SHA}" --console-source "${CON_NEW}"
+cp "${TMP_DIR}/images-before-xe" "${IMAGES}"
 check "(unchecked) a first run into a new folder, refused after the build: .env put back empty, no compose.yml left, image ids as before" '[[ "${rc}" != 0 && -f "${XE}/.env" && ! -s "${XE}/.env" && ! -e "${XE}/compose.yml" && ! -e "${XE}/librechat.yaml" && "$(images_of gwimgproj)" == "${imgs_before}" ]]'
 printf '{"multiUser":{"enabled":false}}\n' >"${VOLROOT}/gwimgproj_gateway-runtime/data/config.json"
 run "${GW}" gwimgproj "${GW_ARGS[@]}"
@@ -1020,7 +1032,7 @@ printf '{not json\n' >"${FLAGCFG}"
 run "${OF}" olderflagproj --console-source "${CON_OLD}"
 check "(flag) a config.json that doesn't parse, a Console that can't sign: refused, naming the file, why, and both ways out" '[[ "${rc}" != 0 && "${out}" == *"${UNREADABLE}: it doesn'"'"'t parse as JSON. This Console can'"'"'t sign requests, which Users'"'"' agents need. Fix config.json (the gateway'"'"'s mindstone doctor names the problem"*"or install a Console release that signs (CONSOLE_REF), then re-run."* ]] && untouched'
 run "${OF}" olderflagproj --console-source "${CON_NEW}"
-check "(flag) a config.json that doesn't parse, a Console that signs: proceeds, and the flag is never read" '[[ "${rc}" == 0 ]] && ! grep -q "docker run --rm -i --network none" "${CALLS}"'
+check "(flag) a config.json that doesn't parse, a Console that signs: proceeds, and the flag is never read" '[[ "${rc}" == 0 ]] && ! grep -q "^users-agents read: " "${CALLS}"'
 rm -f "${FLAGCFG}"; mkdir -p "${FLAGCFG}"
 run "${OF}" olderflagproj --console-source "${CON_OLD}"
 check "(flag) a config.json that can't be opened (a folder), a Console that can't sign: refused, saying why" '[[ "${rc}" != 0 && "${out}" == *"${UNREADABLE}: it couldn'"'"'t be opened (EISDIR)."* ]] && untouched'
@@ -1030,7 +1042,7 @@ run "${OF}" olderflagproj --console-source "${CON_OLD}"
 check "(flag) no gateway image to read it with, a Console that can't sign: refused, saying why, untouched" '[[ "${rc}" != 0 && "${out}" == *"${UNREADABLE}: there is no gateway image to read it with."* ]] && untouched'
 echo "olderflagproj-gateway" >"${IMAGES}"
 run "${OF}" olderflagproj --console-source "${CON_OLD}"
-check "(flag) read with the image compose built (<project>-gateway) when no container has one: on, so refused with the lockout message" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && grep -q "docker run --rm -i --network none --entrypoint node -v olderflagproj_gateway-runtime:/v:ro olderflagproj-gateway -" "${CALLS}"'
+check "(flag) read with the image compose built (<project>-gateway) when no container has one: on, so refused with the lockout message" '[[ "${rc}" != 0 && "${out}" == *"${LOCKOUT_MSG}"* ]] && grep -qx "users-agents read: docker run --rm -i --network none --entrypoint node -v olderflagproj_gateway-runtime:/v:ro olderflagproj-gateway -" "${CALLS}"'
 echo gateway >"${IMAGES}"
 FV="${TMP_DIR}/fresh-older"
 run "${FV}" fresholderproj --source "${ROOT}" --console-source "${CON_OLD}"
@@ -1053,7 +1065,7 @@ printf '{"multiUser":{"enabled":true}}\n' >"${VOLROOT}/guardproj_gateway-runtime
 run "${GD}" guardproj --ref "${OLD_SHA}"
 check "(guard) Users' agents on, --ref to a gateway without the marker: refused, naming the setting, with no claim about that version" '[[ "${rc}" != 0 && "${out}" == *"predates signed identity (it has no deploy/markers/signed-identity-v1), which Users'"'"' agents need: install a version that has it, or turn multiUser.enabled off first."* && "${out}" != *"would let"* ]]'
 check "(guard) refused before anything changed: no build, .env and gateway.env as they were" '! grep -qE "compose.* (build|up)" "${CALLS}" && [[ "$(digest "${GD}/.env")" == "${env_before}" && "$(digest "${GD}/gateway.env")" == "${genv_before}" ]]'
-check "(guard) the flag was read from the install's volume with its gateway image, without network" 'grep -q "docker run --rm -i --network none --entrypoint node -v guardproj_gateway-runtime:/v:ro sha256:5ab1e -" "${CALLS}"'
+check "(guard) the flag was read from the install's volume with its gateway image, without network" 'grep -qx "users-agents read: docker run --rm -i --network none --entrypoint node -v guardproj_gateway-runtime:/v:ro sha256:5ab1e -" "${CALLS}"'
 MINDSTONE_REF="${OLD_SHA}" run "${GD}" guardproj
 check "(guard) the same with MINDSTONE_REF: refused" '[[ "${rc}" != 0 && "${out}" == *"multiUser.enabled"* ]] && ! grep -qE "compose.* (build|up)" "${CALLS}"'
 run "${GD}" guardproj --source "${OLD_CHECKOUT}"

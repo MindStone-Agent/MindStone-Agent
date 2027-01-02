@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Mutation check for the per-agent stack overlay (#396, S5a): each rule in deploy/docker/compose.agent-sandboxes.yml, the
-# images' volume roots and the gateway entrypoint's manager token is broken in a copy of the tree, and
+# images' volume roots, the gateway entrypoint's manager token and (S5b) the G11 rules module's CLI is broken in a copy of the tree, and
 # scripts/smoke-agent-sandbox-compose.sh must fail on the row named for that mutant (its FAIL text anywhere in the
 # smoke's output; a failure of some other row only is not a kill). Nothing is built: the smoke reads the files with
 # `docker compose config` and node. The working tree is never changed. One mutant at a time. No ports.
@@ -59,6 +59,12 @@ egress on sandbox-control|FAIL NET only the gateway and the manager are on sandb
 a wrong manager URL|FAIL GWENV the gateway's MINDSTONE_SANDBOX_MANAGER_URL and MINDSTONE_SANDBOX_MANAGER_TOKEN_FILE reach the manager and its token|deploy/docker/compose.agent-sandboxes.yml|      MINDSTONE_SANDBOX_MANAGER_URL: http://sandbox-manager:8091|      MINDSTONE_SANDBOX_MANAGER_URL: http://sandbox-manager:8092
 a default for a required variable|FAIL REQ config without MINDSTONE_SANDBOX_IMAGE fails with "run install-stack.sh --agent-sandboxes"|deploy/docker/compose.agent-sandboxes.yml|      MINDSTONE_SANDBOX_IMAGE: ${MINDSTONE_SANDBOX_IMAGE:?run install-stack.sh --agent-sandboxes}|      MINDSTONE_SANDBOX_IMAGE: ${MINDSTONE_SANDBOX_IMAGE:-mindstone-stack-sandbox:latest}
 the guard's install id under another name|FAIL LOAD the guard's and the manager's own config loaders read the resolved environments with no problems|deploy/docker/compose.agent-sandboxes.yml|      MINDSTONE_INSTALL_ID: ${MINDSTONE_INSTALL_ID:?run install-stack.sh --agent-sandboxes}|      MINDSTONE_STACK_INSTALL_ID: ${MINDSTONE_INSTALL_ID:?run install-stack.sh --agent-sandboxes}
+G11 prints G11_OK after a refusal|FAIL G11 the rules module's CLI refuses the G9H fixture, naming each problem's service, and exits 1|scripts/agent-sandbox-compose-rules.mjs|  if (problems.length > 0) process.exit(1);\n|
+G11 leaves G9 out|FAIL G11 the rules module's CLI refuses the G9H fixture, naming each problem's service, and exits 1|scripts/agent-sandbox-compose-rules.mjs|    ...checkG9(c).map((p) => `G9, nothing else reaches the engine, the host or the guard's and the manager's namespaces: ${p}`),\n|
+G11 leaves G1 out|FAIL G11 the rules module's CLI refuses an override that gives the gateway guard-socket, naming the gateway, and exits 1|scripts/agent-sandbox-compose-rules.mjs|    ...checkG1(c).map((p) => `G1, only sandbox-guard and sandbox-manager mount the guard-socket volume: it is ${p}`),\n|
+G11 takes a stack without the guard and the manager|FAIL G11 the rules module's CLI refuses compose.yml alone, saying there is no sandbox-guard and no sandbox-manager service, and exits 1|scripts/agent-sandbox-compose-rules.mjs|  const missing = [GUARD, MANAGER].filter(|  const missing = [].filter(
+G11 unreadable stdin exits 0|FAIL G11 the rules module's CLI answers G11_UNREADABLE and exits 2 on stdin that isn't JSON|scripts/agent-sandbox-compose-rules.mjs|    process.exit(2);\n  }\n  if (!config |    process.exit(0);\n  }\n  if (!config 
+G11 takes JSON with no project name|FAIL G11 the rules module's CLI answers G11_UNREADABLE and exits 2 on JSON that isn't a compose config (no name)|scripts/agent-sandbox-compose-rules.mjs| {PIPE}{PIPE} typeof config.name !== "string") {| ) {
 EOT
 
 # apply FILE FIND REPLACE: every edit of the mutant, in order; exit 3 when a text to find isn't there exactly once.
@@ -128,7 +134,8 @@ copy_tree() {
   # which read the contract's schemas).
   cp sandbox/control/Dockerfile.manager sandbox/control/*.mjs sandbox/control/*.json "${WORK}/tree/sandbox/control/"
   cp sandbox/egress/Dockerfile "${WORK}/tree/sandbox/egress/"
-  cp scripts/docker-gateway-entrypoint.sh scripts/smoke-agent-sandbox-compose.sh scripts/smoke-agent-sandbox-compose.mjs "${WORK}/tree/scripts/"
+  # The rules module (S5b): the smoke imports its rules and runs its CLI (the installer's G11 check).
+  cp scripts/docker-gateway-entrypoint.sh scripts/smoke-agent-sandbox-compose.sh scripts/smoke-agent-sandbox-compose.mjs scripts/agent-sandbox-compose-rules.mjs "${WORK}/tree/scripts/"
 }
 smoke_rc=0
 # 0 when the smoke passes, by its own pass line as well as its exit code. smoke_rc 2: skipped (no Docker Compose v2).

@@ -305,11 +305,14 @@ printf 'version: 1.2.8\n' >"${CON}/mindstone/librechat.yaml"
 printf 'CREDS_KEY=\nCREDS_IV=\nJWT_SECRET=\nJWT_REFRESH_SECRET=\nMINDSTONE_GATEWAY_TOKEN=\nMINDSTONE_ADMIN_TOKEN=\nMINDSTONE_IDENTITY_SIGNING_KEY=\n' >"${CON}/mindstone/.env.example"
 printf 'This release of the Console signs forwarded identity.\n' >"${CON}/packages/api/markers/signed-identity-signer-v1"
 # install DIR PROJECT ARGS...: the installer from TREE, building TREE and the Console checkout; sets out and rc.
+# --no-agent-sandboxes (#396, plan v2.2 2.24) on every run but an --uninstall (which takes no such flag): Users' agents
+# on the shared stack are what this smoke checks.
 install() {
-  local dir="$1" project="$2"; shift 2
+  local dir="$1" project="$2" agent_flag=(--no-agent-sandboxes) a; shift 2
+  for a in "$@"; do [[ "${a}" != --uninstall ]] || agent_flag=(); done
   : >"${CALLS}"; : >"${USERS_DB}"; : >"${INSTALL_OUT}"
   # Appended, as the stub's step markers are, so the file keeps the order things happened in.
-  PATH="${STUB}:${PATH}" MINDSTONE_PROJECT="${project}" bash "${TREE}/install-stack.sh" --dir "${dir}" --source "${TREE}" --console-source "${CON}" --without-updater --admin-email owner@example.com --console-port "${CPORT}" --gateway-port "${GPORT}" "$@" >>"${INSTALL_OUT}" 2>&1 </dev/null && rc=0 || rc=$?
+  PATH="${STUB}:${PATH}" MINDSTONE_PROJECT="${project}" bash "${TREE}/install-stack.sh" --dir "${dir}" --source "${TREE}" --console-source "${CON}" --without-updater --admin-email owner@example.com --console-port "${CPORT}" --gateway-port "${GPORT}" ${agent_flag[@]+"${agent_flag[@]}"} "$@" >>"${INSTALL_OUT}" 2>&1 </dev/null && rc=0 || rc=$?
   out="$(cat "${INSTALL_OUT}")"
 }
 started() { grep -qE "compose .* up( |$)" "${CALLS}"; }

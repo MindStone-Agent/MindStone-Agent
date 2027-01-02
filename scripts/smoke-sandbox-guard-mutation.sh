@@ -153,6 +153,7 @@ start takes any agent for the approved folder|FAIL GU14 start refuses the projec
 start takes any container the guard didn't just create|FAIL GU14 a container another guard process created is refused (start_not_allowed), nothing sent|sandbox/control/guard.mjs|      if (createdAt === undefined {PIPE}{PIPE} now() - createdAt > START_WITHIN_MS) throw|      if (false) throw
 start takes a container created long ago|FAIL GU14 a container created more than 10 minutes ago is refused (start_not_allowed), nothing sent|sandbox/control/guard.mjs|      if (createdAt === undefined {PIPE}{PIPE} now() - createdAt > START_WITHIN_MS) throw|      if (createdAt === undefined) throw
 start can start the same container twice|FAIL GU14 start twice: the second is refused (start_not_allowed), nothing sent|sandbox/control/guard.mjs|      unstarted.delete(container.engineId);\n      if (createdAt|      if (createdAt
+A1 the project_not_allowed text without --project-agent default|FAIL GU9 the project_not_allowed refusal says to re-run the installer with --project-agent default|sandbox/control/guard.mjs|"the project folder is mounted only for the agent the host approved (MINDSTONE_PROJECT_AGENT); if that agent is the default agent by another name, re-run the installer with --project-agent default"|"the project folder is mounted only for the agent the host approved"
 EOT
 
 killed=0

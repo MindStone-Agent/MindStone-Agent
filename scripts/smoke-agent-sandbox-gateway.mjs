@@ -51,14 +51,19 @@
 //         project:true and /workspace/project for default; helper project:false, its own folder, and its command
 //         succeeds; MINDSTONE_PROJECT_DIR alone gives every turn project:false (R29).
 //   ID    through installSandboxManagerClient and piSessionRunnerOptions: with routing.defaultAgentId main, a main turn
-//         uses default's sandbox, and MINDSTONE_PROJECT_AGENT=main makes it the project turn; an id that isn't a
-//         configured agent gets no sandbox tools (never the shared sandbox); a User store gets no per-agent sandbox.
+//         uses default's sandbox; MINDSTONE_PROJECT_AGENT=main, now the default agent's alias, gets no turn the project
+//         (A1: every ensure sends project false, the default agent's tools still work, doctor's sandbox.project warns to
+//         re-run the installer with --project-agent default); an id that isn't a configured agent gets no sandbox tools
+//         (never the shared sandbox); a User store gets no per-agent sandbox.
 //   DR3   the doctor sends no ensure by default and reports from the state file; with `live` it sends one, and none
 //         while shell tools are Off; a sandbox doctor's client (generation 0) started is removed by the gateway's next
 //         retain that doesn't keep it (and, as a control, one started from the clock is kept); the CLI's
 //         `mindstone doctor` without and with --sandbox-live (run as a child the smoke awaits, so the stub keeps serving),
 //         the same pin through the CLI, and --sandbox-live with shell tools Off.
 //   DR2   a state file whose last ensure was refused engine_unsupported fails sandbox.agents.
+//   DE    (the core doctor, S5b) sandbox.engine shows the installer's recorded verdict, accepted or refused with its
+//         reason, "as recorded at install" with its time; MINDSTONE_AGENT_SANDBOXES=1 with no manager address fails
+//         sandbox.manager (C3). NI also checks UP2's sandbox.agents line.
 //   DR1   400 with the right token and an empty body: pass; 401: fail; nothing listening: fail; the manager's address
 //         with a token file that can't be read: installed, sandbox.manager fails, gateway.inbound checked.
 //   EG    (doctor) sandbox.egress passes on a version 2 egress file and fails on a version 1 file; the manager's network
@@ -423,6 +428,27 @@ try {
     const report = core.getMindStoneDoctorReport({ env: { MINDSTONE_AGENT_RUNTIME_DIR: RUNTIME, PATH: process.env.PATH ?? "" }, inContainer: false, agentSandbox: notInstalled });
     const line = report.checks.find((entry) => entry.id === "sandbox.agents");
     check("NI", "the doctor's check reads \"Per-agent sandboxes: per-agent mode not installed\"", line?.title === "Per-agent sandboxes: per-agent mode not installed" && line.severity === "info", JSON.stringify(line));
+    // UP2 (S5b): the line says what installs them, and that Users' agents need them for sandboxed tools.
+    check("NI", "sandbox.agents says how to install per-agent sandboxes and that Users' agents need them for sandboxed tools", line?.detail === "per-agent sandboxes give each agent's shell tools a sandbox of its own, which Users' agents need for sandboxed tools: run the installer with --agent-sandboxes. Until then the owner's turns use the stack's shared sandbox, when the install has one", JSON.stringify(line));
+
+    // DE (S5b, plan v2.2 2.24 C3 and C5): the core doctor on what install-stack.sh passed the gateway through compose.yml.
+    const coreReport = (extra, agentSandbox = notInstalled) => core.getMindStoneDoctorReport({ env: { MINDSTONE_AGENT_RUNTIME_DIR: RUNTIME, PATH: process.env.PATH ?? "", ...extra }, inContainer: false, agentSandbox }).checks;
+    const RECORDED = "2027-01-01T12:34:56Z";
+    const ENGINE = { MINDSTONE_ENGINE_CLASS: "native-linux", MINDSTONE_ENGINE_VERSION: "27.3.1", MINDSTONE_ENGINE_API: "1.24-1.47", MINDSTONE_ENGINE_LIMITS: "memory=true,pids=true,cpu=true,swap=true", MINDSTONE_ENGINE_SECCOMP: "builtin", MINDSTONE_ENGINE_LSM: "apparmor", MINDSTONE_ENGINE_RECORDED_AT: RECORDED };
+    const engineDetail = "class native-linux; Docker 27.3.1; API 1.24-1.47; limits memory=true,pids=true,cpu=true,swap=true; seccomp builtin; LSM apparmor";
+    const accepted = coreReport({ ...ENGINE, MINDSTONE_ENGINE_VERDICT: "accepted" }).filter((entry) => entry.id === "sandbox.engine");
+    check("DE", "sandbox.engine shows an accepted engine \"as recorded at install\", with the time the installer recorded", accepted.length === 1 && accepted[0].severity === "info" && accepted[0].title === `The engine for per-agent sandboxes: accepted, as recorded at install, ${RECORDED}` && accepted[0].detail === engineDetail, JSON.stringify(accepted));
+    const REASON = "per-agent sandboxes haven't been tested on this engine yet";
+    const refused = coreReport({ ...ENGINE, MINDSTONE_ENGINE_CLASS: "vm", MINDSTONE_ENGINE_VERDICT: `refused:${REASON}` }).filter((entry) => entry.id === "sandbox.engine");
+    check("DE", "sandbox.engine shows a refused engine with its reason \"as recorded at install\", with the time the installer recorded", refused.length === 1 && refused[0].severity === "info" && refused[0].title === `The engine for per-agent sandboxes: refused (${REASON}), as recorded at install, ${RECORDED}` && refused[0].detail === engineDetail.replace("class native-linux", "class vm"), JSON.stringify(refused));
+    const unrecorded = coreReport({}).filter((entry) => entry.id === "sandbox.engine");
+    check("DE", "control: with no recorded verdict there is no sandbox.engine line", unrecorded.length === 0, JSON.stringify(unrecorded));
+    const C3_TITLE = "Per-agent sandboxes are installed (MINDSTONE_AGENT_SANDBOXES=1), but the gateway has no sandbox manager address: the stack was started without compose.agent-sandboxes.yml, so no agent's sandbox can start";
+    const started = coreReport({ MINDSTONE_AGENT_SANDBOXES: "1" }).filter((entry) => entry.id === "sandbox.manager");
+    check("DE", "MINDSTONE_AGENT_SANDBOXES=1 with no manager address fails sandbox.manager (the stack started without the overlay)", started.length === 1 && started[0].severity === "fail" && started[0].title === C3_TITLE && String(started[0].detail).includes("COMPOSE_FILE in .env"), JSON.stringify(started));
+    const withManager = coreReport({ MINDSTONE_AGENT_SANDBOXES: "1", MINDSTONE_SANDBOX_MANAGER_URL: stub.url }).filter((entry) => entry.id === "sandbox.manager" && entry.severity === "fail");
+    const shared = coreReport({}).filter((entry) => entry.id === "sandbox.manager" && entry.severity === "fail");
+    check("DE", "control: with the manager's address, or without MINDSTONE_AGENT_SANDBOXES=1, sandbox.manager doesn't fail", withManager.length === 0 && shared.length === 0, JSON.stringify({ withManager, shared }));
   });
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -1061,13 +1087,26 @@ try {
       const mark = stub.calls.length;
       const M = turn("main", "agent:main:alias", { label: "id-main" });
       const D = turn("default", "agent:default:alias", { label: "id-default" });
-      // The exec server has no project mounted, so these commands may be refused; the ensures are what is read.
-      await run(M.tools.bash, { command: "true" });
-      await run(D.tools.bash, { command: "true" });
+      // Neither turn is the project turn (A1, below), so each command runs in its conversation folder and succeeds.
+      const rm = await run(M.tools.bash, { command: "true" });
+      const rd = await run(D.tools.bash, { command: "true" });
       const ids = ensuresSince(mark).map((c) => c.id);
       check("ID", "with routing.defaultAgentId main, a turn whose store agentId is main uses default's sandbox (the same as a default turn)", Boolean(M.tools.bash && D.tools.bash) && ids.length === 2 && ids.every((id) => id === CA_DEFAULT), JSON.stringify({ ids, main: CA_MAIN, error: String(M.error ?? D.error ?? "") }));
-      // MINDSTONE_PROJECT_AGENT=main (with a project folder): the alias names default, so main's turn is the project turn.
-      check("ID", "with MINDSTONE_PROJECT_AGENT=main and a project folder, main's turn is the project agent's turn", M.sandbox?.project === true && ensuresSince(mark)[0]?.body.project === true, JSON.stringify({ project: M.sandbox?.project, sent: ensuresSince(mark).map((c) => [c.id, c.body.project]) }));
+      // A1 (plan v2.2 2.24): MINDSTONE_PROJECT_AGENT=main, which is now the default agent's alias. The guard and the
+      // manager approved the name the installer wrote (main), and the gateway names the alias's sandbox default, so no
+      // sandbox it asks for may have the folder: no turn is sent with project true (fail closed), and the default agent's
+      // tools still work, in its own sandbox with no project mount. The installer's --project-agent keeps the alias as
+      // default; doctor's DR3 says to re-run it.
+      const sent = ensuresSince(mark);
+      const idExecs = execCalls.filter((call) => (call.label === "id-main" || call.label === "id-default") && call.path === "/v1/exec");
+      check("ID", "with MINDSTONE_PROJECT_AGENT=main (the default agent's alias) and a project folder, no turn is sent with project:true, and the default agent's tools still work without the folder",
+        M.sandbox?.project === undefined && D.sandbox?.project === undefined && sent.length === 2 && sent.every((c) => c.body.project === false && c.answer?.[0] === 200)
+          && rm.ok && rm.text.endsWith("[exit 0]") && rd.ok && rd.text.endsWith("[exit 0]")
+          && ["id-main", "id-default"].every((label) => idExecs.some((call) => call.label === label)) && idExecs.every((call) => call.body?.cwd !== gw.SANDBOX_PROJECT_ROOT && !String(call.body?.cwd ?? "").startsWith(`${gw.SANDBOX_PROJECT_ROOT}/`)),
+        JSON.stringify({ project: [M.sandbox?.project, D.sandbox?.project], sent: sent.map((c) => [c.id, c.body.project, c.answer?.[0]]), runs: [rm.text, rd.text], cwd: idExecs.map((call) => call.body?.cwd) }));
+      const alias = checkOf(await doctor({ MINDSTONE_PROJECT_DIR: PROJECT_DIR, MINDSTONE_PROJECT_AGENT: "main" }), "sandbox.project");
+      check("ID", "with MINDSTONE_PROJECT_AGENT=main (the default agent's alias), doctor's sandbox.project warns to re-run the installer with --project-agent default",
+        alias?.severity === "warn" && alias.title === "The project agent is now the default agent's alias: re-run the installer with --project-agent default", JSON.stringify(alias));
       M.end();
       D.end();
       await settle();

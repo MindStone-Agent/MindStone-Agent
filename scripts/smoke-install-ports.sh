@@ -163,12 +163,13 @@ open(rcfile, "w").write(str(os.waitstatus_to_exitcode(status)))
 EOF
 
 SHA=1111111111111111111111111111111111111111
+# Every run passes --no-agent-sandboxes (#396, plan v2.2 2.24): the ports are what this smoke checks, on the shared stack.
 # run MODE DIR [ANSWERS_FILE] -- INSTALLER ARGS...: sets out and rc.
 run() {
   local mode="$1" dir="$2" answers="$3"; shift 4
   : >"${CALLS}"
   PATH="${STUB}:${PATH}" MINDSTONE_PROJECT=portsproj python3 "${TMP_DIR}/drive.py" "${mode}" "${TMP_DIR}/out" "${TMP_DIR}/rc" "${answers}" \
-    bash "${INSTALLER}" --dir "${dir}" --source "${ROOT}" --console-source "${CON}" --ref "${SHA}" --without-updater --admin-email owner@example.com "$@" || true
+    bash "${INSTALLER}" --dir "${dir}" --source "${ROOT}" --console-source "${CON}" --ref "${SHA}" --without-updater --no-agent-sandboxes --admin-email owner@example.com "$@" || true
   out="$(cat "${TMP_DIR}/out")"; rc="$(cat "${TMP_DIR}/rc")"
   if [[ -n "${SMOKE_DEBUG:-}" ]]; then echo "--- run ${mode} rc=${rc} 3080:$(in_use 3080 && echo busy || echo free)"; printf '%s\n' "${out}" | head -n 8; fi
 }
@@ -230,10 +231,10 @@ check "(b) the same port for both is refused, naming a flag" '[[ "${rc}" != 0 &&
 
 # Checked first (Done-when 2): on the GitHub path (no --source, no --ref) a busy port stops the run before the
 # ref is looked up, and at a terminal before the admin is asked for anything.
-CONSOLE_PORT=3080 run_plain notty "${NONE}" -- --dir "${TMP_DIR}/b-github" --without-updater --admin-email owner@example.com
+CONSOLE_PORT=3080 run_plain notty "${NONE}" -- --dir "${TMP_DIR}/b-github" --without-updater --no-agent-sandboxes --admin-email owner@example.com
 check "(b) GitHub path: a busy CONSOLE_PORT stops before any ref lookup, clone or folder" '[[ "${rc}" != 0 && "${out}" == *"(CONSOLE_PORT)"* && ! -e "${TMP_DIR}/b-github" ]] && ! grep -qE "ls-remote|clone|^curl " "${CALLS}"'
 # (local sources and a full ref, so no lookup comes first: only the admin's questions can tell when the port was checked)
-CONSOLE_PORT=3080 run_plain tty "${NONE}" -- --dir "${TMP_DIR}/b-tty" --source "${ROOT}" --console-source "${CON}" --ref "${SHA}" --without-updater
+CONSOLE_PORT=3080 run_plain tty "${NONE}" -- --dir "${TMP_DIR}/b-tty" --source "${ROOT}" --console-source "${CON}" --ref "${SHA}" --without-updater --no-agent-sandboxes
 check "(b) at a terminal with no --admin-email: a busy CONSOLE_PORT stops before the admin is asked" '[[ "${rc}" != 0 && "${out}" == *"(CONSOLE_PORT)"* && "${out}" != *"Email:"* && ! -e "${TMP_DIR}/b-tty" ]] && ! grep -qE "ls-remote|clone|^curl " "${CALLS}"'
 run notty "${TMP_DIR}/b-big" "${NONE}" -- --console-port 18446744073709555616
 check "(b) a port number with too many digits is refused, naming the flag, not wrapped to 4000" '[[ "${rc}" != 0 && "${out}" == *"Not a port number: 18446744073709555616 (--console-port)"* && ! -e "${TMP_DIR}/b-big" ]]'

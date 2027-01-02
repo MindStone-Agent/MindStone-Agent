@@ -304,7 +304,8 @@ EOF
 
 SHA=1111111111111111111111111111111111111111
 ELSEWHERE="${TMP_DIR}/elsewhere"; mkdir -p "${ELSEWHERE}"
-# run_install MODE CWD [NAME=VALUE ...] -- ARGS...: one installer run; sets out and rc.
+# run_install MODE CWD [NAME=VALUE ...] -- ARGS...: one installer run; sets out and rc. Every run passes
+# --no-agent-sandboxes (#396, plan v2.2 2.24): the compose project name is what this smoke checks, on the shared stack.
 #   MODE file: bash <installer> ARGS. MODE pipe: the installer on stdin, as curl | bash -s -- ARGS.
 #   MODE tty: bash <installer> ARGS at a terminal, with ${TTY_ANSWERS} typed ahead and no --admin-email,
 #   so the installer would ask for the admin's details.
@@ -319,7 +320,7 @@ run_install() {
   if [[ "${mode}" == tty ]]; then driver="${TMP_DIR}/drive-tty.py"; stdin="${TTY_ANSWERS}"; admin=(); fi
   : >"${CALLS}"
   perl -e 'alarm 180; exec @ARGV' env PATH="${STUB}:${PATH}" ${envs[@]+"${envs[@]}"} python3 "${driver}" "${TMP_DIR}/out" "${TMP_DIR}/rc" "${cwd}" "${stdin}" \
-    "${cmd[@]}" --source "${ROOT}" --console-source "${CON}" --ref "${SHA}" --without-updater ${admin[@]+"${admin[@]}"} "$@" || true
+    "${cmd[@]}" --source "${ROOT}" --console-source "${CON}" --ref "${SHA}" --without-updater --no-agent-sandboxes ${admin[@]+"${admin[@]}"} "$@" || true
   out="$(cat "${TMP_DIR}/out" 2>/dev/null || true)"; rc="$(cat "${TMP_DIR}/rc" 2>/dev/null || echo 999)"
   # A run that broke (bash's own error, not the installer's) is reported: the mutation harness counts
   # no kill from it.

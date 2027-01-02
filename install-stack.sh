@@ -183,7 +183,7 @@ rollback_refused_build() {
     fi
   done <<<"${ROLLBACK_IMAGES}"
   if put_back_files && [[ -z "${images_failed}" ]]; then
-    printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was stopped or started: the stack's images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run." >&2
+    printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was stopped or started: the stack's images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run${AGENT_FRESH_KEPT}." >&2
   fi
 }
 # A run that stops after the stack's files are fetched and before the build (#590): the files only. Nothing was built.
@@ -191,7 +191,7 @@ rollback_refused_build() {
 rollback_fetched_files() {
   ROLLBACK_FILES_ARMED=""
   if put_back_files; then
-    printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was built, stopped or started: .env, compose.yml, librechat.yaml and console.env.example are as they were before this run." >&2
+    printf '\033[38;5;214m[MindStone]\033[0m %s\n' "Nothing was built, stopped or started: .env, compose.yml, librechat.yaml and console.env.example are as they were before this run${AGENT_FRESH_KEPT}." >&2
   fi
 }
 # .env and the files the run downloaded, from the copies main saved (byte for byte, with their modes, whatever the
@@ -1916,6 +1916,7 @@ AGENT_SANDBOX_OVERLAY="compose.agent-sandboxes.yml"
 # A fresh install's decision (per-agent or shared), kept in .env until the install completes once (plan v2.2 2.24 C4), so
 # a fresh run that stops re-runs with the same decision even when the gateway's volume holds a config by then.
 AGENT_SANDBOXES_FRESH_KEY="MINDSTONE_AGENT_SANDBOXES_FRESH"
+AGENT_FRESH_KEPT=""
 # The engine verdict (2.24 C5): written on every run, in both modes, and passed to the gateway, whose doctor shows it
 # "as recorded at install".
 ENGINE_VERDICT_KEYS=(MINDSTONE_ENGINE_CLASS MINDSTONE_ENGINE_VERDICT MINDSTONE_ENGINE_VERSION MINDSTONE_ENGINE_API MINDSTONE_ENGINE_LIMITS MINDSTONE_ENGINE_SECCOMP MINDSTONE_ENGINE_LSM MINDSTONE_ENGINE_RECORDED_AT)
@@ -2630,7 +2631,9 @@ MSG
     [[ "${agent_mode}" != per-agent ]] || agent_install_id="${agent_install_id:-$(random_hex 16)}"
   fi
   [[ -z "${agent_note}" ]] || warn "Per-agent sandboxes aren't set up, so this install uses the shared sandbox: ${agent_note}."
-  [[ -z "${agent_fresh}" ]] || agent_fresh_record="${agent_mode}"
+  # Only a per-agent decision is recorded: a re-run without a record comes to shared by itself (an existing install stays
+  # as it is, and unknown is shared), so a shared run writes nothing and clears an earlier record (2.24 C4).
+  [[ -z "${agent_fresh}" || "${agent_mode}" != per-agent ]] || agent_fresh_record=per-agent
   # --project-agent (2.24 A1, D5): with a project folder and per-agent sandboxes; an id .env can carry; the default agent's
   # alias is kept as default, the name the gateway gives its sandbox. Without the flag: .env's, else default.
   if [[ -n "${arg_project_agent}" ]]; then
@@ -2949,7 +2952,12 @@ MSG
   chmod 600 "${ENV_FILE}"
   # A fresh install's per-agent decision (#396, 2.24 C4), before .env is copied for a rollback below: a run that stops
   # puts .env back with it, so the next run decides the same way.
-  [[ -z "${agent_fresh_record}" ]] || env_set "${ENV_FILE}" "${AGENT_SANDBOXES_FRESH_KEY}" <<<"${agent_fresh_record}"
+  if [[ -n "${agent_fresh_record}" ]]; then
+    env_set "${ENV_FILE}" "${AGENT_SANDBOXES_FRESH_KEY}" <<<"${agent_fresh_record}"
+    AGENT_FRESH_KEPT=" (except ${AGENT_SANDBOXES_FRESH_KEY}=per-agent, kept in .env so the next run sets up the same)"
+  elif [[ -n "${agent_fresh_prev}" ]]; then
+    env_unset "${ENV_FILE}" "${AGENT_SANDBOXES_FRESH_KEY}"
+  fi
   # The project folder's approval as it was before this run (option (b), 2.24 D4).
   local agent_approval_before
   agent_approval_before="$(agent_approval "${ENV_FILE}")"

@@ -245,6 +245,8 @@ try {
     check("GU9", "project for a ua- id is refused", uaProject.answer.error === "project_not_allowed", JSON.stringify(uaProject.answer));
     const caProject = await env.call({ call: "createContainer", id: configuredAgentSandboxId("reviewer"), spec: spec(PA_LIMITS, true) });
     check("GU9", "project for a second ca- id is refused", caProject.answer.error === "project_not_allowed", JSON.stringify(caProject.answer));
+    // A1 (#396 S5b): the refusal says what to do when the approved agent is the default agent by another name.
+    check("GU9", "the project_not_allowed refusal says to re-run the installer with --project-agent default", caProject.answer.detail === "the project folder is mounted only for the agent the host approved (MINDSTONE_PROJECT_AGENT); if that agent is the default agent by another name, re-run the installer with --project-agent default", JSON.stringify(caProject.answer));
     check("GU9", "neither reached the engine", mutating(env.stub, before).length === 0, mutating(env.stub, before).join(", "));
 
     // --- GU16: remove stops, disconnects both, deletes the container, then the network. ---

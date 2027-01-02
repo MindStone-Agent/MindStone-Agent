@@ -84,6 +84,8 @@ tree_hash() {
 }
 # The install folder's project files and .env, as one fingerprint.
 files_hash() { local f; for f in .env compose.yml compose.project.yml compose.project-caseless.yml; do printf '%s %s\n' "${f}" "$( [[ -f "$1/${f}" ]] && sha <"$1/${f}" || echo none)"; done | sha; }
+# The install folder's project files alone, without .env.
+project_files_hash() { local f; for f in compose.yml compose.project.yml compose.project-caseless.yml; do printf '%s %s\n' "${f}" "$( [[ -f "$1/${f}" ]] && sha <"$1/${f}" || echo none)"; done | sha; }
 value() { awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); print }' "$1/.env"; }
 
 # --- Stand-ins ---------------------------------------------------------------------------------------------------------
@@ -156,7 +158,21 @@ case "$*" in
   # STUB_IMAGE_INSPECT_FAILS=1: the daemon doesn't answer an image read (an error other than "No such image").
   "image inspect "*) [[ -z "${STUB_IMAGE_INSPECT_FAILS:-}" ]] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; } ;;
   "compose version --short") echo 2.33.1 ;;
-  "volume inspect "*) exit 1 ;;
+  # A project whose stack was started (compose up) has its gateway's volume, with a config in it, and an image its
+  # gateway container runs (#396: the installer reads the volume to tell a fresh install from a kept one, and a kept
+  # one gets no per-agent record in .env). The reads of the volume run with that image; each answers by its script.
+  "volume inspect "*) v="${*: -1}"; [[ -e "$(dirname "${CALLS}")/started-${v%_gateway-runtime}" ]]; exit $? ;;
+  "compose --project-directory "*" images -q gateway")
+    [[ ! -e "$(dirname "${CALLS}")/started-$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "$3/.env" | tail -n 1)" ]] || echo sha256:5a1e0f
+    exit 0 ;;
+  "compose --project-directory "*" up "*) : >"$(dirname "${CALLS}")/started-$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "$3/.env" | tail -n 1)" ;;
+  "run --rm -i --network none --entrypoint node "*)
+    script="$(cat)"
+    case "${script}" in
+      *'lstatSync("/v/data/config.json")'*) echo present ;;
+      *'=== "ENOENT" ? "off"'*) echo off ;;
+    esac
+    exit 0 ;;
   ps\ *) : ;;
   *" run --rm --no-deps -T --entrypoint node console -") echo NO_SIGNER ;;
   *" run --rm --no-deps -T --entrypoint node gateway -") echo HAS_VERIFIER ;;
@@ -262,12 +278,15 @@ CASELESS=""; [[ -e "${GAME}/.GIT" && "${GAME}/.GIT" -ef "${GAME}/.git" ]] && CAS
 owner() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >>"${FAKE_OWNERS}"; }
 
 SHA=1111111111111111111111111111111111111111
-# run DIR [ARGS...]: the installer on DIR, stubs first on PATH; sets out and rc.
+# run DIR [ARGS...]: the installer on DIR, stubs first on PATH; sets out and rc. --no-agent-sandboxes (#396, plan v2.2
+# 2.24) on every run but an --uninstall (which takes no such flag): the shared sandbox's project folder is what this
+# smoke checks.
 run() {
-  local dir="$1"; shift
+  local dir="$1" agent_flag=(--no-agent-sandboxes) a; shift
+  for a in "$@"; do [[ "${a}" != --uninstall ]] || agent_flag=(); done
   : >"${CALLS}"
   rc=0
-  out="$(PATH="${STUB}:${ACCT}:${PATH}" bash "${INSTALLER}" --dir "${dir}" --source "${ROOT}" --console-source "${CON}" --ref "${SHA}" --without-updater --admin-email owner@example.com --console-port "${CPORT}" --gateway-port "${GPORT}" "$@" </dev/null 2>&1)" || rc=$?
+  out="$(PATH="${STUB}:${ACCT}:${PATH}" bash "${INSTALLER}" --dir "${dir}" --source "${ROOT}" --console-source "${CON}" --ref "${SHA}" --without-updater --admin-email owner@example.com --console-port "${CPORT}" --gateway-port "${GPORT}" ${agent_flag[@]+"${agent_flag[@]}"} "$@" </dev/null 2>&1)" || rc=$?
 }
 S="${PARENT}/stacks"; mkdir -p "${S}"
 
@@ -323,20 +342,27 @@ rm -f "${A}/compose.override.yml"
 echo "== (P5) a bare re-run keeps everything =="
 run "${A}"
 kept="$(files_hash "${A}")"
+cp "${A}/.env" "${TMP_DIR}/kept.env"; kept_project="$(project_files_hash "${A}")"
 run "${A}"
 check "(P5) a bare re-run keeps .env and the project files byte for byte" '[[ "${rc}" == 0 && "$(files_hash "${A}")" == "${kept}" ]]'
 check "(P5) and says the folder again" '[[ "${out}" == *"Project folder: ${GAME}"* ]]'
 # The host updater runs the installer with --dir, --ref and --console-ref only (deploy/updater/mindstone-updater.sh):
-# the real installer, run that way, keeps the folder.
+# the real installer, run that way, keeps the folder. Without --no-agent-sandboxes that run records the engine's verdict
+# in .env (#396, plan v2.2 2.24 C5: every run but a --no-agent-sandboxes one), and nothing else changes: .env is the
+# kept one plus exactly those eight keys (the time among them, so not compared byte for byte), and it sets up no
+# per-agent sandboxes (an update never does).
 : >"${CALLS}"; rc=0
 out="$(PATH="${STUB}:${ACCT}:${PATH}" MINDSTONE_UPDATER_RUNNING=1 bash "${INSTALLER}" --dir "${A}" --ref "${SHA}" --console-ref main </dev/null 2>&1)" || rc=$?
-check "(P5b) run as the host updater runs it (--dir, --ref, --console-ref), the installer keeps the folder and its files" '[[ "${rc}" == 0 && "$(files_hash "${A}")" == "${kept}" ]] && grep "^docker compose --project-directory " "${CALLS}" | grep -q "compose.project.yml"'
+VERDICT_KEYS='^MINDSTONE_ENGINE_(CLASS|VERDICT|VERSION|API|LIMITS|SECCOMP|LSM|RECORDED_AT)='
+check "(P5b) run as the host updater runs it (--dir, --ref, --console-ref), the installer keeps the folder and its files" '[[ "${rc}" == 0 && "$(project_files_hash "${A}")" == "${kept_project}" ]] && grep -vE "${VERDICT_KEYS}" "${A}/.env" | cmp -s - "${TMP_DIR}/kept.env" && [[ "$(grep -cE "${VERDICT_KEYS}" "${A}/.env")" == 8 ]] && ! grep -qE "${VERDICT_KEYS}" "${TMP_DIR}/kept.env" && grep "^docker compose --project-directory " "${CALLS}" | grep -q "compose.project.yml"'
 
 echo "== (P16) a stop after the fetch and before the build puts the project's .env keys and files back =="
 # The run changes the project keys in .env (another folder, then none) and the project files, then stops at the image
 # read, after the fetch: .env and the project files must be byte for byte as before the run.
 GAME16="${P}/game16"; mkrepo "${GAME16}"
 PB_LINE="Nothing was built, stopped or started: .env, compose.yml, librechat.yaml and console.env.example are as they were before this run."
+# Before these runs: as P5b left them, the engine's verdict keys in .env included (#396).
+kept="$(files_hash "${A}")"
 for leg in "another folder:--project ${GAME16}" "no folder:--no-project"; do
   label="${leg%%:*}"; read -r -a leg_args <<<"${leg#*:}"
   STUB_IMAGE_INSPECT_FAILS=1 run "${A}" "${leg_args[@]}"
