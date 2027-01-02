@@ -176,6 +176,8 @@ try {
   none = load([BASE, OVERLAY], { profiles: "none" });
 } catch (error) {
   console.log(`FAIL CONFIG compose.yml with compose.agent-sandboxes.yml resolves: ${error.message}`);
+  // Nothing after this can run, so it stops here, once stdout has written everything before it (see the end).
+  await new Promise((resolve) => process.stdout.write("", resolve));
   process.exit(1);
 }
 const c = all.config;
@@ -880,8 +882,11 @@ row("ENTRY", "the entrypoint writes the manager's token 0640 in a 0750 folder, g
     !(block.includes("const gid = process.getgid();") && block.includes("fs.chownSync(target, -1, gid)")) && "the group isn't set to the gateway's gid",
     modes.some((m) => m !== "0o640" && m !== "0o750") && `other modes in the block: ${show(modes)}`]);
 
+// The exit code is set, not forced: process.exit() drops what is still queued for a piped stdout (the wrapper reads it
+// through $(...)), which cut a long failing run off before its rows and this end line.
 if (failed > 0) {
   console.log(`${failed} row(s) failed.`);
-  process.exit(1);
+  process.exitCode = 1;
+} else {
+  console.log("PASS: the per-agent stack overlay keeps the guard's socket to the guard and the manager, the Docker socket to the guard, and the images and the entrypoint make what it mounts (#396 S5a)");
 }
-console.log("PASS: the per-agent stack overlay keeps the guard's socket to the guard and the manager, the Docker socket to the guard, and the images and the entrypoint make what it mounts (#396 S5a)");
