@@ -113,15 +113,15 @@ mutant "the --users-agents state read before G11 names the override's gateway im
   '"$(DC_NO_OVERRIDE="${agent_pre_g11}" gateway_config_state)" == "present"' '"$(gateway_config_state)" == "present"'
 # --- compose.override.yml with per-agent sandboxes (OVR) --------------------------------------------------------------
 mutant "the override's refusal deleted" "FAIL OVR a per-agent re-run (the stored key) with a compose.override.yml: refused with the exact text, rc non-zero, .env byte for byte, nothing built, and no docker compose call reads the override" "${I}" \
-  $'      [[ -z "${agent_required}" ]] || fail "${AGENT_OVERRIDE_REFUSED} Nothing was changed."\n' ''
+  $'      [[ -z "${agent_required}" && "${agent_stored}" != 1 ]] || fail "${AGENT_OVERRIDE_REFUSED} Nothing was changed."\n' ''
 mutant "the override's refusal after the build rollback's reads" "FAIL OVR a per-agent re-run (the stored key) with a compose.override.yml: refused with the exact text, rc non-zero, .env byte for byte, nothing built, and no docker compose call reads the override" "${I}" \
-  $'    if [[ -e "${INSTALL_DIR}/compose.override.yml" || -L "${INSTALL_DIR}/compose.override.yml" ]]; then\n      [[ -z "${agent_required}" ]] || fail "${AGENT_OVERRIDE_REFUSED} Nothing was changed."\n' \
+  $'    if [[ -e "${INSTALL_DIR}/compose.override.yml" || -L "${INSTALL_DIR}/compose.override.yml" ]]; then\n      [[ -z "${agent_required}" && "${agent_stored}" != 1 ]] || fail "${AGENT_OVERRIDE_REFUSED} Nothing was changed."\n' \
   $'    if [[ -z "${agent_required}" ]] && [[ -e "${INSTALL_DIR}/compose.override.yml" || -L "${INSTALL_DIR}/compose.override.yml" ]]; then\n' \
   '    DC_NO_OVERRIDE=1 dc build gateway ||' \
   $'    [[ ! -e "${INSTALL_DIR}/compose.override.yml" || -z "${agent_required}" ]] || fail "${AGENT_OVERRIDE_REFUSED} Nothing was changed."\n    DC_NO_OVERRIDE=1 dc build gateway ||'
 mutant "a link as compose.override.yml not refused" "FAIL OVR a per-agent re-run with compose.override.yml a link to nothing: refused with the exact text, .env byte for byte, nothing built" "${I}" \
   ' || -L "${INSTALL_DIR}/compose.override.yml" ]]; then' ' ]]; then'
-mutant "a fresh default with an override set up per-agent" "FAIL OVR a fresh install's default with a compose.override.yml already there: the shared sandbox, with the exact warning, the override in every compose call, MINDSTONE_AGENT_SANDBOXES not written and nothing recorded" "${I}" \
+mutant "a fresh default with an override set up per-agent" "FAIL OVR a fresh install's default with a compose.override.yml already there: the shared sandbox, with the exact warning, the override in every compose call, MINDSTONE_AGENT_SANDBOXES not written" "${I}" \
   '      agent_problem="there is a compose.override.yml here' '      : "there is a compose.override.yml here'
 mutant "the stored key with an override falls back to shared" "FAIL OVR the updater's run (the stored key) on a per-agent install with a compose.override.yml added since: refused with the exact text, .env byte for byte, nothing built, no compose call reads the override" "${I}" \
   '    agent_mode=per-agent; agent_required="MINDSTONE_AGENT_SANDBOXES=1 in ${ENV_FILE}, from an earlier run"' '    agent_mode=per-agent; agent_required=""'
@@ -256,9 +256,9 @@ mutant "a shared sandbox that can't be removed only warned about" "FAIL IN7 the 
 mutant "the notice calls the guard not root" "FAIL UP3 a fresh default says what per-agent sandboxes change, before the build" "${I}" \
   $'The engine guard runs as uid ${AGENT_GUARD_UID} in the Docker socket\'s group (${AGENT_DOCKER_SOCKET_GID}), which gives it"' $'The engine guard runs as uid ${AGENT_GUARD_UID} (not root), in the Docker socket\'s group (${AGENT_DOCKER_SOCKET_GID})."'
 mutant "the per-agent Customise lines left out" "FAIL C3 the per-agent summary's Customise lines say compose.override.yml isn't used with per-agent sandboxes, word for word" "${I}" \
-  $'  [[ "${agent_mode}" != per-agent ]] || cat <<MSG\n              With per-agent sandboxes' $'  [[ "${agent_mode}" == per-agent ]] || cat <<MSG\n              With per-agent sandboxes'
+  $'  # run while one exists, so per-agent mode never tells you to put changes there.\n  if [[ "${agent_mode}" == per-agent ]]; then' $'  # run while one exists, so per-agent mode never tells you to put changes there.\n  if false; then'
 mutant "the per-agent Customise lines in shared mode too" "FAIL C3 the shared summary's Customise line, word for word, without the per-agent lines" "${I}" \
-  $'  [[ "${agent_mode}" != per-agent ]] || cat <<MSG\n              With per-agent sandboxes' $'  cat <<MSG\n              With per-agent sandboxes'
+  $'  # run while one exists, so per-agent mode never tells you to put changes there.\n  if [[ "${agent_mode}" == per-agent ]]; then' $'  # run while one exists, so per-agent mode never tells you to put changes there.\n  if true; then'
 mutant "the verdict never written" "FAIL C5 the next run of the shared install records the engine verdict (accepted)" "${I}" \
   $'  if [[ "${agent_off_flag}" == 1 ]]; then\n    for agent_key in "${ENGINE_VERDICT_KEYS[@]}"; do env_unset' $'  if true; then\n    for agent_key in "${ENGINE_VERDICT_KEYS[@]}"; do env_unset'
 

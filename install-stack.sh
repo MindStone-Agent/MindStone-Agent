@@ -2360,7 +2360,7 @@ agent_compose_check() {
     esac
   done <<<"${out}"
   if [[ -n "${refused}" ]]; then
-    fail "Per-agent sandboxes: the stack's compose files break the engine guard's boundary, so nothing was built or started (G11): ${refused}. Take that out of the file or the .env value that adds it and run this again; anything else needs --no-agent-sandboxes."
+    fail "Per-agent sandboxes: the stack's compose files break the engine guard's boundary, so the stack wasn't built or started (G11): ${refused}. Take that out of the file or the .env value that adds it and run this again; anything else needs --no-agent-sandboxes."
   fi
   [[ "${rc}" == 0 ]] && grep -qx "G11_OK" <<<"${out}" ||
     fail "Per-agent sandboxes: the engine guard's boundary couldn't be checked in the MindStone-Agent image just built (G11: scripts/agent-sandbox-compose-rules.mjs exited ${rc} without G11_OK), so the stack wasn't started. Run this again; if the image is older than per-agent sandboxes, install a newer release or run with --no-agent-sandboxes."
@@ -2663,7 +2663,7 @@ MSG
     # Checked here, before anything that would read it. Asked for (the flag or the stored key): refused. A fresh
     # install's default: the shared sandbox instead, keeping the override, with the reason printed.
     if [[ -e "${INSTALL_DIR}/compose.override.yml" || -L "${INSTALL_DIR}/compose.override.yml" ]]; then
-      [[ -z "${agent_required}" ]] || fail "${AGENT_OVERRIDE_REFUSED} Nothing was changed."
+      [[ -z "${agent_required}" && "${agent_stored}" != 1 ]] || fail "${AGENT_OVERRIDE_REFUSED} Nothing was changed."
       agent_problem="there is a compose.override.yml here, and per-agent sandboxes don't use one. To set them up, move its settings into the installer's options or remove it, then run the installer with --agent-sandboxes; to keep the override, keep the shared sandbox, which needs nothing more"
     fi
     [[ -n "${agent_problem}" ]] || agent_problem="${AGENT_ENGINE_REASON}"
@@ -3736,14 +3736,20 @@ COMPOSE_* or OLLAMA_BASE_URL exported in your shell overrides it, so unset those
   CLI:        cd "${INSTALL_DIR}" && docker compose exec gateway ./scripts/mindstone status
   Stop:       cd "${INSTALL_DIR}" && docker compose stop
   Start:      cd "${INSTALL_DIR}" && docker compose up -d
+MSG
+  # compose.override.yml: the shared sandbox reads it; per-agent sandboxes (#396) don't, and the installer refuses to
+  # run while one exists, so per-agent mode never tells you to put changes there.
+  if [[ "${agent_mode}" == per-agent ]]; then
+    cat <<MSG
+  Customise:  with per-agent sandboxes, compose.override.yml isn't used: the installer refuses
+              to run while one exists. Change settings with the installer's options, or keep
+              an override with the shared sandbox (--no-agent-sandboxes).
+MSG
+  else
+    cat <<MSG
   Customise:  put your changes in ${INSTALL_DIR}/compose.override.yml (never overwritten)
 MSG
-  # Per-agent sandboxes (#396) don't use compose.override.yml: the installer refuses to run while one exists.
-  [[ "${agent_mode}" != per-agent ]] || cat <<MSG
-              With per-agent sandboxes, compose.override.yml isn't used: the installer refuses to
-              run while one exists. Change settings with the installer's options, or keep an override
-              with the shared sandbox (--no-agent-sandboxes).
-MSG
+  fi
   if [[ -n "${MINDSTONE_SOURCE}${CONSOLE_SOURCE}" ]]; then
     cat <<MSG
   Updates:    MindStone settings shows when a newer release is out, and how to install it

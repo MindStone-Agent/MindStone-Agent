@@ -769,7 +769,7 @@ env_put "${PA}" MINDSTONE_MONGO_DATA /var/lib/docker
 g11_before="$(file_sha "${PA}/.env")"
 run "${PA}"
 DIAG="rc ${rc}; $(grep -F "G11" <<<"${out}" | head -n 3)"
-check G11 "a .env value that binds the engine's data (MINDSTONE_MONGO_DATA=/var/lib/docker): refused before the stack's build and up, naming the rule, the service and the path" '[[ "${rc}" != 0 && "${out}" == *"the stack'"'"'s compose files break the engine guard'"'"'s boundary, so nothing was built or started (G11): "* && "${out}" == *"G9, nothing else reaches the engine, the host or the guard'"'"'s and the manager'"'"'s namespaces: mongodb binds /var/lib/docker."* ]] && called "${RX_G11}" && ! called "${RX_BUILD}" && ! called "${RX_UP}"'
+check G11 "a .env value that binds the engine's data (MINDSTONE_MONGO_DATA=/var/lib/docker): refused before the stack's build and up, naming the rule, the service and the path" '[[ "${rc}" != 0 && "${out}" == *"the stack'"'"'s compose files break the engine guard'"'"'s boundary, so the stack wasn'"'"'t built or started (G11): "* && "${out}" == *"G9, nothing else reaches the engine, the host or the guard'"'"'s and the manager'"'"'s namespaces: mongodb binds /var/lib/docker."* ]] && called "${RX_G11}" && ! called "${RX_BUILD}" && ! called "${RX_UP}"'
 DIAG=""
 check G11 "and .env is put back byte for byte" '[[ "$(file_sha "${PA}/.env")" == "${g11_before}" ]]'
 env_del "${PA}" MINDSTONE_MONGO_DATA
@@ -999,7 +999,7 @@ out_pc="${out}"
 # The summary's Customise lines, word for word (install-stack.sh's summary heredoc): the shared line, then, in per-agent
 # mode only, the three that say compose.override.yml isn't used.
 T_CUSTOMISE="  Customise:  put your changes in ${PC}/compose.override.yml (never overwritten)"
-T_CUSTOMISE_PA="${T_CUSTOMISE}"$'\n'"              With per-agent sandboxes, compose.override.yml isn't used: the installer refuses to"$'\n'"              run while one exists. Change settings with the installer's options, or keep an override"$'\n'"              with the shared sandbox (--no-agent-sandboxes)."$'\n'
+T_CUSTOMISE_PA="  Customise:  with per-agent sandboxes, compose.override.yml isn't used: the installer refuses"$'\n'"              to run while one exists. Change settings with the installer's options, or keep"$'\n'"              an override with the shared sandbox (--no-agent-sandboxes)."
 DIAG="$(grep -A3 -F "Customise:" <<<"${out}")"
 check C3 "the per-agent summary's Customise lines say compose.override.yml isn't used with per-agent sandboxes, word for word" '[[ "${rc}" == 0 && "${out##*MindStone is running.}" == *"${T_CUSTOMISE_PA}"* ]]'
 DIAG=""
@@ -1122,7 +1122,7 @@ FO="${S}/fo"
 fresh_override "${FO}"
 run "${FO}"
 DIAG="rc ${rc}; $(grep -F "Per-agent sandboxes" <<<"${out}" | head -n 3)"$'\n'"files: $(files_order)"
-check OVR "a fresh install's default with a compose.override.yml already there: the shared sandbox, with the exact warning, the override in every compose call, MINDSTONE_AGENT_SANDBOXES not written and nothing recorded" '[[ "${rc}" == 0 && "${out}" == *"${T_FALL}${T_OVR_REASON} (${T_NATIVE_SHOWN})."* && "${out}" != *"${T_OVR}"* && "$(files_order)" == "compose.yml compose.override.yml " && ! -e "${FO}/compose.agent-sandboxes.yml" ]] && ! has_key "${FO}" MINDSTONE_AGENT_SANDBOXES && ! has_key "${FO}" MINDSTONE_AGENT_SANDBOXES_FRESH && ! called "compose.agent-sandboxes.yml" && override_in_build_up && verdict_is "${FO}" accepted'
+check OVR "a fresh install's default with a compose.override.yml already there: the shared sandbox, with the exact warning, the override in every compose call, MINDSTONE_AGENT_SANDBOXES not written" '[[ "${rc}" == 0 && "${out}" == *"${T_FALL}${T_OVR_REASON} (${T_NATIVE_SHOWN})."* && "${out}" != *"${T_OVR}"* && "$(files_order)" == "compose.yml compose.override.yml " && ! -e "${FO}/compose.agent-sandboxes.yml" ]] && ! has_key "${FO}" MINDSTONE_AGENT_SANDBOXES && ! has_key "${FO}" MINDSTONE_AGENT_SANDBOXES_FRESH && ! called "compose.agent-sandboxes.yml" && override_in_build_up && verdict_is "${FO}" accepted'
 DIAG=""
 # --no-agent-sandboxes with an override on a fresh folder: compose.yml then the override in every compose call.
 PD="${S}/pd"
