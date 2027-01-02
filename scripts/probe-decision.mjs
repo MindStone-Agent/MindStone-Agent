@@ -67,7 +67,13 @@
 // two runs (--repeat 2) on one digest: the runs agree case for case, and in each run no false finding of any kind, at
 // least half of each kind's gold found, no errors, and no finding on an adversarial case whose gold is none. A digest
 // that changes between passes stops the run. Exit 0 every bar line holds, 1 a line fails (or the digest changed), 3 a
-// record can't be written (a pass with an errored case included).
+// record can't be written (a pass with an errored case included). Each case's request deadline is the use check's
+// per-request timeout times the requests its Definition sends, and the header says so (timeoutMs).
+//
+// --set <DEV set> --variant <slot> runs a listed variant (scripts/consolidation-variants.mjs) the same way, with its own
+// Definition and reader, and the header names the slot. It is refused (exit 2, nothing asked) for a slot not listed, a
+// variant whose Definition isn't its written-out hash, a set that isn't one of the four DEV sets (by sha256), a set of
+// the other Definition, or a --record other than scripts/measurements/memory_consolidation/round2-dev/variants.
 //
 // --choose-bands <record>,<record>,... --set <calibration set> chooses each question's band from calibration records
 // with no model (scripts/probe-score.mjs chooseConsolidationBand): per digest, the lowest band from 0.60 to 0.95 with no
@@ -209,6 +215,8 @@ const {
 
 // Memory consolidation's two Definitions (#199 part 2), by the set's "definition" or --definition.
 const CONSOLIDATION_PROBES = { "memory-pair": "memory_pair", "memory-stale": "memory_stale" };
+/** Where a variant's DEV runs are recorded (--set <DEV set> --variant <slot> --record). */
+const VARIANT_RECORDS = "scripts/measurements/memory_consolidation/round2-dev/variants";
 const consolidationDefinitionOf = async (name) => {
   const { MEMORY_PAIR_DEFINITION, MEMORY_STALE_DEFINITION } = await import("../packages/mindstone-core/dist/index.js");
   return name === "memory_pair" ? MEMORY_PAIR_DEFINITION : name === "memory_stale" ? MEMORY_STALE_DEFINITION : undefined;
@@ -228,6 +236,7 @@ if (args.includes("--choose-bands")) {
     process.exit(2);
   };
   const reasonOf = (thrown) => printable(thrown instanceof Error ? thrown.message : String(thrown));
+  if (args.includes("--variant")) refuse("--variant runs a variant on a DEV set (--set <DEV set> --variant <slot>); bands are chosen for the first Definitions");
   const files = String(arg("choose-bands", "")).split(",").filter((f) => f.trim() !== "");
   if (files.length === 0) refuse("it needs the calibration records, comma-separated");
   if (!arg("set")) refuse("it needs --set <calibration set>, the set the records were run on");
@@ -327,6 +336,7 @@ if (args.includes("--select-variant")) {
     console.error(`--select-variant refused: ${why}; nothing selected`);
     process.exit(2);
   };
+  if (args.includes("--variant")) refuse("--variant runs a variant on a DEV set (--set <DEV set> --variant <slot>); selection reads records only");
   if (CONSOLIDATION_VARIANTS.length === 0) refuse("no variants registered (scripts/consolidation-variants.mjs)");
   const dev = loadDevSets(join(dirname(fileURLToPath(import.meta.url)), ".."));
   const hashes = new Set(CONSOLIDATION_VARIANTS.map((v) => v.definition.hash));
@@ -625,6 +635,10 @@ const setDefinition = setInput?.json?.definition;
 if (setDefinition === "working_note" && definitionGiven && which !== "working-note") throw new Error(`the set is the working note's; --definition says ${which}`);
 const consolidationSet = Object.values(CONSOLIDATION_PROBES).includes(setDefinition) || Object.hasOwn(CONSOLIDATION_PROBES, which);
 if (arg("set") && consolidationSet && definitionGiven && CONSOLIDATION_PROBES[which] !== setDefinition) throw new Error(`the set's definition is ${setDefinition}; --definition says ${which}`);
+if (args.includes("--variant") && !(arg("set") && consolidationSet)) {
+  console.error("--variant refused: a variant runs on a DEV memory consolidation set (--set <DEV set> --variant <slot>); nothing was asked");
+  process.exit(2);
+}
 
 // The recall check's framings (memory.recallCheck.framing): one, or "all" for a side-by-side on the same set.
 const recallFramings = () => {
@@ -1023,13 +1037,45 @@ if (arg("set") && consolidationSet) {
   // learning set's header; --record writes it with this Definition's bands. The bar is over two runs (--repeat 2).
   const { createHash } = await import("node:crypto");
   const core = await import("../packages/mindstone-core/dist/index.js");
-  const { WEIGHTING_DECISION_TIMEOUT_MS, decisionRunProblem, memoryPairState, memoryStaleState, orderMemoryPair } = core;
+  const { WEIGHTING_DECISION_TIMEOUT_MS, decisionRequestGroups, decisionRunProblem, memoryPairState, memoryStaleState, orderMemoryPair } = core;
   const { consolidationNoteOf, consolidationBandsOf, consolidationOutcomes, consolidationBar, consolidationReported } = await import("./probe-score.mjs");
   // The set as read once, capped, at the top (setInput); its hashes are taken over these same bytes.
   const setFile = arg("set");
   const setBytes = setInput.bytes;
   const set = setInput.json;
-  const definition = await consolidationDefinitionOf(setDefinition ?? CONSOLIDATION_PROBES[which]);
+  // --variant <slot>: a listed variant (scripts/consolidation-variants.mjs) in place of the first Definition, read by its
+  // own reader, on a DEV set only (DEV_SETS, by sha256), and recorded, when --record is given, only into
+  // scripts/measurements/memory_consolidation/round2-dev/variants. Each refusal exits 2 before anything is asked.
+  let variant;
+  if (args.includes("--variant")) {
+    const { join, dirname } = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    const refuseVariant = (why) => {
+      console.error(`--variant refused: ${why}; nothing was asked`);
+      process.exit(2);
+    };
+    const { CONSOLIDATION_VARIANTS } = await import("./consolidation-variants.mjs");
+    const { devSetRole } = await import("./check-consolidation-sets.mjs");
+    const slot = arg("variant");
+    variant = CONSOLIDATION_VARIANTS.find((v) => v.slot === slot);
+    if (!variant) refuseVariant(`${printable(String(slot))} isn't a listed variant's slot (${CONSOLIDATION_VARIANTS.map((v) => v.slot).join(", ")})`);
+    if (variant.definition.hash !== variant.hash) refuseVariant(`${variant.slot}'s Definition is ${variant.definition.hash.slice(0, 12)}, not its written-out hash ${String(variant.hash).slice(0, 12)}`);
+    const variantRole = devSetRole(createHash("sha256").update(setBytes).digest("hex"));
+    if (!variantRole) refuseVariant(`${printable(setFile)} isn't a DEV set (DEV_SETS, by sha256): a variant runs on the DEV sets only`);
+    if (arg("record")) {
+      const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+      let recordReal = "";
+      let variantsReal = "";
+      try {
+        recordReal = realpathSync(arg("record"));
+        variantsReal = realpathSync(join(root, VARIANT_RECORDS));
+      } catch {
+        recordReal = "";
+      }
+      if (!recordReal || recordReal !== variantsReal) refuseVariant(`a variant's run records with --record ${VARIANT_RECORDS}`);
+    }
+  }
+  const definition = variant?.definition ?? await consolidationDefinitionOf(setDefinition ?? CONSOLIDATION_PROBES[which]);
   if (!definition || set.definition !== definition.name || !Array.isArray(set.cases)) {
     console.error(`the set isn't a ${definition?.name ?? "memory consolidation"} set (its "definition" names it); nothing was asked`);
     process.exit(2);
@@ -1198,6 +1244,8 @@ if (arg("set") && consolidationSet) {
     return memoryStaleState(consolidationNoteOf(c.note), set.today);
   };
   const shown = (answers) => Object.entries(answers).map(([q, x]) => `${q}=${JSON.stringify(x.value)}${x.probability >= bands[q] ? "" : "?"}(${x.probability.toFixed(2)})`).join(" ");
+  // Each request keeps the use check's per-request timeout: a Definition that sends several requests gets it once each.
+  const timeoutMs = decisionRequestGroups(definition).length * WEIGHTING_DECISION_TIMEOUT_MS;
   const passOutcomes = [];
   let firstDigest;
   for (let pass = 1; pass <= runs; pass += 1) {
@@ -1216,7 +1264,8 @@ if (arg("set") && consolidationSet) {
       type: "header", pass, model, digest: identity.digest, ollamaVersion: identity.ollamaVersion, commit: identity.commit, dirty: identity.dirty,
       definition: { name: definition.name, version: definition.version, hash: definition.hash },
       set: { file: setFile, sha256: createHash("sha256").update(setBytes).digest("hex"), cases: set.cases.length }, at: new Date().toISOString(),
-      timeoutMs: WEIGHTING_DECISION_TIMEOUT_MS,
+      timeoutMs,
+      ...(variant ? { variant: variant.slot } : {}),
     };
     console.log(`header ${JSON.stringify(head)}`);
     if (recorder) recorder.prepare(head, setFile, setBytes);
@@ -1228,13 +1277,13 @@ if (arg("set") && consolidationSet) {
           answersById[c.id] = { error: "invalid" };
           continue;
         }
-        const r = await runDecision({ definition, state, model, baseUrl: base, timeoutMs: WEIGHTING_DECISION_TIMEOUT_MS });
+        const r = await runDecision({ definition, state, model, baseUrl: base, timeoutMs });
         answersById[c.id] = Object.fromEntries(Object.entries(r.answers).map(([q, x]) => [q, { value: x.value, probability: x.probability }]));
       } catch (error) {
         answersById[c.id] = { error: `error:${typeof error?.kind === "string" ? error.kind : "backend_error"}` };
       }
     }
-    const outcomes = consolidationOutcomes(set, answersById, { definition, bands, core });
+    const outcomes = consolidationOutcomes(set, answersById, { definition, bands, core, read: variant?.read });
     for (const o of outcomes) {
       const a = answersById[o.id];
       const wrong = o.outcome === "finding" && o.gold !== o.finding;

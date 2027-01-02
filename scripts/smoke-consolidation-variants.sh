@@ -41,6 +41,15 @@
 #       every question of each.
 #   V13. Every reason the variants' readings give is on VARIANT_REASONS, which has no entry twice, and each of the
 #       variants' own reasons is given by some reading above.
+#   V14. probe-decision.mjs --set <set> --variant <slot> refuses, asking nothing and writing nothing (exit 2): a set that
+#       isn't one of the DEV sets (a copy of the DEV calibration set one byte longer), a DEV set of the other
+#       Definition, a slot not listed (P3 while its form is unset, the dropped S1), a variant whose Definition isn't its
+#       written-out hash, --variant without a consolidation --set, and --variant with --choose-bands or --select-variant.
+#   V15. A variant's run records only into scripts/measurements/memory_consolidation/round2-dev/variants (another
+#       --record folder is refused), read by the variant's own reader (no case errors), each record of the variant's
+#       Definition and the header naming its slot.
+#   V16. The deadline is per request: the header and runDecision's timeout are the use check's per-request figure
+#       times the requests the Definition sends (P2: three, S2: two, the first Definition: one).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -56,6 +65,7 @@ npm run build:mindstone >/dev/null
 node --input-type=module <<'JS'
 import fs from "node:fs";
 import path from "node:path";
+import { execFileSync, spawn } from "node:child_process";
 import * as core from "./packages/mindstone-core/dist/index.js";
 import { DEV_SETS } from "./scripts/check-consolidation-sets.mjs";
 import { DEFINITION_KINDS, capabilityDefinitionOf, definitionPreamble, probeDefinitionOf } from "./scripts/check-probe-files.mjs";
@@ -387,6 +397,92 @@ const P3B = { definition: variants.P3B_DEFINITION, read: variants.readP3b };
   const unused = own.filter((r) => !given.has(r));
   if (off.length || unused.length || new Set(list).size !== list.length || own.length < 20 || !core.CONSOLIDATION_REASONS.every((r) => list.includes(r)))
     bad.push("V13 every reason a variant gives is on VARIANT_REASONS, and every one of the variants' own is given: " + JSON.stringify({ off, unused, own: own.length }));
+}
+
+// V14 to V16. The variant run, in a copy of the scripts over this tree's built packages, committed in a git repo of its
+// own (--record needs a clean tree), against a stub that answers every question.
+{
+  const RUNTIME = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
+  const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
+  const noGit = { GIT_CEILING_DIRECTORIES: RUNTIME };
+  const runNode = (args, cwd) => new Promise((resolve) => {
+    const p = spawn("node", args, { cwd, env: { ...gitEnv, ...noGit }, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    p.stdout.on("data", (d) => { out += d; });
+    p.stderr.on("data", (d) => { out += d; });
+    p.on("close", (code) => resolve({ code, out }));
+  });
+  const VARIANT_RECORDS = "scripts/measurements/memory_consolidation/round2-dev/variants";
+  const copyTree = (name, edit = (text) => text) => {
+    const dir = path.join(RUNTIME, name);
+    const put = (f, bytes) => { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.writeFileSync(path.join(dir, f), bytes); };
+    for (const f of ["scripts/probe-decision.mjs", "scripts/probe-score.mjs", "scripts/probe-set-hash.mjs", "scripts/check-consolidation-sets.mjs", "scripts/check-probe-files.mjs", `${VARIANT_RECORDS}/README.md`,
+      ...Object.values(DEV_SETS).flatMap((r) => Object.values(r).map((e) => e.path))]) put(f, fs.readFileSync(f));
+    put("scripts/consolidation-variants.mjs", edit(fs.readFileSync("scripts/consolidation-variants.mjs", "utf8")));
+    fs.symlinkSync(path.resolve("packages"), path.join(dir, "packages"));
+    const git = (...a) => execFileSync("git", ["-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...a], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...gitEnv, ...noGit } });
+    git("init", "-q");
+    git("add", "scripts");
+    git("commit", "-q", "-m", "variant tree");
+    return dir;
+  };
+  const asked = [];
+  const port = Number(process.env.VARIANTS_STUB_PORT) + 1;
+  const stub = await startSystemOneStub({ port, record: (e) => { if (e.route === "systemone") asked.push(e); } });
+  const tree = copyTree("variant-tree");
+  const probe = (args, cwd = tree) => runNode(["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${port}`, "--model", "tev1:latest", ...args], cwd);
+  const headersOf = (out) => out.split("\n").filter((l) => l.startsWith("header ")).map((l) => JSON.parse(l.slice(7)));
+  const recordsIn = (dir) => fs.readdirSync(path.join(dir, VARIANT_RECORDS)).filter((n) => n.endsWith(".json")).sort();
+  const PAIR_ACC = DEV_SETS.memory_pair.acceptance.path;
+  const STALE_ACC = DEV_SETS.memory_stale.acceptance.path;
+
+  // V14. Refusals: exit 2, no request, no record.
+  fs.writeFileSync(path.join(tree, "edited-calibration.json"), `${fs.readFileSync(DEV_SETS.memory_pair.calibration.path, "utf8")}\n`);
+  const pinOff = copyTree("variant-tree-pin-off", (text) => text.replace(`P2: "${VARIANT_HASHES.P2}"`, `P2: "${"0".repeat(64)}"`));
+  const refusals = [
+    ["a set that isn't a DEV set", ["--set", "edited-calibration.json", "--variant", "P2"], tree, /--variant refused: edited-calibration\.json isn't a DEV set/],
+    ["a DEV set of the other Definition", ["--set", STALE_ACC, "--variant", "P2"], tree, /the set isn't a memory_pair set/],
+    ["P3, not listed", ["--set", PAIR_ACC, "--variant", "P3"], tree, /--variant refused: P3 isn't a listed variant's slot \(P1, P2, S2\)/],
+    ["S1, not listed", ["--set", STALE_ACC, "--variant", "S1"], tree, /--variant refused: S1 isn't a listed variant's slot/],
+    ["a variant off its written-out hash", ["--set", PAIR_ACC, "--variant", "P2"], pinOff, /--variant refused: P2's Definition is 992491ef823c, not its written-out hash 000000000000/],
+    ["--variant without a consolidation set", ["--variant", "P2"], tree, /--variant refused: a variant runs on a DEV memory consolidation set/],
+    ["--variant with --choose-bands", ["--choose-bands", "x.json", "--set", DEV_SETS.memory_pair.calibration.path, "--variant", "P2"], tree, /--choose-bands refused: --variant runs a variant on a DEV set/],
+    ["--variant with --select-variant", ["--select-variant", "x.json", "--variant", "P2"], tree, /--select-variant refused: --variant runs a variant on a DEV set/],
+  ];
+  const wrong = [];
+  for (const [label, args, cwd, message] of refusals) {
+    const before = asked.length;
+    const r = await probe(args, cwd);
+    if (r.code !== 2 || !message.test(r.out) || asked.length !== before || headersOf(r.out).length || recordsIn(cwd).length) wrong.push([label, r.code, asked.length - before, r.out.slice(-240)]);
+  }
+  if (!(CONSOLIDATION_VARIANTS.some((v) => v.slot === "P2")) || wrong.length) bad.push("V14 the variant run refuses a set that isn't a DEV set, and every other misuse, before asking anything: " + JSON.stringify(wrong));
+
+  // V15. Recorded only into round2-dev/variants, read by the variant's own reader.
+  fs.mkdirSync(path.join(tree, "elsewhere"), { recursive: true });
+  const elsewhereBefore = asked.length;
+  const elsewhere = await probe(["--set", PAIR_ACC, "--variant", "P2", "--record", "elsewhere"]);
+  const elsewhereAsked = asked.length - elsewhereBefore;
+  const p2Before = asked.length;
+  const p2 = await probe(["--set", PAIR_ACC, "--variant", "P2", "--record", VARIANT_RECORDS]);
+  const p2Asked = asked.length - p2Before;
+  const names = recordsIn(tree);
+  const records = names.map((n) => read(path.join(tree, VARIANT_RECORDS, n)));
+  const p2Header = headersOf(p2.out)[0];
+  if (elsewhere.code !== 2 || !/--variant refused: a variant's run records with --record scripts\/measurements\/memory_consolidation\/round2-dev\/variants/.test(elsewhere.out) || elsewhereAsked || fs.readdirSync(path.join(tree, "elsewhere")).length
+    || ![0, 1].includes(p2.code) || /^ERROR |errored/m.test(p2.out) || names.length !== 1 || !names[0].includes(VARIANT_HASHES.P2.slice(0, 12))
+    || records[0]?.definition?.hash !== VARIANT_HASHES.P2 || Object.keys(records[0]?.answers ?? {}).length !== 70 || p2Header?.variant !== "P2" || p2Asked !== 70 * 3)
+    bad.push("V15 a variant's run records only into round2-dev/variants, read by its own reader: " + JSON.stringify({ elsewhere: elsewhere.out.slice(-200), code: p2.code, names, asked: p2Asked, header: p2Header, tail: p2.out.slice(-300) }));
+
+  // V16. The deadline per request.
+  const s2 = await probe(["--set", STALE_ACC, "--variant", "S2"]);
+  const v1 = await probe(["--set", PAIR_ACC]);
+  const s2Header = headersOf(s2.out)[0];
+  const v1Header = headersOf(v1.out)[0];
+  const source = fs.readFileSync("scripts/probe-decision.mjs", "utf8");
+  if (WEIGHTING_DECISION_TIMEOUT_MS !== 60_000 || p2Header?.timeoutMs !== 180_000 || s2Header?.timeoutMs !== 120_000 || s2Header?.variant !== "S2" || v1Header?.timeoutMs !== 60_000 || Object.hasOwn(v1Header ?? {}, "variant")
+    || !source.includes("const timeoutMs = decisionRequestGroups(definition).length * WEIGHTING_DECISION_TIMEOUT_MS;") || !source.includes("runDecision({ definition, state, model, baseUrl: base, timeoutMs })"))
+    bad.push("V16 the deadline is the per-request figure times the Definition's requests: " + JSON.stringify({ p2: p2Header?.timeoutMs, s2: s2Header?.timeoutMs, v1: v1Header?.timeoutMs }));
+  await stub.close();
 }
 
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }

@@ -912,7 +912,9 @@ const filesIn = (d) => fs.readdirSync(d).sort();
   const end = source.indexOf("if (arg(\"set\") && (setDefinition === \"working_note\"");
   const branch = start >= 0 && end > start ? source.slice(start, end) : "";
   const gateway = fs.readFileSync("packages/mindstone-gateway/src/experiential-weighting.ts", "utf8");
-  if (WEIGHTING_DECISION_TIMEOUT_MS !== 60_000 || !branch.includes("runDecision({ definition, state, model, baseUrl: base, timeoutMs: WEIGHTING_DECISION_TIMEOUT_MS })") || /timeoutMs: *[0-9]/.test(branch)
+  // Per request: a Definition that sends several requests (a variant's) gets the figure once for each.
+  if (WEIGHTING_DECISION_TIMEOUT_MS !== 60_000 || !branch.includes("const timeoutMs = decisionRequestGroups(definition).length * WEIGHTING_DECISION_TIMEOUT_MS;")
+    || !branch.includes("runDecision({ definition, state, model, baseUrl: base, timeoutMs })") || /timeoutMs *[:=] *[0-9]/.test(branch)
     || !/timeoutMs: WEIGHTING_DECISION_TIMEOUT_MS/.test(gateway)) bad.push("C11 the probe asks under the use check's own per-request timeout, not a number of its own");
 }
 
