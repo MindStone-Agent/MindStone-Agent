@@ -67,6 +67,8 @@ MV14 P3's form read from the unrelated anchors|scripts/probe-score.mjs|file.item
 MV15 P3's form with an anchor at exactly 0.95 read as below|scripts/probe-score.mjs|if (p < P3_ANCHOR_BAND) below = true;|if (p <= P3_ANCHOR_BAND) below = true;|V17 P3's form
 MV16 P3's form from the first pass only|scripts/probe-score.mjs|  for (const pass of passes) {\n    for (const item of identical) {|  for (const pass of passes.slice(0, 1)) {\n    for (const item of identical) {|V17 P3's form
 MV17 P3's form given on a void family|scripts/probe-score.mjs|  if (!probeControls(file, passes, firstAnswers).replay.ok) return null;\n  const anchor|  const anchor|V17 P3's form
+MR4 a note gate read as "a certain yes vetoes" (as MR1), caught by the monotonicity row|scripts/consolidation-variants.mjs|  if (!a.certain) return `uncertain:${id}`;\n  return a.value === false ? null : `guarded:${id}`;|  return a.certain && a.value === true ? `guarded:${id}` : null;|V12 raising a band never adds a finding
+MV13 a failed note gate given a reason off the closed list|scripts/consolidation-variants.mjs|  return a.value === false ? null : `guarded:${id}`;|  return a.value === false ? null : "guarded";|V13 every reason a variant gives is on VARIANT_REASONS
 MV11 P1 reads a finding without its guard|scripts/consolidation-variants.mjs|  const gated = needNo(run, "guard");\n  return gated ? noFinding(gated) : first;|  return first;|V7 P1 finds only with guard a certain no
 EOT
 

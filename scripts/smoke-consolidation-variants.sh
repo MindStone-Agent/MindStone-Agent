@@ -36,6 +36,11 @@
 #       every one reaches it in both, each just met and just missed; null with one pass, a failed replay, or an anchor
 #       with no table. P3_FORM is what the rule gives over tev1's committed same-subject records, and null (P3 not
 #       listed) while there are none.
+#   V12. The band rule stays sound for every variant: on random answers at random bands, raising any one band never adds
+#       a finding or changes its kind, for every listed variant and both P3 forms; and the band rule gives a band for
+#       every question of each.
+#   V13. Every reason the variants' readings give is on VARIANT_REASONS, which has no entry twice, and each of the
+#       variants' own reasons is given by some reading above.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -54,7 +59,7 @@ import path from "node:path";
 import * as core from "./packages/mindstone-core/dist/index.js";
 import { DEV_SETS } from "./scripts/check-consolidation-sets.mjs";
 import { DEFINITION_KINDS, capabilityDefinitionOf, definitionPreamble, probeDefinitionOf } from "./scripts/check-probe-files.mjs";
-import { consolidationBandsOf, p3FormOf, readConsolidationCase } from "./scripts/probe-score.mjs";
+import { CONSOLIDATION_BAND_GRID, consolidationBandsFromRecords, consolidationBandsOf, consolidationMonotonicityProblems, p3FormOf, readConsolidationCase } from "./scripts/probe-score.mjs";
 import { startSystemOneStub } from "./scripts/stub-systemone.mjs";
 import * as variants from "./scripts/consolidation-variants.mjs";
 
@@ -72,9 +77,13 @@ const pnQuestion = (condition, id) => pn.conditions.find((c) => c.name === condi
 const yes = (p = 0.97) => ({ value: true, probability: p });
 const no = (p = 0.97) => ({ value: false, probability: p });
 const pick = (option, p = 0.95) => ({ value: option, probability: p });
+// Every reason a reading below gives (V13).
+const given = new Set();
 const readWith = (slotOrEntry, c, answers, set = devPair) => {
   const v = typeof slotOrEntry === "string" ? entryOf(slotOrEntry) : slotOrEntry;
-  return readConsolidationCase(set, c, answers, { definition: v.definition, bands: consolidationBandsOf(v.definition), core, read: v.read });
+  const r = readConsolidationCase(set, c, answers, { definition: v.definition, bands: consolidationBandsOf(v.definition), core, read: v.read });
+  given.add(r.reason);
+  return r;
 };
 const shown = (r) => (r.outcome === "finding" ? `finding ${r.finding}` : r.outcome === "error" ? `error ${r.reason}` : r.reason);
 // A replacement case (both notes on stored dates, in order) and a case with no usable order (same day, or undated).
@@ -163,6 +172,7 @@ const unorderedCase = devPair.cases.find((c) => c.class === "undated-or-same-day
         for (const tb of Object.keys(answers)) {
           for (const pa of Object.keys(answers)) {
             const r = readConsolidationCase(set, k, { time_bound: answers[tb], passed: answers[pa] }, { definition: s2.definition, bands, core, read: s2.read });
+            given.add(r.reason);
             const expected = want(storedDate, tb, pa);
             n += 1;
             if (r.reason !== expected || (r.outcome === "finding") !== (expected === "stale") || (expected === "stale" && r.finding !== "stale")) wrong.push(`${c.id} ${tb}/${pa}${storedDate ? "" : " unstored"}: ${r.reason}`);
@@ -348,6 +358,35 @@ const P3B = { definition: variants.P3B_DEFINITION, read: variants.readP3b };
   }
   if (variants.P3_FORM !== expected || (expected === null) !== !entryOf("P3"))
     bad.push("V17 P3_FORM is the rule's output over tev1's committed same-subject records, null while there are none: " + JSON.stringify({ P3_FORM: variants.P3_FORM, expected, records: committed.length }));
+}
+
+// V12. Monotonicity for every variant's reader, and the band rule over each variant's questions.
+{
+  const accOf = { memory_pair: devPair, memory_stale: staleSets[0] };
+  const calOf = { memory_pair: read(DEV_SETS.memory_pair.calibration.path), memory_stale: staleSets[1] };
+  const readers = [...CONSOLIDATION_VARIANTS.map((v) => [v.slot, v]), ["P3a", P3A], ["P3b", P3B]];
+  const problems = [];
+  for (const [i, [slot, v]] of readers.entries()) {
+    const found = consolidationMonotonicityProblems({ set: accOf[v.definition.name], definition: v.definition, core, read: v.read, trials: 60, seed: 17 + i });
+    if (found.length) problems.push(`${slot}: ${found.slice(0, 2).join("; ")}`);
+    // Two runs of one digest on the DEV calibration set, every question answered: a band for each question.
+    const cal = calOf[v.definition.name];
+    const record = (run) => ({ digest: "d".repeat(64), startedAt: `2026-12-31T00:00:0${run}.000Z`, keyedBy: "id", answers: Object.fromEntries(cal.cases.map((c) => [c.id, Object.fromEntries(v.definition.questions.map((q) => [q.id, q.type === "choice" ? pick("compatible") : GUARD_IDS.includes(q.id) ? no() : yes()]))])) });
+    const chosen = consolidationBandsFromRecords(cal, [record(1), record(2)], { definition: v.definition, core, read: v.read });
+    const ids = v.definition.questions.map((q) => q.id);
+    if (JSON.stringify(Object.keys(chosen)) !== JSON.stringify(ids) || ids.some((id) => !CONSOLIDATION_BAND_GRID.includes(chosen[id].band))) problems.push(`${slot}: bands ${JSON.stringify(chosen)}`);
+  }
+  if (readers.length !== CONSOLIDATION_VARIANTS.length + 2 || problems.length) bad.push("V12 raising a band never adds a finding, for every variant's reader, and the band rule covers every question: " + JSON.stringify(problems.slice(0, 3)));
+}
+
+// V13. The closed list of reasons.
+{
+  const list = variants.VARIANT_REASONS;
+  const own = list.filter((r) => !core.CONSOLIDATION_REASONS.includes(r));
+  const off = [...given].filter((r) => !list.includes(r));
+  const unused = own.filter((r) => !given.has(r));
+  if (off.length || unused.length || new Set(list).size !== list.length || own.length < 20 || !core.CONSOLIDATION_REASONS.every((r) => list.includes(r)))
+    bad.push("V13 every reason a variant gives is on VARIANT_REASONS, and every one of the variants' own is given: " + JSON.stringify({ off, unused, own: own.length }));
 }
 
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
