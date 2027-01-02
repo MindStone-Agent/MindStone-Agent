@@ -923,9 +923,10 @@ export const P3_ANCHOR_BAND = 0.95;
 /**
  * P3's form, by the rule fixed before the probes ran, from tev1's two passes of the same-subject probe (`file`, its
  * records `passes`, and `firstAnswers` as for probeControls): "P3a" (the split pair Definition without same_subject) when,
- * in either pass, any identical-note anchor (one note asked twice) has p(same_subject yes) below 0.95; otherwise "P3b"
- * (the split pair Definition with the combined per-note question). Null, and P3 is not listed, when there aren't two
- * passes, when the family's replays fail (void), or when an identical-note anchor has no answer table.
+ * in either pass, any identical-note anchor (one note asked twice) that has an answer table has p(same_subject yes)
+ * below 0.95; "P3b" (the split pair Definition with the combined per-note question) only when every identical-note
+ * anchor has a table in both passes and each is 0.95 or more. Null, and P3 is not listed, when there aren't two passes,
+ * when the family's replays fail (void), or when no anchor is below 0.95 and at least one has no table.
  */
 export function p3FormOf(file, passes, firstAnswers) {
   if (!Array.isArray(passes) || passes.length !== 2) return null;
@@ -934,14 +935,20 @@ export function p3FormOf(file, passes, firstAnswers) {
   const identical = file.items.filter((i) => i.anchor?.kind === "anchor-identical");
   if (!anchor || identical.length === 0) return null;
   let below = false;
+  let missing = false;
   for (const pass of passes) {
     for (const item of identical) {
       const p = pass?.items?.[item.id]?.[anchor]?.tables?.same_subject?.true;
-      if (typeof p !== "number") return null;
+      if (typeof p !== "number") {
+        missing = true;
+        continue;
+      }
       if (p < P3_ANCHOR_BAND) below = true;
     }
   }
-  return below ? "P3a" : "P3b";
+  if (below) return "P3a";
+  if (missing) return null;
+  return "P3b";
 }
 
 /** A capability family's numbers: per condition and property, how often the note's answer was right, and certain. */

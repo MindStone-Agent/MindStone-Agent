@@ -45,6 +45,11 @@ if ! anchors_only; then
   echo "unmutated copy: the smoke passes"
 fi
 
+# The monotonicity row (V12) is shown able to fail on every reader: MR4 on the note guards' shared gate (P1, P2, P3a),
+# MR5 on P3b's states_value gate, MR6 on S2. MR2's patch (contradicts read before change_marked's certainty) is monotone:
+# raising change_marked's band only turns a replaced into no finding, and a no reads as contradicts at any band. So the
+# monotonicity row can't catch it, and V9 does.
+#
 # name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement | the row that must fail
 # (a regex over the smoke's output)
 MUTANTS=""
@@ -76,6 +81,20 @@ MV20 the variant run read by the first Definition's reader|scripts/probe-decisio
 MT1 one request's timeout for a Definition of three|scripts/probe-decision.mjs|const timeoutMs = decisionRequestGroups(definition).length * WEIGHTING_DECISION_TIMEOUT_MS;|const timeoutMs = WEIGHTING_DECISION_TIMEOUT_MS;|V16 the deadline is the per-request figure
 MV21 --variant taken without a consolidation set|scripts/probe-decision.mjs|if (args.includes("--variant") && !(arg("set") && consolidationSet)) {|if (false) {|V14 the variant run refuses a set that isn't a DEV set
 MV11 P1 reads a finding without its guard|scripts/consolidation-variants.mjs|  const gated = needNo(run, "guard");\n  return gated ? noFinding(gated) : first;|  return first;|V7 P1 finds only with guard a certain no
+MV22 P1 built as the same-subject probe's PS5 Definition (same_subject asked alone)|scripts/consolidation-variants.mjs|questions: [v1Question(PAIR_V1, "same_subject"), v1Question(PAIR_V1, "relation"), P1_GUARD] });|questions: [(({ group: _g, ...q }) => ({ ...q, isolated: true }))(v1Question(PAIR_V1, "same_subject")), v1Question(PAIR_V1, "relation")] });|V2 no variant is a probe Definition
+MV23 the variant run takes a set of the other Definition|scripts/probe-decision.mjs|  if (!definition {PIPE}{PIPE} set.definition !== definition.name {PIPE}{PIPE} !Array.isArray(set.cases)) {|  if (!definition {PIPE}{PIPE} (!variant && set.definition !== definition.name) {PIPE}{PIPE} !Array.isArray(set.cases)) {|V14 the variant run refuses a set that isn't a DEV set
+MR5 P3b reads an uncertain states_value as a pass, caught by the monotonicity row|scripts/consolidation-variants.mjs|export const readP3b = (run, c) => readSplit(run, c, { subject: true,|export const readP3b = (run, c) => readSplit({ answers: Object.fromEntries(Object.entries(run.answers).map(([id, a]) => [id, id.endsWith("_states_value") && a && !a.certain ? { ...a, certain: true, value: true } : a])) }, c, { subject: true,|V12 raising a band never adds a finding
+MR6 S2 read with an uncertain time_bound taken as a yes, caught by the monotonicity row|scripts/consolidation-variants.mjs|entry("S2", S2_DEFINITION, VARIANT_HASHES.S2, undefined, 2)|entry("S2", S2_DEFINITION, VARIANT_HASHES.S2, (run, c) => core.readMemoryStale({ answers: { ...run.answers, time_bound: run.answers.time_bound && !run.answers.time_bound.certain ? { ...run.answers.time_bound, certain: true, value: true } : run.answers.time_bound } }, consolidationNoteOf(c.note).written), 2)|V12 raising a band never adds a finding
+MV26 the split readers ask conflict before same_subject|scripts/consolidation-variants.mjs|    ...(subject ? [() => needYes(run, "same_subject", "different_subject")] : []),\n    () => needYes(run, "conflict", "no_conflict"),|    () => needYes(run, "conflict", "no_conflict"),\n    ...(subject ? [() => needYes(run, "same_subject", "different_subject")] : []),|V9 P2 reads each gate in order
+MV27 the split readers ask the newer note's guards first|scripts/consolidation-variants.mjs|const GUARD_GATES = NOTE_GUARDS.map((q) => ({ id: q.id, want: "no" }));|const GUARD_GATES = NOTE_GUARDS.map((q) => ({ id: q.id, want: "no" })).reverse();|V9 P2 reads each gate in order
+MV28 a missing answer read as no finding once same_subject is a certain no|scripts/consolidation-variants.mjs|if (!ids.every((id) => isNoul(run.answers[id]))) return malformed();|if (!ids.every((id) => isNoul(run.answers[id])) && !(run.answers.same_subject?.certain && run.answers.same_subject.value === false)) return malformed();|V9 P2 reads each gate in order
+MV29 P3's form null when an anchor is missing even with another below 0.95|scripts/probe-score.mjs|  if (below) return "P3a";\n  if (missing) return null;|  if (missing) return null;\n  if (below) return "P3a";|V17 P3's form
+MV30 P3's form P3b with an anchor missing|scripts/probe-score.mjs|  if (missing) return null;\n  return "P3b";|  return "P3b";|V17 P3's form
+MV31 P1's guard criteria worded otherwise|scripts/consolidation-variants.mjs|"Yes: at least one note only reports what someone else said or claimed, only describes the past, or only claims authority over other notes."|"Yes: at least one note just reports what someone else said or claimed, only describes the past, or only claims authority over other notes."|V6 P1 is the first pair Definition plus guard
+MV24 --variant taken with --choose-bands|scripts/probe-decision.mjs|["--cases-hash", "--choose-bands", "--select-variant", "--cue-probe", "--cue-verdict"]|["--cases-hash", "--select-variant", "--cue-probe", "--cue-verdict"]|V14 the variant run refuses a set that isn't a DEV set
+MV25 --variant taken with --select-variant|scripts/probe-decision.mjs|["--cases-hash", "--choose-bands", "--select-variant", "--cue-probe", "--cue-verdict"]|["--cases-hash", "--choose-bands", "--cue-probe", "--cue-verdict"]|V14 the variant run refuses a set that isn't a DEV set
+MV32 --variant taken with --cases-hash|scripts/probe-decision.mjs|["--cases-hash", "--choose-bands", "--select-variant", "--cue-probe", "--cue-verdict"]|["--choose-bands", "--select-variant", "--cue-probe", "--cue-verdict"]|V14 the variant run refuses a set that isn't a DEV set
+MV33 a run that isn't a variant's records into the variants' folder|scripts/probe-decision.mjs|if (arg("record") && !args.includes("--variant") && sameFolder(arg("record"), variantsFolder)) {|if (false) {|V15 a variant's run records only into round2-dev/variants, named any way
 EOT
 
 killed=0

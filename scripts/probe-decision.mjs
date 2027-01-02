@@ -74,6 +74,8 @@
 // Definition and reader, and the header names the slot. It is refused (exit 2, nothing asked) for a slot not listed, a
 // variant whose Definition isn't its written-out hash, a set that isn't one of the four DEV sets (by sha256), a set of
 // the other Definition, or a --record other than scripts/measurements/memory_consolidation/round2-dev/variants.
+// --variant with --cases-hash, --choose-bands, --select-variant, --cue-probe or --cue-verdict is refused, and so is a
+// --record into that folder by any run that isn't a variant's (exit 2, before anything else).
 //
 // --choose-bands <record>,<record>,... --set <calibration set> chooses each question's band from calibration records
 // with no model (scripts/probe-score.mjs chooseConsolidationBand): per digest, the lowest band from 0.60 to 0.95 with no
@@ -170,6 +172,31 @@ const arg = (name, fallback) => {
 const base = arg("base", "http://127.0.0.1:11434");
 const model = arg("model");
 const which = arg("definition", "working-note");
+/** Where a variant's DEV runs are recorded (--set <DEV set> --variant <slot> --record), and nothing else is. */
+const VARIANT_RECORDS = "scripts/measurements/memory_consolidation/round2-dev/variants";
+const sameFolder = (a, b) => {
+  try {
+    return realpathSync(a) === realpathSync(b);
+  } catch {
+    return false;
+  }
+};
+// --variant belongs to a consolidation --set run only: with a mode that reads no set or runs no variant it is refused,
+// and a --record into the variants' folder is refused for any run that isn't a variant's. Both before anything else.
+{
+  const { dirname, join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const variantsFolder = join(dirname(fileURLToPath(import.meta.url)), "..", VARIANT_RECORDS);
+  const otherMode = ["--cases-hash", "--choose-bands", "--select-variant", "--cue-probe", "--cue-verdict"].find((mode) => args.includes(mode));
+  if (args.includes("--variant") && otherMode) {
+    console.error(`--variant refused: a variant runs on a DEV set (--set <DEV set> --variant <slot>), not with ${otherMode}; nothing was asked`);
+    process.exit(2);
+  }
+  if (arg("record") && !args.includes("--variant") && sameFolder(arg("record"), variantsFolder)) {
+    console.error(`--record refused: ${VARIANT_RECORDS} holds a variant's runs only (--set <DEV set> --variant <slot>); nothing was asked`);
+    process.exit(2);
+  }
+}
 // --cases-hash <set>: the set's file sha256 and cases sha256 (scripts/probe-set-hash.mjs, the one reference
 // implementation) and the prose keys left out. No model and no server: nothing is asked. It runs before the built core
 // is loaded, so it works on a tree that hasn't been built.
@@ -215,8 +242,6 @@ const {
 
 // Memory consolidation's two Definitions (#199 part 2), by the set's "definition" or --definition.
 const CONSOLIDATION_PROBES = { "memory-pair": "memory_pair", "memory-stale": "memory_stale" };
-/** Where a variant's DEV runs are recorded (--set <DEV set> --variant <slot> --record). */
-const VARIANT_RECORDS = "scripts/measurements/memory_consolidation/round2-dev/variants";
 const consolidationDefinitionOf = async (name) => {
   const { MEMORY_PAIR_DEFINITION, MEMORY_STALE_DEFINITION } = await import("../packages/mindstone-core/dist/index.js");
   return name === "memory_pair" ? MEMORY_PAIR_DEFINITION : name === "memory_stale" ? MEMORY_STALE_DEFINITION : undefined;
@@ -236,7 +261,6 @@ if (args.includes("--choose-bands")) {
     process.exit(2);
   };
   const reasonOf = (thrown) => printable(thrown instanceof Error ? thrown.message : String(thrown));
-  if (args.includes("--variant")) refuse("--variant runs a variant on a DEV set (--set <DEV set> --variant <slot>); bands are chosen for the first Definitions");
   const files = String(arg("choose-bands", "")).split(",").filter((f) => f.trim() !== "");
   if (files.length === 0) refuse("it needs the calibration records, comma-separated");
   if (!arg("set")) refuse("it needs --set <calibration set>, the set the records were run on");
@@ -336,7 +360,6 @@ if (args.includes("--select-variant")) {
     console.error(`--select-variant refused: ${why}; nothing selected`);
     process.exit(2);
   };
-  if (args.includes("--variant")) refuse("--variant runs a variant on a DEV set (--set <DEV set> --variant <slot>); selection reads records only");
   if (CONSOLIDATION_VARIANTS.length === 0) refuse("no variants registered (scripts/consolidation-variants.mjs)");
   const dev = loadDevSets(join(dirname(fileURLToPath(import.meta.url)), ".."));
   const hashes = new Set(CONSOLIDATION_VARIANTS.map((v) => v.definition.hash));

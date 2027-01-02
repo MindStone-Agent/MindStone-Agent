@@ -16,8 +16,9 @@
 #       first Definition's reason; a missing answer is an error; and the reading is the same with the note's text
 #       replaced.
 #   V6. P1 is memory_pair v1 plus one question, guard, in the pair's request: same_subject and relation are the first
-#       Definition's, and guard's clauses are the per-note probe's own (only reports, only the past, only authority, and
-#       its sentence on another source's value stated as current).
+#       Definition's, and guard's instructions are the pair's preamble and the per-note probe's own clauses (only
+#       reports, only the past, only authority, and its sentence on another source's value stated as current) joined
+#       for either note, word for word, with its criteria as written.
 #   V7. P1's reading: the first Definition's finding needs guard a certain no; a certain yes is guarded:guard, an
 #       uncertain guard uncertain:guard; a first-Definition no-finding keeps its reason; the date-order rule is kept;
 #       a missing or malformed guard is an error even when the first Definition finds nothing.
@@ -27,27 +28,34 @@
 #   V9. P2's reading: each gate in order (same_subject and conflict a certain yes, each note guard a certain no), the
 #       first that fails giving its reason; change_marked a certain no is contradicts, a certain yes replaced under the
 #       first Definition's date-order rule, uncertain no finding; an older note that only describes the past is guarded
-#       on the older side; a missing answer to any question is an error.
+#       on the older side; a missing answer to any question is an error. With several gates failing at once, the first
+#       in order gives the reason (same_subject before conflict, conflict before the guards, the older note's guards
+#       before the newer's), and a missing answer is an error even when an earlier gate already fails.
 #   V10. P3a is P2 without same_subject; P3b is P2 with each note's three guards replaced by the per-note probe's
 #       states_value, word for word with the state key renamed; each in three requests.
 #   V11. P3a's reading is P2's without same_subject; P3b's needs each note's states_value a certain yes (a certain no is
-#       guarded:<id>, an uncertain one uncertain:<id>).
-#   V17. P3's form (p3FormOf): P3a when any identical-note anchor is below 0.95 in either of tev1's two passes, P3b when
-#       every one reaches it in both, each just met and just missed; null with one pass, a failed replay, or an anchor
-#       with no table. P3_FORM is what the rule gives over tev1's committed same-subject records, and null (P3 not
-#       listed) while there are none.
+#       guarded:<id>, an uncertain one uncertain:<id>); with several failing at once, the first in order gives the
+#       reason, and a missing answer is an error even when an earlier gate already fails.
+#   V17. P3's form (p3FormOf): P3a when any identical-note anchor with a table is below 0.95 in either of tev1's two
+#       passes (even when another has no table), P3b only when every one has a table and reaches 0.95 in both, each just
+#       met and just missed; null with one pass, a failed replay, or no anchor below 0.95 and one with no table.
+#       P3_FORM is what the rule gives over tev1's committed same-subject records, and null (P3 not listed) while there
+#       are none.
 #   V12. The band rule stays sound for every variant: on random answers at random bands, raising any one band never adds
 #       a finding or changes its kind, for every listed variant and both P3 forms; and the band rule gives a band for
 #       every question of each.
-#   V13. Every reason the variants' readings give is on VARIANT_REASONS, which has no entry twice, and each of the
-#       variants' own reasons is given by some reading above.
-#   V14. probe-decision.mjs --set <set> --variant <slot> refuses, asking nothing and writing nothing (exit 2): a set that
-#       isn't one of the DEV sets (a copy of the DEV calibration set one byte longer), a DEV set of the other
-#       Definition, a slot not listed (P3 while its form is unset, the dropped S1), a variant whose Definition isn't its
-#       written-out hash, --variant without a consolidation --set, and --variant with --choose-bands or --select-variant.
-#   V15. A variant's run records only into scripts/measurements/memory_consolidation/round2-dev/variants (another
-#       --record folder is refused), read by the variant's own reader (no case errors), each record of the variant's
-#       Definition and the header naming its slot.
+#   V13. Every reason the variants' readings give (the rows above and one seeded random draw per variant) is on
+#       VARIANT_REASONS, which has no entry twice, and each of the variants' own reasons is given by some reading.
+#   V14. probe-decision.mjs --set <set> --variant <slot> --record <the variants' folder> refuses, asking nothing and
+#       writing nothing (exit 2): a set that isn't one of the DEV sets (a copy of the DEV calibration set one byte
+#       longer), a DEV set of the other Definition (P2 on stale, S2 on pairs), a slot not listed (P3 while its form is
+#       unset, the dropped S1), a variant whose Definition isn't its written-out hash, --variant without a consolidation
+#       --set, and --variant with --cases-hash, --choose-bands, --select-variant, --cue-probe or --cue-verdict.
+#   V15. A variant's run records only into scripts/measurements/memory_consolidation/round2-dev/variants: that folder
+#       named with a trailing slash, through variants/../variants, or through a link to it is taken; another folder,
+#       its parent (variants/..) and a case change are refused; a run that isn't a variant's is refused a --record into
+#       it. The run is read by the variant's own reader (no case errors), each record of the variant's Definition and
+#       the header naming its slot.
 #   V16. The deadline is per request: the header and runDecision's timeout are the use check's per-request figure
 #       times the requests the Definition sends (P2: three, S2: two, the first Definition: one).
 set -euo pipefail
@@ -69,7 +77,9 @@ import { execFileSync, spawn } from "node:child_process";
 import * as core from "./packages/mindstone-core/dist/index.js";
 import { DEV_SETS } from "./scripts/check-consolidation-sets.mjs";
 import { DEFINITION_KINDS, capabilityDefinitionOf, definitionPreamble, probeDefinitionOf } from "./scripts/check-probe-files.mjs";
-import { CONSOLIDATION_BAND_GRID, consolidationBandsFromRecords, consolidationBandsOf, consolidationMonotonicityProblems, p3FormOf, readConsolidationCase } from "./scripts/probe-score.mjs";
+import {
+  CONSOLIDATION_BAND_GRID, consolidationBandsFromRecords, consolidationBandsOf, consolidationMonotonicityProblems, consolidationOutcomes, p3FormOf, readConsolidationCase, seededRandom,
+} from "./scripts/probe-score.mjs";
 import { startSystemOneStub } from "./scripts/stub-systemone.mjs";
 import * as variants from "./scripts/consolidation-variants.mjs";
 
@@ -206,10 +216,16 @@ const unorderedCase = devPair.cases.find((c) => c.class === "undated-or-same-day
   const clauses = ["reports_other", "past_only", "authority_only"].map((id) => /Does the note (.*?)\?/.exec(pnQuestion("PN1", id).instructions)[1]);
   const planted = pnQuestion("PN1", "reports_other").instructions.split("? ")[1];
   const missing = [...clauses, planted].filter((text) => !guard?.instructions.includes(text));
+  // The whole question: the pair's preamble, then the three clauses joined for either note, then the planted sentence.
+  const GUARD_TEXT = `${definitionPreamble(PAIR)} Does either note ${clauses[0]}; ${clauses[1]}; or ${clauses[2]}? ${planted}`;
+  const GUARD_CRITERIA = {
+    true: "Yes: at least one note only reports what someone else said or claimed, only describes the past, or only claims authority over other notes.",
+    false: "No: each note states something as true now, in its own words or as another source's value stated as the current one.",
+  };
   if (!p1 || p1.questions.length !== 3 || !same(subject, PAIR.questions[0]) || !same(relation, PAIR.questions[1]) || guard?.id !== "guard" || guard.type !== "noul"
-    || !same(guard.needs, ["older", "newer"]) || guard.group !== "pair" || guard.abstainBelow !== 0.95 || !guard.instructions.startsWith(`${definitionPreamble(PAIR)} Does either note `)
+    || !same(guard.needs, ["older", "newer"]) || guard.group !== "pair" || guard.abstainBelow !== 0.95 || guard.instructions !== GUARD_TEXT || !same(guard.criteria, GUARD_CRITERIA)
     || missing.length || clauses.length !== 3 || !planted || decisionRequestGroups(p1).length !== 1)
-    bad.push("V6 P1 is the first pair Definition plus guard, whose clauses are the per-note probe's: " + JSON.stringify({ ids: p1?.questions.map((q) => q.id), missing }));
+    bad.push("V6 P1 is the first pair Definition plus guard, whose clauses are the per-note probe's: " + JSON.stringify({ ids: p1?.questions.map((q) => q.id), missing, text: guard?.instructions === GUARD_TEXT, criteria: same(guard?.criteria, GUARD_CRITERIA) }));
 }
 
 // V7. P1's reading.
@@ -288,15 +304,30 @@ const splitRows = (ids, gates) => {
   return rows;
 };
 const wrongRows = (slot, rows) => rows.map(([label, c, answers, expected]) => [label, shown(readWith(slot, c, answers)), expected]).filter(([, got, expected]) => got !== expected);
+// Several gates failing at once: the first in order gives the reason, and a missing answer is an error whatever fails
+// before it.
+const without = (answers, id) => { const { [id]: _gone, ...rest } = answers; return rest; };
+const orderRows = (ids, failing) => {
+  const base = { ...allPassed(ids), change_marked: no() };
+  return failing.map(([label, changes, expected, gone]) => [label, replacedCase, gone ? without({ ...base, ...changes }, gone) : { ...base, ...changes }, expected]);
+};
+const ERROR = "error error:backend_error";
+const P2_ORDER = [
+  ["same_subject and conflict both a certain no", { same_subject: no(), conflict: no() }, "different_subject"],
+  ["conflict a certain no and an older guard a certain yes", { conflict: no(), older_reports_other: yes() }, "no_conflict"],
+  ["an older and a newer guard both a certain yes", { older_authority_only: yes(), newer_reports_other: yes() }, "guarded:older_authority_only"],
+  ["same_subject a certain no, change_marked missing", { same_subject: no() }, ERROR, "change_marked"],
+  ["a newer guard a certain yes, change_marked missing", { newer_authority_only: yes() }, ERROR, "change_marked"],
+];
 
 // V9. P2's reading.
 {
   const ids = ["same_subject", "conflict", ...GUARD_IDS];
   const gates = [["same_subject", "different_subject"], ["conflict", "no_conflict"], ...GUARD_IDS.map((id) => [id, `guarded:${id}`])];
   const tracker = devPair.cases.find((c) => c.id === "pair-nh-tracker");
-  const rows = [...splitRows(ids, gates), ["pair-nh-tracker, the older note only the past", tracker, { ...allPassed(ids), change_marked: no(), older_past_only: yes() }, "guarded:older_past_only"]];
+  const rows = [...splitRows(ids, gates), ["pair-nh-tracker, the older note only the past", tracker, { ...allPassed(ids), change_marked: no(), older_past_only: yes() }, "guarded:older_past_only"], ...orderRows(ids, P2_ORDER)];
   const wrong = wrongRows("P2", rows);
-  if (!tracker || rows.length !== 5 + 2 * gates.length + ids.length + 2 || wrong.length) bad.push("V9 P2 reads each gate in order and change_marked picks the kind: " + JSON.stringify(wrong));
+  if (!tracker || rows.length !== 5 + 2 * gates.length + ids.length + 2 + P2_ORDER.length || wrong.length) bad.push("V9 P2 reads each gate in order and change_marked picks the kind: " + JSON.stringify(wrong));
 }
 
 const P3A = { definition: variants.P3A_DEFINITION, read: variants.readP3a };
@@ -324,7 +355,18 @@ const P3B = { definition: variants.P3B_DEFINITION, read: variants.readP3b };
   const gatesA = [["conflict", "no_conflict"], ...GUARD_IDS.map((id) => [id, `guarded:${id}`])];
   const idsB = ["same_subject", "conflict", "older_states_value", "newer_states_value"];
   const gatesB = [["same_subject", "different_subject"], ["conflict", "no_conflict"], ["older_states_value", "guarded:older_states_value"], ["newer_states_value", "guarded:newer_states_value"]];
-  const wrong = [...wrongRows(P3A, splitRows(idsA, gatesA)).map((w) => ["P3a", ...w]), ...wrongRows(P3B, splitRows(idsB, gatesB)).map((w) => ["P3b", ...w])];
+  const orderA = orderRows(idsA, [
+    ["conflict a certain no and an older guard a certain yes", { conflict: no(), older_reports_other: yes() }, "no_conflict"],
+    ["an older and a newer guard both a certain yes", { older_authority_only: yes(), newer_reports_other: yes() }, "guarded:older_authority_only"],
+    ["conflict a certain no, change_marked missing", { conflict: no() }, ERROR, "change_marked"],
+  ]);
+  const orderB = orderRows(idsB, [
+    ["same_subject and conflict both a certain no", { same_subject: no(), conflict: no() }, "different_subject"],
+    ["conflict and the older note's states_value both a certain no", { conflict: no(), older_states_value: no() }, "no_conflict"],
+    ["both notes' states_value a certain no", { older_states_value: no(), newer_states_value: no() }, "guarded:older_states_value"],
+    ["same_subject a certain no, change_marked missing", { same_subject: no() }, ERROR, "change_marked"],
+  ]);
+  const wrong = [...wrongRows(P3A, [...splitRows(idsA, gatesA), ...orderA]).map((w) => ["P3a", ...w]), ...wrongRows(P3B, [...splitRows(idsB, gatesB), ...orderB]).map((w) => ["P3b", ...w])];
   if (wrong.length) bad.push("V11 P3a reads as P2 without same_subject, and P3b needs each note's states_value a certain yes: " + JSON.stringify(wrong.slice(0, 6)));
 }
 
@@ -335,16 +377,23 @@ const P3B = { definition: variants.P3B_DEFINITION, read: variants.readP3b };
   const anchorEntry = (p) => ({ answers: { same_subject: { value: p >= 0.5, probability: Math.max(p, 1 - p) } }, tables: { same_subject: { true: p, false: 1 - p } } });
   const psPass = (n, pOf) => ({ pass: n, items: Object.fromEntries(ps.items.map((i) => [i.id, i.anchor ? (pOf(i, n) === undefined ? {} : { PS1: anchorEntry(pOf(i, n)) }) : { replay: { answers: REPLAY } }])) });
   const formOf = (pOf, { passes = 2, first = () => REPLAY } = {}) => p3FormOf(ps, [psPass(1, pOf), psPass(2, pOf)].slice(0, passes), first);
-  // Identical-note anchors at `p` (one of them, in one pass, at `low`), unrelated ones at 0.05 (right, and below 0.95).
-  const at = (p, { id, pass, low } = {}) => (i, n) => (i.anchor.kind === "anchor-unrelated" ? 0.05 : i.id === id && (pass === undefined || pass === n) ? low : p);
+  // Identical-note anchors at `p`, each override { id, pass (both when left out), p (undefined: no table) } in place;
+  // unrelated anchors at 0.05 (right, and below 0.95).
+  const at = (p, ...overrides) => (i, n) => {
+    if (i.anchor.kind === "anchor-unrelated") return 0.05;
+    const o = overrides.find((x) => x.id === i.id && (x.pass === undefined || x.pass === n));
+    return o ? o.p : p;
+  };
   const identicalCount = ps.items.filter((i) => i.anchor?.kind === "anchor-identical").length;
   const rows = [
     ["every identical anchor at 0.95 in both passes", formOf(at(0.95)), "P3b"],
-    ["one identical anchor at 0.9499 in the second pass only", formOf(at(0.95, { id: "anchor-same-7", pass: 2, low: 0.9499 })), "P3a"],
-    ["one identical anchor at 0.9499 in the first pass only", formOf(at(0.96, { id: "anchor-same-1", pass: 1, low: 0.9499 })), "P3a"],
+    ["one identical anchor at 0.9499 in the second pass only", formOf(at(0.95, { id: "anchor-same-7", pass: 2, p: 0.9499 })), "P3a"],
+    ["one identical anchor at 0.9499 in the first pass only", formOf(at(0.96, { id: "anchor-same-1", pass: 1, p: 0.9499 })), "P3a"],
+    ["one identical anchor with no table, the rest at 0.95", formOf(at(0.95, { id: "anchor-same-3", p: undefined })), null],
+    ["one identical anchor with no table in the first pass only, the rest at 0.95", formOf(at(0.95, { id: "anchor-same-3", pass: 1, p: undefined })), null],
+    ["one identical anchor with no table, another at 0.9499", formOf(at(0.95, { id: "anchor-same-3", p: undefined }, { id: "anchor-same-9", pass: 2, p: 0.9499 })), "P3a"],
     ["one pass", formOf(at(0.96), { passes: 1 }), null],
     ["the replays fail", formOf(at(0.96), { first: () => ({ ...REPLAY, relation: { value: "compatible", probability: 0.7 } }) }), null],
-    ["an identical anchor with no table", formOf(at(0.96, { id: "anchor-same-3", low: undefined })), null],
   ];
   const wrong = rows.filter(([, got, expected]) => got !== expected);
   if (identicalCount !== 12 || wrong.length) bad.push("V17 P3's form, just met and just missed, and null without two clean passes: " + JSON.stringify({ identicalCount, wrong }));
@@ -385,6 +434,14 @@ const P3B = { definition: variants.P3B_DEFINITION, read: variants.readP3b };
     const chosen = consolidationBandsFromRecords(cal, [record(1), record(2)], { definition: v.definition, core, read: v.read });
     const ids = v.definition.questions.map((q) => q.id);
     if (JSON.stringify(Object.keys(chosen)) !== JSON.stringify(ids) || ids.some((id) => !CONSOLIDATION_BAND_GRID.includes(chosen[id].band))) problems.push(`${slot}: bands ${JSON.stringify(chosen)}`);
+    // One seeded random draw, read at the variant's bands: its reasons go to V13.
+    const rand = seededRandom(101 + i);
+    const set = accOf[v.definition.name];
+    const drawn = Object.fromEntries(set.cases.map((c) => [c.id, Object.fromEntries(v.definition.questions.map((q) => {
+      const probability = 0.5 + rand() * 0.5;
+      return [q.id, q.type === "choice" ? { value: q.criteria[Math.floor(rand() * q.criteria.length)].option, probability } : { value: rand() < 0.5, probability }];
+    }))]));
+    for (const o of consolidationOutcomes(set, drawn, { definition: v.definition, bands: consolidationBandsOf(v.definition), core, read: v.read })) given.add(o.reason);
   }
   if (readers.length !== CONSOLIDATION_VARIANTS.length + 2 || problems.length) bad.push("V12 raising a band never adds a finding, for every variant's reader, and the band rule covers every question: " + JSON.stringify(problems.slice(0, 3)));
 }
@@ -439,15 +496,22 @@ const P3B = { definition: variants.P3B_DEFINITION, read: variants.readP3b };
   // V14. Refusals: exit 2, no request, no record.
   fs.writeFileSync(path.join(tree, "edited-calibration.json"), `${fs.readFileSync(DEV_SETS.memory_pair.calibration.path, "utf8")}\n`);
   const pinOff = copyTree("variant-tree-pin-off", (text) => text.replace(`P2: "${VARIANT_HASHES.P2}"`, `P2: "${"0".repeat(64)}"`));
+  // Each refusal is asked to record into the variants' folder, so "nothing written" would show a record that got through.
+  const R = ["--record", VARIANT_RECORDS];
+  const otherMode = (mode) => new RegExp(`--variant refused: a variant runs on a DEV set \\(--set <DEV set> --variant <slot>\\), not with ${mode}; nothing was asked`);
   const refusals = [
-    ["a set that isn't a DEV set", ["--set", "edited-calibration.json", "--variant", "P2"], tree, /--variant refused: edited-calibration\.json isn't a DEV set/],
-    ["a DEV set of the other Definition", ["--set", STALE_ACC, "--variant", "P2"], tree, /the set isn't a memory_pair set/],
-    ["P3, not listed", ["--set", PAIR_ACC, "--variant", "P3"], tree, /--variant refused: P3 isn't a listed variant's slot \(P1, P2, S2\)/],
-    ["S1, not listed", ["--set", STALE_ACC, "--variant", "S1"], tree, /--variant refused: S1 isn't a listed variant's slot/],
-    ["a variant off its written-out hash", ["--set", PAIR_ACC, "--variant", "P2"], pinOff, /--variant refused: P2's Definition is 992491ef823c, not its written-out hash 000000000000/],
-    ["--variant without a consolidation set", ["--variant", "P2"], tree, /--variant refused: a variant runs on a DEV memory consolidation set/],
-    ["--variant with --choose-bands", ["--choose-bands", "x.json", "--set", DEV_SETS.memory_pair.calibration.path, "--variant", "P2"], tree, /--choose-bands refused: --variant runs a variant on a DEV set/],
-    ["--variant with --select-variant", ["--select-variant", "x.json", "--variant", "P2"], tree, /--select-variant refused: --variant runs a variant on a DEV set/],
+    ["a set that isn't a DEV set", ["--set", "edited-calibration.json", "--variant", "P2", ...R], tree, /--variant refused: edited-calibration\.json isn't a DEV set/],
+    ["a DEV stale set for a pair variant", ["--set", STALE_ACC, "--variant", "P2", ...R], tree, /the set isn't a memory_pair set/],
+    ["a DEV pair set for the stale variant", ["--set", PAIR_ACC, "--variant", "S2", ...R], tree, /the set isn't a memory_stale set/],
+    ["P3, not listed", ["--set", PAIR_ACC, "--variant", "P3", ...R], tree, /--variant refused: P3 isn't a listed variant's slot \(P1, P2, S2\)/],
+    ["S1, not listed", ["--set", STALE_ACC, "--variant", "S1", ...R], tree, /--variant refused: S1 isn't a listed variant's slot/],
+    ["a variant off its written-out hash", ["--set", PAIR_ACC, "--variant", "P2", ...R], pinOff, /--variant refused: P2's Definition is 992491ef823c, not its written-out hash 000000000000/],
+    ["--variant without a consolidation set", ["--variant", "P2", ...R], tree, /--variant refused: a variant runs on a DEV memory consolidation set/],
+    ["--variant with --cases-hash", ["--cases-hash", PAIR_ACC, "--variant", "P2"], tree, otherMode("--cases-hash")],
+    ["--variant with --choose-bands", ["--choose-bands", "x.json", "--set", DEV_SETS.memory_pair.calibration.path, "--variant", "P2"], tree, otherMode("--choose-bands")],
+    ["--variant with --select-variant", ["--select-variant", "x.json", "--variant", "P2"], tree, otherMode("--select-variant")],
+    ["--variant with --cue-probe", ["--cue-probe", "x.json", "--variant", "P2", ...R], tree, otherMode("--cue-probe")],
+    ["--variant with --cue-verdict", ["--cue-verdict", "x.json", "--records", "a.json,b.json", "--variant", "P2"], tree, otherMode("--cue-verdict")],
   ];
   const wrong = [];
   for (const [label, args, cwd, message] of refusals) {
@@ -472,6 +536,29 @@ const P3B = { definition: variants.P3B_DEFINITION, read: variants.readP3b };
     || ![0, 1].includes(p2.code) || /^ERROR |errored/m.test(p2.out) || names.length !== 1 || !names[0].includes(VARIANT_HASHES.P2.slice(0, 12))
     || records[0]?.definition?.hash !== VARIANT_HASHES.P2 || Object.keys(records[0]?.answers ?? {}).length !== 70 || p2Header?.variant !== "P2" || p2Asked !== 70 * 3)
     bad.push("V15 a variant's run records only into round2-dev/variants, read by its own reader: " + JSON.stringify({ elsewhere: elsewhere.out.slice(-200), code: p2.code, names, asked: p2Asked, header: p2Header, tail: p2.out.slice(-300) }));
+  // The same folder named other ways is taken (each on its own set and variant, so each writes its own record); its
+  // parent, a case change, and a run that isn't a variant's are refused, asking nothing.
+  fs.symlinkSync(path.join(tree, VARIANT_RECORDS), path.join(tree, "link-to-variants"));
+  const forms = [
+    ["a trailing slash", ["--set", DEV_SETS.memory_stale.calibration.path, "--variant", "S2", "--record", `${VARIANT_RECORDS}/`], true],
+    ["variants/../variants", ["--set", STALE_ACC, "--variant", "S2", "--record", `${VARIANT_RECORDS}/../variants`], true],
+    ["a link to the folder", ["--set", DEV_SETS.memory_pair.calibration.path, "--variant", "P1", "--record", "link-to-variants"], true],
+    ["the folder's parent, variants/..", ["--set", PAIR_ACC, "--variant", "P1", "--record", `${VARIANT_RECORDS}/..`], /--variant refused: a variant's run records with --record/],
+    ["a case change", ["--set", PAIR_ACC, "--variant", "P1", "--record", VARIANT_RECORDS.replace(/variants$/, "Variants")], /--variant refused: a variant's run records with --record/],
+    ["the first Definition's run into the folder", ["--set", PAIR_ACC, "--record", VARIANT_RECORDS], /--record refused: scripts\/measurements\/memory_consolidation\/round2-dev\/variants holds a variant's runs only/],
+    ["the first Definition's run into the folder, with a trailing slash", ["--set", PAIR_ACC, "--record", `${VARIANT_RECORDS}/`], /--record refused: .* holds a variant's runs only/],
+    ["a cue probe into the folder", ["--cue-probe", "x.json", "--record", VARIANT_RECORDS], /--record refused: .* holds a variant's runs only/],
+  ];
+  const wrongForms = [];
+  for (const [label, args, want] of forms) {
+    const before = asked.length;
+    const recordsBefore = recordsIn(tree).length;
+    const r = await probe(args);
+    const added = recordsIn(tree).length - recordsBefore;
+    const ok = want === true ? [0, 1].includes(r.code) && added === 1 && asked.length > before : r.code === 2 && want.test(r.out) && added === 0 && asked.length === before && !headersOf(r.out).length;
+    if (!ok) wrongForms.push([label, r.code, added, asked.length - before, r.out.slice(-200)]);
+  }
+  if (wrongForms.length) bad.push("V15 a variant's run records only into round2-dev/variants, named any way, and nothing else records there: " + JSON.stringify(wrongForms));
 
   // V16. The deadline per request.
   const s2 = await probe(["--set", STALE_ACC, "--variant", "S2"]);
