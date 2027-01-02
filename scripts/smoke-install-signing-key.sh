@@ -599,7 +599,9 @@ run "${FN}" freshnokeyproj --source "${ROOT}" --console-source "${CON_NEW}"
 rm -f "${DERIVE_NO_ENV}"
 check "(fresh) a signing Console that can't read its key: stops after the build, before up, saying so" '[[ "${rc}" != 0 && "${out}" == *"The Console in this stack signs identity, but its key in"* ]] && grep -qE "compose.* build$" "${CALLS}" && ! grep -qE "compose.* up -d" "${CALLS}"'
 check "(fresh) and gateway.env gets no Console key line from that run" '! has_line "${FN}/gateway.env" MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS'
-check "(rollback) a first install refused after the build: the tags the build added taken off, and it says the stack is as it was" '[[ -z "$(grep -E "^freshnokeyproj-" "${IMAGE_IDS}")" && "${out}" == *"Nothing was stopped or started: the stack'"'"'s images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run."* ]]'
+# A first install with --no-agent-sandboxes (run's flag) keeps that decision in .env (#396, plan v2.2 2.24 C4), and
+# the message names it.
+check "(rollback) a first install refused after the build: the tags the build added taken off, and it says the stack is as it was" '[[ -z "$(grep -E "^freshnokeyproj-" "${IMAGE_IDS}")" && "${out}" == *"Nothing was stopped or started: the stack'"'"'s images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run (except MINDSTONE_AGENT_SANDBOXES_FRESH=shared, kept in .env so the next run sets up the same)."* ]]'
 printf 'freshnokeyproj-egress\n' >"${RM_FAIL}"
 touch "${DERIVE_NO_ENV}"
 run "${FN}" freshnokeyproj --source "${ROOT}" --console-source "${CON_NEW}"
@@ -1091,8 +1093,9 @@ C="${TMP_DIR}/count"
 EXTRA_PATH="${STUB_COUNT}" run "${C}" countproj --source "${ROOT}" --console-source "${CON_NEW}"
 check "(count) the run stops at the secrets count, naming 8, before any build" '[[ "${rc}" != 0 && "${out}" == *"console.env should have 8 secrets set; it has 7."* ]] && ! grep -qE "compose.* (build|up)" "${CALLS}" && [[ -z "$(value "${C}/console.env" MINDSTONE_IDENTITY_SIGNING_KEY)" ]]'
 # A first install stopped before the build is put back to the start of the run (#590): .env as the run made it before
-# writing (empty), and none of the fetched files. The run is then made again as it was.
-check "(prebuild) a first install stopped at the secrets count: .env empty again, no compose.yml, librechat.yaml or console.env.example left" '[[ -f "${C}/.env" && ! -s "${C}/.env" && ! -e "${C}/compose.yml" && ! -e "${C}/librechat.yaml" && ! -e "${C}/console.env.example" && "${out}" == *"Nothing was built, stopped or started: .env, compose.yml, librechat.yaml and console.env.example are as they were before this run."* ]]'
+# writing (empty, but for the fresh install's decision, which --no-agent-sandboxes makes shared and which is kept: #396,
+# plan v2.2 2.24 C4), and none of the fetched files. The run is then made again as it was.
+check "(prebuild) a first install stopped at the secrets count: .env holds only MINDSTONE_AGENT_SANDBOXES_FRESH=shared again, no compose.yml, librechat.yaml or console.env.example left" '[[ -f "${C}/.env" && "$(cat "${C}/.env")" == "MINDSTONE_AGENT_SANDBOXES_FRESH=shared" && ! -e "${C}/compose.yml" && ! -e "${C}/librechat.yaml" && ! -e "${C}/console.env.example" && "${out}" == *"Nothing was built, stopped or started: .env, compose.yml, librechat.yaml and console.env.example are as they were before this run (except MINDSTONE_AGENT_SANDBOXES_FRESH=shared, kept in .env so the next run sets up the same)."* ]]'
 printf 'MINDSTONE_IDENTITY_SIGNING_KEY=ed25519-priv:short\n' >>"${C}/console.env"
 run "${C}" countproj --source "${ROOT}" --console-source "${CON_NEW}"
 check "(count) a key that isn't ed25519-priv:<base64 of 32 bytes> doesn't count, and the message says what to do" '[[ "${rc}" != 0 && "${out}" == *"should have 8 secrets set; it has 7. A MINDSTONE_IDENTITY_SIGNING_KEY that isn'"'"'t"* ]] && ! grep -qE "compose.* (build|up)" "${CALLS}"'

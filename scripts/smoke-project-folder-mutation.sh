@@ -541,6 +541,9 @@ installer_mutant I153 "(P7) --no-project never touches the folder" '  if [[ "${n
     PROJECT_DIR=""; d="$(env_get "${ENV_FILE}" MINDSTONE_PROJECT_DIR)"; [[ ! -d "${d}" ]] || : >"${d}/.touched"'
 # The folder's device and inode that can't be read: a refusal naming it, not a stop without a reason.
 installer_mutant I154 "(P6) ino-unreadable: refused" ' || project_refuse "its device and inode can'"'"'t be read"' ''
+# A --no-project run whose compose calls keep the project folder's files (#396: the fresh-install read of the gateway's
+# image runs dc before the files step removes them).
+installer_mutant I155 "(P7) and the compose calls no longer carry it" '  [[ "${no_project}" != 1 ]] || DC_NO_PROJECT=1' '  :'
 # A git that can't say its version (P17): each read of it falls back to no version, or the run stops without a reason.
 installer_mutant I151 "(P17) git-no-version:" "\\3/p')\" || v=\"\"" "\\3/p')\""
 installer_mutant I152 "(P6) cfg-unreadable-no-version: refused" "\\2/p')\" || a=\"\"" "\\2/p')\""
