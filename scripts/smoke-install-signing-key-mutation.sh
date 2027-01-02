@@ -309,10 +309,10 @@ installer_mutant K9 guard '"${files}/${GATEWAY_IDENTITY_MARKER}" 2>/dev/null)" |
 installer_mutant K10 guard '    if [[ -f "${files}/${GATEWAY_IDENTITY_MARKER}" ]]; then printf yes; else printf no; fi' '    printf yes'
 installer_mutant K12 guard 'config.multiUser.enabled === true ? "on" : "off"' 'false ? "on" : "off"'
 installer_mutant K13 guard '
-    users_agents="$(users_agents_state)"
+    users_agents="$(DC_NO_OVERRIDE="${agent_pre_g11}" users_agents_state)"
     case "${users_agents}" in
       off) ;;' '
-    users_agents="$(users_agents_state)"
+    users_agents="$(DC_NO_OVERRIDE="${agent_pre_g11}" users_agents_state)"
     case "${users_agents}" in
       off | unknown*) ;;'
 entrypoint_mutant K14 entry 'fail("MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS must be' 'fail(consoleKeysVar + ": MINDSTONE_CONSOLE_IDENTITY_PUBLIC_KEYS must be'

@@ -99,8 +99,8 @@ a GPU on any service|FAIL G9K G11 refuses an override that reserves a GPU for th
 a GPU entry's driver not checked|FAIL G9K G11 refuses an override that reserves ollama a device with driver: other, by G9K, naming the entry|scripts/agent-sandbox-compose-rules.mjs| && x.driver === "nvidia" && | && 
 a GPU entry's keys not checked|FAIL G9K G11 refuses an override whose ollama GPU entry has another key (options), by G9K, naming the entry|scripts/agent-sandbox-compose-rules.mjs|Object.keys(x).every((k) => GPU_ENTRY_KEYS.includes(k)) && |
 no GPU exception|FAIL G9K G11 passes an override that reserves a GPU for ollama (driver nvidia, capabilities [gpu], count 1)|scripts/agent-sandbox-compose-rules.mjs|      if (isObj(c.resources.reservations)) delete c.resources.reservations.devices;\n|
-no warning for a port on every address|FAIL G9K G11 passes an override that publishes the console's port on 0.0.0.0, with a G11_WARN line first|scripts/agent-sandbox-compose-rules.mjs|      if (!EVERY_ADDRESS.includes(ip)) continue;|      continue;
-a warning for a port on 127.0.0.1|FAIL G9K G11 passes, with no warning, an override with an environment variable, a port on 127.0.0.1, a label, restart and mem_limit on the console|scripts/agent-sandbox-compose-rules.mjs|      if (!EVERY_ADDRESS.includes(ip)) continue;|      if (false) continue;
+no warning for a port on every address|FAIL G9K G11 passes an override that publishes the console's port on 0.0.0.0, with a G11_WARN line first|scripts/agent-sandbox-compose-rules.mjs|      if (!(ip === "" || EVERY_ADDRESS.includes(ip) || /^\[?(::ffff:)?[0:.]+\]?$/i.test(ip))) continue;|      continue;
+a warning for a port on 127.0.0.1|FAIL G9K G11 passes, with no warning, an override with an environment variable, a port on 127.0.0.1, a label, restart and mem_limit on the console|scripts/agent-sandbox-compose-rules.mjs|      if (!(ip === "" || EVERY_ADDRESS.includes(ip) || /^\[?(::ffff:)?[0:.]+\]?$/i.test(ip))) continue;|      if (false) continue;
 G9K ignores the base|FAIL G9K G11 passes, with no warning, an override with an environment variable, a port on 127.0.0.1, a label, restart and mem_limit on the console|scripts/agent-sandbox-compose-rules.mjs|    const b = base.services?.[name];\n    if (!b) {|    const b = undefined;\n    if (!b) {
 a new plain volume refused|FAIL G9K G11 passes an override that adds a service with an image, a command and a new plain named volume|scripts/agent-sandbox-compose-rules.mjs|      if (added && kind === "volumes" && plainVolume(full, key, f[key])) continue;\n|
 compose's default network refused|FAIL G9K G11 passes an override that adds a service with an image, a command and a new plain named volume|scripts/agent-sandbox-compose-rules.mjs|      if (added && kind === "networks" && key === "default" && plainDefaultNetwork(full, f[key])) continue;\n|
@@ -182,7 +182,7 @@ copy_tree() {
   cp scripts/docker-gateway-entrypoint.sh scripts/smoke-agent-sandbox-compose.sh scripts/smoke-agent-sandbox-compose.mjs scripts/agent-sandbox-compose-rules.mjs "${WORK}/tree/scripts/"
 }
 smoke_rc=0
-# 0 when the smoke passes, by its own pass line as well as its exit code. smoke_rc 2: skipped (no Docker Compose v2).
+# 0 when the smoke passes, by its own pass line as well as its exit code. smoke_rc 2: skipped (no Docker Compose v2), only with SMOKE_ALLOW_NO_COMPOSE=1.
 run_smoke() {
   smoke_rc=0
   (cd "${WORK}/tree" && ./scripts/smoke-agent-sandbox-compose.sh </dev/null >"${WORK}/smoke.log" 2>&1) || smoke_rc=$?

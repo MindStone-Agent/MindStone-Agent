@@ -334,7 +334,11 @@ check "(P3) every docker compose call has -f compose.yml then the project files 
 # (Setup steps that need an earlier install to have worked don't stop the smoke when it didn't: its checks fail.)
 printf 'services: {}\n' >"${A}/compose.override.yml" 2>/dev/null || true
 MINDSTONE_PROJECT_DIR=/evil MINDSTONE_SANDBOX_UID=0 MINDSTONE_SANDBOX_GID=0 MINDSTONE_PROJECT_CASELESS=0 MINDSTONE_SANDBOX_SCRATCH_SIZE=64g run "${A}"
-check "(P3) with compose.override.yml: compose.yml, the override, then the project files" '[[ "$(files_order)" == "compose.yml compose.override.yml compose.project.yml ${CASELESS:+compose.project-caseless.yml }" ]]'
+# The fresh-install state is read without compose.override.yml in every mode (#396, G9K rule 6: the mode isn't known
+# yet, and nothing the override names runs before G11), so that one read is left out here.
+files_order_but_state_read() { grep "^docker compose --project-directory " "${CALLS}" | grep -v " images -q gateway" | sed 's/ | shell:.*//' | while IFS= read -r line; do
+  printf '%s\n' "$(grep -o -- "-f [^ ]*" <<<"${line}" | sed 's/^-f //' | xargs -n1 basename | tr '\n' ' ')"; done | sort -u; }
+check "(P3) with compose.override.yml: compose.yml, the override, then the project files (but the fresh-install state's read, without the override)" '[[ "$(files_order_but_state_read)" == "compose.yml compose.override.yml compose.project.yml ${CASELESS:+compose.project-caseless.yml }" ]]'
 check "(P3) the new keys exported in the shell never reach Compose (it reads them from .env)" '[[ "${rc}" == 0 ]] && grep -q "^docker compose --project-directory " "${CALLS}" && ! grep "^docker compose --project-directory " "${CALLS}" | grep -vq "shell: PD=- SU=- SG=- CL=- SS=-$"'
 check "(P13) and the folder in the shell isn't taken for one: .env keeps the approved folder" '[[ "$(value "${A}" MINDSTONE_PROJECT_DIR)" == "${GAME}" && "$(value "${A}" MINDSTONE_SANDBOX_UID)" == "${ME}" ]]'
 rm -f "${A}/compose.override.yml"

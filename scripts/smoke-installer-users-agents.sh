@@ -450,8 +450,11 @@ mv -f "${I16}/.env.edited" "${I16}/.env"
 printf '# as an earlier release had it\n' >>"${I16}/compose.yml"
 printf '# as an earlier release had it\n' >>"${I16}/librechat.yaml"
 rm -rf "${VOLROOT}/ua16_gateway-runtime.image"
-four_sums() { (cd "${I16}" && shasum -a 256 .env gateway.env compose.yml librechat.yaml); }
-before="$(four_sums)"
+# The refused run records the fresh-install decision its --no-agent-sandboxes makes on a state it can't read (#396,
+# plan v2.2 2.24 C4): .env is put back as it was, plus that one line, and the message says so.
+{ cat "${I16}/.env"; printf 'MINDSTONE_AGENT_SANDBOXES_FRESH=shared\n'; } >"${TMP_DIR}/i16-env-expected"
+three_sums() { (cd "${I16}" && shasum -a 256 gateway.env compose.yml librechat.yaml); }
+three_before="$(three_sums)"
 vol_before="$(tree_sum "${VOLROOT}/ua16_gateway-runtime")"
 bom="$(head -c 3 "${I16}/.env" | od -An -tx1 | tr -d ' \n')"
 crlf_lines="$(grep -c $'\r$' "${I16}/.env" || true)"
@@ -462,7 +465,7 @@ check I16 "the hand-saved .env starts with a byte order mark and ends every line
 # the run would stop there and never reach the fetch.
 install "${I16}" ua16 --users-agents off --ref main --console-ref main --ollama-url "http://host.docker.internal:11434/v1"
 check I16 "--users-agents off is refused by the check in the image just built, with the existing-install sentence; the change doesn't run and nothing starts" '[[ "${rc}" == 1 && "${out}" == *"STUB: the check step runs"* && "${out}" == *"--users-agents off: ${EXISTING}"* ]] && ! grep -q "stack-users-agents.mjs apply" "${CALLS}" && ! started'
-check I16 ".env (its byte order mark and CRLF included), gateway.env, compose.yml and librechat.yaml are byte for byte as they were" '[[ "$(four_sums)" == "${before}" ]]'
+check I16 ".env (its byte order mark and CRLF included), gateway.env, compose.yml and librechat.yaml are byte for byte as they were, but for the fresh-install record .env gains, which the message names" 'cmp -s "${TMP_DIR}/i16-env-expected" "${I16}/.env" && [[ "$(three_sums)" == "${three_before}" && "${out}" == *"(except MINDSTONE_AGENT_SANDBOXES_FRESH=shared, kept in .env so the next run sets up the same)"* ]]'
 check I16 "the volume is unchanged" '[[ "$(tree_sum "${VOLROOT}/ua16_gateway-runtime")" == "${vol_before}" ]]'
 rm -f "${CONSOLE_SIGNS}"
 

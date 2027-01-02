@@ -49,11 +49,11 @@ mutant "stat without -L (a symlinked socket's own group)" "FAIL IN4 the engine s
   "stat -L -c '%g' \"\${socket}\"" "stat -c '%g' \"\${socket}\""
 mutant "the WSL check removed" "FAIL IN3 wsl: a fresh default falls back to the shared sandbox, saying why" "${I}" \
   '  elif in_wsl; then' '  elif false; then' \
-  $'  ! in_wsl || AGENT_ENGINE_CLASS=wsl2\n' ''
+  $'  [[ "${AGENT_ENGINE_CLASS}" != native-linux ]] || ! in_wsl || AGENT_ENGINE_CLASS=wsl2\n' ''
 mutant "WSL's class not wsl2" "FAIL IN3 wsl: the refusal shows the engine's class as wsl2" "${I}" \
-  $'  ! in_wsl || AGENT_ENGINE_CLASS=wsl2\n' ''
+  $'  [[ "${AGENT_ENGINE_CLASS}" != native-linux ]] || ! in_wsl || AGENT_ENGINE_CLASS=wsl2\n' ''
 mutant "WSL's class recorded as native-linux" "FAIL IN3 wsl: the fresh default's fallback records MINDSTONE_ENGINE_CLASS=wsl2" "${I}" \
-  '  ! in_wsl || AGENT_ENGINE_CLASS=wsl2' '  ! in_wsl || AGENT_ENGINE_CLASS=native-linux'
+  '  [[ "${AGENT_ENGINE_CLASS}" != native-linux ]] || ! in_wsl || AGENT_ENGINE_CLASS=wsl2' '  [[ "${AGENT_ENGINE_CLASS}" != native-linux ]] || ! in_wsl || AGENT_ENGINE_CLASS=native-linux'
 mutant "an untested (VM) engine accepted" "FAIL IN3 vm-kernel: a fresh default falls back to the shared sandbox, saying why" "${I}" \
   $'  elif [[ "${AGENT_ENGINE_CLASS}" != "native-linux" ]]; then\n    AGENT_ENGINE_REASON="${AGENT_ENGINE_UNTESTED}"\n' ''
 mutant "rootless not named" "FAIL IN3 rootless: --agent-sandboxes refuses with its own reason, changing nothing" "${I}" \
@@ -107,6 +107,10 @@ mutant "the fresh-state read names the override's gateway image" "FAIL G11ORDER 
   '|| agent_state="$(DC_NO_OVERRIDE=1 gateway_config_state)"' '|| agent_state="$(gateway_config_state)"'
 mutant "the notice's read names the override's gateway image" "FAIL G11ORDER before G11, the gateway image the reads run is never named by compose.override.yml: no images -q gateway read with the override" "${I}" \
   '  image="$(DC_NO_OVERRIDE=1 gateway_read_image)"' '  image="$(gateway_read_image)"'
+mutant "the Users' agents read before G11 names the override's gateway image" "FAIL G11ORDER every read in main before G11 that resolves the gateway image does it without compose.override.yml" "${I}" \
+  '    users_agents="$(DC_NO_OVERRIDE="${agent_pre_g11}" users_agents_state)"' '    users_agents="$(users_agents_state)"'
+mutant "the --users-agents state read before G11 names the override's gateway image" "FAIL G11ORDER every read in main before G11 that resolves the gateway image does it without compose.override.yml" "${I}" \
+  '"$(DC_NO_OVERRIDE="${agent_pre_g11}" gateway_config_state)" == "present"' '"$(gateway_config_state)" == "present"'
 mutant "the recorded decision not read" "FAIL C4 the re-run is per-agent, not shared, though the volume now exists" "${I}" \
   $'  elif [[ -n "${agent_fresh_prev}" ]]; then\n    agent_mode="${agent_fresh_prev}"' $'  elif false; then\n    agent_mode="${agent_fresh_prev}"'
 mutant "the record kept after the install completes" "FAIL C4 the fresh install's recorded decision is gone once the install completes" "${I}" \

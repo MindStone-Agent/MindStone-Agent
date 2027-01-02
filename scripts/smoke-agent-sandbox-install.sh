@@ -619,7 +619,7 @@ check C4 "the fresh install's recorded decision is gone once the install complet
 
 echo "== (IN2) (E) (C2) (D4) a re-run with the stack's variables in the shell and sentinels in the env files =="
 # With the real docker compose here, G11's two reads go to it (STUB_REAL_CONFIG), so the sentinel rows below check what
-# compose really prints, through the installer's own pipe. Without it they are skipped and counted.
+# compose really prints, through the installer's own pipe. Without it they fail, unless SMOKE_ALLOW_NO_COMPOSE=1.
 STUB_REAL=""; [[ -z "${REAL_COMPOSE}" ]] || STUB_REAL=1
 kept_before="$(kept_keys "${PA}")"
 SENT_GW="sentinel-gateway-env-7f3a"; SENT_CON="sentinel-console-env-91c2"; SENT_UP="sentinel-upstream-pass-5d8e"
@@ -1006,6 +1006,17 @@ g11_order() {
     !first && /^docker compose .*compose\.override\.yml .* (build|pull|create|start|run|up)( |$)/ { first = NR }
     END { printf "gateway build %d, reads %d and %d, checker %d, first override build/up/run %d\n", gw, r1, r2, chk, first; exit !(gw && r1 && r2 && chk && first && gw < r1 && r1 < r2 && r2 < chk && chk < first) }' "${CALLS}"
 }
+# (6) A static row, for the reads on paths the stub runs don't reach (--users-agents on an existing install): in main,
+# every read before G11's call that resolves the gateway image (users_agents_state, gateway_config_state,
+# gateway_read_image) does so without this run's compose.override.yml (DC_NO_OVERRIDE), so nothing it names runs first.
+pre_g11_reads() { # prints "<with> <without>": how many such calls carry DC_NO_OVERRIDE, and how many don't
+  awk '/^main\(\) \{/ { m = 1 } m && /^ +agent_compose_check( |$)/ { exit }
+    m && /\$\((DC_NO_OVERRIDE=[^ ]+ )?(users_agents_state|gateway_config_state|gateway_read_image)\)/ { if (/DC_NO_OVERRIDE=/) w++; else wo++ }
+    END { print w + 0, wo + 0 }' "${INSTALLER}"
+}
+DIAG="pre-G11 reads with and without DC_NO_OVERRIDE: $(pre_g11_reads)"
+check G11ORDER "every read in main before G11 that resolves the gateway image does it without compose.override.yml (static: 5 or more with DC_NO_OVERRIDE, none without)" 'read -r with without <<<"$(pre_g11_reads)"; [[ "${with}" -ge 5 && "${without}" == 0 ]]'
+DIAG=""
 DIAG="$(g11_order)"
 check G11ORDER "with compose.override.yml: the gateway's build without it, G11's two reads, the checker, then the first compose call with it that builds or starts anything" 'g11_order >/dev/null'
 DIAG=""

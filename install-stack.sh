@@ -219,7 +219,7 @@ put_back_files() {
     done
   fi
   if [[ -n "${failed}" ]]; then
-    printf '\033[31m[MindStone install error]\033[0m %s\n' "Nothing was stopped or started, but${failed} couldn't be put back: the copies from before this run are in ${ROLLBACK_FILES_DIR:-(none)}. Copy them into ${INSTALL_DIR:-the install folder} before the next docker compose up or Console restart." >&2
+    printf '\033[31m[MindStone install error]\033[0m %s\n' "Nothing was stopped or started${AGENT_SWEPT}, but${failed} couldn't be put back: the copies from before this run are in ${ROLLBACK_FILES_DIR:-(none)}. Copy them into ${INSTALL_DIR:-the install folder} before the next docker compose up or Console restart." >&2
     # Kept: on_exit_rollback removes the folder only while this names it.
     ROLLBACK_FILES_DIR=""
     return 1
@@ -2061,7 +2061,7 @@ agent_engine_check() {
     AGENT_ENGINE_CLASS=native-linux
   fi
   # WSL2's Docker Engine runs in the WSL VM's own kernel, which uname here reports: its class is its own, wsl2.
-  ! in_wsl || AGENT_ENGINE_CLASS=wsl2
+  [[ "${AGENT_ENGINE_CLASS}" != native-linux ]] || ! in_wsl || AGENT_ENGINE_CLASS=wsl2
   AGENT_ENGINE_VERSION="${version}"
   AGENT_ENGINE_LIMITS="memory=${memlimit},pids=${pidslimit},cpu=${cpuquota},swap=${swaplimit}"
   seccomp="$(grep -oE '"name=seccomp[^"]*"' <<<"${secopts}" | head -n 1 | tr -d '"')" || seccomp=""
@@ -2204,7 +2204,7 @@ agent_stack_state() {
   local volume="${COMPOSE_PROJECT_NAME}_gateway-runtime" image out
   AGENT_STACK_ALIAS=""; AGENT_STACK_SHELL=off; AGENT_STACK_USERS_AGENTS=off; AGENT_STACK_USERS=0; AGENT_STACK_WHY=""
   docker volume inspect "${volume}" >/dev/null 2>&1 </dev/null || return 0
-  # The stack's own gateway image, never the override's (G9K rule 6: nothing the override names runs before G11).
+  # The stack's own gateway image, never an image this run's compose.override.yml names (G9K rule 6).
   image="$(DC_NO_OVERRIDE=1 gateway_read_image)"
   [[ -n "${image}" ]] || { AGENT_STACK_WHY="there is no gateway image to read it with"; return 1; }
   out="$(docker run --rm -i --network none --entrypoint node -v "${volume}:/v:ro" "${image}" - <<<"${AGENT_STACK_JS}" 2>/dev/null)" || out=""
@@ -2634,8 +2634,8 @@ MSG
   agent_fresh_prev="$(env_get "${ENV_FILE}" "${AGENT_SANDBOXES_FRESH_KEY}")"
   [[ "${agent_fresh_prev}" == per-agent || "${agent_fresh_prev}" == shared ]] || agent_fresh_prev=""
   # Whether this is a fresh install, asked only when nothing recorded says: absent, present or unknown.
-  # Read with the gateway image the stack's own files name, never one compose.override.yml names: nothing the override
-  # names runs before G11 has checked it (2.24 C2, G9K rule 6).
+  # Read without this run's compose.override.yml, so never with an image it names: nothing this run's override names
+  # runs before G11 has checked it (G9K rule 6).
   [[ "${agent_stored}" == 1 || -n "${agent_fresh_prev}" ]] || agent_state="$(DC_NO_OVERRIDE=1 gateway_config_state)"
   [[ -z "${agent_fresh_prev}" && "${agent_state}" != absent && "${agent_state}" != unknown ]] || agent_fresh=1
   if [[ "${agent_off_flag}" == 1 ]]; then
@@ -2689,6 +2689,10 @@ MSG
     [[ "${agent_mode}" != per-agent ]] || agent_install_id="${agent_install_id:-$(random_hex 16)}"
   fi
   [[ -z "${agent_note}" ]] || warn "Per-agent sandboxes aren't set up, so this install uses the shared sandbox: ${agent_note}."
+  # In per-agent mode, every read before G11 (Users' agents, the fresh-install state) resolves the gateway image without
+  # compose.override.yml: nothing this run's override names runs before G11 has checked it (G9K rule 6).
+  local agent_pre_g11=""
+  [[ "${agent_mode}" != per-agent ]] || agent_pre_g11=1
   # The fresh install's decision, kept in .env until the install completes once (2.24 C4): per-agent whenever that is this
   # fresh run's mode; shared only when it came from the explicit --no-agent-sandboxes on any fresh state (no gateway
   # volume, one that can't be read, or an earlier record), or from an earlier shared record (which only that flag
@@ -2874,7 +2878,7 @@ MSG
   [[ -z "${MINDSTONE_SOURCE}" ]] || identity_files="${MINDSTONE_SOURCE}"
   gateway_verifies="$(gateway_verifies_identity "${identity_files}")" || fail "github.com/${MSA_REPO} couldn't be reached to check MindStone-Agent at ${MINDSTONE_REF_NAME}. Check this machine's internet connection and run this again."
   if [[ "${gateway_verifies}" != "yes" ]]; then
-    users_agents="$(users_agents_state)"
+    users_agents="$(DC_NO_OVERRIDE="${agent_pre_g11}" users_agents_state)"
     case "${users_agents}" in
       off) ;;
       on) fail "MindStone-Agent at ${MINDSTONE_REF_NAME} predates signed identity (it has no ${GATEWAY_IDENTITY_MARKER}), which Users' agents need: install a version that has it, or turn multiUser.enabled off first. Nothing was changed." ;;
@@ -2888,7 +2892,7 @@ MSG
   # started. A Console built from a git URL (CONSOLE_BUILD_CONTEXT in .env) is checked in its image only: GitHub's files
   # at CONSOLE_REF aren't what compose builds there, so its build comes first.
   refuse_console_lockout() {
-    [[ -n "${users_agents}" ]] || users_agents="$(users_agents_state)"
+    [[ -n "${users_agents}" ]] || users_agents="$(DC_NO_OVERRIDE="${agent_pre_g11}" users_agents_state)"
     case "${users_agents}" in
       off) ;;
       on) fail "Users' agents are on, but this Console can't sign requests: update the Console (CONSOLE_REF) or turn multiUser.enabled off, then re-run." ;;
@@ -2906,8 +2910,8 @@ MSG
   # anything is written, unless Users' agents there are read as the value asked for (a rerun of the same command, which
   # changes nothing; the check in the image just built makes sure of that). One this can't read is checked again in
   # the image just built, after the build.
-  if [[ -n "${users_agents_flag}" && "$(gateway_config_state)" == "present" ]]; then
-    [[ -n "${users_agents}" ]] || users_agents="$(users_agents_state)"
+  if [[ -n "${users_agents_flag}" && "$(DC_NO_OVERRIDE="${agent_pre_g11}" gateway_config_state)" == "present" ]]; then
+    [[ -n "${users_agents}" ]] || users_agents="$(DC_NO_OVERRIDE="${agent_pre_g11}" users_agents_state)"
     [[ "${users_agents}" == "${users_agents_flag}" ]] || fail "--users-agents ${users_agents_flag}: ${USERS_AGENTS_EXISTING_TEXT}"
   fi
   # The address the gateway container uses for Ollama.

@@ -314,7 +314,8 @@ export function warnG11(full, base) {
     for (const p of Array.isArray(s?.ports) ? s.ports : []) {
       if (have.has(canon(p))) continue;
       const ip = isObj(p) ? String(p.host_ip ?? "") : "";
-      if (!EVERY_ADDRESS.includes(ip)) continue;
+      // Every spelling of the unspecified address: "", 0.0.0.0, ::, [::], [::0], ::ffff:0.0.0.0 and the like.
+      if (!(ip === "" || EVERY_ADDRESS.includes(ip) || /^\[?(::ffff:)?[0:.]+\]?$/i.test(ip))) continue;
       const port = isObj(p) ? (p.published ?? p.target) : p;
       out.push(`compose.override.yml publishes ${name}'s port ${port} on every address (${ip || "0.0.0.0"}): anyone who can reach this machine can reach it`);
     }
