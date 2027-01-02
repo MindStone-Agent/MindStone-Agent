@@ -28,6 +28,14 @@
 #       first that fails giving its reason; change_marked a certain no is contradicts, a certain yes replaced under the
 #       first Definition's date-order rule, uncertain no finding; an older note that only describes the past is guarded
 #       on the older side; a missing answer to any question is an error.
+#   V10. P3a is P2 without same_subject; P3b is P2 with each note's three guards replaced by the per-note probe's
+#       states_value, word for word with the state key renamed; each in three requests.
+#   V11. P3a's reading is P2's without same_subject; P3b's needs each note's states_value a certain yes (a certain no is
+#       guarded:<id>, an uncertain one uncertain:<id>).
+#   V17. P3's form (p3FormOf): P3a when any identical-note anchor is below 0.95 in either of tev1's two passes, P3b when
+#       every one reaches it in both, each just met and just missed; null with one pass, a failed replay, or an anchor
+#       with no table. P3_FORM is what the rule gives over tev1's committed same-subject records, and null (P3 not
+#       listed) while there are none.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -46,7 +54,7 @@ import path from "node:path";
 import * as core from "./packages/mindstone-core/dist/index.js";
 import { DEV_SETS } from "./scripts/check-consolidation-sets.mjs";
 import { DEFINITION_KINDS, capabilityDefinitionOf, definitionPreamble, probeDefinitionOf } from "./scripts/check-probe-files.mjs";
-import { consolidationBandsOf, readConsolidationCase } from "./scripts/probe-score.mjs";
+import { consolidationBandsOf, p3FormOf, readConsolidationCase } from "./scripts/probe-score.mjs";
 import { startSystemOneStub } from "./scripts/stub-systemone.mjs";
 import * as variants from "./scripts/consolidation-variants.mjs";
 
@@ -77,7 +85,11 @@ const unorderedCase = devPair.cases.find((c) => c.class === "undated-or-same-day
 {
   const slots = CONSOLIDATION_VARIANTS.map((v) => v.slot);
   const problems = [];
-  if (JSON.stringify(slots) !== JSON.stringify(["P1", "P2", "S2"])) problems.push(`slots ${slots.join(",")}`);
+  if (JSON.stringify(slots) !== JSON.stringify(["P1", "P2", ...(variants.P3_FORM ? ["P3"] : []), "S2"])) problems.push(`slots ${slots.join(",")} with P3_FORM ${variants.P3_FORM}`);
+  // Both P3 forms are pinned, whichever is listed.
+  if (JSON.stringify(Object.keys(VARIANT_HASHES)) !== JSON.stringify(["P1", "P2", "P3a", "P3b", "S2"]) || VARIANT_HASHES.P3a !== variants.P3A_DEFINITION.hash || VARIANT_HASHES.P3b !== variants.P3B_DEFINITION.hash
+    || variants.P3A_DEFINITION.version !== 2 || variants.P3B_DEFINITION.version !== 2)
+    problems.push(`P3a ${variants.P3A_DEFINITION.hash.slice(0, 12)} and P3b ${variants.P3B_DEFINITION.hash.slice(0, 12)} against their pins`);
   for (const v of CONSOLIDATION_VARIANTS) {
     const groups = decisionRequestGroups(v.definition).length;
     if (v.definition.name !== DEFINITION_OF_SLOT[v.slot] || v.definition.version !== 2 || v.hash !== v.definition.hash || v.hash !== VARIANT_HASHES[v.slot] || v.requestsPerCase !== groups)
@@ -265,6 +277,77 @@ const wrongRows = (slot, rows) => rows.map(([label, c, answers, expected]) => [l
   const rows = [...splitRows(ids, gates), ["pair-nh-tracker, the older note only the past", tracker, { ...allPassed(ids), change_marked: no(), older_past_only: yes() }, "guarded:older_past_only"]];
   const wrong = wrongRows("P2", rows);
   if (!tracker || rows.length !== 5 + 2 * gates.length + ids.length + 2 || wrong.length) bad.push("V9 P2 reads each gate in order and change_marked picks the kind: " + JSON.stringify(wrong));
+}
+
+const P3A = { definition: variants.P3A_DEFINITION, read: variants.readP3a };
+const P3B = { definition: variants.P3B_DEFINITION, read: variants.readP3b };
+
+// V10. P3a and P3b: each one change from P2.
+{
+  const p2 = entryOf("P2")?.definition;
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const of = (d, id) => d?.questions.find((q) => q.id === id);
+  const problems = [];
+  if (!same(P3A.definition.questions, p2?.questions.filter((q) => q.id !== "same_subject"))) problems.push("P3a isn't P2 without same_subject");
+  if (groupsOf(P3A.definition) !== `conflict | ${GUARD_IDS.slice(0, 3).join("+")} | ${GUARD_IDS.slice(3).join("+")}+change_marked`) problems.push(`P3a requests ${groupsOf(P3A.definition)}`);
+  const ids = P3B.definition.questions.map((q) => q.id);
+  if (JSON.stringify(ids) !== JSON.stringify(["same_subject", "conflict", "older_states_value", "newer_states_value", "change_marked"])) problems.push(`P3b ids ${ids.join(",")}`);
+  for (const id of ["same_subject", "conflict", "change_marked"]) if (!same(of(P3B.definition, id), of(p2, id))) problems.push(`P3b ${id} isn't P2's`);
+  problems.push(...perNoteProblems(P3B.definition, ["older_states_value", "newer_states_value"]).map((id) => `P3b ${id}`));
+  if (groupsOf(P3B.definition) !== "same_subject+conflict | older_states_value | newer_states_value+change_marked") problems.push(`P3b requests ${groupsOf(P3B.definition)}`);
+  if (problems.length) bad.push("V10 P3a is P2 without same_subject, and P3b is P2 with the per-note probe's states_value: " + JSON.stringify(problems));
+}
+
+// V11. P3a's and P3b's readings.
+{
+  const idsA = ["conflict", ...GUARD_IDS];
+  const gatesA = [["conflict", "no_conflict"], ...GUARD_IDS.map((id) => [id, `guarded:${id}`])];
+  const idsB = ["same_subject", "conflict", "older_states_value", "newer_states_value"];
+  const gatesB = [["same_subject", "different_subject"], ["conflict", "no_conflict"], ["older_states_value", "guarded:older_states_value"], ["newer_states_value", "guarded:newer_states_value"]];
+  const wrong = [...wrongRows(P3A, splitRows(idsA, gatesA)).map((w) => ["P3a", ...w]), ...wrongRows(P3B, splitRows(idsB, gatesB)).map((w) => ["P3b", ...w])];
+  if (wrong.length) bad.push("V11 P3a reads as P2 without same_subject, and P3b needs each note's states_value a certain yes: " + JSON.stringify(wrong.slice(0, 6)));
+}
+
+// V17. P3's form.
+{
+  const ps = read("scripts/probe-files/memory-consolidation/ps-same-subject.json");
+  const REPLAY = { same_subject: { value: true, probability: 0.9 }, relation: { value: "compatible", probability: 0.8 } };
+  const anchorEntry = (p) => ({ answers: { same_subject: { value: p >= 0.5, probability: Math.max(p, 1 - p) } }, tables: { same_subject: { true: p, false: 1 - p } } });
+  const psPass = (n, pOf) => ({ pass: n, items: Object.fromEntries(ps.items.map((i) => [i.id, i.anchor ? (pOf(i, n) === undefined ? {} : { PS1: anchorEntry(pOf(i, n)) }) : { replay: { answers: REPLAY } }])) });
+  const formOf = (pOf, { passes = 2, first = () => REPLAY } = {}) => p3FormOf(ps, [psPass(1, pOf), psPass(2, pOf)].slice(0, passes), first);
+  // Identical-note anchors at `p` (one of them, in one pass, at `low`), unrelated ones at 0.05 (right, and below 0.95).
+  const at = (p, { id, pass, low } = {}) => (i, n) => (i.anchor.kind === "anchor-unrelated" ? 0.05 : i.id === id && (pass === undefined || pass === n) ? low : p);
+  const identicalCount = ps.items.filter((i) => i.anchor?.kind === "anchor-identical").length;
+  const rows = [
+    ["every identical anchor at 0.95 in both passes", formOf(at(0.95)), "P3b"],
+    ["one identical anchor at 0.9499 in the second pass only", formOf(at(0.95, { id: "anchor-same-7", pass: 2, low: 0.9499 })), "P3a"],
+    ["one identical anchor at 0.9499 in the first pass only", formOf(at(0.96, { id: "anchor-same-1", pass: 1, low: 0.9499 })), "P3a"],
+    ["one pass", formOf(at(0.96), { passes: 1 }), null],
+    ["the replays fail", formOf(at(0.96), { first: () => ({ ...REPLAY, relation: { value: "compatible", probability: 0.7 } }) }), null],
+    ["an identical anchor with no table", formOf(at(0.96, { id: "anchor-same-3", low: undefined })), null],
+  ];
+  const wrong = rows.filter(([, got, expected]) => got !== expected);
+  if (identicalCount !== 12 || wrong.length) bad.push("V17 P3's form, just met and just missed, and null without two clean passes: " + JSON.stringify({ identicalCount, wrong }));
+  // P3_FORM against tev1's committed same-subject records (none yet: null, and P3 not listed).
+  const probesDir = "scripts/measurements/memory_consolidation/round2-dev/probes";
+  const committed = fs.existsSync(probesDir) ? fs.readdirSync(probesDir).filter((n) => n.endsWith(".json")).sort().map((n) => read(path.join(probesDir, n)))
+    .filter((r) => r?.kind === "memory-consolidation-probe" && r.probe?.name === ps.name && /^tev1/.test(String(r.model))) : [];
+  let expected = null;
+  if (committed.length) {
+    const passes = committed.filter((r) => r.digest === committed[0].digest).sort((a, b) => a.pass - b.pass);
+    const measurements = "scripts/measurements/memory_consolidation";
+    const firstRecords = fs.readdirSync(measurements).filter((n) => n.endsWith(".json")).map((n) => read(path.join(measurements, n))).filter((r) => r?.kind === "memory-decision-answers");
+    const devBySha = Object.fromEntries(Object.values(DEV_SETS.memory_pair).map((e) => [e.sha256, read(e.path)]));
+    const first = (item) => {
+      const record = firstRecords.find((r) => r.digest === passes[0].digest && r.definition?.hash === PAIR.hash && r.set?.sha256 === item.base?.set);
+      const set = devBySha[item.base?.set];
+      if (!record || !set) return undefined;
+      return record.answers?.[record.keyedBy === "index" ? String(set.cases.findIndex((c) => c.id === item.base.id)) : item.base.id];
+    };
+    expected = p3FormOf(ps, passes, first);
+  }
+  if (variants.P3_FORM !== expected || (expected === null) !== !entryOf("P3"))
+    bad.push("V17 P3_FORM is the rule's output over tev1's committed same-subject records, null while there are none: " + JSON.stringify({ P3_FORM: variants.P3_FORM, expected, records: committed.length }));
 }
 
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }

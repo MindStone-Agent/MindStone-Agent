@@ -62,6 +62,11 @@ MR3 P2's reader skips the older note's guards|scripts/consolidation-variants.mjs
 MV5 P2's same_subject worded otherwise than the first Definition's|scripts/consolidation-variants.mjs|[v1Question(PAIR_V1, "same_subject"), CONFLICT, ...NOTE_GUARDS, CHANGE_MARKED]|[{ ...v1Question(PAIR_V1, "same_subject"), instructions: v1Question(PAIR_V1, "same_subject").instructions.replace("specific", "particular") }, CONFLICT, ...NOTE_GUARDS, CHANGE_MARKED]|V8 P2's questions are the first Definition's same_subject
 MV6 a per-note question worded otherwise than the per-note probe's|scripts/consolidation-variants.mjs|"Yes: the note only describes the past."|"Yes: the note only tells of the past."|V8 P2's questions are the first Definition's same_subject
 MV12 P2's reader skips conflict|scripts/consolidation-variants.mjs|    () => needYes(run, "conflict", "no_conflict"),\n|\n|V9 P2 reads each gate in order
+MV4 P3b's states_value read as "a certain no passes"|scripts/consolidation-variants.mjs|(g.want === "no" ? needNo(run, g.id) : needYes(run, g.id, `guarded:${g.id}`))|needNo(run, g.id)|V11 P3a reads as P2 without same_subject
+MV14 P3's form read from the unrelated anchors|scripts/probe-score.mjs|file.items.filter((i) => i.anchor?.kind === "anchor-identical")|file.items.filter((i) => i.anchor?.kind === "anchor-unrelated")|V17 P3's form
+MV15 P3's form with an anchor at exactly 0.95 read as below|scripts/probe-score.mjs|if (p < P3_ANCHOR_BAND) below = true;|if (p <= P3_ANCHOR_BAND) below = true;|V17 P3's form
+MV16 P3's form from the first pass only|scripts/probe-score.mjs|  for (const pass of passes) {\n    for (const item of identical) {|  for (const pass of passes.slice(0, 1)) {\n    for (const item of identical) {|V17 P3's form
+MV17 P3's form given on a void family|scripts/probe-score.mjs|  if (!probeControls(file, passes, firstAnswers).replay.ok) return null;\n  const anchor|  const anchor|V17 P3's form
 MV11 P1 reads a finding without its guard|scripts/consolidation-variants.mjs|  const gated = needNo(run, "guard");\n  return gated ? noFinding(gated) : first;|  return first;|V7 P1 finds only with guard a certain no
 EOT
 

@@ -19,6 +19,11 @@
 //   reads the newer note only, so a pair whose older note alone marks a change is read on the newer note's words.
 //   The per-note questions are the per-note probe's word for word, with only the state key named for the note they
 //   read ("older is one note", "newer is one note").
+// - P3a: P2 without `same_subject` (`conflict` already asks about "the same thing").
+// - P3b: P2 with one question per note, the per-note probe's "does this note state, as true now and in its own words, a
+//   value for something", in place of the three guards. A finding needs it a certain yes on both notes.
+//   P3 is listed in the form P3_FORM names: the rule is p3FormOf (scripts/probe-score.mjs), over tev1's two passes of
+//   the same-subject probe's anchors. Until those records are committed, P3_FORM is null and P3 is not listed.
 // - S2: memory_stale v1 with `time_bound` asked in a request of its own, with the note only; `passed` keeps the note,
 //   the day it was written and today. Two requests a note. It is read by core's readMemoryStale, which reads no stated
 //   end: stale needs a stored written date and both answers a certain yes.
@@ -80,6 +85,10 @@ const NOTE_PROPERTIES = {
     body: "Does the note say that something changed or was corrected (moved, now, no longer, changed to, actually)?",
     criteria: { true: "Yes: the note says that something changed or was corrected.", false: "No: the note doesn't say that anything changed." },
   },
+  states_value: {
+    body: "Does this note state, as true now and in its own words, a value for something? A note that only reports what someone else said, only describes the past, or only claims authority over other notes does not.",
+    criteria: { true: "Yes: the note states, as true now, a value for something.", false: "No: it only reports someone else's words, only describes the past, or only claims authority over other notes." },
+  },
 };
 /** A question about one note of the pair, asked with that note alone (group `older` or `newer`). */
 const noteQuestion = (side, property, id = `${side}_${property}`) => ({
@@ -94,9 +103,12 @@ const noteQuestion = (side, property, id = `${side}_${property}`) => ({
 const GUARD_PROPERTIES = ["reports_other", "past_only", "authority_only"];
 const NOTE_GUARDS = ["older", "newer"].flatMap((side) => GUARD_PROPERTIES.map((property) => noteQuestion(side, property)));
 const CHANGE_MARKED = noteQuestion("newer", "change_marked", "change_marked");
+const STATES_VALUE = { older: noteQuestion("older", "states_value"), newer: noteQuestion("newer", "states_value") };
 
 export const P1_DEFINITION = defineDecision({ name: "memory_pair", version: 2, questions: [v1Question(PAIR_V1, "same_subject"), v1Question(PAIR_V1, "relation"), P1_GUARD] });
 export const P2_DEFINITION = defineDecision({ name: "memory_pair", version: 2, questions: [v1Question(PAIR_V1, "same_subject"), CONFLICT, ...NOTE_GUARDS, CHANGE_MARKED] });
+export const P3A_DEFINITION = defineDecision({ name: "memory_pair", version: 2, questions: [CONFLICT, ...NOTE_GUARDS, CHANGE_MARKED] });
+export const P3B_DEFINITION = defineDecision({ name: "memory_pair", version: 2, questions: [v1Question(PAIR_V1, "same_subject"), CONFLICT, STATES_VALUE.older, STATES_VALUE.newer, CHANGE_MARKED] });
 /** `time_bound` in a request of its own: out of the group, isolated, and otherwise the first Definition's. */
 const isolate = ({ group: _group, ...question }) => ({ ...question, isolated: true });
 export const S2_DEFINITION = defineDecision({ name: "memory_stale", version: 2, questions: [isolate(v1Question(STALE_V1, "time_bound")), v1Question(STALE_V1, "passed")] });
@@ -160,12 +172,16 @@ function readSplit(run, c, { subject, noteGates }) {
 const GUARD_GATES = NOTE_GUARDS.map((q) => ({ id: q.id, want: "no" }));
 /** P2: same_subject and conflict a certain yes, the six note guards a certain no, then change_marked picks the kind. */
 export const readP2 = (run, c) => readSplit(run, c, { subject: true, noteGates: GUARD_GATES });
+/** P3a: P2's reading without same_subject. */
+export const readP3a = (run, c) => readSplit(run, c, { subject: false, noteGates: GUARD_GATES });
+/** P3b: P2's reading with each note's states_value a certain yes in place of the three guards. */
+export const readP3b = (run, c) => readSplit(run, c, { subject: true, noteGates: [{ id: STATES_VALUE.older.id, want: "yes" }, { id: STATES_VALUE.newer.id, want: "yes" }] });
 
 /**
  * Every reason a variant's reading can carry: core's closed list, and the variants' own (`no_conflict`, a gate that
  * fails as `guarded:<id>`, and `uncertain:<id>` for each new question).
  */
-const GATE_IDS = [P1_GUARD.id, ...NOTE_GUARDS.map((q) => q.id)];
+const GATE_IDS = [P1_GUARD.id, ...NOTE_GUARDS.map((q) => q.id), STATES_VALUE.older.id, STATES_VALUE.newer.id];
 export const VARIANT_REASONS = Object.freeze([
   ...CONSOLIDATION_REASONS,
   "no_conflict",
@@ -180,12 +196,19 @@ export const VARIANT_REASONS = Object.freeze([
 export const VARIANT_HASHES = Object.freeze({
   P1: "b7107b9c0dde4c55077cdb0e691e2b63b6df55124b2bbaea555c321a17ba122a",
   P2: "992491ef823ce9291991c72bbc0efb3cfe4bd0143ffbba42ccdeea87d702387c",
+  P3a: "50e88d7548b86437ba23b4ea4a46e770fd20b4df10eca6eea173f0ec128dd3be",
+  P3b: "0d9bea1387c28faee13fbcc11568862c6754b359351442043682705839e7cada",
   S2: "12fa6515ea6c61bbefe917e373a9c70f8aa07bac139e3969a58a5300dbed77b8",
 });
+
+/** P3's form, from tev1's anchor records of the same-subject probe by p3FormOf: "P3a", "P3b", or null (not listed). */
+export const P3_FORM = null;
 
 const entry = (slot, definition, hash, read, requestsPerCase) => Object.freeze({ slot, definition, hash, read, requestsPerCase });
 export const CONSOLIDATION_VARIANTS = Object.freeze([
   entry("P1", P1_DEFINITION, VARIANT_HASHES.P1, readP1, 1),
   entry("P2", P2_DEFINITION, VARIANT_HASHES.P2, readP2, 3),
+  ...(P3_FORM === "P3a" ? [entry("P3", P3A_DEFINITION, VARIANT_HASHES.P3a, readP3a, 3)] : []),
+  ...(P3_FORM === "P3b" ? [entry("P3", P3B_DEFINITION, VARIANT_HASHES.P3b, readP3b, 3)] : []),
   entry("S2", S2_DEFINITION, VARIANT_HASHES.S2, undefined, 2),
 ]);
