@@ -215,6 +215,11 @@ while IFS='|' read -r name expect file find replace; do
   if run_smoke; then
     survived+=("${name}")
     echo "SURVIVED: ${name}"
+  elif ! grep -qE '^[0-9]+ row\(s\) failed\.$' "${WORK}/smoke.log"; then
+    # Killed only by the named row's FAIL line in a smoke that reached its end: one that stopped early (a crash, with or
+    # without FAIL lines) is not a kill, and fails this check until it is explained.
+    wrong+=("${name}: the smoke stopped before its end (exit ${smoke_rc}): $(tail -n 3 "${WORK}/smoke.log" | tr '\n' ' ' | cut -c1-300)")
+    echo "NOT KILLED: ${name} (the smoke stopped before its end, exit ${smoke_rc}; it ends: $(tail -n 3 "${WORK}/smoke.log" | tr '\n' ' ' | cut -c1-300))"
   elif grep -qF -- "${expect}" "${WORK}/smoke.log"; then
     killed=$((killed + 1))
     echo "killed: ${name} [${expect}]"
