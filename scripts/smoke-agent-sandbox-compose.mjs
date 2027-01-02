@@ -168,6 +168,15 @@ function dirsMade(file) {
 }
 const modeOf = (d) => (d && /^[0-7]{3,4}$/.test(d.mode) ? parseInt(d.mode, 8) : -1);
 
+// Both exits drain stdout and stderr, then exit: process.exit() alone drops what is still queued for a piped stdout (the
+// wrapper reads both through $(...)), which cut a long failing run off before its rows and its end line; an exit code
+// alone would wait on any handle left open and hang instead of ending.
+async function drainThenExit(code) {
+  await new Promise((resolve) => process.stdout.write("", resolve));
+  await new Promise((resolve) => process.stderr.write("", resolve));
+  process.exit(code);
+}
+
 // ---- The overlay, resolved ----------------------------------------------------------------------------------------
 let all;
 let none;
@@ -176,9 +185,7 @@ try {
   none = load([BASE, OVERLAY], { profiles: "none" });
 } catch (error) {
   console.log(`FAIL CONFIG compose.yml with compose.agent-sandboxes.yml resolves: ${error.message}`);
-  // Nothing after this can run, so it stops here, once stdout has written everything before it (see the end).
-  await new Promise((resolve) => process.stdout.write("", resolve));
-  process.exit(1);
+  await drainThenExit(1);
 }
 const c = all.config;
 const guard = c.services?.[GUARD] ?? {};
@@ -882,11 +889,6 @@ row("ENTRY", "the entrypoint writes the manager's token 0640 in a 0750 folder, g
     !(block.includes("const gid = process.getgid();") && block.includes("fs.chownSync(target, -1, gid)")) && "the group isn't set to the gateway's gid",
     modes.some((m) => m !== "0o640" && m !== "0o750") && `other modes in the block: ${show(modes)}`]);
 
-// The exit code is set, not forced: process.exit() drops what is still queued for a piped stdout (the wrapper reads it
-// through $(...)), which cut a long failing run off before its rows and this end line.
-if (failed > 0) {
-  console.log(`${failed} row(s) failed.`);
-  process.exitCode = 1;
-} else {
-  console.log("PASS: the per-agent stack overlay keeps the guard's socket to the guard and the manager, the Docker socket to the guard, and the images and the entrypoint make what it mounts (#396 S5a)");
-}
+if (failed > 0) console.log(`${failed} row(s) failed.`);
+else console.log("PASS: the per-agent stack overlay keeps the guard's socket to the guard and the manager, the Docker socket to the guard, and the images and the entrypoint make what it mounts (#396 S5a)");
+await drainThenExit(failed ? 1 : 0);
