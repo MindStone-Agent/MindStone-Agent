@@ -248,12 +248,23 @@ if (process.argv.includes("--selftest")) {
   if (!sides) failed += 1;
   // Each comparison that reads both installers has a break of its own on each side (round 1's finding: one sh break
   // somewhere in the list isn't enough). Each entry here must name exactly one comparison, so the list can't go stale.
-  for (const row of READS_BOTH) {
+  // sidesProblems LIST: for each entry, why it fails the rule ("" when it holds).
+  const sidesProblems = (list) => list.map((row) => {
     const matched = names.filter((name) => name.startsWith(row));
-    const bySide = ["sh", "ps"].filter((side) => !breaks.some(([which, , , expected]) => which === side && matched.length === 1 && matched[0].startsWith(expected)));
-    const ok = matched.length === 1 && bySide.length === 0;
-    console.log(`${ok ? "ok" : "FAIL"} selftest: "${row}" has a break of its own on the sh and on the ps1${matched.length !== 1 ? ` (it names ${matched.length} comparisons)` : bySide.length ? `; none on: ${bySide.join(", ")}` : ""}`);
-    if (!ok) failed += 1;
+    if (matched.length !== 1) return `it names ${matched.length} comparisons`;
+    const missing = ["sh", "ps"].filter((side) => !breaks.some(([which, , , expected]) => which === side && matched[0].startsWith(expected)));
+    return missing.length ? `none on: ${missing.join(", ")}` : "";
+  });
+  READS_BOTH.forEach((row, i) => {
+    const why = sidesProblems(READS_BOTH)[i];
+    console.log(`${why ? "FAIL" : "ok"} selftest: "${row}" has a break of its own on the sh and on the ps1${why ? ` (${why})` : ""}`);
+    if (why) failed += 1;
+  });
+  // The rule itself can fail: a planted entry for a comparison that reads only the ps1, and one that names nothing.
+  for (const [what, planted] of [["an entry for a ps1-only comparison", "A6: "], ["an entry that names nothing", "Z9: no such comparison"]]) {
+    const caught = sidesProblems([...READS_BOTH, planted]).at(-1) !== "";
+    console.log(`${caught ? "ok" : "FAIL"} selftest: the each-side rule fails ${what} ("${planted}")`);
+    if (!caught) failed += 1;
   }
 }
 
