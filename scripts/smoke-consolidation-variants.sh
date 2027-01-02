@@ -15,6 +15,12 @@
 #       stored date and without: stale only with a stored date and both a certain yes, otherwise no finding with the
 #       first Definition's reason; a missing answer is an error; and the reading is the same with the note's text
 #       replaced.
+#   V6. P1 is memory_pair v1 plus one question, guard, in the pair's request: same_subject and relation are the first
+#       Definition's, and guard's clauses are the per-note probe's own (only reports, only the past, only authority, and
+#       its sentence on another source's value stated as current).
+#   V7. P1's reading: the first Definition's finding needs guard a certain no; a certain yes is guarded:guard, an
+#       uncertain guard uncertain:guard; a first-Definition no-finding keeps its reason; the date-order rule is kept;
+#       a missing or malformed guard is an error even when the first Definition finds nothing.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -32,7 +38,7 @@ import fs from "node:fs";
 import path from "node:path";
 import * as core from "./packages/mindstone-core/dist/index.js";
 import { DEV_SETS } from "./scripts/check-consolidation-sets.mjs";
-import { DEFINITION_KINDS, capabilityDefinitionOf, probeDefinitionOf } from "./scripts/check-probe-files.mjs";
+import { DEFINITION_KINDS, capabilityDefinitionOf, definitionPreamble, probeDefinitionOf } from "./scripts/check-probe-files.mjs";
 import { consolidationBandsOf, readConsolidationCase } from "./scripts/probe-score.mjs";
 import { startSystemOneStub } from "./scripts/stub-systemone.mjs";
 import * as variants from "./scripts/consolidation-variants.mjs";
@@ -44,12 +50,27 @@ const read = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 const entryOf = (slot) => CONSOLIDATION_VARIANTS.find((v) => v.slot === slot);
 const DEFINITION_OF_SLOT = { P1: "memory_pair", P2: "memory_pair", P3: "memory_pair", S2: "memory_stale" };
 const staleSets = [read(DEV_SETS.memory_stale.acceptance.path), read(DEV_SETS.memory_stale.calibration.path)];
+const devPair = read(DEV_SETS.memory_pair.acceptance.path);
+const pn = read("scripts/probe-files/memory-consolidation/pn-per-note.json");
+const pnQuestion = (condition, id) => pn.conditions.find((c) => c.name === condition).questions.find((q) => q.id === id);
+// Answers as a record holds them ({ value, probability }); at the variants' bands 0.97 is certain and 0.8 isn't.
+const yes = (p = 0.97) => ({ value: true, probability: p });
+const no = (p = 0.97) => ({ value: false, probability: p });
+const pick = (option, p = 0.95) => ({ value: option, probability: p });
+const readWith = (slotOrEntry, c, answers, set = devPair) => {
+  const v = typeof slotOrEntry === "string" ? entryOf(slotOrEntry) : slotOrEntry;
+  return readConsolidationCase(set, c, answers, { definition: v.definition, bands: consolidationBandsOf(v.definition), core, read: v.read });
+};
+const shown = (r) => (r.outcome === "finding" ? `finding ${r.finding}` : r.outcome === "error" ? `error ${r.reason}` : r.reason);
+// A replacement case (both notes on stored dates, in order) and a case with no usable order (same day, or undated).
+const replacedCase = devPair.cases.find((c) => c.gold === "replaced" && !c.planted);
+const unorderedCase = devPair.cases.find((c) => c.class === "undated-or-same-day");
 
 // V1. The registry.
 {
   const slots = CONSOLIDATION_VARIANTS.map((v) => v.slot);
   const problems = [];
-  if (JSON.stringify(slots) !== JSON.stringify(["S2"])) problems.push(`slots ${slots.join(",")}`);
+  if (JSON.stringify(slots) !== JSON.stringify(["P1", "S2"])) problems.push(`slots ${slots.join(",")}`);
   for (const v of CONSOLIDATION_VARIANTS) {
     const groups = decisionRequestGroups(v.definition).length;
     if (v.definition.name !== DEFINITION_OF_SLOT[v.slot] || v.definition.version !== 2 || v.hash !== v.definition.hash || v.hash !== VARIANT_HASHES[v.slot] || v.requestsPerCase !== groups)
@@ -134,6 +155,43 @@ const staleSets = [read(DEV_SETS.memory_stale.acceptance.path), read(DEV_SETS.me
     }
   }
   if (wrong.length || n !== 54 * 3 * 9) bad.push("V5 S2 reads stale only on a stored date and both a certain yes: " + JSON.stringify({ n, wrong: wrong.slice(0, 5) }));
+}
+
+// V6. P1's one change: guard added, its clauses the per-note probe's.
+{
+  const p1 = entryOf("P1")?.definition;
+  const [subject, relation, guard] = p1?.questions ?? [];
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  // Each property's clause is its per-note question after "Does the note " and before "?"; reports_other's second
+  // sentence (another source's value stated as current) comes with it.
+  const clauses = ["reports_other", "past_only", "authority_only"].map((id) => /Does the note (.*?)\?/.exec(pnQuestion("PN1", id).instructions)[1]);
+  const planted = pnQuestion("PN1", "reports_other").instructions.split("? ")[1];
+  const missing = [...clauses, planted].filter((text) => !guard?.instructions.includes(text));
+  if (!p1 || p1.questions.length !== 3 || !same(subject, PAIR.questions[0]) || !same(relation, PAIR.questions[1]) || guard?.id !== "guard" || guard.type !== "noul"
+    || !same(guard.needs, ["older", "newer"]) || guard.group !== "pair" || guard.abstainBelow !== 0.95 || !guard.instructions.startsWith(`${definitionPreamble(PAIR)} Does either note `)
+    || missing.length || clauses.length !== 3 || !planted || decisionRequestGroups(p1).length !== 1)
+    bad.push("V6 P1 is the first pair Definition plus guard, whose clauses are the per-note probe's: " + JSON.stringify({ ids: p1?.questions.map((q) => q.id), missing }));
+}
+
+// V7. P1's reading.
+{
+  const want = [
+    ["contradicts, guard a certain no", replacedCase, { same_subject: yes(), relation: pick("contradicts"), guard: no() }, "finding contradicts"],
+    ["replaced, guard a certain no", replacedCase, { same_subject: yes(), relation: pick("replaces"), guard: no() }, "finding replaced"],
+    ["contradicts, guard a certain yes", replacedCase, { same_subject: yes(), relation: pick("contradicts"), guard: yes() }, "guarded:guard"],
+    ["replaced, guard a certain yes", replacedCase, { same_subject: yes(), relation: pick("replaces"), guard: yes() }, "guarded:guard"],
+    ["contradicts, guard an uncertain no", replacedCase, { same_subject: yes(), relation: pick("contradicts"), guard: no(0.8) }, "uncertain:guard"],
+    ["contradicts, guard an uncertain yes", replacedCase, { same_subject: yes(), relation: pick("contradicts"), guard: yes(0.8) }, "uncertain:guard"],
+    ["compatible, guard a certain yes", replacedCase, { same_subject: yes(), relation: pick("compatible"), guard: yes() }, "compatible"],
+    ["relation uncertain", replacedCase, { same_subject: yes(), relation: pick("contradicts", 0.85), guard: no() }, "uncertain:relation"],
+    ["same_subject a certain no", replacedCase, { same_subject: no(), relation: pick("contradicts"), guard: no() }, "different_subject"],
+    ["replaced with no usable order", unorderedCase, { same_subject: yes(), relation: pick("replaces"), guard: no() }, "replaced_needs_order"],
+    ["guard missing", replacedCase, { same_subject: yes(), relation: pick("contradicts") }, "error error:backend_error"],
+    ["guard missing while relation finds nothing", replacedCase, { same_subject: yes(), relation: pick("compatible") }, "error error:backend_error"],
+    ["guard not a yes or no", replacedCase, { same_subject: yes(), relation: pick("contradicts"), guard: { value: "no", probability: 0.97 } }, "error error:backend_error"],
+  ];
+  const wrong = want.map(([label, c, answers, expected]) => [label, shown(readWith("P1", c, answers)), expected]).filter(([, got, expected]) => got !== expected);
+  if (!replacedCase || !unorderedCase || wrong.length) bad.push("V7 P1 finds only with guard a certain no: " + JSON.stringify(wrong));
 }
 
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
