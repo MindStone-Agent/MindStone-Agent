@@ -141,7 +141,10 @@ const unorderedCase = devPair.cases.find((c) => c.class === "undated-or-same-day
       if (d) probeHashes.set(d.hash, `${file.name}:${c.name}`);
     }
   }
-  const same = CONSOLIDATION_VARIANTS.map((v) => [v.slot, probeHashes.get(v.hash)]).filter(([, p]) => p !== undefined);
+  // By the Definition as built, not its written-out hash: a Definition changed into a probe's is caught even when its pin
+  // isn't.
+  const built = [...CONSOLIDATION_VARIANTS.map((v) => [v.slot, v.definition]), ["P3a", variants.P3A_DEFINITION], ["P3b", variants.P3B_DEFINITION]];
+  const same = built.map(([slot, d]) => [slot, probeHashes.get(d.hash)]).filter(([, p]) => p !== undefined);
   if (probeHashes.size < 6 || JSON.stringify(same) !== JSON.stringify([["S2", "pt-stale:PT2"]]))
     bad.push("V2 no variant is a probe Definition, except S2, which is the stale probe's PT2: " + JSON.stringify({ same, probes: probeHashes.size }));
 }
