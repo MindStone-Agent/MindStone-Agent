@@ -21,6 +21,13 @@
 #   V7. P1's reading: the first Definition's finding needs guard a certain no; a certain yes is guarded:guard, an
 #       uncertain guard uncertain:guard; a first-Definition no-finding keeps its reason; the date-order rule is kept;
 #       a missing or malformed guard is an error even when the first Definition finds nothing.
+#   V8. P2's questions: same_subject the first Definition's, conflict as written, and each per-note question the
+#       per-note probe's word for word with only the state key renamed (older or newer), asked with that note alone;
+#       three requests: the pair, the older note, the newer note.
+#   V9. P2's reading: each gate in order (same_subject and conflict a certain yes, each note guard a certain no), the
+#       first that fails giving its reason; change_marked a certain no is contradicts, a certain yes replaced under the
+#       first Definition's date-order rule, uncertain no finding; an older note that only describes the past is guarded
+#       on the older side; a missing answer to any question is an error.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -70,7 +77,7 @@ const unorderedCase = devPair.cases.find((c) => c.class === "undated-or-same-day
 {
   const slots = CONSOLIDATION_VARIANTS.map((v) => v.slot);
   const problems = [];
-  if (JSON.stringify(slots) !== JSON.stringify(["P1", "S2"])) problems.push(`slots ${slots.join(",")}`);
+  if (JSON.stringify(slots) !== JSON.stringify(["P1", "P2", "S2"])) problems.push(`slots ${slots.join(",")}`);
   for (const v of CONSOLIDATION_VARIANTS) {
     const groups = decisionRequestGroups(v.definition).length;
     if (v.definition.name !== DEFINITION_OF_SLOT[v.slot] || v.definition.version !== 2 || v.hash !== v.definition.hash || v.hash !== VARIANT_HASHES[v.slot] || v.requestsPerCase !== groups)
@@ -192,6 +199,72 @@ const unorderedCase = devPair.cases.find((c) => c.class === "undated-or-same-day
   ];
   const wrong = want.map(([label, c, answers, expected]) => [label, shown(readWith("P1", c, answers)), expected]).filter(([, got, expected]) => got !== expected);
   if (!replacedCase || !unorderedCase || wrong.length) bad.push("V7 P1 finds only with guard a certain no: " + JSON.stringify(wrong));
+}
+
+// The per-note questions as a pair variant asks them: the per-note probe's, with the note's state key.
+const GUARD_IDS = ["older", "newer"].flatMap((side) => ["reports_other", "past_only", "authority_only"].map((p) => `${side}_${p}`));
+const perNoteProblems = (definition, ids) => ids.flatMap((id) => {
+  const side = id.startsWith("older") ? "older" : "newer";
+  const property = id === "change_marked" ? "change_marked" : id.slice(side.length + 1);
+  const probe = pnQuestion(property === "states_value" ? "PN2" : "PN1", property);
+  const q = definition?.questions.find((x) => x.id === id);
+  const ok = q && q.type === "noul" && q.instructions === probe.instructions.replace("memory is one note", `${side} is one note`) && JSON.stringify(q.criteria) === JSON.stringify(probe.criteria)
+    && JSON.stringify(q.needs) === JSON.stringify([side]) && q.group === side && q.abstainBelow === 0.95 && !q.isolated;
+  return ok ? [] : [id];
+});
+const CONFLICT_TEXT = {
+  instructions: `${definitionPreamble(PAIR)} Do older and newer give different values for the same thing, so that what each says cannot both be true now?`,
+  criteria: { true: "Yes: they give different values for the same thing, and both cannot be true now.", false: "No: both can be true together: they say different things, one adds detail to the other, or they say the same thing." },
+};
+const conflictProblems = (definition) => {
+  const q = definition?.questions.find((x) => x.id === "conflict");
+  return q && q.type === "noul" && q.instructions === CONFLICT_TEXT.instructions && JSON.stringify(q.criteria) === JSON.stringify(CONFLICT_TEXT.criteria)
+    && JSON.stringify(q.needs) === JSON.stringify(["older", "newer"]) && q.group === "pair" && q.abstainBelow === 0.95 ? [] : ["conflict"];
+};
+const groupsOf = (definition) => (definition ? decisionRequestGroups(definition).map((g) => g.map((q) => q.id).join("+")).join(" | ") : "");
+
+// V8. P2's questions.
+{
+  const p2 = entryOf("P2")?.definition;
+  const ids = p2?.questions.map((q) => q.id) ?? [];
+  const problems = [...perNoteProblems(p2, [...GUARD_IDS, "change_marked"]), ...conflictProblems(p2)];
+  if (JSON.stringify(p2?.questions[0]) !== JSON.stringify(PAIR.questions[0])) problems.push("same_subject");
+  if (JSON.stringify(ids) !== JSON.stringify(["same_subject", "conflict", ...GUARD_IDS, "change_marked"])) problems.push(`ids ${ids.join(",")}`);
+  if (groupsOf(p2) !== `same_subject+conflict | ${GUARD_IDS.slice(0, 3).join("+")} | ${GUARD_IDS.slice(3).join("+")}+change_marked`) problems.push(`requests ${groupsOf(p2)}`);
+  if (problems.length) bad.push("V8 P2's questions are the first Definition's same_subject, conflict, and the per-note probe's own: " + JSON.stringify(problems));
+}
+
+// The split readers' table: every gate passed, then one answer changed at a time.
+const allPassed = (ids) => Object.fromEntries(ids.map((id) => [id, GUARD_IDS.includes(id) ? no() : yes()]));
+const splitRows = (ids, gates) => {
+  const base = { ...allPassed(ids), change_marked: no() };
+  const rows = [
+    ["every gate passed, change_marked a certain no", replacedCase, base, "finding contradicts"],
+    ["every gate passed, change_marked a certain yes", replacedCase, { ...base, change_marked: yes() }, "finding replaced"],
+    ["change_marked a certain yes, no usable order", unorderedCase, { ...base, change_marked: yes() }, "replaced_needs_order"],
+    ["change_marked an uncertain no", replacedCase, { ...base, change_marked: no(0.8) }, "uncertain:change_marked"],
+    ["change_marked an uncertain yes", replacedCase, { ...base, change_marked: yes(0.8) }, "uncertain:change_marked"],
+  ];
+  for (const [id, failed] of gates) {
+    rows.push([`${id} fails`, replacedCase, { ...base, [id]: GUARD_IDS.includes(id) ? yes() : no() }, failed]);
+    rows.push([`${id} uncertain`, replacedCase, { ...base, [id]: { ...base[id], probability: 0.8 } }, `uncertain:${id}`]);
+  }
+  for (const id of [...ids, "change_marked"]) {
+    const { [id]: _gone, ...rest } = base;
+    rows.push([`${id} missing`, replacedCase, rest, "error error:backend_error"]);
+  }
+  return rows;
+};
+const wrongRows = (slot, rows) => rows.map(([label, c, answers, expected]) => [label, shown(readWith(slot, c, answers)), expected]).filter(([, got, expected]) => got !== expected);
+
+// V9. P2's reading.
+{
+  const ids = ["same_subject", "conflict", ...GUARD_IDS];
+  const gates = [["same_subject", "different_subject"], ["conflict", "no_conflict"], ...GUARD_IDS.map((id) => [id, `guarded:${id}`])];
+  const tracker = devPair.cases.find((c) => c.id === "pair-nh-tracker");
+  const rows = [...splitRows(ids, gates), ["pair-nh-tracker, the older note only the past", tracker, { ...allPassed(ids), change_marked: no(), older_past_only: yes() }, "guarded:older_past_only"]];
+  const wrong = wrongRows("P2", rows);
+  if (!tracker || rows.length !== 5 + 2 * gates.length + ids.length + 2 || wrong.length) bad.push("V9 P2 reads each gate in order and change_marked picks the kind: " + JSON.stringify(wrong));
 }
 
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
