@@ -102,8 +102,8 @@ a GPU on any service|FAIL G9K G11 refuses an override that reserves a GPU for th
 a GPU entry's driver not checked|FAIL G9K G11 refuses an override that reserves ollama a device with driver: other, by G9K, naming the entry|scripts/agent-sandbox-compose-rules.mjs| && x.driver === "nvidia" && | && 
 a GPU entry's keys not checked|FAIL G9K G11 refuses an override whose ollama GPU entry has another key (options), by G9K, naming the entry|scripts/agent-sandbox-compose-rules.mjs|Object.keys(x).every((k) => GPU_ENTRY_KEYS.includes(k)) && |
 no GPU exception|FAIL G9K G11 passes an override that reserves a GPU for ollama (driver nvidia, capabilities [gpu], count 1)|scripts/agent-sandbox-compose-rules.mjs|      if (isObj(c.resources.reservations)) delete c.resources.reservations.devices;\n|
-no warning for a port on every address|FAIL G9K G11 passes an override that publishes the console's port on 0.0.0.0, with a G11_WARN line first|scripts/agent-sandbox-compose-rules.mjs|      if (!(ip === "" || EVERY_ADDRESS.includes(ip) || /^\[?(::ffff:)?[0:.]+\]?$/i.test(ip))) continue;|      continue;
-a warning for a port on 127.0.0.1|FAIL G9K G11 passes, with no warning, an override with an environment variable, a port on 127.0.0.1, a label, restart and mem_limit on the console|scripts/agent-sandbox-compose-rules.mjs|      if (!(ip === "" || EVERY_ADDRESS.includes(ip) || /^\[?(::ffff:)?[0:.]+\]?$/i.test(ip))) continue;|      if (false) continue;
+no warning for a port on every address|FAIL G9K G11 passes an override that publishes the console's port on 0.0.0.0, with a G11_WARN line first|scripts/agent-sandbox-compose-rules.mjs|      if (!(ip === "" {PIPE}{PIPE} EVERY_ADDRESS.includes(ip) {PIPE}{PIPE} /^\[?(::ffff:)?[0:.]+\]?$/i.test(ip))) continue;|      continue;
+a warning for a port on 127.0.0.1|FAIL G9K G11 passes, with no warning, an override with an environment variable, a port on 127.0.0.1, a label, restart and mem_limit on the console|scripts/agent-sandbox-compose-rules.mjs|      if (!(ip === "" {PIPE}{PIPE} EVERY_ADDRESS.includes(ip) {PIPE}{PIPE} /^\[?(::ffff:)?[0:.]+\]?$/i.test(ip))) continue;|      if (false) continue;
 G9K ignores the base|FAIL G9K G11 passes, with no warning, an override with an environment variable, a port on 127.0.0.1, a label, restart and mem_limit on the console|scripts/agent-sandbox-compose-rules.mjs|    const b = base.services?.[name];\n    if (!b) {|    const b = undefined;\n    if (!b) {
 a new plain volume refused|FAIL G9K G11 passes an override that adds a service with an image, a command and a new plain named volume|scripts/agent-sandbox-compose-rules.mjs|      if (added && kind === "volumes" && plainVolume(full, key, f[key])) continue;\n|
 compose's default network refused|FAIL G9K G11 passes an override that adds a service with an image, a command and a new plain named volume|scripts/agent-sandbox-compose-rules.mjs|      if (added && kind === "networks" && key === "default" && plainDefaultNetwork(full, f[key])) continue;\n|
@@ -152,6 +152,9 @@ while IFS='|' read -r name expect file find replace; do
   cp "${PROJECT_ROOT}/${file}" "${scratch}" 2>/dev/null || true
   rc=0
   why="$(apply "${scratch}" "${find}" "${replace}" 2>&1)" || rc=$?
+  # read gives the last field the rest of the line, so a raw "|" in a find or a replacement splits it in the wrong place
+  # (and the cut-off find can still match once): it is written {PIPE}.
+  if [[ "${replace}" == *"|"* ]]; then rc=1; why="the line has a raw | (write it as {PIPE}), so its find and replacement split in the wrong place"; fi
   if [[ ${rc} -eq 0 && -n "${expect}" ]]; then
     if anchors_only; then anchors_ok; fi
   else
