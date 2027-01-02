@@ -613,9 +613,13 @@ GUARD_FLOOR="$(sed -n 's/^const MIN_VERSIONS = \[\(.*\)\];$/\1/p' "${ROOT}/sandb
 check D6 "the bash copy of the version floor (AGENT_ENGINE_MIN_VERSIONS) equals sandbox/control/guard.mjs's MIN_VERSIONS" '[[ -n "${BASH_FLOOR}" && "${BASH_FLOOR}" == "${GUARD_FLOOR}" ]]'
 # Option (b)'s mark before the approval keys (round 2's nit 2): a signal between two .env writes can't be sent from the
 # stand-ins, so the order is read from the installer's text: the mark's write comes before the first approval key's.
-PEND_AT="$(grep -nF 'env_set "${ENV_FILE}" "${AGENT_RESET_PENDING_KEY}" <<<"1"' "${INSTALLER}" | head -n 1 | cut -d: -f1)"
-KEYS_AT="$(grep -nF 'env_set "${ENV_FILE}" MINDSTONE_PROJECT_DIR <<<"${PROJECT_DIR}"' "${INSTALLER}" | head -n 1 | cut -d: -f1)"
-check D4 "option (b)'s mark is written before the first approval key, so a signal between them can't leave a new approval unmarked" '[[ -n "${PEND_AT}" && -n "${KEYS_AT}" && "${PEND_AT}" -lt "${KEYS_AT}" ]]'
+# The two line numbers are read inside the row's condition (check's eval, where a grep that finds nothing fails the row
+# by name instead of ending the smoke under pipefail); DIAG reads them again only to print them.
+pend_at() { grep -nF 'env_set "${ENV_FILE}" "${AGENT_RESET_PENDING_KEY}" <<<"1"' "${INSTALLER}" | head -n 1 | cut -d: -f1; }
+keys_at() { grep -nF 'env_set "${ENV_FILE}" MINDSTONE_PROJECT_DIR <<<"${PROJECT_DIR}"' "${INSTALLER}" | head -n 1 | cut -d: -f1; }
+DIAG="the mark's write at line $(pend_at || true), the first approval key's at line $(keys_at || true)"
+check D4 "option (b)'s mark is written before the first approval key, so a signal between them can't leave a new approval unmarked" 'PEND_AT="$(pend_at)"; KEYS_AT="$(keys_at)"; [[ -n "${PEND_AT}" && -n "${KEYS_AT}" && "${PEND_AT}" -lt "${KEYS_AT}" ]]'
+DIAG=""
 
 echo "== a fresh per-agent install with a project folder (PA) =="
 PA="${S}/pa"
@@ -1097,12 +1101,14 @@ pre_g11_reads() { # prints "<with> <without>": how many such calls carry DC_NO_O
 DIAG="pre-G11 reads with and without DC_NO_OVERRIDE: $(pre_g11_reads)"
 check G11ORDER "every read in main before G11 that resolves the gateway image does it without compose.override.yml (static: 5 or more with DC_NO_OVERRIDE, none without)" 'read -r with without <<<"$(pre_g11_reads)"; [[ "${with}" -ge 5 && "${without}" == 0 ]]'
 DIAG=""
-DIAG="rc ${rc}; $(g11_order)"
+DIAG="rc ${rc}; $(g11_order || true)"
 check G11ORDER "without compose.override.yml (a per-agent run has none): the gateway's build from the stack's own files, G11's two reads, the checker, and only then the stack's build and up" '[[ "${rc}" == 0 ]] && g11_order >/dev/null'
 DIAG=""
-G11_READS="$(grep -- " --profile ollama .*config --format json --no-env-resolution" "${CALLS}" | sed 's/ | shell:.*//')"
-DIAG="${G11_READS}"
-check G11BASE "G11 reads the stack twice, with and without compose.override.yml; a per-agent run has none, so both reads name the same files, compose.yml then the overlay" '[[ "$(grep -c . <<<"${G11_READS}")" == 2 && "$(sed -n 1p <<<"${G11_READS}")" == "$(sed -n 2p <<<"${G11_READS}")" ]] && sed -n 1p <<<"${G11_READS}" | grep -q "/compose.yml -f [^ ]*/compose.agent-sandboxes.yml " && ! grep -q "compose.override.yml" <<<"${G11_READS}"'
+# G11's reads, read inside the row's condition (a run where G11 never read the stack fails the row by name); DIAG reads
+# them again only to print them.
+g11_reads() { grep -- " --profile ollama .*config --format json --no-env-resolution" "${CALLS}" | sed 's/ | shell:.*//'; }
+DIAG="$(g11_reads || true)"
+check G11BASE "G11 reads the stack twice, with and without compose.override.yml; a per-agent run has none, so both reads name the same files, compose.yml then the overlay" 'G11_READS="$(g11_reads)"; [[ "$(grep -c . <<<"${G11_READS}")" == 2 && "$(sed -n 1p <<<"${G11_READS}")" == "$(sed -n 2p <<<"${G11_READS}")" ]] && sed -n 1p <<<"${G11_READS}" | grep -q "/compose.yml -f [^ ]*/compose.agent-sandboxes.yml " && ! grep -q "compose.override.yml" <<<"${G11_READS}"'
 DIAG=""
 run "${PC}" --uninstall
 AGAIN="$(sed -nE 's/^Start it again: +//p' <<<"${out}" | head -n 1)"
