@@ -1043,8 +1043,13 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   // The project folder (#613), on a stack (the sandbox's token file is set): what the installer set
   // (MINDSTONE_PROJECT_DIR) against what the sandbox has mounted.
   const perAgentSandboxes = options.agentSandbox?.installed === true;
-  // Not installed (UP2): what would install them, and that Users' agents need them for sandboxed tools.
-  if (options.agentSandbox?.installed === false) check(checks, "info", "sandbox.agents", `Per-agent sandboxes: ${options.agentSandbox.reason}`, "per-agent sandboxes give each agent's shell tools a sandbox of its own, which Users' agents need for sandboxed tools: run the installer with --agent-sandboxes. Until then the owner's turns use the stack's shared sandbox, when the install has one");
+  // Not installed (UP2): what would install them, and that Users' agents need them for sandboxed tools. An install made by
+  // install-stack.ps1 (MINDSTONE_INSTALLER=ps1) can't get them from that installer: the hint names install-stack.sh, in
+  // the words of plan 2.24 C8a (#396, S5b2).
+  const agentSandboxesHint = (env.MINDSTONE_INSTALLER ?? "").trim() === "ps1"
+    ? "per-agent sandboxes give each agent's shell tools a sandbox of its own, which Users' agents need for sandboxed tools. install-stack.ps1 doesn't set up per-agent sandboxes; on macOS and Linux install-stack.sh does (run it with --agent-sandboxes). Until then the owner's turns use the stack's shared sandbox, when the install has one"
+    : "per-agent sandboxes give each agent's shell tools a sandbox of its own, which Users' agents need for sandboxed tools: run the installer with --agent-sandboxes. Until then the owner's turns use the stack's shared sandbox, when the install has one";
+  if (options.agentSandbox?.installed === false) check(checks, "info", "sandbox.agents", `Per-agent sandboxes: ${options.agentSandbox.reason}`, agentSandboxesHint);
   // The installer set them up (its MINDSTONE_AGENT_SANDBOXES=1 reaches the gateway through compose.yml), but the gateway
   // has no manager address: the stack was started without compose.agent-sandboxes.yml (#396, plan v2.2 2.24 C3).
   if ((env.MINDSTONE_AGENT_SANDBOXES ?? "").trim() === "1" && !(env.MINDSTONE_SANDBOX_MANAGER_URL ?? "").trim()) {

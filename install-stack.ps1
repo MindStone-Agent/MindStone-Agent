@@ -52,6 +52,10 @@ function Install-MindStoneStack {
         # The agent's project folder (#613): refused on every host for now, see $ProjectNotYet.
         [string]$Project,
         [switch]$NoProject,
+        # Per-agent sandboxes (#396): never set up by this installer, see Get-AgentSandboxesReason.
+        [switch]$AgentSandboxes,
+        [switch]$NoAgentSandboxes,
+        [string]$ProjectAgent,
         [switch]$Uninstall,
         [switch]$Help,
         # Set only by the script's last line: without it, the download was cut off.
@@ -103,8 +107,10 @@ function Install-MindStoneStack {
     # the printed delete removes exactly these.
     $CreatedFiles = @('compose.yml', 'compose.project.yml', 'compose.project-caseless.yml', 'librechat.yaml', 'console.env.example', '.env', 'gateway.env', 'console.env', 'search.env', 'admin-password', '.admin-created', $Marker)
     # Every COMPOSE_* variable, and every variable compose.yml reads, comes from .env
-    # only: the installer's own docker compose commands run without them.
-    $ComposeEnvPattern = '^(COMPOSE_.*|OLLAMA_BASE_URL|CONSOLE_PORT|MINDSTONE_GATEWAY_PORT|MINDSTONE_REF|CONSOLE_REF|MINDSTONE_REF_NAME|CONSOLE_REF_NAME|MINDSTONE_INSTALLER|MINDSTONE_LOCAL_SOURCE|MINDSTONE_BUILD_CONTEXT|CONSOLE_BUILD_CONTEXT|MINDSTONE_MONGO_DATA|MINDSTONE_MONGO_USER|UID|GID|MINDSTONE_PROJECT_DIR|MINDSTONE_SANDBOX_UID|MINDSTONE_SANDBOX_GID|MINDSTONE_PROJECT_CASELESS|MINDSTONE_SANDBOX_SCRATCH_SIZE|MINDSTONE_PROJECT_ID)$'
+    # only: the installer's own docker compose commands run without them. The names are
+    # install-stack.sh's dc() list, each one (scripts/check-install-agent-sandboxes-parity.mjs
+    # compares the two), so a session's MINDSTONE_UPDATER, say, can't override .env (#396).
+    $ComposeEnvPattern = '^(COMPOSE_.*|OLLAMA_BASE_URL|CONSOLE_PORT|MINDSTONE_GATEWAY_PORT|MINDSTONE_REF|CONSOLE_REF|MINDSTONE_REF_NAME|CONSOLE_REF_NAME|MINDSTONE_INSTALLER|MINDSTONE_LOCAL_SOURCE|MINDSTONE_UPDATER|MINDSTONE_BUILD_CONTEXT|CONSOLE_BUILD_CONTEXT|MINDSTONE_MONGO_DATA|MINDSTONE_MONGO_USER|UID|GID|MINDSTONE_PROJECT_DIR|MINDSTONE_SANDBOX_UID|MINDSTONE_SANDBOX_GID|MINDSTONE_PROJECT_CASELESS|MINDSTONE_SANDBOX_SCRATCH_SIZE|MINDSTONE_PROJECT_ID|MINDSTONE_SANDBOX_MEMORY|MINDSTONE_SANDBOX_CPUS|MINDSTONE_SANDBOX_PIDS|MINDSTONE_SANDBOX_WORKSPACE_SIZE|MINDSTONE_EGRESS_UPSTREAM|MINDSTONE_EGRESS_UPSTREAM_NAMES|MINDSTONE_AGENT_SANDBOXES|MINDSTONE_INSTALL_ID|MINDSTONE_DOCKER_SOCKET|MINDSTONE_DOCKER_SOCKET_GID|MINDSTONE_GUARD_SOCKET_GID|MINDSTONE_SANDBOX_IMAGE|MINDSTONE_SANDBOX_MAX_RUNNING|MINDSTONE_SANDBOX_RUNTIME|MINDSTONE_SANDBOX_BRIDGE_INHIBIT_IPV4|MINDSTONE_PROJECT_AGENT|MINDSTONE_ENGINE_.*)$'
     $OnWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
     $Utf8NoBom = New-Object System.Text.UTF8Encoding $false
     $PathComparison = [StringComparison]::Ordinal
@@ -118,6 +124,16 @@ function Install-MindStoneStack {
     $S = @{ InstallDir = ''; EnvFile = ''; Project = ''; Docker = ''; Git = ''; Sid = ''; UsersAgents = ''; UsersAgentsSays = @(); UsersAgentsUnchanged = $false; RollbackArmed = $false; RollbackFilesArmed = $false; RollbackImages = @(); RollbackFilesDir = ''; ProjectDir = ''; ProjectCaseless = $false }
     # -Project (#613): refused on every host until its Windows test and an NTFS security pass.
     $ProjectNotYet = "A project folder isn't supported on Windows yet; it needs its Windows test first."
+    # Per-agent sandboxes (#396): this installer never sets them up (plan 2.25 part 5). The reason it gives is the host's
+    # (Get-AgentSandboxesReason): on Windows, install-stack.sh's AGENT_ENGINE_UNTESTED word for word; off Windows (pwsh on
+    # macOS or Linux), that this installer doesn't, since there the claim is about the installer, not the engine.
+    $AgentEngineUntested = "per-agent sandboxes haven't been tested on this engine yet"
+    $AgentPs1NotHere = "install-stack.ps1 doesn't set up per-agent sandboxes; on macOS and Linux install-stack.sh does"
+    # A folder install-stack.sh set up with them (C8b) is refused whatever was asked, -NoAgentSandboxes and -Uninstall too (C8c).
+    $AgentSandboxesStored = 'This folder was set up with per-agent sandboxes by install-stack.sh. Manage it with install-stack.sh, or remove them with install-stack.sh --no-agent-sandboxes.'
+    # install-stack.sh's ENGINE_VERDICT_KEYS (2.24 C5): Write-EngineVerdict writes three on every run that writes .env and
+    # clears the other five; -Uninstall clears all eight (C6).
+    $EngineVerdictKeys = @('MINDSTONE_ENGINE_CLASS', 'MINDSTONE_ENGINE_VERDICT', 'MINDSTONE_ENGINE_VERSION', 'MINDSTONE_ENGINE_API', 'MINDSTONE_ENGINE_LIMITS', 'MINDSTONE_ENGINE_SECCOMP', 'MINDSTONE_ENGINE_LSM', 'MINDSTONE_ENGINE_RECORDED_AT')
 
     # -------------------------------------------------------------------------
     # Output
@@ -199,6 +215,13 @@ Options:
                       first. On macOS and Linux, install-stack.sh --project has it. Not
                       to be confused with MINDSTONE_PROJECT below, the Compose project name
   -NoProject          Remove a project folder's approval (the folder itself is never touched)
+  -AgentSandboxes     Per-agent sandboxes (#396). Not available here: this installer never
+                      sets them up (on macOS and Linux, install-stack.sh does). Refused,
+                      and the install keeps the shared sandbox
+  -NoAgentSandboxes   Accepted; there is nothing to remove. A folder install-stack.sh set up
+                      with per-agent sandboxes is refused: manage it with install-stack.sh
+  -ProjectAgent ID    The agent that gets the project folder with per-agent sandboxes:
+                      refused, as -AgentSandboxes is
   -Uninstall          Stop and remove the stack's containers. Data is kept; a project
                       folder's approval is removed (the folder itself is never touched)
   -Help               Show this help
@@ -503,6 +526,51 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
         $content = ''
         if ($out.Count -gt 0) { $content = ($out -join "`n") + "`n" }
         Write-FileAtomic $Path $content
+    }
+
+    # -------------------------------------------------------------------------
+    # Per-agent sandboxes (#396): never set up by this installer (plan 2.25 part 5)
+
+    # The reason this installer gives, by host (A2).
+    function Get-AgentSandboxesReason {
+        if ($OnWindows) { return $AgentEngineUntested }
+        return $AgentPs1NotHere
+    }
+
+    # The refusal of -AgentSandboxes and -ProjectAgent (A4).
+    function Get-AgentSandboxesRefusal([string]$Flag) {
+        return "${Flag}: $(Get-AgentSandboxesReason). Nothing was changed."
+    }
+
+    # Whether install-stack.sh set this folder up with per-agent sandboxes (A3): the key, or the record of a fresh
+    # per-agent run of it that hasn't completed yet. A bare MINDSTONE_INSTALL_ID isn't enough: --no-agent-sandboxes keeps it.
+    function Test-AgentSandboxesStored([string]$EnvFile) {
+        return (((Get-EnvValue $EnvFile 'MINDSTONE_AGENT_SANDBOXES') -ceq '1') -or ((Get-EnvValue $EnvFile 'MINDSTONE_AGENT_SANDBOXES_FRESH') -ceq 'per-agent'))
+    }
+
+    # A value as .env can hold it unquoted, as install-stack.sh's env_safe writes it: one line, only letters, digits, spaces
+    # and . _ : , ; ( ) / + = @ ' - (anything else becomes _), at most 200 characters.
+    function ConvertTo-EnvSafe([string]$Text) {
+        $safe = ($Text -replace "[`r`n]", '') -creplace '[^A-Za-z0-9 ._:,;()/+=@''-]', '_'
+        if ($safe.Length -gt 200) { $safe = $safe.Substring(0, 200) }
+        return $safe
+    }
+
+    # The engine verdict (2.24 C5, 2.25 A1), on every run that writes .env. This installer never probes the engine, and a
+    # class is never inferred from the OS: unknown. The verdict is install-stack.sh's refused:<reason>, with this host's
+    # reason; the time is UTC, as install-stack.sh writes it. The other five keys are cleared. MINDSTONE_INSTALL_ID and the
+    # socket groups aren't touched.
+    function Write-EngineVerdict([string]$EnvFile) {
+        foreach ($key in @('MINDSTONE_ENGINE_VERSION', 'MINDSTONE_ENGINE_API', 'MINDSTONE_ENGINE_LIMITS', 'MINDSTONE_ENGINE_SECCOMP', 'MINDSTONE_ENGINE_LSM')) { Clear-EnvValue $EnvFile $key }
+        Write-EnvValue $EnvFile 'MINDSTONE_ENGINE_CLASS' 'unknown'
+        Write-EnvValue $EnvFile 'MINDSTONE_ENGINE_VERDICT' (ConvertTo-EnvSafe "refused:$(Get-AgentSandboxesReason)")
+        Write-EnvValue $EnvFile 'MINDSTONE_ENGINE_RECORDED_AT' ([DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture))
+    }
+
+    # What a fresh install says (A2): only when the gateway's volume holds no config yet (Get-GatewayConfigState answers
+    # absent), with this host's reason, in install-stack.sh's words for its own fallback.
+    function Show-AgentSandboxesFallback([string]$ConfigState) {
+        if ($ConfigState -ceq 'absent') { Write-InstallWarning "Per-agent sandboxes aren't set up, so this install uses the shared sandbox: $(Get-AgentSandboxesReason)." }
     }
 
     # Download URL to DEST: fetched in full first, so a failed download never
@@ -1665,6 +1733,14 @@ try {
         if ($Uninstall -and ($Project -or $NoProject)) {
             Exit-Install "-Uninstall can't be combined with -Project or -NoProject (it removes the project folder's approval itself)."
         }
+        # Per-agent sandboxes (#396, 2.25 A4): never set up by this installer, so its three options are settled here, before
+        # the install folder or docker. Each with -Uninstall (or MINDSTONE_UNINSTALL=1) is refused first; then -AgentSandboxes
+        # and -ProjectAgent, with this host's reason. -NoAgentSandboxes is settled once .env can be read, below.
+        if (($Uninstall -or (Test-TruthyEnv 'MINDSTONE_UNINSTALL')) -and ($AgentSandboxes -or $NoAgentSandboxes -or $PSBoundParameters.ContainsKey('ProjectAgent'))) {
+            Exit-Install "-Uninstall can't be combined with -AgentSandboxes, -NoAgentSandboxes or -ProjectAgent (this installer never sets up per-agent sandboxes)."
+        }
+        if ($AgentSandboxes) { Exit-Install (Get-AgentSandboxesRefusal '-AgentSandboxes') }
+        if ($PSBoundParameters.ContainsKey('ProjectAgent')) { Exit-Install (Get-AgentSandboxesRefusal '-ProjectAgent') }
 
         # TLS 1.2 for the downloads (Windows PowerShell 5.1 can default to older).
         try {
@@ -1714,6 +1790,11 @@ try {
         $checked = Resolve-InstallDir $given
         $S.InstallDir = $checked.Dir
         $S.EnvFile = [IO.Path]::Combine($S.InstallDir, '.env')
+        # A folder install-stack.sh set up with per-agent sandboxes (#396, 2.25 A3 and A6, C8b and C8c) is refused whatever
+        # was asked, -NoAgentSandboxes and -Uninstall included: this installer never sets them up or removes them. First, as
+        # soon as .env can be read: before the stored-project refusal, and before docker is looked up.
+        if (Test-AgentSandboxesStored $S.EnvFile) { Exit-Install $AgentSandboxesStored }
+        if ($NoAgentSandboxes) { Write-InstallLog '-NoAgentSandboxes: per-agent sandboxes aren''t set up here, so there is nothing to remove.' }
         # A project folder already in .env (#613), from a hand edit or a copied install folder, is refused as -Project is,
         # on every host for now; -NoProject and -Uninstall remove it.
         if (-not $uninstallMode -and -not $NoProject -and (Get-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_DIR')) {
@@ -1747,7 +1828,9 @@ try {
                 $projectPath = [IO.Path]::Combine($S.InstallDir, $projectFile)
                 if ([IO.File]::Exists($projectPath)) { [IO.File]::Delete($projectPath) }
             }
-            foreach ($key in @('MINDSTONE_PROJECT_DIR', 'MINDSTONE_SANDBOX_UID', 'MINDSTONE_SANDBOX_GID', 'MINDSTONE_PROJECT_CASELESS', 'MINDSTONE_PROJECT_ID')) { Clear-EnvValue $S.EnvFile $key }
+            foreach ($key in @('MINDSTONE_PROJECT_DIR', 'MINDSTONE_SANDBOX_UID', 'MINDSTONE_SANDBOX_GID', 'MINDSTONE_PROJECT_CASELESS', 'MINDSTONE_PROJECT_ID', 'MINDSTONE_PROJECT_AGENT')) { Clear-EnvValue $S.EnvFile $key }
+            # The engine verdict goes too (#396, 2.24 C6); MINDSTONE_INSTALL_ID and the socket groups stay.
+            foreach ($key in $EngineVerdictKeys) { Clear-EnvValue $S.EnvFile $key }
             if ($hadProject) { Write-InstallLog "The project folder's approval is removed ($hadProject itself is untouched): a reinstall needs -Project again." }
             $dataFolder = "$($S.InstallDir)$([IO.Path]::DirectorySeparatorChar)data"
             $kept = "the Docker volumes $($S.Project)_*, $dataFolder`n(the Console's database, uploads and logs)"
@@ -2078,6 +2161,8 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             if (-not $S.UsersAgents) { $S.UsersAgents = Get-UsersAgentsState }
             if ($S.UsersAgents -cne $usersAgentsFlag) { Exit-Install "-UsersAgents ${usersAgentsFlag}: $UsersAgentsExistingText" }
         }
+        # Per-agent sandboxes (#396, 2.25 A2): a fresh install (no gateway config yet) says it uses the shared sandbox, and why.
+        Show-AgentSandboxesFallback (Get-GatewayConfigState)
         function Get-ShownCommit([string]$GitRef) {
             if ($GitRef -cmatch '\A[0-9a-f]{40}\z') { return "commit $GitRef" }
             return 'not pinned to a commit'
@@ -2256,8 +2341,11 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             Write-EnvValue $S.EnvFile 'MINDSTONE_SANDBOX_GID' '1000'
             if ($S.ProjectCaseless) { Write-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_CASELESS' '1' } else { Clear-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_CASELESS' }
         } else {
-            foreach ($key in @('MINDSTONE_PROJECT_DIR', 'MINDSTONE_SANDBOX_UID', 'MINDSTONE_SANDBOX_GID', 'MINDSTONE_PROJECT_CASELESS', 'MINDSTONE_PROJECT_ID')) { Clear-EnvValue $S.EnvFile $key }
+            # MINDSTONE_PROJECT_AGENT goes with the project keys, in step (#396, 2.24 C6).
+            foreach ($key in @('MINDSTONE_PROJECT_DIR', 'MINDSTONE_SANDBOX_UID', 'MINDSTONE_SANDBOX_GID', 'MINDSTONE_PROJECT_CASELESS', 'MINDSTONE_PROJECT_ID', 'MINDSTONE_PROJECT_AGENT')) { Clear-EnvValue $S.EnvFile $key }
         }
+        # The engine verdict (#396, 2.25 A1), on every run that writes .env: refused, with this host's reason.
+        Write-EngineVerdict $S.EnvFile
         # Where the Console's database lives is chosen once, and recorded in .env. A
         # data\mongo folder with anything in it (an install made by install-stack.sh,
         # even one whose .env is gone) keeps it; otherwise the named volume.

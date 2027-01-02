@@ -49,7 +49,8 @@ const SHARED_REASONS = [
   "needs --project again".replace("--project", "%FLAG%"),
 ];
 const KEYS = ["MINDSTONE_PROJECT_DIR", "MINDSTONE_SANDBOX_UID", "MINDSTONE_SANDBOX_GID", "MINDSTONE_PROJECT_CASELESS", "MINDSTONE_SANDBOX_SCRATCH_SIZE", "MINDSTONE_PROJECT_ID"];
-const APPROVAL_KEYS = ["MINDSTONE_PROJECT_DIR", "MINDSTONE_SANDBOX_UID", "MINDSTONE_SANDBOX_GID", "MINDSTONE_PROJECT_CASELESS", "MINDSTONE_PROJECT_ID"];
+// The project folder's approval in .env: the five project keys and, in step with them (#396, 2.24 C6), the project agent.
+const APPROVAL_KEYS = ["MINDSTONE_PROJECT_DIR", "MINDSTONE_SANDBOX_UID", "MINDSTONE_SANDBOX_GID", "MINDSTONE_PROJECT_CASELESS", "MINDSTONE_PROJECT_ID", "MINDSTONE_PROJECT_AGENT"];
 const FILES = ["compose.project.yml", "compose.project-caseless.yml"];
 
 const order = (text, needles) => {
@@ -125,7 +126,7 @@ function checks(sh, ps, readme = README) {
     (psUninstall.match(/\$hadProject/g) ?? []).length === 3 &&
     psUninstall.includes("$hadProject = Get-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_DIR'") &&
     psUninstall.includes('if ($hadProject) { Write-InstallLog "The project folder\'s approval is removed ($hadProject itself is untouched)');
-  add("both uninstalls remove the project files and the five keys, never the folder", FILES.every((file) => shUninstall.includes(file) && psUninstall.includes(file)) && APPROVAL_KEYS.every((key) => shUninstall.includes(`env_unset "\${ENV_FILE}" ${key}`) && psUninstall.includes(`'${key}'`)) && !/rm -rf[^\n]*PROJECT/.test(shUninstall) && psFolderLeft);
+  add("both uninstalls remove the project files and the six keys, never the folder", FILES.every((file) => shUninstall.includes(file) && psUninstall.includes(file)) && APPROVAL_KEYS.every((key) => shUninstall.includes(`env_unset "\${ENV_FILE}" ${key}`) && psUninstall.includes(`'${key}'`)) && !/rm -rf[^\n]*PROJECT/.test(shUninstall) && psFolderLeft);
   add("both settle the folder before anything is written", order(sh, ['check_project_dir "${arg_project}"', "make_install_dir\n", 'env_set "${ENV_FILE}" MINDSTONE_PROJECT_DIR']) && order(ps, ["Resolve-ProjectDir \"-Project $Project\" $Project", "Initialize-InstallDir", "Write-EnvValue $S.EnvFile 'MINDSTONE_PROJECT_DIR' $S.ProjectDir"]));
   add("neither reads a shell variable for the folder", !/\$\{?MINDSTONE_PROJECT_DIR:-/.test(sh.split("main() {")[1] ?? "") && !ps.includes("$env:MINDSTONE_PROJECT_DIR"));
   add("both tell the Compose project name from the folder in their help", sh.includes("with MINDSTONE_PROJECT below, the Docker Compose project name") && sh.includes("It isn't the project folder: only --project sets that") && ps.includes("to be confused with MINDSTONE_PROJECT below, the Compose project name") && ps.includes("It isn't the project folder: only -Project sets that"));

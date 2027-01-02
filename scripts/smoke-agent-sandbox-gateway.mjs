@@ -63,7 +63,9 @@
 //   DR2   a state file whose last ensure was refused engine_unsupported fails sandbox.agents.
 //   DE    (the core doctor, S5b) sandbox.engine shows the installer's recorded verdict, accepted or refused with its
 //         reason, "as recorded at install" with its time; MINDSTONE_AGENT_SANDBOXES=1 with no manager address fails
-//         sandbox.manager (C3). NI also checks UP2's sandbox.agents line.
+//         sandbox.manager (C3). NI also checks UP2's sandbox.agents line. S5b2: install-stack.ps1's record (class
+//         unknown, refused with the untested text on Windows or C8a's line off it, the other five unknown), and with
+//         MINDSTONE_INSTALLER=ps1, NI's sandbox.agents hint names install-stack.sh (C8a).
 //   DR1   400 with the right token and an empty body: pass; 401: fail; nothing listening: fail; the manager's address
 //         with a token file that can't be read: installed, sandbox.manager fails, gateway.inbound checked.
 //   EG    (doctor) sandbox.egress passes on a version 2 egress file and fails on a version 1 file; the manager's network
@@ -430,6 +432,9 @@ try {
     check("NI", "the doctor's check reads \"Per-agent sandboxes: per-agent mode not installed\"", line?.title === "Per-agent sandboxes: per-agent mode not installed" && line.severity === "info", JSON.stringify(line));
     // UP2 (S5b): the line says what installs them, and that Users' agents need them for sandboxed tools.
     check("NI", "sandbox.agents says how to install per-agent sandboxes and that Users' agents need them for sandboxed tools", line?.detail === "per-agent sandboxes give each agent's shell tools a sandbox of its own, which Users' agents need for sandboxed tools: run the installer with --agent-sandboxes. Until then the owner's turns use the stack's shared sandbox, when the install has one", JSON.stringify(line));
+    // S5b2 (plan 2.24 C8a): on an install install-stack.ps1 made, the hint names install-stack.sh, which sets them up.
+    const psLine = core.getMindStoneDoctorReport({ env: { MINDSTONE_AGENT_RUNTIME_DIR: RUNTIME, PATH: process.env.PATH ?? "", MINDSTONE_INSTALLER: "ps1" }, inContainer: false, agentSandbox: notInstalled }).checks.find((entry) => entry.id === "sandbox.agents");
+    check("NI", "with MINDSTONE_INSTALLER=ps1, sandbox.agents says install-stack.ps1 doesn't set them up and names install-stack.sh", psLine?.severity === "info" && psLine.detail === "per-agent sandboxes give each agent's shell tools a sandbox of its own, which Users' agents need for sandboxed tools. install-stack.ps1 doesn't set up per-agent sandboxes; on macOS and Linux install-stack.sh does (run it with --agent-sandboxes). Until then the owner's turns use the stack's shared sandbox, when the install has one", JSON.stringify(psLine));
 
     // DE (S5b, plan v2.2 2.24 C3 and C5): the core doctor on what install-stack.sh passed the gateway through compose.yml.
     const coreReport = (extra, agentSandbox = notInstalled) => core.getMindStoneDoctorReport({ env: { MINDSTONE_AGENT_RUNTIME_DIR: RUNTIME, PATH: process.env.PATH ?? "", ...extra }, inContainer: false, agentSandbox }).checks;
@@ -441,6 +446,14 @@ try {
     const REASON = "per-agent sandboxes haven't been tested on this engine yet";
     const refused = coreReport({ ...ENGINE, MINDSTONE_ENGINE_CLASS: "vm", MINDSTONE_ENGINE_VERDICT: `refused:${REASON}` }).filter((entry) => entry.id === "sandbox.engine");
     check("DE", "sandbox.engine shows a refused engine with its reason \"as recorded at install\", with the time the installer recorded", refused.length === 1 && refused[0].severity === "info" && refused[0].title === `The engine for per-agent sandboxes: refused (${REASON}), as recorded at install, ${RECORDED}` && refused[0].detail === engineDetail.replace("class native-linux", "class vm"), JSON.stringify(refused));
+    // S5b2 (plan 2.25 A1): what install-stack.ps1 records: class unknown, the verdict refused with the host's reason, the
+    // time, and the other five keys cleared (shown as unknown).
+    const PS1_DETAIL = "class unknown; Docker unknown; API unknown; limits unknown; seccomp unknown; LSM unknown";
+    const PS1_OFF_WINDOWS = "install-stack.ps1 doesn't set up per-agent sandboxes; on macOS and Linux install-stack.sh does";
+    for (const [where, reason] of [["on Windows", REASON], ["off Windows", PS1_OFF_WINDOWS]]) {
+      const ps1 = coreReport({ MINDSTONE_ENGINE_CLASS: "unknown", MINDSTONE_ENGINE_VERDICT: `refused:${reason}`, MINDSTONE_ENGINE_RECORDED_AT: RECORDED }).filter((entry) => entry.id === "sandbox.engine");
+      check("DE", `sandbox.engine shows install-stack.ps1's record ${where}: refused with its reason, class unknown, the other five unknown`, ps1.length === 1 && ps1[0].severity === "info" && ps1[0].title === `The engine for per-agent sandboxes: refused (${reason}), as recorded at install, ${RECORDED}` && ps1[0].detail === PS1_DETAIL, JSON.stringify(ps1));
+    }
     const unrecorded = coreReport({}).filter((entry) => entry.id === "sandbox.engine");
     check("DE", "control: with no recorded verdict there is no sandbox.engine line", unrecorded.length === 0, JSON.stringify(unrecorded));
     const C3_TITLE = "Per-agent sandboxes are installed (MINDSTONE_AGENT_SANDBOXES=1), but the gateway has no sandbox manager address: the stack was started without compose.agent-sandboxes.yml, so no agent's sandbox can start";

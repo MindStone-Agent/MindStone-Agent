@@ -8,6 +8,8 @@
 #   H3 the mutation check stopped by an unbound variable        H4 a mutation run of no mutants (ONLY matches nothing)
 #   H5 a mutation run that kills fewer mutants than expected    H6 a mutation run whose base smoke fails (refused)
 #   H7 control: one mutant expected, one killed: exit 0         H8 the ps1 parity check, with its own self-test: exit 0
+#   H9 the ps1's per-agent sandboxes parity check (#396, S5b2; its project approval keys included), with its own
+#      self-test: exit 0, with its passed line
 # Runs the installer smoke about four times (half a minute each, stubbed) and the confinement smoke twice.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -43,6 +45,7 @@ expect_status "H5 a mutation run short of its expected count exits non-zero" non
 expect_status "H6 a mutation run on a base smoke that fails is refused, non-zero" nonzero LINE="REFUSED: the installer smoke does not pass whole" env ONLY=I1 MUTATION_SELFTEST_BROKEN_BASE=1 "${BASH}" ./scripts/smoke-project-folder-mutation.sh
 expect_status "H7 control: one mutant expected and killed exits 0" zero LINE="Project folder mutation check passed: 1 of 1" env ONLY=I1 MUTATION_EXPECT=1 "${BASH}" ./scripts/smoke-project-folder-mutation.sh
 expect_status "H8 the ps1 parity check and its self-test exit 0" zero node scripts/check-install-project-parity.mjs --selftest
+expect_status "H9 the ps1 per-agent sandboxes parity check and its self-test exit 0" zero LINE="Install agent sandboxes parity check passed." node scripts/check-install-agent-sandboxes-parity.mjs --selftest
 if [[ "${failed}" -gt 0 ]]; then
   echo "Project folder harness self-test: ${failed} failed"
   exit 1

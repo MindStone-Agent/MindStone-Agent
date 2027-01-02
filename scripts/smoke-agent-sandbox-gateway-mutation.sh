@@ -106,6 +106,9 @@ UP2 the not-installed line's old wording|FAIL NI sandbox.agents says how to inst
 C5 a refused engine shown as accepted|FAIL DE sandbox.engine shows a refused engine with its reason "as recorded at install"|packages/mindstone-core/src/doctor/doctor.ts|engineVerdict === "accepted" ? "accepted" :|engineVerdict ? "accepted" :
 C5 the engine record without its time|FAIL DE sandbox.engine shows an accepted engine "as recorded at install", with the time the installer recorded|packages/mindstone-core/src/doctor/doctor.ts|as recorded at install, ${recordedAt}`|as recorded at install, ${recordedAt.slice(0, 10)}`
 C3 the overlay-less start not failed|FAIL DE MINDSTONE_AGENT_SANDBOXES=1 with no manager address fails sandbox.manager|packages/mindstone-core/src/doctor/doctor.ts|  if ((env.MINDSTONE_AGENT_SANDBOXES ?? "").trim() === "1" && !(env.MINDSTONE_SANDBOX_MANAGER_URL ?? "").trim()) {|  if ((env.MINDSTONE_AGENT_SANDBOXES ?? "").trim() === "1" && false) {
+C8a the ps1 install's hint not chosen|FAIL NI with MINDSTONE_INSTALLER=ps1, sandbox.agents says install-stack.ps1 doesn't set them up and names install-stack.sh|packages/mindstone-core/src/doctor/doctor.ts|(env.MINDSTONE_INSTALLER ?? "").trim() === "ps1"|(env.MINDSTONE_INSTALLER ?? "").trim() === "sh"
+A1 a refused reason cut at its semicolon|FAIL DE sandbox.engine shows install-stack.ps1's record off Windows|packages/mindstone-core/src/doctor/doctor.ts|`refused (${engineVerdict.replace(/^refused:/, "")})`|`refused (${engineVerdict.replace(/^refused:/, "").split(";")[0]})`
+A1 the ps1's cleared keys not shown as unknown|FAIL DE sandbox.engine shows install-stack.ps1's record on Windows|packages/mindstone-core/src/doctor/doctor.ts|`Docker ${(env.MINDSTONE_ENGINE_VERSION ?? "").trim() {PIPE}{PIPE} "unknown"}`|`Docker ${(env.MINDSTONE_ENGINE_VERSION ?? "").trim()}`
 EOT
 
 # apply FILE FIND REPLACE: every edit of the mutant, in order; exit 3 when a text to find isn't there exactly once.
