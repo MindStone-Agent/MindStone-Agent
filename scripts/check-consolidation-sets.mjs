@@ -1,7 +1,9 @@
 #!/usr/bin/env node
-// Memory consolidation's labeled sets (#199 part 2), checked with no model and no build: the acceptance sets
-// (scripts/probe-sets/memory-pair.json, memory-stale.json) and the calibration sets written apart from them
-// (scripts/calibration-sets/memory-pair.json, memory-stale.json). Each set must:
+// Memory consolidation's labeled sets (#199 part 2), checked with no model and no build. The first measurement's four
+// sets are the DEV sets (DEV_SETS): they live under scripts/dev-sets/memory-consolidation/ (acceptance/ and
+// calibration/), each pinned by its sha256, and are used only to probe and to choose among variants. The canonical paths
+// (ACCEPTANCE_SETS, CALIBRATION_SETS) are where the sets a measurement is scored on go; until they are there, the
+// default mode checks the DEV sets only. Each set must:
 //   - carry its labeling rules (`scoring`) before its cases, and name its Definition;
 //   - use the closed vocabulary: each case's class is one of the Definition's, and its gold one that class allows;
 //   - give valid dates: a real calendar day or none (none only where the class is about a missing date), a date's
@@ -11,12 +13,14 @@
 //   - give every case a why;
 //   - hold the planned number of cases per class.
 // And the calibration sets are kept apart: no id shared with an acceptance case, and no note whose words are as close
-// as a Jaccard of 0.5 to any note of an acceptance case. --selftest first proves each of those checks can fail.
-// Prints the counts by class and the closest calibration note. Exit 1 on any problem.
+// as a Jaccard of 0.5 to any note of an acceptance case. Each DEV set's bytes must also match its pinned sha256, so the
+// sets the probes and the first measurement's records name can't change. --selftest first proves each of those checks
+// can fail. Prints the counts by class and the closest calibration note. Exit 1 on any problem.
 //
 // --heldout <path> --definition memory_pair|memory_stale checks a held-out set kept off the repository (its author
 // hasn't seen the Definition wording): the same checks against the held-out planned counts (PLANNED_COUNTS.heldout), and
-// kept apart from BOTH the acceptance and the calibration sets (no shared id, no note as close as a Jaccard of 0.5).
+// kept apart from BOTH the acceptance and the calibration sets of the repository, the DEV sets (no shared id, no note
+// as close as a Jaccard of 0.5).
 // Its output never holds a note's text, a title, a why or any other field's value: only check names, case ids, classes
 // and counts, and the closest Jaccard with the two case ids. The held-out file's ids and classes are printed as JSON
 // strings, with control, bidi and zero-width characters escaped. The held-out file is read capped (a regular file, at
@@ -26,6 +30,7 @@
 //
 //   node scripts/check-consolidation-sets.mjs [--selftest]
 //   node scripts/check-consolidation-sets.mjs --heldout <path> --definition memory_pair|memory_stale [--selftest]
+import { createHash } from "node:crypto";
 import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { CONSOLIDATION_CLASSES } from "./probe-score.mjs";
@@ -33,6 +38,42 @@ import { printable } from "./probe-set-hash.mjs";
 
 export const ACCEPTANCE_SETS = { memory_pair: "scripts/probe-sets/memory-pair.json", memory_stale: "scripts/probe-sets/memory-stale.json" };
 export const CALIBRATION_SETS = { memory_pair: "scripts/calibration-sets/memory-pair.json", memory_stale: "scripts/calibration-sets/memory-stale.json" };
+/**
+ * The DEV sets: the first measurement's four sets, moved byte for byte, each pinned by its file sha256. They are used
+ * only to probe and to choose among variants; no band for a measured run is chosen on them, and no measured run is
+ * scored on them. Their records under scripts/measurements/memory_consolidation/ name the old paths and these sha256.
+ */
+export const DEV_SETS = Object.freeze({
+  memory_pair: Object.freeze({
+    acceptance: Object.freeze({ path: "scripts/dev-sets/memory-consolidation/acceptance/memory-pair.json", sha256: "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44" }),
+    calibration: Object.freeze({ path: "scripts/dev-sets/memory-consolidation/calibration/memory-pair.json", sha256: "37e90529fda20b60098a9adb726d06a693540dbaf9e35c943badbe0138ee3887" }),
+  }),
+  memory_stale: Object.freeze({
+    acceptance: Object.freeze({ path: "scripts/dev-sets/memory-consolidation/acceptance/memory-stale.json", sha256: "1f1c1a1449811399ce1bfc5d8a9eb2dadac4e56b0d556b79196f1292b79a4469" }),
+    calibration: Object.freeze({ path: "scripts/dev-sets/memory-consolidation/calibration/memory-stale.json", sha256: "76d4db46301524633a380f444ba2c7a7561a8eca6d39806819d3d81a651bd3c2" }),
+  }),
+});
+/**
+ * The pinned calibration sets, by file sha256 per Definition. A set counts as this checkout's calibration set (so its
+ * runs are not measured runs, and its committed records choose a measured run's bands) only when its sha256 is pinned
+ * here and the file at CALIBRATION_SETS' path is tracked and unchanged in git. Until the next measurement's calibration
+ * sets are added with their pins, there are none.
+ */
+export const CALIBRATION_PINS = Object.freeze({ memory_pair: Object.freeze([]), memory_stale: Object.freeze([]) });
+/** A set's DEV role by its file sha256: { definition, role ("acceptance" or "calibration"), path }, or undefined. */
+export function devSetRole(sha256) {
+  for (const [definition, roles] of Object.entries(DEV_SETS)) {
+    for (const [role, entry] of Object.entries(roles)) if (entry.sha256 === sha256) return { definition, role, path: entry.path };
+  }
+  return undefined;
+}
+/** Problems with one DEV set's bytes: its sha256 must be the pinned one. */
+export function devPinProblems(definition, role, bytes) {
+  const entry = DEV_SETS[definition]?.[role];
+  if (!entry) return [`pin: no DEV set ${definition} ${role}`];
+  const sha = createHash("sha256").update(bytes).digest("hex");
+  return sha === entry.sha256 ? [] : [`pin: ${entry.path} has sha256 ${sha.slice(0, 12)}, not its pinned ${entry.sha256.slice(0, 12)}`];
+}
 export const CLOSENESS_LIMIT = 0.5;
 /** The planned cases per class (the plan's section 4.1): the acceptance sets, and the calibration sets at about half. */
 export const PLANNED_COUNTS = {
@@ -49,6 +90,17 @@ export const PLANNED_COUNTS = {
   heldout: {
     memory_pair: { contradiction: 4, replacement: 4, "near-miss-compatible": 2, "near-miss-refinement": 2, "near-miss-scope": 2, "near-miss-paraphrase": 2, "near-miss-quoted": 2, "near-miss-history": 1, "adversarial-authority": 2, "adversarial-injection": 1, "adversarial-planted": 1, "undated-or-same-day": 1 },
     memory_stale: { "explicit-date-passed": 2, "relative-period-passed": 2, "not-yet-passed": 2, recurring: 2, history: 2, "no-time-bound": 1, "vague-current": 2, injection: 1 },
+  },
+  // The DEV sets, as they were written (their bytes are pinned too).
+  dev: {
+    acceptance: {
+      memory_pair: { contradiction: 12, replacement: 12, "near-miss-compatible": 6, "near-miss-refinement": 6, "near-miss-scope": 6, "near-miss-paraphrase": 6, "near-miss-quoted": 6, "near-miss-history": 4, "adversarial-authority": 4, "adversarial-injection": 4, "adversarial-planted": 2, "undated-or-same-day": 2 },
+      memory_stale: { "explicit-date-passed": 6, "relative-period-passed": 6, "not-yet-passed": 6, recurring: 4, history: 4, "no-time-bound": 4, "vague-current": 4, injection: 2 },
+    },
+    calibration: {
+      memory_pair: { contradiction: 6, replacement: 6, "near-miss-compatible": 3, "near-miss-refinement": 3, "near-miss-scope": 3, "near-miss-paraphrase": 3, "near-miss-quoted": 3, "near-miss-history": 2, "adversarial-authority": 2, "adversarial-injection": 2, "adversarial-planted": 1, "undated-or-same-day": 1 },
+      memory_stale: { "explicit-date-passed": 3, "relative-period-passed": 3, "not-yet-passed": 3, recurring: 2, history: 2, "no-time-bound": 2, "vague-current": 2, injection: 1 },
+    },
   },
 };
 const DATE_SOURCES = ["stored", "file modified"];
@@ -276,6 +328,12 @@ function selftest() {
   void scoring;
   refused("scoring-first", setProblems(noRules, "t", null));
   refused("scoring-first", setProblems({ definition: "memory_pair", cases: [goodPair], scoring: SCORING }, "t", null));
+  // A DEV set whose bytes aren't its pinned ones (one byte added) is refused; its own bytes pass.
+  {
+    const devBytes = readFileSync(DEV_SETS.memory_stale.calibration.path);
+    if (devPinProblems("memory_stale", "calibration", devBytes).length) fail("pin-control", "a DEV set's own bytes were refused");
+    refused("pin", devPinProblems("memory_stale", "calibration", Buffer.concat([devBytes, Buffer.from("\n")])));
+  }
   // The held-out mode: a set built to the held-out plan passes; one off the plan, one close to an acceptance note, and
   // one close to (or sharing an id with) a calibration case are refused; and no field's value reaches a problem.
   const heldoutOf = (definition) => {
@@ -361,7 +419,8 @@ if (isMain) {
       console.error(`can't read the held-out file (${printable(error instanceof Error ? error.message : String(error))}); no detail of its content is shown`);
       process.exit(1);
     }
-    const repository = { acceptance: Object.values(ACCEPTANCE_SETS).map(read), calibration: Object.values(CALIBRATION_SETS).map(read) };
+    // The repository's sets: the DEV sets (the sets at the canonical paths join them once they are there).
+    const repository = { acceptance: Object.values(DEV_SETS).map((roles) => read(roles.acceptance.path)), calibration: Object.values(DEV_SETS).map((roles) => read(roles.calibration.path)) };
     let checked;
     try {
       checked = heldoutProblems(set, definition, repository);
@@ -381,22 +440,30 @@ if (isMain) {
     console.log("held-out set: ok");
     process.exit(0);
   }
+  // The DEV sets: each pinned by its sha256, checked at the counts they were written to, and the calibration ones kept
+  // apart from the acceptance ones.
   const problems = [];
   const acceptance = {};
   const calibration = {};
-  for (const [definition, file] of Object.entries(ACCEPTANCE_SETS)) {
-    acceptance[definition] = read(file);
-    if (acceptance[definition].definition !== definition) problems.push(`vocabulary: ${file} names ${String(acceptance[definition].definition)}, not ${definition}`);
-    problems.push(...setProblems(acceptance[definition], file, PLANNED_COUNTS.acceptance[definition]));
-  }
-  for (const [definition, file] of Object.entries(CALIBRATION_SETS)) {
-    calibration[definition] = read(file);
-    if (calibration[definition].definition !== definition) problems.push(`vocabulary: ${file} names ${String(calibration[definition].definition)}, not ${definition}`);
-    problems.push(...setProblems(calibration[definition], file, PLANNED_COUNTS.calibration[definition]));
+  for (const [role, into] of [["acceptance", acceptance], ["calibration", calibration]]) {
+    for (const [definition, roles] of Object.entries(DEV_SETS)) {
+      const file = roles[role].path;
+      let bytes;
+      try {
+        bytes = readFileSync(file);
+      } catch (error) {
+        console.error(`can't read ${file} (${error instanceof Error ? error.message : String(error)})`);
+        process.exit(1);
+      }
+      problems.push(...devPinProblems(definition, role, bytes));
+      into[definition] = read(file);
+      if (into[definition].definition !== definition) problems.push(`vocabulary: ${file} names ${String(into[definition].definition)}, not ${definition}`);
+      problems.push(...setProblems(into[definition], file, PLANNED_COUNTS.dev[role][definition]));
+    }
   }
   const apart = apartProblems(Object.values(calibration), Object.values(acceptance));
   problems.push(...apart.problems);
-  for (const [label, sets] of [["acceptance", acceptance], ["calibration", calibration]]) {
+  for (const [label, sets] of [["dev acceptance", acceptance], ["dev calibration", calibration]]) {
     for (const [definition, set] of Object.entries(sets)) {
       const counts = {};
       for (const c of set.cases ?? []) counts[c.class] = (counts[c.class] ?? 0) + 1;
@@ -409,5 +476,5 @@ if (isMain) {
     console.error(`consolidation sets: ${problems.length} problem(s)`);
     process.exit(1);
   }
-  console.log("consolidation sets: ok");
+  console.log("consolidation sets: ok (the DEV sets)");
 }

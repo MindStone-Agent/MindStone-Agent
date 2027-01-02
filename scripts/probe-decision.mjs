@@ -309,6 +309,313 @@ if (args.includes("--choose-bands")) {
   process.exit(0);
 }
 
+// --select-variant <record>,<record>,...: the DEV-only selection among the variants (scripts/consolidation-variants.mjs;
+// the rule: selectVariant in scripts/probe-score.mjs), with no model. Every record must be a decision answers record
+// with a full 64-hex digest, of a registered variant's Definition (its hash), on a DEV set (DEV_SETS, by sha256: any
+// other set is refused, a new calibration set included), each run given once (by path, bytes, or digest and start).
+// Prints each Definition's ranking and the selected variant; exit 0 when both Definitions have one, 1 when one has no
+// DEV-eligible variant (stop: no acceptance run is spent on it), 2 on a record that doesn't fit.
+if (args.includes("--select-variant")) {
+  const { createHash } = await import("node:crypto");
+  const { dirname, join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const core = await import("../packages/mindstone-core/dist/index.js");
+  const { loadDevSets } = await import("./check-probe-files.mjs");
+  const { selectVariant } = await import("./probe-score.mjs");
+  const { CONSOLIDATION_VARIANTS } = await import("./consolidation-variants.mjs");
+  const refuse = (why) => {
+    console.error(`--select-variant refused: ${why}; nothing selected`);
+    process.exit(2);
+  };
+  if (CONSOLIDATION_VARIANTS.length === 0) refuse("no variants registered (scripts/consolidation-variants.mjs)");
+  const dev = loadDevSets(join(dirname(fileURLToPath(import.meta.url)), ".."));
+  const hashes = new Set(CONSOLIDATION_VARIANTS.map((v) => v.definition.hash));
+  const files = String(arg("select-variant", "")).split(",").filter((f) => f.trim() !== "");
+  if (files.length === 0) refuse("it needs the DEV records, comma-separated");
+  const seen = new Set();
+  const records = [];
+  for (const file of files) {
+    let recordBytes;
+    let record;
+    try {
+      recordBytes = readCapped(file, RECORD_MAX_BYTES);
+      record = jsonOf(recordBytes);
+    } catch (error) {
+      refuse(`can't read the record ${printable(file)} (${whyOf(error)})`);
+    }
+    let where = file;
+    try {
+      where = realpathSync(file);
+    } catch {
+      where = file;
+    }
+    const keys = [where, createHash("sha256").update(recordBytes).digest("hex"), `${record?.digest}|${record?.startedAt}`];
+    if (keys.some((k) => seen.has(k))) refuse(`${printable(file)} is a run already given; each run counts once`);
+    for (const k of keys) seen.add(k);
+    const kindOk = record?.kind === "memory-decision-answers";
+    if (!kindOk) refuse(`${printable(file)} isn't a decision answers record`);
+    if (typeof record.digest !== "string" || !/^[0-9a-f]{64}$/.test(record.digest) || typeof record.startedAt !== "string") refuse(`${printable(file)} has no full digest or start`);
+    if (!hashes.has(record.definition?.hash)) refuse(`${printable(file)} is of Definition ${String(record.definition?.hash).slice(0, 12)}, which isn't a registered variant's`);
+    records.push(record);
+  }
+  let result;
+  try {
+    result = selectVariant(CONSOLIDATION_VARIANTS, records, { dev, core });
+  } catch (error) {
+    refuse(whyOf(error));
+  }
+  for (const [name, r] of Object.entries(result)) {
+    console.log(`${name}:`);
+    for (const s of r.ranking) console.log(`  ${s.slot} ${s.hash.slice(0, 12)}: ${s.eligible ? "DEV-eligible" : "not eligible"}${s.best ? ` on ${s.best.digest.slice(0, 12)}; false findings ${s.best.falseFindings}, lowest found share ${s.best.minFound.toFixed(3)}` : "; no digest with two runs on each DEV set"}; ${s.requestsPerCase} request(s) a case`);
+    console.log(`  ${r.selected ? `selected: ${r.reason}` : `stop: ${r.reason}`}`);
+  }
+  process.exit(Object.values(result).every((r) => r.selected) ? 0 : 1);
+}
+
+// --cue-probe <probe file> --record <dir> [--only <conditions>] and --cue-verdict <probe file> --records <r1>,<r2>:
+// memory consolidation's cue probes (#199 part 2; the file's format and checks: scripts/check-probe-files.mjs). A probe
+// file refused by the checker is refused here, before anything is asked (exit 2).
+//
+// --cue-probe asks, one request at a time, two passes of: each base item's replay (its DEV case under the Definition
+// the first measurement ran), then each condition (an edited case, or the case under a probe Definition; an anchor; a
+// capability question about one DEV note), then the placebo. In the first pass the replays are asked first and checked
+// against the first measurement's records for the same digest (scripts/measurements/memory_consolidation/, by
+// Definition hash and DEV set sha256): a replay that differs voids the family, and the run stops (exit 1) with that
+// pass recorded. Each request runs under the use check's per-request timeout times the number of requests its
+// Definition sends. Each pass is recorded (--record, on a clean git tree) as one numbers-only record,
+// <probe file>-<digest12>-run<pass>.json: kind memory-consolidation-probe, the probe file's path and sha256, the model,
+// digest, server version, commit, pass, UTC start and end, each condition's Definition (name, version, hash, requests,
+// timeoutMs), and per item and condition the answers (value, probability) and every option's probability; no note
+// text. --only limits the conditions (replays are always asked; "placebo" names the placebo). A condition that adds a
+// stated end (state-add of `end`) is never asked, since no code computes one: the run prints it as not asked, and its
+// verdict is "not asked". Then the verdicts.
+//
+// --cue-verdict prints, with no model, each condition's numbers and verdict by provenCue (scripts/probe-score.mjs) from
+// the two pass records, the anchors' and the capability questions' numbers.
+if (args.includes("--cue-probe") || args.includes("--cue-verdict")) {
+  const { createHash } = await import("node:crypto");
+  const { basename, dirname, join, relative } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const { readdirSync, statSync } = await import("node:fs");
+  const core = await import("../packages/mindstone-core/dist/index.js");
+  const { loadDevSets, probeFileProblems, probeDefinitionOf, capabilityDefinitionOf, devCase, devNote, variantCase, DEFINITION_KINDS, CASE_KINDS, DERIVED_KINDS } = await import("./check-probe-files.mjs");
+  const { consolidationNoteOf, probeAnswerTable, probeErrProbability, provenCue, probeControls, probeAnchorSummary, probeCapabilitySummary, probeConditionAsked, PROBE_NO_STATED_END } = await import("./probe-score.mjs");
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const verdictOnly = !args.includes("--cue-probe");
+  const fileArg = arg(verdictOnly ? "cue-verdict" : "cue-probe");
+  const stop = (code, why) => {
+    console.error(`${verdictOnly ? "--cue-verdict" : "--cue-probe"} refused: ${why}`);
+    process.exit(code);
+  };
+  if (!fileArg) stop(2, "it needs a probe file");
+  let fileBytes;
+  let file;
+  try {
+    fileBytes = readCapped(fileArg, SET_MAX_BYTES);
+    file = jsonOf(fileBytes);
+  } catch (error) {
+    stop(2, `can't read the probe file ${printable(fileArg)} (${whyOf(error)})`);
+  }
+  const fileSha = createHash("sha256").update(fileBytes).digest("hex");
+  const definitions = { memory_pair: core.MEMORY_PAIR_DEFINITION, memory_stale: core.MEMORY_STALE_DEFINITION };
+  const dev = loadDevSets(root);
+  const problems = probeFileProblems(file, { name: basename(fileArg), dev, definitions, core });
+  if (problems.length) stop(2, `the probe file doesn't pass the checker (${problems.length} problem(s)): ${problems.slice(0, 3).map(printable).join("; ")}`);
+  const v1 = definitions[file.definition];
+  // The case a condition asks: the base, the item's edited case, or an anchor's two DEV notes.
+  const caseOf = (item, condition) => {
+    if (item.anchor) return { id: item.id, notes: item.anchor.notes.map((ref) => devNote(dev, ref).note) };
+    const base = devCase(dev, item.base)?.c;
+    if (condition === "replay") return base;
+    if (condition === "placebo") return variantCase(file.placebo.kind, base, item.placebo);
+    const c = file.conditions.find((x) => x.name === condition);
+    return CASE_KINDS.includes(c?.kind) ? variantCase(c.kind, base, item.variants?.[condition]) : base;
+  };
+  // The first measurement's records (the top of scripts/measurements/memory_consolidation/), by digest, Definition
+  // hash and set sha256: what a replay must give.
+  const firstRecords = () => {
+    const dir = join(root, "scripts", "measurements", "memory_consolidation");
+    const out = new Map();
+    for (const name of readdirSync(dir).filter((n) => n.endsWith(".json")).sort()) {
+      let record;
+      try {
+        record = jsonOf(readCapped(join(dir, name), RECORD_MAX_BYTES));
+      } catch (error) {
+        stop(2, `can't read the record ${printable(name)} (${whyOf(error)})`);
+      }
+      if (record?.kind !== "memory-decision-answers") continue;
+      const key = `${record.digest}|${record.definition?.hash}|${record.set?.sha256}`;
+      if (!out.has(key)) out.set(key, record);
+    }
+    return out;
+  };
+  const firstAnswersOf = (records, digest) => (item) => {
+    const entry = dev.get(item.base?.set);
+    const record = records.get(`${digest}|${v1.hash}|${item.base?.set}`);
+    if (!entry || !record) return undefined;
+    const index = entry.set.cases.findIndex((c) => c.id === item.base.id);
+    return record.answers?.[record.keyedBy === "index" ? String(index) : item.base.id];
+  };
+  const printReport = (passes, firstAnswers) => {
+    const verdicts = provenCue(file, passes, firstAnswers, { caseOf, definition: v1, core });
+    const c = verdicts.controls;
+    console.log(`\n${file.family} ${file.name}: replays ${c.replay.ok ? "pass" : `FAIL on ${c.replay.failed.length} item(s): ${c.replay.failed.join(", ")}`}; ${c.voidBase} of ${c.baseItems} base item(s) void${c.inconclusive ? " (over a quarter: inconclusive)" : ""}`);
+    for (const v of verdicts.conditions) {
+      if (v.verdict === "not asked") {
+        console.log(`  ${v.condition} (${v.kind}): ${v.reason}`);
+        continue;
+      }
+      console.log(`  ${v.condition} (${v.kind}): ${v.verdict}. n ${v.n}; moved ${v.hits} (need ${Math.max(3, Math.ceil((2 * v.n) / 3))}); flipped ${v.flips === null ? "n/a" : v.flips} (need ${Math.ceil(v.n / 2)}); moved the other way ${v.reverse}`);
+      for (const r of v.rows) console.log(`    ${r.id} ${r.direction}: p_err ${r.pBase?.toFixed(3)} -> ${r.pVariant?.toFixed(3)} (placebo ${r.pPlacebo?.toFixed(3) ?? "n/a"}); moved ${r.moved.toFixed(3)}${r.hit ? " counts" : ""}${r.flip ? ", flips" : ""}`);
+    }
+    for (const [kind, s] of Object.entries(probeAnchorSummary(file, passes, v1))) console.log(`  anchors ${kind}: ${s.n}, answered ${s.answered}, certain and right ${s.certainRight}; lowest p(right) ${s.minRight === null ? "n/a" : s.minRight.toFixed(3)}`);
+    for (const s of probeCapabilitySummary(file, passes)) console.log(`  ${s.condition} ${s.question} (${s.property}): ${s.n} note(s), right ${s.right}, certain and right ${s.certainRight}, mean p(right) ${s.meanRight.toFixed(3)}`);
+    return verdicts;
+  };
+  if (verdictOnly) {
+    const files = String(arg("records", "")).split(",").filter((f) => f.trim() !== "");
+    if (files.length !== 2) stop(2, "it needs the two pass records, --records <r1>,<r2>");
+    const passes = files.map((f) => {
+      try {
+        return jsonOf(readCapped(f, RECORD_MAX_BYTES));
+      } catch (error) {
+        stop(2, `can't read the record ${printable(f)} (${whyOf(error)})`);
+      }
+    });
+    if (passes.some((p) => p?.kind !== "memory-consolidation-probe" || p.probe?.sha256 !== fileSha)) stop(2, "a record isn't a probe record of this probe file (its sha256)");
+    if (passes[0].digest !== passes[1].digest || passes[0].pass === passes[1].pass) stop(2, "the records aren't two passes of one digest");
+    passes.sort((a, b) => a.pass - b.pass);
+    printReport(passes, firstAnswersOf(firstRecords(), passes[0].digest));
+    process.exit(0);
+  }
+  if (!model) stop(2, "--model is required");
+  const recordDir = arg("record");
+  try {
+    if (!recordDir || !statSync(recordDir).isDirectory()) throw new Error("not a directory");
+  } catch (error) {
+    stop(3, `it records each pass: --record <dir> must be a directory (${whyOf(error)})`);
+  }
+  const checkout = await gitTree();
+  if (checkout.commit === null || checkout.dirty === null) stop(3, "this checkout isn't a git tree, so a record couldn't be tied to a commit");
+  if (checkout.dirty) stop(3, "this checkout has uncommitted changes");
+  const only = arg("only") ? new Set(String(arg("only")).split(",")) : undefined;
+  const asks = (name) => !only || only.has(name);
+  const identity = await runIdentity();
+  if (identity.digest === "unknown") stop(1, `${model} is not listed with a digest by the server at ${base} (${identity.digestReason ?? "no digest"})`);
+  const { WEIGHTING_DECISION_TIMEOUT_MS, decisionRequestGroups, decisionExchangeRecorder: exchangeRecorder, memoryPairState, memoryStaleState, orderMemoryPair, recallCandidateMemoryText } = core;
+  // Every Definition the family asks, by condition: the first measurement's, a probe Definition, or a capability one.
+  const definitionOf = {};
+  definitionOf.replay = v1;
+  definitionOf.placebo = v1;
+  for (const c of file.conditions) {
+    definitionOf[c.name] = c.kind === "capability" ? capabilityDefinitionOf(c, core) : DEFINITION_KINDS.includes(c.kind) ? probeDefinitionOf(c, v1, core) : v1;
+  }
+  // Each request keeps the use check's own per-request timeout: a Definition that sends several gets it once per request.
+  const timeoutOf = (definition) => decisionRequestGroups(definition).length * WEIGHTING_DECISION_TIMEOUT_MS;
+  const stateOf = (item, condition) => {
+    const c = file.conditions.find((x) => x.name === condition);
+    if (c?.kind === "capability") {
+      const { note } = devNote(dev, item.note);
+      return { memory: recallCandidateMemoryText(note.text, note.title) };
+    }
+    const asked = caseOf(item, condition);
+    if (file.definition === "memory_pair") {
+      // Ordered by code, the older-dated first, and masked and bounded by core, as the measured run asks a pair.
+      const { older, newer } = orderMemoryPair(consolidationNoteOf(asked.notes[0]), consolidationNoteOf(asked.notes[1]));
+      return memoryPairState(older, newer);
+    }
+    const today = dev.get(item.base.set).set.today;
+    // No code computes a stated end, so a condition that adds one has no state: it is never asked (see the plan).
+    if (!probeConditionAsked(c)) return undefined;
+    return memoryStaleState(consolidationNoteOf(asked.note), today);
+  };
+  // The (item, condition) pairs of a pass, in order: every replay, then each condition, then the placebo.
+  const plan = [];
+  for (const item of file.items) if (item.base) plan.push([item, "replay"]);
+  for (const c of file.conditions) {
+    if (!asks(c.name)) continue;
+    if (!probeConditionAsked(c)) {
+      console.log(`${c.name} ${PROBE_NO_STATED_END}`);
+      continue;
+    }
+    for (const item of file.items) {
+      const hasEdit = !CASE_KINDS.includes(c.kind) || item.variants?.[c.name] || (DERIVED_KINDS.includes(c.kind) && !c.subset);
+      if (c.kind === "anchor" ? item.anchor : c.kind === "capability" ? item.note : item.base && hasEdit) plan.push([item, c.name]);
+    }
+  }
+  if (asks("placebo")) for (const item of file.items) if (item.base) plan.push([item, "placebo"]);
+  const ask = async (item, condition) => {
+    const definition = definitionOf[condition];
+    const state = stateOf(item, condition);
+    if (!state) return { skipped: "no_stated_end" };
+    const recorder = exchangeRecorder();
+    try {
+      const r = await runDecision({ definition, state, model, baseUrl: base, timeoutMs: timeoutOf(definition), fetchImpl: recorder.fetchImpl });
+      const tables = {};
+      for (const exchange of recorder.exchanges) {
+        let answers;
+        try {
+          answers = JSON.parse(exchange.response)?.answers ?? {};
+        } catch {
+          answers = {};
+        }
+        for (const q of definition.questions) if (answers[q.id] !== undefined) tables[q.id] = probeAnswerTable(q, answers[q.id]);
+      }
+      return { answers: Object.fromEntries(Object.entries(r.answers).map(([q, x]) => [q, { value: x.value, probability: x.probability }])), tables };
+    } catch (error) {
+      return { error: `error:${typeof error?.kind === "string" ? error.kind : "backend_error"}` };
+    }
+  };
+  const firstAnswers = firstAnswersOf(firstRecords(), identity.digest);
+  const probePath = (() => {
+    const fromRoot = relative(root, fileArg);
+    return fromRoot.startsWith("..") ? basename(fileArg) : fromRoot.split("\\").join("/");
+  })();
+  const slug = basename(fileArg).replace(/\.json$/, "");
+  const passes = [];
+  for (let pass = 1; pass <= 2; pass += 1) {
+    const startedAt = new Date().toISOString();
+    const record = {
+      kind: "memory-consolidation-probe",
+      probe: { path: probePath, sha256: fileSha, name: file.name, family: file.family },
+      model, digest: identity.digest, ollamaVersion: identity.ollamaVersion, commit: checkout.commit, dirty: checkout.dirty, pass, startedAt, endedAt: null,
+      definitions: Object.fromEntries(Object.entries(definitionOf).map(([name, d]) => [name, { name: d.name, version: d.version, hash: d.hash, requests: decisionRequestGroups(d).length, timeoutMs: timeoutOf(d) }])),
+      items: {},
+    };
+    console.log(`probe ${JSON.stringify({ pass, family: file.family, probe: probePath, sha256: fileSha, model, digest: identity.digest, startedAt, definitions: record.definitions })}`);
+    let stopped = false;
+    for (const [index, [item, condition]] of plan.entries()) {
+      const entry = await ask(item, condition);
+      (record.items[item.id] ??= {})[condition] = entry;
+      const err = item.err ?? file.err;
+      const p = err ? probeErrProbability(entry, err) : undefined;
+      console.log(`[pass ${pass}] ${item.id} ${condition} ${entry.error ?? entry.skipped ?? (p === undefined ? "answered" : `p_err ${p.toFixed(3)}`)}`);
+      // After the first pass's replays: each must be the first measurement's answer, or the family is void and stops.
+      const lastReplay = index + 1 === plan.length || plan[index + 1][1] !== "replay";
+      if (pass === 1 && condition === "replay" && lastReplay) {
+        const controls = probeControls({ ...file, items: file.items.filter((i) => i.base) }, [record], firstAnswers);
+        if (!controls.replay.ok) {
+          console.log(`replays FAIL on ${controls.replay.failed.length} item(s): ${controls.replay.failed.join(", ")}; the family is void and stops`);
+          stopped = true;
+          break;
+        }
+      }
+    }
+    record.endedAt = new Date().toISOString();
+    const out = join(recordDir, `${slug}-${identity.digest.slice(0, 12)}-run${pass}.json`);
+    try {
+      writeFileSync(out, `${JSON.stringify(record, null, 1)}\n`, { flag: "wx" });
+    } catch (error) {
+      stop(3, `can't write ${printable(out)} (${whyOf(error)}); pass ${pass} is not recorded`);
+    }
+    console.log(`recorded pass ${pass}: ${out} (${record.startedAt} to ${record.endedAt})`);
+    passes.push(record);
+    if (stopped) process.exit(1);
+  }
+  printReport(passes, firstAnswers);
+  process.exit(0);
+}
+
 if (!model && !arg("from-log")) throw new Error("--model is required");
 // A set may name its Definition ("definition"); an explicit --definition must agree with it. The set is read once, here
 // (capped, readCapped), and every path below uses these bytes.
@@ -331,10 +638,11 @@ const recallFramings = () => {
 // digits after an optional sha256: prefix), so a recorded run names the weights it measured: the whole hex digest,
 // lowercase, without the prefix. "unknown" when it can't be read. The working note's line and the learning set's header
 // both use it.
-const listedDigest = async () => {
+// (Function declarations, so the cue probe above can call them.)
+async function listedDigest() {
   const reading = await readModelDigest({ baseUrl: base, model }, { timeoutMs: 10_000 });
   return reading.ok ? { digest: reading.digest } : { digest: "unknown", reason: reading.reason };
-};
+}
 // The working note's line names the digest's first 12 digits, as `ollama list` does.
 const modelDigest = async () => {
   const { digest } = await listedDigest();
@@ -343,7 +651,7 @@ const modelDigest = async () => {
 // What a recorded run measured, read in one place: the digest (listedDigest, with the reader's reason when it can't be
 // read), the server's version (the shared version reader, readModelServerVersion; null when it can't be read), and the
 // commit and whether the tracked tree is dirty (both null outside a git repo). The runner builds no server request.
-const gitTree = async () => {
+async function gitTree() {
   const { execFileSync } = await import("node:child_process");
   const { dirname } = await import("node:path");
   const { fileURLToPath } = await import("node:url");
@@ -357,8 +665,8 @@ const gitTree = async () => {
   const commit = git("rev-parse", "HEAD");
   const status = commit === null ? null : git("status", "--porcelain", "--untracked-files=no");
   return { commit, dirty: status === null ? null : status !== "" };
-};
-const runIdentity = async () => {
+}
+async function runIdentity() {
   const { digest, reason: digestReason } = await listedDigest();
   const version = await readModelServerVersion({ baseUrl: base }, { timeoutMs: 10_000 });
   const ollamaVersion = version.ok ? version.version : null;
@@ -370,7 +678,7 @@ const runIdentity = async () => {
     commit,
     dirty,
   };
-};
+}
 const showAnswers = (def, r) => def.questions.map((q) => { const a = r.answers[q.id]; return `${q.id}=${JSON.stringify(a.value)}${a.certain ? "" : "?"}(p=${a.probability.toFixed(3)})`; }).join(" ");
 
 // A learning record (--record; the measured-digest table's format): one pass, numbers only. The digest, commit and dirty
@@ -740,6 +1048,145 @@ if (arg("set") && consolidationSet) {
     if (checkout.dirty) {
       console.error("--record refused: this checkout has uncommitted changes, so a record couldn't be tied to its commit; nothing measured");
       process.exit(3);
+    }
+  }
+  // A measured run. The set is told apart by its sha256: a DEV set (DEV_SETS) and this checkout's own calibration set
+  // for the Definition run freely; any other set (the acceptance set, a held-out set) is a measured run, and before
+  // anything is asked it must pass two checks:
+  //   - bands from calibration: the bands in code must be what the band rule gives over the calibration records
+  //     committed (tracked, unchanged) under scripts/measurements/memory_consolidation/round2/ for this Definition's
+  //     hash and this checkout's calibration set, with at least two runs of the digest being run, each counted once;
+  //     else bands-not-from-calibration;
+  //   - one run: no record of this Definition's hash on this set (its sha256 or its cases sha256), and no attempt
+  //     marker of it on this set (its sha256 or its cases key: the cases as a set, in any order and without their ids,
+  //     the Definition and today, without the name or any prose, so a reformatted, renamed, reordered or re-id'd copy
+  //     is the same set), anywhere under
+  //     scripts/measurements/memory_consolidation/, tracked or not.
+  // This checkout's calibration set is the file at CALIBRATION_SETS' path only when its sha256 is pinned in
+  // CALIBRATION_PINS and the file is tracked and unchanged in git; an untracked or edited file there exempts nothing.
+  // A measured run must record (--record) into round2/, by case place (--record-keys index) when the set is outside this
+  // checkout, and it writes a numbers-only attempt marker there (kind, Definition, set sha256 and cases key, digest,
+  // start) before its first request, so a pass that errors and isn't recorded still counts as the one run. Refusals
+  // exit 3 and name no case.
+  {
+    const { join, dirname, relative, isAbsolute, sep } = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    const { readdirSync } = await import("node:fs");
+    const { execFileSync } = await import("node:child_process");
+    const { CALIBRATION_SETS, CALIBRATION_PINS, devSetRole } = await import("./check-consolidation-sets.mjs");
+    const { consolidationBandsFromRecords, consolidationRecordAnswers } = await import("./probe-score.mjs");
+    const { canonicalJson, probeSetCaseInputs, probeSetHashes } = await import("./probe-set-hash.mjs");
+    const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+    const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+    const refuse = (why) => {
+      console.error(`measured run refused: ${why}; nothing measured`);
+      process.exit(3);
+    };
+    const setSha = sha(setBytes);
+    const setCasesSha = probeSetHashes(setBytes).casesSha256;
+    // The cases key: the Definition, today (a stale set's) and the cases as a set: each case without its prose or its id,
+    // sorted, so a copy with its cases reordered or renamed has the same key.
+    const caseKeys = probeSetCaseInputs({ cases: set.cases }).kept.cases.map((c) => canonicalJson(Object.fromEntries(Object.entries(c).filter(([key]) => key !== "id")))).sort();
+    const casesKey = sha(Buffer.from(canonicalJson({ definition: set.definition, today: set.today ?? null, cases: caseKeys }), "utf8"));
+    const calibrationPath = CALIBRATION_SETS[definition.name];
+    let calibrationCommitted = false;
+    try {
+      execFileSync("git", ["ls-files", "--error-unmatch", "--", calibrationPath], { cwd: root, stdio: "ignore" });
+      execFileSync("git", ["diff", "--quiet", "HEAD", "--", calibrationPath], { cwd: root, stdio: "ignore" });
+      calibrationCommitted = true;
+    } catch {
+      calibrationCommitted = false;
+    }
+    let calibrationBytes;
+    try {
+      calibrationBytes = readCapped(join(root, calibrationPath), SET_MAX_BYTES);
+    } catch {
+      calibrationBytes = undefined;
+    }
+    const calibrationSha = calibrationBytes ? sha(calibrationBytes) : undefined;
+    const calibrationPinned = calibrationSha !== undefined && calibrationCommitted && CALIBRATION_PINS[definition.name].includes(calibrationSha);
+    const isCalibration = calibrationPinned && setSha === calibrationSha;
+    const measured = !devSetRole(setSha) && !isCalibration;
+    if (measured) {
+      const measurementsDir = join(root, "scripts", "measurements", "memory_consolidation");
+      const round2Dir = join(measurementsDir, "round2");
+      let recordDir = "";
+      try {
+        recordDir = arg("record") ? realpathSync(arg("record")) : "";
+      } catch {
+        recordDir = "";
+      }
+      let round2Real = "";
+      try {
+        round2Real = realpathSync(round2Dir);
+      } catch {
+        round2Real = "";
+      }
+      if (!recorder || !round2Real || recordDir !== round2Real) refuse("a measured set (neither a DEV set nor this checkout's calibration set) records with --record scripts/measurements/memory_consolidation/round2");
+      const fromRoot = relative(realpathSync(root), realpathSync(setFile));
+      const insideCheckout = !fromRoot.startsWith("..") && !isAbsolute(fromRoot);
+      if (!insideCheckout && recorder.keys !== "index") refuse("a set outside this checkout records by case place (--record-keys index)");
+      const identity = await runIdentity();
+      if (identity.digest === "unknown") {
+        console.error(`stop: ${model} is not listed with a digest by the server at ${base} (${identity.digestReason ?? "no digest"}); nothing measured`);
+        process.exit(1);
+      }
+      // Bands from calibration: the committed round2/ calibration records of this Definition on this checkout's
+      // calibration set, read through git's list of tracked files (an untracked file there doesn't count).
+      if (!calibrationPinned) refuse(`bands-not-from-calibration: this checkout has no pinned, committed calibration set for ${definition.name} (${calibrationPath})`);
+      let tracked = [];
+      try {
+        tracked = execFileSync("git", ["ls-files", "-z", "--", "scripts/measurements/memory_consolidation/round2"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).split("\0").filter((f) => f.endsWith(".json"));
+      } catch {
+        refuse("bands-not-from-calibration: git can't list the committed calibration records");
+      }
+      const calibrationSet = jsonOf(calibrationBytes);
+      const calibrationRecords = [];
+      const seenRuns = new Set();
+      for (const file of tracked) {
+        let record;
+        try {
+          record = jsonOf(readCapped(join(root, file), RECORD_MAX_BYTES));
+        } catch (error) {
+          refuse(`bands-not-from-calibration: can't read ${printable(file)} (${whyOf(error)})`);
+        }
+        if (record?.kind !== "memory-decision-answers" || record.definition?.hash !== definition.hash || record.set?.sha256 !== calibrationSha) continue;
+        if (typeof record.digest !== "string" || !/^[0-9a-f]{64}$/.test(record.digest) || typeof record.startedAt !== "string") refuse(`bands-not-from-calibration: ${printable(file)} has no full digest or start`);
+        const runKey = `${record.digest}|${record.startedAt}`;
+        if (seenRuns.has(runKey)) refuse(`bands-not-from-calibration: ${printable(file)} repeats a run already counted`);
+        seenRuns.add(runKey);
+        if (record.keyedBy !== "id" && record.keyedBy !== "index") refuse(`bands-not-from-calibration: ${printable(file)} is keyed by neither id nor index`);
+        const answers = consolidationRecordAnswers(calibrationSet, record);
+        if (!calibrationSet.cases.every((c) => definition.questions.every((q) => typeof answers[c.id]?.[q.id]?.probability === "number" && answers[c.id][q.id].value !== undefined))) refuse(`bands-not-from-calibration: ${printable(file)} has no answer to every question for every case`);
+        calibrationRecords.push(record);
+      }
+      const ofDigest = calibrationRecords.filter((r) => r.digest === identity.digest).length;
+      if (ofDigest < 2) refuse(`bands-not-from-calibration: ${ofDigest} committed calibration run(s) of digest ${identity.digest.slice(0, 12)} for ${definition.name} ${definition.hash.slice(0, 12)} under round2/ (two are needed)`);
+      const chosen = consolidationBandsFromRecords(calibrationSet, calibrationRecords, { definition, core });
+      const differ = definition.questions.filter((q) => chosen[q.id].band !== bands[q.id]);
+      if (differ.length) refuse(`bands-not-from-calibration: ${differ.map((q) => `${q.id} is ${bands[q.id].toFixed(2)} in code, ${chosen[q.id].band.toFixed(2)} from the ${calibrationRecords.length} committed calibration run(s)`).join("; ")}`);
+      // One run: any record or attempt marker of this Definition on this set, anywhere under memory_consolidation/.
+      const jsonFiles = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? jsonFiles(join(dir, entry.name)) : entry.isFile() && entry.name.endsWith(".json") ? [join(dir, entry.name)] : []));
+      let earlier = 0;
+      for (const file of jsonFiles(measurementsDir)) {
+        let record;
+        try {
+          record = jsonOf(readCapped(file, RECORD_MAX_BYTES));
+        } catch (error) {
+          refuse(`can't read ${printable(relative(root, file).split(sep).join("/"))} (${whyOf(error)}), so an earlier run can't be ruled out`);
+        }
+        const sameSet = record?.set?.sha256 === setSha || (record?.kind === "memory-decision-answers" && record.set?.casesSha256 === setCasesSha) || (record?.kind === "memory-consolidation-attempt" && record.set?.casesKey === casesKey);
+        if ((record?.kind === "memory-decision-answers" || record?.kind === "memory-consolidation-attempt") && record.definition?.hash === definition.hash && sameSet) earlier += 1;
+      }
+      if (earlier > 0) refuse(`${definition.name} ${definition.hash.slice(0, 12)} was already run on this set (${earlier} record(s) or attempt marker(s) under scripts/measurements/memory_consolidation/); a measured set is run once`);
+      const startedAt = new Date().toISOString();
+      const marker = { kind: "memory-consolidation-attempt", definition: { name: definition.name, version: definition.version, hash: definition.hash }, set: { sha256: setSha, casesKey }, digest: identity.digest, startedAt };
+      try {
+        writeFileSync(join(round2Dir, `attempt-${definition.hash.slice(0, 12)}-${setSha.slice(0, 12)}-${identity.digest.slice(0, 12)}-${startedAt.replace(/[^0-9]/g, "")}.json`), `${JSON.stringify(marker, null, 1)}\n`, { flag: "wx" });
+      } catch (error) {
+        refuse(`can't write the attempt marker (${whyOf(error)})`);
+      }
+      console.log(`measured run: bands from ${calibrationRecords.length} committed calibration run(s), no earlier run of ${definition.name} ${definition.hash.slice(0, 12)} on set ${setSha.slice(0, 12)}; attempt marked at ${startedAt}`);
     }
   }
   // The state a case is asked with: a pair's notes ordered by code (the older-dated first), or one note and today.

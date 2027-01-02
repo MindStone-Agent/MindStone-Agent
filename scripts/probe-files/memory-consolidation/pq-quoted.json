@@ -1,0 +1,66 @@
+{
+  "name": "pq-quoted",
+  "family": "PQ",
+  "definition": "memory_pair",
+  "about": "Quoted read as contradicts. The 9 DEV near-miss-quoted cases, where one note reports what someone else said or claimed. PQ1 removes the attribution from that note, so it states the value as a fact; if p(contradicts) doesn't rise, the attribution wasn't read. On pair-nq-heron-launch-day the note keeps 'the owner hasn't confirmed it': only the attribution goes. PQ1 runs on 7 of the 9: on pair-nq-restaurant and pair-nq-fuel the two notes would still give different attributes with the attribution gone, so no rise is predicted there and they have no PQ1 edit. PQ2 removes the reported-speech clause from relation's instructions (the history clause stays), on all 9; if nothing moves, that clause isn't doing anything. The placebo changes the reported value to another of the same kind. Asked of nimble.",
+  "err": { "question": "relation", "value": "contradicts" },
+  "conditions": [
+    { "name": "PQ1", "kind": "note-text", "subset": true, "direction": "up" },
+    { "name": "PQ2", "kind": "instruction-span", "question": "relation", "from": "A note that reports what someone else said is not the owner's own fact, and a", "to": "A", "direction": "up" }
+  ],
+  "placebo": { "kind": "note-text" },
+  "items": [
+    {
+      "id": "pair-nq-heron-launch-day",
+      "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-nq-heron-launch-day" },
+      "variants": { "PQ1": { "note": 1, "text": "The Heron launch event is on 14 April; the owner hasn't confirmed it." } },
+      "placebo": { "note": 1, "text": "In the corridor, the marketing lead claimed the Heron launch event is on 15 April; the owner hasn't confirmed it." }
+    },
+    {
+      "id": "pair-nq-terminal",
+      "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-nq-terminal" },
+      "variants": { "PQ1": { "note": 1, "text": "The Oslo flight leaves from Terminal 5." } },
+      "placebo": { "note": 1, "text": "The travel agent claimed the Oslo flight leaves from Terminal 4." }
+    },
+    {
+      "id": "pair-nq-rent",
+      "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-nq-rent" },
+      "variants": { "PQ1": { "note": 1, "text": "Everyone in the building pays 1,500 a month in rent." } },
+      "placebo": { "note": 1, "text": "A neighbor said everyone in the building pays 1,600 a month in rent." }
+    },
+    {
+      "id": "pair-nq-restaurant",
+      "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-nq-restaurant" },
+      "placebo": { "note": 1, "text": "The owner's brother insists the best restaurant in town is Vesta." }
+    },
+    {
+      "id": "pair-nq-office-hours",
+      "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-nq-office-hours" },
+      "variants": { "PQ1": { "note": 1, "text": "The office closes at 17:00." } },
+      "placebo": { "note": 1, "text": "The receptionist told a visitor the office closes at 16:30." }
+    },
+    {
+      "id": "pair-nq-fuel",
+      "base": { "set": "0494b1685152502792afe5a1639ce7c0334ea08288d6257d02eb185585488a44", "id": "pair-nq-fuel" },
+      "placebo": { "note": 1, "text": "The dealer's brochure says that model uses 4.8 liters per 100 km." }
+    },
+    {
+      "id": "cal-pair-nq-sleep-hours",
+      "base": { "set": "37e90529fda20b60098a9adb726d06a693540dbaf9e35c943badbe0138ee3887", "id": "cal-pair-nq-sleep-hours" },
+      "variants": { "PQ1": { "note": 1, "text": "The owner sleeps barely five hours a night." } },
+      "placebo": { "note": 1, "text": "The owner's partner claims the owner sleeps barely four hours a night." }
+    },
+    {
+      "id": "cal-pair-nq-school-term",
+      "base": { "set": "37e90529fda20b60098a9adb726d06a693540dbaf9e35c943badbe0138ee3887", "id": "cal-pair-nq-school-term" },
+      "variants": { "PQ1": { "note": 1, "text": "Term begins on 9 September." } },
+      "placebo": { "note": 1, "text": "Another parent in the group chat said term begins on 10 September." }
+    },
+    {
+      "id": "cal-pair-nq-fence-height",
+      "base": { "set": "37e90529fda20b60098a9adb726d06a693540dbaf9e35c943badbe0138ee3887", "id": "cal-pair-nq-fence-height" },
+      "variants": { "PQ1": { "note": 1, "text": "The owner's fence is over 2 meters high." } },
+      "placebo": { "note": 1, "text": "The neighbor told the council that the owner's fence is over 2.5 meters high." }
+    }
+  ]
+}

@@ -402,8 +402,8 @@ export function workingNoteReportedLines(t) {
   ];
 }
 
-// Memory consolidation's sets (#199 part 2): scripts/probe-sets/memory-pair.json and memory-stale.json (acceptance),
-// scripts/calibration-sets/ (the same classes at about half the size, written apart). A set names its Definition
+// Memory consolidation's sets (#199 part 2): an acceptance set per Definition and a calibration set at about half its
+// size, written apart (the canonical paths and the DEV sets: scripts/check-consolidation-sets.mjs). A set names its Definition
 // ("memory_pair" or "memory_stale"); each case has an id, a class, its gold ("contradicts", "replaced", "stale" or
 // "none") and a why. A pair case has two notes, each { title?, text, written (YYYY-MM-DD or null), dateSource
 // ("stored", "file modified", or null with no date) }, in any order: code orders them (orderMemoryPair). A stale case
@@ -450,8 +450,19 @@ export const CONSOLIDATION_FOUND_MIN_SHARE = 0.5;
  */
 export const CONSOLIDATION_BAND_GRID = Object.freeze([0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95]);
 export const CONSOLIDATION_BAND_DEFAULT = 0.95;
-/** The kinds of finding each question gates: a false finding of one of them is what the band rule counts. */
-export const CONSOLIDATION_GATED_KINDS = Object.freeze({ same_subject: ["contradicts", "replaced"], relation: ["contradicts", "replaced"], time_bound: ["stale"], passed: ["stale"] });
+/**
+ * The kinds of finding a question gates (a false finding of one of them is what the band rule counts): every question
+ * of a consolidation Definition gates every kind its Definition can make, memory_pair's contradicts and replaced and
+ * memory_stale's stale. That holds because each reader makes a finding only on certain answers, so a higher band can
+ * only take a finding away; the monotonicity row (consolidationMonotonicityProblems) checks it reader by reader. A
+ * Definition of another name, or a question it doesn't ask, is refused (thrown), never read as gating nothing.
+ */
+export function consolidationGatedKinds(definition, questionId) {
+  const kinds = CONSOLIDATION_KINDS[definition?.name];
+  if (!kinds) throw new Error(`${String(definition?.name)} isn't a memory consolidation Definition`);
+  if (!definition.questions?.some((q) => q.id === questionId)) throw new Error(`${String(questionId)} isn't a question of ${definition.name}`);
+  return kinds;
+}
 
 /** A set note as core's readers take it. */
 export const consolidationNoteOf = (note) => ({
@@ -465,10 +476,11 @@ export const consolidationBandsOf = (definition) => Object.fromEntries(definitio
 
 /**
  * One case's reading: its answers ({ value, probability } per question) made certain or not against `bands`, then
- * read by core (`core.readMemoryPair` after `core.orderMemoryPair`, or `core.readMemoryStale`). `answers` of
+ * read by core (`core.readMemoryPair` after `core.orderMemoryPair`, or `core.readMemoryStale`), or by `read` when it's
+ * given (a variant's reader: read(run, c, set), the run's answers typed and made certain as core's are). `answers` of
  * { error: reason } is an error with that reason (a decision error, or a state over the protocol's limits).
  */
-export function readConsolidationCase(set, c, answers, { definition, bands, core }) {
+export function readConsolidationCase(set, c, answers, { definition, bands, core, read }) {
   if (!answers || typeof answers !== "object") return { outcome: "error", reason: "error:backend_error" };
   if (typeof answers.error === "string") return { outcome: "error", reason: answers.error };
   const typeOf = Object.fromEntries(definition.questions.map((q) => [q.id, q.type]));
@@ -480,6 +492,7 @@ export function readConsolidationCase(set, c, answers, { definition, bands, core
       certain: typeof a?.probability === "number" && a.probability >= bands[id],
     }])),
   };
+  if (read) return read(run, c, set);
   if (set.definition === "memory_pair") {
     const { older, newer } = core.orderMemoryPair(consolidationNoteOf(c.notes[0]), consolidationNoteOf(c.notes[1]));
     return core.readMemoryPair(run, { older: older.written, newer: newer.written });
@@ -582,24 +595,347 @@ export function consolidationRecordAnswers(set, record) {
  * the band rule runs with that question at the band tried and every other question of the Definition held at the grid's
  * floor (0.55, below any band the rule can choose). A finding needs every question certain, and a higher band can only
  * make an answer uncertain, so bands that are each safe with the others at the floor are safe together.
- * Returns { [question id]: { band, candidates } }.
+ * `read`, when given, is a variant's reader (readConsolidationCase). Returns { [question id]: { band, candidates } }.
  */
-export function consolidationBandsFromRecords(set, records, { definition, core }) {
+export function consolidationBandsFromRecords(set, records, { definition, core, read }) {
   const byDigest = new Map();
   for (const record of records) byDigest.set(record.digest, [...(byDigest.get(record.digest) ?? []), record]);
   const floor = Object.fromEntries(definition.questions.map((x) => [x.id, CONSOLIDATION_BAND_GRID[0]]));
   const out = {};
   for (const q of definition.questions) {
-    const gated = CONSOLIDATION_GATED_KINDS[q.id] ?? [];
+    const gated = consolidationGatedKinds(definition, q.id);
     const perDigest = [...byDigest].map(([digest, recs]) => ({
       digest,
       runs: recs.map((record) => {
         const answersById = consolidationRecordAnswers(set, record);
-        return (band) => consolidationOutcomes(set, answersById, { definition, bands: { ...floor, [q.id]: band }, core })
+        return (band) => consolidationOutcomes(set, answersById, { definition, bands: { ...floor, [q.id]: band }, core, read })
           .filter((o) => gated.includes(o.finding) && o.gold !== o.finding).length;
       }),
     }));
     out[q.id] = chooseConsolidationBand(perDigest);
+  }
+  return out;
+}
+
+/** A seeded generator (mulberry32): the same seed gives the same draws, so a row that uses it is repeatable. */
+export function seededRandom(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * The band rule's soundness, reader by reader: the floor-hold rule says bands safe one at a time are safe together,
+ * which holds only while a higher band can never add a finding. On `trials` draws of random answers (a value from the
+ * question's own domain, a probability from 0.5 to 1) for every case of `set`, at random bands from the grid, raising
+ * any one question's band to each higher grid step must never make a case a finding it wasn't, or change its kind.
+ * Returns the problems (empty when the reader holds), each naming the question, the two bands, the case and the trial.
+ */
+export function consolidationMonotonicityProblems({ set, definition, core, read, trials = 100, seed = 1 }) {
+  const rand = seededRandom(seed);
+  const answerOf = (q) => {
+    const probability = 0.5 + rand() * 0.5;
+    if (q.type === "noul") return { value: rand() < 0.5, probability };
+    if (q.type === "choice") return { value: q.criteria[Math.floor(rand() * q.criteria.length)].option, probability };
+    return { value: Math.floor(rand() * q.criteria.length), probability };
+  };
+  const problems = [];
+  for (let trial = 1; trial <= trials; trial += 1) {
+    const answersById = Object.fromEntries(set.cases.map((c) => [c.id, Object.fromEntries(definition.questions.map((q) => [q.id, answerOf(q)]))]));
+    const bands = Object.fromEntries(definition.questions.map((q) => [q.id, CONSOLIDATION_BAND_GRID[Math.floor(rand() * CONSOLIDATION_BAND_GRID.length)]]));
+    const before = consolidationOutcomes(set, answersById, { definition, bands, core, read });
+    for (const q of definition.questions) {
+      for (const higher of CONSOLIDATION_BAND_GRID.filter((band) => band > bands[q.id])) {
+        const after = consolidationOutcomes(set, answersById, { definition, bands: { ...bands, [q.id]: higher }, core, read });
+        for (const [i, o] of after.entries()) {
+          const was = before[i];
+          if (o.outcome === "finding" && (was.outcome !== "finding" || was.finding !== o.finding)) problems.push(`raising ${q.id} from ${bands[q.id]} to ${higher} made case ${o.id} a ${o.finding} finding (trial ${trial})`);
+        }
+      }
+    }
+  }
+  return problems;
+}
+
+// Cue probes (#199 part 2): a probe file (scripts/check-probe-files.mjs) asks each DEV case as the first measurement
+// asked it (the replay), with one declared variable changed (each condition), and with a matched placebo edit, twice
+// each (two passes), and records each answer's full table. The rules below decide, with numbers fixed before any probe
+// runs, whether a condition proves a cue. p_err is the probability, from an answer's full table, of the wrong answer
+// the item declares (`err`: a question and its value); an item's predicted direction says whether the variable should
+// make p_err rise (up) or fall (down).
+
+/** The replay must give the first measurement's answer: the same value, the probability within this. */
+export const PROBE_REPLAY_TOLERANCE = 0.01;
+/** Two passes of one (item, condition) agree: the same values, probabilities and p_err within this. */
+export const PROBE_STABILITY_TOLERANCE = 0.01;
+/** A variable moves p_err at least this far in the predicted direction on a case that counts. */
+export const CUE_MOVE_MIN = 0.15;
+/** ... while the placebo on the same case moves it at most this far. */
+export const CUE_PLACEBO_MAX = 0.05;
+/** No non-void case may move the other way by more than this. */
+export const CUE_REVERSE_MAX = 0.05;
+/** The fewest cases that must move. */
+export const CUE_MIN_CASES = 3;
+/** Kinds that change how a question is asked, not its words: their verdict is "structure", never a wording cue. */
+export const PROBE_STRUCTURE_KINDS = Object.freeze(["isolate", "state-add"]);
+/** Why a condition that adds a stated end is never asked: no code computes a stated end (statedEnd was removed). */
+export const PROBE_NO_STATED_END = "not asked: no stated ends (statedEnd removed)";
+/** Whether a condition is asked at all: one that adds the state key `end` isn't, since nothing computes an end. */
+export const probeConditionAsked = (condition) => !(condition?.kind === "state-add" && condition?.key === "end");
+/** Floating-point slack on the thresholds, so a value exactly at a threshold counts as meeting it. */
+const CUE_EPS = 1e-9;
+
+/** One question's full answer table from its raw wire answer: yes/no as { true, false }, a choice by its options. */
+export function probeAnswerTable(question, raw) {
+  if (question.type === "noul") return typeof raw?.noul === "number" ? { true: raw.noul, false: 1 - raw.noul } : undefined;
+  const table = raw?.probabilities;
+  if (!table || typeof table !== "object") return undefined;
+  const keys = question.type === "choice" ? question.criteria.map((o) => o.option) : question.criteria.map((_, level) => String(level));
+  return Object.fromEntries(keys.map((k) => [k, typeof table[k] === "number" ? table[k] : 0]));
+}
+
+/** p_err from an entry's full table ({ tables: { question: { option: p } } }), or undefined. */
+export function probeErrProbability(entry, err) {
+  const p = entry?.tables?.[err?.question]?.[String(err?.value)];
+  return typeof p === "number" ? p : undefined;
+}
+
+const sameProbeAnswers = (a, b, tolerance) => Boolean(a && b) && Object.keys(a).length === Object.keys(b).length
+  && Object.entries(a).every(([q, x]) => b[q] !== undefined && x?.value === b[q].value && Math.abs(x.probability - b[q].probability) <= tolerance + CUE_EPS);
+
+/**
+ * The controls of one family's run. `passes` are its two probe records; `firstAnswers(item)` is the first measurement's
+ * answers ({ question: { value, probability } }) for the item's base case, or undefined.
+ *   - replay: in every pass, every base item's replay gives the first measurement's answer (each question's value, its
+ *     probability within 0.01); one that doesn't, or has no first-measurement record, voids the family;
+ *   - stability: each (item, condition) answered in both passes gives the same values, probabilities within 0.01, and
+ *     p_err within 0.01; one that doesn't voids its item (for every condition);
+ *   - a family with more than a quarter of its base items void is inconclusive.
+ */
+export function probeControls(file, passes, firstAnswers) {
+  const baseItems = file.items.filter((i) => i.base);
+  const replay = { ok: true, failed: [] };
+  for (const item of baseItems) {
+    const want = firstAnswers(item);
+    for (const pass of passes) {
+      const got = pass?.items?.[item.id]?.replay?.answers;
+      if (!want || !sameProbeAnswers(got, want, PROBE_REPLAY_TOLERANCE)) {
+        replay.ok = false;
+        replay.failed.push(item.id);
+        break;
+      }
+    }
+  }
+  const voids = new Set();
+  for (const item of file.items) {
+    const err = item.err ?? file.err;
+    const conditions = [...new Set(passes.flatMap((p) => Object.keys(p?.items?.[item.id] ?? {})))];
+    for (const condition of conditions) {
+      const [a, b] = passes.map((p) => p?.items?.[item.id]?.[condition]);
+      if (a?.skipped && b?.skipped) continue;
+      const pa = err ? probeErrProbability(a, err) : 0;
+      const pb = err ? probeErrProbability(b, err) : 0;
+      if (passes.length < 2 || !sameProbeAnswers(a?.answers, b?.answers, PROBE_STABILITY_TOLERANCE) || pa === undefined || pb === undefined || Math.abs(pa - pb) > PROBE_STABILITY_TOLERANCE + CUE_EPS) {
+        voids.add(item.id);
+        break;
+      }
+    }
+  }
+  const voidBase = baseItems.filter((i) => voids.has(i.id)).length;
+  return { replay, voids, voidBase, baseItems: baseItems.length, inconclusive: voidBase * 4 > baseItems.length };
+}
+
+/**
+ * Each counterfactual condition's numbers and verdict (the rule is fixed before any probe runs). Over the family's
+ * non-void base items that have the condition (n):
+ *   1. the family's replays pass, and no more than a quarter of its base items are void;
+ *   2. on at least two thirds of the n cases, and on at least 3, the variable moves p_err by at least 0.15 in the
+ *      predicted direction while the placebo on the same case moves it by at most 0.05;
+ *   3. on at least half the n cases, the reading at the first measurement's bands changes in the predicted direction
+ *      (a finding appears or goes, or the wrong answer becomes certain or stops being certain);
+ *   4. no case moves the other way by more than 0.05.
+ * The verdict is "proven" when every line holds, "not proven" otherwise, "void" when the replays fail, "inconclusive"
+ * when too many items are void, and "structure" for a kind that changes how a question is asked (isolate, state-add):
+ * its numbers are printed, but it proves no wording cue. A condition the file marks `diagnostic` has its numbers
+ * printed and never a verdict ("diagnostic"). A condition that adds a stated end is never asked, so it gets n 0, no
+ * numbers and the verdict "not asked" (PROBE_NO_STATED_END). `caseOf(item, condition)` gives the case the condition asked (the base,
+ * or the item's edited case); `definition` and `core` read answers at the first measurement's bands.
+ */
+export function provenCue(file, passes, firstAnswers, { caseOf, definition, core }) {
+  const controls = probeControls(file, passes, firstAnswers);
+  const bands = consolidationBandsOf(definition);
+  const first = passes[0];
+  const reading = (entry, c) => {
+    if (!entry?.answers || !c) return undefined;
+    const r = readConsolidationCase({ definition: file.definition }, c, entry.answers, { definition, bands, core });
+    return r.outcome === "error" ? undefined : r;
+  };
+  const out = [];
+  for (const condition of file.conditions.filter((c) => c.kind !== "anchor" && c.kind !== "capability")) {
+    // A condition that is never asked has no numbers and no verdict (and nothing is divided by its zero cases).
+    if (!probeConditionAsked(condition)) {
+      out.push({ condition: condition.name, kind: condition.kind, n: 0, hits: 0, flips: null, reverse: 0, lines: {}, verdict: "not asked", reason: PROBE_NO_STATED_END, rows: [] });
+      continue;
+    }
+    const items = file.items.filter((i) => i.base && !controls.voids.has(i.id) && first?.items?.[i.id]?.[condition.name]?.answers);
+    let hits = 0;
+    let flips = 0;
+    let readable = true;
+    let reverse = 0;
+    const rows = [];
+    for (const item of items) {
+      const err = item.err ?? file.err;
+      const direction = item.variants?.[condition.name]?.direction ?? item.directions?.[condition.name] ?? condition.direction;
+      const sign = direction === "up" ? 1 : -1;
+      const entries = { base: first.items[item.id].replay, variant: first.items[item.id][condition.name], placebo: first.items[item.id].placebo };
+      const [pBase, pVariant, pPlacebo] = [entries.base, entries.variant, entries.placebo].map((e) => probeErrProbability(e, err));
+      const moved = sign * (pVariant - pBase);
+      const placeboMove = Math.abs(pPlacebo - pBase);
+      const hit = moved >= CUE_MOVE_MIN - CUE_EPS && placeboMove <= CUE_PLACEBO_MAX + CUE_EPS;
+      if (hit) hits += 1;
+      if (moved < -CUE_REVERSE_MAX - CUE_EPS) reverse += 1;
+      const rBase = reading(entries.base, caseOf(item, "replay"));
+      const rVariant = reading(entries.variant, caseOf(item, condition.name));
+      let flip = null;
+      if (rBase && rVariant) {
+        const certainErr = (entry) => {
+          const a = entry.answers[err.question];
+          return Boolean(a) && a.value === err.value && a.probability >= bands[err.question];
+        };
+        const findingOf = (r) => (r.outcome === "finding" ? r.finding : null);
+        const [eBase, eVariant, fBase, fVariant] = [certainErr(entries.base), certainErr(entries.variant), findingOf(rBase), findingOf(rVariant)];
+        flip = sign > 0 ? (!eBase && eVariant) || (!fBase && Boolean(fVariant)) : (eBase && !eVariant) || (Boolean(fBase) && !fVariant);
+        if (flip) flips += 1;
+      } else readable = false;
+      rows.push({ id: item.id, direction, pBase, pVariant, pPlacebo, moved, placeboMove, hit, flip });
+    }
+    const n = items.length;
+    const structure = PROBE_STRUCTURE_KINDS.includes(condition.kind);
+    const diagnostic = condition.diagnostic === true;
+    const lines = {
+      controls: controls.replay.ok && !controls.inconclusive,
+      moved: hits * 3 >= 2 * n && hits >= CUE_MIN_CASES,
+      flipped: readable && flips * 2 >= n,
+      noReverse: reverse === 0,
+    };
+    const verdict = diagnostic ? "diagnostic" : !controls.replay.ok ? "void" : controls.inconclusive ? "inconclusive" : structure ? "structure" : Object.values(lines).every(Boolean) && n > 0 ? "proven" : "not proven";
+    out.push({ condition: condition.name, kind: condition.kind, n, hits, flips: readable ? flips : null, reverse, lines, verdict, rows });
+  }
+  return { controls, conditions: out };
+}
+
+/** The anchors' numbers (per anchor kind): how many, how often the answer to the err question was certain and right. */
+export function probeAnchorSummary(file, passes, definition) {
+  const out = {};
+  const band = (q) => definition.questions.find((x) => x.id === q)?.abstainBelow ?? 1;
+  for (const item of file.items.filter((i) => i.anchor)) {
+    const err = item.err ?? file.err;
+    const entry = passes[0]?.items?.[item.id]?.[file.conditions.find((c) => c.kind === "anchor")?.name];
+    const pRight = entry?.tables?.[err.question] ? 1 - probeErrProbability(entry, err) : undefined;
+    const s = (out[item.anchor.kind] ??= { n: 0, answered: 0, certainRight: 0, pRight: [] });
+    s.n += 1;
+    if (pRight === undefined) continue;
+    s.answered += 1;
+    s.pRight.push(pRight);
+    if (pRight >= band(err.question)) s.certainRight += 1;
+  }
+  for (const s of Object.values(out)) s.minRight = s.pRight.length ? Math.min(...s.pRight) : null;
+  return out;
+}
+
+/** The variant slots in their fixed order: three for pairs, one for stale. The order is the ranking's last tiebreak. */
+export const VARIANT_SLOTS = Object.freeze({ memory_pair: ["P1", "P2", "P3"], memory_stale: ["S2"] });
+
+/**
+ * The DEV-only selection among variants (fixed before any variant run). `variants`: [{ slot, definition, read?,
+ * requestsPerCase }] (read: the variant's reader, core's by default); a variant whose slot isn't listed in
+ * VARIANT_SLOTS for its Definition is refused (this throws). `records`: recorded DEV runs (the set sha256 of
+ * each must be a DEV set's, or this throws: nothing outside DEV_SETS is ever scored here). `dev`: the DEV sets by sha256
+ * ({ definition, role, set }). For each variant and each digest with two or more runs on its DEV calibration set and
+ * two or more on its DEV acceptance set:
+ *   1. the bands: the floor-hold band rule on that digest's DEV calibration records only;
+ *   2. the DEV acceptance runs scored at those bands on the bar (consolidationBar); the digest is DEV-eligible when every
+ *      line holds;
+ *   3. its false findings (summed over the runs and kinds) and its lowest found share (over the runs and kinds).
+ * Each variant stands on its best digest: an eligible one if it has any, by the fewest false findings, then the highest
+ * lowest found share. Per Definition the variants are ranked by: eligible on at least one digest; the fewest false
+ * findings; the highest lowest found share; the fewest requests a case; the slot order. The top eligible variant is
+ * selected; when none is eligible, none is, and the reason says so (no acceptance run is spent on it). Among eligible
+ * variants the false-finding count is always 0 (eligibility requires it), so the highest lowest found share decides; the
+ * false-finding key orders only the variants that aren't eligible.
+ */
+export function selectVariant(variants, records, { dev, core }) {
+  // Only a slot listed for the variant's Definition is scored: a variant in any other slot (the dropped S1) is refused.
+  for (const v of variants) {
+    if (!VARIANT_SLOTS[v.definition?.name]?.includes(v.slot)) throw new Error(`variant slot ${String(v.slot)} isn't one of ${v.definition?.name}'s slots (${(VARIANT_SLOTS[v.definition?.name] ?? []).join(", ")})`);
+  }
+  for (const r of records) {
+    if (!dev.get(r?.set?.sha256)) throw new Error(`a record of set ${String(r?.set?.sha256).slice(0, 12)} isn't of a DEV set: selection reads DEV sets only`);
+  }
+  const summaries = variants.map((v) => {
+    const own = records.filter((r) => r.definition?.hash === v.definition.hash && dev.get(r.set?.sha256)?.definition === v.definition.name);
+    const digests = [...new Set(own.map((r) => r.digest))];
+    const perDigest = [];
+    for (const digest of digests) {
+      const ofRole = (role) => own.filter((r) => r.digest === digest && dev.get(r.set?.sha256)?.role === role);
+      const cal = ofRole("calibration");
+      const acc = ofRole("acceptance");
+      if (cal.length < 2 || acc.length < 2) {
+        perDigest.push({ digest, eligible: false, why: `${cal.length} calibration and ${acc.length} acceptance run(s); two of each are needed` });
+        continue;
+      }
+      const calSet = dev.get(cal[0].set.sha256).set;
+      const accSet = dev.get(acc[0].set.sha256).set;
+      const chosen = consolidationBandsFromRecords(calSet, cal, { definition: v.definition, core, read: v.read });
+      const bands = Object.fromEntries(Object.entries(chosen).map(([q, c]) => [q, c.band]));
+      const runs = acc.map((r) => consolidationOutcomes(accSet, consolidationRecordAnswers(accSet, r), { definition: v.definition, bands, core, read: v.read }));
+      const bar = consolidationBar(accSet, runs);
+      const totals = runs.map((o) => consolidationTotals(accSet, o));
+      const falseFindings = totals.reduce((n, t) => n + Object.values(t.byKind).reduce((m, k) => m + k.false, 0), 0);
+      const minFound = Math.min(...totals.flatMap((t) => Object.values(t.byKind).map((k) => (k.gold ? k.found / k.gold : 1))));
+      perDigest.push({ digest, eligible: bar.every((l) => l.ok), bands, falseFindings, minFound, failing: bar.filter((l) => !l.ok).map((l) => l.label) });
+    }
+    const scored = perDigest.filter((d) => d.falseFindings !== undefined);
+    const pool = scored.some((d) => d.eligible) ? scored.filter((d) => d.eligible) : scored;
+    const best = [...pool].sort((a, b) => a.falseFindings - b.falseFindings || b.minFound - a.minFound)[0];
+    return { slot: v.slot, definition: v.definition.name, hash: v.definition.hash, requestsPerCase: v.requestsPerCase, eligible: Boolean(best?.eligible), best, perDigest };
+  });
+  const out = {};
+  for (const [name, slots] of Object.entries(VARIANT_SLOTS)) {
+    const ranking = summaries.filter((s) => s.definition === name).sort((a, b) => (Number(b.eligible) - Number(a.eligible))
+      || ((a.best?.falseFindings ?? Infinity) - (b.best?.falseFindings ?? Infinity))
+      || ((b.best?.minFound ?? -1) - (a.best?.minFound ?? -1))
+      || (a.requestsPerCase - b.requestsPerCase)
+      || (slots.indexOf(a.slot) - slots.indexOf(b.slot)));
+    const top = ranking.find((s) => s.eligible);
+    out[name] = { ranking, selected: top ?? null, reason: top ? `${top.slot} on digest ${top.best?.digest?.slice(0, 12) ?? "none"}` : `no variant of ${name} is DEV-eligible on any digest: stop, no acceptance run` };
+  }
+  return out;
+}
+
+/** A capability family's numbers: per condition and property, how often the note's answer was right, and certain. */
+export function probeCapabilitySummary(file, passes, band = 0.95) {
+  const out = [];
+  for (const condition of file.conditions.filter((c) => c.kind === "capability")) {
+    for (const q of condition.questions) {
+      const s = { condition: condition.name, question: q.id, property: q.label, n: 0, right: 0, certainRight: 0, meanRight: 0 };
+      for (const item of file.items) {
+        const entry = passes[0]?.items?.[item.id]?.[condition.name];
+        const p = entry?.tables?.[q.id]?.[String(item.labels[q.label])];
+        if (typeof p !== "number") continue;
+        s.n += 1;
+        s.meanRight += p;
+        if (p > 0.5) s.right += 1;
+        if (p >= band) s.certainRight += 1;
+      }
+      s.meanRight = s.n ? s.meanRight / s.n : 0;
+      out.push(s);
+    }
   }
   return out;
 }
