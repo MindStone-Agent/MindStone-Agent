@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Mutation check for install-stack.sh's per-agent sandboxes (#396, S5b1): each mutant breaks one rule a security or
 # correctness property rests on (an engine refusal or fallback, the memory rule, D7, the fresh install's record, the
-# stored key, the sweep's label filters and order, option (b)'s trigger and its "none" exclusion, G11's fail-closed
-# answer and its checker's run flags, G5's owner and modes, the unset list, the project agent's id rule and its alias,
-# the compose files' order, the recreate, the verdict, the updater's backup), in a copy of the file, and
+# stored key, compose.override.yml's refusal in per-agent mode (its text, its order, a link, the fresh default's
+# fallback, shared mode untouched), the sweep's label filters and order, option (b)'s trigger and its "none" exclusion,
+# G11's refusal, its fail-closed answer and its checker's run flags, G5's owner and modes, the unset list, the project
+# agent's id rule and its alias, the compose files' order, the recreate, the summary's Customise lines, the verdict,
+# the updater's backup), in a copy of the file, and
 # scripts/smoke-agent-sandbox-install.sh, run on that copy (INSTALLER, or UPDATER for the updater), must fail the row
 # named for it: its "FAIL <row> <text>" anywhere in the smoke's output, with the smoke run to its end ("check(s)
 # failed."). A failure of some other row only is not a kill. The working tree is never changed. No port is bound.
@@ -103,14 +105,31 @@ mutant "a shared run keeps an earlier per-agent record" "FAIL C4 a fresh run tha
   $'  elif [[ -n "${agent_fresh_prev}" ]]; then\n    env_unset "${ENV_FILE}" "${AGENT_SANDBOXES_FRESH_KEY}"' $'  elif [[ -n "${agent_fresh_prev}" ]]; then\n    :'
 mutant "the rollback message hides the kept record" "FAIL C4 the failed run's message says .env is as it was except the kept per-agent decision" "${I}" \
   "the stack's images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run\${AGENT_FRESH_KEPT}" "the stack's images, .env, compose.yml, librechat.yaml and console.env.example are as they were before this run"
-mutant "the fresh-state read names the override's gateway image" "FAIL G11ORDER before G11, the gateway image the reads run is never named by compose.override.yml: no images -q gateway read with the override" "${I}" \
+mutant "the fresh-state read names the override's gateway image" "FAIL G11ORDER before the refusal, the gateway image the fresh-install state's read runs is never named by compose.override.yml: an images -q gateway read, none with the override, and no compose call reads it" "${I}" \
   '|| agent_state="$(DC_NO_OVERRIDE=1 gateway_config_state)"' '|| agent_state="$(gateway_config_state)"'
-mutant "the notice's read names the override's gateway image" "FAIL G11ORDER before G11, the gateway image the reads run is never named by compose.override.yml: no images -q gateway read with the override" "${I}" \
-  '  image="$(DC_NO_OVERRIDE=1 gateway_read_image)"' '  image="$(gateway_read_image)"'
 mutant "the Users' agents read before G11 names the override's gateway image" "FAIL G11ORDER every read in main before G11 that resolves the gateway image does it without compose.override.yml" "${I}" \
   '    users_agents="$(DC_NO_OVERRIDE="${agent_pre_g11}" users_agents_state)"' '    users_agents="$(users_agents_state)"'
 mutant "the --users-agents state read before G11 names the override's gateway image" "FAIL G11ORDER every read in main before G11 that resolves the gateway image does it without compose.override.yml" "${I}" \
   '"$(DC_NO_OVERRIDE="${agent_pre_g11}" gateway_config_state)" == "present"' '"$(gateway_config_state)" == "present"'
+# --- compose.override.yml with per-agent sandboxes (OVR) --------------------------------------------------------------
+mutant "the override's refusal deleted" "FAIL OVR a per-agent re-run (the stored key) with a compose.override.yml: refused with the exact text, rc non-zero, .env byte for byte, nothing built, and no docker compose call reads the override" "${I}" \
+  $'      [[ -z "${agent_required}" ]] || fail "${AGENT_OVERRIDE_REFUSED} Nothing was changed."\n' ''
+mutant "the override's refusal after the build rollback's reads" "FAIL OVR a per-agent re-run (the stored key) with a compose.override.yml: refused with the exact text, rc non-zero, .env byte for byte, nothing built, and no docker compose call reads the override" "${I}" \
+  $'    if [[ -e "${INSTALL_DIR}/compose.override.yml" || -L "${INSTALL_DIR}/compose.override.yml" ]]; then\n      [[ -z "${agent_required}" ]] || fail "${AGENT_OVERRIDE_REFUSED} Nothing was changed."\n' \
+  $'    if [[ -z "${agent_required}" ]] && [[ -e "${INSTALL_DIR}/compose.override.yml" || -L "${INSTALL_DIR}/compose.override.yml" ]]; then\n' \
+  '    DC_NO_OVERRIDE=1 dc build gateway ||' \
+  $'    [[ ! -e "${INSTALL_DIR}/compose.override.yml" || -z "${agent_required}" ]] || fail "${AGENT_OVERRIDE_REFUSED} Nothing was changed."\n    DC_NO_OVERRIDE=1 dc build gateway ||'
+mutant "a link as compose.override.yml not refused" "FAIL OVR a per-agent re-run with compose.override.yml a link to nothing: refused with the exact text, .env byte for byte, nothing built" "${I}" \
+  ' || -L "${INSTALL_DIR}/compose.override.yml" ]]; then' ' ]]; then'
+mutant "a fresh default with an override set up per-agent" "FAIL OVR a fresh install's default with a compose.override.yml already there: the shared sandbox, with the exact warning, the override in every compose call, MINDSTONE_AGENT_SANDBOXES not written and nothing recorded" "${I}" \
+  '      agent_problem="there is a compose.override.yml here' '      : "there is a compose.override.yml here'
+mutant "the stored key with an override falls back to shared" "FAIL OVR the updater's run (the stored key) on a per-agent install with a compose.override.yml added since: refused with the exact text, .env byte for byte, nothing built, no compose call reads the override" "${I}" \
+  '    agent_mode=per-agent; agent_required="MINDSTONE_AGENT_SANDBOXES=1 in ${ENV_FILE}, from an earlier run"' '    agent_mode=per-agent; agent_required=""'
+mutant "the override refused in shared mode too" "FAIL OVR --no-agent-sandboxes with a compose.override.yml on a per-agent install: back to shared (the sweep ran), and every compose call reads compose.yml then the override, no overlay" "${I}" \
+  $'  agent_engine_check\n  if [[ "${agent_mode}" == per-agent ]]; then\n' \
+  $'  agent_engine_check\n  [[ ! -e "${INSTALL_DIR}/compose.override.yml" ]] || fail "${AGENT_OVERRIDE_REFUSED} Nothing was changed."\n  if [[ "${agent_mode}" == per-agent ]]; then\n'
+mutant "the override left out of a shared run" "FAIL OVR a shared install's re-run with a compose.override.yml: rc 0, the stack's build and up read the override, no overlay, no refusal" "${I}" \
+  $'  [[ -f "${INSTALL_DIR}/compose.override.yml" ]] && files+=(-f "${INSTALL_DIR}/compose.override.yml")\n' ''
 mutant "the recorded decision not read" "FAIL C4 the re-run is per-agent, not shared, though the volume now exists" "${I}" \
   $'  elif [[ -n "${agent_fresh_prev}" ]]; then\n    agent_mode="${agent_fresh_prev}"' $'  elif false; then\n    agent_mode="${agent_fresh_prev}"'
 mutant "the record kept after the install completes" "FAIL C4 the fresh install's recorded decision is gone once the install completes" "${I}" \
@@ -173,21 +192,19 @@ mutant "G11 passes a checker that says nothing" "FAIL G11 a checker that prints 
   '  [[ "${rc}" == 0 ]] && grep -qx "G11_OK" <<<"${out}" ||' '  [[ "${rc}" == 0 ]] ||'
 mutant "G11 ignores the checker's exit code" "FAIL G11 a checker that prints G11_OK but exits 3: fails closed, before the stack's build and up, naming only the exit code (none of the checker's other output)" "${I}" \
   '  [[ "${rc}" == 0 ]] && grep -qx "G11_OK" <<<"${out}" ||' '  grep -qx "G11_OK" <<<"${out}" ||'
-mutant "G11's refusals not named" "FAIL G11 an override that binds the Docker socket on another service: refused before the stack's build and up, naming G9K, the service and the key" "${I}" \
+mutant "G11's refusals not named" "FAIL G11 a .env value that binds the engine's data (MINDSTONE_MONGO_DATA=/var/lib/docker): refused before the stack's build and up, naming the rule, the service and the path" "${I}" \
   '      "G11_REFUSED "*) refused+="${refused:+; }${line#G11_REFUSED }" ;;' '      "G11_REFUSED "*) : ;;'
-mutant "G11 not run" "FAIL G11 an override that binds the Docker socket on another service: refused before the stack's build and up, naming G9K, the service and the key" "${I}" \
+mutant "G11 not run" "FAIL G11 a .env value that binds the engine's data (MINDSTONE_MONGO_DATA=/var/lib/docker): refused before the stack's build and up, naming the rule, the service and the path" "${I}" \
   $'    agent_compose_check\n' ''
 mutant "G11 after the stack's build" "FAIL G11 the compose files are checked (G11) after the gateway's build from the stack's own files, and before the stack's build, the sandbox image's build and up" "${I}" \
   $'    agent_compose_check\n  fi\n  dc build || fail "docker compose build failed (see above). Run this again."\n' $'  fi\n  dc build || fail "docker compose build failed (see above). Run this again."\n  ! agent_sandboxes_on || agent_compose_check\n'
-mutant "the gateway for G11 built with the override" "FAIL G11ORDER with compose.override.yml: the gateway's build without it, G11's two reads, the checker, then the first compose call with it that builds or starts anything" "${I}" \
-  '    DC_NO_OVERRIDE=1 dc build gateway ||' '    dc build gateway ||'
-mutant "G11's warnings not printed" "FAIL G11 an override that publishes the console's port on 0.0.0.0: the installer prints G11's warning and goes on" "${I}" \
-  $'  for line in ${warnings[@]+"${warnings[@]}"}; do warn "Per-agent sandboxes: ${line}."; done\n' ''
+mutant "the gateway for G11 not built first" "FAIL G11ORDER without compose.override.yml (a per-agent run has none): the gateway's build from the stack's own files, G11's two reads, the checker, and only then the stack's build and up" "${I}" \
+  $'    DC_NO_OVERRIDE=1 dc build gateway || fail "docker compose build of the gateway image from the stack\'s own files (without compose.override.yml, for G11\'s check) failed (see above). Run this again."\n' ''
 mutant "G11 resolves the env files" "FAIL C2 the real docker compose config: gateway.env's and console.env's values never reach the checker's stdin" "${I}" \
   '  if ! full="$(dc "${profiles[@]}" config --format json --no-env-resolution </dev/null 2>"${errfile}")" ||' '  if ! full="$(dc "${profiles[@]}" config --format json </dev/null 2>"${errfile}")" ||'
-mutant "G11's base read keeps the override" "FAIL G11BASE G11 reads the stack twice, the full stack (compose.override.yml with the overlay) then the base (the overlay without compose.override.yml)" "${I}" \
-  '    ! base="$(DC_NO_OVERRIDE=1; dc ' '    ! base="$(dc '
-mutant "dc() ignores DC_NO_OVERRIDE" "FAIL G11BASE G11 reads the stack twice, the full stack (compose.override.yml with the overlay) then the base (the overlay without compose.override.yml)" "${I}" \
+mutant "G11 reads the stack once" "FAIL G11BASE G11 reads the stack twice, with and without compose.override.yml; a per-agent run has none, so both reads name the same files, compose.yml then the overlay" "${I}" \
+  '! base="$(DC_NO_OVERRIDE=1; dc "${profiles[@]}" config --format json --no-env-resolution </dev/null 2>"${errfile}")"; then' '! base="${full}"; then'
+mutant "dc() ignores DC_NO_OVERRIDE" "FAIL G11ORDER before the refusal, the gateway image the fresh-install state's read runs is never named by compose.override.yml: an images -q gateway read, none with the override, and no compose call reads it" "${I}" \
   '      compose.override.yml) [[ -z "${DC_NO_OVERRIDE:-}" ]] || continue ;;' '      compose.override.yml) ;;'
 mutant "the checker mounts the install folder" "FAIL C2 the checker's docker run is exactly run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint node <image> scripts/agent-sandbox-compose-rules.mjs" "${I}" \
   '| docker run --rm -i --network none --read-only --cap-drop ALL' '| docker run --rm -i -v "${INSTALL_DIR}:/install:ro" --network none --read-only --cap-drop ALL'
@@ -238,8 +255,10 @@ mutant "a shared sandbox that can't be removed only warned about" "FAIL IN7 the 
   $'||\n      fail "Per-agent sandboxes: the shared sandbox couldn\'t be stopped' $'||\n      warn "Per-agent sandboxes: the shared sandbox couldn\'t be stopped'
 mutant "the notice calls the guard not root" "FAIL UP3 a fresh default says what per-agent sandboxes change, before the build" "${I}" \
   $'The engine guard runs as uid ${AGENT_GUARD_UID} in the Docker socket\'s group (${AGENT_DOCKER_SOCKET_GID}), which gives it"' $'The engine guard runs as uid ${AGENT_GUARD_UID} (not root), in the Docker socket\'s group (${AGENT_DOCKER_SOCKET_GID})."'
-mutant "the summary's override line dropped" "FAIL C3 the summary says a compose.override.yml added later counts from the installer's next run" "${I}" \
-  $': a compose.override.yml you add later counts from the installer\'s next run"' '."'
+mutant "the per-agent Customise lines left out" "FAIL C3 the per-agent summary's Customise lines say compose.override.yml isn't used with per-agent sandboxes, word for word" "${I}" \
+  $'  [[ "${agent_mode}" != per-agent ]] || cat <<MSG\n              With per-agent sandboxes' $'  [[ "${agent_mode}" == per-agent ]] || cat <<MSG\n              With per-agent sandboxes'
+mutant "the per-agent Customise lines in shared mode too" "FAIL C3 the shared summary's Customise line, word for word, without the per-agent lines" "${I}" \
+  $'  [[ "${agent_mode}" != per-agent ]] || cat <<MSG\n              With per-agent sandboxes' $'  cat <<MSG\n              With per-agent sandboxes'
 mutant "the verdict never written" "FAIL C5 the next run of the shared install records the engine verdict (accepted)" "${I}" \
   $'  if [[ "${agent_off_flag}" == 1 ]]; then\n    for agent_key in "${ENGINE_VERDICT_KEYS[@]}"; do env_unset' $'  if true; then\n    for agent_key in "${ENGINE_VERDICT_KEYS[@]}"; do env_unset'
 

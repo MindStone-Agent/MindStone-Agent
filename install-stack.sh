@@ -1936,6 +1936,7 @@ AGENT_SANDBOXES_FRESH_KEY="MINDSTONE_AGENT_SANDBOXES_FRESH"
 # it; no compose file does, so dc() needn't unset it.
 AGENT_RESET_PENDING_KEY="MINDSTONE_AGENT_PROJECT_RESET_PENDING"
 AGENT_FRESH_KEPT=""
+AGENT_OVERRIDE_REFUSED="Per-agent sandboxes don't use compose.override.yml. Move its settings into the installer's options, or remove it. To keep the override, run with --no-agent-sandboxes."
 # Set once --no-agent-sandboxes's early sweep has run (it stops the guard and the manager and removes this install's
 # sandboxes before the rollback is armed), to what a rollback then adds, since it can't put those back.
 AGENT_SWEPT=""
@@ -2342,7 +2343,7 @@ agent_compose_check() {
   if ! full="$(dc "${profiles[@]}" config --format json --no-env-resolution </dev/null 2>"${errfile}")" ||
     ! base="$(DC_NO_OVERRIDE=1; dc "${profiles[@]}" config --format json --no-env-resolution </dev/null 2>"${errfile}")"; then
     out="$(tail -n 3 "${errfile}" | tr '\n' ' ')"; rm -f "${errfile}"
-    fail "Per-agent sandboxes: the stack's compose config couldn't be read to check the engine guard's boundary (G11: docker compose config failed: ${out}). Nothing was started; fix compose.override.yml (or what the message names) and run this again."
+    fail "Per-agent sandboxes: the stack's compose config couldn't be read to check the engine guard's boundary (G11: docker compose config failed: ${out}). Nothing was started; fix what the message names and run this again."
   fi
   rm -f "${errfile}"
   # The checker needs node and stdin only: the gateway image built from the stack's own files (its image: in BASE, never
@@ -2359,7 +2360,7 @@ agent_compose_check() {
     esac
   done <<<"${out}"
   if [[ -n "${refused}" ]]; then
-    fail "Per-agent sandboxes: the stack's compose files break the engine guard's boundary, so nothing that reads compose.override.yml was built or started (G11): ${refused}. Take that out of compose.override.yml (or the file that adds it) and run this again; anything else needs --no-agent-sandboxes."
+    fail "Per-agent sandboxes: the stack's compose files break the engine guard's boundary, so nothing was built or started (G11): ${refused}. Take that out of the file or the .env value that adds it and run this again; anything else needs --no-agent-sandboxes."
   fi
   [[ "${rc}" == 0 ]] && grep -qx "G11_OK" <<<"${out}" ||
     fail "Per-agent sandboxes: the engine guard's boundary couldn't be checked in the MindStone-Agent image just built (G11: scripts/agent-sandbox-compose-rules.mjs exited ${rc} without G11_OK), so the stack wasn't started. Run this again; if the image is older than per-agent sandboxes, install a newer release or run with --no-agent-sandboxes."
@@ -2657,7 +2658,15 @@ MSG
     agent_install_id="$(env_get "${ENV_FILE}" MINDSTONE_INSTALL_ID)"
     agent_max_running="$(env_get "${ENV_FILE}" MINDSTONE_SANDBOX_MAX_RUNNING)"
     agent_guard_gid_stored="$(env_get "${ENV_FILE}" MINDSTONE_GUARD_SOCKET_GID)"
-    agent_problem="${AGENT_ENGINE_REASON}"
+    # Per-agent sandboxes don't use compose.override.yml (the override threshold, decided before S5b1's closing review
+    # and fired by it: a key allowlist over the override still let a new named volume reach an existing engine volume).
+    # Checked here, before anything that would read it. Asked for (the flag or the stored key): refused. A fresh
+    # install's default: the shared sandbox instead, keeping the override, with the reason printed.
+    if [[ -e "${INSTALL_DIR}/compose.override.yml" || -L "${INSTALL_DIR}/compose.override.yml" ]]; then
+      [[ -z "${agent_required}" ]] || fail "${AGENT_OVERRIDE_REFUSED} Nothing was changed."
+      agent_problem="there is a compose.override.yml here, and per-agent sandboxes don't use one. To set them up, move its settings into the installer's options or remove it, then run the installer with --agent-sandboxes; to keep the override, keep the shared sandbox, which needs nothing more"
+    fi
+    [[ -n "${agent_problem}" ]] || agent_problem="${AGENT_ENGINE_REASON}"
     # 2.24 D7: the guard names every sandbox <project>-sbx-<id>, and takes a project name of at most 63 characters.
     if [[ -z "${agent_problem}" && ! "${COMPOSE_PROJECT_NAME}" =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]]; then
       agent_problem="the compose project name ${COMPOSE_PROJECT_NAME} is ${#COMPOSE_PROJECT_NAME} characters long, and the engine guard takes one of at most 63 (MINDSTONE_PROJECT)"
@@ -3001,7 +3010,7 @@ MSG
   # Per-agent sandboxes (#396): which mode this run installs, said here and in the summary.
   local agent_line=""
   if [[ "${agent_mode}" == per-agent ]]; then
-    agent_line="Per-agent sandboxes: on (${AGENT_ENGINE_SHOWN}; the engine guard runs as uid ${AGENT_GUARD_UID})${PROJECT_DIR:+; the project folder goes to ${agent_project_agent:-default} only}. docker compose in the install folder reads its files from COMPOSE_FILE in .env: a compose.override.yml you add later counts from the installer's next run"
+    agent_line="Per-agent sandboxes: on (${AGENT_ENGINE_SHOWN}; the engine guard runs as uid ${AGENT_GUARD_UID})${PROJECT_DIR:+; the project folder goes to ${agent_project_agent:-default} only}. docker compose in the install folder reads its files from COMPOSE_FILE in .env, and compose.override.yml isn't used"
   elif [[ "${agent_off_flag}" == 1 && ( "${agent_stored}" == 1 || -n "$(env_get "${ENV_FILE}" MINDSTONE_INSTALL_ID)" ) ]]; then
     agent_line="Per-agent sandboxes: removed (--no-agent-sandboxes), with this install's sandbox containers and networks; the shared sandbox is back"
   elif [[ -n "${agent_note}" ]]; then
@@ -3156,10 +3165,10 @@ MSG
     env_set "${ENV_FILE}" MINDSTONE_AGENT_SANDBOXES <<<"1"
     # A bare docker compose in the install folder (the printed Start and Manage commands, 2.24 C3) reads the files from
     # here, in dc's order. Compose takes COMPOSE_FILE from .env, splits it at ":" and reads each name from the folder it
-    # runs in, which every printed command cds into first. While it is set, compose.override.yml counts only when it is
-    # listed: one added later is listed by the installer's next run.
+    # runs in, which every printed command cds into first. compose.override.yml is never listed: per-agent sandboxes
+    # don't use one (the installer refuses to run while one exists), and while COMPOSE_FILE is set a bare docker compose
+    # doesn't read one added later either.
     local compose_files="compose.yml"
-    [[ ! -f "${INSTALL_DIR}/compose.override.yml" ]] || compose_files+=":compose.override.yml"
     compose_files+=":${AGENT_SANDBOX_OVERLAY}"
     [[ -z "${PROJECT_DIR}" ]] || compose_files+=":compose.project.yml"
     [[ -z "${PROJECT_DIR}" || -z "${PROJECT_CASELESS}" ]] || compose_files+=":compose.project-caseless.yml"
@@ -3729,12 +3738,11 @@ COMPOSE_* or OLLAMA_BASE_URL exported in your shell overrides it, so unset those
   Start:      cd "${INSTALL_DIR}" && docker compose up -d
   Customise:  put your changes in ${INSTALL_DIR}/compose.override.yml (never overwritten)
 MSG
-  # Per-agent sandboxes (#396): the override is checked (G11) only by the installer, and docker compose reads it only
-  # once the installer lists it in COMPOSE_FILE.
+  # Per-agent sandboxes (#396) don't use compose.override.yml: the installer refuses to run while one exists.
   [[ "${agent_mode}" != per-agent ]] || cat <<MSG
-              With per-agent sandboxes, run this installer again after you change it, not a bare
-              docker compose up: only the installer checks it (it may change only the keys docs/operations/SANDBOX.md
-              lists, and nothing of the guard or the manager) and lists it in COMPOSE_FILE.
+              With per-agent sandboxes, compose.override.yml isn't used: the installer refuses to
+              run while one exists. Change settings with the installer's options, or keep an override
+              with the shared sandbox (--no-agent-sandboxes).
 MSG
   if [[ -n "${MINDSTONE_SOURCE}${CONSOLE_SOURCE}" ]]; then
     cat <<MSG
